@@ -150,6 +150,15 @@ def _retained_together(left: Residual, right: Residual) -> bool:
     return left in retained and right in retained and (left in offloaded) == (right in offloaded)
 
 
+def _one_destination(left: Residual, right: Residual) -> bool:
+    """Both names kept alike by the rung traced: both retained in the same memory, on device or on host, or
+    neither retained (no rung's policy keeps either, a step with no remat saving whatever its backward
+    reads)."""
+    retained = RETAINED.value
+    return (left in retained) == (right in retained) and (
+        left not in retained or _retained_together(left, right))
+
+
 def coalesced_context() -> bool:
     """Whether ungated attention can reuse its retained context."""
     return _retained_together(Residual.ATTENTION_KEPT, Residual.CONTEXT)
@@ -159,10 +168,11 @@ def chain_names(*, grouped: bool = False) -> tuple[str, ...]:
     """The names a gated MLP's recipe chain keeps its products under (`projections.recipe_chain`'s `names`):
     its gate's and up's, and its hidden activation's where the rung retains the gated product, which the
     chain then keeps as a residual its backward reads (an MXFP8 chain's gated launch forms it).
-    A grouped chain can retain one packed value when both names share a destination."""
+    A grouped chain keeps one packed value where both names share a destination (`_one_destination`): a
+    policy separating the gate's and the up's alone splits it."""
     kept = (Residual.GATED_PRODUCT,) if Residual.GATED_PRODUCT in RETAINED.value else ()
     gate, up = Residual.GATE_PROJ, Residual.UP_PROJ
-    return (gate, gate if grouped and _retained_together(gate, up) else up, *kept)
+    return (gate, gate if grouped and _one_destination(gate, up) else up, *kept)
 
 
 def recurrence_output(x):

@@ -442,19 +442,20 @@ class RowNorm:
     it loads its operand (an attention prologue, `dew.nn.attention.scaled_dot_product_attention`'s
     `query_prologue`), which JAX differentiates as written (`RMSNorm.rows`); `whole` is its module's own call
     (`rms_normalized` at its `implementation`), what a call taking the norm before it runs, as its model's
-    eager program does."""
+    eager program does. Its `dtype` None, the rows' own; its `inverse`, where given, the rows' inverse root
+    mean square a caller formed (a projection's fp32 totals, `RmsRead`), none formed again."""
 
     epsilon: float
-    dtype: str
+    dtype: str | None
     scale_offset: bool
     scale_after_cast: bool
     implementation: str = 'auto'
     axes: LogicalAxes | None = None
     """The rows' logical axes, which its module's call places its kernel by and constrains its output to."""
 
-    def __call__(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
-        return _rms_body(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
-                         fp32_statistics=True, rounding=_cast_through)
+    def __call__(self, x: jax.Array, weight: jax.Array | None = None, *, inverse=None) -> jax.Array:
+        return _rms_body(x, weight, self.epsilon, self.dtype or x.dtype, self.scale_offset,
+                         self.scale_after_cast, fp32_statistics=True, rounding=_cast_through, inverse=inverse)
 
     def whole(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
         normed = rms_normalized(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
@@ -470,18 +471,12 @@ def _cast_through(x: jax.Array, dtype) -> jax.Array:
 
 @dataclasses.dataclass(frozen=True)
 class RmsRead:
-    """The post-projection norm, without retaining its weight in the projection's trace."""
+    """A norm reading a projection's fp32 row totals, as its consumer's price asks it: its arithmetic
+    (`norm`, a `RowNorm` given the inverse the totals make) and its weight's abstract `scale` beside it, no
+    weight retained in the projection's trace."""
 
-    epsilon: float
-    dtype: str | None
-    scale_offset: bool
-    scale_after_cast: bool
-    implementation: str
+    norm: RowNorm
     scale: jax.ShapeDtypeStruct | None
-
-    def apply(self, x, weight, *, inverse):
-        return _rms_body(x, weight, self.epsilon, self.dtype or x.dtype, self.scale_offset,
-                         self.scale_after_cast, fp32_statistics=True, inverse=inverse)
 
 
 class Squared(NamedTuple):
@@ -542,8 +537,8 @@ class RMSNorm(nn.Module):
         # the weight and applies it at its stored dtype on every row shard.
         scale = None if weight is None else jax.ShapeDtypeStruct(weight.shape, weight.dtype)
         dtype = self._norm_result_dtype(weight)
-        return RmsRead(self._epsilon(jnp.float32), None if dtype is None else jnp.dtype(dtype).name,
-                       self.scale_offset, self.scale_after_cast, self.implementation, scale)
+        return RmsRead(RowNorm(self._epsilon(jnp.float32), None if dtype is None else jnp.dtype(dtype).name,
+                               self.scale_offset, self.scale_after_cast, self.implementation), scale)
 
     @nn.nowrap
     def _norm_result_dtype(self, scale):

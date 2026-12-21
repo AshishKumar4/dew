@@ -14,6 +14,7 @@ starves another.
 from __future__ import annotations
 
 import contextlib
+import functools
 import threading
 import time
 from collections import deque
@@ -67,40 +68,55 @@ def _thawed(tree: Variables) -> Variables:
     return jax.tree.map(thawed, tree, is_leaf=lambda node: isinstance(node, FrozenDict))
 
 
-def normalized(variables: Variables, served: Variables, *, place: bool = False) -> Variables:
-    """Check the entire tree before casting any leaf. Frozen and plain mappings are interchangeable.
-    Keep other static data, including packed matrix formats, exact. Cast before packing on the
-    source device, or place directly for a tree already in serving layout."""
+def checked(variables: Variables, served: Variables) -> Variables:
+    """`variables`, each leaf as given, once the entire tree is checked against `served`: its nodes and static
+    fields (a packed matrix's form) the served tree's, frozen and plain mappings alike, and each leaf the
+    served one's shape and a dtype it casts to (a float to a float). A leaf placed as it is cast is written
+    once (`reloaded`), no cast of it formed first."""
     if jax.tree.structure(_thawed(variables)) != jax.tree.structure(_thawed(served)):
         raise ValueError("reloaded variables must have the served tree's nodes, their static fields (a "
                          "packed matrix's form) among them")
-    incoming, given = jax.tree.flatten(variables)
-    source = jax.tree.leaves(served)
-    for new, old in zip(incoming, source, strict=True):
+    for new, old in zip(jax.tree.leaves(variables), jax.tree.leaves(served), strict=True):
         kind = jnp.result_type(new)
         if np.shape(new) != old.shape or (kind != old.dtype and not (
                 jnp.issubdtype(kind, jnp.floating) and jnp.issubdtype(old.dtype, jnp.floating))):
             raise ValueError(f"a reloaded leaf is {kind}{list(np.shape(new))}, "
                              f"the served leaf {old.dtype}{list(old.shape)}")
+    return variables
+
+
+def normalized(variables: Variables, served: Variables, *, place: bool = False) -> Variables:
+    """`variables` checked against `served` (`checked`) and each leaf cast to the served one's dtype where it
+    lies: what packing and restacking read on the source device, before stacking could promote an integer
+    row into a float bank. With `place`, a tree already in serving layout placed directly, each leaf cast as
+    it is placed (`reloaded`)."""
+    checked(variables, served)
     if place:
         return reloaded(variables, served)
+    incoming, given = jax.tree.flatten(variables)
     return given.unflatten([(jnp if isinstance(new, jax.Array) else np).asarray(new, dtype=old.dtype)
-                            for new, old in zip(incoming, source, strict=True)])
+                            for new, old in zip(incoming, jax.tree.leaves(served), strict=True)])
 
 
 def _placed(new, old, borrowed: bool, form: Format | None = None):
-    """Cast and take ownership in one allocation, on `form` where the kind reads the leaf in a physical layout
-    of its own: a relayout is the kind's own buffer, and a borrowed leaf laid out so already stays where it
-    is. A CPU placement may alias its host buffer."""
+    """Cast and take ownership in one write, on `form` where the kind reads the leaf in a physical layout of
+    its own: a cast written straight into its placement and layout (`_cast_into`), a leaf of the served dtype
+    copied there or, borrowed and laid out so already, left where it is. A CPU placement may alias its host
+    buffer."""
     placement = form if form is not None else (
         old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None)
     if not isinstance(new, jax.Array):
         return jax.device_put(np.array(new, dtype=old.dtype, copy=None if borrowed else True), placement)
-    if form is not None:
-        cast = new if new.dtype == old.dtype else new.astype(old.dtype)
-        return jax.device_put(cast, form, may_alias=None if borrowed else False)
-    placed = jax.device_put(new, placement)
-    return jnp.asarray(placed, dtype=old.dtype) if borrowed else jnp.array(placed, dtype=old.dtype, copy=True)
+    if new.dtype == old.dtype:
+        return jax.device_put(new, placement, may_alias=None if borrowed else False)
+    return _cast_into(jnp.dtype(old.dtype), placement)(new)
+
+
+@functools.cache
+def _cast_into(dtype: np.dtype, placement: Format | jax.sharding.Sharding | None) -> Callable:
+    """A leaf cast to `dtype` in one program whose output lies on `placement` (its layout where a `Format`):
+    the cast's values written once, where the served leaf lies."""
+    return jax.jit(lambda leaf: leaf.astype(dtype), out_shardings=placement)
 
 
 def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,

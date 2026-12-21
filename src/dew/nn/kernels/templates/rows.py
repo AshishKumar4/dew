@@ -368,46 +368,78 @@ def block_shape(block: int) -> tuple[int, int]:
     return height, max(block, capacity // height)
 
 
+@dataclasses.dataclass(frozen=True)
+class Coded:
+    """One coded output a block map writes (`map_coded`): its blocks along the source's rows with the codes
+    written transposed (`transpose`, a kernel gradient's contraction) or along its depth, and its scale bytes
+    in Blackwell's block-scale tiles (`tiled`: `mosaic_sm100.scales_tiled`'s layout, each stored at its
+    `scale_tile_place`) as its block-scaled products read them, no pass laying them out after; each matrix's
+    rows of the laid orientation whole 128s and its scales a row whole 4s."""
+
+    transpose: bool
+    tiled: bool = False
+
+
 @overload
-def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool | tuple[bool, ...],
-               interpret: bool, code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[True],
+def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
+               code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[True],
                tile: tuple[int, int] | None = None, warps: int | None = None,
-               tiled: bool | tuple[bool, ...] = False, parts: int = 1, kept=None) -> jax.Array: ...
+               tiled: bool = False, parts: int = 1, kept=None) -> jax.Array: ...
 @overload
-def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool | tuple[bool, ...],
-               interpret: bool, code_dtype, pack: int = 1, tensor=None, live=None,
-               decoded: Literal[False] = False, tile: tuple[int, int] | None = None, warps: int | None = None,
-               tiled: bool | tuple[bool, ...] = False, parts: int = 1, kept=None,
+def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
+               code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[False] = False,
+               tile: tuple[int, int] | None = None, warps: int | None = None,
+               tiled: bool = False, parts: int = 1, kept=None,
                copies: int = 1) -> tuple[jax.Array, ...]: ...
-def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool | tuple[bool, ...],
-               interpret: bool, code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
-               tile: tuple[int, int] | None = None, warps: int | None = None,
-               tiled: bool | tuple[bool, ...] = False, parts: int = 1, kept=None, copies: int = 1):
+def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
+               code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
+               tile: tuple[int, int] | None = None, warps: int | None = None, tiled: bool = False,
+               parts: int = 1, kept=None, copies: int = 1):
     """A masked block map. The hook sees fp32 rows in the blocked orientation and returns
-    the codes and scale bytes in that orientation. `transpose` a tuple of orientations (`(False, True)`: a
-    product's rows and its kernel gradient's of one source), each tile is read once and coded in each, the
-    codes and scale bytes of each in turn (`tiled` a flag each, or one for all); none decoded. A decoded
-    hook returns only the values,
-    which are placed back in source order. Packed codes occupy one byte per `pack` entries. `tiled`: the
-    scale bytes stored in Blackwell's block-scale tiles (`mosaic_sm100.scales_tiled`'s layout, each stored
-    at its `scale_tile_place`) as its block-scaled products read them, no pass laying them out after; each
-    matrix's rows of the laid orientation whole 128s and its scales a row whole 4s. `parts`: the source
+    the codes and scale bytes in that orientation, one `Coded` output (`transpose`, `tiled`). A decoded hook
+    returns only the values, which are placed back in source order. Packed codes occupy one byte per `pack`
+    entries. `parts`: the source
     `[..., rows, parts * depth]` its `parts` equal column ranges side by side (a joined product's gate and
     up), each tile read in each at its column, the hook given one fp32 tile a part and its codes and scales
     one part's wide, `depth`, in either orientation; none decoded. `kept`, a dtype: the hook returns the
     values it coded too, stored in `kept` in the source's layout one part wide (`[..., rows, depth]`, a gated
     MLP's hidden activation kept beside its codes), a third output; none decoded. With multiple `copies`
     the transform returns ordered code and scale tiles for each block along the contraction."""
+    if tiled and decoded:
+        raise ValueError("a decoded map stores values in the source's layout, no scales to tile")
+    mapped = _mapped(x, transform, block=block, name=name, outputs=(Coded(transpose, tiled),),
+                     interpret=interpret, code_dtype=code_dtype, pack=pack, tensor=tensor, live=live,
+                     decoded=decoded, tile=tile, warps=warps, parts=parts, kept=kept, copies=copies)
+    if decoded:
+        return mapped
+    ((codes, scales),), values = mapped
+    return codes, scales, *values
+
+
+def map_coded(x, transform: Callable, *, block: int, name: str, outputs: tuple[Coded, ...],
+              interpret: bool, code_dtype, live=None, tile: tuple[int, int] | None = None,
+              warps: int | None = None) -> tuple[tuple[jax.Array, jax.Array], ...]:
+    """`map_blocks`' codes and scale bytes in each of `outputs` (`Coded`: a product's rows and its kernel
+    gradient's transposed, of one source), in order: each tile read once and coded in each in turn, its
+    codes and scale bytes a pair an output."""
+    pairs, _ = _mapped(x, transform, block=block, name=name, outputs=outputs, interpret=interpret,
+                       code_dtype=code_dtype, live=live, tile=tile, warps=warps)
+    return pairs
+
+
+def _mapped(x, transform: Callable, *, block: int, name: str, outputs: tuple[Coded, ...], interpret: bool,
+            code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
+            tile: tuple[int, int] | None = None, warps: int | None = None, parts: int = 1, kept=None,
+            copies: int = 1):
+    """The one launch `map_blocks` and `map_coded` run: the source's values decoded in its layout, or each
+    output's codes and scale bytes a pair with the values `kept` beside them."""
     from dew.nn.kernels.templates import mosaic_sm100
 
-    orientations = transpose if isinstance(transpose, tuple) else (transpose,)
-    laid_tiled = tiled if isinstance(tiled, tuple) else (tiled,) * len(orientations)
     height, width = block_shape(block) if tile is None else tile
-    if any((height if each else width) % block for each in orientations) or block % pack:
+    if any((height if output.transpose else width) % block for output in outputs) or block % pack:
         raise ValueError("a tile must contain whole blocks and each block whole packed units")
-    if len(laid_tiled) != len(orientations) or (decoded and (any(laid_tiled) or len(orientations) > 1)):
-        raise ValueError("a decoded map stores values in the source's layout, one orientation's, no scales "
-                         "to tile; a tiled flag is given each orientation coded")
+    if decoded and len(outputs) > 1:
+        raise ValueError("a decoded map stores one orientation's values in the source's layout")
     if kept is not None and decoded:
         raise ValueError("a decoded map's values are its one output: none kept beside codes")
     if parts < 1 or (parts > 1 and decoded) or x.shape[-1] % parts:
@@ -417,7 +449,7 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     joined, total = x.shape[-1], math.prod(x.shape[:-1])
     depth = joined // parts
     period = x.shape[-2] if x.ndim > 1 else 1
-    layouts = _orientations(x.shape, orientations, laid_tiled, depth, block, copies)
+    layouts = _orientations(x.shape, outputs, depth, block, copies)
     source = x.reshape(total, joined)
     # The rows of each period a load reads, where a caller states fewer than all: none read past them.
     bound = () if live is None else (jnp.reshape(jnp.asarray(live, jnp.int32), (1,)),)
@@ -429,7 +461,6 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     else:
         out_type = (*(each for layout in layouts for each in layout.out_types(code_dtype, pack, copies)),
                     *(() if kept is None else (jax.ShapeDtypeStruct((total, depth), kept),)))
-
     def entry(src, *refs):
         ends, refs = refs[:len(bound)], refs[len(bound):]
         extra = (refs[0][0],) if scale else ()
@@ -442,7 +473,7 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         # Each part's tile at its own columns, one load a part (`parts`); the first at the tile's own.
         values = [triton.load(src.at[at if not part else (at[0], at[1] + part * depth)], mask=valid,
                               other=0).astype(jnp.float32) for part in range(parts)]
-        def store(dest, array, stride: int, layout: _Coded, placed: bool):
+        def store(dest, array, stride: int, layout: _Laid, placed: bool):
             # One orientation's codes (`stride` the packing) or scale bytes (`stride` a block) of the tile.
             if layout.transpose:
                 starts = r + stride * jnp.arange(height // stride)
@@ -482,14 +513,13 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
                      warps=_warps() if warps is None else warps, interpret=interpret)
     if decoded:
         return mapped[0].reshape(x.shape)
-    coded = [each for at, layout in enumerate(layouts)
-             for each in layout.laid(*mapped[2 * at:2 * at + 2], pack, copies)]
-    return (*coded, *(each.reshape(*x.shape[:-1], depth) for each in mapped[2 * len(layouts):]))
+    pairs = tuple(layout.laid(*mapped[2 * at:2 * at + 2], pack, copies) for at, layout in enumerate(layouts))
+    return pairs, tuple(each.reshape(*x.shape[:-1], depth) for each in mapped[2 * len(layouts):])
 
 
 @dataclasses.dataclass(frozen=True)
-class _Coded:
-    """One orientation `map_blocks` codes a source in: blocked along its rows (`transpose`) or its depth,
+class _Laid:
+    """A `Coded` output as a block map lays it: blocked along the source's rows (`transpose`) or its depth,
     its codes' `shape` (`[..., rows, along]`), the extent its blocks run `along`, its `scales` a row, and
     their block-scale `tiles` where stored tiled."""
 
@@ -521,19 +551,20 @@ class _Coded:
                 else scale_bytes.reshape(self.tiles))
 
 
-def _orientations(shape: tuple[int, ...], orientations: tuple[bool, ...], tiled: tuple[bool, ...],
-                  depth: int, block: int, copies: int) -> list[_Coded]:
-    """Each orientation `map_blocks` codes a source of `shape` in (`_Coded`), one part `depth` wide: its
+def _orientations(shape: tuple[int, ...], outputs: tuple[Coded, ...], depth: int, block: int,
+                  copies: int) -> list[_Laid]:
+    """Each output a block map codes a source of `shape` in, laid (`_Laid`), one part `depth` wide: its
     codes `[..., rows, depth]`, or transposed `[..., depth, rows]`, whole blocks along the axis they run."""
     period = shape[-2] if len(shape) > 1 else 1
     layouts = []
-    for transpose, placed in zip(orientations, tiled, strict=True):
-        along = period if transpose else depth
+    for output in outputs:
+        along = period if output.transpose else depth
         if along % block:
             raise ValueError(f"extent {along} leaves a partial block of {block}")
-        laid = (*shape[:-2], depth, period) if transpose else (*shape[:-1], depth)
+        laid = (*shape[:-2], depth, period) if output.transpose else (*shape[:-1], depth)
         scales = along // block * copies
-        layouts.append(_Coded(transpose, laid, along, scales, _scale_tiles(laid, scales) if placed else None))
+        layouts.append(_Laid(output.transpose, laid, along, scales,
+                             _scale_tiles(laid, scales) if output.tiled else None))
     return layouts
 
 

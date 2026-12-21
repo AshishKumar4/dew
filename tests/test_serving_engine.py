@@ -402,19 +402,25 @@ def test_a_warm_up_within_a_block_compiling_at_once_is_refused():
 
 def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
     """`engine.reloaded` places each leaf straight into its server's format (`formats`, a one-row server's
-    depth-contiguous kernels): owned, a buffer of the server's own in that format, the incoming one left as
-    it was; borrowed, a leaf already laid out so stays where it lies, no second copy made."""
-    from dew.inference.engine import reloaded
+    depth-contiguous kernels), cast to the served dtype in that one write: a trainer's fp32 kernel lands in
+    the served bf16 in the served layout, owned, the incoming leaf left as it was; borrowed, a leaf of the
+    served dtype laid out so already stays where it lies, no second copy made."""
+    from jax.experimental.layout import Format, Layout
+
+    from dew.inference.engine import checked, reloaded
 
     sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
     served = {"kernel": jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), sharding),
               "bias": jax.device_put(jnp.zeros((8,), jnp.float32), sharding)}
-    incoming = {"kernel": jax.device_put(jnp.ones((4, 8), jnp.bfloat16), sharding),
-                "bias": jax.device_put(jnp.ones((8,), jnp.float32), sharding)}
-    laid = incoming["kernel"].format
+    trained = {"kernel": jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(4, 8) / 3, sharding),
+               "bias": jax.device_put(jnp.ones((8,), jnp.float32), sharding)}
+    laid = Format(Layout((0, 1)), sharding)
     formats = {"kernel": laid, "bias": None}
-    owned = reloaded(incoming, served, formats=formats)
-    assert owned["kernel"].format == laid
-    assert owned["kernel"].unsafe_buffer_pointer() != incoming["kernel"].unsafe_buffer_pointer()
-    assert bool((owned["kernel"] == 1).all()) and bool((incoming["kernel"] == 1).all())
+    owned = reloaded(checked(trained, served), served, formats=formats)
+    kernel = owned["kernel"]
+    assert kernel.dtype == jnp.bfloat16 and kernel.format.layout.major_to_minor == (0, 1)
+    np.testing.assert_array_equal(kernel, trained["kernel"].astype(jnp.bfloat16))
+    assert trained["kernel"].dtype == jnp.float32
+
+    incoming = {"kernel": reloaded(served, served, formats=formats)["kernel"], "bias": served["bias"]}
     assert reloaded(incoming, served, borrowed=True, formats=formats)["kernel"] is incoming["kernel"]

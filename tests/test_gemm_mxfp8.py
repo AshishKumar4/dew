@@ -861,6 +861,11 @@ def test_expert_gate_and_up_share_a_checkpoint_only_when_their_destinations_agre
 
     with generation.run_precision(preset), projection_role("experts"):
         reference = jax.jit(with_gradients(chain))(rows, gate, up, down, dy)
+        # No rung keeps either: one destination, the packed product saved whole, never split and repacked.
+        saved = saved_residuals(chain, rows, gate, up, down)
+        products = [a.shape for a, source in saved if isinstance(a, ShapedArray)
+                    and any(label in source for label in pair)]
+        assert len(products) == 1 and products[0][-1] == 2 * gate.shape[-1], saved
         for keep in (pair, pair[:1], pair[1:]):
             policy = RematPolicy(save=keep)
             with recomputing((), retained=keep):

@@ -95,7 +95,7 @@ from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
-from dew.inference.engine import Timed, Waiting, normalized, reloaded, settled
+from dew.inference.engine import Timed, Waiting, checked, normalized, reloaded, settled
 from dew.inference.pages import Pages, States, prefix_hashes
 from dew.inference.serving_kernel import (
     Admission,
@@ -1261,7 +1261,7 @@ class Server:
             path for path, _ in jax.tree_util.tree_flatten_with_path(self._source_shapes)[0]]
         with self._context():
             if laid_out:
-                incoming = normalized(variables, self._source_shapes)
+                incoming = checked(variables, self._source_shapes)
             else:
                 incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
                 if staged:

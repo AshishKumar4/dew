@@ -678,12 +678,6 @@ sampler's generation), which no training step does: an expert layer's exchange t
 recipe's codes and scales (`moe.ExpertMLP`, `moe.rows_wire`), keyed on as `GATHERED` is, so a program
 traced moving them so is never run where a step trains, nor the other way."""
 
-DEPTH_CONTIGUOUS = _context(default_value=frozenset(), priced=False)
-"""The stored paths (key names) of the weights the program traced reads with their depth contiguous
-(`dew.inference.serving_kernel.parameter_formats`), keyed on as `GATHERED` is: each projection reading one
-presents that matrix as it lies (`dew.nn.kernels.projections.depth_contiguous`), so no launch relayouts a
-weight, and a program traced over one physical order is never run over another."""
-
 REPLICAS_APART = _context(default_value=(), priced=False)
 """The replica axes of the mesh a step traces on whose replicas sit on hosts apart
 (`dew.newton_schulz.spread_on`), keyed on as `GATHERED` is: Muon's spread reads it as it traces, iterating a
@@ -1246,6 +1240,13 @@ OFFLOADED = _context((), priced=False)
 """The names a block's remat rung offloads to pinned host memory (`dew.nn.residuals.recomputing`), keyed on
 as `RECOMPUTED` and `RETAINED` are; registered after `TUNING_READS` so existing context labels never
 shift."""
+
+DEPTH_CONTIGUOUS = _context(default_value=frozenset(), priced=False)
+"""The stored paths (key names) of the weights the program traced reads with their depth contiguous
+(`dew.inference.serving_kernel.parameter_formats`), keyed on as `GATHERED` is: each projection reading one
+presents that matrix as it lies (`dew.nn.kernels.projections.depth_contiguous`), so no launch relayouts a
+weight, and a program traced over one physical order is never run over another; registered after
+`OFFLOADED` so existing context labels never shift."""
 
 
 def keeps_picks() -> bool:

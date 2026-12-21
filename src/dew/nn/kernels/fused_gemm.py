@@ -461,13 +461,15 @@ def _rms_passes(source, target, norm):
     from dew.nn.kernels.templates import rows
     from dew.nn.precision import rms_statistics
 
+    arithmetic = norm.norm
+
     def projected(x, total, weight):
-        return projected_rms(x, total, weight, norm.epsilon, norm.apply)
+        return projected_rms(x, total, weight, arithmetic.epsilon, arithmetic)
 
     def ordinary(x, weight, *replayed):
         read = replayed[0] if replayed else x
-        mean, inverse = rms_statistics(read, norm.epsilon)
-        return norm.apply(x, weight, inverse=inverse), (mean + norm.epsilon).reshape(-1)
+        mean, inverse = rms_statistics(read, arithmetic.epsilon)
+        return arithmetic(x, weight, inverse=inverse), (mean + arithmetic.epsilon).reshape(-1)
 
     scale = norm.scale
     extra = (source,) if rows.rereads_row(target, source, weighted=scale is not None) else ()
