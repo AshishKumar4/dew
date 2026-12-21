@@ -56,7 +56,7 @@ from flax.linen.module import Interceptor
 from flax.nnx import bridge
 
 from dew._cache import INTERCEPTED
-from dew._records import ADDED, finite, scoped
+from dew._records import ADDED, JSON, finite, scoped
 from dew.batch import (
     FROZEN,
     Path,
@@ -1554,6 +1554,14 @@ class AdapterBinding:
     experts: tuple[str | None, ...] = dataclasses.field(default=(), metadata={ADDED: True})
 
 
+def _binding_record(binding: AdapterBinding) -> dict[str, JSON]:
+    """A binding as its adapter's record holds it (`AdapterRecord.recorded_fields`), its experts where it
+    names any."""
+    return {"name": binding.name, "shape": list(binding.shape),
+            "transpose": None if binding.transpose is None else list(binding.transpose),
+            **({"experts": list(binding.experts)} if binding.experts else {})}
+
+
 @dataclass(frozen=True)
 class TrainedBinding:
     """Where a file writes one tensor an adapter trains whole (`LoRA.trained`): the leaves it is built
@@ -1606,6 +1614,17 @@ class AdapterRecord:
             raise ValueError("adapter targets must be keyed by native module names, at least one")
         if not set(self.layouts) <= set(self.targets):
             raise ValueError("adapter layouts must be keyed by the adapter's own modules")
+
+    def recorded_fields(self) -> Mapping[str, JSON]:
+        """Its fields as a run records them (`dew.registry.Recorded`): those added since adapters were first
+        recorded (`trained`, `saved` and a binding's `experts`, `_records.ADDED`) only where they hold any, so
+        a plain adapter's record is the one it always was."""
+        from dew.registry import record_fields
+
+        record = record_fields(self, type(self))
+        record["layouts"] = {module: _binding_record(binding) for module, binding in self.layouts.items()}
+        return {name: value for name, value in record.items()
+                if name not in ("trained", "saved") or getattr(self, name)}
 
     def keeps_products_linear(self, train: bool) -> bool:
         """Where its branch drops nothing: outside training, or with no dropout

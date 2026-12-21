@@ -1588,11 +1588,12 @@ def record_fields(value: DataclassInstance, owner: type, *, without: Collection[
     declares it, at every level of a nested value alike; the fields named
     `without` left out, where another record carries them.
 
-    A field still holding its declared callable default, such as a Flax layer's initializer closure, is
-    left out: no record can name a closure, and the class supplies the same default again when the record
-    is read; so is an added field at its default (`_records.ADDED`). A Flax module's `parent` is its
-    binding, never recorded, and its `name` is recorded where it was given one: a parent keeping its
-    submodules' own names (`preserve_adopted_names`) finds its weights under them."""
+    A field still holding its declared callable default, such as a Flax
+    layer's initializer closure, is left out: no record can name a closure,
+    and the class supplies the same default again when the record is read.
+    A Flax module's `parent` is its binding, never recorded, and its `name`
+    is recorded where it was given one: a parent that keeps its submodules'
+    own names (`preserve_adopted_names`) finds its weights under them."""
     from flax import linen as nn
 
     fields = {}
@@ -1601,9 +1602,7 @@ def record_fields(value: DataclassInstance, owner: type, *, without: Collection[
             held = getattr(value, field.name)
             binding = isinstance(value, nn.Module) and (field.name == 'parent' or (field.name == 'name'
                                                                                     and held is None))
-            added = field.metadata.get(_records.ADDED) and held == (
-                field.default if field.default_factory is dataclasses.MISSING else field.default_factory())
-            if (_recorded(field) and not binding and field.name not in without and not added
+            if (_recorded(field) and not binding and field.name not in without
                     and not (callable(held) and held is field.default)):
                 fields[field.name] = to_record(held, declared_type(owner, field.name))
     return fields
