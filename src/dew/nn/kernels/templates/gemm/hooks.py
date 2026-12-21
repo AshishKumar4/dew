@@ -64,6 +64,9 @@ class Hooks:
     bound so (`locality.bound`) in place of `epilogue`: no tiled launch traces, plans or runs it, and the
     call is handed to XLA's whole-output program once its route is chosen (`grouped_matmul._output_launch`,
     row 15319)."""
+    store_required: bool = False
+    """The gradient launch must store the epilogue result itself. A split that only writes
+    partials and applies the hook after a separate reduction cannot implement this binding."""
 
     @functools.cached_property
     def sides_in_order(self) -> bool:

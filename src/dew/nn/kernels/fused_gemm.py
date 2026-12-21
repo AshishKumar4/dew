@@ -71,7 +71,7 @@ from dew.nn.kernels import (
 )
 from dew.nn.kernels.gemm_xla import as_tuple
 from dew.nn.kernels.generation import Choice
-from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
+from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
 from dew.nn.kernels.templates import emission, swizzling
 from dew.nn.kernels.templates.gemm import (
     gather_rows,
@@ -1034,15 +1034,31 @@ class Tiling:
         return self.found if isinstance(self.found, Refusal) else None
 
 
+def stage_route(op: Op[Tiling], found: tuple | Refusal) -> generation.Route:
+    """Resolve a producer or consumer without reporting a speculative route.
+    Preserve the diagnostic of an automatically rejected stage on a portable product.
+    """
+    choice = grouped_matmul.stage_choice(op.choice)
+    if isinstance(found, Refusal) and generation.kernel_named(op.choice) is None:
+        choice = None
+    return decided(op, Tiling(found), named=choice)
+
+
+def unavailable_store() -> Analysis:
+    """A kernel gradient whose consumer is outside the store's unary chain."""
+    reason = Refusal('gradient_store', "the consumer needs more than the rounded weight gradient")
+    try:
+        route = stage_route(EPILOGUE, reason)
+    except KernelRefused as error:
+        return Analysis.rejected(error)
+    return Analysis(route, None, None, refused=reason.detail)
+
+
 def _stage[S: tuple](op: Op[Tiling], found: S | Refusal) -> S | None:
     """The stage its analysis `found`, where `op`'s selector runs it in the kernel; None where it runs in
     XLA's program. The selector decides and reports either way: a refusal is a requirement the fused kernel
     fails, so it selects XLA, or raises where the call names the fused kernel."""
-    # A portable product overrides an explicit fusion request. Still
-    # analyze automatic stages so the caller can inspect their refusals.
-    portable = (generation.kernel_named(op.choice) == 'fused'
-                and generation.kernel_named(Choice.GROUPED_MATMUL) == 'xla')
-    stage = select(op, Tiling(found), named='xla' if portable else None)
+    stage = generation.published(stage_route(op, found))
     return found if not isinstance(found, Refusal) and stage.kernel == 'fused' else None
 
 

@@ -773,6 +773,8 @@ class _Search(NamedTuple):
 
 def _taken(index: Index, found: Region, base: tuple[Hashable, Hashable]) -> _Search:
     """A smaller variant can recover a refused named stage only by running it."""
+    from dew.nn.kernels import grouped_matmul
+
     denied, candidate = None, None
     required = set()
     for region, decision in _walked(index, found, lambda r: decided(index, r, _base=base)):
@@ -782,11 +784,10 @@ def _taken(index: Index, found: Region, base: tuple[Hashable, Hashable]) -> _Sea
             required.add(analysis.denied[0])
             # A rejected combination cannot be recovered by dropping
             # another explicitly requested stage.
-            if region.prologue and generation.kernel_named(generation.Choice.GEMM_PROLOGUE) == "fused":
-                required.add(generation.Choice.GEMM_PROLOGUE)
-            if (region.places[-1] > region.product
-                    and generation.kernel_named(generation.Choice.GEMM_EPILOGUE) == "fused"):
-                required.add(generation.Choice.GEMM_EPILOGUE)
+            stages = ((generation.Choice.GEMM_PROLOGUE,) if region.prologue else ())
+            if region.places[-1] > region.product:
+                stages += (generation.Choice.GEMM_EPILOGUE,)
+            required.update(grouped_matmul.required(stages))
         if decision.taken:
             if required and (analysis is None or not required <= {
                     stage.choice for stage in (analysis.prologue, analysis.epilogue)
@@ -819,6 +820,8 @@ def _walked(index: Index, found: Region, decided: Callable[[Region], RegionDecis
 
 def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Region]:
     """Try dropping each stage whose absence can change the launch (`RegionDecision`)."""
+    from dew.nn.kernels import grouped_matmul
+
     jaxpr = index.jaxpr
     product = region.product
     if region.narrowed is not None:
@@ -836,10 +839,10 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
         first = min(place for var in made for place in index.readers[var])
         fewer.append(_planned(jaxpr, Region(places, region_inputs(jaxpr, sorted(computed)), made, first,
                                             product, region.form, region.prologue)))
-        if region.prologue and generation.kernel_named(generation.Choice.GEMM_PROLOGUE) == "fused":
-            # Before dropping the consumer entirely, keep the projection's
-            # own output cast. A wide intermediate would prevent opening
-            # the bound launch and lose the requested producer.
+        producer = region.prologue and grouped_matmul.stage_choice(generation.Choice.GEMM_PROLOGUE) == "fused"
+        if producer or region.form.transpose_lhs:
+            # A projection can own its cast even when the next consumer
+            # reads a separate matrix, e.g. an accumulated gradient.
             if first < region.places[-1] and _store_cast(index, region, first):
                 outputs = tuple(jaxpr.eqns[first].outvars)
                 fewer.append(_planned(jaxpr, fewer[-1]._replace(places=(*places, first), outputs=outputs,
@@ -884,14 +887,8 @@ def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None,
 
 
 def _gradient_chain(jaxpr: jcore.Jaxpr, region: Region) -> list[jcore.JaxprEqn] | None:
-    """The epilogue of `region`, a kernel gradient's (`Form.transpose_lhs`), where its stages are one chain
-    of entrywise equations each of one operand, the gradient's value the first reads and each the next's,
-    the last its one output: the chain but its last widening casts (a gradient widened to its master's
-    dtype), which the launch's store makes (`gemm.gemm_t`'s `out_dtype`), its sums the narrow value's
-    (`gemm._summed_dtype`), no side operand, its narrow value never stored and read back. None for any other
-    region, and where the launch would so sum the product otherwise than its own dtype does
-    (`product.declared`'s exact sums: an fp32 product above the default precision read only through a bf16
-    cast), as `fused_gemm`'s quantizing stage is refused."""
+    """The unary chain a gradient store can emit without changing its sums. The store handles
+    trailing widening casts via `out_dtype`, preserving the original rounding before widening."""
     from dew.nn.kernels.templates.product import declared
 
     if not region.form.transpose_lhs or len(region.places) < 2:
@@ -1450,18 +1447,15 @@ def fewer(index: Index, region: Region) -> tuple[Region, ...]:
 
 
 def analyzed(index: Index, region: Region):
-    """`region` of `index`'s body as `fused_program` weighs it (`_takes`): `fused_gemm.analysis` of the
-    region replayed (`_replayed`, lowering bare products and kernel gradients directly so shared discovery
-    observes their unbuilt direct call without running the fuser; a kernel gradient's chain as its launch's
-    epilogue, `_chained_gradient`) over its inputs' types, each laid as its replay reads it (`LaidRows`), its
-    routes and both prices (`fused_gemm.Analysis`); a region of a program staged under x64 (the CPU
-    arithmetic's float64 sums) analyzed under it, and under the mesh its values are typed on (`forms.meshed`:
-    an Auto mesh's values in a pass run inside an Explicit region); at a device's rows where it runs on
-    each's (`shards`), its inputs typed before the map's manual mesh (`shards.weighed`)."""
+    """Weigh the actual replay under its original dtypes, mesh and per-device row layout."""
     from dew.nn.kernels import fused_gemm
 
     # A kernel gradient's chain weighed as its launch (`_chained_gradient`), its product apart (`_fewer`).
     chain = _gradient_chain(index.jaxpr, region)
+    if region.form.transpose_lhs and len(region.places) > 1 and chain is None:
+        # Replaying the consumer after a bare gradient would attribute
+        # that launch to the entire region. Search its prefixes instead.
+        return fused_gemm.unavailable_store()
     with weighed_widths(region), forms.meshed((*region.inputs, *region.outputs)):
         mapped = shards.of(index, region)
         replay = (_replayed(index.jaxpr, region, fused_gemm, mapped=mapped) if chain is None
@@ -1966,13 +1960,13 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None, st
 
 def narrowed_stage(ways: int, width: int, producer: Callable[[], tuple]):
     """A narrowed read uses unmodified rows in both forward and paired training rewrites."""
-    from dew.nn.kernels import fused_gemm, selection
+    from dew.nn.kernels import fused_gemm, grouped_matmul
 
-    stage = selection.decided(fused_gemm.EPILOGUE, fused_gemm.Tiling((ways, width)))
+    stage = fused_gemm.stage_route(fused_gemm.EPILOGUE, (ways, width))
     reason = None
     if stage.kernel != 'fused':
         reason = "the call names XLA's for a product's epilogue"
-    elif generation.kernel_named(generation.Choice.GEMM_PROLOGUE) == "fused" and producer():
+    elif grouped_matmul.stage_choice(generation.Choice.GEMM_PROLOGUE) == "fused" and producer():
         reason = "the product's named prologue needs its original row layout"
     return stage, reason
 

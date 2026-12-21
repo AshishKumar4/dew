@@ -173,30 +173,17 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     The input cotangent accumulates in fp32 before rounding to the input dtype.
     A traced `layer` selects matrices in place from stacked weights. Its gradient fills that layer
     and is zero everywhere else.
-    `paired`, a second matrix of `rhs`'s shape (a stack of them at the same `layer`), the rows multiply
-    into a second accumulator the epilogue takes before its side operands (`epilogue(acc, paired_acc,
-    *sides)`: a gate's and an up projection's SwiGLU), else an output. `gather`, int32 `[rows]` of a
-    grouped call (a stack's layer's too) or a `Gather`, makes the product's rows `lhs[gather]`, read where
-    they lie: a mixture of experts' tokens in their own order, the router's sort fused into the rows' loads
-    where Mosaic GPU's launch takes the call (row 1376), gathered by XLA elsewhere; the rows' cotangent is
-    summed back into each token's, wide, rounded once (row 12396; a narrow prologue's routes round at its
-    dtype first, row 13508), read at each token's rows and summed once each where `gathered` (int32
-    `[tokens, k]`) states them (`routed.routes_summed`, row 16705). With a prologue, its side operands
-    along the rows are the product's rows' (`gather`'s order, a normalized stream's scale gathered with
-    it), and the prologue runs fused on the gathered rows where Mosaic GPU's launch takes both (row 5391:
-    an expert projection over a normalized or scaled token stream). `scatter`, int32 `[rows]` of a grouped
-    call, a permutation, writes the product's row `i` at each output's row `scatter[i]`: the slots in token
-    order, the un-permute fused into Mosaic GPU's stores (`stores.Scattered`), written by XLA elsewhere;
-    the outputs' cotangents are read back through it, a gather (a `combined.Combined`'s: its rows summed
-    into their tokens). `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to
-    `lhs`'s dtype. The product multiplies it, but all derivatives are the prologue's; the transposed
-    product's epilogue forms its VJP. A retained `applied_name` lets dW read the sorted operand, the output
-    scattered or not. An NVFP4 `rhs` (row 4861) is frozen. `named` marks outputs a remat policy may keep; a
-    saved rounding can stand in for its accumulator in the epilogue's VJP (row 7131). `beside` puts
-    matrices of the same groups and depth side by side in a launch, each with its own output and kernel
-    gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the caller
-    found (`gemm_route.side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's). A
-    `hooks.Parted` prologue reads `lhs`'s column ranges, each where it lies."""
+    `paired` supplies a second matrix of the same shape. Its accumulator is either a second output
+    or the second argument of `epilogue(acc, paired_acc, *sides)`.
+    `gather` indexes rows of `lhs`. Row sides follow the gathered order. The reverse pass sums routes
+    per token in FP32, after the prologue's rounding. `gathered` gives those routes as `[tokens, k]`.
+    `scatter` permutes output rows. The pullback gathers through the same table.
+    `applied` supplies rounded prologue values but keeps the prologue's derivative. Retaining
+    `applied_name` lets dW read the sorted operand. An NVFP4 matrix is frozen.
+    `named` marks outputs a remat policy may keep. `beside` adds matrices with separate outputs and
+    gradients sharing one input gradient accumulator. `selected` reuses a previously priced route.
+    `summed_as` preserves the original accumulation contract across a change in storage dtype.
+    A `hooks.Parted` prologue reads the column ranges of `lhs` where they lie."""
     lhs, prologue, applied, refused = _packed_call(rhs, lhs, prologue, (applied, applied_name), group_sizes, (
         transpose_rhs, paired, prologue_meaning, out_dtypes, beside, selected, summed_as, gather))
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
@@ -210,6 +197,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                   prologue=before, lhs=lhs, beside=beside and (before, after, paired, gather, scatter,
                                                                 applied, compute, layer, out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
+    parts = _widened_parts(lhs, rhs, compute, precision, stages, before)
     before = _prologued(before, prologue_meaning, prologue_tiling)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': group_sizes is None and layer is None}
@@ -230,6 +218,18 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
                          epilogue_axes, dtypes, **shared)
+        if parts is not None:
+            def product(left, right, finish, arrays, axes, stored, *, stages=()):
+                # All terms read the same stored rows. Only the final
+                # term writes the declared outputs and runs the consumer.
+                final = bool(stages)
+                return _gemm(left, right, held(group_sizes), None, (), (), finish, arrays, axes, stored,
+                             several=final and several, first=first, gather=gather,
+                             scatter=scatter if final else None, summed_as=summed_as if final else (),
+                             stages=stages or (generation.Choice.GEMM_PROLOGUE,), **plain)
+
+            return _in_parts(product, lhs, rhs, parts, epilogue, epilogue_arrays, epilogue_axes,
+                             dtypes, stages=stages)
         return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, gather=gather, beside=beside,
                      selected=selected, rows_dtype=lhs.dtype, **shared)
@@ -552,6 +552,20 @@ def _rows_consumers(hook: Hook, stored_as: tuple, tokens, parts: tuple) -> tuple
     dims = tuple(tuple(side.axes) for side in hook.sides)
     return (RowsCotangent(hook.fn, jnp.dtype(tokens.dtype).name, dims, len(stored_as) > 1), *laid,
             tuple(map(jnp.dtype, stored_as)))
+
+
+def _widened_parts(lhs, rhs, compute, precision, stages, before):
+    """A requested widening must read the stored rows directly. With one BF16 part on the left,
+    only the matrix needs decomposition. Concatenating terms would materialize copies of the rows."""
+    from dew.nn.kernels import grouped_matmul
+
+    choice = generation.Choice.GEMM_PROLOGUE
+    if before is not None or lhs.dtype == compute or choice not in grouped_matmul.required(stages):
+        return None
+    if lhs.dtype == jnp.bfloat16 and compute == jnp.float32 and stated_algorithm(precision) is None:
+        return 1, bf16_part_count(rhs.dtype)
+    reason = selection.Refusal('widened_load', f"no {compute} product reads {lhs.dtype} rows at {precision}")
+    raise selection.KernelRefused(choice, 'fused', reason, iter(()))
 
 
 def _gemm_refused(group_sizes, *, prologue, gather, scatter, compute, applied, lhs,
