@@ -1082,6 +1082,7 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
         links=b1_links, gathered=short_info.gathered, inspection=short_info.inspection,
         sampled_passes=short_info.sampled_passes, staging_sites=short_info.staging_sites,
         split=short_tr._shape.split, rung=short_info.rung, examples=short_info.examples)
+    assert b1_key is not None
     b1_ahead = AheadOfTime(
         cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "b1-synthetic",
         Executable.of(short_tr.executable), flops=short_tr.step_flops, argument_bytes=0, output_bytes=0,
@@ -1107,17 +1108,15 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
                          b.reshape(-1, b.shape[-1] if b.ndim else 1),
                          "b1 horizon reuse", scaled=1e-6)
     # Also confirm that at step 2 of a 20-step horizon, `b1` stays near 0.94 rather than decaying to 0.1.
+    from dew.training.budget import Pause
+
     long_tr = make_b1_trainer(ahead=b1_ahead)
-    long_tr._horizon(20)
-    long_state, _, _ = long_tr.place()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(Executable, "loaded", lambda self, devices: short_tr.executable)
         mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
-        long_step = long_tr.compile(long_state, batch)
+        long_state = long_tr.fit(batch, steps=20, log_every=2, stop=Pause(0.1))
     assert long_tr.executable is short_tr.executable
-    for _ in range(2):
-        long_state, *_ = long_step(long_state, batch)
-    assert read_b1(long_state.opt_state) > 0.9, read_b1(long_state.opt_state)
+    assert int(long_state.step) == 2 and read_b1(long_state.opt_state) > 0.9, read_b1(long_state.opt_state)
 
     # Row 18990: `_handed_ahead` routes `runnable` through `agreed_values` so a partial untuned verdict
     # clears `ahead` on every rank and a local target refusal raises through the agreement phase.

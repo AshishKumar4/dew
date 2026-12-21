@@ -898,7 +898,7 @@ def _check_multiproc_local_adaptation_provenance(tmp_path, pers_dir, local_dir, 
     from dew.registry import to_record
 
     save_owned_art = {"adaptation": to_record(
-        InContext(ChunkAdaptation(), token_weights=ProbabilityWeights(floor=0.1)))}
+        InContext(ChunkAdaptation(), token_weights=ProbabilityWeights(floor=0.1)), InContext)}
     markerless_tr = {"adaptation": {"levels": 1}, "token_weights": {"floor": 0.1}}
     assert with_adaptation_provenance(markerless_tr, save_owned_art, weighted=True)[weighted_key] is True
     with pytest.raises(ValueError, match="conflicts with save-owned"):

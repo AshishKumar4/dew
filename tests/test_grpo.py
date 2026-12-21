@@ -607,7 +607,7 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         local_tok, local_comp = aligned_local_rows(
             fake_tok, {img_key: img_idx})  # type: ignore[arg-type]
     assert local_tok.shape == (2, 3) and np.asarray(local_comp[img_key]).shape == (2, 3)
-    field_mm = Field("text", (3,), table=TokenTable(rows=20, media=True))
+    field_mm = Field("text", (3,), table=TokenTable(rows=20, replaced=frozenset(), media=True))
     mi = ModelInputs(tok_arr, {img_key: jnp.asarray(img_idx)})
     field_mm.bounded(mi)
     with executable_only():
