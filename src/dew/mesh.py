@@ -308,15 +308,26 @@ def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None
     width = max(0, hi - lo)
     shards = math.prod(placed.mesh.shape[a] for a in seq_axes)
     if width % shards == 0 and not placed.spec.unreduced:
-        if not placed.spec.reduced:
-            return values.at[:, lo:hi].get(out_sharding=placed)
-        red_axes = frozenset(placed.spec.reduced)
-        red_spec = placed.spec.update(partitions=())
-        return jax.shard_map(
-            lambda x: x.at[:, lo:hi].get(out_sharding=jax.typeof(x).sharding),
-            mesh=placed.mesh, in_specs=red_spec, out_specs=red_spec,
-            axis_names=red_axes, check_vma=False,
-        )(values)
+        with jax.sharding.use_abstract_mesh(placed.mesh.abstract_mesh):
+            if width == 0:
+                return jax.lax.broadcast_in_dim(
+                    jnp.zeros((), values.dtype),
+                    (values.shape[0], 0, *values.shape[2:]), (), out_sharding=placed)
+            start_idx = jax.lax.broadcast_in_dim(
+                jnp.int32(lo), (1,), (),
+                out_sharding=jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec()))
+            return jax.lax.gather(
+                values, start_idx,
+                jax.lax.GatherDimensionNumbers(
+                    offset_dims=tuple(range(values.ndim)),
+                    collapsed_slice_dims=(),
+                    start_index_map=(1,),
+                ),
+                slice_sizes=(values.shape[0], width, *values.shape[2:]),
+                unique_indices=True, indices_are_sorted=True,
+                mode=jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS,
+                out_sharding=placed,
+            )
     sliced = whole_along(values, 1)[:, lo:hi]
     return jax.sharding.reshard(sliced, placed) if width % shards == 0 else sliced
 

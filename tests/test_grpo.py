@@ -449,7 +449,8 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
         return real_planned(*args, **kwargs)
 
     # Construction scorer refuses sharing (`ppo_nofork`), while live objective enables it (`actor_unit`).
-    sched = RolloutScheduler(Synchronous(_SupportCollector()), groups=2, scorer=ppo_nofork)
+    sched = RolloutScheduler(Synchronous(_SupportCollector()), groups=2, scorer=ppo_nofork,
+                             support_capacity=12)
     assert sched.share is False and Synchronous(_SupportCollector(), rescores=True).rescores_for(None)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(sched_mod, "planned", spy_planned)
