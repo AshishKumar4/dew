@@ -224,6 +224,37 @@ def test_a_rung_keeping_an_mx_chains_codes_codes_each_operand_once(form):
     _assert_rung_sums_alike(_pulled_step(chained(interpret=True)), shapes, retained=products)
 
 
+def test_a_rung_keeping_an_expert_mx_chains_codes_lays_its_banks_as_their_joined_reverse_reads_them():
+    """An expert MX chain on an Explicit two-device mesh, its rows and gate bank whole and its up bank split
+    by its hidden columns, under a rung keeping its codes, checkpointed: its reverse reads its first banks'
+    codes in one product side by side, each laid as that product's plan lays them (`_both_coded`'s
+    `joined`), so they join (laid for each bank's own product apart, the whole gate's scales tiled and the
+    split up's not, they would not). Lowered for a B200, its rows coded once."""
+    from dew.distributed.placement import MeshSpec
+    from dew.nn.residuals import Residual, recomputing
+
+    devices = generation.compile_only_gpus("sm100", 2)
+    mesh = MeshSpec(explicit=("data",)).build(devices)
+    shapes = ((384, 256), (2, 256, 512), (2, 256, 512), (2, 512, 128), (384, 128))
+    saved = (Residual.GATE_PROJ, Residual.UP_PROJ, Residual.MX_CODES)
+
+    def placed(shape, split: bool):
+        spec = jax.sharding.PartitionSpec(None, None, "data") if split else jax.sharding.PartitionSpec()
+        return jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, spec))
+
+    def chain(rows, gate, up, down):
+        return projections._chained(
+            "mxfp8", rows, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=jnp.bfloat16, gate=gate,
+            live=rows.shape[0], interpret=False, names=saved[:2], grouped=True,
+            group_blocks=jnp.asarray([2, 1], jnp.int32))
+
+    step = _pulled_step(_rung_checkpointed(chain, saved))
+    specs = [placed(shape, split=index == 2) for index, shape in enumerate(shapes)]
+    with (jax.default_device(devices[0]), generation.assumed("sm100"), recomputing((), retained=saved)):
+        lowered = jax.jit(step).trace(*specs).lower(lowering_platforms=("cuda",))
+    assert _bf16_readers(lowered, shapes[0]) == [1]
+
+
 def _pulled_step(function: Callable) -> Callable:
     """A step of `function`: its output, then its operands' cotangents of a cotangent, its last operand."""
     def step(*operands):
