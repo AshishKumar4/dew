@@ -118,17 +118,17 @@ def _norm_bwd_groups(rows: int, weight_period: int = 1) -> int:
 
 def _strided_partial_sum(values: jax.Array, groups: int, weight_period: int = 1) -> jax.Array:
     """Accumulate `[R, C]` per-row terms into `[groups, C]` using the kernel's CTA stride."""
+    del weight_period
     rows, cols = values.shape
-    period = max(1, int(weight_period))
-    if groups == 1 and period == 1:
+    if groups == 1:
         return jnp.sum(values, axis=0, keepdims=True)
-    idx = jnp.arange(rows, dtype=jnp.int32)
-    if period == 1:
-        slot = idx % groups
-    else:
-        lanes = groups // period
-        slot = (idx % period) + period * ((idx // period) % lanes)
-    return jnp.zeros((groups, cols), dtype=jnp.float32).at[slot].add(values)
+    if rows == groups:
+        return values
+    if rows < groups:
+        return jnp.pad(values, ((0, groups - rows), (0, 0)))
+    pad = (-rows) % groups
+    padded = jnp.pad(values, ((0, pad), (0, 0))) if pad else values
+    return jnp.sum(padded.reshape(padded.shape[0] // groups, groups, cols), axis=0)
 
 
 def _silu_f32(x: jax.Array) -> jax.Array:
@@ -670,9 +670,16 @@ def _sinkhorn_fwd_f32(logits_3d: jax.Array, iters: int, eps: float) -> jax.Array
     eps_f = jnp.float32(eps)
     probs = jax.nn.softmax(logits_3d, axis=-1) + eps_f
     mat = probs / (jnp.sum(probs, axis=-2, keepdims=True) + eps_f)
-    for _ in range(max(0, iters - 1)):
-        mat = mat / (jnp.sum(mat, axis=-1, keepdims=True) + eps_f)
-        mat = mat / (jnp.sum(mat, axis=-2, keepdims=True) + eps_f)
+    extra = max(0, iters - 1)
+    if extra == 0:
+        return mat
+
+    def step(cur: jax.Array, _: None) -> tuple[jax.Array, None]:
+        nxt = cur / (jnp.sum(cur, axis=-1, keepdims=True) + eps_f)
+        nxt = nxt / (jnp.sum(nxt, axis=-2, keepdims=True) + eps_f)
+        return nxt, None
+
+    mat, _ = lax.scan(step, mat, length=extra)
     return mat
 
 
@@ -1031,20 +1038,24 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
 
     rows, seq = b.shape
     num_tiles = (seq + tile - 1) // tile
-    pad = num_tiles * tile - seq
+    tile_w = seq if num_tiles == 1 else tile
+    pad = num_tiles * tile_w - seq
 
-    def pad_tail(x: jax.Array, val: float) -> jax.Array:
-        if pad == 0:
-            return x
-        return jnp.pad(x, ((0, 0), (0, pad)), constant_values=jnp.float32(val))
+    def tile_in(x: jax.Array, val: float) -> jax.Array:
+        if reverse:
+            x = jnp.flip(x, axis=-1)
+        if pad:
+            x = jnp.pad(x, ((0, 0), (0, pad)), constant_values=jnp.float32(val))
+        return x.reshape(rows, num_tiles, tile_w)
+
+    def untile_out(x: jax.Array) -> jax.Array:
+        flat = x.reshape(rows, num_tiles * tile_w)[:, :seq]
+        return jnp.flip(flat, axis=-1) if reverse else flat
 
     if is_affine:
         assert a is not None
-        ap = pad_tail(a, 1.0).reshape(rows, num_tiles, tile)
-        bp = pad_tail(b, 0.0).reshape(rows, num_tiles, tile)
-        if reverse:
-            ap = jnp.flip(ap, axis=-1)
-            bp = jnp.flip(bp, axis=-1)
+        ap = tile_in(a, 1.0)
+        bp = tile_in(b, 0.0)
 
         def assoc_affine(lhs: tuple[jax.Array, jax.Array],
                          rhs: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
@@ -1055,6 +1066,8 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
         inc_a, inc_b = lax.associative_scan(assoc_affine, (ap, bp), axis=-1)
         tot_a = inc_a[:, :, -1]
         tot_b = inc_b[:, :, -1]
+        if carry_a is not None and carry_b is not None:
+            tot_a, tot_b = assoc_affine((carry_a, carry_b), (tot_a, tot_b))
         if exclusive:
             out_a = jnp.concatenate([jnp.ones((rows, num_tiles, 1), jnp.float32), inc_a[:, :, :-1]], axis=-1)
             out_b = jnp.concatenate([jnp.zeros((rows, num_tiles, 1), jnp.float32), inc_b[:, :, :-1]], axis=-1)
@@ -1062,19 +1075,16 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
             out_a, out_b = inc_a, inc_b
         if carry_a is not None and carry_b is not None:
             out_a, out_b = assoc_affine((carry_a[:, :, None], carry_b[:, :, None]), (out_a, out_b))
-        if reverse:
-            out_a = jnp.flip(out_a, axis=-1)
-            out_b = jnp.flip(out_b, axis=-1)
-        out_a = out_a.reshape(rows, num_tiles * tile)[:, :seq]
-        out_b = out_b.reshape(rows, num_tiles * tile)[:, :seq]
+        out_a = untile_out(out_a)
+        out_b = untile_out(out_b)
         return (out_a, out_b, tot_a, tot_b) if emit_chunk_totals else (out_a, out_b)
 
     pad_val = 0.0 if op == "add" else (1.0 if op == "mul" else -jnp.inf)
-    bp = pad_tail(b, pad_val).reshape(rows, num_tiles, tile)
-    if reverse:
-        bp = jnp.flip(bp, axis=-1)
+    bp = tile_in(b, pad_val)
     inc = lax.associative_scan(functools.partial(_scan_combine_scalar, op), bp, axis=-1)
     totals = inc[:, :, -1]
+    if carry_b is not None:
+        totals = _scan_combine_scalar(op, carry_b, totals)
     if exclusive:
         ident = _scan_identity_scalar(op, (rows, num_tiles, 1))
         out = jnp.concatenate([ident, inc[:, :, :-1]], axis=-1)
@@ -1082,9 +1092,7 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
         out = inc
     if carry_b is not None:
         out = _scan_combine_scalar(op, carry_b[:, :, None], out)
-    if reverse:
-        out = jnp.flip(out, axis=-1)
-    out = out.reshape(rows, num_tiles * tile)[:, :seq]
+    out = untile_out(out)
     return (out, totals) if emit_chunk_totals else out
 
 
