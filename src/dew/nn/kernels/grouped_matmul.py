@@ -408,16 +408,24 @@ def _padded_region(case: GroupedCase, *, checked=None):
 
 
 def _vector(case: GroupedCase) -> bool:
-    """One warp tile of dense rows against a contiguous matrix, without a table or hook."""
-    from .templates.mosaic_sm80 import MmaIssuer
+    """An ordinary matrix or equal groups of rows (`batched_gemm`'s fold
+    of per-example matrices). A group may span several warp tiles."""
+    from .templates.gemm import row_tiles
 
-    args, options = case.stated
-    hooks = options['hooks']
-    return (case.kind.dense and case.kind.made is Made.FORWARD and case.extents[0] <= MmaIssuer.rows
-            and len(args) == 5 and not case.kind.promoted and not targets.tpu(case.call.target)
+    binding = case.call.bound.get(MosaicGmm.name)
+    if binding is None or case.kind.made is not Made.FORWARD:
+        return False
+    args = binding[1].arguments
+    hooks, sizes = args['hooks'], args['sizes']
+    groups = args['kernel'].shape[0]
+    uniform = case.kind.dense or (row_tiles.static(sizes) and groups == case.groups
+                                   and bool((sizes * groups == case.extents[0]).all()))
+    return (uniform and not case.paired and not case.gathered and not case.scattered
+            and args.get('first') is None and not case.kind.promoted and not targets.tpu(case.call.target)
             and hooks.epilogue is None and hooks.prologue is None and not hooks.out_dtypes
-            and args[0].dtype == args[1].dtype and args[0].dtype in (jnp.float16, jnp.bfloat16)
-            and jnp.dtype(options['out_dtype']) in (jnp.float16, jnp.bfloat16, jnp.float32))
+            and args['tokens'].dtype == args['kernel'].dtype and args['tokens'].dtype in (
+                jnp.float16, jnp.bfloat16) and jnp.dtype(args['out_dtype']) in (
+                    jnp.float16, jnp.bfloat16, jnp.float32))
 
 
 def _decode_dot(case: GroupedCase) -> bool:
@@ -515,9 +523,13 @@ MOSAIC = _launch_kernel(MosaicGmm.name, FP32_MEASURED)
 CUTLASS = _launch_kernel(CutlassGmm.name, DECLARED_ONLY)
 """CUTLASS's launches, on their declared cells alone (`DECLARED_ONLY`)."""
 XLA = selection.Kernel[GroupedCase]('xla', (), generic=True)
-VECTOR = selection.Kernel[GroupedCase]('vector', (*SUPPORTS, _Need(
-    'vector', _vector, "a vector product needs one warp tile and a plain dense 16-bit matrix", row=INHERENT)),
-    generic=True)
+VECTOR = selection.Kernel[GroupedCase]('vector', (
+    _Need('direction', lambda case: case.kind.made is Made.FORWARD,
+          "a vector's transpose and kernel gradient use the ordinary derivative products",
+          row=INHERENT, kind='handoff'),
+    *SUPPORTS,
+    _Need('vector', _vector, "a vector product needs plain 16-bit matrices and uniform rows", row=INHERENT),
+), generic=True)
 
 PRODUCTS_APART = selection.Kernel[GroupedCase](
     APART.name, (_Need('single', lambda case: case.paired, "the call is one product", row=INHERENT),),
@@ -841,7 +853,7 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
         from .templates.gemm import routed_vectors
 
         args, options = case.stated
-        return functools.partial(routed_vectors.project, args[0], (args[1][0],), dtype=options['out_dtype'])
+        return functools.partial(routed_vectors.project, args[0], (args[1],), dtype=options['out_dtype'])
     if route.kernel == 'xla':
         # A hook no tiled launch takes runs on the complete call, its original row tables kept (row 13734).
         untiled = MosaicGmm.name in case.call.bound and not case.tiled_hooks(MosaicGmm.name)

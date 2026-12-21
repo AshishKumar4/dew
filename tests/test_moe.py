@@ -379,3 +379,59 @@ def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pin
         for rows in (x[:1], x):
             found = gemm.gemm(rows, w, None, out_dtype=dtype, interpret_on_cpu=True)
             np.testing.assert_array_equal(found, rows @ w)
+
+
+@pytest.mark.parametrize("mode", ["shared", "banked", "pullback"])
+def test_named_vector_projects_vmapped_banks_and_differentiates_both_operands(mode):
+    from dew.nn.kernels import gemm, generation
+
+    rng = np.random.default_rng(48)
+    x, w, dy = (jnp.asarray(rng.integers(-2, 3, dims), jnp.bfloat16)
+                for dims in ((32, 1, 32), (32, 32, 32), (1, 32)))
+
+    def dot(a, b):
+        return gemm.gemm(a, b, None, out_dtype=a.dtype, interpret_on_cpu=True)
+
+    with generation.assumed("sm103", interpreted=True), generation.chosen(grouped_matmul="vector"):
+        if mode != "pullback":
+            matrix, axis = (w, 0) if mode == "banked" else (w[0], None)
+            values = jax.vmap(dot, in_axes=(0, axis))(x, matrix)
+            np.testing.assert_array_equal(values, x @ matrix)
+            return
+        _, pull = jax.vjp(dot, x[0], w[0])
+        dx, dw = pull(dy)
+        np.testing.assert_array_equal(dx, dy @ w[0].T)
+        np.testing.assert_array_equal(dw, x[0].T @ dy)
+
+
+def test_decode_only_yields_to_the_expert_projections_own_pin():
+    from kernel_compile import compiling_for
+
+    from dew.nn import moe
+    from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
+    from dew.nn.kernels.lowered import kernel_launches
+
+    shape, bf = jax.ShapeDtypeStruct, jnp.bfloat16
+    model = moe.ExpertMLP(8, 128, 256, dtype=bf)
+    x, w, ids = shape((1, 256), bf), shape((1, 2), jnp.float32), shape((1, 2), jnp.int32)
+    variables = jax.eval_shape(model.init, jax.random.key(0), x, w, ids)
+
+    def pin(fn, *args):
+        with tuning.seen() as seen:
+            jax.eval_shape(fn, *args)
+        call = next(c for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm))
+        return {(call.op, call.keyed.autotuning_cache_key): call.config}
+
+    def launches():
+        with moe.inference_exchanges():
+            built = jax.jit(model.apply).lower(variables, x, w, ids)
+        return {c.name for c, _ in kernel_launches(built)}
+
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103"), ("data",))
+    with compiling_for("sm103", mesh):
+        own = pin(model.apply, variables, x, w, ids)
+        other = pin(lambda a, b: gemm.gemm(a, b, None, out_dtype=bf), x, shape((256, 128), bf))
+        with tuning.pinned(other), tuning.reading():
+            assert "expert_vectors_in" in launches()
+        with tuning.pinned(own):
+            assert "dew_gmm" in launches()

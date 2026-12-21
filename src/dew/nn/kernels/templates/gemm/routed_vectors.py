@@ -62,13 +62,14 @@ def _tile(target, rows: int, depth: int, width: int, dtype, *, height: int) -> t
     return max(step, height), columns, threads // warp
 
 
-def _estimate(x, matrices, ids, weights, initial, dtype, *, count, height, tiles):
+def _estimate(x, matrices, ids, weights, initial, dtype, *, count, strips, tiles):
     """A vector reread by every strip, a matrix shared by the rows of a dense tile."""
     depth, width = x.shape[-1], matrices[0].shape[-1]
     routes = x.shape[0] if ids is None else ids.size
     elements = routes * depth * width * len(matrices)
     read = routes * depth * tiles * x.dtype.itemsize
-    read += pl.cdiv(routes, height) * depth * width * sum(bank.dtype.itemsize for bank in matrices)
+    loads = strips if ids is None else routes
+    read += loads * depth * width * sum(bank.dtype.itemsize for bank in matrices)
     read += sum(a.size * a.dtype.itemsize * tiles for a in (ids, weights) if a is not None)
     if initial is not None:
         read += initial.size * initial.dtype.itemsize
@@ -87,11 +88,14 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
 
     tokens, slots = (x.shape[0], 1) if ids is None else ids.shape
     depth, width = x.shape[-1], matrices[0].shape[-1]
-    experts = 1 if ids is None else matrices[0].shape[-3]
+    experts = matrices[0].shape[-3]
     count = tokens if weights is not None else tokens * slots
-    batch = ids is None and tokens > 1
+    groups = experts if ids is None else 1
+    per_group = count // groups
+    batch = ids is None and per_group > 1
     height = MmaIssuer.rows if batch else 1
-    strips = pl.cdiv(count, height)
+    per_strip = pl.cdiv(per_group, height)
+    strips = groups * per_strip
     step, columns, warps = _tile(generation.gpu_target(), strips, depth, width, matrices[0].dtype,
                                  height=height)
     dtype = jnp.dtype(dtype)
@@ -110,14 +114,16 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
         return projected
 
     def kernel(rows, banks, routes, index, scales, prior, out):
-        row, column = pl.program_id(0) * height, pl.program_id(1) * columns
+        group = pl.program_id(0) // per_strip
+        start_row = pl.program_id(0) % per_strip * height
+        row, column = group * per_group + start_row, pl.program_id(1) * columns
         tile = pl.ds(column, columns)
         live = column + jnp.arange(columns) < width
-        present = row + jnp.arange(height) < count
+        present = start_row + jnp.arange(height) < per_group
         stack = () if index is None else (index[()],)
 
         def product(token, slot):
-            expert = 0 if routes is None else routes[token, slot]
+            expert = group if routes is None else routes[token, slot]
             active = expert < experts
             bank = jnp.where(active, expert, 0) if dropped else expert
             source = token if activation is not None else token * slots + slot
@@ -128,14 +134,14 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
                 valid = start + jnp.arange(step) < depth
                 if batch:
                     span = pl.ds(source, height)
-                    left = (rows[span, k] if depth % step == tokens % height == 0 else
+                    left = (rows[span, k] if depth % step == per_group % height == 0 else
                             triton.load(rows.at[span, k], mask=present[:, None] & valid[None, :], other=0))
                 else:
                     left = (rows[source, k] if depth % step == 0 else
                             triton.load(rows.at[source, k], mask=valid, other=0)).astype(jnp.float32)
 
                 def update(total, matrix):
-                    position = (k, tile) if routes is None else (*stack, bank, k, tile)
+                    position = (*stack, bank, k, tile)
                     block = (matrix[position] if depth % step == width % columns == 0 else
                              triton.load(matrix.at[position], mask=valid[:, None] & live[None, :], other=0))
                     if batch:
@@ -165,7 +171,7 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
             stored = jax.lax.fori_loop(0, slots, combine, base).astype(dtype)
         if batch:
             span = pl.ds(row, height)
-            if width % columns or tokens % height:
+            if width % columns or per_group % height:
                 triton.store(out.at[span, tile], stored, mask=present[:, None] & live[None, :])
             else:
                 out[span, tile] = stored
@@ -174,7 +180,7 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
         else:
             out[row, tile] = stored
 
-    estimate = _estimate(x, matrices, ids, weights, initial, dtype, count=count, height=height, tiles=n)
+    estimate = _estimate(x, matrices, ids, weights, initial, dtype, count=count, strips=strips, tiles=n)
     name = ('dense_vector' if ids is None else
             'expert_vectors_in' if activation is not None else 'expert_vectors_out')
     return launches.pallas_call(
@@ -184,21 +190,30 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
     )(x, matrices, ids, layer, weights, initial)
 
 
+def _selected(grouped):
+    """Consult the very same grouped bindings a sorted call would execute.
+    A pin on another projection or a store miss leaves this call free."""
+    from dew.nn.kernels import gemm, grouped_matmul
+
+    if not _cache.KERNEL_PINS.value and not tuning.reads_picks():
+        return False
+    with gemm.unbuilt(), grouped_matmul.weighed() as calls, generation.routes(alone=True):
+        grouped()
+    return any(op.chosen(ba) is not None for call, _ in calls
+               for op, ba in call.bound.values() if isinstance(op, grouped_matmul.MosaicGmm))
+
+
 def projected(tokens, banks, indices, weights, initial, layer, *, activation, dropped: bool, dtype,
-              precision):
+              precision, grouped):
     """Use the existing dispatch's local rows and split the hidden dimension
     over a remaining tensor axis. Return None where grouping is cheaper."""
     from dew.nn.kernels.generation import Choice
-    from dew.nn.kernels.grouped_matmul import MosaicGmm
 
     # An existing launch pin, measured pick or named projection owns the
     # product. Do not replace the sort and both projections underneath it.
-    pinned = any(key is MosaicGmm or (isinstance(key, tuple) and isinstance(key[0], MosaicGmm))
-                 for key, _ in _cache.KERNEL_PINS.value)
     if (any(generation.kernel_named(choice) is not None for choice in (
             Choice.GROUPED_MATMUL, Choice.GATE_UP, Choice.GEMM_EPILOGUE, Choice.GEMM_PROLOGUE,
-            Choice.ROUTED_SUM)) or generation.kernel_named(Choice.GATED_MLP) not in (None, "fused")
-            or tuning.reads_picks() or pinned):
+            Choice.ROUTED_SUM)) or generation.kernel_named(Choice.GATED_MLP) not in (None, "fused")):
         return None
     if dtype not in (jnp.bfloat16, jnp.float16) or any(bank.dtype != dtype for bank in banks):
         return None
@@ -217,6 +232,8 @@ def projected(tokens, banks, indices, weights, initial, layer, *, activation, dr
     local_ids, = shard_shapes((indices,), (layout,))
     slots = indices.shape[-1]
     if not direct(generation.gpu_target(), local_ids.size // slots, slots, banks, shards):
+        return None
+    if _selected(grouped):
         return None
 
     def local(x, matrices, ids, scales, prior, index):

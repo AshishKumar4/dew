@@ -1382,20 +1382,14 @@ def expert_dispatch[Parameters](
     `initial` row (`[..., width]`, a mixture's shared experts' output) where given: the sum's first term,
     rounded with the routes' once, its cotangent the token's own.
 
-    `project` takes rows sorted by expert, the group sizes, the sorted expert
-    ids and the expert-major parameters, and returns a row per slot, of its own
-    width, which may differ from the tokens' (MoVA's values,
-    `dew.nn.value_experts`), with its projections' largest magnitudes (`Projected`),
-    which the dispatch returns beside the slots, each the largest over its calls,
-    rounds and devices; `parameter_axes` names the parameters' dimensions.
-    The caller owns the activation and biases, and the output weights but where
-    `combined`: then `input_weights` are each slot's output weight and the dispatch
-    returns `[..., width]`, each token's slots summed by them in at least fp32,
-    where it sorts the slots on each device without gathering them in the
-    product (`_sorted_locally`, no scatter either way), and over an exchange's
-    slots in token order; an exchange's each shard's sum of a token's slots it holds rounded to the output
-    dtype as it is sent back, as DeepEP's combine sends its partials, the token's shards' partials summed
-    after its initial term in at least fp32 and rounded once (`_exchange_combined`, row 17669).
+    `project` takes rows sorted by expert, group sizes, sorted ids and
+    expert-major parameters with dimensions `parameter_axes`. Each output
+    row has the projection's width. The dispatch also returns the largest
+    magnitudes across calls, rounds and devices (`Projected`). Decode may
+    index the banks in token order directly (`ExpertProjection.decode`).
+    With `combined`, sum the weighted slots in at least fp32. Exchange
+    rounds each shard's partial to the output dtype for transport, then
+    adds the partials after the initial term (`_exchange_combined`).
     Otherwise `input_weights` scale each expert's input, as Llama 4 does. `x` is `[batch, length, width]` or
     `[tokens, width]`.
 
@@ -1485,7 +1479,10 @@ def expert_dispatch[Parameters](
             # A pipeline's stages trace the dispatch inside their own manual
             # axes, which a jvp rule traced outside them cannot hold.
             return run(x, routing, parameters, input_weights, initial)
-        at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value, OFFLOADED.value)
+        reader = (gathered_project if combined and dispatch != 'exchange' and not initializing
+                  and isinstance(gathered_project, ExpertProjection) else None)
+        at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value, OFFLOADED.value,
+                                    reader=reader, dropped=capacity is not None)
         return _stored_primal(at_rung, x, routing, parameters, input_weights, initial)
 
 
@@ -1515,10 +1512,19 @@ def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, paramete
 
 
 def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...],
-             offloaded: tuple[str, ...], *operands):
+             offloaded: tuple[str, ...], *operands, reader, dropped: bool):
     """Trace the launch and its delayed JVP under the same immutable residual policy. A checkpoint
     can linearize the stored primal after the layer that requested its expert activations has returned."""
     with recomputing(recomputed, retained=retained, offloaded=offloaded):
+        if reader is not None and _cache.EXPERT_WIRE.value:
+            # Weigh the whole banks before the grouped dispatch gathers
+            # any tensor partition the active routes can use in place.
+            x, routing, parameters, weights, initial = operands
+            ids = routing[0] if isinstance(routing, tuple) else routing
+            vector = reader.decode(x, ids, parameters, weights, initial, dropped=dropped,
+                                   grouped=functools.partial(jax.eval_shape, run, *operands))
+            if vector is not None:
+                return vector, ()
         return run(*operands)
 
 
@@ -1592,14 +1598,6 @@ def _dispatched[Parameters](
     mesh = jax.sharding.get_abstract_mesh()
     shards = mesh.shape.get(EXPERT_AXIS, 1)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
-    reader = gathered_project
-    if (not exchanging and not initializing and combined and input_weights is not None
-            and _cache.EXPERT_WIRE.value and isinstance(reader, ExpertProjection)):
-        # Plan on the global banks, before the grouped dispatch gathers
-        # any partition of a bank that the active routes can use in place.
-        vector = reader.decode(x, indices, parameters, input_weights, initial, dropped=capacity is not None)
-        if vector is not None:
-            return vector, ()
     all_manual = set(mesh.axis_names) <= set(mesh.manual_axes)
     if not exchanging and (initializing or mesh.empty or all_manual):
         placed = None if mesh.empty or not mesh.explicit_axes else explicit_placement(jax.typeof(x))
@@ -2110,7 +2108,7 @@ class ExpertProjection:
     delayed: tuple[bool, ...]
     accepts_mxfp8: ClassVar[bool] = True
 
-    def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool):
+    def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool, grouped):
         """Local active routes, before forming a sort or any group tables."""
         from dew.nn.kernels.templates.gemm import routed_vectors
 
@@ -2129,7 +2127,7 @@ class ExpertProjection:
         activation = relu2 if self.activation == "relu2" else gated_hook(self.activation, self.swiglu_limit)
         return routed_vectors.projected(tokens, banks, ids, weights, initial, layer,
                                         activation=activation, dropped=dropped, precision=self.precision,
-                                        dtype=jnp.dtype(self.dtype))
+                                        dtype=jnp.dtype(self.dtype), grouped=grouped)
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  _expert_ids: jax.Array, parameters: tuple) -> Projected:
