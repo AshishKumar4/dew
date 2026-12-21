@@ -88,6 +88,8 @@ __all__ = [
     "CountedImages",
     "CountedLogits",
     "CountedLogitsTraining",
+    "CountedSelectedLogits",
+    "CountedSelectedLogitsTraining",
     "CountedMatrixUsage",
     "CountedMultimodal",
     "CountedParameters",
@@ -538,24 +540,32 @@ class CountedLogitsTraining(CountedTraining, Protocol):
 
     def logits_training_flops(self, lengths: np.ndarray) -> float: ...
 
-    def selected_logits_training_flops(self, lengths: np.ndarray, columns: np.ndarray) -> float: ...
-
 
 @runtime_checkable
 class CountedLogits(Counted, Protocol):
     """A counted token backbone with separate vocabulary-head work.
 
     `lengths` counts predicted real tokens. A plain head contributes
-    2*width*vocabulary per token, whether its matrix is tied or tiled;
-    `selected_logits_flops(lengths, columns)` counts selected-column head
-    projections (2*width per selected vocabulary column plus any shared
-    output projection over `lengths`, or full `logits_flops(lengths)` when
-    no `OutputTable` matrix serves the head).
+    2*width*vocabulary per token, whether its matrix is tied or tiled.
     """
 
     def logits_flops(self, lengths: np.ndarray) -> float: ...
 
+
+@runtime_checkable
+class CountedSelectedLogits(Protocol):
+    """Optional capability for selected-column vocabulary projections (`2*width` per selected column plus
+    any shared output projection over `lengths`, or full `logits_flops(lengths)` when no `OutputTable`
+    matrix serves the head)."""
+
     def selected_logits_flops(self, lengths: np.ndarray, columns: np.ndarray) -> float: ...
+
+
+@runtime_checkable
+class CountedSelectedLogitsTraining(Protocol):
+    """Training work for selected-column vocabulary projections on adapted heads."""
+
+    def selected_logits_training_flops(self, lengths: np.ndarray, columns: np.ndarray) -> float: ...
 
 
 @runtime_checkable

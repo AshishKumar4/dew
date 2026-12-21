@@ -27,7 +27,7 @@ from dew.batch import SEGMENTS_FIELD, Batch, Variables, loop_passes_given, thaw
 from dew.data.prompts import LENGTH_KEY, PROMPT_KEY
 from dew.inputs import Field, InputSpec
 from dew.layout import real_slots
-from dew.nn.flops import MissingFlopsCount, counted_flops
+from dew.nn.flops import MissingFlopsCount, document_fork_lengths, forked_flops
 from dew.nn.inputs import rotate_rows
 from dew.nn.precision import at_least_fp32, fp32_sum, weighted_total
 from dew.nn.progress import END, Progress
@@ -61,6 +61,7 @@ from .sessions import (
     ADVANTAGES_KEY,
     BEHAVIOR_LOG_PROBS_KEY,
     DISTILLED_SUPPORT_KEY,
+    FORK_PARENTS_KEY,
     HEAD_IDS_KEY,
     HEAD_LOG_PROBS_KEY,
     IDS_KEY,
@@ -322,26 +323,37 @@ class GRPOObjective(TokenScorer):
         """Its ids (`IDS_KEY`) and each slot's chain (`SEGMENT_IDS_KEY`, 0 a padding slot's), on the host."""
         return np.asarray(batch[IDS_KEY]), {SEGMENTS_FIELD: np.asarray(batch[SEGMENT_IDS_KEY])}
 
+    def _document_geometry(self, batch: Batch) -> tuple[np.ndarray, np.ndarray]:
+        """Real input tokens per packed document and each document's visible ancestor-chain length."""
+        tokens, fields = self._token_geometry(batch)
+        valid, documents = self._counted_tokens(tokens, fields)
+        parents = np.asarray(batch[FORK_PARENTS_KEY], np.int32) if FORK_PARENTS_KEY in batch else None
+        return document_fork_lengths(
+            valid[:, :-1], None if documents is None else documents[:, :-1], parents)
+
+    def real_lengths(self, batch: Batch) -> np.ndarray:
+        """Real input tokens per packed rollout document before the trailing shift."""
+        return self._document_geometry(batch)[0]
+
     def _prediction_lengths(self, batch, depth: int = 0) -> np.ndarray:
         """Each row's targets the loss scores: its sampled ids (`RESPONSE_MASK_KEY`), no prompt's; it
         scores no prediction depth (`mtp_weight`), whose rows a count reads apart (`_prediction_rows`)."""
         del depth
         return np.sum(np.asarray(batch[RESPONSE_MASK_KEY]) != 0, axis=-1, dtype=np.int64)
 
-    def _policy_head_flops(self, model: CountedLogits, batch: Batch, targets: np.ndarray, *,
+    def _policy_head_flops(self, model: CountedLogits, batch: Batch, head_rows: np.ndarray, *,
                            training: bool, include_terms: bool) -> float:
-        """Head work of a GRPO forward: primary `token_scores`, non-unit `sampling_temperature` pass,
-        ragged `support_log_probs`, plus optional `score_centering` (K+1) and `oprd_lambda` (K) terms."""
-        head = (self._head_training_flops(model, targets)
-                if training else self._head_forward_flops(model, targets))
-        if self.sampling_temperature != 1.0:
-            head += (self._head_training_flops(model, targets)
-                     if training else self._head_forward_flops(model, targets))
+        """Head work of a GRPO forward: one live full-head pass over `head_rows` (all real next-token
+        input states including prompt states; non-unit `sampling_temperature` replaces the untempered
+        losses before any read), ragged `support_log_probs`, plus optional `score_centering` (K+1) and
+        `oprd_lambda` (K) terms."""
+        head = (self._head_training_flops(model, head_rows)
+                if training else self._head_forward_flops(model, head_rows))
         if SUPPORT_KEY in batch:
             columns = np.asarray(batch[SUPPORT_COLUMNS_KEY], np.int32)
             entries = np.sum(columns > 0, axis=-1, dtype=np.int64)
             if entries.any():
-                head += self._selected_head_flops(model, targets, entries, training=training)
+                head += self._selected_head_flops(model, head_rows, entries, training=training)
         if not include_terms:
             return head
         ids = np.asarray(batch[IDS_KEY], np.int32)[:, 1:]
@@ -353,34 +365,34 @@ class GRPOObjective(TokenScorer):
             cols = (np.sum((head_ids >= 0) & moving[..., None], axis=(-2, -1), dtype=np.int64)
                     + np.sum(moving, axis=-1, dtype=np.int64))
             if cols.any():
-                head += self._selected_head_flops(model, targets, cols, training=training)
+                head += self._selected_head_flops(model, head_rows, cols, training=training)
         if self.oprd_lambda > 0:
             if DISTILLED_SUPPORT_KEY not in batch:
                 raise MissingFlopsCount("OPRD FLOP accounting requires distilled_support in the batch")
             dist_ids = np.asarray(batch[DISTILLED_SUPPORT_KEY], np.int32)[:, 1:]
             cols = np.sum((dist_ids >= 0) & moving[..., None], axis=(-2, -1), dtype=np.int64)
             if cols.any():
-                head += self._selected_head_flops(model, targets, cols, training=training)
+                head += self._selected_head_flops(model, head_rows, cols, training=training)
         return head
 
     def model_flops(self, model, batch: Batch) -> float:
         """Forward FLOPs of policy trunk/heads plus optional frozen `beta > 0` reference (row 17758)."""
         model = self._counted_trunk(model)
-        lengths, targets = self.real_lengths(batch), self._prediction_lengths(batch)
-        policy = counted_flops(model, lengths) + self._policy_head_flops(
-            model, batch, targets, training=False, include_terms=True)
-        reference = (counted_flops(model, lengths) + self._policy_head_flops(
-            model, batch, targets, training=False, include_terms=False) if self.beta > 0 else 0.0)
+        lengths, ancestors = self._document_geometry(batch)
+        policy = forked_flops(model, lengths, ancestors, training=False) + self._policy_head_flops(
+            model, batch, lengths, training=False, include_terms=True)
+        reference = (forked_flops(model, lengths, ancestors, training=False) + self._policy_head_flops(
+            model, batch, lengths, training=False, include_terms=False) if self.beta > 0 else 0.0)
         return policy + reference
 
     def training_flops(self, model, batch: Batch) -> float:
         """Training FLOPs of policy trunk/heads plus 1x forward of frozen `beta > 0` reference (row 17758)."""
         model = self._counted_trunk(model)
-        lengths, targets = self.real_lengths(batch), self._prediction_lengths(batch)
-        policy = self._trunk_training_flops(model, lengths) + self._policy_head_flops(
-            model, batch, targets, training=True, include_terms=True)
-        reference = (counted_flops(model, lengths) + self._policy_head_flops(
-            model, batch, targets, training=False, include_terms=False) if self.beta > 0 else 0.0)
+        lengths, ancestors = self._document_geometry(batch)
+        policy = forked_flops(model, lengths, ancestors, training=True) + self._policy_head_flops(
+            model, batch, lengths, training=True, include_terms=True)
+        reference = (forked_flops(model, lengths, ancestors, training=False) + self._policy_head_flops(
+            model, batch, lengths, training=False, include_terms=False) if self.beta > 0 else 0.0)
         return policy + reference
 
     def packed_log_probs(self, params: Variables, batch, *, progress: Progress = END) -> jax.Array:

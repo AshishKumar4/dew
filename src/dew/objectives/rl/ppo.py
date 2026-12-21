@@ -19,7 +19,7 @@ from dew.layout import Coordinates, token_coordinates
 from dew.nn.backbones.decoder_stack import DecoderBank, nested_sites, part_stage_sites
 from dew.nn.backbones.loop_gathering import planned_gathering
 from dew.nn.dense import Dense
-from dew.nn.flops import MissingFlopsCount, counted_flops, projection_flops
+from dew.nn.flops import MissingFlopsCount, counted_flops, forked_flops, projection_flops
 from dew.nn.inputs import ModelInputs, local_rows, mesh_of
 from dew.nn.inspection import component, in_parts
 from dew.nn.precision import at_least_fp32
@@ -270,16 +270,17 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         if not isinstance(self.critic, Counted):
             raise MissingFlopsCount(
                 f"{type(self.critic).__name__} has no declared model_flops for the PPO critic")
-        return self.actor.model_flops(model, batch) + counted_flops(self.critic, self.real_lengths(batch))
+        lengths, ancestors = self.actor._document_geometry(batch)
+        return self.actor.model_flops(model, batch) + forked_flops(
+            self.critic, lengths, ancestors, training=False)
 
     def training_flops(self, model, batch: Batch) -> float:
         """Training work of the GRPO actor (plus 1x frozen reference) and PPO critic (row 17758)."""
         if not isinstance(self.critic, Counted):
             raise MissingFlopsCount(
                 f"{type(self.critic).__name__} has no declared model_flops for the PPO critic")
-        lengths = self.real_lengths(batch)
-        critic = (self.critic.training_flops(lengths) if isinstance(self.critic, CountedTraining)
-                  else 3.0 * counted_flops(self.critic, lengths))
+        lengths, ancestors = self.actor._document_geometry(batch)
+        critic = forked_flops(self.critic, lengths, ancestors, training=True)
         return self.actor.training_flops(model, batch) + critic
 
     def admit(self, batch: Batch) -> None:

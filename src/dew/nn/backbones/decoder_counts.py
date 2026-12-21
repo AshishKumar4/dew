@@ -281,11 +281,13 @@ def logits_flops(decoder: CausalTransformer, lengths) -> float:
 
 def selected_logits_flops(decoder: CausalTransformer, lengths, columns) -> float:
     """Selected-column vocabulary projection (`2 * head_in * columns`, plus `project_out` over `lengths`
-    when `embedding_features` is set), falling back to full `logits_flops(lengths)` when `head_transform`
-    or `continuum` prevents an `OutputTable` matrix head (row 17758)."""
+    when `embedding_features` is set), falling back to full `logits_flops(lengths)` whenever
+    `decoder_head.static_output_table` refuses an `OutputTable` matrix head (row 17758)."""
+    from . import decoder_head
+
     if not decoder.vocab_head:
         return 0.0
-    if decoder.head_transform is not None or decoder.continuum is not None:
+    if not decoder_head.static_output_table(decoder):
         return logits_flops(decoder, lengths)
     projections = decoder.projections()
     tied = (decoder.embedding_features or decoder.emb_features, decoder.vocab_size)

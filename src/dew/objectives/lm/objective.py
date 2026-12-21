@@ -100,6 +100,8 @@ from dew.nn.protocols import (
     CountedLogitsTraining,
     CountedPredictions,
     CountedPredictionTraining,
+    CountedSelectedLogits,
+    CountedSelectedLogitsTraining,
     CrossAttending,
     DecoderTraining,
     ExitPasses,
@@ -957,14 +959,39 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                     if isinstance(model, CountedLogitsTraining) else 3.0 * model.logits_flops(lengths))
         return self._head_passes(model) * per_pass
 
-    @staticmethod
-    def _selected_head_flops(model: CountedLogits, lengths: np.ndarray, columns: np.ndarray, *,
+    def _head_uses_full_logits(self, model) -> bool:
+        """Whether `model` + `self.variables` lacks an `OutputTable` matrix head (e.g. frozen FP8 or packed
+        ternary `lm_head`/`project_out`), so selected scorers execute full `model_logits`."""
+        held = self.variables
+        if held is None:
+            return False
+        from dew.batch import part
+        from dew.lora import unadapted
+        from dew.nn.backbones import CausalTransformer, decoder_head
+        from dew.nn.multimodal import MultimodalTransformer
+
+        base = unadapted(model)
+        if isinstance(base, MultimodalTransformer):
+            base = unadapted(base.language_model)
+            held = part(held, "language_model")
+        if not isinstance(base, CausalTransformer):
+            return False
+        return not decoder_head.variables_admit_output_table(base, held)
+
+    def _selected_head_flops(self, model: CountedLogits, lengths: np.ndarray, columns: np.ndarray, *,
                              training: bool) -> float:
         """Forward or training work of selected-column vocabulary projections (support replay, score
-        centering, OPRD; row 17758)."""
-        if training and isinstance(model, CountedLogitsTraining):
+        centering, OPRD; row 17758), falling back to full-head FLOPs when `model` or `self.variables`
+        cannot serve an `OutputTable`."""
+        if self._head_uses_full_logits(model):
+            return (self._head_training_flops(model, lengths) if training
+                    else self._head_forward_flops(model, lengths))
+        if training and isinstance(model, CountedSelectedLogitsTraining):
             return model.selected_logits_training_flops(lengths, columns)
-        return (3.0 if training else 1.0) * model.selected_logits_flops(lengths, columns)
+        if isinstance(model, CountedSelectedLogits):
+            return (3.0 if training else 1.0) * model.selected_logits_flops(lengths, columns)
+        return (self._head_training_flops(model, lengths) if training
+                else self._head_forward_flops(model, lengths))
 
     @staticmethod
     def _trunk_training_flops(model: CountedLogits, lengths: np.ndarray) -> float:

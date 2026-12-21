@@ -1047,9 +1047,10 @@ def _on_its_tpu() -> bool:
 
 
 def tune(lower: Callable[[], jax.stages.Lowered], *,
-         measure: bool = False) -> jax.stages.Lowered:
-    """`tuned`'s program: what `lower()` lowers with every launch's config settled across the pool."""
-    return tuned(lower, measure=measure).lowered
+         measure: bool = False, collective: bool = True) -> jax.stages.Lowered:
+    """`tuned`'s program: what `lower()` lowers with every launch's config settled across the pool (or
+    locally when `collective=False` for a single-process server)."""
+    return tuned(lower, measure=measure, collective=collective).lowered
 
 
 class Tuned(NamedTuple):
@@ -1060,9 +1061,10 @@ class Tuned(NamedTuple):
     """The program's reach (`reach`), its last lowering's; None where it is lowered as it is, untuned."""
 
 
-def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False) -> Tuned:
+def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
+          collective: bool = True) -> Tuned:
     """An opt-in tuning run's program and what it may launch (`reach`, its last lowering's): what `lower()`
-    lowers with every launch's config settled across the pool. Process 0 takes its stored pick for each
+    lowers with every launch's config settled across the pool (or locally when `collective=False`). Process 0 takes its stored pick for each
     launch the lowering records (`seen`), `measure` measuring and storing one for a launch without where it
     has its device to itself; every process takes exactly process 0's configs (`_settle`), lowering again
     where that changes a traced config; a launch without a pick takes its heuristic. Measuring a step
@@ -1072,14 +1074,14 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False) -> 
     (`dew.telemetry.benchmark.device_time`); anywhere else the program is lowered as it is."""
     if not (generation.triton_runs() or _on_its_tpu()):
         return Tuned(lower(), None)
-    measurer = _measurer(measure) if jax.process_index() == 0 else None
+    measurer = _measurer(measure) if (not collective or jax.process_index() == 0) else None
     with reading(), tuning_evidence.measuring(None if measurer is None else measurer.target):
         tunes = _cache.KERNEL_TUNES.get_global()
         with seen() as found:
             lowered = lower()
         reached = reach(found, lowered)
         # Every process the same reach before any returns or raises: one settles only beside its peers.
-        _settle(reached, measurer=measurer)
+        _settle(reached, measurer=measurer, collective=collective)
         if measure and not reached.observed and reached.foreign:
             raise Untunable(reached.foreign)
         if _cache.KERNEL_TUNES.get_global() != tunes:
@@ -1147,7 +1149,7 @@ def _distinct_key(observed: Observed) -> tuple[str, tokamax.Op, Hashable]:
     return _mesh_kind(observed.placed), _identity(observed.keyed.op), observed.keyed.autotuning_cache_key
 
 
-def _agreed_reach(reached: Reach) -> tuple[str | None, list[list[Observed]]]:
+def _agreed_reach(reached: Reach, *, collective: bool = True) -> tuple[str | None, list[list[Observed]]]:
     """Agree on the launch order and every call a pick must satisfy before any rank settles or leaves.
     Construct the groups inside the agreement so that a failure to name a launch reaches all ranks."""
     calls: dict[tuple[str, tokamax.Op, Hashable], dict[tuple[Placement, str], Observed]] = {}
@@ -1163,7 +1165,7 @@ def _agreed_reach(reached: Reach) -> tuple[str | None, list[list[Observed]]]:
             launches.append([_launch_json(first.keyed), sorted(signatures)])
         return [launches, sorted({kind for kind, _, _ in calls}), list(reached.foreign)]
 
-    _, kinds, _ = _coordination.agreed_same("a tuning run's reach", stated)
+    _, kinds, _ = (_coordination.agreed_same("a tuning run's reach", stated) if collective else stated())
     if len(kinds) > 1:
         raise ValueError(f"a lowering's reached launches were chosen for GPUs of several models: {kinds}")
     return (kinds[0] if kinds else None), [list(group.values()) for group in calls.values()]
@@ -1292,15 +1294,15 @@ def _chosen_for(placed: Placement, target: targets.GpuTarget) -> bool:
     return (placed.assumption is None or not placed.assumption.interpreted) and chosen == target
 
 
-def _settle(reached: Reach, *, measurer: Measurer | None) -> int:
+def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = True) -> int:
     """Install rank zero's choices for the agreed launches and count those with a pickless call.
     Every call must accept the chosen config at its own placement. A change on any rank relowers all."""
-    kind, calls = _agreed_reach(reached)
+    kind, calls = _agreed_reach(reached, collective=collective)
     if kind is None:
         return 0
 
     def decided() -> list[JSON] | None:
-        if jax.process_index() != 0:
+        if collective and jax.process_index() != 0:
             return None
         decisions: list[JSON] = [None] * len(calls)
         timed = {}
@@ -1337,8 +1339,12 @@ def _settle(reached: Reach, *, measurer: Measurer | None) -> int:
         return decisions
 
     # All ranks already agreed on the ordered launch identities. Only the chosen timings cross the wire.
-    _, votes = _coordination.agreed_values("settling kernel configs", decided, lambda choices: choices)
-    settled = _records.listed(votes[0], "decisions", what="one decision per launch",
+    if collective:
+        _, votes = _coordination.agreed_values("settling kernel configs", decided, lambda choices: choices)
+        chosen_decisions = votes[0]
+    else:
+        chosen_decisions = decided()
+    settled = _records.listed(chosen_decisions, "decisions", what="one decision per launch",
                               read=lambda choice, _: None if choice is None else _timings(choice))
 
     def launched() -> list[list[Hashable | None]]:
@@ -1353,6 +1359,7 @@ def _settle(reached: Reach, *, measurer: Measurer | None) -> int:
         else:
             picks[key] = fastest
     installed = launched()
-    if any(_coordination.from_every_process(installed != traced)):
+    if (any(_coordination.from_every_process(installed != traced))
+            if collective else (installed != traced)):
         _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
     return sum(any(config is None for config in group) for group in installed)

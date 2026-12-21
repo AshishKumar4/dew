@@ -426,27 +426,19 @@ measured them: what a settlement chooses its picks from (`_timings_of`); kept ap
 read (`_PICKS`), which a settlement replaces with the one its calls take."""
 _LOADED: set[str] = set()
 _LOADING = threading.Lock()
-_READING = contextvars.ContextVar("dew_reading_picks", default=False)
-"""Whether launches traced here read stored picks: within an opt-in tuning run alone (`reading`)."""
 
 
 def reads_picks() -> bool:
     """Whether launches traced here read stored picks (`reading`): an opt-in tuning run's, whose picks a
     priced choice leaves to them (`attention_decode.plan`)."""
-    return _READING.get()
-
-
-def price_settings() -> tuple[contextvars.ContextVar, ...]:
-    """The tuner's state a price states by its value (`options.price_settings`): whether launches read stored
-    picks (`reading`), which a priced choice leaves to them."""
-    return (_READING,)
+    return bool(_cache.TUNING_READS.value)
 
 
 @contextlib.contextmanager
 def reading() -> Iterator[None]:
     """Launches traced within take the picks stored for their keys, as an opt-in tuning run's do (`tune`,
     `settled`); outside, the tuner is off and each takes its derived config (kernel-templates.md §7)."""
-    with _records.scoped(_READING, value=True), _cache.TUNING_READS(1):
+    with _cache.TUNING_READS(True):
         yield
 
 

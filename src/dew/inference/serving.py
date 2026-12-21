@@ -862,13 +862,17 @@ class Server:
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
             # Its paged pool in host memory where the served model keeps it there (`KVCache.offloaded`).
+            from dew.nn.kernels import generation as kernel_generation, tuning_run
+
             offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
+            self._tuned_picks = kernel_generation.triton_runs() or tuning_run._on_its_tpu()
             formats, chosen = resident_formats(
                 model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
                 state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
-                stopping, grammar, progress, self.sampling.head)
-            self._step, self._admitting = map(dispatched, decode_programs(formats, self._admitted,
-                                                                          compiler_options()))
+                stopping, grammar, progress, self.sampling.head, pooled=self.pooled)
+            step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options())
+            self._step = dispatched(step_prog, read_picks=self._tuned_picks)
+            self._admitting = dispatched(admitting_prog, read_picks=self._tuned_picks)
             if chosen is not None:
                 # The compile that chose the layout is the decoding step: compiling it again at the
                 # formats would repeat the server's largest compile (`resident_formats`).
@@ -1016,7 +1020,8 @@ class Server:
         (`Dense.counted`), over the state's formats as the server's own steps: made at the first step a row's
         request gives one, and kept, one program of every count."""
         step, admitting = decode_programs(self._formats, self._admitted, compiler_options())
-        return dispatched(step), dispatched(admitting)
+        return (dispatched(step, read_picks=self._tuned_picks),
+                dispatched(admitting, read_picks=self._tuned_picks))
 
     def _move_programs(self, formats) -> None:
         """The programs that move row states between the cache and their store (`state_programs`) and the

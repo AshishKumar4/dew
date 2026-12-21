@@ -104,6 +104,8 @@ from dew.nn.protocols import (
     CountedImages,
     CountedLogits,
     CountedLogitsTraining,
+    CountedSelectedLogits,
+    CountedSelectedLogitsTraining,
     CountedMatrixUsage,
     CountedMultimodal,
     CountedParameters,
@@ -1085,8 +1087,9 @@ def _logits_adapter(base: type[nn.Module]) -> type[nn.Module]:
             original = unadapted(self)
             if not isinstance(original, CountedLogits):
                 raise MissingFlopsCount(f"{type(original).__name__} has no declared vocabulary-head work")
-            if self._adapter_forward(lengths, logits=True) > 0:
-                # Adapted head matrices lack an `OutputTable`, so selected-scoring calls full `model_logits`.
+            if self._adapter_forward(lengths, logits=True) > 0 or not isinstance(
+                    original, CountedSelectedLogits):
+                # Adapted or full-only head matrices lack an `OutputTable`, so selected-scoring calls full logits.
                 return self.logits_flops(lengths)
             return original.selected_logits_flops(lengths, columns)
 
@@ -1095,7 +1098,8 @@ def _logits_adapter(base: type[nn.Module]) -> type[nn.Module]:
             original = unadapted(self)
             if not isinstance(original, CountedLogits):
                 raise MissingFlopsCount(f"{type(original).__name__} has no declared vocabulary-head work")
-            if self._adapter_forward(lengths, logits=True) > 0:
+            if self._adapter_forward(lengths, logits=True) > 0 or not isinstance(
+                    original, CountedSelectedLogits):
                 return self.logits_training_flops(lengths)
             head = original.selected_logits_flops(lengths, columns)
             return frozen_training_flops(head, head)
@@ -1159,7 +1163,8 @@ def _counted_adapter(model: nn.Module, branch: _Branch) -> type[nn.Module]:
     if isinstance(model, Counted):
         return CountedAdapter
     return _refusing_counts(model, base, CountedParameters, CountedTraining, CountedLogitsTraining,
-                            CountedPredictions, CountedPredictionParameters, CountedPredictionTraining)
+                            CountedSelectedLogitsTraining, CountedPredictions, CountedPredictionParameters,
+                            CountedPredictionTraining)
 
 
 def _fp8_packed(model: nn.Module, variables: Variables) -> dict:

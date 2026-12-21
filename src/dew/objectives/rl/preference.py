@@ -34,7 +34,7 @@ from dew.data.preferences import (
 )
 from dew.inputs import Field, InputSpec
 from dew.layout import Coordinates, Forks, coordinates, scored_targets, window_predecessors
-from dew.nn.flops import counted_flops
+from dew.nn.flops import document_fork_lengths, forked_flops
 from dew.nn.inspection import watched_positions
 from dew.nn.scatter import slice_sequence
 from dew.nn.sharding import whole_along
@@ -230,6 +230,7 @@ class DPOObjective(TokenScorer):
         documents = np.asarray(batch[DOCUMENTS_KEY], np.int32) if DOCUMENTS_KEY in batch else None
         if self.halved and documents is not None:
             documents = documents.reshape(ids.shape)
+        parents = None
         predecessors = None
         if documents is not None and PARENTS_KEY in batch:
             parents = np.asarray(batch[PARENTS_KEY], np.int32)
@@ -237,17 +238,22 @@ class DPOObjective(TokenScorer):
                 parents = parents.reshape(ids.shape[0], parents.shape[-1])
             predecessors = window_predecessors(
                 documents, finals, Forks(parents, depth=1, held=self.pairs), xp=np)
-        return ids, real, documents, finals, predecessors
+        return ids, real, documents, finals, parents, predecessors
+
+    def _document_geometry(self, batch: Batch) -> tuple[np.ndarray, np.ndarray]:
+        """Real input tokens per preference document and each document's visible ancestor-chain length."""
+        _, real, documents, finals, parents, _ = self._window_host_geometry(batch)
+        return document_fork_lengths(
+            real[:, :-finals], None if documents is None else documents[:, :-finals], parents)
 
     def real_lengths(self, batch: Batch) -> np.ndarray:
         """Real input tokens per preference document before the finals tail (row 17758)."""
-        _, real, documents, finals, _ = self._window_host_geometry(batch)
-        return self._row_lengths(real[:, :-finals], None if documents is None else documents[:, :-finals])
+        return self._document_geometry(batch)[0]
 
     def _prediction_lengths(self, batch: Batch, depth: int = 0) -> np.ndarray:
         """Scored completion targets per preference row (row 17758)."""
         del depth
-        ids, real, documents, _, predecessors = self._window_host_geometry(batch)
+        ids, real, documents, _, _, predecessors = self._window_host_geometry(batch)
         scored = scored_targets(np, ids, self.pad_id, real, documents, 0, predecessors=predecessors)
         mask = np.asarray(batch[MASK_KEY])
         if self.halved:
@@ -256,18 +262,22 @@ class DPOObjective(TokenScorer):
         return per_window.reshape(-1, 2).sum(axis=-1) if self.halved else per_window
 
     def model_flops(self, model, batch: Batch) -> float:
-        """Forward FLOPs of policy plus frozen reference over preference windows (row 17758)."""
+        """Forward FLOPs of policy plus frozen reference over preference windows (row 17758): full head
+        contracts every live input state before `_halves` masking, and shared prompts carry fork visibility."""
         model = self._counted_trunk(model)
-        lengths, targets = self.real_lengths(batch), self._prediction_lengths(batch)
-        single = counted_flops(model, lengths) + self._head_forward_flops(model, targets)
+        lengths, ancestors = self._document_geometry(batch)
+        single = forked_flops(model, lengths, ancestors, training=False) + self._head_forward_flops(
+            model, lengths)
         return 2.0 * single
 
     def training_flops(self, model, batch: Batch) -> float:
         """Training FLOPs of policy plus 1x forward of frozen reference over windows (row 17758)."""
         model = self._counted_trunk(model)
-        lengths, targets = self.real_lengths(batch), self._prediction_lengths(batch)
-        policy = self._trunk_training_flops(model, lengths) + self._head_training_flops(model, targets)
-        reference = counted_flops(model, lengths) + self._head_forward_flops(model, targets)
+        lengths, ancestors = self._document_geometry(batch)
+        policy = forked_flops(model, lengths, ancestors, training=True) + self._head_training_flops(
+            model, lengths)
+        reference = forked_flops(model, lengths, ancestors, training=False) + self._head_forward_flops(
+            model, lengths)
         return policy + reference
 
     def loss(self, variables, batch, step):

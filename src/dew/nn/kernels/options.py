@@ -817,7 +817,6 @@ class _Shapes:
 
     abstract: Hashable
     collected: bool = False
-    tuned: bool = False
 
 
 class _Accepted(NamedTuple):
@@ -1173,22 +1172,20 @@ class OuterProgram:
         key, dynamic, named = self.key_of(args, kwargs)
         return self._resolved(key, args, kwargs, snapshot), dynamic, named
 
-    def _resolved(self, key: Hashable, args: tuple, kwargs: dict, snapshot: tuple, *,
-                  tune: bool = False) -> jax.stages.Compiled:
+    def _resolved(self, key: Hashable, args: tuple, kwargs: dict, snapshot: tuple) -> jax.stages.Compiled:
         """The executable a call runs. On a dispatch miss join its shape's compilation, whichever
         caller reserved it first. The executable and its dispatch aliases share one lifetime."""
-        lookup = (key, True) if tune else key
-        kept = _holding(self._kept.get(lookup, ()), snapshot)
+        kept = _holding(self._kept.get(key, ()), snapshot)
         if kept is None:
             abstract = self.abstract_of(args, kwargs)
-            shapes = _Shapes(abstract, tuned=tune)
-            kept = (_holding(self._kept.get(_Shapes(abstract, collected=True, tuned=tune), ()), snapshot)
+            shapes = _Shapes(abstract)
+            kept = (_holding(self._kept.get(_Shapes(abstract, collected=True), ()), snapshot)
                     or _holding(self._kept.get(shapes, ()), snapshot)
-                    or self._kept_for(shapes, args, kwargs, snapshot, tune=tune))
+                    or self._kept_for(shapes, args, kwargs, snapshot))
             with self._compiling:
                 if kept in self._kept.get(kept.reserved[0], ()):
                     self._compiles.move_to_end(kept.reserved)
-                    self._kept_under(lookup, kept)
+                    self._kept_under(key, kept)
                     self._bounded()
         _facts.replay(kept.reads)
         return kept.executable
@@ -1240,13 +1237,6 @@ class OuterProgram:
         `running` blocks it runs in (`ran`)."""
         return self.resolved(*args, **kwargs)[0]
 
-    def tuned_executable(self, *args, **kwargs) -> jax.stages.Compiled:
-        """`executable` settled through `tuning_run.tune` so its compiled executable reuses the settled
-        tuned lowering directly rather than re-lowering outside `tuning.reading()` (row 18968)."""
-        snapshot = refusals._snapshot()
-        key, _, _ = self.key_of(args, kwargs)
-        return self._resolved(key, args, kwargs, snapshot, tune=True)
-
     def invoked(self, executable: jax.stages.Compiled, args: tuple, kwargs: dict, /, *dynamic, **named):
         """Call `executable`, fetched for these arguments (`executable`), on `dynamic` and `named` inside
         every enclosing `running` block's contexts, entered here as a call through the program enters them;
@@ -1275,8 +1265,7 @@ class OuterProgram:
                     self._compiles.pop(key)
                     self._let_go(key)
 
-    def _kept_for(self, key: Hashable, args: tuple, kwargs: dict, snapshot: tuple, *,
-                  tune: bool = False) -> _Kept:
+    def _kept_for(self, key: Hashable, args: tuple, kwargs: dict, snapshot: tuple) -> _Kept:
         """What a call of `key` under `snapshot` runs, compiled where nothing is (`compiled`), by the caller
         owning its reservation (`_reserved`, of the key and the refusals)."""
         while True:
@@ -1284,7 +1273,7 @@ class OuterProgram:
             pending, owner = self._reserved(reserved)
             if owner:
                 try:
-                    executable, digest, settled = self._compiled_digested(args, kwargs, tune=tune)
+                    executable, digest, settled = self._compiled_digested(args, kwargs)
                 except BaseException as error:
                     self._released(reserved, pending, error)
                     raise
@@ -1444,15 +1433,15 @@ class OuterProgram:
         _facts.replay(accepted.reads)
         return executable
 
-    def tuned_compiled(self, *args, **kwargs) -> jax.stages.Compiled:
+    def tuned_compiled(self, *args, collective: bool = True, **kwargs) -> jax.stages.Compiled:
         """`compiled` settled through `tuning_run.tune`, compiling the settled tuned lowering directly
         without discarding it or re-lowering outside `tuning.reading()` (row 18968)."""
-        executable, _, accepted = self._compiled_digested(args, kwargs, tune=True)
+        executable, _, accepted = self._compiled_digested(args, kwargs, tune=True, collective=collective)
         _facts.replay(accepted.reads)
         return executable
 
     def _compiled_digested(self, args: tuple, kwargs: dict, joined: _Trace | None = None, *,
-                           tune: bool = False
+                           tune: bool = False, collective: bool = True
                            ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`compiled`, the digest its collection holds it by within `collecting` (None elsewhere, and for a
         program none can state), its kept program's jit, the launches refused as it traced
@@ -1461,12 +1450,13 @@ class OuterProgram:
         (`telemetry.compiles.spanning`), the backend its executable targets stated on the span once it is
         compiled, which `dew.training.compiler.HostStartup` reads by backend."""
         with spanning(self.called) as span:
-            executable, digest, settled = self._compiled_spanned(span, args, kwargs, joined, tune=tune)
+            executable, digest, settled = self._compiled_spanned(
+                span, args, kwargs, joined, tune=tune, collective=collective)
             span.executable = executable
         return executable, digest, settled
 
     def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None, *,
-                          tune: bool = False
+                          tune: bool = False, collective: bool = True
                           ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
         from dew.nn.kernels.templates import compiling
@@ -1489,7 +1479,7 @@ class OuterProgram:
                 settled_lower.append(built)
                 return built[0]
 
-            lowered = tuning_run.tune(lower_tuned)
+            lowered = tuning_run.tune(lower_tuned, collective=collective)
             _, refused, reads = settled_lower[-1]
         elif (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
               and _holds(begun.reads, refusals._snapshot())):
@@ -1628,11 +1618,8 @@ class OuterProgram:
                 self.execution_context(), jax.sharding.get_mesh()), dynamic, named
 
     def execution_context(self) -> tuple:
-        """JAX keys its effort levels on a jit, but leaves them out of its trace context, alongside whether
-        this trace reads stored tuning picks (`tuning.reads_picks`, row 18968)."""
-        from dew.nn.kernels import tuning
-
-        return jax_config.trace_context(), compiler_policy(self.options), tuning.reads_picks()
+        """JAX keys its effort levels on a jit, but leaves them out of its trace context."""
+        return jax_config.trace_context(), compiler_policy(self.options)
 
 
 def _given_tuple(given) -> tuple:
@@ -1755,12 +1742,11 @@ def kernel_context() -> PriceContext | None:
     and for a compile-only one of its kind, where a parent on its own GPUs named every kernel its workers
     lowered on their compile-only ones apart from theirs, and lowered each again."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import compiling
 
     # Certifying a launch's reverse (`refusals._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(refusals._PULLED, value=False),
-          _records.scoped(tuning._READING, value=False), _cache.TUNING_READS(0),
+          _cache.TUNING_READS(False),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _cache.KERNEL_WEIGHED(None), _cache.KERNEL_BARE(None), _cache.KERNEL_BOUND(None),
@@ -1787,16 +1773,14 @@ def price_context(*, _trace: TraceContext | None = None, provenance: bool = True
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:
     """The context variables a price states by their values (its `selector`): whether a program lowers as
-    rewritten, its compile's options, whether a program's pass traces, whether its launches read stored
-    picks (`tuning.price_settings`: a tuned server's calls, whose every kernel was named by no price and kept
-    by no lowering store or worker, row 17283), and certification's (`refusals.price_settings`). Any other set
-    where a price is read is one it leaves out (`_cache.outside_pricing`), or it states no price there
-    (`price_context`'s None)."""
+    rewritten, its compile's options, whether a program's pass traces, and certification's
+    (`refusals.price_settings`); whether launches read stored picks (`_cache.TUNING_READS`) is serialized
+    from `traced` alongside them in `_price_context_from`. Any other set where a price is read is one it
+    leaves out (`_cache.outside_pricing`), or it states no price there (`price_context`'s None)."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import compiling
 
-    return (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *tuning.price_settings(),
+    return (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING,
             *refusals.price_settings(), *compiling.price_settings())
 
 
@@ -1814,7 +1798,12 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
     try:
         priced = functools.partial(_price_state, provenance=provenance)
         states = price_states(traced, names, provenance=provenance)
-        selector = tuple((setting.name, priced(active.get(setting))) for setting in settings)
+        reading_picks = bool(traced[_cache.STATE_INDEX[_cache.TUNING_READS]])
+        selector = (
+            *((setting.name, priced(active.get(setting))) for setting in settings[:3]),
+            ("dew_reading_picks", True if reading_picks else None),
+            *((setting.name, priced(active.get(setting))) for setting in settings[3:]),
+        )
         return PriceContext(states, _price_mesh(mesh, provenance), tuple(map(priced, placement)),
                             tuple(map(priced, axes)), assumed, selector, environ, deterministic)
     except Unestablished as refused:

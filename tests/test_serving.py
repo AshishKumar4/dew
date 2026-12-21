@@ -1169,41 +1169,77 @@ def _check_b200_serving_preserves_split_pick() -> None:
         expected_tile = op.streaming(bound, op.completed(bound, pick), target)
         assert expected_tile != walk.config
 
-        # With a stored pick for the live split only (no 1-slice pick), both `resident_formats` and
-        # `decode_program.tuned_executable` preserve it; untuned `decode_program.executable` does not alias.
-        from dew import _cache
+        _check_b200_serving_tuned_and_local_dispatch(
+            model, variables, small_server, shapes, shardings, arguments,
+            base_formats, walk, op, keyed, pick, expected_tile, target,
+            planned_calls, spy_planned)
 
-        prev_tunes = _cache.KERNEL_TUNES.get_global()
-        try:
-            with pytest.MonkeyPatch.context() as mp:
-                mp.setattr(tuning_run, "_on_its_tpu", lambda: True)
-                mp.setitem(op.get_autotuning_cache(target.device_kind), keyed.autotuning_cache_key,
-                           tuning.Timings({pick: _timed(1.0)}))
-                _cache.KERNEL_TUNES.set_global(prev_tunes + 1)
-                mp.setattr(attention_decode, "planned", spy_planned)
-                planned_calls.clear()
-                formats, _ = serving_kernel.resident_formats(
-                    model, variables, small_server.pad_id, small_server.rows.placement, 1, shapes, shardings,
-                    None, small_server.transforms, small_server.stopping, small_server.grammar,
-                    small_server.progress, small_server.sampling.head)
-                assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
-                                             for r, p in planned_calls), planned_calls
-                decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options())
-                planned_calls.clear()
-                untuned_exe = serving_kernel.settled_executable(decode_program.executable, arguments)
-                assert planned_calls and all((not r) and p.config == walk.config
-                                             for r, p in planned_calls), planned_calls
-                tuned_cached = serving_kernel.settled_executable(decode_program.tuned_executable, arguments)
-                assert tuned_cached is not untuned_exe
-                decode_program.released()
-                _cache.KERNEL_TUNES.set_global(prev_tunes + 2)
-                planned_calls.clear()
-                serving_kernel.settled_executable(decode_program.tuned_executable, arguments)
-                assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
-                                             for r, p in planned_calls), planned_calls
-                assert formats == base_formats or formats is not None
-        finally:
-            _cache.KERNEL_TUNES.set_global(prev_tunes)
+
+def _check_b200_serving_tuned_and_local_dispatch(
+    model, variables, small_server, shapes, shardings, arguments,
+    base_formats, walk, op, keyed, pick, expected_tile, target,
+    planned_calls, spy_planned,
+) -> None:
+    """Verify `TUNING_READS` appends after `NAMED_DECISIONS`, preserves `PriceContext`
+    selector, and runs local-mesh `resident_formats(..., pooled=False)` and `dispatched(..., read_picks=True)`
+    with zero pool-wide collectives while honoring split-specific decode picks."""
+    from test_tuning_store import _timed
+
+    from dew import _cache, _coordination
+    from dew.inference import serving_kernel
+    from dew.nn.kernels import options as options_mod, tuning, tuning_run
+    from dew.nn.kernels.options import compiler_options
+    from dew.nn.kernels.templates import attention_decode
+
+    assert not hasattr(tuning, "_READING")
+    assert _cache.STATE_INDEX[_cache.TUNING_READS] > _cache.STATE_INDEX[_cache.NAMED_DECISIONS]
+    untuned_ctx = options_mod.price_context()
+    assert untuned_ctx is not None and ("dew_reading_picks", None) in untuned_ctx.selector
+    with tuning.reading():
+        tuned_ctx = options_mod.price_context()
+    assert tuned_ctx is not None and ("dew_reading_picks", True) in tuned_ctx.selector
+
+    def forbid_collective(*_args, **_kwargs):
+        raise AssertionError("local-mesh server or dispatched cache miss must not enter pool collective")
+
+    prev_tunes = _cache.KERNEL_TUNES.get_global()
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(tuning_run, "_on_its_tpu", lambda: True)
+            mp.setattr(_coordination, "agreed_same", forbid_collective)
+            mp.setattr(_coordination, "agreed_values", forbid_collective)
+            mp.setattr(_coordination, "from_every_process", forbid_collective)
+            mp.setitem(op.get_autotuning_cache(target.device_kind), keyed.autotuning_cache_key,
+                       tuning.Timings({pick: _timed(1.0)}))
+            _cache.KERNEL_TUNES.set_global(prev_tunes + 1)
+            mp.setattr(attention_decode, "planned", spy_planned)
+            planned_calls.clear()
+            formats, _ = serving_kernel.resident_formats(
+                model, variables, small_server.pad_id, small_server.rows.placement, 1, shapes, shardings,
+                None, small_server.transforms, small_server.stopping, small_server.grammar,
+                small_server.progress, small_server.sampling.head, pooled=False)
+            assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
+                                         for r, p in planned_calls), planned_calls
+            decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options())
+            planned_calls.clear()
+            untuned_exe = serving_kernel.settled_executable(decode_program.executable, arguments)
+            assert planned_calls and all((not r) and p.config == walk.config
+                                         for r, p in planned_calls), planned_calls
+            with tuning.reading():
+                tuned_cached = serving_kernel.settled_executable(decode_program.executable, arguments)
+            assert tuned_cached is not untuned_exe
+            decode_program.released()
+            _cache.KERNEL_TUNES.set_global(prev_tunes + 2)
+            planned_calls.clear()
+            disp = serving_kernel.dispatched(decode_program, read_picks=True)
+            mp.setattr(decode_program, "invoked", lambda exe, *_a, **_kw: exe)
+            disp_exe = disp(*arguments)
+            assert disp_exe is not untuned_exe[0]
+            assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
+                                         for r, p in planned_calls), planned_calls
+            assert formats == base_formats or formats is not None
+    finally:
+        _cache.KERNEL_TUNES.set_global(prev_tunes)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
