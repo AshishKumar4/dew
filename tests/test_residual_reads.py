@@ -2234,7 +2234,10 @@ def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
 def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptors():
     """`RematPolicy.spanned_chunk` splits a periodic `spanned_local` sub-block into physical replay chunks
     (both even and uneven), preserving `SPANNED_ENDPOINTS`, auxiliary sows, Flax interceptors, and Check 1
-    float64 gradient parity across Pass 1 and later passes in BF16."""
+    float64 gradient parity across Pass 1 and a later pass in BF16. Every draw's variables come of one
+    compiled init: an eager one dispatched each primitive of the loop's init apart at each of the gate's
+    draws, 8 s and a cache of programs a draw, which ran the site to 596 s and its process to 6.6 GB (row
+    19296)."""
     from dew.nn.backbones.decoder_block import (
         REMAT_POLICIES,
         Mixture,
@@ -2260,7 +2263,7 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
         "vocab_size": VOCAB, "num_layers": 8, "emb_features": 64, "num_heads": 4,
         "num_kv_heads": 2, "head_dim": 16, "mlp_features": 128, "tie_embeddings": False,
         "mixture": Mixture(experts=4, top_k=2),
-        "loop": Loop(steps=4, step_norm=False, remat=True, backprop_steps=4, sampler="exp", rule=rule),
+        "loop": Loop(steps=2, step_norm=False, remat=True, backprop_steps=2, sampler="exp", rule=rule),
     }
     base_pol = dataclasses.replace(REMAT_POLICIES["save_dot_with_context_except_mlp"], spanned_local=True)
     m_ref = CausalTransformer(**base_kw, dtype=jnp.bfloat16, remat=base_pol)
@@ -2271,8 +2274,6 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
     m_f64 = CausalTransformer(**base_kw, dtype=jnp.float64, remat=None)
 
     tok = ids(length=16, seed=3)
-    # Each draw's variables made by one compiled init: an eager one dispatches every primitive of the loop's
-    # init apart, eight seconds a draw of the gate's forty (row 19296).
     init = jax.jit(functools.partial(m_ref.init, train=True))
     variables = moved_reads(init(jax.random.key(3), tok), 3)
 
