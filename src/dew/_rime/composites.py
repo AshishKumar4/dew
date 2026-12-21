@@ -120,7 +120,10 @@ def _take_optional(
 def _f32_order_keys(values: jax.Array) -> jax.Array:
     """IEEE-754 order-preserving int32 keys: NaN > +inf > finite > -inf, -0.0 == +0.0."""
     sf = values.astype(jnp.float32)
-    norm = jnp.where(sf == jnp.float32(0.0), jnp.float32(0.0), jnp.where(jnp.isnan(sf), jnp.float32(jnp.nan), sf))
+    norm = jnp.where(
+        sf == jnp.float32(0.0), jnp.float32(0.0),
+        jnp.where(jnp.isnan(sf), jnp.float32(jnp.nan), sf),
+    )
     bits = lax.bitcast_convert_type(norm, jnp.int32)
     return bits ^ (lax.shift_right_arithmetic(bits, jnp.int32(31)) & jnp.int32(0x7FFFFFFF))
 
@@ -148,8 +151,13 @@ def _strided_partial_sum(values: jax.Array, groups: int, weight_period: int = 1)
     return jnp.sum(padded.reshape(padded.shape[0] // groups, groups, cols), axis=0)
 
 
+def _logistic_f32(x: jax.Array) -> jax.Array:
+    """Logistic sigmoid in float32 without `jax.nn.sigmoid`."""
+    return jnp.reciprocal(jnp.float32(1.0) + jnp.exp(-x))
+
+
 def _silu_f32(x: jax.Array) -> jax.Array:
-    return x * jax.nn.sigmoid(x)
+    return x * _logistic_f32(x)
 
 
 def _gelu_tanh_f32(x: jax.Array) -> jax.Array:
@@ -202,7 +210,10 @@ def _apply_gemm_epilogue_f32(acc: jax.Array, epilogue: str, bias: jax.Array | No
         elif epilogue in ("relu_sq", "relusq"):
             r = jnp.maximum(y, jnp.float32(0.0))
             y = r * r
-        elif epilogue in ("bias", "bias_residual", "bias_residual_add", "residual", "residual_add", "plain", "none"):
+        elif epilogue in (
+            "bias", "bias_residual", "bias_residual_add",
+            "residual", "residual_add", "plain", "none",
+        ):
             pass
         else:
             raise ValueError(f"Unsupported GEMM epilogue: {epilogue!r}")
@@ -267,11 +278,11 @@ def _norm_bias_f32(b: jax.Array, rows: int, weight_period: int) -> jax.Array:
 
 
 def _apply_gate_f32(g: jax.Array, activation: str) -> jax.Array:
-    return jax.nn.sigmoid(g) if activation == "sigmoid" else _silu_f32(g)
+    return _logistic_f32(g) if activation == "sigmoid" else _silu_f32(g)
 
 
 def _gate_act_and_slope_f32(g: jax.Array, activation: str) -> tuple[jax.Array, jax.Array]:
-    sig = jax.nn.sigmoid(g)
+    sig = _logistic_f32(g)
     if activation == "sigmoid":
         return sig, sig * (jnp.float32(1.0) - sig)
     return g * sig, sig * (jnp.float32(1.0) + g * (jnp.float32(1.0) - sig))
@@ -311,7 +322,8 @@ def _row_norm_fwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
     stream_out: jax.Array | None = None
     if has_stream and branch is not None:
         if has_inject and inject is not None:
-            br = branch[jnp.arange(rows, dtype=jnp.int32) // inject_group_size] if inject_group_size > 1 else branch
+            br = (branch[jnp.arange(rows, dtype=jnp.int32) // inject_group_size]
+                  if inject_group_size > 1 else branch)
             xf = xf + br.astype(jnp.float32) * inject.astype(jnp.float32)[:, None]
         else:
             xf = xf + branch.astype(jnp.float32)
@@ -344,31 +356,34 @@ def _row_norm_fwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
     bf = _norm_bias_f32(b, rows, weight_period) if b is not None else None
 
     if weight_first and wf is not None and not after_cast and not gate_rounded:
-        val = (normed * wf) * mult[:, None]
+        out_f32 = (normed * wf) * mult[:, None]
     else:
-        val = normed * mult[:, None]
+        out_f32 = normed * mult[:, None]
         if after_cast or gate_rounded:
-            val = val.astype(io_dtype).astype(jnp.float32)
+            out_f32 = out_f32.astype(io_dtype).astype(jnp.float32)
         if wf is not None:
-            val = val * wf
+            out_f32 = out_f32 * wf
     if bf is not None:
-        val = val + bf
+        out_f32 = out_f32 + bf
 
     if has_gate and gate is not None and not gate_first:
         ga = _apply_gate_f32(gate.astype(jnp.float32), gate_activation)
         if gate_rounded:
-            val = val.astype(io_dtype).astype(jnp.float32) * ga.astype(io_dtype).astype(jnp.float32)
+            out_f32 = (out_f32.astype(io_dtype).astype(jnp.float32)
+                       * ga.astype(io_dtype).astype(jnp.float32))
         else:
-            val = val * ga
+            out_f32 = out_f32 * ga
 
     rets: list[jax.Array] = []
     if epilogue in ("fp8_e4m3", "row_quantize_fp8_e4m3"):
-        peak = jnp.max(jnp.abs(val), axis=-1)
+        peak = jnp.max(jnp.abs(out_f32), axis=-1)
         scale = jnp.maximum(peak / jnp.float32(448.0), jnp.float32(1e-12))
-        y = jnp.clip(val / scale[:, None], jnp.float32(-448.0), jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
+        y = jnp.clip(
+            out_f32 / scale[:, None], jnp.float32(-448.0), jnp.float32(448.0),
+        ).astype(jnp.float8_e4m3fn)
         rets.append(y)
     else:
-        rets.append(val.astype(io_dtype))
+        rets.append(out_f32.astype(io_dtype))
         scale = None
 
     if stream_out is not None:
@@ -421,7 +436,8 @@ def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
     mean = stat0 if is_ln else jnp.zeros((rows,), dtype=jnp.float32)
     inv = lax.rsqrt(msq)
     mult = inv.astype(io_dtype).astype(jnp.float32) if inverse_rounded else inv
-    wf = _norm_weight_f32(w, rows, weight_period, weight_offset, io_dtype) if w is not None else jnp.ones((1, cols), dtype=jnp.float32)
+    wf = (_norm_weight_f32(w, rows, weight_period, weight_offset, io_dtype)
+          if w is not None else jnp.ones((1, cols), dtype=jnp.float32))
 
     gate_first = gate_form in ("gate_first", "gate_first_rounded")
     gate_rounded = gate_form in ("gate_after_rounded", "gate_first_rounded")
@@ -458,7 +474,8 @@ def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
     dot_u_c = jnp.sum(u * centered, axis=-1, keepdims=True)
     if is_ln:
         sum_u = jnp.sum(u, axis=-1, keepdims=True)
-        deff = (u - sum_u * inv_cols) * mult[:, None] - centered * (dot_u_c * inv_cols * (inv * inv * mult)[:, None])
+        deff = ((u - sum_u * inv_cols) * mult[:, None]
+                - centered * (dot_u_c * inv_cols * (inv * inv * mult)[:, None]))
     else:
         deff = u * mult[:, None] - centered * (dot_u_c * inv_cols * (inv * inv * mult)[:, None])
 
@@ -475,7 +492,8 @@ def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
     if dgate_out is not None:
         rets.append(dgate_out)
     if has_inject and branch is not None:
-        br = branch[jnp.arange(rows, dtype=jnp.int32) // inject_group_size] if inject_group_size > 1 else branch
+        br = (branch[jnp.arange(rows, dtype=jnp.int32) // inject_group_size]
+              if inject_group_size > 1 else branch)
         rets.append(jnp.sum(dx_f * br.astype(jnp.float32), axis=-1))
 
     groups = _norm_bwd_groups(rows, weight_period)
@@ -522,9 +540,12 @@ def _swiglu_decomp(*operands: jax.Array, layout: str, backward: bool, accurate: 
     dy = operands[1 if packed else 2].astype(jnp.float32)
     gf, uf = g.astype(jnp.float32), u.astype(jnp.float32)
     act, slope = _gate_act_and_slope_f32(gf, "silu")
-    dg = jnp.where(jnp.abs(uf) > jnp.abs(slope), (dy * slope) * uf, (dy * uf) * slope) if accurate else (dy * uf) * slope
+    dg = (jnp.where(jnp.abs(uf) > jnp.abs(slope), (dy * slope) * uf, (dy * uf) * slope)
+          if accurate else (dy * uf) * slope)
     du = dy * act
-    return jnp.concatenate([dg.astype(io_dtype), du.astype(io_dtype)], axis=-1) if packed else (dg.astype(io_dtype), du.astype(io_dtype))
+    if packed:
+        return jnp.concatenate([dg.astype(io_dtype), du.astype(io_dtype)], axis=-1)
+    return dg.astype(io_dtype), du.astype(io_dtype)
 
 
 def swiglu(*operands: jax.Array, layout: str = "apart", backward: bool = False,
@@ -552,15 +573,15 @@ def _mhc_collapsed_norm_decomp(*operands: jax.Array, streams: int, backward: boo
         rf = read_io.astype(jnp.float32)
         msq = jnp.mean(rf * rf, axis=-1) + jnp.float32(eps)
         inv = lax.rsqrt(msq)
-        val = rf * inv[:, None]
+        normed_out = rf * inv[:, None]
         if after_cast:
-            val = val.astype(io_dtype).astype(jnp.float32)
+            normed_out = normed_out.astype(io_dtype).astype(jnp.float32)
         if w is not None:
             wf = w.astype(jnp.float32)
             if weight_offset:
                 wf = (wf + jnp.float32(1.0)).astype(io_dtype).astype(jnp.float32)
-            val = val * wf[None, :]
-        return val.astype(io_dtype), read_io, msq
+            normed_out = normed_out * wf[None, :]
+        return normed_out.astype(io_dtype), read_io, msq
 
     dy, msq = operands[2], operands[3]
     (w, dread_in), _ = _take_optional(operands, 4, has_weight, has_read_cotangent)
@@ -591,15 +612,19 @@ def _mhc_collapsed_norm_decomp(*operands: jax.Array, streams: int, backward: boo
     return tuple(rets)
 
 
-def mhc_collapsed_norm(*operands: jax.Array, streams: int, backward: bool = False,
+def mhc_collapsed_norm(streams_in: jax.Array, pre: jax.Array, *rest: jax.Array,
+                       streams: int, backward: bool = False,
                        has_weight: bool = True, weight_offset: bool = False,
                        after_cast: bool = False, has_read_cotangent: bool = False,
                        eps: float = 1e-6, accurate: bool = False,
                        uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.mhc_collapsed_norm` (forward or backward)."""
-    return _emit("rime.mhc_collapsed_norm", _mhc_collapsed_norm_decomp, *operands, streams=streams,
-                 backward=backward, has_weight=has_weight, weight_offset=weight_offset, after_cast=after_cast,
-                 has_read_cotangent=has_read_cotangent, eps=float(eps), accurate=accurate, uses_pdl=uses_pdl)
+    return _emit(
+        "rime.mhc_collapsed_norm", _mhc_collapsed_norm_decomp, streams_in, pre, *rest,
+        streams=streams, backward=backward, has_weight=has_weight, weight_offset=weight_offset,
+        after_cast=after_cast, has_read_cotangent=has_read_cotangent, eps=float(eps),
+        accurate=accurate, uses_pdl=uses_pdl,
+    )
 
 
 def _mhc_stream_mix_decomp(*operands: jax.Array, kind: str, streams: int, backward: bool,
@@ -704,14 +729,17 @@ def _mixed_sources_decomp(*operands: jax.Array, kind: str, sources: int, scaled:
     return jnp.einsum("rs,rsd->rd", weights, vf)
 
 
-def mixed_sources(*operands: jax.Array, kind: str = "mixture", sources: int = 4,
-                  scaled: bool = False, has_known: bool = False, has_valid: bool = False,
-                  shifted: bool = False, eps: float = 1e-6, accurate: bool = False,
+def mixed_sources(values: jax.Array, queries: jax.Array, starts: jax.Array, *rest: jax.Array,
+                  kind: str = "mixture", sources: int = 4, scaled: bool = False,
+                  has_known: bool = False, has_valid: bool = False, shifted: bool = False,
+                  eps: float = 1e-6, accurate: bool = False,
                   uses_pdl: bool = False) -> jax.Array:
     """Emit `rime.mixed_sources` (`kind='anchored'|'mixture'`)."""
-    return _emit("rime.mixed_sources", _mixed_sources_decomp, *operands, kind=kind, sources=sources,
-                 scaled=scaled, has_known=has_known, has_valid=has_valid, shifted=shifted,
-                 eps=float(eps), accurate=accurate, uses_pdl=uses_pdl)
+    return _emit(
+        "rime.mixed_sources", _mixed_sources_decomp, values, queries, starts, *rest,
+        kind=kind, sources=sources, scaled=scaled, has_known=has_known, has_valid=has_valid,
+        shifted=shifted, eps=float(eps), accurate=accurate, uses_pdl=uses_pdl,
+    )
 
 
 def _tile_scales_32x4(scales: jax.Array) -> jax.Array:
@@ -727,7 +755,8 @@ def _tile_scales_32x4(scales: jax.Array) -> jax.Array:
 def _e2m1_pack_f32(scaled: jax.Array) -> jax.Array:
     """Nearest-even E2M1 quantization packed 2 nibbles per uint8 (low nibble = even col)."""
     abs_v = jnp.minimum(jnp.abs(scaled), jnp.float32(6.0))
-    sign = ((lax.bitcast_convert_type(scaled, jnp.uint32) >> jnp.uint32(28)) & jnp.uint32(8)).astype(jnp.uint8)
+    sign = ((lax.bitcast_convert_type(scaled, jnp.uint32) >> jnp.uint32(28))
+            & jnp.uint32(8)).astype(jnp.uint8)
     mag = (
         (abs_v > jnp.float32(0.25)).astype(jnp.uint8) + (abs_v >= jnp.float32(0.75)).astype(jnp.uint8)
         + (abs_v > jnp.float32(1.25)).astype(jnp.uint8) + (abs_v >= jnp.float32(1.75)).astype(jnp.uint8)
@@ -757,17 +786,23 @@ def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array
         )
         # Preserve signed -0.0 (0x80) on zero and negative-subnormal blocks via exact power-of-two multiply.
         scaled = jnp.where(is_nan[..., None], blocks, blocks * inv_scale_f[..., None])
-        codes = jnp.clip(scaled, jnp.float32(-448.0), jnp.float32(448.0)).astype(jnp.float8_e4m3fn).reshape(*lead, cols)
+        codes = jnp.clip(
+            scaled, jnp.float32(-448.0), jnp.float32(448.0),
+        ).astype(jnp.float8_e4m3fn).reshape(*lead, cols)
         return codes, (_tile_scales_32x4(e8m0) if tiled_scales else e8m0)
     if format == "nvfp4":
         assert tensor_scale is not None
         ts = jnp.asarray(tensor_scale, dtype=jnp.float32).reshape(())
         blocks = src.reshape(*lead, cols // 16, 16)
         peak = jnp.max(jnp.abs(blocks), axis=-1)
-        cand = jnp.clip(peak / (jnp.float32(6.0) * ts), jnp.float32(0.0), jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
+        cand = jnp.clip(
+            peak / (jnp.float32(6.0) * ts), jnp.float32(0.0), jnp.float32(448.0),
+        ).astype(jnp.float8_e4m3fn)
         eff = cand.astype(jnp.float32) * ts
         safe_eff = jnp.where(eff == jnp.float32(0.0), jnp.float32(1.0), eff)
-        scaled = jnp.where((eff == jnp.float32(0.0))[..., None], jnp.float32(0.0), blocks / safe_eff[..., None])
+        scaled = jnp.where(
+            (eff == jnp.float32(0.0))[..., None], jnp.float32(0.0), blocks / safe_eff[..., None],
+        )
         codes = _e2m1_pack_f32(scaled.reshape(*lead, cols))
         return codes, (_tile_scales_32x4(cand) if tiled_scales else cand)
     raise ValueError(f"Unsupported block_quantize format: {format!r}")
@@ -793,7 +828,9 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
     if rounded_to is not None:
         xf = xf.astype(_dtype_from_tag(rounded_to)).astype(jnp.float32)
     if dual_orientation:
-        codes_r, scales_r = _quantize_blocks_f32(xf, format=format, tensor_scale=ts_eff, tiled_scales=tiled_scales)
+        codes_r, scales_r = _quantize_blocks_f32(
+            xf, format=format, tensor_scale=ts_eff, tiled_scales=tiled_scales,
+        )
         codes_c, scales_c = _quantize_blocks_f32(jnp.swapaxes(xf, -2, -1), format=format,
                                                  tensor_scale=ts_eff, tiled_scales=tiled_scales_col)
         return codes_r, scales_r, codes_c, scales_c
@@ -920,10 +957,12 @@ def _top_k_mask_decomp(*operands: jax.Array, top_k: int, emit_indices: bool,
         sel = above | (tied & (jnp.cumsum(tied, axis=-1, dtype=jnp.int32) <= quota))
         if keep is not None:
             sel = sel & keep
-        first = sel.astype(jnp.uint8) if mask_output else jnp.where(sel, sf, jnp.float32(-jnp.inf)).astype(io_dtype)
+        first = (sel.astype(jnp.uint8) if mask_output
+                 else jnp.where(sel, sf, jnp.float32(-jnp.inf)).astype(io_dtype))
     else:
         vals0 = sf[row_idx, idx_i32]
-        first = jnp.full((rows, vocab), jnp.float32(-jnp.inf), jnp.float32).at[row_idx, idx_i32].set(vals0).astype(io_dtype)
+        first = (jnp.full((rows, vocab), jnp.float32(-jnp.inf), jnp.float32)
+                 .at[row_idx, idx_i32].set(vals0).astype(io_dtype))
     rets: list[jax.Array] = [first]
     if emit_indices:
         rets.append(idx_i32)
@@ -985,11 +1024,11 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
     tile_w = seq if num_tiles == 1 else tile
     pad = num_tiles * tile_w - seq
 
-    def tile_in(x: jax.Array, val: float) -> jax.Array:
+    def tile_in(x: jax.Array, fill: float) -> jax.Array:
         if reverse:
             x = jnp.flip(x, axis=-1)
         if pad:
-            x = jnp.pad(x, ((0, 0), (0, pad)), constant_values=jnp.float32(val))
+            x = jnp.pad(x, ((0, 0), (0, pad)), constant_values=jnp.float32(fill))
         return x.reshape(rows, num_tiles, tile_w)
 
     def untile_out(x: jax.Array) -> jax.Array:
@@ -1040,73 +1079,70 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
     return (out, totals) if emit_chunk_totals else out
 
 
-def chunked_prefix_scan(*operands: jax.Array, op: str = "add", exclusive: bool = False,
-                        reverse: bool = False, emit_chunk_totals: bool = False,
-                        has_carry_in: bool = False, uses_pdl: bool = False,
+def chunked_prefix_scan(first: jax.Array, *rest: jax.Array, op: str = "add",
+                        exclusive: bool = False, reverse: bool = False,
+                        emit_chunk_totals: bool = False, has_carry_in: bool = False,
+                        uses_pdl: bool = False,
                         threads_per_block: int = DEFAULT_SCAN_THREADS) -> CompositeOut:
     """Emit `rime.chunked_prefix_scan` (`op='add'|'mul'|'logsumexp'|'affine'`)."""
-    return _emit("rime.chunked_prefix_scan", _chunked_prefix_scan_decomp, *operands, op=op,
-                 exclusive=exclusive, reverse=reverse, emit_chunk_totals=emit_chunk_totals,
-                 has_carry_in=has_carry_in, uses_pdl=uses_pdl, threads_per_block=threads_per_block)
+    return _emit(
+        "rime.chunked_prefix_scan", _chunked_prefix_scan_decomp, first, *rest,
+        op=op, exclusive=exclusive, reverse=reverse, emit_chunk_totals=emit_chunk_totals,
+        has_carry_in=has_carry_in, uses_pdl=uses_pdl, threads_per_block=threads_per_block,
+    )
 
 
-def _apply_chain_ops(val: jax.Array, ops_spec: str, sides: list[jax.Array],
+_UNARY_CHAIN_OPS: dict[str, Callable[[jax.Array], jax.Array]] = {
+    "silu": _silu_f32,
+    "gelu": _gelu_tanh_f32,
+    "sigmoid": _logistic_f32,
+    "relu": lambda t: jnp.maximum(t, jnp.float32(0.0)),
+    "relu_sq": lambda t: jnp.square(jnp.maximum(t, jnp.float32(0.0))),
+    "tanh": jnp.tanh,
+    "exp": jnp.exp,
+    "rsqrt": lax.rsqrt,
+    "neg": lambda t: -t,
+    "abs": jnp.abs,
+    "square": jnp.square,
+}
+
+
+def _apply_chain_ops(cur: jax.Array, ops_spec: str, sides: list[jax.Array],
                      aux_outs: dict[int, jax.Array], io_dtype: jnp.dtype,
                      pre_val: jax.Array | None = None, red_val: jax.Array | None = None) -> jax.Array:
     if not ops_spec:
-        return val
+        return cur
     for raw in ops_spec.split(";"):
         token = raw.strip()
         if not token:
             continue
         name, _, arg = token.partition(":")
-        if name == "add_side":
-            val = val + sides[int(arg)].astype(jnp.float32)
+        if (unary := _UNARY_CHAIN_OPS.get(name)) is not None:
+            cur = unary(cur)
+        elif name == "add_side":
+            cur = cur + sides[int(arg)].astype(jnp.float32)
         elif name == "mul_side":
-            val = val * sides[int(arg)].astype(jnp.float32)
+            cur = cur * sides[int(arg)].astype(jnp.float32)
         elif name == "sub_side":
-            val = val - sides[int(arg)].astype(jnp.float32)
+            cur = cur - sides[int(arg)].astype(jnp.float32)
         elif name == "tee_aux_out":
-            aux_outs[int(arg)] = val.astype(io_dtype)
+            aux_outs[int(arg)] = cur.astype(io_dtype)
         elif name == "scale_const":
-            val = val * jnp.float32(float(arg))
+            cur = cur * jnp.float32(float(arg))
         elif name == "add_const":
-            val = val + jnp.float32(float(arg))
+            cur = cur + jnp.float32(float(arg))
         elif name == "clamp":
             lo_s, hi_s = arg.split(",")
-            val = jnp.clip(val, jnp.float32(float(lo_s)), jnp.float32(float(hi_s)))
-        elif name == "silu":
-            val = _silu_f32(val)
-        elif name == "gelu":
-            val = _gelu_tanh_f32(val)
-        elif name == "sigmoid":
-            val = jax.nn.sigmoid(val)
-        elif name == "relu":
-            val = jnp.maximum(val, jnp.float32(0.0))
-        elif name == "relu_sq":
-            r = jnp.maximum(val, jnp.float32(0.0))
-            val = r * r
-        elif name == "tanh":
-            val = jnp.tanh(val)
-        elif name == "exp":
-            val = jnp.exp(val)
-        elif name == "rsqrt":
-            val = lax.rsqrt(val)
-        elif name == "neg":
-            val = -val
-        elif name == "abs":
-            val = jnp.abs(val)
-        elif name == "square":
-            val = val * val
+            cur = jnp.clip(cur, jnp.float32(float(lo_s)), jnp.float32(float(hi_s)))
         elif name == "pre_sub_red":
             assert pre_val is not None and red_val is not None
-            val = pre_val - red_val
+            cur = pre_val - red_val
         elif name == "pre_div_red":
             assert pre_val is not None and red_val is not None
-            val = pre_val / red_val
+            cur = pre_val / red_val
         else:
             raise ValueError(f"Unsupported row_chain op: {token!r}")
-    return val
+    return cur
 
 
 def _row_chain_decomp(*operands: jax.Array, reduce: str, pre_ops: str = "", post_ops: str = "",
@@ -1129,38 +1165,38 @@ def _row_chain_decomp(*operands: jax.Array, reduce: str, pre_ops: str = "", post
 
     red_stat: jax.Array | None = None
     if reduce == "none":
-        val = pre
+        cur = pre
     elif reduce == "sum":
         red_stat = jnp.sum(pre, axis=-1, keepdims=True)
-        val = jnp.broadcast_to(red_stat, pre.shape)
+        cur = jnp.broadcast_to(red_stat, pre.shape)
     elif reduce == "max":
         red_stat = jnp.max(pre, axis=-1, keepdims=True)
-        val = jnp.broadcast_to(red_stat, pre.shape)
+        cur = jnp.broadcast_to(red_stat, pre.shape)
     elif reduce == "mean":
         red_stat = jnp.mean(pre, axis=-1, keepdims=True)
-        val = jnp.broadcast_to(red_stat, pre.shape)
+        cur = jnp.broadcast_to(red_stat, pre.shape)
     elif reduce == "rmsnorm":
         inv = lax.rsqrt(jnp.mean(pre * pre, axis=-1, keepdims=True) + jnp.float32(eps))
-        val = pre * inv
+        cur = pre * inv
         if w is not None:
             wf = w.astype(jnp.float32) + (jnp.float32(1.0) if weight_offset else jnp.float32(0.0))
-            val = val * wf[None, :]
+            cur = cur * wf[None, :]
     elif reduce == "layernorm":
         mean = jnp.mean(pre, axis=-1, keepdims=True)
         centered = pre - mean
         inv = lax.rsqrt(jnp.mean(centered * centered, axis=-1, keepdims=True) + jnp.float32(eps))
-        val = centered * inv
+        cur = centered * inv
         if w is not None:
-            val = val * w.astype(jnp.float32)[None, :]
+            cur = cur * w.astype(jnp.float32)[None, :]
         if b is not None:
-            val = val + b.astype(jnp.float32)[None, :]
+            cur = cur + b.astype(jnp.float32)[None, :]
     elif reduce == "softmax":
-        val = jax.nn.softmax(pre, axis=-1)
+        cur = jax.nn.softmax(pre, axis=-1)
     else:
         raise ValueError(f"Unsupported row_chain reduce: {reduce!r}")
 
-    val = _apply_chain_ops(val, post_ops, sides, aux_outs, io_dtype, pre_val=pre, red_val=red_stat)
-    out = val.astype(res_dtype)
+    cur = _apply_chain_ops(cur, post_ops, sides, aux_outs, io_dtype, pre_val=pre, red_val=red_stat)
+    out = cur.astype(res_dtype)
     if not aux_outs:
         return out
     return (out, *(aux_outs[i] for i in sorted(aux_outs)))
@@ -1199,24 +1235,24 @@ def _reduction_decomp(*operands: jax.Array, kind: str, epilogue: str, has_weight
                       eps: float | None = None, scale: float | None = None) -> CompositeOut:
     del accurate, uses_pdl
     x = operands[0]
-    (w, b, res), _ = _take_optional(operands, 1, has_weight, has_bias, has_residual)
+    (w, b, residual_in), _ = _take_optional(operands, 1, has_weight, has_bias, has_residual)
     xf = x.astype(jnp.float32)
-    if res is not None:
-        xf = xf + res.astype(jnp.float32)
+    if residual_in is not None:
+        xf = xf + residual_in.astype(jnp.float32)
     if kind == "rmsnorm":
-        val = xf * lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(eps or 1e-6))
+        out_f32 = xf * lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(eps or 1e-6))
         if w is not None:
-            val = val * w.astype(jnp.float32)[None, :]
+            out_f32 = out_f32 * w.astype(jnp.float32)[None, :]
     elif kind == "layernorm":
         mean = jnp.mean(xf, axis=-1, keepdims=True)
         c = xf - mean
-        val = c * lax.rsqrt(jnp.mean(c * c, axis=-1, keepdims=True) + jnp.float32(eps or 1e-6))
+        out_f32 = c * lax.rsqrt(jnp.mean(c * c, axis=-1, keepdims=True) + jnp.float32(eps or 1e-6))
         if w is not None:
-            val = val * w.astype(jnp.float32)[None, :]
+            out_f32 = out_f32 * w.astype(jnp.float32)[None, :]
         if b is not None:
-            val = val + b.astype(jnp.float32)[None, :]
+            out_f32 = out_f32 + b.astype(jnp.float32)[None, :]
     elif kind in ("softmax", "row_softmax"):
-        val = jax.nn.softmax(xf * jnp.float32(scale if scale is not None else 1.0), axis=-1)
+        out_f32 = jax.nn.softmax(xf * jnp.float32(scale if scale is not None else 1.0), axis=-1)
     elif kind in ("row_sum", "rowsum"):
         return jnp.sum(xf, axis=-1)
     elif kind in ("row_max", "rowmax"):
@@ -1224,11 +1260,13 @@ def _reduction_decomp(*operands: jax.Array, kind: str, epilogue: str, has_weight
     else:
         raise ValueError(f"Unsupported reduction kind: {kind!r}")
     if epilogue in ("fp8_e4m3", "row_quantize_fp8_e4m3"):
-        peak = jnp.max(jnp.abs(val), axis=-1)
+        peak = jnp.max(jnp.abs(out_f32), axis=-1)
         row_scale = jnp.maximum(peak / jnp.float32(448.0), jnp.float32(1e-12))
-        y = jnp.clip(val / row_scale[:, None], jnp.float32(-448.0), jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
+        y = jnp.clip(
+            out_f32 / row_scale[:, None], jnp.float32(-448.0), jnp.float32(448.0),
+        ).astype(jnp.float8_e4m3fn)
         return y, row_scale
-    return val.astype(x.dtype)
+    return out_f32.astype(x.dtype)
 
 
 def reduction(x: jax.Array, *, kind: str, weight: jax.Array | None = None,
@@ -1310,7 +1348,7 @@ def _prepare_gemm_inputs(
     output_dtype: str | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None, jax.Array | None, jnp.dtype]:
     out_dt = (_dtype_from_tag(output_dtype) if output_dtype is not None
-              else (jnp.float32 if a.dtype == jnp.uint8 else a.dtype))
+              else (jnp.dtype(jnp.float32) if a.dtype == jnp.uint8 else a.dtype))
     has_scales = scale_mode != "none"
     (a_scales, b_scales, gather_idx, bias, residual, accum), _ = _take_optional(
         operands, extra_start, has_scales, has_scales, gather_mode in ("rows", "gathered_rows"),
@@ -1335,7 +1373,9 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
         acc = acc + accum.astype(jnp.float32)
     y_f32 = _apply_gemm_epilogue_f32(acc, epilogue, bias, residual, out_dt)
     if output_dtype in ("mxfp8", "nvfp4"):
-        return _quantize_blocks_f32(y_f32, format=output_dtype, tensor_scale=out_tensor_scale, tiled_scales=tiled_scales)
+        return _quantize_blocks_f32(
+            y_f32, format=output_dtype, tensor_scale=out_tensor_scale, tiled_scales=tiled_scales,
+        )
     return y_f32.astype(out_dt)
 
 
@@ -1346,13 +1386,16 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
          output_dtype: jnp.dtype | str | None = None,
          out_tensor_scale: float | None = None) -> CompositeOut:
     """Emit `rime.gemm` for K-minor `A[M, K] @ B[N, K]^T`."""
-    out_tag = output_dtype if isinstance(output_dtype, str) else (_dtype_tag(output_dtype) if output_dtype is not None else None)
+    out_tag = (output_dtype if isinstance(output_dtype, str)
+               else (_dtype_tag(output_dtype) if output_dtype is not None else None))
     return _emit(
         "rime.gemm", _gemm_decomp, a, b, *extra,
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
         accurate=accurate, output_dtype=out_tag,
-        out_tensor_scale=float(out_tensor_scale) if (out_tag == "nvfp4" and out_tensor_scale is not None) else None)
+        out_tensor_scale=(float(out_tensor_scale)
+                          if (out_tag == "nvfp4" and out_tensor_scale is not None) else None),
+    )
 
 
 def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
@@ -1418,7 +1461,8 @@ def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: j
     """Emit `rime.grouped_tgmm` expert weight-gradient GEMM `[G, N, K]`."""
     return _emit("rime.grouped_tgmm", _grouped_tgmm_decomp, a, b, group_offsets, *extra,
                  gather_mode=gather_mode, accumulate=accumulate, uses_pdl=uses_pdl,
-                 accurate=accurate, output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
+                 accurate=accurate,
+                 output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 
 def _splitk_gemv_decomp(*operands: jax.Array, epilogue: str, routed: bool, accumulate: bool,
@@ -1576,7 +1620,8 @@ def _linear_ce_merge_decomp(*operands: jax.Array, vocab_size: int, emit_best: bo
     rest = jnp.sum(in_r * scale, axis=0)
     t_logit = jnp.sum(in_t, axis=0)
     raw_loss = peak + jnp.log(mass) - t_logit
-    loss = raw_loss if keep_oob_logsumexp else jnp.where((targets >= 0) & (targets < vocab_size), raw_loss, jnp.float32(0.0))
+    loss = (raw_loss if keep_oob_logsumexp
+            else jnp.where((targets >= 0) & (targets < vocab_size), raw_loss, jnp.float32(0.0)))
     if emit_best and in_b is not None:
         best_tile = jnp.argmax(in_m, axis=0)
         best = in_b[best_tile, jnp.arange(in_m.shape[1], dtype=jnp.int32)]
@@ -1589,7 +1634,9 @@ def linear_ce_merge(in_m: jax.Array, in_l: jax.Array, in_t: jax.Array, in_r: jax
                     keep_oob_logsumexp: bool = False, accurate: bool = False,
                     uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.linear_ce_merge` reducing `[col_tiles, M]` summaries."""
-    ops: list[jax.Array] = [in_m, in_l, in_t, in_r, *((in_b,) if in_b is not None else ()), targets.astype(jnp.int32)]
+    ops: list[jax.Array] = [
+        in_m, in_l, in_t, in_r, *((in_b,) if in_b is not None else ()), targets.astype(jnp.int32),
+    ]
     return _emit(
         "rime.linear_ce_merge", _linear_ce_merge_decomp, *ops, vocab_size=vocab_size,
         emit_best=in_b is not None, keep_oob_logsumexp=True if keep_oob_logsumexp else None,
@@ -1634,12 +1681,17 @@ def _attention_decomp(*operands: jax.Array, direction: str, mask: str, scale: fl
     cap = softcap_val if softcap else None
     q, k, v = operands[0], operands[1], operands[2]
     if direction in ("forward", "fwd"):
-        return _attention_prefill_fwd_f32(q, k, v, scale=scale, mask=mask, window_size=window_size, softcap=cap)
+        return _attention_prefill_fwd_f32(
+            q, k, v, scale=scale, mask=mask, window_size=window_size, softcap=cap,
+        )
     # Backward operands: (Q, K, V, dO, LSE, D, dQ_init) -> (dQ, dK, dV) in f32.
     dout = operands[3].astype(jnp.float32)
     dq_init = operands[6].astype(jnp.float32)
+
     def fwd_o(qi: jax.Array, ki: jax.Array, vi: jax.Array) -> jax.Array:
-        return _attention_prefill_fwd_f32(qi, ki, vi, scale=scale, mask=mask, window_size=window_size, softcap=cap)[0]
+        return _attention_prefill_fwd_f32(
+            qi, ki, vi, scale=scale, mask=mask, window_size=window_size, softcap=cap,
+        )[0]
     _, vjp_fn = jax.vjp(fwd_o, q.astype(jnp.float32), k.astype(jnp.float32), v.astype(jnp.float32))
     dq, dk, dv = vjp_fn(dout)
     return dq + dq_init, dk, dv
@@ -1724,11 +1776,11 @@ def _decode_attention_from_operands(operands: tuple[jax.Array, ...], *, scale: f
                              sinks=sinks, mask_scores=mask_decode)
 
 
-def _attention_decode_direct_decomp(*operands: jax.Array, scale: float, mask: str,
-                                    page_size: int, has_sinks: bool, window_size: int = 0,
-                                    softcap: bool = False, softcap_val: float | None = None,
-                                    kv_head_major_pages: bool = False,
-                                    accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
+def _attention_decode_direct_decomp(
+    *operands: jax.Array, scale: float, mask: str, page_size: int, has_sinks: bool,
+    window_size: int = 0, softcap: bool = False, softcap_val: float | None = None,
+    kv_head_major_pages: bool = False, accurate: bool = False, uses_pdl: bool = False,
+) -> tuple[jax.Array, jax.Array]:
     del accurate, uses_pdl
     out_f, lse = _decode_attention_from_operands(
         operands, scale=scale, mask=mask, page_size=page_size, has_sinks=has_sinks,
@@ -1823,7 +1875,8 @@ def _qsa_fwd_f32(q: jax.Array, k: jax.Array, v: jax.Array, sinks: jax.Array | No
         k_pos = jnp.arange(skv, dtype=jnp.int32)[None, None, None, :]
         scores = _apply_attention_mask(scores, mask, window_size, q_pos, k_pos)
         if q_doc_ids is not None and k_doc_ids is not None:
-            same_doc = (q_doc_ids[:, None, :, None] == k_doc_ids[:, None, None, :]) & (q_doc_ids[:, None, :, None] > 0)
+            same_doc = ((q_doc_ids[:, None, :, None] == k_doc_ids[:, None, None, :])
+                        & (q_doc_ids[:, None, :, None] > 0))
             scores = jnp.where(same_doc, scores, jnp.float32(-jnp.inf))
         return scores
 
@@ -1874,14 +1927,20 @@ def _qsa_attention_bwd_decomp(*operands: jax.Array, scale: float, mask: str, has
 
     if sinks is not None and ds_init is not None:
         def fwd_with_sinks(qi: jax.Array, ki: jax.Array, vi: jax.Array, si: jax.Array) -> jax.Array:
-            return _qsa_fwd_f32(qi, ki, vi, si, q_doc, k_doc, scale=scale, mask=mask, window_size=window_size, softcap=cap)[0]
+            return _qsa_fwd_f32(
+                qi, ki, vi, si, q_doc, k_doc, scale=scale, mask=mask,
+                window_size=window_size, softcap=cap,
+            )[0]
         _, vjp_fn = jax.vjp(fwd_with_sinks, q.astype(jnp.float32), k.astype(jnp.float32),
                             v.astype(jnp.float32), sinks.astype(jnp.float32))
         dq, dk, dv, ds = vjp_fn(dout.astype(jnp.float32))
         return dq.astype(q.dtype), dk + dk_init, dv + dv_init, ds + ds_init
 
     def fwd_plain(qi: jax.Array, ki: jax.Array, vi: jax.Array) -> jax.Array:
-        return _qsa_fwd_f32(qi, ki, vi, None, q_doc, k_doc, scale=scale, mask=mask, window_size=window_size, softcap=cap)[0]
+        return _qsa_fwd_f32(
+            qi, ki, vi, None, q_doc, k_doc, scale=scale, mask=mask,
+            window_size=window_size, softcap=cap,
+        )[0]
     _, vjp_fn = jax.vjp(fwd_plain, q.astype(jnp.float32), k.astype(jnp.float32), v.astype(jnp.float32))
     dq, dk, dv = vjp_fn(dout.astype(jnp.float32))
     return dq.astype(q.dtype), dk + dk_init, dv + dv_init
@@ -1900,7 +1959,8 @@ def qsa_attention_bwd(q: jax.Array, k: jax.Array, v: jax.Array, out: jax.Array,
         k_doc_ids = q_doc_ids
     dk0 = dk_init if dk_init is not None else jnp.zeros(k.shape, dtype=jnp.float32)
     dv0 = dv_init if dv_init is not None else jnp.zeros(v.shape, dtype=jnp.float32)
-    ds0 = (dsinks_init if dsinks_init is not None else jnp.zeros(sinks.shape, dtype=jnp.float32)) if sinks is not None else None
+    ds0 = ((dsinks_init if dsinks_init is not None else jnp.zeros(sinks.shape, dtype=jnp.float32))
+           if sinks is not None else None)
     ops = [a for a in (q, k, v, out, dout, lse, sinks, q_doc_ids, k_doc_ids, dk0, dv0, ds0) if a is not None]
     sc_on, sc_val = _softcap_pair(softcap)
     return _emit(
@@ -2093,7 +2153,8 @@ def _recurrence_bwd_decomp(*operands: jax.Array, decay: str, delta_rule: bool, h
     dv = v.shape[2]
     (dh_opt, g_opt, b_opt, s_opt), _ = _take_optional(
         operands, 5, has_state_out, decay != "none", delta_rule, has_skip)
-    dh_final = dh_opt.reshape(bh, dk, dv).astype(jnp.float32) if dh_opt is not None else jnp.zeros((bh, dk, dv), jnp.float32)
+    dh_final = (dh_opt.reshape(bh, dk, dv).astype(jnp.float32)
+                if dh_opt is not None else jnp.zeros((bh, dk, dv), jnp.float32))
     g = g_opt.astype(jnp.float32) if g_opt is not None else None
     beta = b_opt.astype(jnp.float32) if b_opt is not None else None
     skip = s_opt.astype(jnp.float32) if s_opt is not None else None
@@ -2101,7 +2162,8 @@ def _recurrence_bwd_decomp(*operands: jax.Array, decay: str, delta_rule: bool, h
     h0 = h_states[:, 0].reshape(bh, dk, dv).astype(jnp.float32)
 
     def fwd_all(qi: jax.Array, ki: jax.Array, vi: jax.Array, h0i: jax.Array,
-                gi: jax.Array | None, bi: jax.Array | None, si: jax.Array | None) -> tuple[jax.Array, jax.Array]:
+                gi: jax.Array | None, bi: jax.Array | None,
+                si: jax.Array | None) -> tuple[jax.Array, jax.Array]:
         return _recurrent_seq_f32(qi, ki, vi, gi, bi, si, h0i, decay=decay, delta_rule=delta_rule)
 
     _, vjp_fn = jax.vjp(fwd_all, q.astype(jnp.float32), k.astype(jnp.float32), v.astype(jnp.float32),
@@ -2179,14 +2241,19 @@ def _chunk_bwd_dq_dh_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
     return dh_chunks, dh0, dv_out
 
 
-def recurrence_chunk_bwd_dq_dh(*operands: jax.Array, decay: str = "per_head",
-                               delta_rule: bool = True, has_state_out: bool = False,
-                               requested_chunk_size: int = 0, requested_value_block: int = 0,
-                               accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+def recurrence_chunk_bwd_dq_dh(
+    q: jax.Array, k: jax.Array, dout: jax.Array, *rest: jax.Array,
+    decay: str = "per_head", delta_rule: bool = True, has_state_out: bool = False,
+    requested_chunk_size: int = 0, requested_value_block: int = 0,
+    accurate: bool = False, uses_pdl: bool = False,
+) -> tuple[jax.Array, ...]:
     """Emit `rime.recurrence_chunk_bwd_dq_dh`."""
-    return _emit("rime.recurrence_chunk_bwd_dq_dh", _chunk_bwd_dq_dh_decomp, *operands, decay=decay,
-                 delta_rule=delta_rule, has_state_out=has_state_out, requested_chunk_size=requested_chunk_size,
-                 requested_value_block=requested_value_block, accurate=accurate, uses_pdl=uses_pdl)
+    return _emit(
+        "rime.recurrence_chunk_bwd_dq_dh", _chunk_bwd_dq_dh_decomp, q, k, dout, *rest,
+        decay=decay, delta_rule=delta_rule, has_state_out=has_state_out,
+        requested_chunk_size=requested_chunk_size, requested_value_block=requested_value_block,
+        accurate=accurate, uses_pdl=uses_pdl,
+    )
 
 
 def _chunk_bwd_wy_key_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
@@ -2203,8 +2270,12 @@ def _chunk_bwd_wy_key_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
     doc = dout.astype(jnp.float32).reshape(bh, nchunks, chunk, v.shape[2])
     dq = jnp.einsum("bctv,bckv->bctk", doc, h_in).reshape(bh, seq, dk).astype(q.dtype)
     vc = v.astype(jnp.float32).reshape(bh, nchunks, chunk, v.shape[2])
-    dk_out = jnp.einsum("bctv,bckv->bctk", vc, dh_chunks.astype(jnp.float32)).reshape(bh, seq, dk).astype(k.dtype)
-    dw = jnp.einsum("bctv,bckv->bctk", dv_in.astype(jnp.float32).reshape(bh, nchunks, chunk, v.shape[2]), h_in).reshape(bh, seq, dk).astype(k.dtype)
+    dk_out = jnp.einsum(
+        "bctv,bckv->bctk", vc, dh_chunks.astype(jnp.float32),
+    ).reshape(bh, seq, dk).astype(k.dtype)
+    dw = jnp.einsum(
+        "bctv,bckv->bctk", dv_in.astype(jnp.float32).reshape(bh, nchunks, chunk, v.shape[2]), h_in,
+    ).reshape(bh, seq, dk).astype(k.dtype)
     if g is not None:
         dg = jnp.zeros_like(g)
         return (dq, dk_out, dw, dg) if delta_rule else (dq, dk_out, dg)

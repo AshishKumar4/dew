@@ -158,6 +158,7 @@ def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: floa
             x, taps.astype(jnp.float32),
             bias=None if bias is None else bias.astype(jnp.float32),
             has_silu=activation, accurate=generation.numerics().forms == "accurate")
+        assert isinstance(y, jax.Array)
         if len(parts) == 1:
             return (y,)
         pieces, offset = [], 0
@@ -172,9 +173,10 @@ def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: floa
 
 
 def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bool, eps: float,
-              dtype, interpret: bool):
+              interpret: bool, dtype=None):
     """Every piece's gradients, via `rime.depthwise_conv1d_bwd` where eligible else Mosaic GPU."""
-    if _rime_conv_eligible(x, valid, documents, parts, dtype):
+    out_dtype = x.dtype if dtype is None else dtype
+    if _rime_conv_eligible(x, valid, documents, parts, out_dtype):
         from dew._rime import composites
 
         dy = cotangents[0] if len(cotangents) == 1 else jnp.concatenate(cotangents, axis=-1)
@@ -218,7 +220,7 @@ def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float
         del saved
         x, taps, bias, valid, documents = operands
         formed = jax.tree.leaves(
-            _backward(x, taps, bias, valid, documents, cotangents, parts, activation, eps, dtype, interpret))
+            _backward(x, taps, bias, valid, documents, cotangents, parts, activation, eps, interpret, dtype))
         return tuple(formed[index] for index in live)
 
     def portable(x, taps, bias, valid, documents):

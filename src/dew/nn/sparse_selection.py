@@ -287,6 +287,7 @@ def _top_k_found(scores, keep, *, top_k: int) -> jax.Array:
 
     sf = scores.astype(at_least_fp32(scores.dtype))
     mask_u8 = composites.top_k_mask(sf, keep, top_k=top_k, mask_output=True)
+    assert isinstance(mask_u8, jax.Array)
     return jax.lax.bitcast_convert_type(mask_u8, jnp.int8)
 
 

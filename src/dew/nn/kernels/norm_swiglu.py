@@ -1194,7 +1194,10 @@ class RmsForward(_Relieved):
                                  ("gate_first_rounded" if rounded else "gate_first") if gate_first else
                                  ("gate_after_rounded" if rounded else "gate_after"))
                     weight_period = w_io.shape[0] if (w_io is not None and w_io.ndim == 2) else 1
-                    inject_group = (x.shape[0] // branch.shape[0]) if (inject is not None and branch is not None) else 1
+                    inject_group = (
+                        x.shape[0] // branch.shape[0]
+                        if (inject is not None and branch is not None) else 1
+                    )
                     out = composites.row_norm_fwd(
                         x, kind="rmsnorm", weight=w_io, branch=branch,
                         inject=None if inject is None else inject.astype(jnp.float32), gate=gate,
@@ -1263,17 +1266,18 @@ class RmsBackward(_Relieved):
             w_io = None if scale is None else scale.astype(x.dtype)
             accurate = generation.numerics().forms == "accurate"
             if collapse is not None and gate is None and branch is None:
-                ops = [x, collapse.astype(jnp.float32), dy, mean_square.astype(jnp.float32)]
+                extra = [dy, mean_square.astype(jnp.float32)]
                 if w_io is not None:
-                    ops.append(w_io)
+                    extra.append(w_io)
                 if ds is not None:
-                    ops.append(ds)
-                res = composites.mhc_collapsed_norm(
-                    *ops, streams=collapse.shape[1], backward=True, has_weight=w_io is not None,
+                    extra.append(ds)
+                bwd_out = composites.mhc_collapsed_norm(
+                    x, collapse.astype(jnp.float32), *extra,
+                    streams=collapse.shape[1], backward=True, has_weight=w_io is not None,
                     weight_offset=offset, after_cast=after_cast, has_read_cotangent=ds is not None,
                     accurate=accurate)
-                dstreams, dpre = res[0], res[1]
-                partial = res[2] if w_io is not None else None
+                dstreams, dpre = bwd_out[0], bwd_out[1]
+                partial = bwd_out[2] if w_io is not None else None
                 return (dstreams, None, dpre, partial), None
             if (collapse is None and (gate is None or gate.dtype == x.dtype)
                     and (branch is None or branch.dtype == x.dtype)):
@@ -1283,21 +1287,22 @@ class RmsBackward(_Relieved):
                              ("gate_after_rounded" if rounded else "gate_after"))
                 weight_period = w_io.shape[0] if (w_io is not None and w_io.ndim == 2) else 1
                 inject_group = (x.shape[0] // branch.shape[0]) if branch is not None else 1
-                res = composites.row_norm_bwd(
+                bwd_out = composites.row_norm_bwd(
                     x, dy, mean_square.astype(jnp.float32), weight=w_io, gate=gate, d_stream=ds,
                     branch=branch, kind="rmsnorm", residual=residual, gate_form=gate_form,
                     gate_activation=activation, weight_offset=offset, after_cast=after_cast,
                     inverse_rounded=inverse_rounded, weight_first=weight_first,
                     weight_period=weight_period, inject_group_size=inject_group, accurate=accurate)
                 pos = 0
-                dx = res[pos]; pos += 1
-                dgate = res[pos] if gate is not None else None
+                dx = bwd_out[pos]
+                pos += 1
+                dgate = bwd_out[pos] if gate is not None else None
                 if gate is not None:
                     pos += 1
-                injected = res[pos] if branch is not None else None
+                injected = bwd_out[pos] if branch is not None else None
                 if branch is not None:
                     pos += 1
-                partial = res[pos] if w_io is not None else None
+                partial = bwd_out[pos] if w_io is not None else None
                 return (dx, dgate, injected, partial), None
         return _reverse_rows(
             x, scale, gate, mean_square, dy, ds, branch, collapse, tuple(sides), tuple(formed_sides),
@@ -2195,6 +2200,7 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
         out = composites.mhc_stream_mix(
             row_lanes, flat_mixing, flat_rate, flat_total.astype(lanes.dtype),
             kind="memory_blend", streams=size, backward=False)
+        assert isinstance(out, jax.Array)
         rows_n, width = flat_total.shape
         return out.reshape(rows_n, size, width).transpose(1, 0, 2).reshape(lanes.shape), ()
 

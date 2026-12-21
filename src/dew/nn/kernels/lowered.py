@@ -355,7 +355,8 @@ def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
     runs no matmul (`instrumentation.custom_call_kind`): `kernel_calls`' each, and each a compile compiles
     alone (`compiled_alone`)."""
     if operation.name == "stablehlo.composite" and target.startswith("rime."):
-        attrs = str(operation.attributes["composite_attributes"]) if "composite_attributes" in operation.attributes else "{}"
+        attrs = (str(operation.attributes["composite_attributes"])
+                 if "composite_attributes" in operation.attributes else "{}")
         return KernelCall(
             kind="rime",
             name=target.removeprefix("rime."),
