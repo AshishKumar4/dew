@@ -43,6 +43,111 @@ def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_
     stall, = row["artifacts"]
     assert (tmp_path / "artifacts" / stall).read_text().endswith("blocked read")
 
+    # Transient fixture-fetch exit 75 emits typed `fixture_infra` rows (row 19183), while non-75 fetch
+    # failures keep raising; bundled unsplit entries export per-file `row_weights` (row 19193).
+    out_infra = tmp_path / "fixture-infra.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(ci.digests.fetched, "absent", lambda _root=None: {"tests/fixtures/x.npz": {}})
+        mp.setattr(
+            ci.session.subprocess, "run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 75, "", "HTTP 503"),
+        )
+        mp.setattr(
+            sys, "argv",
+            ["ci.py", "task", "--python=3.12", f"--tests={name}",
+             "--split=", f"--out={out_infra}", "--deadline=60", "--cache=off"],
+        )
+        assert ci.main() == json.loads((ROOT / ".armada.json").read_text())["task"]["redExit"]
+        [infra_row] = json.loads(out_infra.read_text())["rows"]
+        assert infra_row["name"] == f"3.12:{name}" and infra_row["exitCode"] == 75
+        assert infra_row["kind"] == "fixture_infra" and "503" in infra_row["output"]
+        # Kept split and kept dry-prepare tokens emit canonical planned row identities (via `kept_of`).
+        out_kept = tmp_path / "fixture-infra-kept.json"
+        kept_tokens = " ".join([
+            ci.run_keys.kept_token("tests/test_split.py", "1/2", "clsA:key1"),
+            ci.prepares.TOKEN + ci.run_keys.kept_token("tests/test_gpu.py", "1/2@prepare-sm90", "clsB:key2"),
+            ci.run_keys.kept_token("tests/test_whole.py", "", "clsC:key3"),
+        ])
+        mp.setattr(
+            sys, "argv",
+            ["ci.py", "task", "--python=3.12", f"--tests={kept_tokens}",
+             "--split=", f"--out={out_kept}", "--deadline=60", "--cache=off"],
+        )
+        assert ci.main() == json.loads((ROOT / ".armada.json").read_text())["task"]["redExit"]
+        kept_rows = json.loads(out_kept.read_text())["rows"]
+        assert [r["name"] for r in kept_rows] == [
+            "3.12:tests/test_split.py#1/2",
+            "3.12:tests/test_gpu.py#1/2@prepare-sm90",
+            "3.12:tests/test_whole.py",
+        ]
+        assert all(r["kind"] == "fixture_infra" and r["exitCode"] == 75 for r in kept_rows)
+        mp.setattr(
+            ci.session.subprocess, "run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, "", "checksum mismatch"),
+        )
+        with pytest.raises(subprocess.CalledProcessError):
+            ci.main()
+    written(tmp_path, {
+        "test_light_a.py": "def test_a():\n    pass\n",
+        "test_light_b.py": "def test_b():\n    pass\n",
+        "test_extra_dl.py": "def test_a():\n    pass\ndef test_b():\n    pass\ndef test_c():\n    pass\n",
+    })
+    dur_path = tmp_path / "tests/test_durations.json"
+    prev_dur = dur_path.read_text() if dur_path.exists() else None
+    try:
+        dur_path.write_text(json.dumps({
+            "tests/test_light_a.py::test_a": [35.0, None, 0],
+            "tests/test_light_b.py::test_b": [45.0, None, 0],
+            "tests/test_extra_dl.py::test_a": [20.0, None, 0],
+            "tests/test_extra_dl.py::test_b": [20.0, None, 0],
+            "tests/test_extra_dl.py::test_c": [20.0, None, 0],
+        }))
+        [bundled] = [
+            entry for entry in ci.plan(
+                200.0, {}, selected=("3.12", ["tests/test_light_a.py", "tests/test_light_b.py"]),
+            )
+            if entry["python"] == "3.12" and entry["split"] == ""
+        ]
+        assert bundled["row_weights"] == {
+            "3.12:tests/test_light_a.py": 35.0,
+            "3.12:tests/test_light_b.py": 45.0,
+        }
+        # Same-label `active_deadlines[...]['extra']` protects uncovered members in the emitted plan
+        # even when the primary `#1/2` bound covers a different subset (row 19182).
+        extra_timings = {
+            "rows": {
+                "3.12:tests/test_extra_dl.py#1/3": 50.0,
+                "3.12:tests/test_extra_dl.py#2/3": 50.0,
+                "3.12:tests/test_extra_dl.py#3/3": 50.0,
+            },
+            "files": {},
+            "active_deadlines": {
+                "3.12:tests/test_extra_dl.py#1/2": {
+                    "seconds": 250.0,
+                    "members": ["tests/test_extra_dl.py::test_a", "tests/test_extra_dl.py::test_c"],
+                    "extra": [{
+                        "seconds": 300.0,
+                        "members": ["tests/test_extra_dl.py::test_a", "tests/test_extra_dl.py::test_b"],
+                    }],
+                },
+            },
+        }
+        extra_entries = [
+            entry for entry in ci.plan(
+                200.0, extra_timings, selected=("3.12", ["tests/test_extra_dl.py"]),
+            )
+            if entry["python"] == "3.12"
+        ]
+        assert [e.get("unresolved_deadline") for e in extra_entries] == [300.0, 300.0, 250.0]
+    finally:
+        if prev_dur is None:
+            dur_path.unlink(missing_ok=True)
+        else:
+            dur_path.write_text(prev_dur)
+        (tmp_path / "tests/test_light_a.py").unlink(missing_ok=True)
+        (tmp_path / "tests/test_light_b.py").unlink(missing_ok=True)
+        (tmp_path / "tests/test_extra_dl.py").unlink(missing_ok=True)
+
 
 def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
     """A stalled pytest's record tells a process still computing from a stalled one (`stalls.activity`): its

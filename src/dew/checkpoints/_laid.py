@@ -41,6 +41,7 @@ class _Laid:
     held_apart: bool = False
     staging: StageLocal | None = None
     snapshot: _Snapshot | None = None
+    frozen_ema: bool = False
 
     def held(self, state: TrainState, *, weights_only: bool) -> TrainState:
         """Cut the stage rows of retained fields, omitting empty windows and derived copies."""

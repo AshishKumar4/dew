@@ -110,6 +110,8 @@ from dew.nn.protocols import (
     CountedPredictionParameters,
     CountedPredictions,
     CountedPredictionTraining,
+    CountedSelectedLogits,
+    CountedSelectedLogitsTraining,
     CountedSequences,
     CountedSpatial,
     CountedTraining,
@@ -1034,6 +1036,85 @@ def _refusing_counts(model: nn.Module, base: type[nn.Module], *protocols) -> typ
     return type('UncountedAdapter', (base,), methods)
 
 
+def _logits_adapter(base: type[nn.Module]) -> type[nn.Module]:
+    """Extend a counted adapter with vocabulary-head and prediction-depth FLOP counts."""
+
+    class LogitsAdapter(base):
+        @nn.nowrap
+        def _prediction(self, lengths, prediction_lengths):
+            """The unadapted model's prediction counts, `(forward, parameter)`, and the adapter's forward
+            over the prediction matrices' usage, which each prediction count adds."""
+            original = unadapted(self)
+            if not isinstance(original, CountedPredictionParameters):
+                raise MissingFlopsCount(f"{type(original).__name__} has no declared prediction matrix work")
+            usage = partial(original.prediction_matrix_usage, prediction_lengths=prediction_lengths)
+            return (original.prediction_flops(lengths, prediction_lengths=prediction_lengths),
+                    original.prediction_parameter_flops(lengths, prediction_lengths=prediction_lengths),
+                    self._adapter_forward(lengths, usage=usage))
+
+        @nn.nowrap
+        def prediction_flops(self, lengths, *, prediction_lengths=None) -> float:
+            forward, _, adapter = self._prediction(lengths, prediction_lengths)
+            return forward + adapter
+
+        @nn.nowrap
+        def prediction_parameter_flops(self, lengths, *, prediction_lengths=None) -> float:
+            _, learned, adapter = self._prediction(lengths, prediction_lengths)
+            return learned + adapter
+
+        @nn.nowrap
+        def prediction_training_flops(self, lengths, *, prediction_lengths=None) -> float:
+            return frozen_training_flops(*self._prediction(lengths, prediction_lengths))
+
+        @nn.nowrap
+        def logits_flops(self, lengths) -> float:
+            original = unadapted(self)
+            if not isinstance(original, CountedLogits):
+                raise MissingFlopsCount(f"{type(original).__name__} has no declared vocabulary-head work")
+            return original.logits_flops(lengths) + self._adapter_forward(lengths, logits=True)
+
+        @nn.nowrap
+        def logits_training_flops(self, lengths) -> float:
+            original = unadapted(self)
+            if not isinstance(original, CountedLogits):
+                raise MissingFlopsCount(f"{type(original).__name__} has no declared vocabulary-head work")
+            # The vocabulary head is frozen whole: all its forward work takes no weight gradient.
+            head = original.logits_flops(lengths)
+            return frozen_training_flops(head, head, self._adapter_forward(lengths, logits=True))
+
+        @nn.nowrap
+        def selected_logits_flops(self, lengths, columns) -> float:
+            original = unadapted(self)
+            if not isinstance(original, CountedLogits):
+                raise MissingFlopsCount(f"{type(original).__name__} has no declared vocabulary-head work")
+            if self._adapter_forward(lengths, logits=True) > 0 or not isinstance(
+                    original, CountedSelectedLogits):
+                # Adapted or full-only head matrices lack an `OutputTable`, so scoring calls full logits.
+                return self.logits_flops(lengths)
+            return original.selected_logits_flops(lengths, columns)
+
+        @nn.nowrap
+        def admits_output_table(self, variables=None) -> bool:
+            original = unadapted(self)
+            if self._adapter_forward(np.ones((1,), np.int64), logits=True) > 0 or not isinstance(
+                    original, CountedSelectedLogits):
+                return False
+            return original.admits_output_table(variables)
+
+        @nn.nowrap
+        def selected_logits_training_flops(self, lengths, columns) -> float:
+            original = unadapted(self)
+            if not isinstance(original, CountedLogits):
+                raise MissingFlopsCount(f"{type(original).__name__} has no declared vocabulary-head work")
+            if self._adapter_forward(lengths, logits=True) > 0 or not isinstance(
+                    original, CountedSelectedLogits):
+                return self.logits_training_flops(lengths)
+            head = original.selected_logits_flops(lengths, columns)
+            return frozen_training_flops(head, head)
+
+    return LogitsAdapter
+
+
 def _counted_adapter(model: nn.Module, branch: _Branch) -> type[nn.Module]:
     """An adapter adds analytical work only to capabilities its wrapped model declares."""
     base = _refusing_counts(model, type(model), CountedImages, CountedMultimodal, CountedSequences,
@@ -1085,55 +1166,13 @@ def _counted_adapter(model: nn.Module, branch: _Branch) -> type[nn.Module]:
             learned = parameter_flops(original, lengths)
             return frozen_training_flops(forward, learned, self._adapter_forward(lengths))
 
-    class LogitsAdapter(CountedAdapter):
-        @nn.nowrap
-        def _prediction(self, lengths, prediction_lengths):
-            """The unadapted model's prediction counts, `(forward, parameter)`, and the adapter's forward
-            over the prediction matrices' usage, which each prediction count adds."""
-            original = unadapted(self)
-            if not isinstance(original, CountedPredictionParameters):
-                raise MissingFlopsCount(f"{type(original).__name__} has no declared prediction matrix work")
-            usage = partial(original.prediction_matrix_usage, prediction_lengths=prediction_lengths)
-            return (original.prediction_flops(lengths, prediction_lengths=prediction_lengths),
-                    original.prediction_parameter_flops(lengths, prediction_lengths=prediction_lengths),
-                    self._adapter_forward(lengths, usage=usage))
-
-        @nn.nowrap
-        def prediction_flops(self, lengths, *, prediction_lengths=None) -> float:
-            forward, _, adapter = self._prediction(lengths, prediction_lengths)
-            return forward + adapter
-
-        @nn.nowrap
-        def prediction_parameter_flops(self, lengths, *, prediction_lengths=None) -> float:
-            _, learned, adapter = self._prediction(lengths, prediction_lengths)
-            return learned + adapter
-
-        @nn.nowrap
-        def prediction_training_flops(self, lengths, *, prediction_lengths=None) -> float:
-            return frozen_training_flops(*self._prediction(lengths, prediction_lengths))
-
-        @nn.nowrap
-        def logits_flops(self, lengths) -> float:
-            original = unadapted(self)
-            if not isinstance(original, CountedLogits):
-                raise MissingFlopsCount(f"{type(original).__name__} has no declared vocabulary-head work")
-            return original.logits_flops(lengths) + self._adapter_forward(lengths, logits=True)
-
-        @nn.nowrap
-        def logits_training_flops(self, lengths) -> float:
-            original = unadapted(self)
-            if not isinstance(original, CountedLogits):
-                raise MissingFlopsCount(f"{type(original).__name__} has no declared vocabulary-head work")
-            # The vocabulary head is frozen whole: all its forward work takes no weight gradient.
-            head = original.logits_flops(lengths)
-            return frozen_training_flops(head, head, self._adapter_forward(lengths, logits=True))
-
     if isinstance(model, CountedLogits):
-        return LogitsAdapter
+        return _logits_adapter(CountedAdapter)
     if isinstance(model, Counted):
         return CountedAdapter
     return _refusing_counts(model, base, CountedParameters, CountedTraining, CountedLogitsTraining,
-                            CountedPredictions, CountedPredictionParameters, CountedPredictionTraining)
+                            CountedSelectedLogitsTraining, CountedPredictions, CountedPredictionParameters,
+                            CountedPredictionTraining)
 
 
 def _fp8_packed(model: nn.Module, variables: Variables) -> dict:

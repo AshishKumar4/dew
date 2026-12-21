@@ -409,15 +409,15 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
 
     def plan(spec, slices):
         launch = _state_launch(spec, slices, 64, batch=1, heads=1, queries=1, rows=1)
-        return merged._planned_block(launch, target, merge="triton")
+        return merged._planned_candidate(launch, target, merge="triton")
 
     def waited(spec, slices):
-        return cost.chained(plan(spec, slices)[1], target)
+        return cost.chained(plan(spec, slices).work, target)
 
     single_passes, multi_passes = 1, 2
     chunk = merged_mosaic.TRITON_SLICES
     for spec in (SPECS["fold"], SPECS["natural"]):
-        block, *_ = plan(spec, 2 * chunk)
+        block = plan(spec, 2 * chunk).block
         held = block * chunk / merged.TRITON_THREADS
         step = target.kernel_step_seconds * (held / 4 if held >= 4 else (held / 4) ** 0.27)
         jump = np.float64((2 * chunk * multi_passes - chunk * single_passes) * step)
@@ -433,7 +433,7 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
     assert waited(SPECS["fold"], chunk + 1) == waited(SPECS["fold"], -(-(chunk + 1) // width) * width)
 
 
-def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span():
+def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span(tmp_path):
     """Each row writes one pair of stats. Blocks read each slice's stats on every pass, and its values once,
     fold and natural units alike.
     """
@@ -449,7 +449,8 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
             launch = _state_launch(spec, slices, width, physical=physical)
             for target, columns, chunk_count in ((mosaic, width, chunks[0]), (triton, physical, chunks[1])):
                 reads = 2 if chunk_count > 1 else 1
-                block, work, grid = merged._planned_block(launch, target, merge=None)
+                cand = merged._planned_candidate(launch, target, merge=None)
+                block, work, grid = cand.block, cand.work, cand.programs
                 rows = 2 * 4 * 8
                 assert grid == rows * (128 // block)
                 assert work.kernels == 1 and work.span == reads * chunk_count
@@ -465,9 +466,55 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
                                          target=mosaic)):
         first, other = roles
         assert first.fixed.device_bytes - other.fixed.device_bytes == 8
-    single, split = (merged._launch_for_block(launch, block, mosaic, "tcgen05", None)[0]
+    single, split = (merged._block_work(launch, block, mosaic, "tcgen05", None)[0]
                      for block in (128, 64))
     assert split.device_bytes - single.device_bytes == 8 * 2 * 4
+
+    # Row 18914/18917 review: `launch_work` and `priced_launch` honor Mosaic pins, in-process refusals,
+    # persisted certification verdicts (zero in-process refusals), and explicit exhaustion (`None`).
+    from dew.nn import programs
+    from dew.nn.kernels import tuning, verdict_store
+    from dew.nn.kernels.templates import assembled, refusals, report
+
+    base_block = merged._planned_candidate(launch, mosaic, merge="mosaic").block
+    alt_block = 64 if base_block == 128 else 128
+    alt_work, _, _ = merged._block_work(launch, alt_block, mosaic, "tcgen05", None)
+    alt_cand = merged._candidate_for_block(
+        launch, alt_block, mosaic, "tcgen05", None,
+        calibrated=False, warps=float(merged.merged_mosaic.THREADS // merged.mgpu_utils.WARP_SIZE))
+    with generation.assumed(mosaic):
+        traced = jax.make_jaxpr(lambda p, s: merged.merged_padded(
+            SPECS["fold"], p, s, queries=1, width=128))(launch.padded, launch.stacked).jaxpr
+    (eq,) = [e for e in programs.equations(traced) if e.primitive is merged.merged_padded_p]
+    with tuning.pinned({merged.MergedPadded: merged.MergeConfig(alt_block)}):
+        assert merged.launch_work(eq, mosaic) == alt_work
+        assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
+    with generation.assumed(mosaic):
+        op = merged._mosaic_op(launch, mosaic)
+        ba = op.bind(launch.padded, launch.stacked, ())
+        with refusals.scope():
+            refusals.refuse_launch(op, ba, merged.MergeConfig(base_block), ("merged_padded",))
+            assert merged.launch_work(eq, mosaic) == alt_work
+            assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
+        # Warm restarted worker: persisted spill verdict alone (no in-process refusals) steps to `alt_block`.
+        sm100_dev = generation.compile_only_gpus("sm100")[0]
+        spilled = {"merged_padded": ("mod", assembled.Binary(
+            "merged_padded", "launch", 168, 0, "mosaic_gpu", spilled=64))}
+        with verdict_store.verdicts_kept_in(str(tmp_path)), refusals.certifying(sm100_dev):
+            identity = refusals._identity(op, ba, mosaic)
+            v_target = report.verdict_target(sm100_dev)
+            v_key = report._verdict_key(identity, merged.MergeConfig(base_block), refusals._reversed(op),
+                                        report.op_provenance(op, ba.arguments), v_target)
+            verdict_store.store_verdict(v_target, v_key, spilled)
+            with refusals.scope():
+                assert merged.launch_work(eq, mosaic) == alt_work
+                assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
+        # Exhausting every candidate block keeps exhaustion explicit (`None`) rather than resurrecting argmin.
+        with refusals.scope():
+            for blk in merged._candidate_blocks(launch.call.width, launch.slices, mosaic=True):
+                refusals.refuse_launch(op, ba, merged.MergeConfig(blk), ("merged_padded",))
+            assert merged.launch_work(eq, mosaic) is None
+            assert merged.priced_launch(launch, mosaic) is None
     assert split.operations > single.operations
     # A tail of several chunks in both families, each walk a chunk of its family's width.
     tail = _state_launch(SPECS["fold"], 40, 80, physical=128)
@@ -479,8 +526,8 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
         # The merge walks stats once before reading both the values and their statistics.
         for role, columns in zip(roles, active, strict=True):
             assert [walk.device_bytes for walk in role.walks] == [chunk * 2 * 4, chunk * (columns + 2) * 4]
-    assert merged._planned_block(tail, mosaic, merge=None)[1].device_bytes < merged._planned_block(
-        tail, triton, merge=None)[1].device_bytes
+    assert merged._planned_candidate(tail, mosaic, merge=None).work.device_bytes < merged._planned_candidate(
+        tail, triton, merge=None).work.device_bytes
 
 
 def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_target():
@@ -503,7 +550,7 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
         output = Hook(hook, (Side(g_s, template.Kind.OUTPUT),))
         launch = merged.merge_launch(spec, p_s, s_s, queries=4, width=width, out_dtype=jnp.bfloat16,
                                      out_heads=8, output=output)
-        return merged._planned_block(launch, mosaic, merge=None)[1]
+        return merged._planned_candidate(launch, mosaic, merge=None).work
 
     w_off = price(ctx_hook)
     token = _CTX_HOOK_MODE.set("sigmoid")
@@ -642,7 +689,7 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
     full = merged.merge_launch(spec, padded, stacked, queries=4, width=128, out_dtype=jnp.bfloat16,
                                out_heads=8, output=output)
     key = merged._hook_program(hooked, full.call.output_kinds, full.sides, 2, 64)
-    work_full, launched_full = merged._launch_for_block(full, 64, mosaic, "tcgen05", key)
+    work_full, launched_full, _ = merged._block_work(full, 64, mosaic, "tcgen05", key)
     expected_full = emission.repeated(
         merged._merge_role_work(roles_full[0], 1) + merged._merge_role_work(roles_full[1], 1), 8)
     assert launched_full == 16
@@ -653,7 +700,7 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
     assert roles_tail[0].fixed.device_bytes > roles_tail[1].fixed.device_bytes
     tail = merged.merge_launch(spec, padded, stacked, queries=4, width=80, out_dtype=jnp.bfloat16,
                                out_heads=8)
-    work_tail, _ = merged._launch_for_block(tail, 64, mosaic, "tcgen05", None)
+    work_tail, _, _ = merged._block_work(tail, 64, mosaic, "tcgen05", None)
     expected_tail = emission.repeated(
         merged._merge_role_work(roles_tail[0], 1) + merged._merge_role_work(roles_tail[1], 1), 8)
     assert emitted_fields(work_tail, expected_tail) == expected_tail
@@ -661,7 +708,7 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
 
 
 def test_merge_role_cache_matches_uncached_across_split_counts():
-    """`merged._launch_for_block` caches emitted body roles in `_MERGE_ROLES` across split counts sharing
+    """`merged._block_work` caches emitted body roles in `_MERGE_ROLES` across split counts sharing
     `(chunk_width, multi_chunk)` and produces bit-exact `(Work, launched)` against uncached emission on both
     Mosaic GPU (`tcgen05`) and Pallas Triton (`sm90`)."""
     spec = SPECS["fold"]
@@ -674,7 +721,7 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
             stacked = jax.ShapeDtypeStruct((1, 2, 2, slices, 16), jnp.float32)
             launch = merged.merge_launch(spec, padded, stacked, queries=4, width=128,
                                          out_dtype=jnp.bfloat16, out_heads=8)
-            return merged._launch_for_block(launch, 64, target, family, None)
+            return merged._block_work(launch, 64, target, family, None)[:2]
 
         cached = {slices: priced(slices) for slices in (2, 4, 8, 16, 32, 64, 128)}
         assert 1 <= len(merged._MERGE_ROLES) < len(cached), target_name

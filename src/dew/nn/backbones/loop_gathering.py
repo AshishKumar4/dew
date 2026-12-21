@@ -24,7 +24,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _cache
 from dew.batch import FROZEN, merge, part, thaw, unboxed
-from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
+from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, kept_axes, logical_spec, mesh_axes, spec_axes
 
 from .. import programs
 from ..cross_pass import MERGE_PREFIX
@@ -33,16 +33,25 @@ from ..pass_rules import residual_reads
 from ..protocols import COPIES, GATHERED_COPY, Looped, LoopGathering
 from ..sharding import (
     RESIDUAL,
+    _all_gathered,
+    auto_part,
+    boxed,
+    boxed_axes,
     constrained,
+    current_boxes,
     explicit_over,
     gathered_over,
+    handed_aligned_spec,
     handed_over,
-    on_shards,
+    handed_spec,
+    manual_map,
     parameter_path,
     placed_layout,
-    splits_beside,
+    reordered_placement,
+    ruled_boxes,
     stacked_axes,
     stored_at,
+    stored_on,
     typed_on,
 )
 from .decoder_stack import Loop, banked_collections
@@ -228,16 +237,34 @@ def _one_pass(module, x, *, span: tuple[int, int], train: bool, inputs: Mapping,
 
 def handed_copy(leaf: jax.Array, axes: Collection[str],
                 mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh, *, spec=None) -> jax.Array:
-    """Hand each shard its own whole matrix. The leading axis partitions the copies
-    and their partial gradients, which the caller reduces once after the last read."""
+    """Hand each shard of `axes` its own copy of `leaf` while retaining any non-`axes` placement (such as
+    tensor parallelism; row 17651). The leading axis partitions the copies and their partial gradients,
+    which the caller reduces once after the last read."""
     stacked = stacked_axes(mesh, axes)
-    placement = jax.sharding.PartitionSpec(stacked)
+    leaf_sharding = leaf.sharding if isinstance(leaf, jax.ShapeDtypeStruct) else (
+        jax.typeof(leaf).sharding if isinstance(leaf, jax.Array) else None)
+    leaf_spec = (spec if spec is not None
+                 else leaf_sharding.spec if isinstance(leaf_sharding, jax.sharding.NamedSharding) else None)
+    placement = handed_spec(leaf_spec, leaf.ndim, stacked)
     if spec is not None:
-        # A query differentiates the gather, whose transpose scatters partial sums; a window folds its own.
-        return on_shards(lambda local: local[None], placement, (leaf,), gathered={0: spec})
+        # Rearrange any dimension mixing stacked before retained axes once at handoff, then gather over
+        # `stacked` alone so non-`stacked` shards stay in place (row 17651).
+        aligned = handed_aligned_spec(spec, stacked)
+        assert aligned is not None
+        gather_spec = kept_axes(aligned, set(stacked).__contains__)
+        moved = reordered_placement(leaf, spec, aligned)
+        return manual_map(lambda local: _all_gathered(local, gather_spec)[None],
+                          in_specs=aligned, out_specs=placement)(moved)
     count = math.prod(mesh.shape[name] for name in stacked)
-    stacked_spec = jax.sharding.NamedSharding(mesh, placement)
-    return jax.lax.with_sharding_constraint(jnp.broadcast_to(leaf[None], (count, *leaf.shape)), stacked_spec)
+    copied = jnp.broadcast_to(leaf[None], (count, *leaf.shape))
+    explicit = set(mesh.explicit_axes)
+    if explicit:
+        copied = jax.sharding.reshard(copied, jax.sharding.NamedSharding(
+            mesh, kept_axes(placement, explicit.__contains__)))
+    if leaf_spec is not None and (not mesh.auto_axes or isinstance(leaf, jax.ShapeDtypeStruct)):
+        return jax.lax.with_sharding_constraint(
+            copied, jax.sharding.NamedSharding(mesh, auto_part(placement, mesh)))
+    return copied
 
 
 def gatherable(variables: Mapping[str, Mapping], span: tuple[int, int], fsdp: int) -> bool:
@@ -279,11 +306,18 @@ def _named_leaves(tree):
 def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], bool], *, scope=()) -> dict:
     """Stack the selected matrices at their paths beneath params."""
     layout, copies = placed_layout() if scope else None, {}
-    for path, leaf in _named_leaves(unboxed(params)):
-        if keep(path, leaf.ndim):
-            keys = tuple(map(jax.tree_util.DictKey, (*scope, *path)))
-            spec = None if layout is None else layout.leaf_spec(mesh, keys, leaf)
-            copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
+    stored = None if layout is None else stored_on(mesh)
+    nested = params
+    for key in reversed(scope):
+        nested = {key: nested}
+    declared = (boxed(ruled_boxes({**current_boxes(), **boxed_axes(nested)}, axis_rules()))
+                if layout is not None else contextlib.nullcontext())
+    with declared:
+        for path, leaf in _named_leaves(unboxed(params)):
+            if keep(path, leaf.ndim):
+                keys = tuple(map(jax.tree_util.DictKey, (*scope, *path)))
+                spec = None if layout is None else layout.leaf_spec(stored, keys, leaf)
+                copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
     return unflatten_dict(copies)
 
 
@@ -299,7 +333,7 @@ def query_weights(model, variables, token_shape, *, component: str | None = None
     if gathered_passes(model, source, mesh) is None:
         return variables
     axes = gathered_axes(stream_axes(axis_rules(), token_shape=token_shape, mesh=mesh))
-    if splits_beside(mesh, axes):
+    if not stacked_axes(mesh, axes):
         return variables
 
     def reads(path, rank):
@@ -420,9 +454,10 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
             return jax.sharding.reshard(raw, layout.leaf_spec(mesh, keys, raw))
         summed = summed_reads(loop, span, path, raw.ndim)
         if path in handed and summed:
+            spec = layout.leaf_spec(stored_on(mesh), keys, raw)
             if path in copies:
-                copies[path] = handed_over(unboxed(copies[path]), axes)
-            return handed_over(handed.pop(path), axes)
+                copies[path] = handed_over(unboxed(copies[path]), axes, spec=spec)
+            return handed_over(handed.pop(path), axes, spec=spec)
         replicated = GATHERED_COPY in variables and _read_leaf(loop, path[0])
         if not (replicated or gathered_reads(loop, span, path)):
             return raw

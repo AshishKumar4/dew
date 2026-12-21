@@ -90,11 +90,14 @@ def _in_payloads(tree: Mapping, profiles: TreePath | None) -> dict[str, dict]:
     rest = dict(tree)
     payloads: dict[str, dict] = {MODEL: {}, PROFILES: {}, RESUME: {}}
     held = None if profiles is None else _at(rest, profiles)
-    found = None if held is None else _power_profiles(held)
+    found = None if held is None else _power_profiles(held, allow_partial=True)
     if profiles is not None and found is not None:
         # Their place in the optimizer state holds no leaf, which every reader of a step's trees keeps.
         payloads[PROFILES] = {'averages': _averages_of(found)}
-        rest = _with(rest, profiles, _with_averages(held, None))
+        if isinstance(held, Mapping) and set(held) == {'averages'} and len(profiles) == 1:
+            rest.pop(profiles[0], None)
+        else:
+            rest = _with(rest, profiles, _with_averages(held, None, allow_partial=True))
     for name, value in rest.items():
         payloads[MODEL if name in MODEL_STATE else RESUME][name] = value
     return {payload: fields for payload, fields in payloads.items() if fields}
@@ -107,8 +110,11 @@ def _from_payloads(payloads: Mapping[str, Mapping], profiles: TreePath | None) -
             for name, value in (payloads.get(payload) or {}).items()}
     averages = payloads.get(PROFILES)
     held = None if profiles is None else _at(tree, profiles)
-    if profiles is not None and averages is not None and held is not None:
-        tree = _with(tree, profiles, _with_averages(held, averages['averages']))
+    if profiles is not None and averages is not None:
+        if held is not None:
+            tree = _with(tree, profiles, _with_averages(held, averages['averages'], allow_partial=True))
+        else:
+            tree = _with(tree, profiles, {'averages': averages['averages']})
     return tree
 
 

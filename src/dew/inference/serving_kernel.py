@@ -12,6 +12,7 @@ scheduler in `serving` only feeds and reads them.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 from collections.abc import Callable, Hashable, Mapping
 
@@ -799,7 +800,8 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
 def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
                       state: Slots, shardings: Slots, rows: NamedSharding | None,
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
-                      grammar: Grammar | None, progress: Progress, head: int = 0
+                      grammar: Grammar | None, progress: Progress, head: int = 0, *,
+                      pooled: bool = False
                       ) -> tuple[Formats, Step | None]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, and the decode-only
     step that chose it where it takes the state in that layout.
@@ -815,8 +817,6 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     `state` is abstract: choosing the layout allocates nothing. `shardings`
     places each leaf (`state_shardings`).
     """
-    from dew.nn.kernels.tuning_run import tune
-
     resident, carried = split_donated(state)
 
     def automatic(half: Slots) -> Formats:
@@ -831,11 +831,12 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     program = _compiled(automatic(resident), automatic(carried), rows, compiler_options() or None)
     arguments = (model, params, pad_id, placement, steps, abstract(resident), abstract(carried), None,
                  transforms, stopping, grammar, progress, head)
-    # Tuned first: a program a block hands (`dew.training.ahead.kept`) is the one its tuned lowering is, which
-    # its compile finds by its fingerprint and runs, compiling nothing.
-    stated = (*arguments, True)  # `_stepped`'s last static argument: its weights stated settled
-    tune(lambda: program.lower(*stated))
-    compiled, settled = settled_executable(program.compiled, arguments)
+    from dew.nn.kernels import tuning_run
+
+    # Compile the settled tuned lowering directly at the agreed boundary (`collective=pooled` so single-
+    # process servers under jax.distributed never enter a pool-wide collective; row 18968).
+    compiled, settled = settled_executable(
+        functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments)
     formats = joined(*compiled.output_formats[1][:2])
     return formats, _reusable(program, compiled, settled, formats)
 
@@ -1056,11 +1057,17 @@ def opened_in(formats: Formats) -> OuterProgram:
     return outer_program(opened, static_argnums=(0, 2, 3, 4, 5, 6, 7), out_shardings=formats)
 
 
-def dispatched(program: OuterProgram) -> Step:
+def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool = False) -> Step:
     """`program`, a server's step, as a `Step` that runs its executables (`settled_executable`), one
     for each size of admission its bucketing pads to and each trace context it runs in (`Fetched`'s), called
     with the dynamic arguments alone: a server's weights, cache and policies keep their shapes and placements
-    from call to call, so no step's Python walks them to build jit's dispatch key."""
+    from call to call, so no step's Python walks them to build jit's dispatch key. When `read_picks` is set,
+    local servers (`pooled=False`) lower under `tuning.reading()` with zero pool collective, while pooled
+    servers (`pooled=True`) settle every admission/count bucket's picks across the pool in lockstep."""
+    import contextlib
+
+    from dew.nn.kernels import tuning
+
     executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
 
     def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
@@ -1072,7 +1079,14 @@ def dispatched(program: OuterProgram) -> Step:
                      stopping, grammar, progress, head)
         held = executables.get(key)
         if held is None:
-            held = executables[key] = settled_executable(program.executable, arguments)
+            if read_picks and pooled:
+                from dew.nn.kernels import tuning_run
+
+                held = executables[key] = settled_executable(
+                    functools.partial(tuning_run.tuned_compiled, program, collective=True), arguments)
+            else:
+                with tuning.reading() if read_picks else contextlib.nullcontext():
+                    held = executables[key] = settled_executable(program.executable, arguments)
         executable, settled = held
         return program.invoked(executable, (*arguments, settled), {}, params, resident, carried,
                                admission, transforms, stopping, grammar, progress)

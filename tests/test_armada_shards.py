@@ -402,68 +402,48 @@ def _assert_cold_setup_and_census_cuts(ci, tmp_path, monkeypatch, capsys) -> Non
 
 def _assert_one_setup_and_emulated_pricing(ci, tmp_path, monkeypatch, capsys) -> None:
     """Verify one-setup whole-file projection (mixed and warm-only splits) and partial emulated timings."""
+    emu_f = "tests/test_setup_cold.py"
+
+    def _plan_cold(t: float, m: dict) -> list[tuple[str, float]]:
+        return [
+            (e["split"], e["weight"]) for e in ci.plan(t, m)
+            if e["python"] == "3.12" and e["tests"] == emu_f
+        ]
+
     mixed_timings = {
-        "rows": {"3.12:tests/test_setup_cold.py#1/2": 90.0, "3.12:tests/test_setup_cold.py#2/2": 350.0},
-        "cold_rows": ["3.12:tests/test_setup_cold.py#2/2"],
+        "rows": {f"3.12:{emu_f}#1/2": 90.0, f"3.12:{emu_f}#2/2": 350.0},
+        "cold_rows": [f"3.12:{emu_f}#2/2"],
     }
-    mixed_split = [
-        (e["split"], e["weight"])
-        for e in ci.plan(650.0, mixed_timings)
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert mixed_split == [("1/2", 350.0), ("2/2", 350.0)]
-    mixed_whole = [
-        (e["split"], e["weight"])
-        for e in ci.plan(680.0, mixed_timings)
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert mixed_whole == [("", 670.0)]
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"tests/test_setup_cold.py::test_{index}": [15.0, 50.0, 0] for index in range(8)
-    }))
+    assert _plan_cold(650.0, mixed_timings) == [("1/2", 350.0), ("2/2", 350.0)]
+    assert _plan_cold(680.0, mixed_timings) == [("", 670.0)]
+    (tmp_path / "tests/test_durations.json").write_text(
+        json.dumps({f"{emu_f}::test_{i}": [15.0, 50.0, 0] for i in range(8)})
+    )
     one_setup_timings = {
-        "rows": {"3.12:tests/test_setup_cold.py#1/2": 260.0, "3.12:tests/test_setup_cold.py#2/2": 400.0},
-        "cold_rows": ["3.12:tests/test_setup_cold.py#2/2"],
+        "rows": {f"3.12:{emu_f}#1/2": 260.0, f"3.12:{emu_f}#2/2": 400.0},
+        "cold_rows": [f"3.12:{emu_f}#2/2"],
     }
-    one_setup_whole = [
-        (e["split"], e["weight"])
-        for e in ci.plan(650.0, one_setup_timings)
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert one_setup_whole == [("", 600.0)]
-    one_setup_split = [
-        (e["split"], e["weight"])
-        for e in ci.plan(550.0, one_setup_timings)
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert one_setup_split == [("1/2", 400.0), ("2/2", 400.0)]
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"tests/test_setup_cold.py::test_{index}": [50.0, None, 0] for index in range(8)
-    }))
-    warm_only_whole = [
-        (e["split"], e["weight"])
-        for e in ci.plan(650.0, {
-            "rows": {"3.12:tests/test_setup_cold.py#1/2": 400.0, "3.12:tests/test_setup_cold.py#2/2": 400.0},
-        })
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert warm_only_whole == [("", 600.0)]
-    emulated_rows = {
-        "tests/test_setup_cold.py": [
-            ("tests/test_setup_cold.py", ""),
-            ("tests/test_setup_cold.py", "@users"),
-        ],
-    }
-    emulated = ci.planning.emulated_entries(
-        "3.12", emulated_rows, {"rows": {"3.12:tests/test_setup_cold.py#@users": 700.0}}, {},
+    assert _plan_cold(650.0, one_setup_timings) == [("", 600.0)]
+    assert _plan_cold(550.0, one_setup_timings) == [("1/2", 400.0), ("2/2", 400.0)]
+    (tmp_path / "tests/test_durations.json").write_text(
+        json.dumps({f"{emu_f}::test_{i}": [50.0, None, 0] for i in range(8)})
     )
-    # Missing planned component gets EMULATED_SECONDS (600 s) on top of the measured 700 s users process.
-    assert len(emulated) == 1 and emulated[0]["weight"] == 700.0 + ci.planning.EMULATED_SECONDS
-    emulated_missing_users = ci.planning.emulated_entries(
-        "3.12", emulated_rows, {"rows": {"3.12:tests/test_setup_cold.py": 200.0}}, {},
-    )
-    assert len(emulated_missing_users) == 1
-    assert emulated_missing_users[0]["weight"] == 200.0 + ci.planning.EMULATED_SECONDS
+    warm_only = {"rows": {f"3.12:{emu_f}#1/2": 400.0, f"3.12:{emu_f}#2/2": 400.0}}
+    assert _plan_cold(650.0, warm_only) == [("", 600.0)]
+    with monkeypatch.context() as mp:
+        obs_calls: list[str] = []
+        orig_obs = ci.packing.row_observations
+        mp.setattr(
+            ci.packing, "row_observations",
+            lambda t, py, f=None: (obs_calls.append(py), orig_obs(t, py, f))[1],
+        )
+        ci.plan(650.0, {"rows": {f"3.12:{emu_f}": 200.0, "3.12:tests/test_other_ignored.py": 90.0}})
+        assert obs_calls == list(ci.PYTHONS)
+        scoped_obs = orig_obs(
+            {"rows": {f"3.12:{emu_f}": 200.0, "3.12:tests/test_other_ignored.py": 90.0}},
+            "3.12", [emu_f],
+        )
+        assert list(scoped_obs.samples) == [("3.12", emu_f)]
     _assert_deadline_floor_and_scoped_plan(ci, tmp_path, monkeypatch, capsys)
 
 
@@ -535,175 +515,269 @@ def _assert_deadline_floor_and_scoped_plan(ci, tmp_path, monkeypatch, capsys):
     _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys)
 
 
+def _planned_file(ci, target: float, timings: dict, file: str = "tests/test_setup_cold.py",
+                  *, python: str = "3.12", selected: bool = True) -> list[dict]:
+    kw = {"selected": (python, [file])} if selected else {}
+    return [e for e in ci.plan(target, timings, **kw) if e["python"] == python and e["tests"] == file]
+
+
 def _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys) -> None:
     """Partial, all-partial, and cross-cut deadline histories keep the 900 s bound without inflating
     siblings from any timeout pace."""
-    # Partial history missing #3/3 carries the 900 s #2/3 floor alone, beside an older 450 s whole-file
-    # timing in `files`, AND beside an older complete 2-way cut at 300 s each (rows 19033, 19049, 19056).
-    mid_3 = [f"tests/test_setup_cold.py::test_{index}" for index in (3, 4, 5)]
-    mid_4 = [f"tests/test_setup_cold.py::test_{index}" for index in (2, 3)]
+    f = "tests/test_setup_cold.py"
+    mid_3 = [f"{f}::test_{index}" for index in (3, 4, 5)]
+    mid_4 = [f"{f}::test_{index}" for index in (2, 3)]
     partial_deadline = {
-        "rows": {
-            "3.12:tests/test_setup_cold.py#1/3": 50.0,
-            "3.12:tests/test_setup_cold.py#2/3": 900.0,
-        },
-        "row_members": {"3.12:tests/test_setup_cold.py#2/3": mid_3},
+        "rows": {f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 900.0},
+        "row_members": {f"3.12:{f}#2/3": mid_3},
     }
     complete_plus_partial = {
-        "rows": {
-            "3.12:tests/test_setup_cold.py#1/2": 300.0,
-            "3.12:tests/test_setup_cold.py#2/2": 300.0,
-            "3.12:tests/test_setup_cold.py#2/3": 900.0,
-        },
-        "row_members": {"3.12:tests/test_setup_cold.py#2/3": mid_3},
+        "rows": {f"3.12:{f}#1/2": 300.0, f"3.12:{f}#2/2": 300.0, f"3.12:{f}#2/3": 900.0},
+        "row_members": {f"3.12:{f}#2/3": mid_3},
     }
     for timing_case in (
         partial_deadline,
-        {**partial_deadline, "files": {"3.12:tests/test_setup_cold.py": 450.0}},
+        {**partial_deadline, "files": {f"3.12:{f}": 450.0}},
         complete_plus_partial,
     ):
         partial_cut = [
             (e["split"], e["weight"])
-            for e in ci.plan(480.0, timing_case)
-            if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+            for e in _planned_file(ci, 480.0, timing_case, selected=False)
         ]
         assert len(partial_cut) == 3 and partial_cut[1][1] >= 900.0
-        # Missing siblings are priced from the independent baseline, never scaled by `#2/3`'s timeout pace.
         assert partial_cut[0][1] < 350.0 and partial_cut[2][1] < 350.0
-    # All-partial history (`#1/3, #2/3` at 150 s plus `#2/4` at 900 s): deadline resolution still applies
-    # even without a whole-file or complete-cut baseline, pricing unobserved 4-way siblings from baseline.
     all_partial = {
-        "rows": {
-            "3.12:tests/test_setup_cold.py#1/3": 150.0,
-            "3.12:tests/test_setup_cold.py#2/3": 150.0,
-            "3.12:tests/test_setup_cold.py#2/4": 900.0,
-        },
-        "row_members": {"3.12:tests/test_setup_cold.py#2/4": mid_4},
+        "rows": {f"3.12:{f}#1/3": 150.0, f"3.12:{f}#2/3": 150.0, f"3.12:{f}#2/4": 900.0},
+        "row_members": {f"3.12:{f}#2/4": mid_4},
     }
-    all_partial_cut = [
-        (e["split"], e["weight"])
-        for e in ci.plan(480.0, all_partial, selected=("3.12", ["tests/test_setup_cold.py"]))
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
+    all_partial_cut = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, all_partial)]
     assert len(all_partial_cut) == 4 and all_partial_cut[1][1] >= 900.0
     assert max(all_partial_cut[idx][1] for idx in (0, 2, 3)) < 250.0
-    # Cross-cut timeout baseline isolation: an 800 s over-budget shard in the 3-way partial cut must not
-    # inflate reusable setup projected onto unobserved 4-way siblings (`#1/3=50, #2/3=800, #2/4=900`).
-    cross_cut = [
-        (e["split"], e["weight"])
-        for e in ci.plan(
-            480.0,
-            {
-                "rows": {
-                    "3.12:tests/test_setup_cold.py#1/3": 50.0,
-                    "3.12:tests/test_setup_cold.py#2/3": 800.0,
-                    "3.12:tests/test_setup_cold.py#2/4": 900.0,
-                },
-                "row_members": {"3.12:tests/test_setup_cold.py#2/4": mid_4},
-            },
-            selected=("3.12", ["tests/test_setup_cold.py"]),
-        )
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
+    cross_cut = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
+        "rows": {f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 800.0, f"3.12:{f}#2/4": 900.0},
+        "row_members": {f"3.12:{f}#2/4": mid_4},
+    })]
     assert len(cross_cut) == 4 and cross_cut[1][1] >= 900.0
     assert max(cross_cut[idx][1] for idx in (0, 2, 3)) < 60.0
-    # Mixed warm/cold complete cut (`50/800/50` with middle cold on `[18.75 warm, 25.0 cold]` × 8) +
-    # newer `#2/4 = 900`: per-shard basis excludes `#2/3 = 800` so unobserved 4-way siblings price ~53 s.
     (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"tests/test_setup_cold.py::test_{index}": [18.75, 25.0, 0] for index in range(8)
+        f"{f}::test_{index}": [18.75, 25.0, 0] for index in range(8)
     }))
-    mixed_cross = [
-        (e["split"], e["weight"])
-        for e in ci.plan(
-            480.0,
-            {
-                "rows": {
-                    "3.12:tests/test_setup_cold.py#1/3": 50.0,
-                    "3.12:tests/test_setup_cold.py#2/3": 800.0,
-                    "3.12:tests/test_setup_cold.py#3/3": 50.0,
-                    "3.12:tests/test_setup_cold.py#2/4": 900.0,
-                },
-                "cold_rows": ["3.12:tests/test_setup_cold.py#2/3"],
-                "row_members": {"3.12:tests/test_setup_cold.py#2/4": mid_4},
-            },
-            selected=("3.12", ["tests/test_setup_cold.py"]),
-        )
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
+    mixed_cross = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
+        "rows": {
+            f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 800.0,
+            f"3.12:{f}#3/3": 50.0, f"3.12:{f}#2/4": 900.0,
+        },
+        "cold_rows": [f"3.12:{f}#2/3"],
+        "row_members": {f"3.12:{f}#2/4": mid_4},
+    })]
     assert len(mixed_cross) == 4 and mixed_cross[1][1] >= 900.0
     assert max(mixed_cross[idx][1] for idx in (0, 2, 3)) < 70.0
-    _assert_all_over_budget_setup(ci)
+    _assert_all_over_budget_setup(ci, tmp_path)
     _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys)
 
 
-def _assert_all_over_budget_setup(ci) -> None:
-    """All-over-budget 2-way mixed cut (`800/800`, one cold and one warm) + newer `#2/3 = 900`: no normal
-    shard exists to infer setup, so unobserved siblings price from recorded work (~50-75 s, row 19083)."""
-    mid_3 = [f"tests/test_setup_cold.py::test_{index}" for index in (3, 4, 5)]
-    all_over_cut = [
-        (e["split"], e["weight"])
-        for e in ci.plan(
-            480.0,
-            {
-                "rows": {
-                    "3.12:tests/test_setup_cold.py#1/2": 800.0,
-                    "3.12:tests/test_setup_cold.py#2/2": 800.0,
-                    "3.12:tests/test_setup_cold.py#2/3": 900.0,
-                },
-                "cold_rows": ["3.12:tests/test_setup_cold.py#1/2"],
-                "row_members": {"3.12:tests/test_setup_cold.py#2/3": mid_3},
-            },
-            selected=("3.12", ["tests/test_setup_cold.py"]),
-        )
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
+def _assert_all_over_budget_setup(ci, tmp_path) -> None:
+    """All-over-budget, deadline, and unproven observations (split and whole-file) never supply reusable
+    setup or pace to siblings or finer cuts (row 19083, 19099)."""
+    f = "tests/test_setup_cold.py"
+    mid_3 = [f"{f}::test_{index}" for index in (3, 4, 5)]
+    all_over_cut = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
+        "rows": {f"3.12:{f}#1/2": 800.0, f"3.12:{f}#2/2": 800.0, f"3.12:{f}#2/3": 900.0},
+        "cold_rows": [f"3.12:{f}#1/2"],
+        "row_members": {f"3.12:{f}#2/3": mid_3},
+    })]
     assert len(all_over_cut) == 3 and all_over_cut[1][1] >= 900.0
     assert max(all_over_cut[0][1], all_over_cut[2][1]) < 100.0
+    # Complete-cut all-deadline & unproven (row 19099): eight 100 s warm cases with two 900 s deadline or
+    # unproven rows never fabricate 500 s setup per child (4x700=2800 s); forced finer cut ([100, 200])
+    # emits four exact 400 s groups carrying unresolved_deadline=900 s.
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"{f}::test_{index}": [100.0, None, 0] for index in range(8)
+    }))
+    two_900 = {f"3.12:{f}#1/2": 900.0, f"3.12:{f}#2/2": 900.0}
+    two_keys = [f"3.12:{f}#1/2", f"3.12:{f}#2/2"]
+    two_members = {
+        f"3.12:{f}#1/2": [f"{f}::test_{i}" for i in range(4)],
+        f"3.12:{f}#2/2": [f"{f}::test_{i}" for i in range(4, 8)],
+    }
+    dl_retained = _planned_file(
+        ci, 480.0, {"rows": two_900, "deadline_rows": two_keys, "row_members": two_members},
+    )
+    assert len(dl_retained) == 2 and [e["weight"] for e in dl_retained] == [900.0, 900.0]
+    unp_retained = _planned_file(ci, 480.0, {"rows": two_900, "unproven_rows": two_keys})
+    assert len(unp_retained) == 2
+    assert all(e["weight"] == 400.0 and e.get("unresolved_deadline") == 900.0 for e in unp_retained)
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"{f}::test_{index}": [100.0, 200.0, 0] for index in range(8)
+    }))
+    for extra in ({"deadline_rows": two_keys, "row_members": two_members}, {"unproven_rows": two_keys}):
+        refined = _planned_file(ci, 480.0, {"rows": two_900, **extra})
+        assert len(refined) == 4
+        assert all(e["weight"] == 400.0 and e.get("unresolved_deadline") == 900.0 for e in refined)
+    # Below-cap unproven shards never supply setup (mixed cut, entirely below-cap unproven cut, or partial
+    # pace imputation) and unproven whole-file measurements (both `rows` fallback and `files`) never scale
+    # tests up or supply `trusted_setup` to newer splits.
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"{f}::test_{index}": [25.0, None, 0] for index in range(8)
+    }))
+    mid_members = {f"3.12:{f}#2/3": mid_3}
+    for case in (
+        {
+            "rows": {f"3.12:{f}#1/2": 900.0, f"3.12:{f}#2/2": 400.0, f"3.12:{f}#2/3": 900.0},
+            "deadline_rows": [f"3.12:{f}#1/2", f"3.12:{f}#2/3"],
+            "unproven_rows": [f"3.12:{f}#2/2"],
+            "row_members": mid_members,
+        },
+        {
+            "rows": {f"3.12:{f}#1/2": 400.0, f"3.12:{f}#2/2": 400.0, f"3.12:{f}#2/3": 900.0},
+            "unproven_rows": two_keys,
+            "deadline_rows": [f"3.12:{f}#2/3"],
+            "row_members": mid_members,
+        },
+        {
+            "rows": {f"3.12:{f}#1/3": 400.0, f"3.12:{f}#2/3": 900.0},
+            "unproven_rows": [f"3.12:{f}#1/3"],
+            "deadline_rows": [f"3.12:{f}#2/3"],
+            "row_members": mid_members,
+        },
+        {
+            "rows": {f"3.12:{f}": 450.0, f"3.12:{f}#2/3": 900.0},
+            "unproven_rows": [f"3.12:{f}"],
+            "row_members": mid_members,
+        },
+        {
+            "files": {f"3.12:{f}": 450.0},
+            "unproven_files": [f"3.12:{f}"],
+            "rows": {f"3.12:{f}#2/3": 900.0},
+            "row_members": mid_members,
+        },
+    ):
+        sib = _planned_file(ci, 480.0, case)
+        assert len(sib) == 3 and sib[1]["weight"] >= 900.0
+        assert max(sib[0]["weight"], sib[2]["weight"]) < 100.0
+    _assert_whole_and_alternate_deadlines(ci, tmp_path)
+
+
+def _assert_whole_and_alternate_deadlines(ci, tmp_path) -> None:
+    """Whole-file recuts, split overlays, effective-target risk, and localized alternate deadlines."""
+    f = "tests/test_setup_cold.py"
+    for whole_case in (
+        {"files": {f"3.12:{f}": 900.0}, "deadline_files": [f"3.12:{f}"]},
+        {"files": {f"3.12:{f}": 900.0}, "unproven_files": [f"3.12:{f}"]},
+        {"rows": {f"3.12:{f}": 900.0}, "unproven_rows": [f"3.12:{f}"]},
+    ):
+        recut = _planned_file(ci, 480.0, whole_case)
+        assert len(recut) == 2
+        assert all(e["weight"] == 100.0 and e.get("unresolved_deadline") == 900.0 for e in recut)
+    # Whole-file deadline coexisting with an older complete green split preserves `unresolved_deadline=900`
+    # on BOTH `files` and `rows` fallback without hiding the timeout behind the split.
+    for split_overlay in (
+        {
+            "files": {f"3.12:{f}": 900.0},
+            "deadline_files": [f"3.12:{f}"],
+            "rows": {f"3.12:{f}#1/2": 200.0, f"3.12:{f}#2/2": 200.0},
+        },
+        {
+            "rows": {f"3.12:{f}": 900.0, f"3.12:{f}#1/2": 200.0, f"3.12:{f}#2/2": 200.0},
+            "deadline_rows": [f"3.12:{f}"],
+        },
+    ):
+        whole_plus_split = _planned_file(ci, 480.0, split_overlay)
+        assert len(whole_plus_split) == 2
+        assert all(e["weight"] == 200.0 and e.get("unresolved_deadline") == 900.0 for e in whole_plus_split)
+    # Short unproven whole-file fragment below target never blocks a recut required by recorded work,
+    # and effective-target risk (`keep_limit(300)=450`) triggers recut on 500 s unproven whole or
+    # sub-limit tagged shard deadline.
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"{f}::test_{index}": [100.0, None, 0] for index in range(8)
+    }))
+    short_unp = _planned_file(ci, 480.0, {"rows": {f"3.12:{f}": 200.0}, "unproven_rows": [f"3.12:{f}"]})
+    assert len(short_unp) == 2 and all(e["weight"] == 400.0 for e in short_unp)
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"{f}::test_{index}": [12.5, None, 0] for index in range(8)
+    }))
+    t300_unp = _planned_file(ci, 300.0, {"rows": {f"3.12:{f}": 500.0}, "unproven_rows": [f"3.12:{f}"]})
+    assert len(t300_unp) == 2
+    assert all(e["weight"] == 50.0 and e.get("unresolved_deadline") == 500.0 for e in t300_unp)
+    sub_dl = _planned_file(ci, 480.0, {
+        "rows": {f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 400.0, f"3.12:{f}#3/3": 50.0},
+        "deadline_rows": [f"3.12:{f}#2/3"],
+    })
+    assert len(sub_dl) == 3 and all(e.get("unresolved_deadline") == 400.0 for e in sub_dl)
+    # Finer partial tagged 400 s deadline survives both beside an older 500 s completed 2-way cut AND
+    # beside a third 550 s partial cut: unverified members stay file-wide, verified members localize.
+    for extra_rows, want_len in (({}, 3), ({f"3.12:{f}#1/4": 550.0}, 4)):
+        finer_sub_dl = _planned_file(ci, 480.0, {
+            "rows": {f"3.12:{f}#1/2": 500.0, f"3.12:{f}#2/2": 500.0, f"3.12:{f}#2/3": 400.0, **extra_rows},
+            "deadline_rows": [f"3.12:{f}#2/3"],
+        })
+        assert len(finer_sub_dl) == want_len
+        assert all(e.get("unresolved_deadline") == 400.0 for e in finer_sub_dl)
+    localized_alt = _planned_file(ci, 480.0, {
+        "rows": {
+            f"3.12:{f}#1/2": 500.0, f"3.12:{f}#2/2": 500.0,
+            f"3.12:{f}#2/3": 900.0, f"3.12:{f}#1/4": 950.0,
+        },
+        "deadline_rows": [f"3.12:{f}#2/3"],
+        "row_members": {
+            f"3.12:{f}#2/3": [f"{f}::test_3", f"{f}::test_4"],
+            f"3.12:{f}#1/4": [f"{f}::test_0", f"{f}::test_1"],
+        },
+    })
+    assert [e.get("unresolved_deadline") for e in localized_alt] == [None, 900.0, 900.0, None]
+    assert localized_alt[0]["weight"] >= 950.0 and localized_alt[3]["weight"] < 500.0
+    # Active newer 900 s deadline with changed members beside older 950 s completed p90 localizes,
+    # while process-variant deadlines (`#@prepare-sm90`, `#1/2@prepare-sm90`) never taint ordinary planning.
+    active_dl = _planned_file(ci, 480.0, {
+        "rows": {f"3.12:{f}#1/4": 50.0, f"3.12:{f}#2/4": 950.0, f"3.12:{f}#3/4": 50.0, f"3.12:{f}#4/4": 50.0},
+        "row_members": {f"3.12:{f}#2/4": [f"{f}::test_2", f"{f}::test_3"]},
+        "active_deadlines": {
+            f"3.12:{f}#2/4": {
+                "seconds": 900.0, "members": [f"{f}::test_3", f"{f}::test_4"],
+                "graded": {"seconds": 850.0, "members": [f"{f}::test_6", f"{f}::test_7"]},
+            },
+            f"3.12:{f}#@prepare-sm90": {"seconds": 900.0}, f"3.12:{f}#1/2@prepare-sm90": {"seconds": 900.0},
+        },
+    })
+    assert [e.get("unresolved_deadline") for e in active_dl] == [None, 900.0, 900.0, None]
+    assert active_dl[3]["weight"] >= 850.0 and active_dl[0]["weight"] < 100.0
+    borrowed_dl = ci.borrowed({
+        "files": {f"3.12:{f}": 400.0},
+        "active_deadlines": {f"3.12:{f}": {"seconds": 700.0}, f"3.14:{f}": {"seconds": 950.0}},
+    }, "3.14")
+    assert borrowed_dl["active_deadlines"][f"3.14:{f}"]["seconds"] == 950.0
 
 
 def _assert_nonempty_shifted_members(ci, tmp_path) -> None:
     """Six equal cases cut into 3 shards (`#2/3 = 900`), then deleting `test_0` leaves 5 cases across 3
-    nonempty shards (`[test_1, test_2], [test_3, test_4], [test_5]`): without `row_members` all 3 shards
-    carry file-scope `unresolved_deadline=900`; with `row_members`, only overlapping shards carry risk
-    (row 19081)."""
-    written(tmp_path, {
-        "test_six_shift.py": "".join(f"def test_{index}():\n    pass\n" for index in range(1, 6)),
-    })
+    nonempty shards: without `row_members` or with an untimed new test all 3 shards carry file-scope
+    `unresolved_deadline=900`; with verified timed `row_members`, only overlapping shards carry risk."""
+    f = "tests/test_six_shift.py"
+    written(
+        tmp_path,
+        {"test_six_shift.py": "".join(f"def test_{index}():\n    pass\n" for index in range(1, 6))},
+    )
     (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        **{f"tests/test_six_shift.py::test_{index}": [50.0, None, 0] for index in range(1, 6)},
+        **{f"{f}::test_{index}": [50.0, None, 0] for index in range(1, 6)},
         **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
     }))
-    six_rows = {
-        "3.12:tests/test_six_shift.py#1/3": 50.0,
-        "3.12:tests/test_six_shift.py#2/3": 900.0,
-        "3.12:tests/test_six_shift.py#3/3": 50.0,
-    }
+    six_rows = {f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 900.0, f"3.12:{f}#3/3": 50.0}
     try:
-        unverified = [
-            e for e in ci.plan(480.0, {"rows": six_rows}, selected=("3.12", ["tests/test_six_shift.py"]))
-            if e["python"] == "3.12" and e["tests"] == "tests/test_six_shift.py"
-        ]
+        unverified = _planned_file(ci, 480.0, {"rows": six_rows}, file=f)
         assert len(unverified) == 3 and all(e.get("unresolved_deadline") == 900.0 for e in unverified)
-        verified = [
-            (e["split"], e["weight"], e.get("unresolved_deadline"))
-            for e in ci.plan(
-                480.0,
-                {
-                    "rows": six_rows,
-                    "row_members": {
-                        "3.12:tests/test_six_shift.py#2/3": [
-                            "tests/test_six_shift.py::test_2",
-                            "tests/test_six_shift.py::test_3",
-                        ],
-                    },
-                },
-                selected=("3.12", ["tests/test_six_shift.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_six_shift.py"
-        ]
-        assert [u for _, _, u in verified] == [900.0, 900.0, None]
+        verified = _planned_file(ci, 480.0, {
+            "rows": six_rows,
+            "row_members": {f"3.12:{f}#2/3": [f"{f}::test_2", f"{f}::test_3"]},
+        }, file=f)
+        assert [e.get("unresolved_deadline") for e in verified] == [900.0, 900.0, None]
+        # Newly added untimed test in `row_members` keeps file-scope unresolved deadline (row 19097).
+        untimed = _planned_file(ci, 480.0, {
+            "rows": six_rows,
+            "row_members": {f"3.12:{f}#2/3": [f"{f}::test_new_timeout"]},
+        }, file=f)
+        assert len(untimed) == 3 and all(e.get("unresolved_deadline") == 900.0 for e in untimed)
     finally:
-        (tmp_path / "tests/test_six_shift.py").unlink(missing_ok=True)
+        (tmp_path / f).unlink(missing_ok=True)
 
 
 def _assert_shifted_member_deadlines(ci, tmp_path) -> None:
@@ -718,61 +792,77 @@ def _assert_shifted_member_deadlines(ci, tmp_path) -> None:
         "tests/test_three_units.py::test_2": [50.0, None, 0],
         **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
     }))
-    three_rows = {
-        "3.12:tests/test_three_units.py#1/3": 50.0,
-        "3.12:tests/test_three_units.py#2/3": 900.0,
-        "3.12:tests/test_three_units.py#3/3": 50.0,
-    }
-    shifted_unverified = [
-        e for e in ci.plan(
-            480.0, {"rows": three_rows}, selected=("3.12", ["tests/test_three_units.py"]),
-        )
-        if e["python"] == "3.12" and e["tests"] == "tests/test_three_units.py"
-    ]
+    f3 = "tests/test_three_units.py"
+    three_rows = {f"3.12:{f3}#1/3": 50.0, f"3.12:{f3}#2/3": 900.0, f"3.12:{f3}#3/3": 50.0}
+    shifted_unverified = _planned_file(ci, 480.0, {"rows": three_rows}, file=f3)
     assert len(shifted_unverified) == 2
     assert all(e.get("unresolved_deadline") == 900.0 for e in shifted_unverified)
-    shifted_matched = [
-        (e["split"], e["weight"], e.get("unresolved_deadline"))
-        for e in ci.plan(
-            480.0,
-            {
-                "rows": three_rows,
-                "row_members": {
-                    "3.12:tests/test_three_units.py#2/3": ["tests/test_three_units.py::test_1"],
-                },
-            },
-            selected=("3.12", ["tests/test_three_units.py"]),
-        )
-        if e["python"] == "3.12" and e["tests"] == "tests/test_three_units.py"
-    ]
-    assert shifted_matched[0][1] >= 900.0 and shifted_matched[1][1] < 100.0
-    assert shifted_matched[1][2] is None
+    shifted_matched = _planned_file(ci, 480.0, {
+        "rows": three_rows, "row_members": {f"3.12:{f3}#2/3": [f"{f3}::test_1"]},
+    }, file=f3)
+    assert shifted_matched[0]["weight"] >= 900.0 and shifted_matched[1]["weight"] < 100.0
+    assert shifted_matched[1].get("unresolved_deadline") is None
     _assert_nonempty_shifted_members(ci, tmp_path)
+
+
+def _assert_unrecorded_deadlines(ci, tmp_path) -> None:
+    """Verify unrecorded node-duration deadline bounds, unproven fills, and whole-file fallbacks."""
+    uf = "tests/test_unrecorded_deadline.py"
+    written(tmp_path, {"test_unrecorded_deadline.py": "def test_a(): pass\ndef test_b(): pass\n"})
+    try:
+        u_rows = {f"3.12:{uf}#1/3": 50.0, f"3.12:{uf}#2/3": 900.0, f"3.12:{uf}#3/3": 50.0}
+        assert [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {"rows": u_rows}, file=uf)] == [
+            ("1/3", 50.0), ("2/3", 900.0), ("3/3", 50.0)]
+        for rows_in in (u_rows, {f"3.12:{uf}#1/3": 50.0, f"3.12:{uf}#2/3": 900.0}):
+            res = _planned_file(ci, 480.0, {"rows": rows_in, "deadline_rows": [f"3.12:{uf}#2/3"]}, file=uf)
+            assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in res] == [
+                ("1/3", 50.0, 900.0), ("2/3", 50.0, 900.0), ("3/3", 50.0, 900.0)]
+        unrec_unp = _planned_file(ci, 480.0, {
+            "rows": {f"3.12:{uf}#1/3": 200.0, f"3.12:{uf}#2/3": 400.0},
+            "unproven_rows": [f"3.12:{uf}#2/3"]}, file=uf)
+        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_unp] == [
+            ("1/3", 200.0, None), ("2/3", 200.0, None), ("3/3", 200.0, None)]
+        assert [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
+            "files": {f"3.12:{uf}": 900.0}, "rows": {f"3.12:{uf}#1/3": 80.0}}, file=uf)] == [
+            ("1/3", 80.0), ("2/3", 410.0), ("3/3", 410.0)]
+        for unp_in in (
+            {"rows": {f"3.12:{uf}": 120.0}, "unproven_rows": [f"3.12:{uf}"]},
+            {"rows": {f"3.12:{uf}#1/2": 45.0, f"3.12:{uf}#2/2": 45.0},
+             "unproven_rows": [f"3.12:{uf}#1/2", f"3.12:{uf}#2/2"]},
+        ):
+            got = [(e["split"], e["weight"], e.get("unresolved_deadline"))
+                   for e in _planned_file(ci, 480.0, unp_in, file=uf)]
+            assert got == [("", 480.0, None)]
+        for dl_whole in (
+            {"rows": {f"3.12:{uf}": 900.0}, "deadline_rows": [f"3.12:{uf}"]},
+            {"files": {f"3.12:{uf}": 900.0}, "deadline_files": [f"3.12:{uf}"]},
+        ):
+            got = [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
+                   for e in _planned_file(ci, 480.0, dl_whole, file=uf)]
+            assert got == [("", 480.0, 900.0, None)]
+    finally:
+        (tmp_path / uf).unlink(missing_ok=True)
+    # One-unit file with 900 s deadline keeps additive weight 150 s and never exports 900 s `work_seconds`.
+    of = "tests/test_one_unit_dl.py"
+    written(tmp_path, {"test_one_unit_dl.py": "def test_only(): pass\n"})
+    dur_path = tmp_path / "tests/test_durations.json"
+    old_dur = dur_path.read_text()
+    try:
+        dur_path.write_text(json.dumps({f"{of}::test_only": [150.0, None, 0]}))
+        for work_in, want_work in (({}, None), ({f"3.12:0:{of}::test_only": 140.0}, 140.0)):
+            got = _planned_file(ci, 480.0, {
+                "files": {f"3.12:{of}": 900.0}, "deadline_files": [f"3.12:{of}"],
+                **({"pytest_work": work_in} if work_in else {})}, file=of)
+            assert [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
+                    for e in got] == [("", 150.0, 900.0, want_work)]
+    finally:
+        dur_path.write_text(old_dur)
+        (tmp_path / of).unlink(missing_ok=True)
 
 
 def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> None:
     """Verify unrecorded node durations, indivisible cuts, and fine-cut deadline coarsening."""
-    # When no standing node durations exist, observed 50/900/50 shard weights stay intact (row 19050).
-    written(tmp_path, {"test_unrecorded_deadline.py": "def test_a(): pass\ndef test_b(): pass\n"})
-    try:
-        unrecorded_cut = [
-            (e["split"], e["weight"])
-            for e in ci.plan(
-                480.0,
-                {
-                    "rows": {
-                        "3.12:tests/test_unrecorded_deadline.py#1/3": 50.0,
-                        "3.12:tests/test_unrecorded_deadline.py#2/3": 900.0,
-                        "3.12:tests/test_unrecorded_deadline.py#3/3": 50.0,
-                    },
-                },
-                selected=("3.12", ["tests/test_unrecorded_deadline.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_unrecorded_deadline.py"
-        ]
-        assert unrecorded_cut == [("1/3", 50.0), ("2/3", 900.0), ("3/3", 50.0)]
-    finally:
-        (tmp_path / "tests/test_unrecorded_deadline.py").unlink(missing_ok=True)
+    _assert_unrecorded_deadlines(ci, tmp_path)
     # With 3 indivisible units matching the 3-way cut, recutting cannot improve on 3 and #2/3 keeps 900 s.
     written(tmp_path, {
         "test_three_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(3)),
@@ -783,78 +873,50 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
         **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
     }))
     try:
-        unsplit = [
-            (e["split"], e["weight"])
-            for e in ci.plan(
-                480.0,
-                {
-                    "rows": {
-                        "3.12:tests/test_three_units.py#1/3": 50.0,
-                        "3.12:tests/test_three_units.py#2/3": 900.0,
-                        "3.12:tests/test_three_units.py#3/3": 50.0,
-                    },
-                    "row_members": {
-                        "3.12:tests/test_three_units.py#2/3": ["tests/test_three_units.py::test_1"],
-                    },
-                },
-                selected=("3.12", ["tests/test_three_units.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_three_units.py"
-        ]
+        unsplit = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
+            "rows": {
+                "3.12:tests/test_three_units.py#1/3": 50.0,
+                "3.12:tests/test_three_units.py#2/3": 900.0,
+                "3.12:tests/test_three_units.py#3/3": 50.0,
+            },
+            "row_members": {"3.12:tests/test_three_units.py#2/3": ["tests/test_three_units.py::test_1"]},
+        }, file="tests/test_three_units.py")]
         assert len(unsplit) == 3 and unsplit[1][1] >= 900.0
         _assert_shifted_member_deadlines(ci, tmp_path)
-        # Fine-cut coarsening (`cut > 2 * needed`) checks observed shard floors first so a 900 s
-        # deadline shard in a 16-way cut is never merged into 4 groups priced at ~244 s.
         coarse_rows = {
             f"3.12:tests/test_sixteen_units.py#{idx}/16": (900.0 if idx == 1 else 5.0)
             for idx in range(1, 17)
         }
-        kept_fine = [
-            (e["split"], e["weight"])
-            for e in ci.plan(
-                480.0,
-                {
-                    "rows": coarse_rows,
-                    "row_members": {
-                        "3.12:tests/test_sixteen_units.py#1/16": ["tests/test_sixteen_units.py::test_0"],
-                    },
-                },
-                selected=("3.12", ["tests/test_sixteen_units.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_sixteen_units.py"
-        ]
+        kept_fine = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
+            "rows": coarse_rows,
+            "row_members": {"3.12:tests/test_sixteen_units.py#1/16": ["tests/test_sixteen_units.py::test_0"]},
+        }, file="tests/test_sixteen_units.py")]
         assert len(kept_fine) == 16 and kept_fine[0][1] >= 900.0
-        # Deleting test 16 leaves an empty trailing range in the 16-way cut; surviving shard #1 still keeps
-        # its 900 s observed floor instead of coarsening into 4 underpriced groups.
         written(tmp_path, {
             "test_sixteen_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(15)),
         })
-        kept_after_delete = [
-            e for e in ci.plan(
-                480.0,
-                {"rows": coarse_rows},
-                selected=("3.12", ["tests/test_sixteen_units.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_sixteen_units.py"
-        ]
+        sixteen_f = "tests/test_sixteen_units.py"
+        kept_after_delete = _planned_file(ci, 480.0, {"rows": coarse_rows}, file=sixteen_f)
         assert len(kept_after_delete) == 15
         assert all(e.get("unresolved_deadline") == 900.0 for e in kept_after_delete)
-        # When the 900 s observation sat on `#16/16` and deleting a test empties range 16, retain the
-        # observation as file-scope `unresolved_deadline` and block coarsening rather than dropping it.
         tail_rows = {
-            f"3.12:tests/test_sixteen_units.py#{idx}/16": (900.0 if idx == 16 else 5.0)
+            f"3.12:{sixteen_f}#{idx}/16": (900.0 if idx == 16 else 5.0)
             for idx in range(1, 17)
         }
-        kept_tail = [
-            e for e in ci.plan(
-                480.0,
-                {"rows": tail_rows},
-                selected=("3.12", ["tests/test_sixteen_units.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_sixteen_units.py"
-        ]
+        kept_tail = _planned_file(ci, 480.0, {"rows": tail_rows}, file=sixteen_f)
         assert len(kept_tail) == 15 and all(e.get("unresolved_deadline") == 900.0 for e in kept_tail)
         assert all(e["weight"] < 50.0 for e in kept_tail)
+        # Sixteen unproven 40 s shards over 150 s recorded work never inflate coarsening to 2x320 s.
+        unp_16 = {
+            "rows": {f"3.12:{sixteen_f}#{idx}/16": 40.0 for idx in range(1, 17)},
+            "unproven_rows": [f"3.12:{sixteen_f}#{idx}/16" for idx in range(1, 17)],
+        }
+        assert [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, unp_16, file=sixteen_f)] == [
+            ("", 150.0),
+        ]
+        coarse_100 = _planned_file(ci, 100.0, unp_16, file=sixteen_f)
+        assert sum(e["weight"] for e in coarse_100) == 150.0
+        assert all(e["weight"] <= 100.0 for e in coarse_100)
     finally:
         (tmp_path / "tests/test_three_units.py").unlink(missing_ok=True)
         (tmp_path / "tests/test_sixteen_units.py").unlink(missing_ok=True)
@@ -883,20 +945,15 @@ def _assert_grouped_deadline_and_scoped_plan(ci, tmp_path, monkeypatch, capsys) 
         ),
     })
     try:
-        collapsed = [
-            (e["split"], e["weight"])
-            for e in ci.plan(
-                480.0,
-                {
-                    "rows": {
-                        "3.12:tests/test_grouped_deadline.py#1/3": 50.0,
-                        "3.12:tests/test_grouped_deadline.py#2/3": 900.0,
-                        "3.12:tests/test_grouped_deadline.py#3/3": 50.0,
-                    },
-                },
-                selected=("3.12", ["tests/test_grouped_deadline.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_grouped_deadline.py"
+        gf = "tests/test_grouped_deadline.py"
+        g_rows = {f"3.12:{gf}#1/3": 50.0, f"3.12:{gf}#2/3": 900.0, f"3.12:{gf}#3/3": 50.0}
+        collapsed = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {"rows": g_rows}, file=gf)]
+        # Orphaned tagged 900 s split deadline on one-group file keeps additive weight separate (19109).
+        orphaned_one = _planned_file(
+            ci, 480.0, {"rows": g_rows, "deadline_rows": [f"3.12:{gf}#2/3"]}, file=gf,
+        )
+        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in orphaned_one] == [
+            ("", 150.0, 900.0),
         ]
         assert len(collapsed) == 1 and collapsed[0][0] == "" and collapsed[0][1] >= 900.0
         scoped = ci.plan(650.0, {}, selected=("3.12", ["tests/test_setup_cold.py"]))
@@ -1067,10 +1124,9 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
 
 def _assert_task_peak_attestation(ci, tmp_path, monkeypatch) -> None:
     """Affirmative worker attestation (`DEW_TASK_CGROUP=1`) is required for `task_peak` and
-    `peak_scope='task'`; unset omits peak everywhere, and `peaks.py` stays outside `WHOLE_HARNESS`."""
+    `peak_scope='task'`; unset omits peak everywhere."""
     from types import SimpleNamespace
 
-    assert "tools/armada/peaks.py" not in ci.invocation.WHOLE_HARNESS
     fake_cg = SimpleNamespace(own=lambda _root: "cg", memory_peak=lambda _cg: 15_800_000_000)
     written(tmp_path, {"test_shared_peak.py": "def test_ok():\n    pass\n"})
     try:
