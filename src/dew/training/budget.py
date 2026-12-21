@@ -120,16 +120,22 @@ class Plateau:
 
 def every_step(value: Cadence | str, steps: int | None, tokens: int | None, accumulation: int, *,
                name: str, examples: int | None = None) -> Cadence:
-    """`value`, a cadence of steps or a share of the run such as `5%` (`dew._records.share`), resolved
-    once against the run's planned length: a share of `steps` microsteps, `accumulation` an update,
-    the whole updates nearest it and at least one; of a token budget alone, a cadence of that many
-    committed tokens (`Counted`); of a run bounded to `examples` no pass counts steps ahead of, a cadence
-    of that many consumed examples. A share of a run with no planned length is refused by
-    `name`."""
+    """`value`, a cadence of steps, an explicit list of them (`parse_step_list`) or a share of the run such
+    as `5%`, resolved once against the run's planned length (`every_point`)."""
+    if isinstance(value, str) and (explicit := parse_step_list(value)) is not None:
+        return explicit
+    return every_point(value, steps, tokens, accumulation, name=name, examples=examples)
+
+
+def every_point(value: int | Counted | str, steps: int | None, tokens: int | None, accumulation: int, *,
+                name: str, examples: int | None = None) -> int | Counted:
+    """`value`, one point of the run in steps or a share of it such as `5%` (`dew._records.share`), resolved
+    once against the run's planned length: a share of `steps` microsteps, `accumulation` an update, the
+    whole updates nearest it and at least one; of a token budget alone, that many committed tokens
+    (`Counted`); of a run bounded to `examples` no pass counts steps ahead of, that many consumed examples.
+    A share of a run with no planned length is refused by `name`."""
     if not isinstance(value, str):
         return value
-    if (explicit := parse_step_list(value)) is not None:
-        return explicit
     if not is_share(value):
         raise ValueError(f"{name}={value!r} is no cadence: give steps or a share of the run, such as 5%")
     fraction = share(value)
