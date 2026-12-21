@@ -438,10 +438,15 @@ def test_a_reload_moves_a_leaf_committed_to_other_devices_once_cast():
     from dew.inference.engine import checked, reloaded
 
     first, second = (jax.sharding.make_single_device_sharding(device) for device in jax.devices()[:2])
-    served = {"kernel": jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), first)}
-    trained = {"kernel": jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(4, 8) / 3, second)}
-    owned = reloaded(checked(trained, served), served, formats={"kernel": Format(Layout((0, 1)), first)})
+    served = {"kernel": jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), first),
+              "bias": jax.device_put(jnp.zeros((8,), jnp.float32), first)}
+    trained = {"kernel": jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(4, 8) / 3, second),
+               "bias": jax.device_put(jnp.ones((8,), jnp.float32), second)}
+    formats = {"kernel": Format(Layout((0, 1)), first), "bias": None}
+    owned = reloaded(checked(trained, served), served, formats=formats)
     kernel = owned["kernel"]
     assert kernel.sharding == first and kernel.dtype == jnp.bfloat16
     assert kernel.format.layout.major_to_minor == (0, 1)
     np.testing.assert_array_equal(kernel, trained["kernel"].astype(jnp.bfloat16))
+    assert owned["bias"].sharding == first
+    np.testing.assert_array_equal(owned["bias"], trained["bias"])

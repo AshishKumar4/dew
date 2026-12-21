@@ -101,19 +101,22 @@ def normalized(variables: Variables, served: Variables, *, place: bool = False) 
 def _placed(new, old, borrowed: bool, form: Format | None = None):
     """Cast and take ownership in one write, on `form` where the kind reads the leaf in a physical layout of
     its own: a cast written straight into its placement and layout (`_cast_into`) where the leaf lies on its
-    devices (or on none it is committed to), else cast where it lies and moved there in the served dtype, one
-    transfer across the device sets; a leaf of the served dtype copied there or, borrowed and laid out so
+    devices (or on none it is committed to), else cast where it lies, moved across the device sets in the
+    served dtype and laid out there; a leaf of the served dtype copied there or, borrowed and laid out so
     already, left where it is. A CPU placement may alias its host buffer."""
     placement = form if form is not None else (
         old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None)
     if not isinstance(new, jax.Array):
         return jax.device_put(np.array(new, dtype=old.dtype, copy=None if borrowed else True), placement)
+    target = placement.sharding if isinstance(placement, Format) else placement
+    if target is not None and new.committed and new.sharding.device_set != target.device_set:
+        # Across device sets: the transfer moves the leaf in the served dtype, cast where it lies, and its
+        # layout is taken on its devices.
+        moved = jax.device_put(new if new.dtype == old.dtype else new.astype(old.dtype), target)
+        return moved if placement is target else jax.device_put(moved, placement)
     if new.dtype == old.dtype:
         return jax.device_put(new, placement, may_alias=None if borrowed else False)
-    target = placement.sharding if isinstance(placement, Format) else placement
-    if target is None or not new.committed or new.sharding.device_set == target.device_set:
-        return _cast_into(jnp.dtype(old.dtype), placement)(new)
-    return jax.device_put(new.astype(old.dtype), placement)
+    return _cast_into(jnp.dtype(old.dtype), placement)(new)
 
 
 @functools.cache
