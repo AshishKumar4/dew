@@ -100,6 +100,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     Parted,
     Residualized,
     RowsCotangent,
+    StatedEpilogue,
     StatedPrologue,
     given_hook,
     held_outputs,
@@ -2233,7 +2234,10 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
                         (prior_axes,) * len(summed), (jnp.dtype(jnp.float32),))
     if total is None:
         return product(left[i], right[j], epilogue, epilogue_arrays, epilogue_axes, dtypes, stages=stages)
-    whole = functools.partial(_summed_then, epilogue) if epilogue is not None else _added
+    # Adding the prior changes the consumer program (so no receipt applies),
+    # but not the shape of a quantized or reduced store.
+    whole = (_added if epilogue is None else
+             StatedEpilogue(functools.partial(_summed_then, epilogue), (), stated_forms(epilogue)))
     return product(left[i], right[j], whole, (total, *epilogue_arrays), (prior_axes, *epilogue_axes),
                    dtypes, stages=stages)
 
