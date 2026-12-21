@@ -840,10 +840,11 @@ _FP32 = (jnp.dtype(jnp.float32),)
 class TermPlan:
     """Plan for explicit BF16 terms.
     Every term accumulates in FP32. Only the final store uses the requested output dtype."""
-    counts: tuple[int, int]
+    rows: int
+    banks: tuple[int, ...]
     tf32: bool = False
     direct: bool = False
-    banks: tuple[int, ...] = ()
+    separate: bool = False
 
     @staticmethod
     def operands(left, right):
@@ -852,13 +853,12 @@ class TermPlan:
 
     @functools.cached_property
     def pairs(self):
-        return formation_pairs(self.counts)
+        return formation_pairs((self.rows, max(self.banks)))
 
     @functools.cached_property
     def steps(self):
         """A short bank participates only in products that read one of its parts."""
-        widths = self.banks or (self.counts[1],)
-        return tuple((a, b, tuple(i for i, count in enumerate(widths) if b < count))
+        return tuple((a, b, tuple(i for i, count in enumerate(self.banks) if b < count))
                      for a, b in self.pairs)
 
     def layout(self, lhs, rhs, transpose_rhs, gather):
@@ -866,15 +866,23 @@ class TermPlan:
         depth = 2 if transpose_rhs else 1
         rows = lhs.shape[0] if gather is None else gather.shape[0]
         width = rhs.shape[3 - depth]
-        m, n = self.counts
+        m, n = self.rows, max(self.banks)
         count = len(self.pairs)
         copies = (count - (m if m > 1 else 0)) * lhs.size + (count - (n if n > 1 else 0)) * rhs.size
         join = not self.direct and 2 * copies < 8 * (count - 1) * rows * width
         return (rows, width), depth if join else None
 
+    def store(self, hook, arrays, axes, dtypes, stages):
+        """A consumer evaluated on the full result needs the completed sum from the last term."""
+        if self.separate:
+            producers = tuple(s for s in stages if s == generation.Choice.GEMM_PROLOGUE)
+            return None, (), (), _FP32 * len(self.banks), producers
+        return hook, arrays, axes, dtypes, stages
+
     def previews(self, shape, hook, arrays, axes, dtypes, stages, *, join=None,
                  prior_axes=('rows', 'columns')):
         """Distinct launch contracts in the order issued. Intermediate sums share a binding."""
+        store = self.store(hook, arrays, axes, dtypes, stages)
         pending = {}
         seen = set()
         steps = self.steps if join is None else self.steps[-1:]
@@ -884,7 +892,7 @@ class TermPlan:
             if key not in seen:
                 seen.add(key)
                 priors = tuple(pending.get(i) for i in active)
-                yield _term(priors, prior_axes, hook, arrays, axes, dtypes, stages, final=final)
+                yield _term(priors, prior_axes, *store, final=final)
             for i in active:
                 pending[i] = jax.ShapeDtypeStruct(shape, jnp.float32)
 
@@ -909,32 +917,35 @@ class TermPlan:
                              interpret=xla_products.interpreted(interpret_on_cpu))
             _terms_admitted(probes, whole)
         _, join = self.layout(lhs, rhs, transpose_rhs, gather)
-        return self.issue(product, lhs, rhs, finish, arrays, axes, outputs, stages=stages,
+        sums = self.issue(product, lhs, rhs, finish, arrays, axes, outputs, stages=stages,
                           depth_axis=join, paired=paired)
+        if not self.separate:
+            return sums
+        sides = hook_sides.rows(arrays, axes, sizes, sums.shape[0])
+        return finish(sums, *sides).astype(outputs[0])
 
     def issue(self, product, lhs, rhs, epilogue, epilogue_arrays, epilogue_axes, dtypes, *, stages,
               depth_axis=None, prior_axes=('rows', 'columns'), paired=None):
         """Issue smaller terms first. Keep both accumulators of a paired product until the final store."""
-        left = _bf16_parts(lhs, self.counts[0])
+        left = _bf16_parts(lhs, self.rows)
+        store = self.store(epilogue, epilogue_arrays, epilogue_axes, dtypes, stages)
 
         def matrix_parts(matrix, count):
             value = _tf32(matrix) if self.tf32 and matrix.dtype == jnp.float32 else matrix
             return _bf16_parts(value, count)
 
         matrices = (rhs,) if paired is None else (rhs, paired)
-        right = tuple(matrix_parts(matrix, width) for matrix, width in
-                      zip(matrices, self.banks or (self.counts[1],), strict=True))
+        right = tuple(matrix_parts(matrix, width) for matrix, width in zip(matrices, self.banks, strict=True))
         if depth_axis is not None:
             return product(jnp.concatenate([left[a] for a, _ in self.pairs], axis=1),
                            jnp.concatenate([right[0][b] for _, b in self.pairs], axis=depth_axis),
-                           Term(epilogue, epilogue_arrays, epilogue_axes, dtypes, stages))
+                           Term(*store))
         totals = [None] * len(matrices)
 
         def issue_one(a, b, active, *, final):
             prior = tuple(totals[i] for i in active)
             operands = tuple(right[i][b] for i in active)
-            binding = _term(prior, prior_axes, epilogue, epilogue_arrays, epilogue_axes, dtypes, stages,
-                            final=final)
+            binding = _term(prior, prior_axes, *store, final=final)
             return product(left[a], operands[0] if len(active) == 1 else operands, binding)
 
         *earlier, last = self.steps
@@ -955,8 +966,8 @@ class Term(NamedTuple):
     final: bool = True
 
     def gradient(self):
-        """Only a gradient's requested store belongs inside its final launch."""
-        return self if self.stages else Term(None, (), (), _FP32, ())
+        """The final launch owns the last addition even when its consumer runs separately."""
+        return self if self.final else Term(None, (), (), _FP32, self.stages)
 
 
 def _term(priors, prior_axes, hook, arrays, axes, dtypes, stages, *, final):
@@ -1007,24 +1018,26 @@ def widened_read(lhs, rhs, compute, precision, *, paired=None) -> tuple[jnp.dtyp
             tf32 = asks_default_precision(precision, configured=True)
             widths = tuple(bf16_part_count(jnp.float16 if tf32 and m.dtype == jnp.float32 else m.dtype)
                            for m in matrices)
-            counts = bf16_part_count(lhs.dtype), max(widths)
-            return lhs.dtype, TermPlan(counts, tf32=tf32, direct=True, banks=widths)
+            return lhs.dtype, TermPlan(bf16_part_count(lhs.dtype), widths, tf32=tf32, direct=True)
     reason = selection.Refusal('widened_load', f"no {compute} product reads {lhs.dtype} rows at {precision}")
     raise selection.KernelRefused(generation.Choice.GEMM_PROLOGUE, 'fused', reason, iter(()))
 
 
 def parts_route(own: Callable, counts: tuple[int, int] | None, whole: bool,
-                parts: Callable | None, *, stages=()) -> tuple[bool, TermPlan | None]:
+                parts: Callable | None, *, stages=(), epilogue=None) -> tuple[bool, TermPlan | None]:
     """Use the same formation and partial-launch probes in discovery and both product directions."""
     if counts is not None:
         if _parts_launched(*own(formed=True), whole=whole, stages=stages):
             return True, None
-        plan = TermPlan(counts)
-        # A refused formation can still run as separate terms. A refused
-        # required term is the actual store failure, not a reason to
-        # replace its diagnostic by the unformed FP32 product's refusal.
-        if parts is not None and _terms_admitted(parts(plan=plan), whole):
-            return False, plan
+        if parts is not None:
+            plan = TermPlan(counts[0], (counts[1],))
+            if _terms_admitted(parts(plan=plan), whole):
+                return False, plan
+            if (epilogue is not None
+                    and generation.Choice.GEMM_EPILOGUE not in grouped_matmul.required(stages)):
+                bare = dataclasses.replace(plan, separate=True)
+                if _terms_admitted(parts(plan=bare), whole):
+                    return False, bare
     return False, None
 
 

@@ -919,7 +919,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                 yield call, product, store.stages
 
         split = partial if counts and (prologue is None or counts[0] == 1) else None
-        forms, plan = parts_route(own, counts, whole, split, stages=stages)
+        forms, plan = parts_route(own, counts, whole, split, stages=stages, epilogue=epilogue)
         if plan is not None:
             def part(left, right, term):
                 store = term.gradient()
@@ -932,8 +932,11 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                 return out if store is term else _stored_through(
                     term.hook, out, term.outputs[0], (term.sides, term.axes))
 
-            return plan.issue(part, lhs, rhs, epilogue, epilogue_arrays, epilogue_axes,
+            sums = plan.issue(part, lhs, rhs, epilogue, epilogue_arrays, epilogue_axes,
                               (out_dtype,), prior_axes=hook_sides.GRADIENT_AXES, stages=stages)
+            if plan.separate:
+                return _stored_through(epilogue, sums, out_dtype, (epilogue_arrays, epilogue_axes))
+            return sums
         call, product = own(formed=forms)
         launch = grouped_matmul.launched(*call, product=product, whole=whole, stages=stages)
         direct = not interpret and not targets.tpu(generation.gpu_target())
@@ -1830,7 +1833,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             in_bf16, lhs, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes, dtypes,
             several=False, transpose_rhs=transpose_rhs, interpret=interpret, precision=precision, dense=dense,
             paired=None, first=first, gather=gather, scatter=None, summed_as=summed_as, stages=stages)
-        forms, plan = parts_route(own, counts, whole, parts, stages=stages)
+        forms, plan = parts_route(own, counts, whole, parts, stages=stages, epilogue=epilogue)
         if plan is not None:
             return plan.forward(lhs, rhs, group_sizes, epilogue, epilogue_arrays, epilogue_axes, dtypes,
                                 several=several, first=first, gather=gather, scatter=scatter, stages=stages,
