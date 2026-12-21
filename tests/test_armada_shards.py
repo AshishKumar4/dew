@@ -746,6 +746,22 @@ def _assert_whole_and_alternate_deadlines(ci, tmp_path) -> None:
     })
     assert [e.get("unresolved_deadline") for e in localized_alt] == [None, 900.0, 900.0, None]
     assert localized_alt[0]["weight"] >= 950.0 and localized_alt[3]["weight"] < 500.0
+    # Active newer 900 s deadline with changed members beside older 950 s completed p90 localizes (19110),
+    # while process-variant deadlines (`#@prepare-sm90`, `#1/2@prepare-sm90`) never taint ordinary planning.
+    active_dl = _planned_file(ci, 480.0, {
+        "rows": {f"3.12:{f}#1/4": 50.0, f"3.12:{f}#2/4": 950.0, f"3.12:{f}#3/4": 50.0, f"3.12:{f}#4/4": 50.0},
+        "row_members": {f"3.12:{f}#2/4": [f"{f}::test_2", f"{f}::test_3"]},
+        "active_deadlines": {
+            f"3.12:{f}#2/4": {
+                "seconds": 900.0, "members": [f"{f}::test_3", f"{f}::test_4"],
+                "graded": {"seconds": 850.0, "members": [f"{f}::test_6", f"{f}::test_7"]},
+            },
+            f"3.12:{f}#@prepare-sm90": {"seconds": 900.0},
+            f"3.12:{f}#1/2@prepare-sm90": {"seconds": 900.0},
+        },
+    })
+    assert [e.get("unresolved_deadline") for e in active_dl] == [None, 900.0, 900.0, None]
+    assert active_dl[3]["weight"] >= 850.0 and active_dl[0]["weight"] < 100.0
 
 
 def _assert_nonempty_shifted_members(ci, tmp_path) -> None:
@@ -819,7 +835,7 @@ def _assert_unrecorded_deadlines(ci, tmp_path) -> None:
             (e["split"], e["weight"], e.get("unresolved_deadline"))
             for e in _planned_file(ci, 480.0, {"rows": u_rows, "deadline_rows": [f"3.12:{uf}#2/3"]}, file=uf)
         ]
-        assert unrec_dl == [("1/3", 50.0, None), ("2/3", 50.0, 900.0), ("3/3", 50.0, None)]
+        assert unrec_dl == [("1/3", 50.0, 900.0), ("2/3", 50.0, 900.0), ("3/3", 50.0, 900.0)]
         unrec_partial_dl = [
             (e["split"], e["weight"], e.get("unresolved_deadline"))
             for e in _planned_file(ci, 480.0, {
@@ -827,7 +843,7 @@ def _assert_unrecorded_deadlines(ci, tmp_path) -> None:
                 "deadline_rows": [f"3.12:{uf}#2/3"],
             }, file=uf)
         ]
-        assert unrec_partial_dl == [("1/3", 50.0, None), ("2/3", 50.0, 900.0), ("3/3", 50.0, None)]
+        assert unrec_partial_dl == [("1/3", 50.0, 900.0), ("2/3", 50.0, 900.0), ("3/3", 50.0, 900.0)]
         unrec_unp = [
             (e["split"], e["weight"], e.get("unresolved_deadline"))
             for e in _planned_file(ci, 480.0, {
@@ -948,20 +964,15 @@ def _assert_grouped_deadline_and_scoped_plan(ci, tmp_path, monkeypatch, capsys) 
         ),
     })
     try:
-        collapsed = [
-            (e["split"], e["weight"])
-            for e in ci.plan(
-                480.0,
-                {
-                    "rows": {
-                        "3.12:tests/test_grouped_deadline.py#1/3": 50.0,
-                        "3.12:tests/test_grouped_deadline.py#2/3": 900.0,
-                        "3.12:tests/test_grouped_deadline.py#3/3": 50.0,
-                    },
-                },
-                selected=("3.12", ["tests/test_grouped_deadline.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_grouped_deadline.py"
+        gf = "tests/test_grouped_deadline.py"
+        g_rows = {f"3.12:{gf}#1/3": 50.0, f"3.12:{gf}#2/3": 900.0, f"3.12:{gf}#3/3": 50.0}
+        collapsed = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {"rows": g_rows}, file=gf)]
+        # Orphaned tagged 900 s split deadline on one-group file keeps additive weight separate (19109).
+        orphaned_one = _planned_file(
+            ci, 480.0, {"rows": g_rows, "deadline_rows": [f"3.12:{gf}#2/3"]}, file=gf,
+        )
+        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in orphaned_one] == [
+            ("", 150.0, 900.0),
         ]
         assert len(collapsed) == 1 and collapsed[0][0] == "" and collapsed[0][1] >= 900.0
         scoped = ci.plan(650.0, {}, selected=("3.12", ["tests/test_setup_cold.py"]))

@@ -110,12 +110,30 @@ def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "Cu
                     ]
     grouped_deadlines = _grouped_flags(timings.get("deadline_rows", ()), python)
     grouped_unproven = _grouped_flags(timings.get("unproven_rows", ()), python)
+    grouped_active: dict[tuple[str, str], list[Any]] = {}
+    if isinstance(raw_active := timings.get("active_deadlines"), Mapping):
+        for row_name, entry in raw_active.items():
+            if ":" in row_name and isinstance(entry, Mapping):
+                row_py, row_file, row_group = ci.parsed_row(row_name)
+                if row_py == python and (row_group == "" or ci.cuts.CUT.fullmatch(row_group)):
+                    for sub in (entry, entry.get("graded")):
+                        if isinstance(sub, Mapping) and "seconds" in sub:
+                            raw_m = sub.get("members")
+                            mems = (
+                                frozenset(str(m) for m in raw_m)
+                                if isinstance(raw_m, list) and raw_m
+                                else None
+                            )
+                            grouped_active.setdefault((row_py, row_file), []).append(
+                                ci.cuts.ShardSample(float(sub["seconds"]), None, mems, deadline=True),
+                            )
     return {
         name: ci.cuts.history(
             grouped.get((python, name), {}),
             grouped_members.get((python, name)),
             grouped_deadlines.get((python, name), ()),
             grouped_unproven.get((python, name), ()),
+            grouped_active.get((python, name), ()),
         )
         for name in files
     }
@@ -313,6 +331,13 @@ def borrowed(timings: dict, python: str) -> dict:
             updated[flag_key] = sorted(
                 raw_flags | {target for target, donor in donors.items() if donor in raw_flags}
             )
+    if isinstance(raw_active := timings.get("active_deadlines"), Mapping):
+        all_donors = {**file_donors, **row_donors}
+        if all_donors:
+            updated["active_deadlines"] = {
+                **raw_active,
+                **{target: raw_active[donor] for target, donor in all_donors.items() if donor in raw_active},
+            }
     return updated
 
 
