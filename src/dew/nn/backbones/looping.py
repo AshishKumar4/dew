@@ -443,12 +443,18 @@ def _grouped(module, reads: ResidualReads, train: bool, decode: bool) -> bool:
 def _spans(module, reads: ResidualReads, span: tuple[int, int]) -> bool:
     """Whether a training pass over `span` (`_grouped`) runs its sub-blocks as one scan of their period
     (`SpanReads`): two or more sub-blocks whose layers repeat the first's, as the stack's scan keys read
-    them, so one body runs each. Each sub-block traced apart, a pass traced, lowered and compiled every
-    layer of its block, and a step every pass again (row 16551)."""
+    them, so one body runs each, and whose layers' leaves stack as one run on the active Explicit mesh
+    (`decoder_stages.span_stackable`). Each sub-block traced apart, a pass traced, lowered and compiled every
+    layer of its block, and a step every pass again (row 16551); a span whose leaves stack on no one mesh
+    runs each sub-block's own read (row 19275), decided here, before its scan's bank is made, so no stack
+    refuses a span its bank was made for."""
+    from .decoder_stages import span_stackable
+
     first, end = span
     size, keys = reads.block_size, module.scan_keys
-    return end - first > size and all(keys[layer] == keys[first + (layer - first) % size]
+    return (end - first > size and all(keys[layer] == keys[first + (layer - first) % size]
                                        for layer in range(first, end))
+            and span_stackable(module, span, size))
 
 
 def _recorded(x, reads: ResidualReads, span: tuple[int, int]) -> SpanReads:

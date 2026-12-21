@@ -20,13 +20,12 @@ import jax.numpy as jnp
 import numpy as np
 from jax._src import core as jax_core
 from jax.core import ShapedArray
-from jax.custom_derivatives import zero_from_primal
 from jax.dtypes import float0
 from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew.mesh import explicit_placement
 
-from .derivatives import Realization, Statement, bind
+from .derivatives import Realization, Statement, bind, differentiable, zero_cotangent
 
 _Structure = tuple[jax.tree_util.PyTreeDef]
 """A tree's structure in a one-element tuple: JAX declares `PyTreeDef` as a value, which a type admits only
@@ -112,19 +111,6 @@ def stored_at(bank: jax.Array, value: jax.Array, index: Index | tuple[Index, ...
         return jax.lax.dynamic_update_slice(bank, entry, starts)
     return jax.lax.cond(kept, lambda bank: jax.lax.dynamic_update_slice(bank, entry, starts),
                         lambda bank: bank, bank)
-
-
-def _is_float_leaf(leaf) -> bool:
-    return isinstance(leaf, jax.Array | np.ndarray) and jnp.issubdtype(leaf.dtype, jnp.inexact)
-
-
-def _zero_for(leaf):
-    if isinstance(leaf, jax.Array):
-        own_mesh = jax.typeof(leaf).sharding.mesh
-        if not own_mesh.empty and own_mesh != jax.sharding.get_abstract_mesh():
-            with jax.sharding.use_abstract_mesh(own_mesh):
-                return zero_from_primal(leaf)
-    return zero_from_primal(leaf)
 
 
 def _empty_for_aval(aval: ShapedArray) -> jax.Array:
@@ -274,7 +260,8 @@ def _host_switch_pulled(staged: _StagedSwitch, saved, operands, cotangent, live)
     slots: list[tuple] = [(None, leaf) for leaf in selector_leaves]
     for leaf, is_float in zip(raw_leaves, staged.op_flags, strict=True):
         slots.append((next(it_d), None) if is_float else (None, leaf))
-    return tuple(_zero_for(leaf) if grad is None else grad for grad, leaf in (slots[pos] for pos in live))
+    return tuple(zero_cotangent(leaf) if grad is None else grad
+                 for grad, leaf in (slots[pos] for pos in live))
 
 
 def _stage_switch_branches(branches: Sequence[Callable], operands: tuple
@@ -408,7 +395,7 @@ def host_switch(index: jax.Array, branches: Sequence[Callable], *operands):
 
     raw_leaves, op_td = jax.tree.flatten((operands, unified))
     op_treedef: _Structure = (op_td,)
-    op_flags = tuple(_is_float_leaf(leaf) for leaf in raw_leaves)
+    op_flags = tuple(differentiable(leaf) for leaf in raw_leaves)
     diff_init = [leaf for leaf, is_float in zip(raw_leaves, op_flags, strict=True) if is_float]
     inert_init = [leaf for leaf, is_float in zip(raw_leaves, op_flags, strict=True) if not is_float]
     if not diff_init:
