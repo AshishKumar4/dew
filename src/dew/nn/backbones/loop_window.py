@@ -517,8 +517,8 @@ class _StagedWindow:
 def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, rows_in,
                           steps_in, cut_in, op_in, hoisted_in):
     """Forward scan for `_dedup_window_passes`: saves `init_ep` once and each step's outgoing endpoint bank
-    `out_eps` (`W + 1` banks total instead of `2W`), offloaded to pinned host memory when `staged.offload_endpoints`
-    holds (`spanned.offloads`)."""
+    `out_eps` (`W + 1` banks total instead of `2W`), offloaded to pinned host memory when
+    `staged.offload_endpoints` holds (`spanned.offloads`)."""
     h_f = [hoisted_in[i] for i in staged.idx_fwd]
     offload_ep = staged.offload_endpoints
     init_ep = _span_endpoints_of(b0)
