@@ -251,15 +251,16 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
                    ) -> tuple[int, attention_mosaic.Tiles] | None:
     """Rank `counts` slices with their streaming key tiles by walk and merge cost, and one slice where
     `alone`."""
-    merge_cache: dict[tuple, float] = {}
+    merge_cache: dict[tuple, float | None] = {}
 
-    def merge_seconds(tile: attention_mosaic.Tiles, slices: int, staged) -> float:
+    def merge_seconds(tile: attention_mosaic.Tiles, slices: int, staged) -> float | None:
         launch = merge_launch_for(query, value, spans, hooks, tile, slices, staged=staged, scale=scale,
                                   target=target, finished=finished)
+        if not launch.native:
+            return 0.0
         key_m = (launch.padded.shape, launch.stacked.shape)
         if key_m not in merge_cache:
-            seconds = merged.priced_launch(launch, target)
-            merge_cache[key_m] = 0.0 if seconds is None else seconds
+            merge_cache[key_m] = merged.priced_launch(launch, target)
         return merge_cache[key_m]
 
     # The single tile priced, where the plan may take it (`alone`), as its one-slice launch runs
@@ -277,10 +278,16 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
                                                                                        issued=issued)
         if one is None:
             return None
-        # A deferred one-slice finish uses the same merge as a split walk.
+        # A deferred one-slice finish uses the same merge as a split walk; exhausted native merges are
+        # unavailable and must never be ranked at 0.0 s (row 19119).
         if finished is not None and ba.arguments["residuals"] is Kept.OUTPUT:
-            one += merge_seconds(single, 1, ba.arguments["query"].dtype)
-        prices[1, single] = one
+            merge_cost = merge_seconds(single, 1, ba.arguments["query"].dtype)
+            if merge_cost is None:
+                one = None
+            else:
+                one += merge_cost
+        if one is not None:
+            prices[1, single] = one
     for count in counts:
         sliced_op, sliced_ba = bound(splits=count)
         # Resolve candidates on the call as launched. The full-key proxy
@@ -298,7 +305,10 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
             walk = priced_op.price_config(priced_ba, tile, target, issued=issued)
             if walk is None:
                 return None
-            prices[count, tile] = walk + merge_seconds(tile, count, staged)
+            merge_cost = merge_seconds(tile, count, staged)
+            if merge_cost is None:
+                continue
+            prices[count, tile] = walk + merge_cost
     return least_plan(prices) if prices else None
 
 

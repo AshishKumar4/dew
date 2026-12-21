@@ -472,8 +472,8 @@ def _selected_candidate(launch: MergeLaunch, target: targets.GpuTarget, *, merge
     with generation.as_target(target):
         op = _mosaic_op(launch, target)
         ba = op.bind(launch.padded, launch.stacked, (*launch.initial, *launch.sides))
-        selected = op.selected_config(ba)
-    if selected is None:
+        selected = op.taken(ba, certify=False)
+    if not isinstance(selected, MergeConfig):
         return None
     family = targets.family(target.generation)
     calibrated = cost.calibration_active(target, "rows")
@@ -619,21 +619,6 @@ class MergedPadded(tuning.KernelOp):
 
     def _get_heuristics_config(self, ba) -> MergeConfig:
         return self._planned(ba, generation.gpu_target())[1]
-
-    def selected_config(self, ba) -> MergeConfig | None:
-        """Select the Mosaic channel block matching `taken` without compiling: explicit pin or admitted
-        tuning pick, else the first `remaining` block not refused in-process or in persisted verdicts."""
-        if (selected := self.chosen(ba)) is not None:
-            return selected if isinstance(selected, MergeConfig) else None
-        passed: list = []
-        while True:
-            with report.read_past(self, ba, passed) if passed else contextlib.nullcontext():
-                candidate = self.remaining(ba)
-            if candidate is None:
-                return None
-            if not (refused := report.refused_before(self, ba, candidate)):
-                return candidate
-            passed.append((candidate, refused))
 
     def remaining(self, ba) -> MergeConfig | None:
         target = generation.gpu_target()

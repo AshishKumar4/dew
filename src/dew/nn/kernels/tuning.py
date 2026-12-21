@@ -669,13 +669,37 @@ class KernelOp(tokamax.Op):
         return refusals.Exhausted(f"no config of {type(self).__name__} holds this call: none fits, or "
                                 f"certification refused each that did (refusals.misses names them)")
 
+    def walk_verdicts(self, ba: tokamax.BoundArguments, config: Hashable | None,
+                      step: Callable[[], Hashable | None] | None = None
+                      ) -> tuple[Hashable | None, dict]:
+        """Walk `step` (default `self.remaining(ba)`) past persisted assembler verdicts
+        (`report.refused_before` / `report.read_past`) without compiling speculative candidates."""
+        from dew.nn.kernels.templates import report
+
+        next_offer = step or functools.partial(self.remaining, ba)
+        passed: dict = {}
+        while (config is not None and config not in passed
+               and (refused := report.refused_before(self, ba, config))):
+            passed[config] = refused
+            with report.read_past(self, ba, list(passed.items())):
+                config = next_offer()
+        return config, passed
+
     def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
-              admission: tuning_evidence.Admission | None = None) -> Hashable | None:
-        """An explicit pin precedes a measured pick. Only a derivation is certified here."""
+              admission: tuning_evidence.Admission | None = None,
+              certify: bool = True) -> Hashable | None:
+        """An explicit pin precedes a measured pick. Only a derivation is certified here; with
+        `certify=False` (read-only pricing), walks in-process refusals and persisted verdicts through
+        `walk_verdicts` without compiling candidates (row 19126)."""
         if (selected := self.chosen(ba, keyed=keyed, admission=admission)) is not None:
             return selected
         derived = self.remaining(ba)
-        return None if derived is None else self._certified(ba, derived)
+        if derived is None:
+            return None
+        if certify:
+            return self._certified(ba, derived)
+        config, passed = self.walk_verdicts(ba, derived)
+        return None if config in passed else config
 
     def chosen(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
                admission: tuning_evidence.Admission | None = None) -> Hashable | None:

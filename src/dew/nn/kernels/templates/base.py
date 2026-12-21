@@ -231,12 +231,8 @@ class Template[Config: Hashable](tuning.KernelOp):
         it."""
         from dew.nn.kernels.templates import report
 
-        config, passed = self.derived(ba, target), {}
-        while (config is not None and config not in passed
-               and (refused := report.refused_before(self, ba, config))):
-            passed[config] = refused
-            with report.read_past(self, ba, list(passed.items())):
-                config = self.derived(ba, target)
+        config, passed = self.walk_verdicts(
+            ba, self.derived(ba, target), lambda: self.derived(ba, target))
         if stepped := config not in passed:
             # Refused before the config it steps to is judged legal, which reads them as its derivation did.
             for each, refused in passed.items():

@@ -509,12 +509,30 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
             with refusals.scope():
                 assert merged.launch_work(eq, mosaic) == alt_work
                 assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
-        # Exhausting every candidate block keeps exhaustion explicit (`None`) rather than resurrecting argmin.
+        # Exhausting every candidate block keeps exhaustion explicit (`None`) rather than resurrecting argmin,
+        # and `attention_decode._priced_slices` excludes unavailable native merges rather than pricing at 0.0.
         with refusals.scope():
             for blk in merged._candidate_blocks(launch.call.width, launch.slices, mosaic=True):
                 refusals.refuse_launch(op, ba, merged.MergeConfig(blk), ("merged_padded",))
             assert merged.launch_work(eq, mosaic) is None
             assert merged.priced_launch(launch, mosaic) is None
+            from dew.nn.kernels.templates import attention as template, attention_decode
+
+            q_s = jax.ShapeDtypeStruct((1, 1, 8, 128), jnp.bfloat16)
+            k_s = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
+            sp_s = template.spans(1, 4096, 1)
+            bind_s = functools.partial(attention_decode._stream_op, q_s, k_s, k_s, scale=None, table=None,
+                                       sources=None, scales=None, in_key=False, accurate=False)
+            op1, ba1 = bind_s(sp_s, None, partial=False)
+            t1 = op1.streaming(ba1, op1.remaining(ba1), mosaic)
+            bound_s = functools.partial(bind_s, sp_s, None, partial=True)
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(merged, "priced_launch",
+                           lambda cur, tgt: None if cur.slices == 2 else 1e-4)
+                picked = attention_decode._priced_slices(
+                    q_s, k_s, sp_s, None, t1, [2, 4], scale=None, target=mosaic,
+                    bound=bound_s, proxy=None, single_launch=(op1, ba1), finished=None, alone=False)
+            assert picked is not None and picked[0] == 4, picked
     assert split.operations > single.operations
     # A tail of several chunks in both families, each walk a chunk of its family's width.
     tail = _state_launch(SPECS["fold"], 40, 80, physical=128)
