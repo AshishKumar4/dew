@@ -232,7 +232,7 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
     if (backend() == 'gpu' and xla_flag('xla_gpu_dot_merger_threshold_mb') is None
             and not gpu_target(generation).dot_merger and not (frozen and small)):
         options['xla_gpu_dot_merger_threshold_mb'] = 0
-    if (backend() == 'gpu' and offloads(objective)
+    if ((backend() == 'gpu' or generation.startswith('sm')) and offloads(objective)
             and xla_flag('xla_gpu_enable_pipelined_host_offloading') is None):
         options['xla_gpu_enable_pipelined_host_offloading'] = True
     modules = [entry.module for entry in objective.program_key()]
