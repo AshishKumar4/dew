@@ -506,7 +506,7 @@ def _fixture_infra_verdict(python: str, tests: list[str], split: str, out: Path,
         }
         for name, row_group in targets
     ]
-    out.write_text(json.dumps({"rows": rows}))
+    running.write_verdict(out, rows)
     return running.told(out, 0)
 
 

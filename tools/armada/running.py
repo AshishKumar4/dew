@@ -164,7 +164,7 @@ def task(python: str, tests: list[str], split: str, out: Path, deadline: float, 
         # The next process sees the commit's checkout, not what this one left in it (row 3932's review).
         if later:
             ci.restored(written[-1] if written else set(), before, out)
-    out.write_text(json.dumps({"rows": rows}))
+    ci.running.write_verdict(out, rows)
     # A map task's red row fails its task: armada runs no judge on draws a map task did not pass, and reads
     # the judge red, naming it (`site_entries`).
     site = ci.invocation.SITE.fullmatch(split)
@@ -471,15 +471,15 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     return rows, tests
 
 
-def _write_json(path: Path, payload: object) -> None:
-    """Atomically replace `path` with JSON `payload` so lane verdict flushes never read torn files."""
-    tmp = path.with_name(f"{path.name}.tmp")
-    tmp.write_text(json.dumps(payload))
-    tmp.replace(path)
+def write_verdict(out: Path, rows: list[dict]) -> None:
+    """Atomically replace `out` with verdict `rows` so readers never see torn JSON."""
+    tmp = out.with_name(f"{out.name}.tmp")
+    tmp.write_text(json.dumps({"rows": rows}))
+    tmp.replace(out)
 
 
 def _emit_verdict(out: Path, rows: list[dict], on_local_verdict: Callable[[], None] | None) -> None:
-    _write_json(out, {"rows": rows})
+    ci.running.write_verdict(out, rows)
     if on_local_verdict is not None:
         on_local_verdict()
 
@@ -490,14 +490,15 @@ def _record_and_flush(
     reads: tuple[set[str] | None, set[str], list[set[str]] | None], publish_by: float | None,
     held_class: str | None, on_local_verdict: Callable[[], None] | None,
 ) -> None:
-    """Persist local verdict and notify the lane BEFORE `kept_records`, ensuring a failing aggregate
-    flush never prevents mandatory red revocation while refreshing `out` only when recording updates it."""
+    """Persist unit verdict and notify the lane BEFORE `kept_records`, ensuring a failure in either
+    local write never skips mandatory red revocation while refreshing `out` only on record updates."""
     flush_error: BaseException | None = None
-    if on_local_verdict is not None:
-        try:
+    try:
+        ci.running.write_verdict(out, rows + ran)
+        if on_local_verdict is not None:
             on_local_verdict()
-        except BaseException as error:
-            flush_error = error
+    except BaseException as error:
+        flush_error = error
     updated = ci.kept_records(
         python, rows, ran, out, files, common, network, began_in, recording,
         reads, publish_by, held_class=held_class,
@@ -511,7 +512,7 @@ def _record_and_flush(
 def unstarted(out: Path, rows: list[dict], python: str, tests: list[str], group: str) -> int:
     """`rows`, and each of `tests` stale (never red for time not given), where the task's time went first."""
     why = "its task's time was spent before pytest began (its reuse and epochs read), so it ran no test"
-    _write_json(out, {"rows": rows + [ci.stale_row(python, name, group, why) for name in tests]})
+    ci.running.write_verdict(out, rows + [ci.stale_row(python, name, group, why) for name in tests])
     return 0
 
 
@@ -780,7 +781,6 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                         ci.prepares.PREPARE) else ""), seconds), **cause, **ci.asked(site),
                     **ci.stopped(site)})
     ran = judged(ran) if judged else ran
-    _write_json(out, {"rows": rows + ran})
     if resumes:  # Sealed once graded: a recall sets a whole file's passes aside where it graded green alone.
         ci.progress.ended(ci.read_text(pid), int(any(found["exitCode"] for found in ran)))
     _record_and_flush(
@@ -823,7 +823,7 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
             else set()
         )
     if unnamed or any("prepare_publication" in r or "result_pointer" in r for r in ran):
-        _write_json(out, {"rows": rows + ci.unbaselined(python, ran, unnamed)})
+        ci.running.write_verdict(out, rows + ci.unbaselined(python, ran, unnamed))
         return True
     return False
 

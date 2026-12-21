@@ -432,7 +432,14 @@ def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str)
                 "3.12", [emu_f], "", tmp_path / "red-unit.json", 60.0, "off", 5.0, "common", {},
                 held_class="emulated-h100", on_local_verdict=fail_flush,
             )
-    assert revoked_red == [(f"3.12:{emu_f}", 1)]
+        # Failing unit verdict write itself must also never prevent mandatory red revocation (row 19243).
+        mp.setattr(ci.running, "write_verdict", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ENOSPC")))
+        with pytest.raises(OSError):
+            ci.tested(
+                "3.12", [emu_f], "", tmp_path / "red-unit2.json", 60.0, "off", 5.0, "common", {},
+                held_class="emulated-h100",
+            )
+    assert revoked_red == [(f"3.12:{emu_f}", 1), (f"3.12:{emu_f}", 1)]
 
 
 def _assert_emulated_preflight_expiry(

@@ -200,10 +200,10 @@ def _emit_fixture_infra(
 ) -> None:
     """Write typed `fixture_infra` rows for every planned unit/file before pytest or prepare starts."""
     names = expected_rows or [ci.row(python, file, "") for file in tests]
-    out.write_text(json.dumps({"rows": [
+    ci.running.write_verdict(out, [
         {"name": row_name, "exitCode": 75, "kind": "fixture_infra", "output": str(error)}
         for row_name in names
-    ]}))
+    ])
 
 
 def gpu_prepared(python: str, tests: list[str], out: Path, *, processes: int, deadline: float,
@@ -252,7 +252,7 @@ def gpu_prepared(python: str, tests: list[str], out: Path, *, processes: int, de
         for done in [pool.submit(prepared, name, verdict) for name, verdict in verdicts.items()]:
             done.result()
     rows = [row_ for verdict in verdicts.values() for row_ in json.loads(verdict.read_text())["rows"]]
-    out.write_text(json.dumps({"rows": rows}))
+    ci.running.write_verdict(out, rows)
     return int(any(row_["exitCode"] != 0 for row_ in rows))  # Row 9541: an uncollected file's exit 0 hid it.
 
 
@@ -322,9 +322,7 @@ def _write_lane_verdict(
              for name in tests if name not in rows_by_unit]
     rows += [ci.stale_row(python, file, ci.varied(group, variant), unheld[name])
              for name, (file, group, variant) in units.items() if name in unheld]
-    tmp = out.with_name(f"{out.name}.tmp")
-    tmp.write_text(json.dumps({"rows": rows}))
-    tmp.replace(out)
+    ci.running.write_verdict(out, rows)
 
 
 def _run_lane_units(
@@ -406,7 +404,7 @@ def _emit_unstarted_lane(
         rows = [ci.stale_row(*ci.parsed_row(row_name), why) for row_name in expected_rows]
     else:
         rows = [ci.stale_row(python, file, "", why) for file in files]
-    out.write_text(json.dumps({"rows": rows}))
+    ci.running.write_verdict(out, rows)
     return 0
 
 
