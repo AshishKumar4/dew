@@ -831,10 +831,12 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     program = _compiled(automatic(resident), automatic(carried), rows, compiler_options() or None)
     arguments = (model, params, pad_id, placement, steps, abstract(resident), abstract(carried), None,
                  transforms, stopping, grammar, progress, head)
+    from dew.nn.kernels import tuning_run
+
     # Compile the settled tuned lowering directly at the agreed boundary (`collective=pooled` so single-
     # process servers under jax.distributed never enter a pool-wide collective; row 18968).
     compiled, settled = settled_executable(
-        functools.partial(program.tuned_compiled, collective=pooled), arguments)
+        functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments)
     formats = joined(*compiled.output_formats[1][:2])
     return formats, _reusable(program, compiled, settled, formats)
 
@@ -1078,8 +1080,10 @@ def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool 
         held = executables.get(key)
         if held is None:
             if read_picks and pooled:
+                from dew.nn.kernels import tuning_run
+
                 held = executables[key] = settled_executable(
-                    functools.partial(program.tuned_compiled, collective=True), arguments)
+                    functools.partial(tuning_run.tuned_compiled, program, collective=True), arguments)
             else:
                 with tuning.reading() if read_picks else contextlib.nullcontext():
                     held = executables[key] = settled_executable(program.executable, arguments)

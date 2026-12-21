@@ -879,13 +879,17 @@ class Server:
             state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
             stopping, grammar, progress, self.sampling.head, pooled=self.pooled)
         step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options())
-        self._step = dispatched(step_prog, read_picks=self._tuned_picks, pooled=self.pooled)
-        self._admitting = dispatched(admitting_prog, read_picks=self._tuned_picks, pooled=self.pooled)
+        self._step = self._dispatch(step_prog)
+        self._admitting = self._dispatch(admitting_prog)
         if chosen is not None:
             # The compile that chose the layout is the decoding step: compiling it again at the
             # formats would repeat the server's largest compile (`resident_formats`).
             self._step = chosen
         self._formats = formats
+
+    def _dispatch(self, program: OuterProgram) -> Step:
+        """Build a step dispatcher honoring this server's tuning-pick and pooled-collective policy."""
+        return dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled)
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -1026,8 +1030,7 @@ class Server:
         (`Dense.counted`), over the state's formats as the server's own steps: made at the first step a row's
         request gives one, and kept, one program of every count."""
         step, admitting = decode_programs(self._formats, self._admitted, compiler_options())
-        return (dispatched(step, read_picks=self._tuned_picks),
-                dispatched(admitting, read_picks=self._tuned_picks))
+        return self._dispatch(step), self._dispatch(admitting)
 
     def _move_programs(self, formats) -> None:
         """The programs that move row states between the cache and their store (`state_programs`) and the

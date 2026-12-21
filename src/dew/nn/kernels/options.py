@@ -1433,16 +1433,23 @@ class OuterProgram:
         _facts.replay(accepted.reads)
         return executable
 
-    def tuned_compiled(self, *args, collective: bool = True, **kwargs) -> jax.stages.Compiled:
-        """`compiled` settled through `tuning_run.tune`, compiling the settled tuned lowering directly
-        without discarding it or re-lowering outside `tuning.reading()` (row 18968)."""
-        executable, _, accepted = self._compiled_digested(args, kwargs, tune=True, collective=collective)
+    def compiled_with(
+        self, args: tuple, kwargs: dict, *,
+        lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered],
+        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    ) -> jax.stages.Compiled:
+        """`compiled` lowering through `lower_with` (e.g. `tuning_run.tune`) without importing `tuning_run`
+        into `options.py`'s store digest closure (row 18968)."""
+        executable, _, accepted = self._compiled_digested(
+            args, kwargs, lower_with=lower_with, relower_context=relower_context)
         _facts.replay(accepted.reads)
         return executable
 
-    def _compiled_digested(self, args: tuple, kwargs: dict, joined: _Trace | None = None, *,
-                           tune: bool = False, collective: bool = True
-                           ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
+    def _compiled_digested(
+        self, args: tuple, kwargs: dict, joined: _Trace | None = None, *,
+        lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
+        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`compiled`, the digest its collection holds it by within `collecting` (None elsewhere, and for a
         program none can state), its kept program's jit, the launches refused as it traced
         (`_accepted`), which its reservation is kept under (`_settle`), and the facts
@@ -1451,13 +1458,15 @@ class OuterProgram:
         compiled, which `dew.training.compiler.HostStartup` reads by backend."""
         with spanning(self.called) as span:
             executable, digest, settled = self._compiled_spanned(
-                span, args, kwargs, joined, tune=tune, collective=collective)
+                span, args, kwargs, joined, lower_with=lower_with, relower_context=relower_context)
             span.executable = executable
         return executable, digest, settled
 
-    def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None, *,
-                          tune: bool = False, collective: bool = True
-                          ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
+    def _compiled_spanned(
+        self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None, *,
+        lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
+        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
         from dew.nn.kernels.templates import compiling
 
@@ -1468,18 +1477,16 @@ class OuterProgram:
         if joined is not None:
             traced, refused, reads = joined
             lowered = traced.lower()
-        elif tune:
-            from dew.nn.kernels import tuning_run
-
+        elif lower_with is not None:
             settled_lower: list[tuple[jax.stages.Lowered, tuple, Facts]] = []
 
-            def lower_tuned() -> jax.stages.Lowered:
+            def lower_settled() -> jax.stages.Lowered:
                 relowered.clear()
                 built = self._lowered_aside(args, kwargs, relowered)
                 settled_lower.append(built)
                 return built[0]
 
-            lowered = tuning_run.tune(lower_tuned, collective=collective)
+            lowered = lower_with(lower_settled)
             _, refused, reads = settled_lower[-1]
         elif (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
               and _holds(begun.reads, refusals._snapshot())):
@@ -1502,11 +1509,7 @@ class OuterProgram:
         kept_from: list[jax.stages.Lowered] = []
 
         def relower_fn() -> jax.stages.Lowered:
-            if not tune:
-                return self._relowered(args, kwargs, relowered)
-            from dew.nn.kernels import tuning
-
-            with tuning.reading():
+            with relower_context():
                 return self._relowered(args, kwargs, relowered)
 
         executable = compiling.compiled(lowered, relower=relower_fn, first=first, kept_from=kept_from)

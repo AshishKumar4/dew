@@ -232,12 +232,15 @@ class DPOObjective(TokenScorer):
             documents = documents.reshape(ids.shape)
         parents = None
         predecessors = None
-        if documents is not None and PARENTS_KEY in batch:
-            parents = np.asarray(batch[PARENTS_KEY], np.int32)
-            if self.halved:
-                parents = parents.reshape(ids.shape[0], parents.shape[-1])
-            predecessors = window_predecessors(
-                documents, finals, Forks(parents, depth=1, held=self.pairs), xp=np)
+        if documents is not None and (PARENTS_KEY in batch or finals > 1):
+            forks = None
+            if PARENTS_KEY in batch:
+                parents = np.asarray(batch[PARENTS_KEY], np.int32)
+                if self.halved:
+                    parents = parents.reshape(ids.shape[0], parents.shape[-1])
+                forks = Forks(parents, depth=1, held=self.pairs)
+            max_segments = max(1, int(documents.max())) if documents.size else 1
+            predecessors = window_predecessors(documents, finals, forks, max_segments, xp=np)
         return ids, real, documents, finals, parents, predecessors
 
     def _document_geometry(self, batch: Batch) -> tuple[np.ndarray, np.ndarray]:
@@ -245,6 +248,14 @@ class DPOObjective(TokenScorer):
         _, real, documents, finals, parents, _ = self._window_host_geometry(batch)
         return document_fork_lengths(
             real[:, :-finals], None if documents is None else documents[:, :-finals], parents)
+
+    def _head_lengths(self, batch: Batch) -> np.ndarray:
+        """Valid target-to-predecessor edges per window projected by the full LM head before completion
+        masking (row 19121): differs from trunk input tokens when shared prefixes or multi-final windows
+        gather predecessor states."""
+        ids, real, documents, _, _, predecessors = self._window_host_geometry(batch)
+        scored = scored_targets(np, ids, self.pad_id, real, documents, 0, predecessors=predecessors)
+        return np.sum(scored > 0, axis=-1, dtype=np.int64)
 
     def real_lengths(self, batch: Batch) -> np.ndarray:
         """Real input tokens per preference document before the finals tail (row 17758)."""
@@ -262,22 +273,25 @@ class DPOObjective(TokenScorer):
         return per_window.reshape(-1, 2).sum(axis=-1) if self.halved else per_window
 
     def model_flops(self, model, batch: Batch) -> float:
-        """Forward FLOPs of policy plus frozen reference over preference windows (row 17758): full head
-        contracts every live input state before `_halves` masking, and shared prompts carry fork pairs."""
+        """Forward FLOPs of policy plus frozen reference over preference windows (rows 17758, 19121):
+        trunk counts real input documents with fork visibility, while the full head counts all valid
+        gathered target-to-predecessor edges before `_halves` masking."""
         model = self._counted_trunk(model)
         lengths, ancestors = self._document_geometry(batch)
+        head_lengths = self._head_lengths(batch)
         single = forked_flops(model, lengths, ancestors, training=False) + self._head_forward_flops(
-            model, lengths)
+            model, head_lengths)
         return 2.0 * single
 
     def training_flops(self, model, batch: Batch) -> float:
-        """Training FLOPs of policy plus 1x forward of frozen reference over windows (row 17758)."""
+        """Training FLOPs of policy plus 1x forward of frozen reference over windows (rows 17758, 19121)."""
         model = self._counted_trunk(model)
         lengths, ancestors = self._document_geometry(batch)
+        head_lengths = self._head_lengths(batch)
         policy = forked_flops(model, lengths, ancestors, training=True) + self._head_training_flops(
-            model, lengths)
+            model, head_lengths)
         reference = forked_flops(model, lengths, ancestors, training=False) + self._head_forward_flops(
-            model, lengths)
+            model, head_lengths)
         return policy + reference
 
     def loss(self, variables, batch, step):

@@ -1225,9 +1225,12 @@ def _check_b200_serving_tuned_and_local_dispatch(
             untuned_exe = serving_kernel.settled_executable(decode_program.executable, arguments)
             assert planned_calls and all((not r) and p.config == walk.config
                                          for r, p in planned_calls), planned_calls
+            planned_calls.clear()
             with tuning.reading():
                 tuned_cached = serving_kernel.settled_executable(decode_program.executable, arguments)
-            assert tuned_cached is not untuned_exe
+            assert tuned_cached[0] is not untuned_exe[0]
+            assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
+                                         for r, p in planned_calls), planned_calls
             decode_program.released()
             _cache.KERNEL_TUNES.set_global(prev_tunes + 2)
             planned_calls.clear()
@@ -1237,21 +1240,61 @@ def _check_b200_serving_tuned_and_local_dispatch(
             assert disp_exe is not untuned_exe[0]
             assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
                                          for r, p in planned_calls), planned_calls
-            # Pooled servers (`pooled=True`) settle every new admission/count bucket through a collective.
-            pooled_collectives: list[bool] = []
-            real_tuned_compiled = decode_program.tuned_compiled
-
-            def spy_pooled_tuned(*args, collective: bool = True, **kwargs):
-                pooled_collectives.append(collective)
-                return real_tuned_compiled(*args, collective=False, **kwargs)
-
-            mp.setattr(decode_program, "tuned_compiled", spy_pooled_tuned)
-            pooled_disp = serving_kernel.dispatched(decode_program, read_picks=True, pooled=True)
-            pooled_disp(*arguments)
-            assert pooled_collectives == [True], pooled_collectives
+            _check_pooled_tuning_dispatch(
+                mp, small_server, decode_program, arguments, walk, expected_tile, planned_calls)
             assert formats == base_formats or formats is not None
     finally:
+        tuning._SETTLED_PICKS.clear()
         _cache.KERNEL_TUNES.set_global(prev_tunes)
+
+
+def _check_pooled_tuning_dispatch(
+    mp, small_server, decode_program, arguments, walk, expected_tile, planned_calls,
+) -> None:
+    """Verify pooled tuning settlement on `dispatched` and `_counted_programs` (row 19117), and
+    two-pass settled-only discovery preventing rank-local pick divergence across `_agreed_reach`
+    (row 19118)."""
+    from dew import _coordination
+    from dew.inference import serving as serving_mod, serving_kernel
+    from dew.nn.kernels import tuning, tuning_run
+
+    pooled_collectives: list[bool] = []
+    real_tuned_compiled = tuning_run.tuned_compiled
+
+    def spy_pooled_tuned(prog, *args, collective: bool = True, **kwargs):
+        pooled_collectives.append(collective)
+        return real_tuned_compiled(prog, *args, collective=False, **kwargs)
+
+    mp.setattr(tuning_run, "tuned_compiled", spy_pooled_tuned)
+    pooled_disp = serving_kernel.dispatched(decode_program, read_picks=True, pooled=True)
+    pooled_disp(*arguments)
+    assert pooled_collectives == [True], pooled_collectives
+
+    seen_counted_args: list[tuple[bool, bool]] = []
+    real_dispatched = serving_kernel.dispatched
+
+    def spy_dispatched(prog, *, read_picks: bool = False, pooled: bool = False):
+        seen_counted_args.append((read_picks, pooled))
+        return real_dispatched(prog, read_picks=read_picks, pooled=pooled)
+
+    mp.setattr(serving_mod, "dispatched", spy_dispatched)
+    mp.setattr(small_server, "pooled", True)
+    mp.setattr(small_server, "_tuned_picks", True)
+    small_server.__dict__.pop("_counted_programs", None)
+    _ = small_server._counted_programs
+    assert seen_counted_args == [(True, True), (True, True)], seen_counted_args
+    small_server.__dict__.pop("_counted_programs", None)
+
+    tuning._SETTLED_PICKS.clear()
+    mp.setattr(_coordination, "pool_size", lambda: 2)
+    mp.setattr(_coordination, "agreed_same", lambda _phase, fn: fn())
+    mp.setattr(_coordination, "agreed_values", lambda _phase, fn, _said: (v := fn(), [v, v]))
+    mp.setattr(_coordination, "from_every_process", lambda val: [val, val])
+    planned_calls.clear()
+    tuning_run.tuned(lambda: decode_program.lower(*arguments), collective=True)
+    assert len(planned_calls) >= 2
+    assert planned_calls[0][1].config == walk.config
+    assert planned_calls[-1][1].config == expected_tile
 
 
 @pytest.mark.usefixtures("scanned_stacks")

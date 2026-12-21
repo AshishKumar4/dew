@@ -182,21 +182,29 @@ def _check_dpo_and_ppo_scorer_flops(model) -> None:
     dpo_packed = DPOObjective(model, 12, beta=0.1)
     packed_win = windows([pair, pair], 13, inputs=16)
     p_len, p_anc = dpo_packed._document_geometry(packed_win)
+    p_head = dpo_packed._head_lengths(packed_win)
     p_tgt = dpo_packed.scored_tokens(packed_win)
     assert p_anc.sum() > 0 and p_len.sum() > p_tgt.sum() > 0
-    # Shared-prompt DPO adds exact prompt*branch QK/AV pairs without double-counting shared projections.
+    assert int(p_head.sum()) != int(p_len.sum()), (p_head, p_len)
+    # Shared-prompt DPO adds exact prompt*branch QK/AV pairs and charges head by gathered target edges.
     p_extra = model.num_layers * 2.0 * model.num_heads * (2 * model.head_dim) * float(
         np.sum(p_anc * p_len))
-    p_one = forked_flops(model, p_len, p_anc) + model.logits_flops(p_len)
-    assert p_one == counted_flops(model, p_len) + p_extra + model.logits_flops(p_len)
+    p_one = forked_flops(model, p_len, p_anc) + model.logits_flops(p_head)
+    assert p_one == counted_flops(model, p_len) + p_extra + model.logits_flops(p_head)
     assert dpo_packed.model_flops(None, packed_win) == 2.0 * p_one
     assert dpo_packed.training_flops(None, packed_win) == 4.0 * p_one
+
+    # Row 19120: unshared packed windows (`share=False`, `finals > 1`) still count relocated completion finals.
+    unshared_win = windows([pair, pair], 13, inputs=24, share=False)
+    u_tgt = dpo_packed.scored_tokens(unshared_win)
+    assert int(u_tgt.sum()) == 2 * (sum(pair["chosen_mask"]) + sum(pair["rejected_mask"])), u_tgt
 
     dpo_halved = DPOObjective(model, 12, beta=0.1, segments=1)
     halved_win = windows([pair, pair], 13, segments=1)
     h_len, h_anc = dpo_halved._document_geometry(halved_win)
+    h_head = dpo_halved._head_lengths(halved_win)
     h_tgt = dpo_halved.scored_tokens(halved_win)
-    h_one = forked_flops(model, h_len, h_anc) + model.logits_flops(h_len)
+    h_one = forked_flops(model, h_len, h_anc) + model.logits_flops(h_head)
     assert h_tgt.shape == (2,) and h_len.sum() > h_tgt.sum() > 0
     assert dpo_halved.model_flops(None, halved_win) == 2.0 * h_one
     assert dpo_halved.training_flops(None, halved_win) == 4.0 * h_one
