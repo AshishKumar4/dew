@@ -344,17 +344,18 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids, bui
     from dew.nn.backbones.layer_names import group_layers
     from dew.nn.kernels import generation
     from dew.nn.residuals import Residual
+    from dew.nn.sharding import placing
     from dew.objectives.lm import LMObjective
-    from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
     loop_ex = Loop(steps=4, layers=(1, 7), gathered=True, step_norm=False, remat=True,
                    backprop_steps=2, sampler="exp", exits=True, rule=rule)
     pol_ex = RematPolicy(save=(Residual.Q_PROJ, Residual.K_PROJ, Residual.V_PROJ), spanned_local=True)
     m_ex = tiny(num_layers=8, dtype="float32", remat=pol_ex, loop=loop_ex)
+    layout_ex = Layout(min_shard=1, tolerance=1.0)
     obj_ex = LMObjective(m_ex, 12, pass_weights="mean")
     tr_ex = Trainer(obj_ex, optax.adam(1e-3), split=1, key=jax.random.key(41), mesh=MeshSpec(fsdp=2),
-                    advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
+                    advanced=TrainerAdvanced(layout=layout_ex),
                     checkpoints=None, tracker=None)
     tr_ex.device_mesh = built_mesh
     v_ex = tr_ex.place()[0].variables
@@ -386,7 +387,7 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids, bui
                           if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float32))
                 return jnp.sum(y * cot) + 0.1 * ex
 
-            with jax.set_mesh(built_mesh), generation.chosen(layer_scan="scanned"):
+            with jax.set_mesh(built_mesh), placing(layout_ex), generation.chosen(layer_scan="scanned"):
                 return jax.jit(jax.grad(loss))(v_ex["params"]), seen_static
         finally:
             loop_window._dedup_window_passes = orig
@@ -429,6 +430,8 @@ def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids
     `sm103` to verify (a) `RematPolicy(spanned_local=True, offload=(Residual.Q_PROJ,))` offloads `Q_PROJ`
     inside the span (not prelude/coda), and (b) both dedup (`step_gate=False`) and fallback
     (`step_gate=True`) windows honor host endpoint offloading under public `jax.jit`."""
+    import dataclasses
+
     import numpy as np
 
     from dew.nn.backbones.decoder_block import RematPolicy
