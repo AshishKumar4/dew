@@ -757,6 +757,45 @@ def _plan_scope(census: bool, selected: tuple[str, Sequence[str]] | None
     return every, ci.PYTHONS, emulated
 
 
+def _task_entries(
+    python: str,
+    tasks: Sequence[tuple[list[tuple[str, str]], float]],
+    found: Mapping[tuple[str, str], tuple[str, str]],
+    unresolved: Mapping[tuple[str, str], float],
+    timings: dict,
+    reading: Any,
+    stamped: dict,
+    file_samples: Mapping[str, Any],
+) -> list[dict]:
+    """Assemble planned matrix task dicts from packed `(held_rows, weight)` groups."""
+    entries: list[dict] = []
+    for index, (held_rows, weight) in enumerate(tasks, start=1):
+        # A kept row says where its green run is kept, and its group where it has one (`kept_of`); a task
+        # of one file's group runs that group (`split`).
+        alone = held_rows[0][1] if len(held_rows) == 1 and held_rows[0] not in found else ""
+        deadline = (
+            unresolved.get(held_rows[0])
+            if len(held_rows) == 1 and held_rows[0] not in found
+            else None
+        )
+        tokens = [ci.kept_token(name, group, found[(name, group)]) if (name, group) in found else name
+                  for name, group in held_rows]
+        seconds = (
+            execution_seconds(
+                python, stamped["census"], held_rows, timings, reading, file_samples=file_samples,
+            )
+            if not any(row in found for row in held_rows)
+            else None
+        )
+        entries.append({"name": f"{python}-{index}", "python": python, "tests": " ".join(tokens),
+                        "split": alone, **({"work_seconds": seconds} if seconds is not None else {}),
+                        **({"unresolved_deadline": deadline} if deadline is not None else {}),
+                        "rows": [ci.row(python, name, group) for name, group in held_rows],
+                        "weight": weight,
+                        **stamped})
+    return entries
+
+
 def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None,
          key_impact: dict | None = None,
          selected: tuple[str, Sequence[str]] | None = None) -> list[dict]:
@@ -784,8 +823,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                  else [name for name in every if name in ci.NEWEST_FILES])
         timings = ci.borrowed(timings, python)
         held = min(target, budget)
+        row_obs = ci.packing.row_observations(timings, python)
         file_samples = ci.packing.whole_file_samples(files, timings, python)
-        planned_files = file_weights(files, timings, python, recorded, target=held, file_samples=file_samples)
+        planned_files = file_weights(files, timings, python, recorded, target=held,
+                                     file_samples=file_samples, observations=row_obs)
         timed = {name: item.seconds for name, item in planned_files.items()}
         groups = file_groups(planned_files, held, recorded)
         # Each check-1 site its file's marks shard is a row of its own, its judge's.
@@ -833,30 +874,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         tasks += [([(name, group.split)], group.weight) for name, cut in groups.items() for group in cut
                   if (name, group.split) not in found]
         tasks += light_tasks(timed, groups, found, min(target, budget))
-        for index, (held_rows, weight) in enumerate(tasks, start=1):
-            # A kept row says where its green run is kept, and its group where it has one (`kept_of`); a task
-            # of one file's group runs that group (`split`).
-            alone = held_rows[0][1] if len(held_rows) == 1 and held_rows[0] not in found else ""
-            deadline = (
-                unresolved.get(held_rows[0])
-                if len(held_rows) == 1 and held_rows[0] not in found
-                else None
-            )
-            tokens = [ci.kept_token(name, group, found[(name, group)]) if (name, group) in found else name
-                      for name, group in held_rows]
-            seconds = (
-                execution_seconds(
-                    python, stamped["census"], held_rows, timings, reading, file_samples=file_samples,
-                )
-                if not any(row in found for row in held_rows)
-                else None
-            )
-            entries.append({"name": f"{python}-{index}", "python": python, "tests": " ".join(tokens),
-                            "split": alone, **({"work_seconds": seconds} if seconds is not None else {}),
-                            **({"unresolved_deadline": deadline} if deadline is not None else {}),
-                            "rows": [ci.row(python, name, group) for name, group in held_rows],
-                            "weight": weight,
-                            **stamped})
+        entries += _task_entries(python, tasks, found, unresolved, timings, reading, stamped, file_samples)
         # The sites to run whose judge last stopped past its first look draw to that look at once
         # (`stopped_sites`).
         stops = ci.stopped_sites(python, [(name, test) for name, held in marked.items() for test in held])
@@ -869,8 +887,9 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             entries += [{**entry, "size": ci.PREPARE_SIZE}
                         for entry in ci.prepares.entries(ci, python, timings, target, cache,
                                                          stamped, preparing.result())]
-        if python == ci.PYTHONS[0] and not census:
-            entries += emulated_entries(python, on_emulated, timings, stamped)
+        if python == ci.PYTHONS[0] and not census and on_emulated:
+            entries += emulated_entries(python, on_emulated, timings, stamped,
+                                        target=held, observations=row_obs)
     # What the newest Python runs no test of, it imports (`COLLECT`): on a pushed run, every file but its own.
     rest = [] if census or selected is not None else [name for name in every if name not in ci.NEWEST_FILES]
     collecting = ci.collect_entries(rest, timings, target)
@@ -1030,11 +1049,12 @@ class PlannedGroup(NamedTuple):
 
 def file_weights(files: list[str], timings: dict, python: str, recorded, *,
                  target: float | None = None,
-                 file_samples: Mapping[str, Any] | None = None) -> dict[str, PlannedFile]:
+                 file_samples: Mapping[str, Any] | None = None,
+                 observations: Any = None) -> dict[str, PlannedFile]:
     """Resolve each of `files` once under `python` from one parsed `CutHistory` map into one whole-file
     projection and one optional `ResolvedCut`, resolving alternate shard deadlines under the effective
     target limit without using a timeout pace to impute siblings."""
-    histories = ci.cut_histories(files, timings, python)
+    histories = ci.cut_histories(files, timings, python, observations=observations)
     timed = ci.measured_weights(files, timings, python, histories, file_samples=file_samples)
     misses = [name for name, item in timed.items() if item is None]
     guessed = ci.estimated(misses, recorded.units, histories) if misses else {}
@@ -1253,35 +1273,96 @@ def emulated_rows(python: str, files: list[str]) -> dict[str, list[tuple[str, st
     return rows
 
 
+def _emulated_row_price(
+    python: str,
+    file_name: str,
+    group: str,
+    obs: Any,
+    file_sample: Any,
+    hist: Any,
+    limit: float,
+) -> tuple[float, float | None]:
+    """Resolve one emulated-GPU component `(file_name, group)` into `(additive_seconds, unresolved_deadline)`
+    using shared `packing.row_observations` and `ShardSample` completion/risk rules."""
+    risk: float | None = None
+
+    def note(sample: Any) -> None:
+        nonlocal risk
+        if sample is None or sample.is_proven_complete():
+            return
+        bound = sample.risk_seconds(limit)
+        if bound is not None:
+            risk = bound if risk is None else max(risk, bound)
+
+    if group:
+        for active in obs.active_by_group.get((python, file_name, group), ()):
+            note(active)
+        sample = obs.row_sample(python, file_name, group)
+        if sample is not None:
+            if sample.is_proven_complete():
+                return sample.seconds, risk
+            note(sample)
+        return EMULATED_SECONDS, risk
+
+    # Base whole-file component: record risk from every unproven/deadline sample across `files`, `rows`,
+    # active deadlines, and split cuts, then resolve additive work from the first proven completed source.
+    note(file_sample)
+    if hist is not None:
+        note(hist.whole)
+        for active in hist.active_deadlines:
+            note(active)
+        for table in (hist.complete, hist.partial):
+            for held in table.values():
+                for sample in held.values():
+                    note(sample)
+        if hist.whole is not None and hist.whole.is_proven_complete():
+            return hist.whole.seconds, risk
+    if file_sample is not None and file_sample.is_proven_complete():
+        return file_sample.seconds, risk
+    if hist is not None:
+        for count in sorted(hist.complete, reverse=True):
+            shards = hist.complete[count]
+            if all(s.is_proven_complete() for s in shards.values()):
+                return sum(s.seconds for s in shards.values()), risk
+    return EMULATED_SECONDS, risk
+
+
 def emulated_entries(python: str, rows: Mapping[str, list[tuple[str, str]]], timings: dict,
-                     stamped: dict) -> list[dict]:
+                     stamped: dict, *, target: float | None = None,
+                     observations: Any = None) -> list[dict]:
     """Each file of `rows` (`emulated_rows`) a task of its own on emulated GPUs (`EMULATED_GPU`), which its
     CPU tasks do not run (`plan`): CI's GPU lane over the file (`gpu-lane`), its rows recorded and reused on
     the emulated GPU's class and the emulator's inputs (`lane_inputs`), run inside the pinned bundle
     (tools/nvgpu_lean_run.sh), its kernels lifted onto the node's own GPU, on a node with a GPU to give it
     (`gpu`), one such task a GPU. Its rows are the lane's of the file, which no other task of the plan
     names."""
+    if not rows:
+        return []
     files = list(rows)
-    row_times = timings.get("rows", {})
-    measured = ci.measured_weights(files, timings, python, ci.cut_histories(files, timings, python))
+    obs = ci.packing.row_observations(timings, python) if observations is None else observations
+    histories = ci.cut_histories(files, timings, python, observations=obs)
+    file_samples = ci.packing.whole_file_samples(files, timings, python)
+    limit = ci.cuts.keep_limit(ci.session, wall_budget() if target is None else target)
     command = ["env", f"NVGPU_LEAN_GPU={EMULATED_GPU}", "bash", "tools/nvgpu_lean_run.sh",
                "python3", "tools/armada/ci.py", "gpu-lane", "--tests={tests}", "--out={out}",
                "--cache={cache}", "--processes=1"]
     entries = []
     for index, name in enumerate(files, start=1):
         component_rows = [ci.row(python, *row) for row in rows[name]]
-        base_key = ci.row(python, name, "")
-        item = measured.get(name)
+        file_sample = file_samples.get(name)
+        hist = histories.get(name)
         weight = 0.0
-        for key in component_rows:
-            if (found := row_times.get(key)) is not None:
-                weight += float(found)
-            elif key == base_key and item is not None:
-                weight += item.seconds
-            else:
-                weight += EMULATED_SECONDS
+        unresolved: float | None = None
+        for row_file, row_group in rows[name]:
+            row_w, row_dl = _emulated_row_price(
+                python, row_file, row_group, obs, file_sample, hist, limit,
+            )
+            weight += row_w
+            if row_dl is not None:
+                unresolved = row_dl if unresolved is None else max(unresolved, row_dl)
         entries.append({"name": f"{python}-emulated-{index}", "python": python, "tests": name, "split": "",
                         "rows": component_rows, "weight": weight or EMULATED_SECONDS,
+                        **({"unresolved_deadline": unresolved} if unresolved is not None else {}),
                         "gpu": 1, "size": EMULATED_SIZE, "command": command, **stamped})
     return entries
 """The cache policies whose tasks run alike what they run (`keyed`): a cold plan's rows are looked up as
