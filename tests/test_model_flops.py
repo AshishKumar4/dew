@@ -177,7 +177,8 @@ def _check_dpo_and_ppo_scorer_flops(model) -> None:
     from dew.nn.flops import MissingFlopsCount, counted_flops, forked_flops, projection_flops
     from dew.objectives.rl import DPOObjective, GRPOObjective, PPOObjective, ValueHead
 
-    pair = {"prompt": [1, 2, 3], "chosen": [4, 5, 6], "rejected": [7, 8]}
+    pair = {"chosen": [1, 2, 3, 4, 5, 6], "rejected": [1, 2, 3, 7, 8],
+            "chosen_mask": [0, 0, 0, 1, 1, 1], "rejected_mask": [0, 0, 0, 1, 1]}
     dpo_packed = DPOObjective(model, 12, beta=0.1)
     packed_win = windows([pair, pair], 13, inputs=16)
     p_len, p_anc = dpo_packed._document_geometry(packed_win)
