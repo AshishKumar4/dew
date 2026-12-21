@@ -17,7 +17,8 @@ from jax.sharding import PartitionSpec as P
 
 from dew.mesh import TENSOR_AXIS, kept_axes, logical_spec
 from dew.nn.kernels import combined, generation, launches, routed
-from dew.nn.kernels.templates import copies, outputs, scan
+from dew.nn.kernels.templates import copies, outputs
+from dew.nn.kernels.templates.inline_work import SECTOR
 from dew.nn.kernels.templates.mosaic_sm80 import MmaIssuer
 from dew.nn.kernels.templates.product import declared
 from dew.nn.precision import at_least_fp32, rounded_to
@@ -43,11 +44,9 @@ def direct(target, tokens: int, slots: int, banks: tuple, shards: int) -> bool:
 
 
 def _schedule(target, strips, depth, width, dtype, height, count, products):
-    """Cover one coalesced warp transaction of columns across each matrix.
-    Independent depth ranges fill the resident warp groups, bounded by
-    complete input steps and the space for both passes over the partials.
-    Several rows sharing a matrix already occupy an MMA fragment.
-    """
+    """One column sector per vector and a pair of warps reducing depth.
+    Keep two vector loads per thread across the banks, then split only
+    enough to fill the machine. Several rows can share an MMA fragment."""
     warp = target.multiprocessor.warp_threads
     elements = copies.ROW_BYTES // dtype.itemsize
     if height > 1:
@@ -56,13 +55,11 @@ def _schedule(target, strips, depth, width, dtype, height, count, products):
         columns = max(columns, height)
         step = max(height, min(pl.next_power_of_2(depth), warp * elements // columns))
         return step, columns, 1, 1
-    words = warp * jnp.dtype(jnp.float32).itemsize // dtype.itemsize
-    columns = min(pl.next_power_of_2(width), words)
-    threads = scan.THREADS
-    warps = threads // warp
-    step = min(pl.next_power_of_2(depth), threads * elements // columns)
+    columns = min(pl.next_power_of_2(width), SECTOR // dtype.itemsize)
+    warps = SECTOR // copies.ROW_BYTES
+    step = min(pl.next_power_of_2(depth), warps * warp * elements * 2 // (columns * products))
     blocks = strips * pl.cdiv(width, columns)
-    wanted = pl.cdiv(target.multiprocessors * warps, blocks)
+    wanted = pl.cdiv(target.multiprocessors, blocks)
     splits = min(pl.cdiv(depth, step), wanted)
     if target.l2_bytes:
         partial = count * width * products * jnp.dtype(jnp.float32).itemsize
@@ -70,7 +67,24 @@ def _schedule(target, strips, depth, width, dtype, height, count, products):
     return step, columns, warps, splits
 
 
-def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False):
+def _activate(values, dtype, activation, limit, *, tile: bool):
+    """The expert's rounding points in a native store or after a split reduction."""
+    from dew.nn import activations
+    from dew.nn.kernels.fused_gemm import _inlined
+
+    if tile:
+        hook = (activations.relu2 if activation == "relu2" else activations.gated_hook(activation, limit))
+        args = tuple(value.astype(dtype) for value in values)
+        program = jax.make_jaxpr(hook)(*(jax.ShapeDtypeStruct(v.shape, dtype) for v in args))
+        return _inlined(program, *args)[0]
+    args = tuple(rounded_to(value, dtype).astype(dtype) for value in values)
+    if activation == "relu2":
+        return activations.relu2(*args)
+    product = activations.gated_product(activation, implementation="xla")
+    return product(*activations.swiglu_clamped(*args, limit))
+
+
+def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation=None, limit=None):
     """One strip of every bank per program. A vector splits over depth,
     with every step visited once, even for non-divisible split counts.
     A dense vmap can fold onto multiple uniform groups of several strips.
@@ -92,6 +106,7 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False):
     tiles, steps = pl.cdiv(width, columns), pl.cdiv(depth, step)
     partial = splits > 1
     stored = jnp.dtype(jnp.float32 if partial else dtype)
+    fused = activation is not None and not partial
 
     def kernel(rows, banks, routes, index, *outputs_):
         group = pl.program_id(0) // per_strip
@@ -123,11 +138,11 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False):
                          triton.load(matrix.at[position], mask=valid[:, None] & live[None, :], other=0))
                 if batch:
                     return total + triton_dot(left, block)
-                return total + jnp.sum(left[:, None] * block.astype(jnp.float32), axis=0)
+                return total + left[:, None] * block.astype(jnp.float32)
 
             return tuple(update(total, matrix) for total, matrix in zip(totals, banks, strict=True))
 
-        zero = jnp.zeros((height, columns) if batch else (columns,), jnp.float32)
+        zero = jnp.zeros((height if batch else step, columns), jnp.float32)
         start = split * steps // splits
         end = (split + 1) * steps // splits
         if dropped:
@@ -135,6 +150,10 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False):
             # matrix, so all its depth ranges have zero trips.
             end = jnp.where(expert < experts, end, start)
         totals = jax.lax.fori_loop(start, end, accumulate, (zero,) * len(banks))
+        if not batch:
+            totals = tuple(jnp.sum(value, axis=0) for value in totals)
+        if fused:
+            totals = (_activate(totals, dtype, activation, limit, tile=True),)
         at = pl.ds(row, height) if batch else row
         position = (at, split, tile) if partial else (at, tile)
         for out, total in zip(outputs_, totals, strict=True):
@@ -150,16 +169,21 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False):
     read += strips * depth * width * sum(bank.dtype.itemsize for bank in matrices)
     if ids is not None:
         read += ids.size * tiles * splits * ids.dtype.itemsize
-    writes = count * width * len(matrices)
-    estimate = pl.CostEstimate(flops=2 * writes * depth, transcendentals=0,
-                               bytes_accessed=read + writes * stored.itemsize * splits)
+    results = 1 if fused else len(matrices)
+    values = count * width
+    estimate = pl.CostEstimate(flops=2 * values * len(matrices) * depth,
+                               transcendentals=values if fused and activation != "relu2" else 0,
+                               bytes_accessed=read + values * results * stored.itemsize * splits)
     products = launches.pallas_call(
         kernel, name=name, grid=(strips, tiles, splits), interpret=routed.interpreted(),
-        out_shape=(shape,) * len(matrices), compiler_params=triton.CompilerParams(num_warps=warps),
+        out_shape=(shape,) * results, compiler_params=triton.CompilerParams(num_warps=warps),
         cost_estimate=estimate,
     )(x, matrices, None if ids is None else ids.ravel(), layer)
     if partial:
-        return tuple(jnp.sum(value, axis=1).astype(dtype) for value in products)
+        sums = tuple(jnp.sum(value, axis=1) for value in products)
+        if activation is not None:
+            return (_activate(sums, dtype, activation, limit, tile=False),)
+        return tuple(value.astype(dtype) for value in sums)
     return products
 
 
@@ -169,7 +193,8 @@ def dense(x, matrix, *, dtype):
     return out
 
 
-def plan(tokens, banks, indices, weights, initial, layer, *, activation, dropped: bool, dtype, precision):
+def plan(tokens, banks, indices, weights, initial, layer, *, activation, limit, dropped: bool, dtype,
+         precision):
     """Bind the local rows and split the hidden dimension over a remaining
     tensor axis. Return the launch without running it, or None for grouped dispatch."""
     from dew.nn.kernels.generation import Choice
@@ -202,14 +227,14 @@ def plan(tokens, banks, indices, weights, initial, layer, *, activation, dropped
         *inputs, down = matrices
         flat = x.reshape(-1, x.shape[-1]).astype(dtype)
         flat_ids = ids.reshape(-1, slots)
-        pair = _contract(flat, tuple(inputs), flat_ids, index, name='expert_vectors_in', dtype=jnp.float32,
-                         dropped=dropped)
-        mid = activation(*(rounded_to(v, dtype).astype(dtype) for v in pair))
-        products, = _contract(mid, (down,), flat_ids, index, name='expert_vectors_out', dtype=jnp.float32,
-                              dropped=dropped)
+        mid, = _contract(flat, tuple(inputs), flat_ids, index, name='expert_vectors_in', dtype=dtype,
+                         dropped=dropped, activation=activation, limit=limit)
+        products, = _contract(mid, (down,), flat_ids, index, name='expert_vectors_out',
+                              dtype=jnp.float32 if parts is not None else dtype, dropped=dropped)
         if parts is not None:
             products = jax.lax.psum(products, parts)
-        ordered = rounded_to(products, dtype).astype(dtype).reshape(*ids.shape, down.shape[-1])
+            products = rounded_to(products, dtype).astype(dtype)
+        ordered = products.reshape(*ids.shape, down.shape[-1])
         return combined.weighted_slots(ordered, scales, prior)
 
     prefix = (None,) if layer is not None else ()

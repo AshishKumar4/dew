@@ -457,9 +457,42 @@ def scale_streams(tiles: "Tiles", family: mosaic.Family, dtype):
             (family.scale_spans.b_scales, tile_columns(tiles, family) * per_row))
 
 
+class ScaleTraffic(NamedTuple):
+    """Shared bytes and copy time per step, and total copy work over the walks."""
+    shared: float = 0.0
+    seconds: float = 0.0
+    work: float = 0.0
+
+
+def scale_traffic(tiles: "Tiles", family: mosaic.Family, dtype, target, walks) -> ScaleTraffic:
+    """Each box writes the whole slot, including a ragged tail. Only live
+    steps move to tensor memory. Independent copies can overlap, but a
+    reused slot must load between its last consumer and the next first.
+    Unplaced tiles have no ring depth yet. Bound them by useful bytes."""
+    from dew.nn.kernels.templates.mosaic_sm100 import spanned_slots
+
+    fixed, per_byte = target.copy_latency or (0.0, 0.0)
+    shared = copied = work = latency = 0.0
+    for span, size in scale_streams(tiles, family, dtype):
+        shared += size
+        if walks is None:
+            copied += size
+            continue
+        count = walks.boxes(span)
+        if count:
+            box = span * size
+            copied += count * box / walks.total
+            elapsed = fixed + box * per_byte
+            work += count * elapsed
+            lead = (spanned_slots(tiles.stages, span) - 1) * span
+            latency = max(latency, elapsed / max(1, lead))
+    return ScaleTraffic(shared + copied, max(latency, copied * per_byte), work)
+
+
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
                  decoded: tuple = (None, None), *, issued, terms: int = 1,
-                 gathered_dtypes: tuple = ((), ()), gathered_steps: bool = False, block_scaled: bool = False
+                 gathered_dtypes: tuple = ((), ()), gathered_steps: bool = False,
+                 scales: ScaleTraffic = ScaleTraffic()
                  ) -> float | None:
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
@@ -487,11 +520,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     family = family_of(tiles, jnp.bfloat16, target)
     columns = tile_columns(tiles, family)
     products = terms * 2 * tiles.block_m * columns * tiles.block_k / tensor
-    moved = step_shared_bytes(tiles, family, itemsizes, decoded)
-    if block_scaled:
-        # One shared-memory write from the scale ring, then a tcgen05.cp
-        # read into tensor memory. Only the latter takes place every step.
-        moved += 2 * sum(size for _, size in scale_streams(tiles, family, issued))
+    moved = step_shared_bytes(tiles, family, itemsizes, decoded) + scales.shared
     if targets.tpu(target):
         # A TPU core (`multiprocessors == 1`, no inter-SM L2) DMAs each step's operand blocks from HBM into
         # VMEM, moves its fp32 accumulator through VMEM beside the operands, and pays per-step loop overhead.
@@ -505,7 +534,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     gather = target.gather_latency if gathers else None
     if gather is not None:
         staged = (*staged, step_gathers(tiles, family, gathered_dtypes, target, steps=gathered_steps))
-    return max(products, decode_seconds(tiles, decoded, rates), *staged)
+    return max(products, decode_seconds(tiles, decoded, rates), scales.seconds, *staged)
 
 
 def summed_seconds(tiles: "Tiles", target) -> float:

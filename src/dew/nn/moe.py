@@ -2137,19 +2137,9 @@ class ExpertProjection:
         banks = tuple(w.stack if stacked else w for w in kernels)
         if any(isinstance(w, formats.NvFp4) or _recipe_takes_experts(w) for w in banks):
             return None
-        activation: Callable
-        if self.activation == "relu2":
-            activation = relu2
-        else:
-            product = gated_product(self.activation, implementation="xla")
-
-            def apply_gate(gate, up):
-                return product(*swiglu_clamped(gate, up, self.swiglu_limit))
-
-            activation = apply_gate
-
-        return routed_vectors.plan(tokens, banks, ids, weights, initial, layer, activation=activation,
-                                   dropped=dropped, precision=self.precision, dtype=jnp.dtype(self.dtype))
+        return routed_vectors.plan(tokens, banks, ids, weights, initial, layer, activation=self.activation,
+                                   limit=self.swiglu_limit, dropped=dropped, precision=self.precision,
+                                   dtype=jnp.dtype(self.dtype))
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  _expert_ids: jax.Array, parameters: tuple) -> Projected:

@@ -157,7 +157,7 @@ _PaddedArgument = tuple[str, "jax.Array | jax.ShapeDtypeStruct | tuple", "dict |
 
 
 class SpanWalks(NamedTuple):
-    """A tile's walks as its block-scale copies' price reads them (`_Mosaic._span_seconds`): each walk's
+    """A tile's walks as its block-scale copies' price reads them (`_Mosaic._scale_traffic`): each walk's
     steps where the call states them (a product's one walk, a dense or statically sized kernel gradient's),
     else None, their `total` steps over that many `walks` whose lengths its rows set as it runs."""
 
@@ -579,7 +579,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _spanned(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` at the scale span its block-scale copies take least time at (`Tiles.scale_span`, row 16429,
-        `_span_seconds`, a step a slot among them): of the spans its tiles' walks' steps take
+        `_scale_traffic`, a step a slot among them): of the spans its tiles' walks' steps take
         (`_spanned_steps`, `_scale_spans`: each a tensor map's box), one whose launch plans as deep a ring
         (`resources.plan`, its slots' shared memory counted) and the call takes (`_admits`), where it
         balances no tail (`_balancing`, which a span forgoes: `pricing.merges`). Each of its block-scale rings
@@ -593,7 +593,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if steps is None or target.copy_latency is None or self._balancing(ba, tile, target) is not None:
             return tile
         walks = self._span_walks(ba, tile, steps, target)
-        best, least = tile, self._span_seconds(ba, tile, walks, target)
+        best, least = tile, self._scale_traffic(ba, tile, target, walks).work
         for span in (span for span in self._scale_spans(ba, walks) if span > 1):
             spanned = dataclasses.replace(tile, scale_span=span)
             if not self._admits(ba, spanned, target):  # its span the launch's (`_span_refuses`) among them
@@ -602,7 +602,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             planned = resources.plan([self.launch_of(ba, spanned, target)], family, target,
                                      programs=spanned.programs)
             if (planned is not None and planned[0].stages >= tile.stages
-                    and (seconds := self._span_seconds(ba, spanned, walks, target)) < least):
+                    and (seconds := self._scale_traffic(ba, spanned, target, walks).work) < least):
                 best, least = spanned, seconds
         return best
 
@@ -883,16 +883,24 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             return (left, 2 * counts[1]), (pricing.Decoded(0, 1), None)
         return ((right, left) if tile.swapped else (left, right)), (None, None)
 
-    def _priced_step(self, ba, tile, target, operands=None):
+    def _priced_step(self, ba, tile, target, operands=None, *, placed=True):
         """Operand bytes and step time for both tile selection and the emitted walk."""
         from .templates.gemm import mosaic_gpu, pricing
         from .templates.product import block_format
 
         sizes, decoded = self._operand_bytes(ba, tile) if operands is None else operands(tile)
         issued = self._operand_dtype(ba)
+        scales = pricing.ScaleTraffic()
+        if self.BLOCK_SCALED:
+            walks = None
+            if placed:
+                steps = self._spanned_steps(ba, tile, target)
+                walks = (SpanWalks((1,), 1, 1) if steps is None else
+                         self._span_walks(ba, tile, steps, target))
+            scales = self._scale_traffic(ba, tile, target, walks)
         step = pricing.step_seconds(
             dataclasses.replace(tile, swapped=False) if tile.swapped else tile, target, sizes, decoded,
-            issued=issued, terms=mosaic_gpu.formed_terms(self._formed(ba)), block_scaled=self.BLOCK_SCALED,
+            issued=issued, terms=mosaic_gpu.formed_terms(self._formed(ba)), scales=scales,
             gathered_dtypes=self._gathered_dtypes(ba), gathered_steps=self.STAGED_ROWS)
         if self.BLOCK_SCALED:
             # Device traffic counts each scale once. Shared traffic follows
@@ -1005,11 +1013,18 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # its tile at one accumulator turn with its family's by its walk (`derivation._fewer_turns`).
         single = (call.arguments.get('paired') is None and not call.arguments.get('beside')
                   and not call.arguments.get('chained'))
-        turned = (lambda tile: self._walk_seconds(call, formed(tile), target)) if single else None
+        @functools.cache
+        def elapsed(tile):
+            staged = formed(tile)
+            if self.BLOCK_SCALED:
+                staged = self._spanned(call, staged, target)
+            return self._walk_seconds(call, staged, target)
+
+        turned = elapsed if single else None
 
         @functools.cache
         def step(tile):
-            return self._priced_step(ba, tile, target, operands)[1]
+            return self._priced_step(ba, tile, target, operands, placed=False)[1]
 
         def derive(tried: tuple) -> tiling.Tiles | None:
             return derivation.derived(tried, rows=rows, depth=depth, width=width,
@@ -1044,8 +1059,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # A kernel gradient with a narrow free axis may fit a full single-CTA width
         # where the pair can only issue narrow tiles. Include both before choosing a split.
         gradient = self.STAGED_ROWS and call.arguments.get('dense')
-        ranked = ((lambda tile: self._walk_seconds(call, formed(tile), target))
-                  if (tabled or self.BLOCK_SCALED or gradient) and not apart else None)
+        ranked = elapsed if (tabled or self.BLOCK_SCALED or gradient) and not apart else None
         for layouts in self._groups(ba, target):
             tiles = []
             for tried in derivation.paired_first(layouts, rows, narrower=True):
@@ -1361,18 +1375,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             config, self._spanned_steps(ba, config, target), scaled=self.BLOCK_SCALED,
             ragged=ragged) is not None
 
-    def _span_seconds(self, ba, tile: tiling.Tiles, walks: SpanWalks, target) -> float:
-        """The seconds `tile`'s block-scale copies take over a tile's `walks` at its scale span, each copy at
-        the target's measured fixed seconds and seconds a byte (`copy_latency`): each stream a copy a slot of
-        its span (`mosaic.Family.scale_spans`; a stream of several tiles of rows a step a slot,
-        `Tcgen05Rings.spanned`), its box that many steps of its scale tiles, each walk its own slots, its
-        last box read whole: the walks' boxes (`SpanWalks.boxes`), each a span of steps' scales read."""
+    def _scale_traffic(self, ba, tile: tiling.Tiles, target, walks: SpanWalks | None):
+        """The same two scale rings for span selection and the placed walk."""
         from .templates.gemm import pricing
 
         family = self.launch_family(ba, tile, target)
-        fixed, per_byte = target.copy_latency
-        return sum(walks.boxes(span) * (fixed + span * size * per_byte)
-                   for span, size in pricing.scale_streams(tile, family, self._operand_dtype(ba)))
+        return pricing.scale_traffic(tile, family, self._operand_dtype(ba), target, walks)
 
     def _claimed_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a claimed tile (`Tiles.claimed`) is one the launch does not run: one of a launch claiming
