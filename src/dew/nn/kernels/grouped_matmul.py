@@ -408,10 +408,12 @@ def _padded_region(case: GroupedCase, *, checked=None):
 
 
 def _vector(case: GroupedCase) -> bool:
-    """A single row against a contiguous matrix, without a table or hook."""
+    """A single warp's rows against a contiguous matrix, without a table or hook."""
+    from .templates.mosaic_sm80 import MmaIssuer
+
     args, options = case.stated
     hooks = options['hooks']
-    return (case.kind.dense and case.kind.made is Made.FORWARD and case.extents[0] == 1
+    return (case.kind.dense and case.kind.made is Made.FORWARD and case.extents[0] <= MmaIssuer.rows
             and len(args) == 5 and not case.kind.promoted and not targets.tpu(case.call.target)
             and hooks.epilogue is None and hooks.prologue is None and not hooks.out_dtypes
             and args[0].dtype == args[1].dtype and args[0].dtype in (jnp.float16, jnp.bfloat16)
@@ -419,13 +421,12 @@ def _vector(case: GroupedCase) -> bool:
 
 
 def _decode_dot(case: GroupedCase) -> bool:
-    """A decode vector occupying at most one warp's share of the smallest
-    tensor-memory tile. XLA can contract it without padding or split stores."""
-    from .templates import scan
+    """Rows that fit one warp's matrix tile instead of a larger tensor-memory tile."""
+    from .templates.mosaic_sm80 import MmaIssuer
 
     target = case.call.target
     if (not _cache.EXPERT_WIRE.value or not target.tmem_columns or not case.kind.dense
-            or case.kind.made not in (Made.FORWARD, Made.INPUT_GRADIENT)
+            or case.kind.made is not Made.FORWARD or case.extents[0] > MmaIssuer.rows
             or case.kind.fp8 or case.kind.promoted or not case.whole or case.product.refusal
             or case.product.compute not in (jnp.float16, jnp.bfloat16)):
         return False
@@ -433,13 +434,12 @@ def _decode_dot(case: GroupedCase) -> bool:
     if binding is None:
         return False
     op, ba = binding
-    warps = scan.THREADS // target.multiprocessor.warp_threads
     if not isinstance(op, MosaicGmm) or op._scaled or op.chosen(ba) is not None:
         return False
     if ba.arguments.get("joined") is not None or ba.arguments.get("chained"):
         return False
     heights = (family.rows for family in op._families(ba, target) if family.gathers_four_rows)
-    return case.extents[0] * warps <= min(heights, default=0)
+    return MmaIssuer.rows < min(heights, default=0)
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:
@@ -451,11 +451,6 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
             return APART.name
         if _vector(case):
             return VECTOR.name
-        # A vector dot on XLA can materialize the entire matrix of
-        # products in fp32 before its reduction. Keep hooked vectors on
-        # the ordinary path and use the unpadded dot for multiple rows.
-        if case.extents[0] > 1:
-            return XLA.name
     checked = _side_free_dense(case)
     if checked is None:
         return None
@@ -521,7 +516,7 @@ CUTLASS = _launch_kernel(CutlassGmm.name, DECLARED_ONLY)
 """CUTLASS's launches, on their declared cells alone (`DECLARED_ONLY`)."""
 XLA = selection.Kernel[GroupedCase]('xla', (), generic=True)
 VECTOR = selection.Kernel[GroupedCase]('vector', (*SUPPORTS, _Need(
-    'vector', _vector, "a direct vector needs one row and a plain dense 16-bit matrix", row=INHERENT)),
+    'vector', _vector, "a vector product needs one warp tile and a plain dense 16-bit matrix", row=INHERENT)),
     generic=True)
 
 PRODUCTS_APART = selection.Kernel[GroupedCase](
@@ -846,7 +841,7 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
         from .templates.gemm import routed_vectors
 
         args, options = case.stated
-        return functools.partial(routed_vectors.project, args[0], (args[1],), dtype=options['out_dtype'])
+        return functools.partial(routed_vectors.project, args[0], (args[1][0],), dtype=options['out_dtype'])
     if route.kernel == 'xla':
         # A hook no tiled launch takes runs on the complete call, its original row tables kept (row 13734).
         untiled = MosaicGmm.name in case.call.bound and not case.tiled_hooks(MosaicGmm.name)

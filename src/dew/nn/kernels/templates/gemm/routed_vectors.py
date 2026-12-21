@@ -23,6 +23,7 @@ from dew.mesh import TENSOR_AXIS, kept_axes, logical_spec
 from dew.nn import programs
 from dew.nn.kernels import combined, generation, launches, routed, tuning
 from dew.nn.kernels.templates import copies, outputs, scan
+from dew.nn.kernels.templates.mosaic_sm80 import MmaIssuer
 from dew.nn.kernels.templates.product import declared
 from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import manual_map, shard_shapes
@@ -60,12 +61,20 @@ def _tile(target, rows: int, depth: int, width: int, dtype) -> tuple[int, int, i
 
 def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None, initial=None, dtype,
             dropped=False):
-    """An expert product with a common left operand, each bank read at the same route."""
+    """Each route's projections or one dense tile. A single row uses
+    vector reductions. Several rows sharing a matrix share an MMA."""
+    from dew.algebra.error import triton_dot
+
     tokens, slots = (x.shape[0], 1) if ids is None else ids.shape
     depth, width = x.shape[-1], matrices[0].shape[-1]
-    experts = matrices[0].shape[-3]
+    experts = 1 if ids is None else matrices[0].shape[-3]
     count = tokens if weights is not None else tokens * slots
-    step, columns, warps = _tile(generation.gpu_target(), count, depth, width, matrices[0].dtype)
+    batch = ids is None and tokens > 1
+    height = MmaIssuer.rows if batch else 1
+    strips = pl.cdiv(count, height)
+    step, columns, warps = _tile(generation.gpu_target(), strips, depth, width, matrices[0].dtype)
+    if batch:
+        step, columns = max(step, height), max(columns, height)
     dtype = jnp.dtype(dtype)
     n = pl.cdiv(width, columns)
     # Trace the layer's actual hook, including the activation's clamp, form
@@ -81,9 +90,10 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
         return projected
 
     def kernel(rows, banks, routes, index, scales, prior, out):
-        row, column = pl.program_id(0), pl.program_id(1) * columns
+        row, column = pl.program_id(0) * height, pl.program_id(1) * columns
         tile = pl.ds(column, columns)
         live = column + jnp.arange(columns) < width
+        present = row + jnp.arange(height) < count
         stack = () if index is None else (index[()],)
 
         def product(token, slot):
@@ -96,19 +106,25 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
                 start = i * step
                 k = pl.ds(start, step)
                 valid = start + jnp.arange(step) < depth
-                vector = (rows[source, k] if depth % step == 0 else
-                          triton.load(rows.at[source, k], mask=valid, other=0))
-                vector = vector.astype(jnp.float32)
+                if batch:
+                    span = pl.ds(source, height)
+                    left = (rows[span, k] if depth % step == tokens % height == 0 else
+                            triton.load(rows.at[span, k], mask=present[:, None] & valid[None, :], other=0))
+                else:
+                    left = (rows[source, k] if depth % step == 0 else
+                            triton.load(rows.at[source, k], mask=valid, other=0)).astype(jnp.float32)
 
                 def update(total, matrix):
-                    position = (*stack, bank, k, tile)
+                    position = (k, tile) if routes is None else (*stack, bank, k, tile)
                     block = (matrix[position] if depth % step == width % columns == 0 else
                              triton.load(matrix.at[position], mask=valid[:, None] & live[None, :], other=0))
-                    return total + jnp.sum(vector[:, None] * block.astype(jnp.float32), axis=0)
+                    if batch:
+                        return total + triton_dot(left, block)
+                    return total + jnp.sum(left[:, None] * block.astype(jnp.float32), axis=0)
 
                 return tuple(update(total, matrix) for total, matrix in zip(totals, banks, strict=True))
 
-            zero = jnp.zeros((columns,), jnp.float32)
+            zero = jnp.zeros((height, columns) if batch else (columns,), jnp.float32)
             totals = jax.lax.fori_loop(0, pl.cdiv(depth, step), accumulate, (zero,) * len(banks))
             projected = finish(totals)
             return jnp.where(active, projected, 0) if dropped else projected
@@ -127,14 +143,20 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
                 return total + term * scales[row, slot].astype(jnp.float32)
 
             stored = jax.lax.fori_loop(0, slots, combine, base).astype(dtype)
-        if width % columns:
+        if batch:
+            span = pl.ds(row, height)
+            if width % columns or tokens % height:
+                triton.store(out.at[span, tile], stored, mask=present[:, None] & live[None, :])
+            else:
+                out[span, tile] = stored
+        elif width % columns:
             triton.store(out.at[row, tile], stored, mask=live)
         else:
             out[row, tile] = stored
 
     elements = tokens * slots * depth * width * len(matrices)
-    read = tokens * slots * (depth * n * x.dtype.itemsize + depth * width * sum(
-        bank.dtype.itemsize for bank in matrices))
+    read = tokens * slots * depth * n * x.dtype.itemsize
+    read += pl.cdiv(tokens * slots, height) * depth * width * sum(bank.dtype.itemsize for bank in matrices)
     name = ('dense_vector' if ids is None else
             'expert_vectors_in' if activation is not None else 'expert_vectors_out')
     if ids is not None:
@@ -144,7 +166,7 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
     if initial is not None:
         read += initial.size * initial.dtype.itemsize
     return launches.pallas_call(
-        kernel, name=name, grid=(count, n), interpret=routed.interpreted(),
+        kernel, name=name, grid=(strips, n), interpret=routed.interpreted(),
         out_shape=outputs.output(dtype, count, width), compiler_params=triton.CompilerParams(num_warps=warps),
         cost_estimate=pl.CostEstimate(flops=2 * elements, transcendentals=0,
                                       bytes_accessed=read + count * width * dtype.itemsize),

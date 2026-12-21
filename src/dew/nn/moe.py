@@ -1592,12 +1592,12 @@ def _dispatched[Parameters](
     mesh = jax.sharding.get_abstract_mesh()
     shards = mesh.shape.get(EXPERT_AXIS, 1)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
+    reader = gathered_project
     if (not exchanging and not initializing and combined and input_weights is not None
-            and _cache.EXPERT_WIRE.value and isinstance(gathered_project, ExpertProjection)):
+            and _cache.EXPERT_WIRE.value and isinstance(reader, ExpertProjection)):
         # Plan on the global banks, before the grouped dispatch gathers
         # any partition of a bank that the active routes can use in place.
-        vector = gathered_project.decode(x, indices, parameters, input_weights, initial,
-                                         dropped=capacity is not None)
+        vector = reader.decode(x, indices, parameters, input_weights, initial, dropped=capacity is not None)
         if vector is not None:
             return vector, ()
     all_manual = set(mesh.axis_names) <= set(mesh.manual_axes)

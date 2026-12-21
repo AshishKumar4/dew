@@ -362,7 +362,7 @@ def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pin
     shape, dtype = jax.ShapeDtypeStruct, jnp.bfloat16
     weight = shape((1, 2048, 256), dtype)
     with generation.assumed('sm103'), inference_exchanges():
-        for rows, route in ((1, 'vector'), (16, 'xla'), (64, 'mosaic')):
+        for rows, route in ((1, 'vector'), (16, 'vector'), (64, 'mosaic')):
             binding = grouped_matmul.gmm_call(shape((rows, 2048), dtype), weight, shape((1,), jnp.int32),
                                                out_dtype=dtype, trans_rhs=False, interpret=False, dense=True)
             case = grouped_matmul.grouped_case(*binding, product=declared(dtype, None), whole=True)
@@ -374,7 +374,8 @@ def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pin
                 assert selection.decided(grouped_matmul.GROUPED, case).kernel == 'mosaic'
 
     rng = np.random.default_rng(310)
-    x, w = (jnp.asarray(rng.integers(-2, 3, dims), dtype) for dims in ((1, 173), (173, 113)))
+    x, w = (jnp.asarray(rng.integers(-2, 3, dims), dtype) for dims in ((13, 173), (173, 113)))
     with generation.assumed("sm103", interpreted=True), generation.chosen(grouped_matmul="vector"):
-        found = gemm.gemm(x, w, None, out_dtype=dtype, interpret_on_cpu=True)
-    np.testing.assert_array_equal(found, x @ w)
+        for rows in (x[:1], x):
+            found = gemm.gemm(rows, w, None, out_dtype=dtype, interpret_on_cpu=True)
+            np.testing.assert_array_equal(found, rows @ w)
