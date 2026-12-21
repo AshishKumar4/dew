@@ -126,12 +126,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
 )
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, output_rows, row_unit
 from dew.nn.kernels.templates.gemm.tiling import GMM, GUARDED_GMM, Tiles
-from dew.nn.kernels.templates.product import (
-    SCALE_DEPTH,
-    bf16_part_count,
-    block_format,
-    formed as formed_of,
-)
+from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, block_format, formed as formed_of
 from dew.nn.programs import on_first_read
 
 APPROX_MATH = False
@@ -165,15 +160,11 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         beside: tuple = (), chained: tuple = (), packed_format: str | None = None, out_forms: tuple = (),
         formation: tuple[int, int] | None = None
         ) -> jax.Array | tuple[jax.Array, ...]:
-    """Each group's rows of `lhs` `[rows, depth]` times its matrix of `rhs`, `[groups, depth, width]` or with
-    `transpose_rhs` `[groups, width, depth]`: `[rows, width]` in `out_dtype`, unrouted tail rows zeroed. With
-    `dense`, one matrix multiplies every row without a grouped schedule. With `paired`, a second matrix of
-    `rhs`'s shape multiplies into a second accumulator passed to `epilogue` or returned in `out_dtypes`; with
-    `joined`, `lhs @ rhs + joined @ paired` (`_joined_refused`). With `transpose_lhs` (a dense call without a
-    prologue), `lhs` is `[depth, rows]`, its blocks read transposed by the products: a product whose rows are
-    the call's weight (its swapped orientation, `Tiles.swapped`). With `first`, an int32 scalar, `rhs` is a
-    stack of more matrices than `group_sizes` has groups, group `g` reading matrix `first + g` where it lies
-    (a banked layer's experts); the grid and the tile table are the groups'. With `scales`, `rhs` is an NVFP4
+    """Multiply each group's rows by its matrix, returning `[rows, width]` with unrouted rows zeroed.
+    A dense call uses one matrix. A paired call passes both accumulators to the epilogue or returns
+    both. A joined call computes `lhs @ rhs + joined @ paired`. Transposition is on load.
+    `first` selects a contiguous bank of matrices from a layered stack.
+    With `scales`, `rhs` is an NVFP4
     matrix's (`formats.NvFp4`), read transposed: its E2M1 codes eight a uint32 in the staged order (`[groups,
     width, depth / 8]`) and `scales` its blocks' E4M3 scales (`[groups, width, depth / 16]`); each step
     decodes its stage exactly into bfloat16 (each code times its block's scale over `bits.NVFP4_OWED`,
@@ -281,7 +272,10 @@ def formed_count(rows_dtype, matrix_dtype, exact_sums: bool, counts=None) -> tup
     fp32 = jnp.dtype(jnp.float32)
     if not exact_sums or jnp.dtype(rows_dtype) != fp32 or jnp.dtype(matrix_dtype) != fp32:
         return None
-    return counts or (bf16_part_count(fp32),) * 2
+    if counts is not None:
+        return counts
+    count = bf16_part_count(fp32)
+    return count, count
 
 
 def formed_call(call) -> tuple[int, int] | None:

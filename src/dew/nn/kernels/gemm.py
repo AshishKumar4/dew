@@ -860,10 +860,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None,
             epilogue: Callable | None = None, epilogue_sides: tuple = ((), ()), summed_as=None,
             stages: tuple[generation.Choice, ...] = ()) -> jax.Array:
-    """`gemm_t` of side operands checked (`sides.split`), its groups the call's, each operand multiplied
-    whole: in the wider of their dtypes (a wider cotangent never rounded to the rows'), stored through
-    `epilogue` where given, beside its side operands and their axes (`epilogue_sides`,
-    `sides.gradient_sides`')."""
+    """Multiply in the joint operand dtype and apply the store after the complete gradient sum."""
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import (
         cells_mapped,
@@ -873,9 +870,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         transposed_hooks,
     )
 
-    # A mesh splitting the gradient's rows or columns alone (an Explicit FSDP axis's on the rows' columns, a
-    # tensor axis's on the cotangent's, an epilogue's sides of them), each device's cells its own launch over
-    # the rows whole (`cells_mapped`).
+    # Each device computes its gradient cells over the full contraction.
     if (mapped := cells_mapped(functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
             interpret_on_cpu=interpret_on_cpu, stages=stages), lhs, rhs, group_sizes,
@@ -1830,12 +1825,10 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             interpret=interpret, precision=precision, dense=dense, paired=paired, first=first, gather=gather,
             scatter=scatter, summed_as=summed_as, joined=joined, beside=beside, chained=chained,
             formation=counts)
-        # A user's epilogue runs on the last part alone, handed its whole output there where no fragment
-        # computes it (`grouped_matmul._output_launch`): the parts launch as the product's own.
+        # Include the actual grouped output restriction when deciding the last term.
         parts = None if (prologue is not None or paired is not None or scatter is not None or several
                          or chained) else functools.partial(
-            in_bf16, lhs, rhs, group_sizes, None, (), (),
-            *((None, (), ()) if visible_epilogue else (epilogue, epilogue_arrays, epilogue_axes)), dtypes,
+            in_bf16, lhs, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes, dtypes,
             several=False, transpose_rhs=transpose_rhs, interpret=interpret, precision=precision, dense=dense,
             paired=None, first=first, gather=gather, scatter=None, summed_as=summed_as, stages=stages)
         forms, plan = parts_route(own, counts, whole, parts, stages=stages)
