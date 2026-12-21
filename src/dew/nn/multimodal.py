@@ -325,8 +325,9 @@ class MultimodalTransformer(DecoderWrapper):
         return self.language_model.selected_logits_flops(lengths, columns)
 
     @nn.nowrap
-    def admits_output_table(self, variables) -> bool:
-        return self.language_model.admits_output_table(part(variables, "language_model"))
+    def admits_output_table(self, variables=None) -> bool:
+        inner = None if variables is None else part(variables, "language_model")
+        return self.language_model.admits_output_table(inner)
 
     @nn.nowrap
     def matrix_usage(self, path: tuple[str, ...], lengths, *, logits: bool = False):

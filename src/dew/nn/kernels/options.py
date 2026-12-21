@@ -1771,17 +1771,33 @@ def price_context(*, _trace: TraceContext | None = None, provenance: bool = True
     return _price_context_from(trace, names, provenance)
 
 
-def price_settings() -> tuple[contextvars.ContextVar, ...]:
-    """The context variables a price states by their values (its `selector`): whether a program lowers as
-    rewritten, its compile's options, whether a program's pass traces, and certification's
-    (`refusals.price_settings`); whether launches read stored picks (`_cache.TUNING_READS`) is serialized
-    from `traced` alongside them in `_price_context_from`. Any other set where a price is read is one it
-    leaves out (`_cache.outside_pricing`), or it states no price there (`price_context`'s None)."""
+@dataclasses.dataclass(frozen=True)
+class _TracedSelector:
+    """One traced `_cache` context serialized directly into `PriceContext.selector` with its stable label
+    and normalization rule."""
+
+    label: str
+    context: object
+    normalize: Callable[[object], Hashable]
+
+
+def _selector_schema() -> tuple[contextvars.ContextVar | _TracedSelector, ...]:
+    """Single ordered selector schema: stable label, value source (`ContextVar` or traced `_cache` context),
+    and normalization rule, preserving exact `price_context` and `kernel_context` entries."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels.templates import compiling
 
-    return (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING,
-            *refusals.price_settings(), *compiling.price_settings())
+    return (
+        LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING,
+        _TracedSelector("dew_reading_picks", _cache.TUNING_READS,
+                        lambda raw: None if raw is None else bool(raw)),
+        *refusals.price_settings(), *compiling.price_settings(),
+    )
+
+
+def price_settings() -> tuple[contextvars.ContextVar, ...]:
+    """The `ContextVar` selector settings carried by `_selector_schema()`."""
+    return tuple(entry for entry in _selector_schema() if isinstance(entry, contextvars.ContextVar))
 
 
 @functools.lru_cache(maxsize=64)
@@ -1789,7 +1805,8 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
     traced, mesh, placement, scoped, axes, environ, deterministic = trace
     # A name is not a ContextVar identity. Admit only the actual selector settings, never another
     # library's variable of the same name or a live callback in one of the settings.
-    settings = price_settings()
+    schema = _selector_schema()
+    settings = tuple(entry for entry in schema if isinstance(entry, contextvars.ContextVar))
     active = dict(scoped)
     if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
         _log.debug("selector context is not portable: settings %s are no price's", unstated)
@@ -1798,11 +1815,11 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
     try:
         priced = functools.partial(_price_state, provenance=provenance)
         states = price_states(traced, names, provenance=provenance)
-        reading_picks = bool(traced[_cache.STATE_INDEX[_cache.TUNING_READS]])
-        selector = (
-            *((setting.name, priced(active.get(setting))) for setting in settings[:3]),
-            ("dew_reading_picks", True if reading_picks else None),
-            *((setting.name, priced(active.get(setting))) for setting in settings[3:]),
+        selector = tuple(
+            (entry.label, entry.normalize(traced[_cache.STATE_INDEX[entry.context]]))
+            if isinstance(entry, _TracedSelector)
+            else (entry.name, priced(active.get(entry)))
+            for entry in schema
         )
         return PriceContext(states, _price_mesh(mesh, provenance), tuple(map(priced, placement)),
                             tuple(map(priced, axes)), assumed, selector, environ, deterministic)

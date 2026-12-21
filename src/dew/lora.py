@@ -1094,7 +1094,7 @@ def _logits_adapter(base: type[nn.Module]) -> type[nn.Module]:
             return original.selected_logits_flops(lengths, columns)
 
         @nn.nowrap
-        def admits_output_table(self, variables) -> bool:
+        def admits_output_table(self, variables=None) -> bool:
             original = unadapted(self)
             if self._adapter_forward(np.ones((1,), np.int64), logits=True) > 0 or not isinstance(
                     original, CountedSelectedLogits):

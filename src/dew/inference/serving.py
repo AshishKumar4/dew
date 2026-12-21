@@ -879,8 +879,8 @@ class Server:
             state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
             stopping, grammar, progress, self.sampling.head, pooled=self.pooled)
         step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options())
-        self._step = dispatched(step_prog, read_picks=self._tuned_picks)
-        self._admitting = dispatched(admitting_prog, read_picks=self._tuned_picks)
+        self._step = dispatched(step_prog, read_picks=self._tuned_picks, pooled=self.pooled)
+        self._admitting = dispatched(admitting_prog, read_picks=self._tuned_picks, pooled=self.pooled)
         if chosen is not None:
             # The compile that chose the layout is the decoding step: compiling it again at the
             # formats would repeat the server's largest compile (`resident_formats`).

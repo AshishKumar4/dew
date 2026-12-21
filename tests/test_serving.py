@@ -1193,6 +1193,8 @@ def _check_b200_serving_tuned_and_local_dispatch(
     assert _cache.STATE_INDEX[_cache.TUNING_READS] > _cache.STATE_INDEX[_cache.NAMED_DECISIONS]
     untuned_ctx = options_mod.price_context()
     assert untuned_ctx is not None and ("dew_reading_picks", None) in untuned_ctx.selector
+    kern_ctx = options_mod.kernel_context()
+    assert kern_ctx is not None and ("dew_reading_picks", False) in kern_ctx.selector
     with tuning.reading():
         tuned_ctx = options_mod.price_context()
     assert tuned_ctx is not None and ("dew_reading_picks", True) in tuned_ctx.selector
@@ -1229,12 +1231,24 @@ def _check_b200_serving_tuned_and_local_dispatch(
             decode_program.released()
             _cache.KERNEL_TUNES.set_global(prev_tunes + 2)
             planned_calls.clear()
-            disp = serving_kernel.dispatched(decode_program, read_picks=True)
+            disp = serving_kernel.dispatched(decode_program, read_picks=True, pooled=False)
             mp.setattr(decode_program, "invoked", lambda exe, *_a, **_kw: exe)
             disp_exe = disp(*arguments)
             assert disp_exe is not untuned_exe[0]
             assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
                                          for r, p in planned_calls), planned_calls
+            # Pooled servers (`pooled=True`) settle every new admission/count bucket through a collective.
+            pooled_collectives: list[bool] = []
+            real_tuned_compiled = decode_program.tuned_compiled
+
+            def spy_pooled_tuned(*args, collective: bool = True, **kwargs):
+                pooled_collectives.append(collective)
+                return real_tuned_compiled(*args, collective=False, **kwargs)
+
+            mp.setattr(decode_program, "tuned_compiled", spy_pooled_tuned)
+            pooled_disp = serving_kernel.dispatched(decode_program, read_picks=True, pooled=True)
+            pooled_disp(*arguments)
+            assert pooled_collectives == [True], pooled_collectives
             assert formats == base_formats or formats is not None
     finally:
         _cache.KERNEL_TUNES.set_global(prev_tunes)

@@ -960,11 +960,10 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         return self._head_passes(model) * per_pass
 
     def _head_uses_full_logits(self, model) -> bool:
-        """Whether `model` + `self.variables` lacks an `OutputTable` matrix head (e.g. frozen FP8 or packed
-        ternary `lm_head`/`project_out`), so selected scorers execute full `model_logits`."""
-        held = self.variables
-        return (held is not None and isinstance(model, CountedSelectedLogits)
-                and not model.admits_output_table(held))
+        """Whether selected-column scoring statically falls back to full `model_logits` for `model` and
+        `self.variables` (frozen FP8, packed ternary, `head_transform`, `continuum`, adapted head, or
+        full-only models lacking `CountedSelectedLogits`)."""
+        return not isinstance(model, CountedSelectedLogits) or not model.admits_output_table(self.variables)
 
     def _selected_head_flops(self, model: CountedLogits, lengths: np.ndarray, columns: np.ndarray, *,
                              training: bool) -> float:

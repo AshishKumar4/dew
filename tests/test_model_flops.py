@@ -280,6 +280,17 @@ def _check_rl_fork_and_head_capabilities(model) -> None:
     tern_grpo = GRPOObjective(untied, width - 1, variables=tern_vars)
     assert tern_grpo.model_flops(None, sup_batch) == counted_flops(untied, np.array([4, 3, 2], np.int64)) + (
         2.0 * untied.logits_flops(np.array([4, 3, 2], np.int64)))
+    # Support-empty microbatch (`columns == -1`) still pays the full fallback head on ineligible heads,
+    # while an eligible `OutputTable` head charges 0 extra support FLOPs when `entries == 0`.
+    empty_sup = {**plain_batch, SUPPORT_KEY: np.zeros((1, 2), np.int32),
+                 SUPPORT_COLUMNS_KEY: np.full((1, 2), -1, np.int32)}
+    base_untied = counted_flops(untied, np.array([4, 3, 2], np.int64)) + untied.logits_flops(
+        np.array([4, 3, 2], np.int64))
+    assert GRPOObjective(untied, width - 1).model_flops(None, empty_sup) == base_untied
+    assert tern_grpo.model_flops(None, empty_sup) == (
+        base_untied + untied.logits_flops(np.array([4, 3, 2], np.int64)))
+    assert GRPOObjective(fp8_model, width - 1).model_flops(None, empty_sup) == (
+        base_untied + untied.logits_flops(np.array([4, 3, 2], np.int64)))
 
     # Full-only `CountedLogits` models stay valid for language-model and policy objectives.
     class _FullOnlyHead(nn.Module):

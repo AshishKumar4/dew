@@ -352,7 +352,9 @@ class GRPOObjective(TokenScorer):
         if SUPPORT_KEY in batch:
             columns = np.asarray(batch[SUPPORT_COLUMNS_KEY], np.int32)
             entries = np.sum(columns > 0, axis=-1, dtype=np.int64)
-            if entries.any():
+            # `sampled_log_probs` runs full `model_logits` whenever `support` is present and no
+            # `OutputTable` matrix serves the head, even on a support-empty microbatch.
+            if self._head_uses_full_logits(model) or entries.any():
                 head += self._selected_head_flops(model, head_rows, entries, training=training)
         if not include_terms:
             return head

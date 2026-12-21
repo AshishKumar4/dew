@@ -813,8 +813,10 @@ class CausalTransformer(LinearProducts):
         return decoder_counts.selected_logits_flops(self, lengths, columns)
 
     @nn.nowrap
-    def admits_output_table(self, variables) -> bool:
-        """Whether `variables` admit an `OutputTable` matrix head (row 17758)."""
+    def admits_output_table(self, variables=None) -> bool:
+        """Whether `self` (and optional `variables`) admits an `OutputTable` matrix head (row 17758)."""
+        if variables is None:
+            return decoder_head.static_output_table(self)
         return decoder_head.variables_admit_output_table(self, variables)
 
     @nn.nowrap

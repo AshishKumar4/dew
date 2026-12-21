@@ -1055,13 +1055,13 @@ def opened_in(formats: Formats) -> OuterProgram:
     return outer_program(opened, static_argnums=(0, 2, 3, 4, 5, 6, 7), out_shardings=formats)
 
 
-def dispatched(program: OuterProgram, *, read_picks: bool = False) -> Step:
+def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool = False) -> Step:
     """`program`, a server's step, as a `Step` that runs its executables (`settled_executable`), one
     for each size of admission its bucketing pads to and each trace context it runs in (`Fetched`'s), called
     with the dynamic arguments alone: a server's weights, cache and policies keep their shapes and placements
     from call to call, so no step's Python walks them to build jit's dispatch key. When `read_picks` is set,
-    local cache misses lower under `tuning.reading()` using already-settled picks without initiating a
-    pool-wide tuning collective."""
+    local servers (`pooled=False`) lower under `tuning.reading()` with zero pool collective, while pooled
+    servers (`pooled=True`) settle every admission/count bucket's picks across the pool in lockstep."""
     import contextlib
 
     from dew.nn.kernels import tuning
@@ -1077,8 +1077,12 @@ def dispatched(program: OuterProgram, *, read_picks: bool = False) -> Step:
                      stopping, grammar, progress, head)
         held = executables.get(key)
         if held is None:
-            with tuning.reading() if read_picks else contextlib.nullcontext():
-                held = executables[key] = settled_executable(program.executable, arguments)
+            if read_picks and pooled:
+                held = executables[key] = settled_executable(
+                    functools.partial(program.tuned_compiled, collective=True), arguments)
+            else:
+                with tuning.reading() if read_picks else contextlib.nullcontext():
+                    held = executables[key] = settled_executable(program.executable, arguments)
         executable, settled = held
         return program.invoked(executable, (*arguments, settled), {}, params, resident, carried,
                                admission, transforms, stopping, grammar, progress)
