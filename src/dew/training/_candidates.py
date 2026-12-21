@@ -45,14 +45,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.programs import calls_the_host
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.residuals import keeping_gathered
-from dew.nn.sharding import (
-    Link,
-    Schedule,
-    spread_axes,
-    spread_over,
-    stacked_axes,
-    stored_at,
-)
+from dew.nn.sharding import Link, Schedule, spread_axes, spread_over, stacked_axes, stored_at
 from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
 from dew.state import TrainState, apart, replays_window, taken, together
