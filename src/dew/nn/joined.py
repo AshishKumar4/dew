@@ -52,6 +52,7 @@ from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice
 from .kernels.projections import (
     bias_epilogue,
+    depth_contiguous,
     held_whole,
     joined_columns,
     kernel_path,
@@ -75,9 +76,10 @@ class Projections:
     its kernel and bias as its own call declares them (`held`, `_held`), whether the run's low-precision
     recipe takes any one's product apart or their joined product (`recipe`), and whether one recipe product
     of them would quantize them otherwise than apart (`recipe_apart`; both `projections.recipe_joins`),
-    and whether a caller reads any one's own call (`observed`, `dense.observed`); `leaves`
-    the held leaves, the one read of them a join's operands are prepared from (`prepared`), None where any is
-    not held."""
+    and whether a caller reads any one's own call (`observed`, `dense.observed`); whether any one's kernel
+    lies with its depth contiguous (`laid`: a one-row server's, `projections.depth_contiguous`), which its own
+    call reads where it lies; `leaves` the held leaves, the one read of them a join's operands are prepared
+    from (`prepared`), None where any is not held."""
 
     dense: bool
     dot_general: bool
@@ -86,6 +88,7 @@ class Projections:
     recipe: bool
     observed: bool
     recipe_apart: bool = False
+    laid: bool = False
     leaves: "Leaves | None" = dataclasses.field(default=None, compare=False)
 
 
@@ -122,7 +125,8 @@ def projections_of(projections: Sequence[nn.Module], depth: int | None = None) -
                         and projection.dot_general_cls is None for projection in projections),
         intercepted=any(intercepting(projection) or projection.product_owned() for projection in projections),
         held=leaves is not None, recipe=joins is not None, recipe_apart=joins is False,
-        observed=any(observed(projection) for projection in projections), leaves=leaves)
+        observed=any(observed(projection) for projection in projections),
+        laid=any(depth_contiguous(kernel_path(projection)) for projection in projections), leaves=leaves)
 
 
 def _leaves(projections: Sequence[Dense], depth: int | None) -> Leaves | None:
@@ -158,6 +162,9 @@ def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *
         Requirement('dense', lambda case: of(case).dense,
                     f"a projection is not a plain Dense, whose call {stands_in} reproduces", row=INHERENT,
                     kind='handoff'),
+        Requirement('laid', lambda case: not of(case).laid,
+                    f"a projection's kernel lies with its depth contiguous (a one-row server's), which its "
+                    f"own call reads where it lies and {stands_in} does not", row=INHERENT, kind='handoff'),
         Requirement('dot_general', lambda case: of(case).dot_general,
                     f"a projection takes a dot_general other than {stands_in}'s (`float32_dot_general`)",
                     row=INHERENT, kind='handoff'),
