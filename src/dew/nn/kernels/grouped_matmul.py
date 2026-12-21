@@ -813,12 +813,12 @@ def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generati
         # Prefer the launch that can carry that stage over a measured bare
         # dot. Selection still honors explicit backends and hard constraints.
         hooks = case.stated[1]['hooks']
-        requested = (
-            isinstance(given_hook(hooks.prologue), StatedPrologue)
-            and selection.forced(generation.Choice.GEMM_PROLOGUE) == 'fused'
-            or isinstance(given_hook(hooks.epilogue), (StatedEpilogue, Narrowed))
-            and selection.forced(generation.Choice.GEMM_EPILOGUE) == 'fused')
-        return selection.decided(GROUPED, case, preference=(MOSAIC.name, XLA.name) if requested else ())
+        producer = (isinstance(given_hook(hooks.prologue), StatedPrologue)
+                    and selection.forced(generation.Choice.GEMM_PROLOGUE) == 'fused')
+        consumer = (isinstance(given_hook(hooks.epilogue), (StatedEpilogue, Narrowed))
+                    and selection.forced(generation.Choice.GEMM_EPILOGUE) == 'fused')
+        preference = (MOSAIC.name, XLA.name) if producer or consumer else ()
+        return selection.decided(GROUPED, case, preference=preference)
     return selected
 
 
