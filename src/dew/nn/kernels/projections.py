@@ -1319,14 +1319,14 @@ def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype,
     row_dtype = x.codes.dtype if isinstance(x, MxFp8) else x.dtype
     decoded = _mx_decoded(row_dtype, gate.dtype, up.dtype)
     plain = _held_rows(x, (gate, up), group_blocks, out_dtype, interpret) if held else None
-    first = {}
+    first, kept_first = {}, None
     if plain is not None:
         planned = _mx_planned(plain, (gate, up), group_blocks, transpose=True, out_dtype=out_dtype,
                               interpret=interpret, decoded=decoded)
         x, columns = MxFp8.quantized_both(plain, tiled=(planned.plan.tiled, True))
         banks, ins = _both_coded((gate, up), _row_count(x), group_blocks, out_dtype, row_dtype, interpret,
                                  rounded, planned.tiled)
-        first = {"planned": planned, "banks": banks}
+        first, kept_first = {"planned": planned, "banks": banks}, (columns, ins)
     joined = _mx_quantized_product(x, (gate, up), group_blocks, transpose=True, rounded=rounded,
                                    out_dtype=out_dtype, interpret=interpret, decoded=decoded, **first)
     down = as_groups(w_down)
@@ -1340,10 +1340,10 @@ def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype,
     else:
         hidden, values = MxFp8.gated(joined, activation, out_dtype=out_dtype, tiled=tiled), []
     codes = []
-    if plain is not None:
+    if kept_first is not None:
         bank, (down_rows,) = _both_coded((down,), _row_count(x), group_blocks, out_dtype, out_dtype,
                                          interpret, rounded, tiled)
-        codes = [_ChainCodes(columns, ins, down_rows)]
+        codes = [_ChainCodes(*kept_first, down_rows)]
     else:
         bank = MxFp8.quantized(down, transpose=True, tiled=tiled, rounded_to=rounded)
         codes = [None] if held else []
@@ -1402,6 +1402,7 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
     first = [plan(raw, matrix, x) for matrix in gate]
     chosen = fused if fused.tiled else plan(raw, up, x)
     tiled = chosen.tiled and all(each.tiled for each in first)
+    columns = None
     if plain is not None:
         rows, columns = MxFp8.quantized_both(plain, tiled=(tiled, True))
     else:
@@ -1422,7 +1423,8 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
     if not held:
         return out, (*gated, value)
     # The products' order the matrices': the gates', the up's, the down's.
-    return out, (*gated, value), _ChainCodes(columns, tuple(widths[:-1]), widths[-1]) if holding else None
+    return out, (*gated, value), None if columns is None else _ChainCodes(columns, tuple(widths[:-1]),
+                                                                           widths[-1])
 
 
 @whole_first

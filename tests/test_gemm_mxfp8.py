@@ -225,10 +225,10 @@ def test_a_rung_keeping_an_mx_chains_codes_codes_each_operand_once(form):
 
 
 def _pulled_step(function: Callable) -> Callable:
-    """A step of `function`: its output, and its operands' cotangents of a cotangent, its last operand."""
+    """A step of `function`: its output, then its operands' cotangents of a cotangent, its last operand."""
     def step(*operands):
         out, pull = jax.vjp(function, *operands[:-1])
-        return out, pull(operands[-1])
+        return (out, *pull(operands[-1]))
 
     return step
 
