@@ -1624,25 +1624,21 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     import numpy as np
 
     from dew.nn import programs
-    from dew.nn.kernels import norm_swiglu
-    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels import targets
     from dew.nn.kernels.templates import attention_algebra, merged
 
-    b200 = generation.gpu_target("NVIDIA B200")
-    b200_dev = compile_only_gpus("sm100", 1)[0]
-    b200_sh = jax.sharding.NamedSharding(
-        jax.sharding.Mesh(np.asarray([b200_dev]), ("x",)), jax.sharding.PartitionSpec())
-    x_s = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16, sharding=b200_sh)
-    scale_s = jax.ShapeDtypeStruct((2048,), jnp.bfloat16, sharding=b200_sh)
-    with generation.assumed(b200):
-        with tuning.seen() as seen_rows:
-            jax.eval_shape(
-                lambda x, s: norm_swiglu.rms_norm(
-                    x, s, 1e-6, jnp.bfloat16, offset=False, after_cast=False, portable=lambda a, b: a * b),
-                x_s, scale_s,
-            )
-        rows_op, rows_ba = seen_rows[0].launch
-        assert isinstance(rows_op, norm_swiglu.RmsForward)
+    gh200 = generation.gpu_target("NVIDIA GH200 480GB")
+    b300 = generation.gpu_target("NVIDIA B300 SXM6 AC")
+    assert facts.calibration_active(gh200, "rows")
+    assert not facts.calibration_active(b300, "rows")
+    m_spec = attention_algebra.finished_form(
+        attention_algebra.Forward("full", 128, ids=False, scale=1.0))
+    m_padded = jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32)
+    m_stacked = jax.ShapeDtypeStruct((2, 2, 8, 16, 16), jnp.float32)
+    m_launch = merged.merge_launch(m_spec, m_padded, m_stacked, queries=4, width=128)
+    with generation.assumed(gh200):
+        rows_op = merged._mosaic_op(m_launch, gh200)
+        rows_ba = rows_op.bind(m_padded, m_stacked, ())
         rows_specs, rows_fill = programs.holes(
             (rows_ba.args, rows_ba.kwargs),
             lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
@@ -1651,11 +1647,18 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
         rows_timed = tuning_run._timed(rows_op, rows_fill, rows_ba.heuristics_config, None)
         p_rows = tuning_run._priced(rows_timed, rows_specs)
     assert p_rows is not None and p_rows.features is not None
-    rows_est = tuning_run._estimate_priced(shipped, p_rows, "b200", rows_op.resolved_calibration_family)
-    assert rows_est.mu_seconds > 0.0 and rows_est.mu_seconds != p_rows.seconds
-    m_spec = attention_algebra.finished_form(
-        attention_algebra.Forward("full", 128, ids=False, scale=1.0))
-    m_launch = merged.merge_launch(
-        m_spec, jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32),
-        jax.ShapeDtypeStruct((2, 2, 8, 16, 16), jnp.float32), queries=4, width=128)
-    assert (merged.priced_launch(m_launch, b200) or 0.0) > 0.0
+    active_est = tuning_run._estimate_priced(shipped, p_rows, "gh200", rows_op.resolved_calibration_family)
+    active_l1 = shipped.predict(p_rows.seconds, "gh200", "rows")
+    assert active_est.mu_seconds > 0.0 and active_est.mu_seconds != active_l1
+    inactive_est = tuning_run._estimate_priced(shipped, p_rows, "b300", rows_op.resolved_calibration_family)
+    assert inactive_est.mu_seconds == shipped.predict(p_rows.seconds, "b300", "rows")
+    gh_priced = merged.priced_launch(m_launch, gh200)
+    gh_analytic = merged._candidate_for_block(
+        m_launch, merged._planned_candidate(m_launch, gh200, merge=None).block,
+        gh200, None, None, calibrated=False, warps=float(merged.emission.TRITON_WARPS)).seconds
+    assert gh_priced is not None and gh_priced > 0.0 and gh_priced != gh_analytic
+    b300_cand = merged._planned_candidate(m_launch, b300, merge=None)
+    b300_analytic = merged._candidate_for_block(
+        m_launch, b300_cand.block, b300, targets.family(b300.generation), None,
+        calibrated=False, warps=float(merged.merged_mosaic.THREADS // merged.mgpu_utils.WARP_SIZE)).seconds
+    assert merged.priced_launch(m_launch, b300) == b300_analytic

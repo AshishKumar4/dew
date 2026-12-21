@@ -391,8 +391,10 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     does not take, XLA's."""
     from kernel_compile import lowered_for
 
+    from dew.nn import programs
+    from dew.nn.kernels import packed_bits as packed_bits_mod
     from dew.nn.kernels.lowered import TRITON_TARGET, triton_kernels
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels.templates import assembled, compiling
     from dew.nn.sparse_selection import selected_bits
 
     queries, entries = 4096, 1024
@@ -409,7 +411,22 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
 
     lowered = lowered_for(jax.jit(packed), args, "sm103")
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
-    compiling.xla_compiled(lowered, None)
+    compiled_docs = compiling.xla_compiled(lowered, None)
+    doc_bins = [b for b in assembled.binaries(compiled_docs) if "packed_bits" in b.function]
+    assert doc_bins and all(b.spilled == 0 and b.registers <= 64 for b in doc_bins), doc_bins
+    # Verify the documented kernel actually emits the CTA document-overlap conditional guard (absent without
+    # documents) and matches zero-spill Blackwell compilation for both documented and undocumented calls.
+    traced_docs = jax.jit(packed).trace(*args).jaxpr.jaxpr
+    pallas_doc = [eq for eq in programs.equations(traced_docs) if "pallas_call" in eq.primitive.name]
+    assert pallas_doc and any(
+        eq.primitive.name == "cond" for eq in programs.equations(pallas_doc[0].params["jaxpr"])
+    ), pallas_doc
+    lowered_nodoc = lowered_for(
+        jax.jit(lambda c, g, o: selected_bits(c, g, o, None).words), args[:3], "sm103")
+    nodoc_bins = [b for b in assembled.binaries(compiling.xla_compiled(lowered_nodoc, None))
+                  if "packed_bits" in b.function]
+    assert nodoc_bins and all(b.spilled == 0 and b.registers <= 64 for b in nodoc_bins), nodoc_bins
+    assert packed_bits_mod.QUERIES == 64 and packed_bits_mod.WORDS == 8
     # Its binary read where a program runs the launch in a branch alone (a nested jit's, its zero-cost other
     # branch the one a weighed inventory takes): XLA compiles every branch.
     words = jax.eval_shape(packed, *args)

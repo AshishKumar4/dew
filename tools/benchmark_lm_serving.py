@@ -206,16 +206,15 @@ def dew_points(args):
     import dew
     from dew.inference.serving import DenseKV, PagedKV, Server
     from dew.inference.tasks import TextGeneration
+    from dew.interop.source_options import SourceOptions
     from dew.sampling import Sampling
     from dew.telemetry.compiles import Compiles
     from dew.training import MeshSpec
 
     began = time.perf_counter()
     mesh = None if args.mesh is None else MeshSpec(**args.mesh)
-    load_kwargs = {"mesh": mesh, "dtype": "bfloat16", "param_dtype": "bfloat16"}
-    if args.text_only:
-        load_kwargs["text_only"] = True
-    task = dew.pipeline(args.model, **load_kwargs)
+    options = SourceOptions(text_only=True) if args.text_only else None
+    task = dew.pipeline(args.model, mesh=mesh, dtype="bfloat16", param_dtype="bfloat16", options=options)
     if not isinstance(task, TextGeneration):
         raise ValueError(f"{args.model} loads a {type(task).__name__}, not a text generation it serves")
     task = dataclasses.replace(task, sampling=Sampling(temperature=0, eos_token_ids=None))
@@ -266,9 +265,8 @@ def dew_points(args):
                  "measured_recompiles": compiles.count}
         compiles.__exit__()
         if args.in_process_peak:
-            peaks_in_proc = [stats["peak_bytes_in_use"] for dev in jax.local_devices()
-                             if (stats := dev.memory_stats()) and "peak_bytes_in_use" in stats]
-            point["peak_device_bytes"] = max(peaks_in_proc) if peaks_in_proc else None
+            point["peak_device_bytes"] = None
+            point["process_peak_device_bytes"] = peak_memory.max_peak(peak_memory.local_peaks())
         if args.rate:
             opened = prompts_for(slots, args.requests or 6 * slots, args.prompt, args.vocab_limit)
             point["open_loop"] = [dew_open(server, opened, args.output, rate) for rate in args.rate]
@@ -457,9 +455,12 @@ def main():
         parser.error("--rate runs Dew and the in-process engines")
     # Dew's server's own settings, which every other backend's engine runs its own of.
     stated = [flag for flag, value in (("--decode-steps", args.decode_steps), ("--kv", args.kv),
-                                       ("--page-size", args.page_size)) if value is not None]
+                                       ("--page-size", args.page_size),
+                                       ("--text-only", args.text_only or None),
+                                       ("--in-process-peak", args.in_process_peak or None))
+              if value is not None]
     if stated and args.backend != "dew":
-        parser.error(f"{', '.join(stated)} set Dew's server; {args.backend} runs its own cache and steps")
+        parser.error(f"{', '.join(stated)} apply only to Dew; {args.backend} does not accept them")
     args.decode_steps = 1 if args.decode_steps is None else args.decode_steps
     args.kv = "dense" if args.kv is None else args.kv
     args.page_size = 16 if args.page_size is None else args.page_size
@@ -491,12 +492,13 @@ def main():
                         else asyncio.run(engine_of(args.backend)(args)))
     if args.backend == "dew" and not args.in_process_peak:
         for point, peak in zip(points, peaks or [[None]] * len(points), strict=True):
-            kept = [held for held in peak if held is not None]
-            point["peak_device_bytes"] = max(kept) if kept and len(kept) == len(peak) else None
+            point["peak_device_bytes"] = peak_memory.max_peak(peak)
     # Each setting recorded where its backend applies it: Dew's server's steps, cache and pages, which every
     # other engine runs its own of, and the mesh, which places Dew's weights or sets vllm-engine's
     # parallelism (`vllm_parallelism`).
     served = ({"decode_steps": args.decode_steps, "kv": args.kv,
+               "text_only": bool(args.text_only),
+               "peak_mode": "in_process" if args.in_process_peak else "isolated",
                **({"page_size": args.page_size} if args.kv == "paged" else {})}
               if args.backend == "dew" else {})
     served |= {"mesh": args.mesh} if args.backend in ("dew", "vllm-engine") else {}

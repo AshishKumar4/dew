@@ -67,3 +67,22 @@ def test_a_multimodal_model_serves_the_layout_asked_for(tmp_path, fixture, kv):
     record = json.loads((tmp_path / "out.json").read_text())
     assert record["sweep"][0]["repeats"][0]["output_tokens"] == 4 * 8
     assert record["kv"] == kv and record.get("page_size") == (16 if kv == "paged" else None)
+    assert record["text_only"] is False and record["peak_mode"] == "isolated"
+    if fixture == "qwen35-tiny-mm" and kv == "dense":
+        out_to = tmp_path / "text_only.json"
+        ran = subprocess.run([sys.executable, str(ROOT / "tools" / "benchmark_lm_serving.py"),
+                              "--backend", "dew", "--model", str(ROOT / "tests" / "fixtures" / "hf" / fixture),
+                              "--slots", "2,1", "--requests", "2", "--prompt", "8", "--output", "4",
+                              "--vocab-limit", "200", "--repeats", "1", "--text-only", "--in-process-peak",
+                              "--out", str(out_to)],
+                             env=env, cwd=ROOT, capture_output=True, text=True)
+        assert ran.returncode == 0, ran.stderr[-3000:]
+        rec_to = json.loads(out_to.read_text())
+        assert rec_to["text_only"] is True and rec_to["peak_mode"] == "in_process"
+        assert all(p["peak_device_bytes"] is None and "process_peak_device_bytes" in p for p in rec_to["sweep"])
+        for bad_flag in ("--text-only", "--in-process-peak"):
+            bad = subprocess.run([sys.executable, str(ROOT / "tools" / "benchmark_lm_serving.py"),
+                                  "--backend", "vllm-engine", "--model", "dummy", bad_flag,
+                                  "--out", str(tmp_path / "bad.json")],
+                                 env=env, cwd=ROOT, capture_output=True, text=True)
+            assert bad.returncode != 0, (bad_flag, bad.stderr)

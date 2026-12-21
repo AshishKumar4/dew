@@ -439,11 +439,43 @@ def _triton_slot_span(block: int, total_slices: int, *, passes: int = 3) -> floa
 
 
 def priced_launch(launch: MergeLaunch, target: targets.GpuTarget) -> float | None:
-    """Price a native merge with the lowering the call selected."""
+    """Price a native merge with the lowering and channel block the call selects."""
     if not launch.native:
         return None
     merge = selection.forced(generation.Choice.MERGE)
-    return _planned_candidate(launch, target, merge=merge).seconds
+    return _selected_candidate(launch, target, merge=merge).seconds
+
+
+def _mosaic_op(launch: MergeLaunch, target: targets.GpuTarget) -> "MergedPadded":
+    """Construct the Mosaic `MergedPadded` op matching `_on_cuda` for `launch` on `target`."""
+    return MergedPadded(
+        **launch.call._asdict(), family=targets.family(target.generation) or "mma.sync",
+        output_dtypes=tuple(kept_dtype(side.dtype) for side in launch.sides),
+    )
+
+
+def _selected_candidate(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str | None
+                        ) -> _BlockCandidate:
+    """Resolve the channel block `_on_cuda` selects (honoring Mosaic pins, stored tuning picks, and
+    recorded certification fallbacks via `MergedPadded`) and return its priced `_BlockCandidate`."""
+    if not _uses_mosaic(target, merge):
+        return _planned_candidate(launch, target, merge=merge)
+    with generation.as_target(target):
+        op = _mosaic_op(launch, target)
+        ba = op.bind(launch.padded, launch.stacked, (*launch.initial, *launch.sides))
+        selected = op.chosen(ba)
+        if not isinstance(selected, MergeConfig):
+            selected = op.remaining(ba)
+    if not isinstance(selected, MergeConfig):
+        return _planned_candidate(launch, target, merge=merge)
+    family = targets.family(target.generation)
+    calibrated = cost.calibration_active(target, "rows")
+    warps = float(merged_mosaic.THREADS // mgpu_utils.WARP_SIZE)
+    tile = max(selected.block, 64)
+    with generation.as_target(target):
+        epilogue = _hook_program(launch.call.output_mod, launch.call.output_kinds, launch.sides, 2, tile)
+    return _candidate_for_block(launch, selected.block, target, family, epilogue,
+                                calibrated=calibrated, warps=warps)
 
 
 def _candidate_blocks(width: int, total_slices: int, *, mosaic: bool) -> tuple[int, ...]:
@@ -505,11 +537,11 @@ PLANNED_HELD = 256
 
 
 def launch_work(equation, target: targets.GpuTarget) -> cost.Work | None:
-    """Read a traced merge's actual operand shapes and lowering, including its state and gate."""
+    """Read a traced merge's actual operand shapes and selected lowering, including pins and fallbacks."""
     params = dict(equation.params)
     backend = params.pop("merge")
     launch = _Merge(**params).typed(*(arg.aval for arg in equation.invars))
-    return _planned_candidate(launch, target, merge=backend).work if launch.native else None
+    return _selected_candidate(launch, target, merge=backend).work if launch.native else None
 
 
 MOSAIC_SLOWER = frozenset({"sm80", "sm90", "sm120"})
@@ -722,9 +754,7 @@ def _on_cuda(padded, stacked, *extra, merge=None, **params):
         return _value(padded, stacked, *extra, **params)
     target = generation.gpu_target()
     if _uses_mosaic(target, merge):
-        return MergedPadded(**params, family=targets.family(target.generation) or "mma.sync",
-                            output_dtypes=tuple(kept_dtype(side.dtype) for side in launch.sides))(
-                                padded, stacked, tuple(extra))
+        return _mosaic_op(launch, target)(padded, stacked, tuple(extra))
     block = _planned_candidate(launch, target, merge=merge).block
     return _launch(padded, stacked, *extra, **params, block=block)
 

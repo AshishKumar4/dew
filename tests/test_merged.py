@@ -469,6 +469,29 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     single, split = (merged._block_work(launch, block, mosaic, "tcgen05", None)[0]
                      for block in (128, 64))
     assert split.device_bytes - single.device_bytes == 8 * 2 * 4
+
+    # Row 18914/18917 review: `launch_work` and `priced_launch` honor Mosaic pins and certified fallbacks.
+    from dew.nn.kernels import refusals, tuning
+
+    base_block = merged._planned_candidate(launch, mosaic, merge="mosaic").block
+    alt_block = 64 if base_block == 128 else 128
+    alt_work, _, _ = merged._block_work(launch, alt_block, mosaic, "tcgen05", None)
+    alt_cand = merged._candidate_for_block(
+        launch, alt_block, mosaic, "tcgen05", None,
+        calibrated=False, warps=float(merged.merged_mosaic.THREADS // merged.mgpu_utils.WARP_SIZE))
+    traced = jax.make_jaxpr(lambda p, s: merged.merged_padded(
+        SPECS["fold"], p, s, queries=1, width=128))(launch.padded, launch.stacked).jaxpr
+    (eq,) = [e for e in traced.eqns if e.primitive is merged.merged_padded_p]
+    with tuning.pinned({merged.MergedPadded: merged.MergeConfig(alt_block)}):
+        assert merged.launch_work(eq, mosaic) == alt_work
+        assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
+    with generation.assumed(mosaic):
+        op = merged._mosaic_op(launch, mosaic)
+        ba = op.bind(launch.padded, launch.stacked, ())
+        with refusals.kept():
+            refusals.keep_refusal(op, ba, merged.MergeConfig(base_block))
+            assert merged.launch_work(eq, mosaic) == alt_work
+            assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
     assert split.operations > single.operations
     # A tail of several chunks in both families, each walk a chunk of its family's width.
     tail = _state_launch(SPECS["fold"], 40, 80, physical=128)
