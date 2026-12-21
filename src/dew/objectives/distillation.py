@@ -234,7 +234,7 @@ def _joined_run(teacher: Variables, namespace: tuple[str, ...], keys: tuple[str,
              **flatten_dict(dict(at_path(params, (*namespace, layer)) or {}))}
             for row, layer in enumerate(layers)]
     params = _without_pruned(params, [(*namespace, layer) for layer in layers])
-    bank: dict[tuple[str, ...], object] = flatten_dict(dict(at_path(params, at) or {}))
+    bank: dict[tuple[str, ...], object] = dict(flatten_dict(dict(at_path(params, at) or {})))
     for inner in dict.fromkeys(inner for row in shared.values() for inner in row):
         given = [shared.get(row, {}).get(inner) for row in range(len(layers))]
         whole = given[0].bank if isinstance(given[0], BankRow) else None
