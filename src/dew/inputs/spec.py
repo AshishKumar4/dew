@@ -30,7 +30,13 @@ import numpy as np
 from dew import _cache, _records, registry
 from dew.batch import Batch, Variables
 from dew.inputs.condition import BackboneCall, BackboneEncoder, ConditionEncoder
-from dew.nn.inputs import MEDIA_INDEX_FIELDS, ModelInputs, aligned_local_rows, media_slots
+from dew.nn.inputs import (
+    MEDIA_INDEX_FIELDS,
+    Coordinates,
+    ModelInputs,
+    aligned_local_rows,
+    media_slots,
+)
 from dew.nn.precision import at_least_fp32
 from dew.nn.text_checkpoints import DEFAULT_MODEL
 from dew.registry import DtypeName
@@ -112,7 +118,7 @@ class Field:
         if isinstance(held, jax.Array) and (held.size == 0 or not np.issubdtype(held.dtype, np.integer)):
             return
         raw_media = ({name: v for name in MEDIA_INDEX_FIELDS
-                      if (v := value.token_fields.get(name)) is not None}
+                      if (v := value.token_fields.get(name)) is not None and not isinstance(v, Coordinates)}
                      if table.media and isinstance(value, ModelInputs) else {})
         # On normal device batches (outside `executable_only`), check bounds via a 2-scalar device
         # reduction so valid batches transfer 8 bytes instead of full token arrays (row 19088).

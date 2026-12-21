@@ -1027,21 +1027,11 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
     constant `lr`); (2) `_handed_ahead` agrees on target admission/refusal across ranks; (3) per-fusion
     autotune cache dir digest is content-addressed; (4) `TrainerConfig.resumes()` and `compile_ahead`
     preserve `resume='never' | 'require'`."""
-    import os
-
     from dew.checkpoints import Checkpoints
-    from dew.config.trainer import TrainerConfig
     from dew.optim import AdamW, Cosine, OptimConfig, ParamGroup
     from dew.optim_schedules import injected_edited
-    from dew.training import ahead as ahead_mod, trainer as trainer_mod
-    from dew.training.ahead import (
-        AheadOfTime,
-        BuildTarget,
-        Executable,
-        autotune_digest,
-        compile_ahead,
-        pretrace_key_for,
-    )
+    from dew.training import ahead as ahead_mod
+    from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for
 
     def read_b1(opt_state) -> float:
         found: list[float] = []

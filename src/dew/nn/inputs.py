@@ -1171,7 +1171,7 @@ class _ShardedArray(Protocol):
     def addressable_shards(self) -> Sequence[jax.Shard]: ...
 
 
-def _is_partial_array(value: jax.typing.ArrayLike | _ShardedArray) -> bool:
+def _is_partial_array(value: object) -> bool:
     """Whether `value` is a multi-process sharded array that is not fully addressable locally."""
     return isinstance(value, jax.Array) and not value.is_fully_addressable
 
@@ -1199,14 +1199,15 @@ def _local_pieces(leaf: _ShardedArray) -> tuple[np.ndarray, list[slice], list[sl
 
 def aligned_local_rows(
     reference: jax.typing.ArrayLike | _ShardedArray,
-    companions: Mapping[str, jax.typing.ArrayLike | _ShardedArray],
-) -> tuple[np.ndarray, Mapping[str, np.ndarray]]:
+    companions: Mapping[str, object],
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     """Host rows of `reference` aligned with every array in `companions` on the same global row/column
     slices: when `reference` is sharded across processes and a companion is replicated or host-resident,
     slice the companion to `reference`'s exact global shard slices (rows 19088, 19089)."""
     if not _is_partial_array(reference):
         ref_host = np.asarray(jax.device_get(reference))
-        return ref_host, {k: np.asarray(jax.device_get(v)) for k, v in companions.items()}
+        return ref_host, {k: np.asarray(jax.device_get(v)) if isinstance(v, jax.Array) else np.asarray(v)
+                          for k, v in companions.items()}
     assert isinstance(reference, _ShardedArray)
     if reference.ndim == 0:
         ref_host = np.asarray(jax.device_get(reference.addressable_shards[0].data))
