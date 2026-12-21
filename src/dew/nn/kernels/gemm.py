@@ -914,22 +914,25 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         if counts is not None and not _parts_launched(own, product, whole=whole):
             product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype))
             parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
-            # A part's launch takes no epilogue nor its sides: the epilogue runs once on the parts' sum, its
-            # launch placed as the operands it reads lie.
+            # Probe the plain partials. Only the final launch owns the
+            # requested epilogue and reads the accumulated matrix as a side.
             if (prologue is None or counts[0] == 1) and _parts_launched(called(
                     lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), out_dtype=jnp.float32,
                     hooks=Hooks(fn, axes, prologue_broadcast=broadcast, ranges=parts),
                     promoted=parted.promoted, epilogue_operands=()), parted,
                     whole=launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)):
-                def part(left, right, epilogue, prior, axes, dtypes):
-                    # A kernel gradient takes no epilogue: the earlier parts' sum is added after.
-                    del epilogue, axes, dtypes
+                def part(left, right, finish, arrays, axes, dtypes, *, stages=()):
+                    sides = arrays, axes
                     out = _gemm_t(left, right, None if dense else group_sizes, prologue, prologue_arrays,
-                                  prologue_axes, out_dtype=jnp.float32, precision=precision,
-                                  interpret_on_cpu=interpret_on_cpu, gather=tables if tabled else None)
-                    return out + prior[0] if prior else out
-                summed = _in_parts(part, lhs, rhs, counts, None, (), (), (jnp.dtype(jnp.float32),))
-                return _stored_through(epilogue, summed, out_dtype, (epilogue_arrays, epilogue_axes))
+                                  prologue_axes, out_dtype=dtypes[0] if stages else jnp.float32,
+                                  precision=precision, interpret_on_cpu=interpret_on_cpu,
+                                  gather=tables if tabled else None, summed_as=jnp.dtype(jnp.float32),
+                                  epilogue=finish if stages else None,
+                                  epilogue_sides=sides if stages else ((), ()), stages=stages)
+                    return out if stages else _stored_through(finish, out, dtypes[0], sides)
+
+                return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes,
+                                 (out_dtype,), prior_axes=hook_sides.GRADIENT_AXES, stages=stages)
         launch = grouped_matmul.launched(*own, product=product, whole=whole, stages=stages)
         direct = not interpret and not targets.tpu(generation.gpu_target())
         if callable(launch) and not _UNBUILT.get():
@@ -1827,7 +1830,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             paired=None, first=first, gather=gather, scatter=None, summed_as=summed_as)
         formed, apart = parts_route(own, counts, whole, parts)
         if apart is not None:
-            def part(left, right, epilogue, epilogue_arrays, epilogue_axes, dtypes):
+            def part(left, right, epilogue, epilogue_arrays, epilogue_axes, dtypes, *, stages=()):
                 visible = visible_epilogue and epilogue is not None and epilogue is not _added
                 return _gemm(left, right, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
                              dtypes, several=False, transpose_rhs=transpose_rhs,
@@ -1836,7 +1839,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                              stages=stages)
             rows, depth_axis = lhs.shape[0] if gather is None else gather.shape[0], 2 if transpose_rhs else 1
             return _in_parts(part, lhs, rhs, apart, epilogue, epilogue_arrays, epilogue_axes, dtypes,
-                             depth_axis=depth_axis, outputs=rows * rhs.shape[3 - depth_axis])
+                             depth_axis=depth_axis, outputs=rows * rhs.shape[3 - depth_axis], stages=stages)
         call, product = own(formed=formed)
         # A call no launch takes (a TPU's widths its blocks do not divide) runs XLA's program; a paired one,
         # or matrices side by side, no launch takes whole its products apart, each through the launches
@@ -2190,7 +2193,7 @@ def _in_dtype(prologue, dtype, rows, *sides):
 
 
 def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arrays, epilogue_axes, dtypes, *,
-              depth_axis: int | None = None, outputs: int = 0):
+              depth_axis: int | None = None, outputs: int = 0, prior_axes=('rows', 'columns'), stages=()):
     """`product(left, right, epilogue, epilogue_arrays, epilogue_axes, dtypes)` of `lhs` and `rhs` as their
     bf16 parts (`counts` of them, `product.formed`): each pair of parts a product issues (`product.terms`,
     smallest first, those under fp32's significand), each exact, the earlier ones' fp32 sum added in the
@@ -2207,18 +2210,18 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     if depth_axis is not None and repeated < 8 * (len(pairs) - 1) * outputs:
         return product(jnp.concatenate([left[a] for a, _ in pairs], axis=1),
                        jnp.concatenate([right[b] for _, b in pairs], axis=depth_axis),
-                       epilogue, epilogue_arrays, epilogue_axes, dtypes)
+                       epilogue, epilogue_arrays, epilogue_axes, dtypes, stages=stages)
     *earlier, (i, j) = pairs
     total = None
     for a, b in earlier:
         summed = () if total is None else (total,)
         total = product(left[a], right[b], _added if summed else None, summed,
-                        (('rows', 'columns'),) * len(summed), (jnp.dtype(jnp.float32),))
+                        (prior_axes,) * len(summed), (jnp.dtype(jnp.float32),))
     if total is None:
-        return product(left[i], right[j], epilogue, epilogue_arrays, epilogue_axes, dtypes)
+        return product(left[i], right[j], epilogue, epilogue_arrays, epilogue_axes, dtypes, stages=stages)
     whole = functools.partial(_summed_then, epilogue) if epilogue is not None else _added
-    return product(left[i], right[j], whole, (total, *epilogue_arrays), (('rows', 'columns'), *epilogue_axes),
-                   dtypes)
+    return product(left[i], right[j], whole, (total, *epilogue_arrays), (prior_axes, *epilogue_axes),
+                   dtypes, stages=stages)
 
 
 def _bf16_parts(x, count: int) -> tuple[jax.Array, ...]:
