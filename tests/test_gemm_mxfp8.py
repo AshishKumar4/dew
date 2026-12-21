@@ -163,20 +163,34 @@ def test_a_cotangent_both_gradients_read_is_coded_by_one_launch_reading_it_once(
 
 
 def test_a_rung_keeping_an_mx_projections_codes_codes_each_operand_once():
-    """A rung keeping an MX projection's codes (`Residual.MX_CODES`, as a memory plan with the room for them
-    asks): its forward codes its rows and its matrix each in one launch reading it once, in both
-    orientations, and its backward codes neither again, its gradients those of the projection's own; with no
-    rung keeping them each is read by a launch of each pass. A B200's step, lowered; interpreted, its sums."""
+    """A rung keeping an MX projection's codes (`RematPolicy(save=("mx_codes",))`, as a memory plan with the
+    room for them asks), its projection checkpointed under the rung's policy as a block's is: its forward
+    codes its rows and its matrix each in one launch reading it once, in both orientations, and its backward
+    reads the codes the policy kept, its replay coding neither again; a rung keeping none codes each in each
+    pass. Its gradients those of the projection's own. A B200's step, lowered; interpreted, its sums."""
+    from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.kernels import lowered as lowered_ops
     from dew.nn.residuals import Residual, recomputing
 
     blocks = jnp.asarray([3], jnp.int32)
     shapes = ((384, 256), (1, 256, 128), (384, 128))
 
+    def rung_step(kept: tuple, *, interpret: bool = False):
+        policy = RematPolicy(save=kept)
+
+        def step(x, w, cotangent):
+            project = jax.checkpoint(functools.partial(projections.mxfp8_projection, group_blocks=blocks,
+                                                       out_dtype=jnp.bfloat16, interpret_on_cpu=interpret),
+                                     policy=policy.checkpoint_policy())
+            out, pull = jax.vjp(project, x, w)
+            return out, pull(cotangent)
+
+        return step
+
     def readers(kept: tuple) -> list[int]:
         with (recomputing((), retained=kept), generation.assumed("sm100"),
               jax.default_device(generation.compile_only_gpus("sm100")[0])):
-            lowered = jax.jit(_mx_step(blocks)).lower(
+            lowered = jax.jit(rung_step(kept)).lower(
                 *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
         calls = lowered_ops.custom_calls(lowered)
         # The matrix a launch reads as its one group's (`[depth, width]`) or the bank's.
@@ -194,7 +208,7 @@ def test_a_rung_keeping_an_mx_projections_codes_codes_each_operand_once():
     def pulled(kept: tuple):
         with (recomputing((), retained=kept), generation.assumed("sm100", interpreted=True),
               generation.chosen(mxfp8="mosaic")):
-            return jax.jit(_mx_step(blocks, interpret=True))(*operands)
+            return jax.jit(rung_step(kept, interpret=True))(*operands)
 
     for got, want in zip(jax.tree.leaves(pulled((Residual.MX_CODES,))), jax.tree.leaves(pulled(())),
                          strict=True):
@@ -693,14 +707,11 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
                                       np.asarray(want_each).view(np.uint8))
 
 
-def _mx_step(blocks, *, interpret: bool = False):
+def _mx_step(blocks):
     """An MX projection's step over groups of `blocks` 128-row blocks: its output, and the input's and the
-    matrices' cotangents of a cotangent, its launches interpreted on a CPU where `interpret`."""
+    matrices' cotangents of a cotangent."""
     def step(x, w, cotangent):
-        def project(x, w):
-            return projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype, interpret_on_cpu=interpret)
-
-        out, pull = jax.vjp(project, x, w)
+        out, pull = jax.vjp(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype), x, w)
         return out, pull(cotangent)
 
     return step
