@@ -898,22 +898,24 @@ def _agreed_refusals(
     pool_gather: Callable[[bool | list[list[str]]], list] | None,
 ) -> list[tuple[tuple[str, Hashable], Refused]]:
     """Agree certification spill refusals across a pooled compile before any rank enters collective retuning
-    (row 19211): exchanges JSON `(identity, kernel, spilled_in)` triples and resolves each launch config from
-    the pool-identical lowered `program` so asymmetric local `_kept()` state never splits the pool."""
+    (row 19211): exchanges JSON `(identity, config, kernel, spilled_in)` quadruples, each config by its
+    canonical text (`repr`, what one launch signature's tiles a pinned tuning takes tell apart), and resolves
+    each to the launch the pool-identical lowered `program` makes at it, in the pool's order, so asymmetric
+    local `_kept()` state never splits the pool; a refusal no launch of it holds is refused on every rank."""
     if pool_gather is None or jax.process_count() <= 1:
         return refusals
-    local_wire = [[identity, kernel, spilled_in] for (identity, _), (kernel, spilled_in) in refusals]
-    by_identity: dict[str, tuple[str, Hashable]] = {
-        identity: (identity, cfg) for identity, cfg in _launches(program)}
-    for refusal, _ in refusals:
-        by_identity.setdefault(refusal[0], refusal)
+    local_wire = [[identity, repr(config), kernel, spilled_in]
+                  for (identity, config), (kernel, spilled_in) in refusals]
+    launches = {(identity, repr(config)): (identity, config) for identity, config in _launches(program)}
     merged: dict[tuple[tuple[str, Hashable], Refused], None] = {}
     for rank_items in pool_gather(local_wire):
-        for identity, kernel, spilled_in in rank_items:
-            if (found_refusal := by_identity.get(identity)) is not None:
-                merged.setdefault((found_refusal, (kernel, spilled_in)), None)
+        for identity, config, kernel, spilled_in in rank_items:
+            launch = launches.get((identity, config))
+            if launch is None:
+                raise RuntimeError(f"a process of the pool refused launch {identity} at {config}, which this "
+                                   "process's program makes at no such config: the pool compiled apart")
+            merged.setdefault((launch, (kernel, spilled_in)), None)
     return list(merged)
-
 
 def kept(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,
          relower: Callable[[], jax.stages.Lowered], first: compiling.Attempt | None = None,

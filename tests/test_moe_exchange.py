@@ -572,8 +572,9 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
     class _RecipeProject:
         accepts_mxfp8 = recipe == "mxfp8"
 
-        def __init__(self, expected_mx: bool | None = None):
-            self.expected_mx = expected_mx
+        def __init__(self, expected_mx: bool | None = None, gain: jax.Array | None = None):
+            # One expecting `MxFp8` rows takes them alone (`MxFp8Only`), an inference callback's form.
+            self.expected_mx, self.gain, self.mxfp8_only = expected_mx, gain, expected_mx is True
 
         def __call__(self, rows, sizes, ids, banks):
             del ids
@@ -584,7 +585,7 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
             with projection_role("experts"):
                 out = projections.recipe_projection(rows, banks, sizes, out_dtype=x.dtype)
             assert out is not None, "the recipe takes the experts"
-            return out, ()
+            return out if self.gain is None else (out * self.gain).astype(out.dtype), ()
 
     project = _RecipeProject()
 
@@ -628,6 +629,16 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
                 x_sh, b_sh = jax.device_put(x, placed), jax.device_put(banks, placed)
                 mx_only(x_sh, given[0], b_sh, given[1])
                 plain_only(x_sh, b_sh)
+
+                # A typed-only callback closing over a scalar its jitted forward traces stages no raw-row arm:
+                # a traced capture is no derivative's (row 19144's review).
+                def gained(r, i, b, w, gain, capacity=capacity):
+                    return jax.shard_map(
+                        functools.partial(make_dispatched(_RecipeProject(expected_mx=True, gain=gain)),
+                                          wire="mxfp8", capacity=capacity),
+                        mesh=mesh, in_specs=P("expert"), out_specs=P("expert"), check_vma=False)(r, i, b, w)
+
+                jax.jit(gained)(x_sh, given[0], b_sh, given[1], jnp.float32(2.0))
     if recipe == "mxfp8" and exchange == "rows":
         _check_pipelined_overflow_closure_gain()
 

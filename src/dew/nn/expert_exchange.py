@@ -395,17 +395,17 @@ def _stage_projected(projected: Callable, arrived_aval, leaves, wide, runs_aval)
 
 
 def _stage_active_arm(projected: Callable, plain_aval, wired_aval, leaves, wide, runs_aval, *,
-                      wire_mxfp8: bool, differentiated: bool):
-    """Stage captures for the active binder arm only (row 19144): when `wire_mxfp8` runs forward-only,
-    stage only the typed `MxFp8` arm so typed-only `AcceptsMxFp8` inference callbacks never trace plain
-    rows; stage the plain arm eagerly beside it only if the wired arm captured live enclosing tracers
-    (preserving warmed `jax.grad(jax.jit(...))` over consistent dual-arm projections, row 18922)."""
-    from jax._src import core as jax_core
-
+                      wire_mxfp8: bool, differentiated: bool, takes_rows: bool):
+    """Stage the binder's arms, each read's captures lifted out as its operands (`_staged`, row 19144): a
+    differentiated exchange, or one wiring no `MxFp8`, the raw-row arm alone; a forward wired one the typed
+    `MxFp8` arm its value runs, and beside it the raw-row arm a derivative reads wherever the projection
+    takes raw rows (`takes_rows`), so a `jax.grad(jax.jit(...))` differentiating it later reads that arm's
+    captures as operands of this trace (row 18922), and never for an inference callback taking `MxFp8` rows
+    alone (`dew.nn.moe.MxFp8Only`), which no exchange differentiates."""
     if not wire_mxfp8 or differentiated:
         return _stage_projected(projected, plain_aval, leaves, wide, runs_aval), None
     staged_wired = _stage_projected(projected, wired_aval, leaves, wide, runs_aval)
-    if any(isinstance(leaf, jax_core.Tracer) for leaf in staged_wired[1]):
+    if takes_rows:
         return _stage_projected(projected, plain_aval, leaves, wide, runs_aval), staged_wired
     return None, staged_wired
 
@@ -413,8 +413,8 @@ def _stage_active_arm(projected: Callable, plain_aval, wired_aval, leaves, wide,
 def wired_round(projected: Callable, send: jax.Array,
                 leaves: list, wide: list, sent: Runs, received: Runs, held_runs, *,
                 landing_rows: int, slots: int, updates: int | None,
-                wire: str, wire_dtype: Dtype | None = None, wire_mxfp8: bool = False
-                ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+                wire: str, wire_dtype: Dtype | None = None, wire_mxfp8: bool = False,
+                takes_rows: bool = True) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """Single-round wired exchange and projection (`moe._rounds`, rows 17821, 17855, 18808, 18922, 19144):
     stages captures for the active binder arm via `make_jaxpr` without tracing plain rows during typed-only
     MXFP8 inference."""
@@ -423,7 +423,7 @@ def wired_round(projected: Callable, send: jax.Array,
     wired_aval = _mx_landed_aval(landing_rows, send.shape[-1], send_aval) if wire_mxfp8 else None
     staged_plain, staged_wired = _stage_active_arm(
         projected, plain_aval, wired_aval, leaves, wide, held_runs,
-        wire_mxfp8=wire_mxfp8, differentiated=_is_differentiated((send, leaves, wide)))
+        wire_mxfp8=wire_mxfp8, differentiated=_is_differentiated((send, leaves, wide)), takes_rows=takes_rows)
     plain_consts = [] if staged_plain is None else staged_plain[1]
 
     def value(send, leaves, wide, sent, received, held_runs, cur_plain):
@@ -454,7 +454,7 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
                     rounds: jax.Array, leaves: list, wide: list, *,
                     slots: int, landing_rows: int, most_rounds: int, share: int, updates: int | None,
                     wire: str | None = None, wire_dtype: Dtype | None = None,
-                    wire_mxfp8: bool = False
+                    wire_mxfp8: bool = False, takes_rows: bool = True
                     ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """An exchange's rounds (`moe._rounds`) folded into one total and largest magnitudes, as one bound loop
     over every round the routing takes (`0 .. rounds - 1`, of `most_rounds` it may take): stages captures
@@ -470,7 +470,8 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
     wired_aval = _mx_landed_aval(landing_rows, send_aval.shape[-1], send_aval) if use_mxfp8 else None
     pre_staged_plain, pre_staged_wired = _stage_active_arm(
         projected, arrived_aval, wired_aval, leaves, wide, runs_out[2],
-        wire_mxfp8=use_mxfp8, differentiated=_is_differentiated((rebuilt_held, leaves, wide)))
+        wire_mxfp8=use_mxfp8, differentiated=_is_differentiated((rebuilt_held, leaves, wide)),
+        takes_rows=takes_rows)
     plain_box: list = []
     if pre_staged_plain is not None:
         p_call, p_consts, p_out_avals, p_out_tree = pre_staged_plain

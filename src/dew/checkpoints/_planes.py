@@ -591,13 +591,6 @@ def _manifested(root: epath.Path) -> list[epath.Path]:
             if (sub / PLANES_MANIFEST).exists()]
 
 
-def planes_stamp(root: epath.Path) -> tuple[tuple[str, float, int], ...]:
-    """Lightweight `(item, mtime, size)` fingerprint of any `_planes` manifests under `root` so warm
-    metadata caches invalidate whenever plane manifests change on disk (row 19176)."""
-    stats = ((sub.name, (sub / PLANES_MANIFEST).stat()) for sub in _manifested(root))
-    return tuple(sorted((name, float(stat.mtime), int(stat.length)) for name, stat in stats))
-
-
 @dataclasses.dataclass(frozen=True)
 class _PlaneRead:
     """A plane-encoded array opened for reading (`_opened_read`): its stored domain, dtype and planes

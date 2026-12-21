@@ -1284,6 +1284,17 @@ holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`). A
 positions it saves and compares them as it restores one (`lowered_alike`), on the read it makes there."""
 
 
+def plan_alike(plan: Plan, saved: Mapping[str, object], resume: DataResume) -> bool:
+    """Whether `plan` makes again the rows a saved plan `saved` made (`Plan.check`), read off the two plans
+    alone, no reader opened: a restart's carry of the phases it finished (row 19276), which its position's
+    admission then reads once."""
+    try:
+        plan.check(saved, resume=resume)
+    except PlanChanged:
+        return False
+    return True
+
+
 def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None:
     """Refuse a saved plan whose rules a read's lowering takes (`LOWERED`) are not those this read's lowered
     datasets took (`noted`), naming each: its rows come next otherwise."""

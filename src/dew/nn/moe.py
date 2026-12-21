@@ -910,6 +910,15 @@ class AcceptsMxFp8[Parameters](Protocol):
 
     accepts_mxfp8: ClassVar[bool]
 
+
+@runtime_checkable
+class MxFp8Only(Protocol):
+    """An `AcceptsMxFp8` callback that takes carried `formats.MxFp8` rows alone, no raw rows: an inference
+    callback no exchange differentiates, whose raw-row arm a forward wired exchange stages none of
+    (`dew.nn.expert_exchange`'s binder arms); every other takes both."""
+
+    mxfp8_only: ClassVar[bool]
+
     def __call__(self, tokens: jax.Array | formats.MxFp8, sizes: jax.Array, expert_ids: jax.Array,
                  parameters: Parameters) -> "Projected": ...
 
@@ -1907,14 +1916,16 @@ def _exchange_shard[Parameters](
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
                                  slots=slots, landing_rows=shards * share, updates=updates, wire=wire,
                                  wire_dtype=wire_dtype,
-                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8)
+                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8,
+                                 takes_rows=not (isinstance(project, MxFp8Only) and project.mxfp8_only))
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
 
 
 def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array], parameters,
             rounds: jax.Array, *, share: int, most: int, slots: int, landing_rows: int, updates: int | None,
-            wire: str | None, wire_dtype: Dtype | None, wired_mxfp8: bool = False) -> Projected:
+            wire: str | None, wire_dtype: Dtype | None, wired_mxfp8: bool = False,
+            takes_rows: bool = True) -> Projected:
     """An exchange's rounds (`_exchange_shard`, `_exchange_combined`), its `slots` rows sent from `routed()`
     (every slot's row, in the order the exchange sends them; under a `wire`, rounded to `wire_dtype` when
     stated before encoding as its recipe's quantization, `Wired`, matching the first projection's compute
@@ -1940,14 +1951,14 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
         if wire is not None:
             return wired_round(read_projected, send, leaves, wide, sent, received, held_runs,
                                landing_rows=landing_rows, slots=slots, updates=updates,
-                               wire=wire, wire_dtype=wire_dtype, wire_mxfp8=use_mxfp8)
+                               wire=wire, wire_dtype=wire_dtype, wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
         return round_exchange(read_projected, send, leaves, wide, sent, received, held_runs,
                               landing_rows=landing_rows, slots=slots, updates=updates)
 
     return overflow_rounds(runs_of, read_projected, routed, rounds, leaves, wide,
                            slots=slots, landing_rows=landing_rows, most_rounds=-(-most // share),
                            share=share, updates=updates, wire=wire, wire_dtype=wire_dtype,
-                           wire_mxfp8=use_mxfp8)
+                           wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
 
 
 def _exchange_combined[Parameters](
@@ -2065,7 +2076,8 @@ def _exchange_combined[Parameters](
     returned, observed = _rounds(runs_of, projected, routed, (parameters, weights), rounds, share=share,
                                  most=most, slots=slots, landing_rows=landing, updates=moves, wire=wire,
                                  wire_dtype=wire_dtype,
-                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8)
+                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8,
+                                 takes_rows=not (isinstance(project, MxFp8Only) and project.mxfp8_only))
     # Each token's pairs' sums after its initial term, a slot leading no pair weighing nothing.
     combined = _combined_routes(returned, paired.lead.astype(jnp.float32), paired.order, paired.inverse,
                                 None if initial is None else initial.reshape(count, -1))

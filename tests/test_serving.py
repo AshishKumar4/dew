@@ -1320,19 +1320,22 @@ def _check_pooled_tuning_dispatch(
 def _check_pooled_spill_retry_agreement() -> None:
     """Row 19211: a pooled compile's certification spill refusals are the pool's union before any rank
     relowers (`report._agreed_refusals`): a rank that already keeps a refusal, its own list empty, still
-    retries the launch its peer reports spilling, resolved against the program both lowered, so no rank
-    relowers alone; a compile of one process keeps its own list."""
+    retries the launch its peer reports spilling, resolved against the program both lowered at the config the
+    peer names, one launch signature's two tiles told apart, so no rank relowers alone or another tile; a
+    refusal the program makes at no such launch is refused on every rank; a compile of one process keeps its
+    own list."""
     from dew.nn.kernels.templates import report
 
-    launch = ("pooled-launch-id", "cfg-spill")
-    peer = [["pooled-launch-id", "spill_kernel", "consumer"]]
+    spilled, kept = ("pooled-launch-id", "cfg-b"), ("pooled-launch-id", "cfg-a")
+    peer = [["pooled-launch-id", repr("cfg-b"), "spill_kernel", "consumer"]]
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr(jax, "process_count", lambda: 2)
-        patched.setattr(report, "_launches", lambda _program: {launch})
+        patched.setattr(report, "_launches", lambda _program: {kept, spilled})
         agreed = report._agreed_refusals([], None, lambda local: [local, peer])
         alone = report._agreed_refusals([], None, None)
-    assert agreed == [(launch, ("spill_kernel", "consumer"))] and alone == [], (agreed, alone)
-
+        with pytest.raises(RuntimeError):
+            report._agreed_refusals([], None, lambda local: [local, [["other-id", repr("cfg-b"), "k", "c"]]])
+    assert agreed == [(spilled, ("spill_kernel", "consumer"))] and alone == [], (agreed, alone)
 
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=4)

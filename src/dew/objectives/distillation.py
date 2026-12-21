@@ -169,6 +169,15 @@ def _leaf_spec(leaf: _ShapedLeaf | nn.Partitioned) -> tuple[tuple[int, ...], jnp
     return tuple(int(dim) for dim in target.shape), jnp.dtype(target.dtype)
 
 
+def _shared_leaf(variables: Variables, path: Sequence[str]):
+    """The student's leaf at `path` a distillation shares with its teacher (`shared_frozen`): under its
+    frozen collection, or among its parameters where a view holds it there (a fresh draw's tree, a host
+    step's thawed snapshot, `dew.batch.thaw`)."""
+    frozen = variables.get(FROZEN)
+    held = frozen if isinstance(frozen, Mapping) else variables.get("params")
+    return at_path(held, path) if isinstance(held, Mapping) else None
+
+
 def _without_pruned(tree: Variables, paths: Sequence[tuple[str, ...]]) -> Variables:
     """Copy `tree` omitting every leaf path in `paths`, dropping any parent mapping that becomes empty."""
     by_head: dict[str, list[tuple[str, ...]]] = {}
@@ -493,15 +502,14 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         if not self.shared_frozen:
             return
         frozen = student.get(FROZEN)
-        if not isinstance(frozen, Mapping):
-            raise ValueError("shared_frozen requires frozen student parameters under FROZEN")
         student_params = student.get("params")
         teacher_params = teacher.get("params") if isinstance(teacher, Mapping) else None
         for path in self.shared_frozen:
-            s_leaf = at_path(frozen, path)
+            s_leaf = _shared_leaf(student, path)
             if s_leaf is None or isinstance(s_leaf, Mapping):
-                raise ValueError(f"shared_frozen path {'/'.join(path)!r} is not a leaf in student FROZEN")
-            if isinstance(student_params, Mapping) and at_path(student_params, path) is not None:
+                raise ValueError(f"shared_frozen path {'/'.join(path)!r} is not a leaf of the student's")
+            if (isinstance(frozen, Mapping) and isinstance(student_params, Mapping)
+                    and at_path(student_params, path) is not None):
                 raise ValueError(f"shared_frozen path {'/'.join(path)!r} cannot also be trainable in params")
             t_leaf = at_path(teacher_params, path) if isinstance(teacher_params, Mapping) else None
             if t_leaf is None:
@@ -518,18 +526,16 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                     f"and teacher['params'] {t_spec}")
 
     def _teacher_variables(self, params: Variables) -> Variables:
-        """Teacher variables with any `shared_frozen` leaves merged by reference from student `FROZEN`."""
+        """Teacher variables with any `shared_frozen` leaves merged by reference from the student's own
+        (`_shared_leaf`): its frozen ones, or its parameters where a view holds them there."""
         teacher = params[TEACHER]
         if not self.shared_frozen:
             return teacher
-        frozen = params.get(FROZEN)
-        if not isinstance(frozen, Mapping):
-            raise ValueError("shared_frozen requires student FROZEN parameters in variables")
         shared: dict[str, object] = {}
         for path in self.shared_frozen:
-            leaf = at_path(frozen, path)
+            leaf = _shared_leaf(params, path)
             if leaf is None or isinstance(leaf, Mapping):
-                raise ValueError(f"shared_frozen path {'/'.join(path)!r} is missing from student FROZEN")
+                raise ValueError(f"shared_frozen path {'/'.join(path)!r} is missing from the student's tree")
             shared = placed_at(shared, path, leaf)
         return {**teacher, "params": merge(teacher.get("params", {}), shared)}
 
@@ -560,16 +566,18 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             student_held = held
         student_key, teacher_key, projection_key = jax.random.split(key, 3)
         student_tree = self.student.init(student_key, student_held)
-        if fresh_draw:
-            teacher_tree = self._prune_teacher(self.teacher.init(teacher_key, teacher_held))
-        elif self.shared_frozen:
-            self._validate_shared(student_tree, teacher_held,
-                                  require_teacher_leaves=variables is None and teacher_held is not None)
+        if self.shared_frozen and not fresh_draw and teacher_held is not None:
+            self._validate_shared(student_tree, teacher_held, require_teacher_leaves=variables is None)
             # The teacher's held tree handed whole, its shared leaves the student's own, so its init draws
             # none of them; then held without them (`_prune_teacher`): one copy, the student's.
-            given = None if teacher_held is None else self._teacher_variables(
-                {FROZEN: student_tree[FROZEN], TEACHER: self._prune_teacher(teacher_held)})
+            given = self._teacher_variables({**student_tree, TEACHER: self._prune_teacher(teacher_held)})
             teacher_tree = self._prune_teacher(self.teacher.init(teacher_key, given))
+        elif self.shared_frozen:
+            # A teacher drawn anew: each leaf it shares drawn as the student's is, refused otherwise, then
+            # held as the student's alone.
+            drawn = self.teacher.init(teacher_key, teacher_held)
+            self._validate_shared(student_tree, drawn, require_teacher_leaves=True)
+            teacher_tree = self._prune_teacher(drawn)
         else:
             teacher_tree = self.teacher.init(teacher_key, teacher_held)
         tree = {**student_tree, TEACHER: teacher_tree}

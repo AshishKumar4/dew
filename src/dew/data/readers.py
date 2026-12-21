@@ -334,6 +334,12 @@ class _PerShare(Forwarding, Iterator[Batch]):
         self._named_record = self._plan_record if not rules else SharedMapping.of(
             dict(lowered(dict(self._plan_record), rules)))
 
+    def reads_alike(self, plan: Mapping[str, object]) -> bool:
+        """Whether this share's read makes again the rows a saved `plan` made (`plan_alike`)."""
+        from dew.data.plan import plan_alike
+
+        return plan_alike(self._base_plan, plan, self._resume)
+
     def set_state(self, state: bytes) -> None:
         # Read whole before its kind is compared with this read's: a damaged position is damage, never the
         # lowering's change a relaxed resume starts the data again past (row 17475).

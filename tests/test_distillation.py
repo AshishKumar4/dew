@@ -2391,6 +2391,21 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
     for p_u, p_s in zip(jax.tree.leaves(g_un), jax.tree.leaves(g_sh), strict=True):
         np.testing.assert_array_equal(np.asarray(p_s), np.asarray(p_u))
 
+    # A run whose CPU owns its variables (`Layout(host=...)`) steps on a snapshot holding the frozen leaves
+    # among its parameters (`dew.batch.thaw`), which its teacher reads them from.
+    from dew.training import Layout, Trainer, TrainerAdvanced
+
+    hosted = Trainer(shared, optax.sgd(0.01), key=jax.random.key(7), advanced=TrainerAdvanced(
+        layout=Layout(host=("variables",), min_shard=1, tolerance=1.)))
+    assert int(hosted.fit(batch, steps=1, log_every=100).step) == 1
+    # Paired features discover their axes and projections over a fresh draw, its frozen leaves among its
+    # parameters, the teacher's drawn alike and held once.
+    featured = DistillationObjective(student_obj, teacher_obj, alpha=0.25, beta=0.5, features=((1, 1),),
+                                     shared_frozen=shared_paths)
+    assert featured.parameter_axes
+    v_featured = featured.init(jax.random.key(0))
+    assert set(shared_paths).isdisjoint(flatten_dict(dict(v_featured[TEACHER]["params"])))
+
     # Deterministic identical pytree across AOT (`ShapeDtypeStruct`), live host-backed, and resumed runs.
     def _to_abstract(tree):
         return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), tree)

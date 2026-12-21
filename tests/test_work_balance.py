@@ -413,17 +413,23 @@ def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
         ]
         assert got_split == [sorted(step) for step in leg_rest[3:]]
 
-    # A restart at that step (`PhasedStream.restarted`, a relaxed resume's whose active phase changed) carries
-    # phase 0's saved plan in its cursor, so phase 0 is ordered under its legacy dealing and phase 1 continues
-    # past the rows phase 0 trained as dealt, none of them again, never under contiguous dealing (row 19276).
-    with contextlib.closing(indexed.train(DataPartition())) as again:
-        cursor = again.restarted(4, mid_p1)
-        assert json.loads(cursor)[_position.ENVELOPE]["plan"]["phases"][0]["rules"]["balance"] == (
-            WorkBalance.LEGACY_DEALING)
-        again.set_state(cursor)
-        continued = {index for batch in itertools.islice(again, 4)
-                     for index in np.asarray(batch["index"]).tolist()}
-    assert continued.isdisjoint(index for step in leg_all[:3] for index in step), continued
+    # A restart (`PhasedStream.restarted`, a relaxed resume's whose active phase changed) from the run's
+    # position at the boundary, where the finished phase still stands current (`at`), or one step past it,
+    # carries phase 0's saved plan in its cursor: phase 0 is ordered under its legacy dealing and phase 1
+    # continues past the rows phase 0 trained as dealt, none of them again (row 19276).
+    with contextlib.closing(indexed.train(DataPartition())) as bounded:
+        bounded.set_state(mid_p0)
+        list(itertools.islice(bounded, 2))
+        at_boundary = bounded.get_state()
+    for steps, saved in ((3, at_boundary), (4, mid_p1)):
+        with contextlib.closing(indexed.train(DataPartition())) as again:
+            cursor = again.restarted(steps, saved)
+            assert json.loads(cursor)[_position.ENVELOPE]["plan"]["phases"][0]["rules"]["balance"] == (
+                WorkBalance.LEGACY_DEALING)
+            again.set_state(cursor)
+            continued = {index for batch in itertools.islice(again, 4)
+                         for index in np.asarray(batch["index"]).tolist()}
+        assert continued.isdisjoint(index for step in leg_all[:3] for index in step), (steps, continued)
 
 
 def kept(row: dict) -> bool:

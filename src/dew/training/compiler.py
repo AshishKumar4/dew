@@ -92,6 +92,7 @@ from dew.training.memory import (
     layer_gathers,
     local_devices,
     memory_record,
+    pipelines,
     remat_admits,
     remat_stated as remat_stated_by,
     remat_topmost,
@@ -1664,6 +1665,8 @@ class StepCompiler[L, E](Ladder[L, E]):
 
         record_path, key, recorded, source, policy = self._search_start(
             state, batch, candidates, mesh, settings, examples=stepping.shape.examples)
+        # The effort its devices compile its options at (`memory.pipelines`), which its records state as run.
+        self.pipelined = self.pipelined and pipelines(mesh.devices.size)
         before = self.current()
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a
@@ -2047,6 +2050,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         of its steps' bodies, a sampled step's as well where the run inspects (`HostRun.startup`)."""
         from dew.distributed.host import transfer
 
+        # A host step compiles at XLA's default effort (`HostExecution.step_options`), as its records state.
+        self.pipelined = False
         run, held, cpu_batch = self._host_run(stepping, state, batch, stepping.settings.device_mesh, transfer)
         with stepping.traced_on(stepping.settings.state_mesh):
             passes = [run.startup(held, cpu_batch, sampled) for sampled in run.bodies]
