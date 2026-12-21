@@ -141,16 +141,16 @@ def _merge_distill_group(summary, vocab_group: tuple[str, ...], group_size: int,
     shifts are detached (`stop_gradient`) because log-sum-exp is shift-invariant and JAX has no `pmax` JVP."""
     (s_tgt, s_pk, s_ms, s_rs, t_tgt, t_pk, t_ms, t_fin,
      st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, extra) = summary
-    g_s_pk = jax.lax.stop_gradient(jax.lax.pmax(s_pk, vocab_group))
+    g_s_pk = jax.lax.pmax(jax.lax.stop_gradient(s_pk), vocab_group)
     g_s_ms = jax.lax.psum(rescaled(s_pk, s_ms, g_s_pk), vocab_group)
     g_s_rs = jax.lax.psum(rescaled(s_pk, s_rs, g_s_pk), vocab_group)
     g_s_tgt = jax.lax.psum(s_tgt, vocab_group)
     g_t_fin = jax.lax.pmin(t_fin.astype(jnp.int32), vocab_group).astype(bool)
-    g_t_pk = jax.lax.stop_gradient(jax.lax.pmax(t_pk, vocab_group))
+    g_t_pk = jax.lax.pmax(jax.lax.stop_gradient(t_pk), vocab_group)
     g_t_ms = jax.lax.psum(rescaled(t_pk, t_ms, g_t_pk), vocab_group)
     g_t_tgt = jax.lax.psum(t_tgt, vocab_group)
-    g_st_pk = jax.lax.stop_gradient(jax.lax.pmax(st_pk, vocab_group))
-    g_tt_pk = jax.lax.stop_gradient(jax.lax.pmax(tt_pk, vocab_group))
+    g_st_pk = jax.lax.pmax(jax.lax.stop_gradient(st_pk), vocab_group)
+    g_tt_pk = jax.lax.pmax(jax.lax.stop_gradient(tt_pk), vocab_group)
     g_st_ms = jax.lax.psum(rescaled(st_pk, st_ms, g_st_pk), vocab_group)
     g_tt_ms = jax.lax.psum(rescaled(tt_pk, tt_ms, g_tt_pk), vocab_group)
     zero_k = jnp.zeros((), kl_work)

@@ -730,17 +730,27 @@ def _coda_reads_block(model, span: tuple[int, int] | None = None) -> bool:
     Its coda then reads the last pass's publications, as the unlooped stack's reads its provider's
     (`_Passes.fixed` traces that pass unrolled); a coda reading none, or only what it writes itself, drops
     them across the passes' scan."""
-    if not model.provides:
-        # No layer publishes, so no coda reads a publication (a DiT's blocks, a U-Net's transformers).
-        return False
+    if model.scope is None:
+        if not hasattr(model, "layer_specs"):
+            return False
+        types = model.per_layer_types
+        specs = model.layer_specs(types, model.layer_kinds(types), model.layer_mixer)
+        if not any(spec.provider is not None for spec in specs):
+            return False
+        default_mixer = model.layer_mixer
+    else:
+        if not model.provides:
+            # No layer publishes, so no coda reads a publication (a DiT's blocks, a U-Net's transformers).
+            return False
+        specs, default_mixer = model.specs, model.mixer
     # The block `span`, else the loop's last (`Loop.schedule`).
     first, end = span if span is not None else model.loop.schedule(model.num_layers)[-1]
-    specs, providers = model.specs, model.kv_sharing
+    providers = model.kv_sharing
     if any(first <= providers.get(layer, -1) < end for layer in range(end, model.num_layers)):
         return True
     written: dict[str, int] = {}
     for layer in range(first, model.num_layers):
-        mixer = specs[layer].kind.mixer or model.mixer
+        mixer = specs[layer].kind.mixer or default_mixer
         reads, writes = (frozenset(), frozenset()) if mixer is None else mixer.publications(
             kv_shared=specs[layer].kv_shared)
         if layer >= end and any(first <= written.get(key, -1) < end for key in reads):
