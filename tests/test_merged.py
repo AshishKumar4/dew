@@ -471,6 +471,7 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     assert split.device_bytes - single.device_bytes == 8 * 2 * 4
 
     # Row 18914/18917 review: `launch_work` and `priced_launch` honor Mosaic pins and certified fallbacks.
+    from dew.nn import programs
     from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import refusals
 
@@ -480,9 +481,10 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     alt_cand = merged._candidate_for_block(
         launch, alt_block, mosaic, "tcgen05", None,
         calibrated=False, warps=float(merged.merged_mosaic.THREADS // merged.mgpu_utils.WARP_SIZE))
-    traced = jax.make_jaxpr(lambda p, s: merged.merged_padded(
-        SPECS["fold"], p, s, queries=1, width=128))(launch.padded, launch.stacked).jaxpr
-    (eq,) = [e for e in traced.eqns if e.primitive is merged.merged_padded_p]
+    with generation.assumed(mosaic):
+        traced = jax.make_jaxpr(lambda p, s: merged.merged_padded(
+            SPECS["fold"], p, s, queries=1, width=128))(launch.padded, launch.stacked).jaxpr
+    (eq,) = [e for e in programs.equations(traced) if e.primitive is merged.merged_padded_p]
     with tuning.pinned({merged.MergedPadded: merged.MergeConfig(alt_block)}):
         assert merged.launch_work(eq, mosaic) == alt_work
         assert merged.priced_launch(launch, mosaic) == alt_cand.seconds

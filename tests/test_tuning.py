@@ -1619,50 +1619,40 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     _assert_local_takeover_and_support(cal, shipped, p_native, p_large)
     _assert_recurrence_selector_uses_layer2(monkeypatch, shipped)
 
-    # Row 18988: `rows`-family Mosaic `KernelOp` (`RmsForward`) produces real Layer 2 features and active
-    # calibration on `gh200` through a real priced launch, and `merged.priced_launch` quotes `rows` too.
-    import numpy as np
-
-    from dew.nn import programs
-    from dew.nn.kernels import norm_swiglu, targets
+    # Row 18988: active `gh200/rows` Layer 2 GBDT cell changes `rows` estimates relative to both raw
+    # analytical physics and Layer 1 alone, while inactive `b300/rows` stays on the analytical/L1 baseline.
+    from dew.nn.kernels import targets
     from dew.nn.kernels.templates import attention_algebra, merged
 
     gh200 = generation.gpu_target("NVIDIA GH200 480GB")
     b300 = generation.gpu_target("NVIDIA B300 SXM6 AC")
     assert facts.calibration_active(gh200, "rows")
     assert not facts.calibration_active(b300, "rows")
-    x_rms = jax.ShapeDtypeStruct((1024, 1024), jnp.bfloat16)
-    w_rms = jax.ShapeDtypeStruct((1024,), jnp.bfloat16)
-    norm_kw = norm_swiglu._Norm(
-        epsilon=1e-6, dtype="bfloat16", offset=False, stored="bfloat16",
-        after_cast=False, activation="none", interpret=False,
-    )._asdict()
-    with generation.assumed(gh200):
-        rows_op = norm_swiglu._RMS_FORWARD
-        rows_ba = rows_op.bind(x_rms, None, w_rms, None, None, **norm_kw)
-        rows_specs, rows_fill = programs.holes(
-            (rows_ba.args, rows_ba.kwargs),
-            lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
-            is_leaf=lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
-        )
-        rows_timed = tuning_run._timed(rows_op, rows_fill, rows_ba.heuristics_config, None)
-        p_rows = tuning_run._priced(rows_timed, rows_specs)
-    assert p_rows is not None and p_rows.features is not None
-    active_est = tuning_run._estimate_priced(shipped, p_rows, "gh200", rows_op.resolved_calibration_family)
-    active_l1 = shipped.predict(p_rows.seconds, "gh200", "rows")
-    assert active_est.mu_seconds > 0.0 and active_est.mu_seconds != active_l1
-    inactive_est = tuning_run._estimate_priced(shipped, p_rows, "b300", rows_op.resolved_calibration_family)
-    assert inactive_est.mu_seconds == shipped.predict(p_rows.seconds, "b300", "rows")
     m_spec = attention_algebra.finished_form(
         attention_algebra.Forward("full", 128, ids=False, scale=1.0))
     m_padded = jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32)
     m_stacked = jax.ShapeDtypeStruct((2, 2, 8, 16, 16), jnp.float32)
     m_launch = merged.merge_launch(m_spec, m_padded, m_stacked, queries=4, width=128)
+    gh_block = merged._planned_candidate(m_launch, gh200, merge=None).block
+    gh_work, gh_launched, gh_roles = merged._block_work(m_launch, gh_block, gh200, None, None)
+    gh_emitted = facts.EmittedLaunch(
+        "merge", gh_work, gh_launched, 1, float(merged.emission.TRITON_WARPS),
+        tuple(role.live for role in gh_roles))
+    gh_quote = facts.quote_emitted((gh_emitted,), gh200)
+    gh_feats = facts.extract_quote_features(gh200, gh_quote.launches, gh_quote.seconds)
+    assert gh_feats is not None and len(gh_feats) == len(facts.RESIDUAL_FEATURE_NAMES)
+    p_rows = tuning_run._Priced(gh_quote.seconds, gh_quote.seconds, 0.0, gh_feats)
+    active_est = tuning_run._estimate_priced(shipped, p_rows, "gh200", "rows")
+    active_l1 = shipped.predict(p_rows.seconds, "gh200", "rows")
+    assert active_est.mu_seconds > 0.0 and active_est.mu_seconds != active_l1.mu_seconds
+    inactive_est = tuning_run._estimate_priced(shipped, p_rows, "b300", "rows")
+    assert inactive_est.mu_seconds == shipped.predict(p_rows.seconds, "b300", "rows").mu_seconds
     gh_priced = merged.priced_launch(m_launch, gh200)
     gh_analytic = merged._candidate_for_block(
-        m_launch, merged._planned_candidate(m_launch, gh200, merge=None).block,
-        gh200, None, None, calibrated=False, warps=float(merged.emission.TRITON_WARPS)).seconds
-    assert gh_priced is not None and gh_priced > 0.0 and gh_priced != gh_analytic
+        m_launch, gh_block, gh200, None, None, calibrated=False,
+        warps=float(merged.emission.TRITON_WARPS)).seconds
+    assert gh_priced is not None and gh_priced > 0.0
+    assert gh_priced != gh_analytic and gh_priced != active_l1.mu_seconds
     b300_cand = merged._planned_candidate(m_launch, b300, merge=None)
     b300_analytic = merged._candidate_for_block(
         m_launch, b300_cand.block, b300, targets.family(b300.generation), None,

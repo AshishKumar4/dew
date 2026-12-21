@@ -417,7 +417,10 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     assert doc_bins and all(b.spills == 0 for b in doc_bins), doc_bins
     # Verify the documented kernel actually emits the CTA document-overlap conditional guard (absent without
     # documents) and matches zero-spill Blackwell compilation for both documented and undocumented calls.
-    traced_docs = jax.jit(packed).trace(*args).jaxpr.jaxpr
+    from dew.nn.kernels import generation
+
+    with generation.assumed("sm103"):
+        traced_docs = jax.jit(packed).trace(*args).jaxpr.jaxpr
     pallas_doc = [eq for eq in programs.equations(traced_docs) if "pallas_call" in eq.primitive.name]
     assert pallas_doc and any(
         eq.primitive.name == "cond" for eq in programs.equations(pallas_doc[0].params["jaxpr"])
