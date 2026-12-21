@@ -7,6 +7,17 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A served row takes its pages as its draws reach them, as vLLM's blocks are taken, so short requests hold
+  short rows; a pool whose `PagedKV` names no `pages` starts at every slot's crossover of pages and doubles
+  as its rows need, and a pool at its most preempts the row seated last, which prefills its prompt and draws
+  again and draws on from them, its key, step, history and grammar as they were. `Server.from_task` with no
+  `cache` pages a model's rows itself where they are at least the crossover's (`SHARED_PAGES_FROM`) and the
+  model keeps keys to page. A decoding step reads each row to the power of two its slots reach, so a QSA
+  layer within its budget decodes as plain paged attention and a longer context scores its own windows, not
+  the capacity's. `Server.preempted` counts the rows preempted.
+- A residual-read loop's later evaluations can bridge from the pass before (`ResidualReads.bridge_init`,
+  `bridge_rank`): each entry moves by its knots' gate toward the previous pass's end, aligned by a
+  calibrated map its caller sets and a trainable low-rank refinement.
 - How a batch's token fields lay out its rows moves from `dew.batch` to `dew.layout`: `Coordinates`,
   `coordinates`, `Forks`, `SegmentBound`, the document spans, starts and ranks, the prefix scans and
   blocks, the token-field readers (`token_layout`, `laid_coordinates`, `real_slots`, ...) and

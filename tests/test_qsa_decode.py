@@ -460,7 +460,7 @@ def test_a_narrow_qsa_cache_holding_no_window_steps_alike_observed_or_not():
     np.testing.assert_array_equal(step(observed=True), step(observed=False))
 
 
-@pytest.mark.parametrize("reach", [None, 32], ids=["whole", "reaching"])
+@pytest.mark.parametrize("reach", [None, 40], ids=["whole", "reaching"])
 @pytest.mark.parametrize("queries", [1, 4])
 def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_capacity(queries, reach):
     """A QSA decoder's cached step over 96 slots (48 windows, of which a query keeps two and its prefix), or
@@ -473,8 +473,8 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     row's), and its windows wait normed and turned (`window_keys`), so no root or rotary angle is taken over
     the 48 (where each step normed and turned every window again), and a dense row's windows are its own, so
     no division of their first slots checks whose they are (a paged pool's reader's check,
-    `_windows_read`). A step whose rows hold at most 32 slots (`kv_cache.reaching`, a server's decoding
-    step at its rows' reach) scores those slots' 16 windows alone, no product over the cache's 48."""
+    `_windows_read`). A step whose rows hold at most 40 slots (`kv_cache.reaching`, a server's decoding
+    step at its rows' reach) scores those slots' 20 windows alone, no product over the cache's 48."""
     from jax._src.interpreters import partial_eval
 
     from dew.nn.kv_cache import reaching
@@ -502,8 +502,13 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     budget = QSA_FIELDS["indexer_budget"] + QSA_FIELDS["indexer_compress_ratio"] - 1
     assert [shape for shape in products if budget in shape], products
     scored = (capacity if reach is None else reach) // QSA_FIELDS["indexer_compress_ratio"]
-    assert [shape for shape in products if scored in shape], products
-    assert reach is None or not [shape for shape in products if windows in shape], products
+
+    def over(count: int) -> list[tuple[int, ...]]:
+        # A product over `count` slots or windows of the step's rows, which lead its operand (a weight's
+        # axes may hold the same number).
+        return [shape for shape in products if shape[0] == ids.shape[0] and count in shape[1:]]
+    assert over(scored), products
+    assert reach is None or not over(windows), products
     assert not scans, scans
     assert not rebuilt, rebuilt
     assert not owned, owned
