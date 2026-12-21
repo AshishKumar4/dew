@@ -472,6 +472,10 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
         if case.paired:
             return APART.name
         if _vector(case):
+            # Vector loads require contiguous columns. A serving matrix
+            # with contiguous depth instead admits one XLA row reduction.
+            if _cache.EXPERT_WIRE.value == _cache.K_MINOR:
+                return XLA.name
             return VECTOR.name
     checked = _side_free_dense(case)
     if checked is None:

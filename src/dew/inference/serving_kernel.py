@@ -25,6 +25,7 @@ from jax.experimental import checkify
 from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 
+from dew import _cache
 from dew.batch import Variables
 from dew.inference.tasks import merge_sized
 from dew.layout import coordinates, real_slots
@@ -34,6 +35,7 @@ from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE
 from dew.nn.block_draft import CheckedPasses
 from dew.nn.cross_attention import CROSS_CACHE
 from dew.nn.inputs import Admitted, ModelInputs, default_placement
+from dew.nn.kernels import generation
 from dew.nn.kernels.options import (
     UNGRAPHED_OPTIONS,
     Option,
@@ -663,7 +665,6 @@ def joined(resident: Slots, carried: Slots) -> Slots:
                         is_leaf=lambda leaf: leaf is None)
 
 
-@inference_exchanges()
 def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
              resident: Slots, carried: Slots,
              admission: Admission | None, transforms: tuple[LogitsTransform, ...],
@@ -718,6 +719,42 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
 
 Formats = Slots
 """A `Slots` whose leaves are `Format`s: the resident layout of each leaf."""
+
+
+def parameter_formats(params: Variables, rows: int) -> Variables | None:
+    """Keep depth contiguous for GPU projections serving one row per device.
+    A stacked bank keeps its expert or layer stride. A named matrix kernel
+    keeps the layout it consumes. Each physical format preserves sharding."""
+    if (rows != 1 or generation.backend() != 'gpu'
+            or generation.kernel_named(generation.Choice.GROUPED_MATMUL) not in (None, 'xla')):
+        return None
+
+    def order(path, value):
+        if (isinstance(value, jax.Array | jax.ShapeDtypeStruct) and value.ndim == 2
+                and value.dtype in (jnp.bfloat16, jnp.float16) and leaf_name(path) == 'kernel'
+                and value.sharding is not None and min(value.sharding.shard_shape(value.shape)) > 1):
+            return Format(Layout(major_to_minor=_cache.K_MINOR), value.sharding)
+        return None
+
+    formats = jax.tree_util.tree_map_with_path(order, params)
+    return formats if jax.tree.leaves(formats) else None
+
+
+def layout_parameters(params: Variables, formats: Variables | None) -> Variables:
+    """Install the decode weight layout once per snapshot, before compiling or invoking a step."""
+    if formats is None:
+        return params
+
+    def place(value, target):
+        if target is None or value.format == target:
+            return value
+        return jax.device_put(value, target)
+
+    return jax.tree.map(place, params, formats)
+
+
+_DECODE = inference_exchanges()(_stepped)
+_CONTIGUOUS_DEPTH = inference_exchanges(k_minor=True)(_stepped)
 
 
 def state_shardings(mesh: Mesh | None, state: Slots, *, offloaded: bool = False) -> Slots:
@@ -779,7 +816,8 @@ def state_shardings(mesh: Mesh | None, state: Slots, *, offloaded: bool = False)
 
 
 def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
-              options: Mapping[str, Option] | None = None) -> OuterProgram:
+              options: Mapping[str, Option] | None = None, *,
+              weights: Variables | None = None) -> OuterProgram:
     """The step program over a state split into resident and carried halves, an outer program
     (`dew.nn.kernels.options.program`, one for every layout, placement and options).
 
@@ -792,8 +830,9 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
     and the admitting step's); pass XLA_FLAGS to change the backend's
     defaults. See docs/performance.md for the measurements.
     """
-    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12, 13), donate_argnums=(5,),
-                         in_shardings=(None, resident, carried, rows, None, None, None, None),
+    run = _DECODE if weights is None else _CONTIGUOUS_DEPTH
+    return outer_program(run, step=options, static_argnums=(0, 2, 3, 4, 12, 13), donate_argnums=(5,),
+                         in_shardings=(weights, resident, carried, rows, None, None, None, None),
                          out_shardings=(None, (resident, carried, None)))
 
 
@@ -801,7 +840,7 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                       state: Slots, shardings: Slots, rows: NamedSharding | None,
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
                       grammar: Grammar | None, progress: Progress, head: int = 0, *,
-                      pooled: bool = False
+                      pooled: bool = False, weights: Variables | None = None
                       ) -> tuple[Formats, Step | None]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, and the decode-only
     step that chose it where it takes the state in that layout.
@@ -828,7 +867,8 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
         return jax.tree.map(lambda leaf, sharding: None if leaf is None else jax.ShapeDtypeStruct(
             leaf.shape, leaf.dtype, sharding=sharding), half, shardings, is_leaf=lambda leaf: leaf is None)
 
-    program = _compiled(automatic(resident), automatic(carried), rows, compiler_options() or None)
+    program = _compiled(automatic(resident), automatic(carried), rows, compiler_options() or None,
+                        weights=weights)
     arguments = (model, params, pad_id, placement, steps, abstract(resident), abstract(carried), None,
                  transforms, stopping, grammar, progress, head)
     from dew.nn.kernels import tuning_run
@@ -1093,7 +1133,8 @@ def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool 
     return step
 
 
-def decode_programs(formats: Formats, rows: NamedSharding | None, options: dict[str, Option]
+def decode_programs(formats: Formats, rows: NamedSharding | None, options: dict[str, Option], *,
+                    weights: Variables | None = None
                     ) -> tuple[OuterProgram, OuterProgram]:
     """`_compiled` over `formats` and the run's `options`
     (`dew.nn.kernels.options.compiler_options`), for the decoding step and
@@ -1110,5 +1151,5 @@ def decode_programs(formats: Formats, rows: NamedSharding | None, options: dict[
     (`resident_formats`)."""
     halves = split_donated(formats)
     admission = UNGRAPHED_OPTIONS if jax.default_backend() == "gpu" else {}
-    return (_compiled(*halves, rows, options or None),
-            _compiled(*halves, rows, {**admission, **options} or None))
+    return (_compiled(*halves, rows, options or None, weights=weights),
+            _compiled(*halves, rows, {**admission, **options} or None, weights=weights))

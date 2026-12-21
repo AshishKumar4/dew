@@ -672,11 +672,15 @@ LOOP_GATHERED = _context(default_value=False, priced=False)
 loop reads it as it traces, so a program traced reading the block where it lies is never run where the plan
 gathers it, nor the other way."""
 
+K_MINOR = (1, 0)
+"""Dense decode's physical weight order when XLA reduces along the contiguous depth."""
+
 EXPERT_WIRE = _context(default_value=False, priced=False)
 """Whether the program traced draws (`dew.nn.moe.inference_exchanges`: a server's step and prefill, a
 sampler's generation), which no training step does: an expert layer's exchange there moves its rows as its
 recipe's codes and scales (`moe.ExpertMLP`, `moe.rows_wire`), keyed on as `GATHERED` is, so a program
-traced moving them so is never run where a step trains, nor the other way."""
+traced moving them so is never run where a step trains, nor the other way.
+A draw over depth-contiguous weights carries their order (`K_MINOR`) instead of True."""
 
 REPLICAS_APART = _context(default_value=(), priced=False)
 """The replica axes of the mesh a step traces on whose replicas sit on hosts apart

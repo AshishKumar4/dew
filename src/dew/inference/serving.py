@@ -111,11 +111,13 @@ from dew.inference.serving_kernel import (
     entry_programs,
     entry_shapes,
     joined,
+    layout_parameters,
     mixed_refusal,
     opened,
     opened_in,
     page_programs,
     page_shapes,
+    parameter_formats,
     prefill_program,
     resident_formats,
     row_state,
@@ -874,11 +876,14 @@ class Server:
 
         offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
         self._tuned_picks = kernel_generation.triton_runs() or tuning_run._on_its_tpu()
+        self._weight_formats = parameter_formats(self.variables, self.slots // self.groups)
+        self.variables = layout_parameters(self.variables, self._weight_formats)
         formats, chosen = resident_formats(
             model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
             state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
-            stopping, grammar, progress, self.sampling.head, pooled=self.pooled)
-        step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options())
+            stopping, grammar, progress, self.sampling.head, pooled=self.pooled, weights=self._weight_formats)
+        step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options(),
+                                                   weights=self._weight_formats)
         self._step = self._dispatch(step_prog)
         self._admitting = self._dispatch(admitting_prog)
         if chosen is not None:
@@ -1029,7 +1034,8 @@ class Server:
         """The decoding and admitting steps that run each row at its own count of a looped model's passes
         (`Dense.counted`), over the state's formats as the server's own steps: made at the first step a row's
         request gives one, and kept, one program of every count."""
-        step, admitting = decode_programs(self._formats, self._admitted, compiler_options())
+        step, admitting = decode_programs(self._formats, self._admitted, compiler_options(),
+                                         weights=self._weight_formats)
         return self._dispatch(step), self._dispatch(admitting)
 
     def _move_programs(self, formats) -> None:
@@ -1250,9 +1256,10 @@ class Server:
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822).
         packed = pack_projections(incoming, self._weight_groups)
-        self.variables = reloaded(packed, self.variables, borrowed=borrowed)
+        incoming = reloaded(packed, self.variables, borrowed=borrowed)
         if self.prefill_mesh is not None:
-            self._prefill_variables = _on_mesh(self.variables, self.prefill_mesh)
+            self._prefill_variables = _on_mesh(incoming, self.prefill_mesh)
+        self.variables = layout_parameters(incoming, self._weight_formats)
         if progress is not None:
             self.progress = progress
         self.rows.reloaded()

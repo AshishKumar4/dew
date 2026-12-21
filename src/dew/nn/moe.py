@@ -1273,13 +1273,13 @@ def _recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
 
 
 @contextlib.contextmanager
-def inference_exchanges() -> Iterator[None]:
+def inference_exchanges(*, k_minor: bool = False) -> Iterator[None]:
     """Trace the calls inside as draws (`_cache.EXPERT_WIRE`): a server's step and prefill, a sampler's
     generation, the boundaries that own them, each of which takes no derivative. An expert layer's exchange
     moves its rows there as its recipe's codes and scales (`ExpertMLP`, `rows_wire`); anywhere else, a
     training step writing a cache among them, as they are, whose weight gradient the recipe reads (row
     17329's EP review: a cache's write permission named no draw)."""
-    with _cache.EXPERT_WIRE(new_value=True):
+    with _cache.EXPERT_WIRE(new_value=_cache.K_MINOR if k_minor else True):
         yield
 
 

@@ -1372,7 +1372,14 @@ class DecoderBlock(nn.Module):
         if (self.cross_pass is not None or self.depth_sites) and len(self._mixer_sites()) > 1:
             held = self.self_attn.variables.get('params', {})
             mixer = tuple(group for group in mixer if group.packed in held)
-        return (*mixer, *declared_groups(*([self.mlp] if self.feedforward is not None else [])))
+        other = []
+        if self.feedforward is not None:
+            other.append(self.mlp)
+        if self.hyper_connections is not None and self.hyper_connections.gated:
+            other.extend((self.attn_gated, self.ffn_gated))
+        if self.engram is not None:
+            other.append(self.engram_layer)
+        return (*mixer, *declared_groups(*other))
 
     @nn.nowrap
     def cache_spec(self, rows: int) -> CacheSpec:
