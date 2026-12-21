@@ -444,7 +444,7 @@ def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_key
     )
     assert key_impact["3.12"]["kept"] == 1
     assert any(
-        e["python"] == "3.12" and e["split"].startswith(ci.session.KEPT_AT)
+        e["python"] == "3.12" and ci.session.KEPT_AT in e["tests"]
         for e in planned
     )
     out_after = tmp_path / ".verdict/post-cutover.json"
