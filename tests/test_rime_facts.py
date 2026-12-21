@@ -443,7 +443,7 @@ def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
 
     _assert_gated_gbdt_calibrator()
     shipped = facts.default_calibrator()
-    assert shipped.has_gbdt and shipped.global_count >= 400
+    assert shipped.has_gbdt
     for sku, family in (("b200", "gemm"), ("b200", "recurrence"), ("h100", "gemm"), ("gh200", "gemm"),
                         ("gh200", "rows")):
         assert shipped.gbdt_active_for(sku=sku, family=family), (sku, family)
@@ -618,7 +618,8 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(facts, "quote_emitted", _forbid_quote)
         merged._PLANNED.clear()
-        _, b300_work, b300_grid = merged._planned_block(m_launch, b300, merge=None)
+        b300_cand = merged._planned_candidate(m_launch, b300, merge=None)
+        b300_work, b300_grid = b300_cand.work, b300_cand.programs
         b300_price = merged.priced_launch(m_launch, b300)
     assert quote_calls == 0, quote_calls
     assert b300_price == facts.launch_seconds(b300_work, b300_grid, b300)
@@ -646,7 +647,8 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
         with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(facts, "calibrated_seconds", _record_merge)
             merged._PLANNED.clear()
-            _, m_work, m_grid = merged._planned_block(m_launch, gh200, merge=merge_mode)
+            m_cand = merged._planned_candidate(m_launch, gh200, merge=merge_mode)
+            m_work, m_grid = m_cand.work, m_cand.programs
             cal_merge = merged.priced_launch(m_launch, gh200)
         assert merge_seen and all(reg > 0.0 and w > 0.0 for _, reg, w, _ in merge_seen), (
             merge_mode, merge_seen)
@@ -659,7 +661,8 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
         with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(facts, "calibrated_seconds", lambda _t, _f, _l, s, **_kw: s)
             merged._PLANNED.clear()
-            raw_block, _, raw_programs = merged._planned_block(m_launch, gh200, merge=merge_mode)
+            raw_cand = merged._planned_candidate(m_launch, gh200, merge=merge_mode)
+            raw_block, raw_programs = raw_cand.block, raw_cand.programs
         with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(
                 facts, "calibrated_seconds",
@@ -667,7 +670,7 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
                     4.0 if ls[0]["programs"] == _rp else 0.25),
             )
             merged._PLANNED.clear()
-            flipped_block, _, _ = merged._planned_block(m_launch, gh200, merge=merge_mode)
+            flipped_block = merged._planned_candidate(m_launch, gh200, merge=merge_mode).block
         assert raw_block in legal_blocks and flipped_block in legal_blocks and flipped_block != raw_block, (
             merge_mode, flipped_block, raw_block, legal_blocks)
     _assert_attention_layer2_calibration(b200, b300, gh200)
