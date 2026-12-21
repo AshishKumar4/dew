@@ -1375,6 +1375,15 @@ class Plan:
                 "rejections": self.rejections, "cache": list(self.cache), "volatile": self.volatile,
                 "members": json_value(self.members, "members"), "exact": self.manifest.exact}
 
+    def with_balance_dealing(self, dealing: str) -> Plan:
+        """This plan recording `dealing` under `rules['balance']` when it balances rows (row 19267)."""
+        from dew.data.pipeline import WorkBalance
+
+        current = self.rules.get("balance")
+        if current not in (WorkBalance.DEALING, WorkBalance.LEGACY_DEALING) or current == dealing:
+            return self
+        return dataclasses.replace(self, rules={**self.rules, "balance": dealing})
+
     def identity(self) -> str:
         """What every process of a pool reads, which the pool agrees before any
         reads: the order, as a reader can follow it, then the rest of the plan

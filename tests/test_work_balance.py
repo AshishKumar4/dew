@@ -1,5 +1,6 @@
 """A packed read's rows dealt among a step's row shards by their attention work (`dew.data.WorkBalance`)."""
 
+import base64
 import collections
 import contextlib
 import dataclasses
@@ -333,10 +334,37 @@ def test_a_balanced_global_order_holds_each_steps_rows_at_any_count_of_readers()
         assert [sorted(left + right) for left, right in zip(first, second, strict=True)] == whole, shards
 
 
+def _legacy_cursor(raw_bytes: bytes) -> bytes:
+    """Rewrite `rules.balance` from `WorkBalance.DEALING` to `WorkBalance.LEGACY_DEALING` across a
+    cursor's plans (including an encoded `StepPhases` child position)."""
+    from dew import _position
+
+    def rewrite(value):
+        if isinstance(value, dict):
+            if _position.STEP_PHASES in value and isinstance(value[_position.STEP_PHASES], dict):
+                phased = dict(value[_position.STEP_PHASES])
+                pos = phased.get("position")
+                if isinstance(pos, str) and phased.get("encoded"):
+                    phased["position"] = base64.b64encode(_legacy_cursor(base64.b64decode(pos))).decode()
+                return {**value, _position.STEP_PHASES: phased}
+            rules = value.get("rules")
+            if isinstance(rules, dict) and rules.get("balance") == WorkBalance.DEALING:
+                value = {**value, "rules": {**rules, "balance": WorkBalance.LEGACY_DEALING}}
+            return {name: rewrite(held) for name, held in value.items()}
+        if isinstance(value, list):
+            return [rewrite(held) for held in value]
+        return value
+
+    return json.dumps(rewrite(json.loads(raw_bytes))).encode()
+
+
 def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
     """Two phases of one corpus read in one global order and batched with a balance, the first ending inside
     a balance window: the second continues the corpus past the rows the first trained as the balance dealt
-    them (`compile._drawn_order`), so no row trains twice."""
+    them (`compile._drawn_order`), so no row trains twice — both for fresh contiguous dealing and for
+    indexed `Phases` resumed mid-window from a legacy `row-shard-strata` checkpoint before the boundary
+    (row 19267)."""
+    from dew import _position
     from dew.data.pipeline import Phases
 
     phased = [Pipeline(Memory(rows(64)), name="docs").repeat() for _ in range(2)]
@@ -346,6 +374,44 @@ def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
         trained = [index for batch in itertools.islice(stream, 8)
                    for index in np.asarray(batch["index"]).tolist()]
     assert len(trained) == len(set(trained)) == 32, trained
+
+    # Indexed phased run resumed mid-window from a legacy checkpoint before a corpus-sharing boundary:
+    # phase 0 must keep replaying legacy dealing after `PhasedStream.set_state`, and phase 1's `_drawn_order`
+    # must exclude phase 0's legacy draws rather than contiguous draws so all 32 trained rows stay unique.
+    indexed = compile(Pipeline(Phases(tuple(phased), (3, None))).batch(4, balance=WorkBalance(steps=2)),
+                      read="indexed", seed=0, loading=READ)
+    with contextlib.closing(indexed.train(DataPartition())) as fresh:
+        fresh_p0 = [np.asarray(b["index"]).tolist() for b in itertools.islice(fresh, 3)]
+    with contextlib.closing(indexed.train(DataPartition())) as leg:
+        leg.set_state(_legacy_cursor(leg.get_state()))
+        first_batch = [np.asarray(next(leg)["index"]).tolist()]
+        mid_p0 = leg.get_state()
+        leg_rest = [np.asarray(b["index"]).tolist() for b in itertools.islice(leg, 7)]
+    leg_all = first_batch + leg_rest
+    assert leg_all[:3] != fresh_p0
+    leg_flat = [idx for step in leg_all for idx in step]
+    assert len(leg_flat) == len(set(leg_flat)) == 32, leg_flat
+
+    with contextlib.closing(indexed.train(DataPartition())) as resumed:
+        resumed.set_state(mid_p0)
+        got_before_p1 = [np.asarray(b["index"]).tolist() for b in itertools.islice(resumed, 3)]
+        mid_p1 = resumed.get_state()
+        got_after_p1 = [np.asarray(b["index"]).tolist() for b in itertools.islice(resumed, 4)]
+    assert got_before_p1 + got_after_p1 == leg_rest
+    mid_p1_plans = json.loads(mid_p1)[_position.ENVELOPE]["plan"]["phases"]
+    assert mid_p1_plans[0]["rules"]["balance"] == WorkBalance.LEGACY_DEALING
+    assert mid_p1_plans[1]["rules"]["balance"] == WorkBalance.DEALING
+
+    # Chained resume from mid-phase 1 across a different share count reproduces phase 1's exact steps.
+    with (contextlib.closing(indexed.train(DataPartition(index=0, count=2))) as r0,
+          contextlib.closing(indexed.train(DataPartition(index=1, count=2))) as r1):
+        r0.set_state(mid_p1)
+        r1.set_state(mid_p1)
+        got_split = [
+            sorted(np.asarray(b0["index"]).tolist() + np.asarray(b1["index"]).tolist())
+            for b0, b1 in zip(itertools.islice(r0, 4), itertools.islice(r1, 4), strict=True)
+        ]
+        assert got_split == [sorted(step) for step in leg_rest[3:]]
 
 
 def kept(row: dict) -> bool:
@@ -412,29 +478,20 @@ def test_a_position_saved_under_another_dealing_is_refused_naming_the_balance_ru
     assert "rules.balance" in refused.value.differs, refused.value.differs
 
     # Row 19267: saved `"row-shard-strata"` checkpoints are admitted and replayed in their original
-    # dealing order across per-share and global reads (including changed share/shard counts), preserving
-    # `"row-shard-strata"` in subsequent saved cursors while new runs use `"contiguous-shard-strata"`.
-    from dew.data.balance import using_dealing
+    # dealing order across per-share, global, and streamed phased reads (including changed share/shard
+    # counts and completed legacy phases), preserving each phase's actual dealing rule across chained saves.
+    from dew.data.balance import balanced_order
 
-    def _legacy_state(raw_bytes: bytes) -> bytes:
-        def rewrite(value):
-            if isinstance(value, dict):
-                rules = value.get("rules")
-                if isinstance(rules, dict) and rules.get("balance") == WorkBalance.DEALING:
-                    value = {**value, "rules": {**rules, "balance": WorkBalance.LEGACY_DEALING}}
-                return {name: rewrite(held) for name, held in value.items()}
-            if isinstance(value, list):
-                return [rewrite(held) for held in value]
-            return value
-
-        return json.dumps(rewrite(json.loads(raw_bytes))).encode()
-
-    # 1. Per-share streamed read: save under `LEGACY_DEALING`, resume on default `WorkBalance()`, verify
-    # exact next batches and preserved `LEGACY_DEALING` rule across chained saves.
-    with using_dealing(WorkBalance.LEGACY_DEALING), contextlib.closing(data.train(DataPartition())) as leg:
-        assert len(list(itertools.islice(leg, 2))) == 2
-        leg_saved = _legacy_state(leg.get_state())
+    # 1. Per-share streamed read: bootstrap authentic legacy reader at step 0, verify its window matches
+    # explicit legacy `balanced_order`, resume mid-window on default `WorkBalance()`, and check chained saves.
+    with contextlib.closing(data.train(DataPartition())) as leg:
+        leg.set_state(_legacy_cursor(leg.get_state()))
+        leg_head = [np.asarray(b["index"]).tolist() for b in itertools.islice(leg, 2)]
+        leg_saved = leg.get_state()
         expected_tail = [np.asarray(b["index"]).tolist() for b in itertools.islice(leg, 4)]
+    expected_w0 = balanced_order([(i % 8 + 1) ** 2 for i in range(12)], 4, WorkBalance(steps=3), 0,
+                                 dealing=WorkBalance.LEGACY_DEALING)
+    assert leg_head[0] + leg_head[1] + expected_tail[0] == expected_w0
     with contextlib.closing(data.train(DataPartition())) as resumed:
         resumed.set_state(leg_saved)
         got_first = [np.asarray(b["index"]).tolist() for b in itertools.islice(resumed, 2)]
@@ -449,12 +506,11 @@ def test_a_position_saved_under_another_dealing_is_refused_naming_the_balance_ru
     # 2. Global indexed read: save under `LEGACY_DEALING` on 1 share x 2 row shards, resume on 2 shares x 1
     # row shard; every resumed step matches the exact legacy step row set and preserves `LEGACY_DEALING`.
     gdata = compile(Memory(rows(48)).batch(8, balance=WorkBalance(steps=3)), read="indexed", loading=READ)
-    with using_dealing(WorkBalance.LEGACY_DEALING), contextlib.closing(
-            gdata.train(DataPartition(row_multiple=2))) as gleg:
+    with contextlib.closing(gdata.train(DataPartition(row_multiple=2))) as gleg:
+        gleg.set_state(_legacy_cursor(gleg.get_state()))
         assert len(list(itertools.islice(gleg, 2))) == 2
-        gleg_saved = _legacy_state(gleg.get_state())
+        gleg_saved = gleg.get_state()
         expected_steps = [sorted(int(x) for x in np.asarray(b["index"])) for b in itertools.islice(gleg, 3)]
-    # Fresh contiguous dealing differs from legacy strided dealing on the same window.
     with contextlib.closing(gdata.train(DataPartition(row_multiple=2))) as fresh:
         assert len(list(itertools.islice(fresh, 2))) == 2
         fresh_steps = [sorted(int(x) for x in np.asarray(b["index"])) for b in itertools.islice(fresh, 3)]
@@ -470,11 +526,76 @@ def test_a_position_saved_under_another_dealing_is_refused_naming_the_balance_ru
         assert resumed_steps == expected_steps
         assert WorkBalance.LEGACY_DEALING in r0.get_state().decode()
 
-    # Unknown balance dealing values remain refused under `"rules.balance"`.
+    # 3. Streamed phased read (`StepPhases`): resuming with a completed legacy-balanced phase admits the
+    # historical completed-phase identity and preserves which dealing rule each phase actually ran.
+    _check_streamed_phased_legacy_dealing()
     unknown_bytes = leg_saved.replace(WorkBalance.LEGACY_DEALING.encode(), b"unknown-dealing")
     with contextlib.closing(data.train(DataPartition())) as resumed, pytest.raises(PlanChanged) as refused2:
         resumed.set_state(unknown_bytes)
     assert "rules.balance" in refused2.value.differs, refused2.value.differs
+
+
+def _check_streamed_phased_legacy_dealing() -> None:
+    """Verify `StepPhases` admits completed legacy-balanced phases and preserves each phase's dealing rule."""
+    from dew import _position
+    from dew.data.pipeline import Phases
+    from dew.data.plan import PlanChanged
+
+    p0 = Pipeline(Memory(rows(40)), name="p0").repeat()
+    p1 = Pipeline(Memory(rows(48)), name="p1").repeat()
+    sdata = compile(Pipeline(Phases((p0, p1), (3, None))).batch(4, balance=WorkBalance(steps=2)),
+                    read="streamed", seed=0, loading=READ)
+    with contextlib.closing(sdata.train(DataPartition())) as sfresh:
+        assert len(list(itertools.islice(sfresh, 4))) == 4
+        fresh_ids = json.loads(sfresh.get_state())[_position.STEP_PHASES]["identities"]
+    with contextlib.closing(sdata.train(DataPartition())) as sleg:
+        sleg.set_state(_legacy_cursor(sleg.get_state()))
+        assert len(list(itertools.islice(sleg, 4))) == 4
+        after_p0 = sleg.get_state()
+        p1_expected = [np.asarray(b["index"]).tolist() for b in itertools.islice(sleg, 3)]
+    after_p0_ids = json.loads(after_p0)[_position.STEP_PHASES]["identities"]
+    assert after_p0_ids[0] != fresh_ids[0] and after_p0_ids[1] == fresh_ids[1]
+    with contextlib.closing(sdata.train(DataPartition())) as sres:
+        sres.set_state(after_p0)
+        got_s1 = [np.asarray(next(sres)["index"]).tolist()]
+        chained_phased = sres.get_state()
+        got_srest = [np.asarray(b["index"]).tolist() for b in itertools.islice(sres, 2)]
+    assert got_s1 + got_srest == p1_expected
+    assert json.loads(chained_phased)[_position.STEP_PHASES]["identities"] == after_p0_ids
+    with contextlib.closing(sdata.train(DataPartition())) as sres2:
+        sres2.set_state(chained_phased)
+        assert [np.asarray(b["index"]).tolist() for b in itertools.islice(sres2, 2)] == p1_expected[1:]
+
+    # Also cover completed legacy phase 0 + active legacy phase 1, preserving both legacy identities.
+    with contextlib.closing(sdata.phases[1].train(DataPartition())) as p1_leg:
+        p1_leg.set_state(_legacy_cursor(p1_leg.get_state()))
+        assert len(list(itertools.islice(p1_leg, 1))) == 1
+        p1_own_leg = p1_leg.get_state()
+        p1_leg_tail = [np.asarray(b["index"]).tolist() for b in itertools.islice(p1_leg, 3)]
+    both_leg_env = json.loads(after_p0)
+    both_leg_env[_position.STEP_PHASES]["position"] = base64.b64encode(p1_own_leg).decode()
+    with contextlib.closing(sdata.train(DataPartition())) as sboth:
+        sboth.set_state(json.dumps(both_leg_env).encode())
+        got_both = [np.asarray(b["index"]).tolist() for b in itertools.islice(sboth, 3)]
+        both_ids = json.loads(sboth.get_state())[_position.STEP_PHASES]["identities"]
+    assert got_both == p1_leg_tail and p1_leg_tail != p1_expected
+    assert both_ids[0] == after_p0_ids[0] and both_ids[1] != fresh_ids[1]
+
+    tampered_env = json.loads(after_p0)
+    tampered_env[_position.STEP_PHASES]["identities"][0] = "tampered-phase-identity"
+    with contextlib.closing(sdata.train(DataPartition())) as sbad, pytest.raises(PlanChanged) as ref_p:
+        sbad.set_state(json.dumps(tampered_env).encode())
+    assert "phases" in ref_p.value.differs, ref_p.value.differs
+
+    # Earlier plan version (`PLAN_VERSIONS[-2]`) mismatched completed phase must raise `PlanChanged`, not
+    # `TypeError` when `Plan.under` invokes the zero-argument `rebuilt` callback on the legacy candidate.
+    from dew.data.plan import PLAN_VERSIONS
+
+    old_bytes = _position.replanned(
+        json.dumps(tampered_env).encode(), lambda plan: {**plan, "version": PLAN_VERSIONS[-2]})
+    with contextlib.closing(sdata.train(DataPartition())) as sold, pytest.raises(PlanChanged) as ref_old:
+        sold.set_state(old_bytes)
+    assert "phases" in ref_old.value.differs, ref_old.value.differs
 
 
 LEGACY_SPLIT = json.loads((Path(__file__).parent / "fixtures" / "work_balance_legacy_split.json").read_text())

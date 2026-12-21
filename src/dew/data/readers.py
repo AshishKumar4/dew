@@ -9,6 +9,7 @@ import os
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import MappingProxyType
+from typing import Protocol
 
 import grain.python as pygrain
 import numpy as np
@@ -80,6 +81,12 @@ class _Host(_CheckpointableMapping):
         except BaseException:
             self._source = source
             raise
+
+    def seek(self, records: int) -> None:
+        if self._global is None:
+            raise TypeError("host-stage parent has no global seek")
+        self._source = self._global
+        self._global.seek(records)
 
     @property
     def records(self) -> int:
@@ -209,6 +216,10 @@ class _PublishedCounts:
 
 
 
+class _OpenShare(Protocol):
+    def __call__(self, *, balance_dealing: str = ...) -> Lowered: ...
+
+
 class _PerShare(Forwarding, Iterator[Batch]):
     """Lazy Grain reader with owner-published positions and counters."""
 
@@ -233,7 +244,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
 
     def __init__(
         self,
-        open_reader: Callable[[], Lowered],
+        open_reader: _OpenShare,
         plan: Plan,
         resume: DataResume,
         *,
@@ -241,7 +252,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
         endless: bool = True,
         replicated: bool = False,
     ):
-        self._open, self._plan = open_reader, plan
+        self._open, self._base_plan, self._plan = open_reader, plan, plan
         self._resume: DataResume = resume
         self._stop_seconds = stop_seconds
         self._endless = endless
@@ -251,14 +262,12 @@ class _PerShare(Forwarding, Iterator[Batch]):
         self._started = False
         self._saved: Mapping[str, object] | None = None
         self._state: Mapping[str, object] | None = None
-        self._balance_dealing: str | None = None
         self._statistics = _PublishedCounts()
-        # Its plan's record, which no read moves, held as a shared mapping (`SharedMapping`), its parts each
-        # written once; its positions' text, each member's written once while its positions hold it
-        # (`PositionText`).
+        # Its resolved plan's record, written once per resolved plan, and its positions' text, each member's
+        # written once while its positions hold it (`PositionText`).
         self._plan_record = SharedMapping.of(plan.record())
-        # The record its positions name: its plan's, naming the rules the read it reads took as its lowering
-        # made it (`dew.data.plan.lowered`), which a restore compares before it restores the read.
+        # The record its positions name: its resolved plan's, naming the rules the read it reads took as its
+        # lowering made it (`dew.data.plan.lowered`), which a restore compares before it restores the read.
         self._named_record: Mapping[str, object] = self._plan_record
         self._position_text = PositionText()
 
@@ -284,13 +293,10 @@ class _PerShare(Forwarding, Iterator[Batch]):
         before the first read (a resume's fresh state, `dew.training._fit.resumed_on`) starts none, so a
         replacement whose saved plan `set_state` refuses never started its prefetch (data.md §10)."""
         if self._read is None:
-            from dew.data.balance import using_dealing
+            from dew.data.balance import resolved_dealing
 
-            with using_dealing(self._balance_dealing):
-                made = self._open()
-            noted = ({**made.rules, "balance": self._balance_dealing}
-                     if self._balance_dealing is not None else made.rules)
-            self._name(noted)
+            made = self._open(balance_dealing=resolved_dealing(self._plan.rules))
+            self._name(made.rules)
             self._read = iter(made.read)
             self._started = False
             if self._saved is not None:
@@ -345,21 +351,23 @@ class _PerShare(Forwarding, Iterator[Batch]):
                 "chain that saved it (without .elastic())" if self._replicated else
                 "the saved position is an elastic read's, and this read is per share; resume it with "
                 ".elastic() on the chain")
-        self._plan.check(written, resume=self._resume)
+        self._base_plan.check(written, resume=self._resume)
         rules = record(written.get("rules", {}), "saved data plan rules")
-        from dew.data.balance import legacy_dealing, noted_rules, open_with_dealing
+        from dew.data.balance import resolved_dealing
 
-        dealing = legacy_dealing(rules)
-        made = open_with_dealing(self._open, dealing)
+        dealing = resolved_dealing(rules)
+        resolved_plan = self._base_plan.with_balance_dealing(dealing)
+        made = self._open(balance_dealing=dealing)
         # The rules its read takes as it is made, compared before the read restores anything; refused, the
         # reader reads on as it stood.
         lowered_alike(written, made.rules)
         read = self._grain_restores(made.read, saved, json_value(rules.get("grain"), "saved grain rule"))
-        # Every check passed: the read, the rules its positions name and its position taken together.
+        # Every check passed: the read, the resolved plan its positions name and its position taken together.
         self.close()
         self._statistics.publish(None)
-        self._balance_dealing = dealing
-        self._name(noted_rules(made.rules, dealing))
+        self._plan = resolved_plan
+        self._plan_record = SharedMapping.of(resolved_plan.record())
+        self._name(made.rules)
         self._read, self._started, self._saved = read, False, saved
 
     def _grain_restores(self, made: pygrain.IterDataset[Batch] | pygrain.DatasetIterator[Batch],
