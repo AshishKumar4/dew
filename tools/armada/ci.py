@@ -183,7 +183,6 @@ fold = _loaded(HERE / "fold.py")
 narrowing = _loaded(HERE / "narrowing.py")
 command_line = _loaded(HERE / "arguments.py")
 row, parsed_row, row_place, key_parts = rows.row, rows.parsed_row, rows.row_place, rows.key_parts
-grouped_rows = rows.grouped_rows
 # How a plan hands a task the rows it kept (run_keys.py's `kept_token`, `kept_tasks`, `kept_of`).
 kept_token, kept_tasks, kept_of = run_keys.kept_token, run_keys.kept_tasks, run_keys.kept_of
 # The test cache's records (records.py), by the names this file and its tests read them.
@@ -437,10 +436,10 @@ def _sibling(name: str):
 
 # The definitions this file's code shares, by concern, each in a module of its own.
 packing = _sibling("packing")
-(recorded_plan, recorded_tests, cut_histories, measured_weights, measured_cut, estimated, APART, packed,
+(recorded_plan, recorded_tests, cut_histories, measured_weights, estimated, APART, packed,
  PLACED, PLACED_FILES, policy, same_shared, at_commit, borrowed) = (
     packing.recorded_plan, packing.recorded_tests, packing.cut_histories, packing.measured_weights,
-    packing.measured_cut, packing.estimated, packing.APART, packing.packed, packing.PLACED,
+    packing.estimated, packing.APART, packing.packed, packing.PLACED,
     packing.PLACED_FILES, packing.policy, packing.same_shared, packing.at_commit, packing.borrowed)
 planning = _sibling("planning")
 (CLASSES, pinned_classes, reusable, stopped_sites, green_record, reused_classes, reused, fresh, STOPPED,
