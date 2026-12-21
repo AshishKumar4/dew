@@ -123,31 +123,6 @@ def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, i
     `tiled`, the scales stored in their block-scale tiles (`mosaic_sm100.scales_tiled`'s shape) as the
     products read them. The shared block map (`rows.map_blocks`) walks its blocks of 32 along the source's
     columns or, transposed, its rows."""
-    if live is None and rounded_to is None and x.dtype in DTYPES:
-        lead = x.shape[:-1]
-        depth = x.shape[-1]
-        rows_2d = math.prod(lead)
-        if (not transpose and rows_2d > 0 and depth > 0 and depth % MXFP8.depth == 0
-                and (not tiled or (x.ndim == 2 and rows_2d % 128 == 0 and depth % 128 == 0))):
-            from dew._rime import composites
-
-            accurate = generation.numerics().forms == "accurate"
-            codes, scales = composites.block_quantize(
-                x.reshape(rows_2d, depth), format="mxfp8", transpose=False, tiled_scales=tiled,
-                accurate=accurate)
-            codes = codes.reshape(x.shape)
-            if not tiled:
-                scales = scales.reshape(*lead, depth // MXFP8.depth)
-            return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale)
-        if (transpose and x.ndim == 2 and x.shape[0] > 0 and x.shape[1] > 0
-                and x.shape[0] % MXFP8.depth == 0
-                and (not tiled or (x.shape[1] % 128 == 0 and x.shape[0] % 128 == 0))):
-            from dew._rime import composites
-
-            accurate = generation.numerics().forms == "accurate"
-            codes, scales = composites.block_quantize(
-                x, format="mxfp8", transpose=True, tiled_scales=tiled, accurate=accurate)
-            return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale)
     from dew.nn.kernels.templates import rows
 
     coded = _coded if rounded_to is None else functools.partial(_coded, rounded_to=jnp.dtype(rounded_to))
@@ -192,27 +167,9 @@ def gated_launch(joined: jax.Array, activation, *, out_dtype, interpret: bool, t
     these same E4M3 codes and E8M0 scale bytes, as the blockwise recipe does for a grouped down product.
     With `transpose`, block along tokens for the down weight gradient, keeping whole codec
     groups on the tile's reduction axis in both orientations."""
-    dtype = jnp.dtype(out_dtype)
-    if (codec is None and not transpose and dtype == joined.dtype and joined.dtype in DTYPES
-            and getattr(activation, "__name__", "") == "swiglu"):
-        lead = joined.shape[:-1]
-        rows_2d = math.prod(lead)
-        width = joined.shape[-1] // 2
-        if (rows_2d > 0 and width > 0 and width % MXFP8.depth == 0
-                and (not tiled or (joined.ndim == 2 and rows_2d % 128 == 0 and width % 128 == 0))):
-            from dew._rime import composites
-
-            accurate = generation.numerics().forms == "accurate"
-            codes, scales, *hidden = composites.block_quantize(
-                joined.reshape(rows_2d, joined.shape[-1]), format="mxfp8", transpose=False,
-                tiled_scales=tiled, fused_gated_swiglu=True, keep_activation=kept, accurate=accurate)
-            codes = codes.reshape(*lead, width)
-            if not tiled:
-                scales = scales.reshape(*lead, width // MXFP8.depth)
-            hidden_out = [h.reshape(*lead, width) for h in hidden]
-            return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale), *hidden_out
     from dew.nn.kernels.templates import rows
 
+    dtype = jnp.dtype(out_dtype)
     encode = _coded if codec is None else codec
     if transpose and tile is None:
         height, width = rows.block_shape(MXFP8.depth)

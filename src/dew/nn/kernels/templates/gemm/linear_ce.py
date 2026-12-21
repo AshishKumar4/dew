@@ -661,9 +661,6 @@ class LinearCECase:
     on_gpu: bool
     """Whether the call's code is chosen for a GPU (`generation.backend`), read before an interpreted host
     call assumes the interpreted target's."""
-    rime_eligible: bool = False
-    """Whether the call's layout/outputs (`transpose_rhs=True`, `logits=False`, matching 16-bit operands on
-    a supported CUDA target) match `rime.linear_ce` + `rime.linear_ce_merge`."""
 
     @functools.cached_property
     def tile(self) -> Tiles | None:
@@ -671,25 +668,6 @@ class LinearCECase:
 
 
 LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR_CE, (
-    selection.Kernel("rime", (
-        selection.Requirement(
-            "dtype", lambda case: case.dtype_ok,
-            "Rime linear-CE requires matching bfloat16/float16 operand dtypes", generation.INHERENT),
-        selection.Requirement(
-            "sharding", lambda case: case.whole,
-            "automatic mesh axes keep chunked XLA outside per-shard launch", "ledger 1306"),
-        selection.Requirement(
-            "precision", lambda case: case.exact_products,
-            "precision does not match bf16/fp16 exact fp32 accumulation", generation.INHERENT),
-        selection.Requirement(
-            "host", lambda case: case.on_gpu,
-            "a host's: the fused loss runs interpreted there, far behind chunked XLA", generation.INHERENT,
-            kind="measured"),
-        selection.Requirement(
-            "rime_contract", lambda case: case.rime_eligible,
-            "Rime linear-CE requires transposed weights without materialized logits", generation.INHERENT,
-            kind="handoff"),
-    )),
     selection.Kernel("mosaic", (
         selection.Requirement(
             "dtype", lambda case: case.dtype_ok,
@@ -711,53 +689,28 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
     selection.Kernel("xla", (), generic=True),
 ))
 """The LM loss's fused linear cross-entropy selector, its own choice (`linear_ce`, row 12457): naming the
-grouped products' kernel (`grouped_matmul`) leaves the loss on its chunked XLA program; GPU runs default to
-`rime` when `rime_eligible`, `mosaic` when materialized logits or an explicit `linear_ce='mosaic'` pin is
-requested, and `xla` otherwise."""
-
-
-def _rime_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
-                    bias: jax.Array | None, *, round_logits: bool, best: bool) -> tuple[jax.Array, ...]:
-    """Run fused `rime.linear_ce` + `rime.linear_ce_merge` StableHLO composites directly."""
-    from dew._rime import composites
-
-    v = weight.shape[0]
-    targets_i32 = targets.astype(jnp.int32)
-    bias_f32 = None if bias is None else bias.astype(jnp.float32)
-    accurate = generation.numerics().forms == "accurate"
-    ce_out = composites.linear_ce(
-        x, weight, targets_i32, bias=bias_f32, round_logits=round_logits,
-        emit_best=best, accurate=accurate)
-    in_m, in_l, in_t, in_r = ce_out[:4]
-    in_b = ce_out[4] if best else None
-    merged = composites.linear_ce_merge(
-        in_m, in_l, in_t, in_r, targets_i32, vocab_size=v, in_b=in_b,
-        keep_oob_logsumexp=True, accurate=accurate)
-    return merged
+grouped products' kernel (`grouped_matmul`) leaves the loss on its chunked XLA program, and only `linear_ce`
+named `mosaic` forces the fused kernel, whose refusals (precision, launch) are then the run's to see."""
 
 
 def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
                      bias: jax.Array | None = None, *, transpose_rhs: bool = True,
                      precision: jax.lax.PrecisionLike = None, logits: bool = False, best: bool = False
                      ) -> tuple[jax.Array, ...] | None:
-    """Run the fused linear-CE kernel selected by `LINEAR_CE_OP` (`'rime'` via `rime.linear_ce` +
-    `rime.linear_ce_merge`, or `'mosaic'` via `MOSAIC_LINEAR_CE` returning `(loss, peak, mass, rest)` and
-    optional `best`/`logits`), else `None` so `dew.objectives.lm.chunked._forward` runs its portable chunked
-    XLA path untouched (rows 6103, 12136). A bf16 head (`precision` the `BF16_BF16_F32` algorithm) rounds
-    each logit to bf16 before its bias and softmax, as `chunked._tile_logits` does forward and backward."""
+    """Run `MOSAIC_LINEAR_CE` when `LINEAR_CE_OP` selects `'mosaic'` (returning `(loss, peak, mass,
+    rest)`, with `best` its rows' predictions too, with `logits` the logits it stores after them, the launch
+    it plans and certifies the one it runs), else `None` so `dew.objectives.lm.chunked._forward` runs its
+    portable chunked XLA path untouched (rows 6103, 12136). A bf16 head (`precision` the `BF16_BF16_F32`
+    algorithm) rounds each logit to bf16 before its bias and softmax, as `chunked._tile_logits` does forward
+    and backward."""
     with xla_products.committed_context((x, weight, targets)):
         # The call's own platform, read before an interpreted host call assumes the interpreted target's.
         on_gpu = generation.backend() == "gpu"
         with xla_products.interpreted_context(interpret_on_cpu=True):
             interpreting = xla_products.interpreted(interpret_on_cpu=True)
-            kernel = _selected_linear_ce(
-                x, weight, targets, bias, transpose_rhs=transpose_rhs, precision=precision,
-                on_gpu=on_gpu, interpreting=interpreting,
-                whole=launched_whole(x, weight, targets, bias), logits=logits, best=best)
-            if kernel == "rime":
-                return _rime_linear_ce(
-                    x, weight, targets, bias, round_logits=precision is BF16_HEAD, best=best)
-            if kernel != "mosaic":
+            if not _fused(x, weight, targets, bias, transpose_rhs=transpose_rhs, precision=precision,
+                          on_gpu=on_gpu, interpreting=interpreting,
+                          whole=launched_whole(x, weight, targets, bias), logits=logits, best=best):
                 return None
             return MOSAIC_LINEAR_CE(x, weight, targets, bias, transpose_rhs=transpose_rhs,
                                     round_logits=precision is BF16_HEAD, interpret=interpreting,
@@ -768,17 +721,20 @@ BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
 """A bf16 head's algorithm (`chunked.BF16`), whose every logit rounds to bf16."""
 
 
-def _selected_linear_ce(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.PrecisionLike,
-                        on_gpu: bool, interpreting: bool, whole: bool, logits: bool = False,
-                        best: bool = False, published: bool = True) -> str:
-    """Which `LINEAR_CE_OP` kernel (`'rime'`, `'mosaic'`, or `'xla'`) takes the head's loss, read within
-    the operands' committed and interpreted contexts."""
+def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.PrecisionLike, on_gpu: bool,
+           interpreting: bool, whole: bool, logits: bool = False, best: bool = False,
+           published: bool = True) -> bool:
+    """Whether `LINEAR_CE_OP` takes the head's fused loss (`mosaic_linear_ce`), read within the operands'
+    committed and interpreted contexts: `on_gpu` the call's own platform's, `interpreting` its launch's
+    (a host's, named), `whole` whether it reads its operands whole (`launched_whole`); `x` and `weight` as
+    the products read them (arrays or stand-ins); its launch planned storing its logits where `logits`, and
+    forming its rows' predictions where `best`. Its
+    route reported (`published`) by the call that runs the fused loss alone, a question of what the loss
+    would take (`takes_head_gradients`) reporting none."""
     from dew.nn.kernels import gemm
 
     dtype_ok = supports_dtype(x.dtype) and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype)
     exact = exact_products(precision, x.dtype) if dtype_ok else False
-    rime_ok = (not logits and transpose_rhs and dtype_ok and x.shape[0] > 0
-               and weight.shape[0] > 0 and x.shape[1] > 0)
 
     def plan() -> Tiles | None:
         if interpreting:
@@ -791,18 +747,8 @@ def _selected_linear_ce(x, weight, targets, bias, *, transpose_rhs: bool, precis
             *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=precision is BF16_HEAD,
             interpret=False, logits=logits, best=best))
 
-    route = selection.decided(LINEAR_CE_OP, LinearCECase(whole, exact, dtype_ok, plan, on_gpu, rime_ok))
-    return (generation.published(route) if published else route).kernel
-
-
-def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.PrecisionLike, on_gpu: bool,
-           interpreting: bool, whole: bool, logits: bool = False, best: bool = False,
-           published: bool = True) -> bool:
-    """Whether `LINEAR_CE_OP` takes a fused loss (`'rime'` or `'mosaic'`)."""
-    return _selected_linear_ce(
-        x, weight, targets, bias, transpose_rhs=transpose_rhs, precision=precision, on_gpu=on_gpu,
-        interpreting=interpreting, whole=whole, logits=logits, best=best,
-        published=published) in ("rime", "mosaic")
+    route = selection.decided(LINEAR_CE_OP, LinearCECase(whole, exact, dtype_ok, plan, on_gpu))
+    return (generation.published(route) if published else route).kernel == "mosaic"
 
 
 def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array, *, dtype,
