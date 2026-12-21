@@ -321,10 +321,12 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
 def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_they_lie():
     """A one-row server lays its dense kernels and expert banks depth-contiguous (`parameter_formats`), and
     its mixed step multiplies a prompt's rows by the same weights. Each product reads its matrix as it lies:
-    the decode row reduces along the contiguous depth (XLA), a prompt's rows take the launches a row-major
-    weight's would, and no kernel or bank is transposed for either (sm103, compile-only)."""
+    the decode row reduces a laid kernel along the contiguous depth (XLA) while a row-major kernel beside it
+    keeps its vector, a prompt's rows take the launches a row-major weight's would, and no kernel or bank
+    is transposed for either (sm103, compile-only)."""
     import re
 
+    from flax import linen as nn
     from jax.experimental.layout import Format, Layout
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
@@ -338,8 +340,13 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
     on_gpu = NamedSharding(mesh, PartitionSpec())
     width, hidden, experts, slots = 1024, 256, 16, 4
     names = ("gate_proj", "up_proj", "down_proj")
-    dense = Dense(width, use_bias=False, dtype=jnp.bfloat16)
     mixture = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16)
+
+    class Projected(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            laid = Dense(width, use_bias=False, dtype=jnp.bfloat16, name="laid_proj")(x)
+            return Dense(width, use_bias=False, dtype=jnp.bfloat16, name="row_proj")(laid)
 
     def spec(shape, dtype=jnp.bfloat16):
         return jax.ShapeDtypeStruct(shape, dtype, sharding=on_gpu)
@@ -348,16 +355,18 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
     banks = (spec((experts, width, hidden)), spec((experts, width, hidden)), spec((experts, hidden, width)))
     weights = {f"bf16[{','.join(map(str, leaf.shape))}]" for leaf in (kernel, *banks)}
 
-    def step(x, kernel, banks, routing, ids):
-        y = dense.apply({"params": {"kernel": kernel}}, x)
+    def step(x, kernel, row, banks, routing, ids):
+        y = Projected().apply({"params": {"laid_proj": {"kernel": kernel}, "row_proj": {"kernel": row}}}, x)
         held = {name: {"kernel": bank} for name, bank in zip(names, banks, strict=True)}
         return mixture.apply({"params": held}, y, routing, ids)
 
     def compiled(rows: int, laid: bool):
-        placed = ((Format(Layout((1, 0)), on_gpu), tuple(Format(Layout((0, 2, 1)), on_gpu) for _ in banks))
-                  if laid else (on_gpu, (on_gpu,) * len(banks)))
-        contiguous = frozenset({("params", "kernel"), *(("params", name, "kernel") for name in names)})
-        arguments = (spec((rows, width)), kernel, banks, spec((rows, slots), jnp.float32),
+        placed = ((Format(Layout((1, 0)), on_gpu), on_gpu,
+                   tuple(Format(Layout((0, 2, 1)), on_gpu) for _ in banks))
+                  if laid else (on_gpu, on_gpu, (on_gpu,) * len(banks)))
+        contiguous = frozenset({("params", "laid_proj", "kernel"),
+                                *(("params", name, "kernel") for name in names)})
+        arguments = (spec((rows, width)), kernel, kernel, banks, spec((rows, slots), jnp.float32),
                      spec((rows, slots), jnp.int32))
         with (compiling_for("sm103", mesh), moe.inference_exchanges(),
               _cache.DEPTH_CONTIGUOUS(new_value=contiguous if laid else frozenset()),
@@ -374,10 +383,47 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
         return written, chosen
 
     decoded, decoded_routes = compiled(1, laid=True)
-    assert not decoded and ("grouped_matmul", "xla") in decoded_routes
+    assert not decoded and {("grouped_matmul", "xla"), ("grouped_matmul", "vector")} <= set(decoded_routes)
     prompt, prompt_routes = compiled(256, laid=True)
     assert not prompt, prompt
     assert prompt_routes == compiled(256, laid=False)[1]
+
+
+def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
+    """A one-row server's storage order never overrides a named route: where a product of several
+    projections at once is named (a fused MLP, side-by-side projections, joined gates), the server keeps
+    their kernels as that product reads them, and a named fused MLP's prompt rows run fused; unnamed, the
+    same kernels lie depth-contiguous (`parameter_formats`; sm103, compile-only)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew import _cache
+    from dew.inference import serving_kernel
+    from dew.nn import moe
+    from dew.nn.kernels import generation
+    from dew.nn.mlp import GatedMLP
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    width, hidden = 1024, 2048
+    mlp = GatedMLP(hidden_features=hidden, out_features=width, activation="swiglu", dtype=jnp.bfloat16)
+    shapes = {"gate_proj": (width, hidden), "up_proj": (width, hidden), "down_proj": (hidden, width)}
+    params = {"params": {name: {"kernel": jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=on_gpu)}
+                         for name, shape in shapes.items()}}
+
+    def served(**chosen):
+        with compiling_for("sm103", mesh), generation.chosen(**chosen):
+            contiguous = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 1))
+            with (moe.inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous),
+                  generation.routes() as routes):
+                jax.jit(mlp.apply).lower(params, jax.ShapeDtypeStruct((256, width), jnp.bfloat16,
+                                                                      sharding=on_gpu))
+        return contiguous, {route.kernel for route in routes if route.choice is generation.Choice.GATED_MLP}
+
+    assert served()[0] == {("params", name, "kernel") for name in shapes}
+    for choice in ("gate_up", "qkv", "delta_gates"):
+        assert not served(**{choice: "joined"})[0], choice
+    assert served(gated_mlp="fused") == (frozenset(), {"fused"})
 
 
 def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:

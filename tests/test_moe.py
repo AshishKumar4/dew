@@ -383,9 +383,8 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
 def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pins():
     """A draw's rows through a dense matrix: a decode row's vector, a prompt's rows the template's tile,
     a pin taken as named. A matrix laid depth-contiguous (`trans_rhs`, a one-row server's) reduces a decode
-    row along that depth where it lies (XLA), as does any decode row of a program whose weights lie so (a
-    fusion pass's replay names them unpresented), while a prompt's rows keep the template's tile, and a
-    named vector reads a laid matrix where it lies."""
+    row along that depth where it lies (XLA), while another matrix of the same program keeps its vector, a
+    prompt's rows keep the template's tile, and a named vector reads a laid matrix where it lies."""
     from dew import _cache
     from dew.nn.kernels import gemm, generation, grouped_matmul, selection, tuning
     from dew.nn.kernels.templates.product import declared
@@ -393,7 +392,7 @@ def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pin
 
     shape, dtype = jax.ShapeDtypeStruct, jnp.bfloat16
     cases = ((1, False, (), 'vector'), (16, False, (), 'vector'), (64, False, (), 'mosaic'),
-             (1, True, (), 'xla'), (64, True, (), 'mosaic'), (1, False, (('params', 'kernel'),), 'xla'))
+             (1, True, (), 'xla'), (64, True, (), 'mosaic'), (1, False, (('params', 'kernel'),), 'vector'))
     for rows, transposed, laid, route in cases:
         held = _cache.DEPTH_CONTIGUOUS(new_value=frozenset(laid))
         with generation.assumed('sm103'), inference_exchanges(), held:

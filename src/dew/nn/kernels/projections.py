@@ -1553,7 +1553,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         # A gathered parameter's gradient is already typed unreduced. Its primal's reduced
         # placement would force a sum before the gather's transpose.
         placed = () if kernel is None or kernel.reduced else (kernel, *(() if bias is None else (None,)))
-        taken = _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, placed, **kwargs)
+        taken = _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, placed,
+                                  laid=plain and depth_contiguous(path), **kwargs)
         return taken(lhs, (rhs,) if bias is None else (rhs, bias))
 
     return product
@@ -1685,7 +1686,8 @@ def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.A
 
 
 def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
-                      placed: tuple[jax.sharding.PartitionSpec | None, ...] = (), **kwargs):
+                      placed: tuple[jax.sharding.PartitionSpec | None, ...] = (), *, laid: bool = False,
+                      **kwargs):
     """A projection's product no launch takes, XLA's own (`xla`, any of its forms: a batched one's, DeepSeek
     V4's grouped `o_a_proj`), of its rows and its parameters, its kernel and its bias where it has one
     (added as `precision.biased` adds it, a span the algebra pass keeps as that one is), through the rule
@@ -1693,11 +1695,18 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
     `Realization.placed`): the input's cotangent returned only with the parameters' gradients formed, one
     barrier for both, each gradient formed where `placed` places its parameter (the kernel where the layout
     places it, `shard_placement`), so the partitioner reduce-scatters it there as a map's gather's
-    transpose does (`on_shards`), never summing it whole on every device first (row 15877)."""
+    transpose does (`on_shards`), never summing it whole on every device first (row 15877). A matrix that
+    lies with its depth contiguous (`laid`, `presented`) is multiplied as its transposed view, so the
+    program names the order it lies in to any pass that replays the product (`fusion.product_form`'s
+    `transpose_rhs`)."""
     def portable(lhs, parameters):
         rhs, *bias = parameters
-        out = xla(lhs, rhs, dimension_numbers, precision=precision,
-                  preferred_element_type=preferred_element_type, **kwargs)
+        numbers = dimension_numbers
+        if laid:
+            (contracted, _), batch = dimension_numbers
+            rhs, numbers = jnp.swapaxes(rhs, 0, 1), ((contracted, (1,)), batch)
+        out = xla(lhs, rhs, numbers, precision=precision, preferred_element_type=preferred_element_type,
+                  **kwargs)
         return marked(Protected(), biased_value)(out, *bias) if bias else out
 
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),

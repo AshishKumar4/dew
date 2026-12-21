@@ -725,12 +725,17 @@ Formats = Slots
 
 def parameter_formats(params: Variables, rows: int) -> Variables | None:
     """Keep depth contiguous for GPU projections serving one row per device.
-    A stacked bank keeps its expert or layer stride. A named matrix kernel
-    keeps the layout it consumes. Each physical format preserves sharding."""
+    A stacked bank keeps its expert or layer stride. A named matrix kernel, or a
+    named product of several projections at once (a fused MLP, a side-by-side
+    gate and up or attention map, joined gates), keeps the layout it consumes.
+    Each physical format preserves sharding."""
+    joint = (generation.Choice.GATED_MLP, generation.Choice.GATE_UP, generation.Choice.QKV,
+             generation.Choice.DELTA_GATES)
     if (rows != 1 or generation.backend() != 'gpu'
             or generation.kernel_named(generation.Choice.GROUPED_MATMUL) not in (None, 'xla')
             or any(generation.kernel_named(choice) == "fused" for choice in
-                   (generation.Choice.GEMM_EPILOGUE, generation.Choice.GEMM_PROLOGUE))):
+                   (generation.Choice.GEMM_EPILOGUE, generation.Choice.GEMM_PROLOGUE))
+            or any(generation.kernel_named(choice) not in (None, 'apart') for choice in joint)):
         return None
 
     from dew.nn.moe import EXPERT_AXES
