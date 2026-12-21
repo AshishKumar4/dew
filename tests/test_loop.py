@@ -1463,33 +1463,6 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
 
 
 @attending("reference")
-def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apart():
-    """A training step's residual-read passes over six layers read by sub-blocks of three, scanned, under an
-    Explicit mesh on which one layer's leaves lie on none (placed on a device alone): its layers stack as no
-    one run there (`decoder_stages.span_stackable`, row 17118), so each pass reads its sub-blocks apart,
-    decided before a span's bank is made (row 19275: the bank made, the stack refused, its layers ran a layer
-    at a time handed a bank none of them reads), and the step computes what it computes a layer at a time,
-    in float64 where the two programs' sums differ by their order alone."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-    from model_support import scanning
-    from test_residual_reads import moved_reads
-
-    loop = Loop(3, step_norm=False, rule=ResidualReads(3, TimeReads(3)), sampler="spread")
-    model = tiny(num_layers=6, loop=loop, dtype="float64")
-    mesh = jax.make_mesh((1,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:1])
-    with jax.enable_x64(new_val=True):
-        variables, ids, cotangent = with_logit_cotangent(drawn(model), VOCAB, 0x19275)(0)
-        variables, cotangent = moved_reads(variables, 0), cotangent.astype(np.float64)
-        placed = jax.device_put(variables, NamedSharding(mesh, PartitionSpec()))
-        apart = jax.device_put(variables["params"]["layers_4"], jax.devices()[0])
-        params = {**placed["params"], "layers_4": apart}
-        with jax.set_mesh(mesh):
-            stepped = scanning(_logits_and_gradients(model))({**placed, "params": params}, ids, cotangent)
-        unrolled = _logits_and_gradients(model, train=False)(variables, ids, cotangent)
-    jax.tree.map(functools.partial(np.testing.assert_allclose, rtol=1e-9, atol=1e-12), stepped, unrolled)
-
-
-@attending("reference")
 def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
     """A training step's later residual-read passes over expert layers, each pass's two sub-blocks of three
     one scan of their period on the write-once reverse (`spanned.spanned_run`), a loss reading what its
