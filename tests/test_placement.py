@@ -975,15 +975,29 @@ def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rn
         got_e = jax.jit(entered_conv1d)(sh_x, sh_k, sh_v, sh_d, sh_h, sh_e)
         # Divisible `slice_sequence` on `P(None, 'sequence', None, reduced={'fsdp'})` stays gather-free.
         plain_seq = jax.device_put(jnp.asarray(x_np), NamedSharding(seq_mesh, P(None, "sequence", None)))
-        red_in = jax.shard_map(
-            lambda x: x, mesh=seq_mesh, in_specs=P(None, "sequence", None),
-            out_specs=P(None, "sequence", None, reduced={"fsdp"}), check_vma=False)(plain_seq)
-        red_sliced = jax.jit(lambda t: slice_sequence(t, 0, 4))(red_in)
-        red_exe = jax.jit(lambda t: slice_sequence(t, 0, 4)).lower(red_in).compile()
+        red_sh = NamedSharding(seq_mesh, P(None, "sequence", None, reduced={"fsdp"}))
+
+        def _slice_reduced_in_jit(t):
+            red = jax.sharding.reshard(t, red_sh)
+            sliced = slice_sequence(red, 0, 4)
+            assert jax.typeof(sliced).sharding.spec == red_sh.spec
+            return jax.sharding.reshard(sliced, NamedSharding(seq_mesh, P(None, "sequence", None)))
+
+        red_sliced = jax.jit(_slice_reduced_in_jit)(plain_seq)
+        red_exe = jax.jit(_slice_reduced_in_jit).lower(plain_seq).compile()
+    exp_seq_mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()[:4]).reshape(2, 2), ("fsdp", "sequence"),
+        axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit))
+    with jax.set_mesh(exp_seq_mesh):
+        exp_red = jax.device_put(
+            jnp.asarray(x_np), NamedSharding(exp_seq_mesh, P(None, "sequence", None, reduced={"fsdp"})))
+        exp_sliced = jax.jit(lambda t: slice_sequence(t, 0, 4))(exp_red)
+    assert exp_sliced.sharding.spec == P(None, "sequence", None, reduced={"fsdp"})
+    np.testing.assert_allclose(np.asarray(exp_sliced), x_np[:, :4], rtol=0, atol=0)
     assert got_c.sharding.spec == P("fsdp", "sequence", None)
     assert got_e.sharding.spec == P("fsdp", "sequence", None)
-    assert red_sliced.sharding.spec == P(None, "sequence", None, reduced={"fsdp"})
     assert not [i for i in hlo_instructions(red_exe).values() if i.op == "all-gather"]
+    np.testing.assert_allclose(np.asarray(red_sliced), x_np[:, :4], rtol=0, atol=0)
     assert_rows_near(np.asarray(got_c, np.float64).reshape(-1, 4), ref_c.reshape(-1, 4),
                      "sequence causal_conv1d", scaled=1e-5)
     assert_rows_near(np.asarray(got_e, np.float64).reshape(-1, 4), ref_e.reshape(-1, 4),
