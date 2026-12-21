@@ -94,9 +94,34 @@ def _grouped_flags(raw_keys: object, python: str) -> dict[tuple[str, str], set[s
     return found
 
 
-def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "CutHistory"]:
-    """Parse `timings['rows']`, `row_members`, `deadline_rows`, and `unproven_rows` once per file under
-    `python` into one canonical `CutHistory` index."""
+class RowObservations(NamedTuple):
+    """Single parsed index of `timings['rows']`, `row_members`, `deadline_rows`, `unproven_rows`, and
+    `active_deadlines` under one Python, shared by `cut_histories` (filtering to ordinary/cut groups)
+    and `planning.emulated_entries` (explicitly opting into variant rows such as `@users`)."""
+
+    grouped_rows: dict[tuple[str, str], dict[str, float]]
+    grouped_members: dict[tuple[str, str], dict[str, list[str]]]
+    grouped_deadlines: dict[tuple[str, str], set[str]]
+    grouped_unproven: dict[tuple[str, str], set[str]]
+    active_by_group: dict[tuple[str, str, str], list[Any]]
+
+    def row_sample(self, python: str, file_name: str, group: str) -> "ShardSample | None":
+        seconds = self.grouped_rows.get((python, file_name), {}).get(group)
+        if seconds is None:
+            return None
+        raw_m = self.grouped_members.get((python, file_name), {}).get(group)
+        mems = frozenset(raw_m) if raw_m else None
+        return ci.cuts.ShardSample(
+            float(seconds),
+            None,
+            mems,
+            group in self.grouped_deadlines.get((python, file_name), ()),
+            group in self.grouped_unproven.get((python, file_name), ()),
+        )
+
+
+def row_observations(timings: Mapping[str, Any], python: str) -> RowObservations:
+    """Decode per-row timings, membership, deadline/unproven flags, and active deadlines once."""
     grouped = ci.grouped_rows(timings.get("rows", {}))
     raw_members = timings.get("row_members")
     grouped_members: dict[tuple[str, str], dict[str, list[str]]] = {}
@@ -110,12 +135,12 @@ def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "Cu
                     ]
     grouped_deadlines = _grouped_flags(timings.get("deadline_rows", ()), python)
     grouped_unproven = _grouped_flags(timings.get("unproven_rows", ()), python)
-    grouped_active: dict[tuple[str, str], list[Any]] = {}
+    active_by_group: dict[tuple[str, str, str], list[Any]] = {}
     if isinstance(raw_active := timings.get("active_deadlines"), Mapping):
         for row_name, entry in raw_active.items():
             if ":" in row_name and isinstance(entry, Mapping):
                 row_py, row_file, row_group = ci.parsed_row(row_name)
-                if row_py == python and (row_group == "" or ci.cuts.CUT.fullmatch(row_group)):
+                if row_py == python:
                     for sub in (entry, entry.get("graded")):
                         if isinstance(sub, Mapping) and "seconds" in sub:
                             raw_m = sub.get("members")
@@ -124,15 +149,33 @@ def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "Cu
                                 if isinstance(raw_m, list) and raw_m
                                 else None
                             )
-                            grouped_active.setdefault((row_py, row_file), []).append(
+                            active_by_group.setdefault((row_py, row_file, row_group), []).append(
                                 ci.cuts.ShardSample(float(sub["seconds"]), None, mems, deadline=True),
                             )
+    return RowObservations(grouped, grouped_members, grouped_deadlines, grouped_unproven, active_by_group)
+
+
+def cut_histories(
+    files: list[str],
+    timings: dict,
+    python: str,
+    *,
+    observations: RowObservations | None = None,
+) -> dict[str, "CutHistory"]:
+    """Build one canonical `CutHistory` per file under `python` from shared `row_observations`,
+    filtering `active_deadlines` to ordinary whole-file and numeric cut rows so process variants
+    (`@prepare-*`, `@users`) never taint ordinary CPU planning."""
+    obs = row_observations(timings, python) if observations is None else observations
+    grouped_active: dict[tuple[str, str], list[Any]] = {}
+    for (row_py, row_file, row_group), samples in obs.active_by_group.items():
+        if row_py == python and (row_group == "" or ci.cuts.CUT.fullmatch(row_group)):
+            grouped_active.setdefault((row_py, row_file), []).extend(samples)
     return {
         name: ci.cuts.history(
-            grouped.get((python, name), {}),
-            grouped_members.get((python, name)),
-            grouped_deadlines.get((python, name), ()),
-            grouped_unproven.get((python, name), ()),
+            obs.grouped_rows.get((python, name), {}),
+            obs.grouped_members.get((python, name)),
+            obs.grouped_deadlines.get((python, name), ()),
+            obs.grouped_unproven.get((python, name), ()),
             grouped_active.get((python, name), ()),
         )
         for name in files
