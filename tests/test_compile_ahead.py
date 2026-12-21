@@ -379,6 +379,18 @@ def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path
     broken_path.write_bytes(pickle.dumps(broken))
     with pytest.raises(ValueError):
         AheadOfTime.load(broken_path)
+    # Row 19240: pre-cutover `AheadOfTime` archives (missing `binding_version`) and version-mismatched
+    # step/companion/starts archives must fail loudly at `AheadOfTime.load`.
+    pre_cutover = copy.copy(synthetic_ahead)
+    object.__delattr__(pre_cutover, "binding_version")
+    pre_cutover_path = tmp_path / "pre_cutover.dew-aot"
+    pre_cutover_path.write_bytes(pickle.dumps(pre_cutover))
+    with pytest.raises(ValueError):
+        AheadOfTime.load(pre_cutover_path)
+    wrong_ver_path = tmp_path / "wrong_binding_ver.dew-aot"
+    dataclasses.replace(synthetic_ahead, binding_version=99).save(wrong_ver_path)
+    with pytest.raises(ValueError):
+        AheadOfTime.load(wrong_ver_path)
     _check_ahead_target_pickle_migration(synthetic_ahead, tmp_path)
 
     # Row 18790 & 18879: when any peer rank disagrees on local pre-trace eligibility (voted inside

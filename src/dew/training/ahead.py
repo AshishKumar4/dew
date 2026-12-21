@@ -352,6 +352,13 @@ class AheadProgram:
         return self.executable.loaded(devices)
 
 
+_BINDING_VERSION = 1
+"""Canonical program-binding format version (`rime-canon::ProgramBindingKey` + `PlacedProgramKey`)
+persisted on `AheadOfTime` step/companion/starts archives and keyed `AheadPrograms` archives so
+pre-cutover `dew.program.digest.v3` files fail loudly at load instead of silently missing lookups
+(rows 19163, 19240)."""
+
+
 @dataclasses.dataclass(frozen=True)
 class AheadOfTime:
     """A training step compiled for `devices` devices of `generation` (`compile_ahead`), compile-only
@@ -410,6 +417,9 @@ class AheadOfTime:
     copies: tuple[tuple[tuple[str, ...], str], ...] = ()
     """Narrowed compute-copy `(path, dtype_name)` table captured alongside `pretrace_key` so pre-trace loads
     reconstruct `Candidate.copies` without tracing the loss."""
+    binding_version: int = _BINDING_VERSION
+    """Program-binding digest format version (`_BINDING_VERSION`) for `program`, companions, and `starts`
+    (row 19240)."""
 
     def artifact_key(self, *, has_sampled: bool = True, has_prepare: bool = False) -> str:
         """Canonical `rime-canon::AheadArtifactKey` binding this compiled artifact to its target,
@@ -533,6 +543,11 @@ class AheadOfTime:
     def load(path: str | Path) -> AheadOfTime:
         """The step `save` wrote to `path`."""
         step = _saved(path, AheadOfTime, "step")
+        if step.binding_version != _BINDING_VERSION:
+            raise ValueError(
+                f"{path} holds a step with program binding version {step.binding_version!r} "
+                f"(expected {_BINDING_VERSION}): compile it ahead again"
+            )
         if "autotuned" not in record(step.plan, "plan"):
             raise ValueError(f"{path} holds a step compiled ahead before its plan said whether XLA tuned it "
                              "(`autotuned`); compile it ahead again")
@@ -973,11 +988,6 @@ def programs_need(device, programs: Iterable[tuple[CompiledMemory | None, int, i
     return least_limit(device, [admission(memory, held, built) for memory, held, built in stated])
 
 
-_KEPT_BINDING_VERSION = 1
-"""Current `Keeping.save()` placed-key format (`rime-canon` `PlacedProgramKey`, row 19163). Pre-cutover
-archives lacking this version used `digest@device_ids` and would silently miss every lookup under `kept()`."""
-
-
 @dataclasses.dataclass(frozen=True)
 class AheadPrograms:
     """Named programs compiled ahead for GPUs this process need not have (`compile_programs`): each program's
@@ -1005,7 +1015,7 @@ class AheadPrograms:
     to that program under those options over those devices (`kept`); None for a file of named programs
     alone."""
     kept_binding_version: int | None = None
-    """Format version of `kept`'s `options.placed` keys (`_KEPT_BINDING_VERSION` for `keeping().save()`,
+    """Format version of `kept`'s `options.placed` keys (`_BINDING_VERSION` for `keeping().save()`,
     `None` for named `compile_programs` archives). Refused at load if missing or mismatched on a keyed
     archive so pre-cutover archives never silently miss every lookup (row 19163)."""
 
@@ -1017,10 +1027,10 @@ class AheadPrograms:
     def load(path: str | Path) -> AheadPrograms:
         """The programs `save` wrote to `path`."""
         programs = _saved(path, AheadPrograms, "programs")
-        if programs.kept is not None and programs.kept_binding_version != _KEPT_BINDING_VERSION:
+        if programs.kept is not None and programs.kept_binding_version != _BINDING_VERSION:
             raise ValueError(
                 f"{path} holds kept programs with binding key version {programs.kept_binding_version!r} "
-                f"(expected {_KEPT_BINDING_VERSION}): rebuild and save them again with keeping()"
+                f"(expected {_BINDING_VERSION}): rebuild and save them again with keeping()"
             )
         _current(path, "programs", [*programs.programs.values(),
                                     *(each.executable for each in (programs.kept or {}).values())])
@@ -1082,6 +1092,11 @@ def _saved[Saved: (AheadOfTime, AheadPrograms)](path: str | Path, kind: type[Sav
     if isinstance(loaded, AheadOfTime) and kind is AheadOfTime:
         held = set(vars(loaded))
         known = {field.name for field in dataclasses.fields(AheadOfTime)}
+        if "binding_version" not in held:
+            raise ValueError(
+                f"{path} holds {what} saved with pre-cutover program binding keys "
+                f"(expected binding format v{_BINDING_VERSION}): compile it ahead again"
+            )
         if not (held - known) and (known - held) and (known - held) <= _OPTIONAL_AHEAD_FIELDS:
             rebuilt = kind(**vars(loaded))
             _same_fields(path, rebuilt, what)
@@ -1093,7 +1108,7 @@ def _saved[Saved: (AheadOfTime, AheadPrograms)](path: str | Path, kind: type[Sav
             if loaded.kept is not None:
                 raise ValueError(
                     f"{path} holds kept programs saved with pre-cutover binding keys "
-                    f"(expected binding format v{_KEPT_BINDING_VERSION}): "
+                    f"(expected binding format v{_BINDING_VERSION}): "
                     "rebuild and save them again with keeping()"
                 )
             rebuilt = kind(**{**vars(loaded), "kept_binding_version": None})
@@ -1228,7 +1243,7 @@ class Keeping:
         # Each compiled on this process's devices, which made its every choice itself.
         programs = AheadPrograms(
             target, {}, tuned=True, at_run=(), kept=dict(self.kept),
-            kept_binding_version=_KEPT_BINDING_VERSION,
+            kept_binding_version=_BINDING_VERSION,
         )
         programs.save(path)
         return programs
