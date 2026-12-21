@@ -194,7 +194,7 @@ def _check_dpo_and_ppo_scorer_flops(model) -> None:
     assert dpo_packed.model_flops(None, packed_win) == 2.0 * p_one
     assert dpo_packed.training_flops(None, packed_win) == 4.0 * p_one
 
-    # Row 19120: unshared packed windows (`share=False`, `finals > 1`) still count relocated completion finals.
+    # Row 19120: unshared packed windows (`share=False`, `finals > 1`) count relocated completion finals.
     unshared_win = windows([pair, pair], 13, inputs=24, share=False)
     u_tgt = dpo_packed.scored_tokens(unshared_win)
     assert int(u_tgt.sum()) == 2 * (sum(pair["chosen_mask"]) + sum(pair["rejected_mask"])), u_tgt

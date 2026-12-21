@@ -147,7 +147,7 @@ from dew.nn.inputs import (
     request_key,
 )
 from dew.nn.kernels import generation
-from dew.nn.kernels.options import Fetched, compiler_options, program as outer_program
+from dew.nn.kernels.options import Fetched, OuterProgram, compiler_options, program as outer_program
 from dew.nn.kv_cache import GROUPS, POOLED, ROUNDING_KEYS, KVCache, is_paged, leaf_name, row_axis, unpaged
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
