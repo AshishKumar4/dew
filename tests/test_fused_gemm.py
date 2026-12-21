@@ -100,6 +100,25 @@ def test_a_forced_prologue_cannot_disappear_when_the_bare_product_is_legal():
             jax.eval_shape(run, *args)
         assert error.value.choice == generation.Choice.GEMM_PROLOGUE
         assert error.value.first.code == "dtype_changes"
+        with generation.chosen(grouped_matmul="xla", gemm_prologue="fused"):
+            assert jax.eval_shape(run, *args).dtype == jnp.bfloat16
+
+
+def _weight_gradient(x, dy):
+    return jax.lax.dot_general(x, dy, (((0,), (0,)), ((), ()))).astype(jnp.float32)
+
+
+def test_a_weight_gradient_can_request_its_store_on_a_measured_xla_cell():
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    args = [jax.ShapeDtypeStruct((24576, size), jnp.bfloat16) for size in (2560, 9216)]
+    with generation.assumed("sm100"):
+        for choices in ({}, {"gemm_epilogue": "fused"}):
+            with generation.chosen(**choices), tuning.seen() as seen:
+                jax.eval_shape(algebra.rewritten(_weight_gradient, kernels=True), *args)
+            assert any(isinstance(c.op, grouped_matmul.MosaicTgmm)
+                       and c.arguments.arguments["hooks"].epilogue is not None for c in seen) == bool(choices)
 
 
 def test_weight_gradient_casts_follow_the_epilogue_choice():
@@ -110,7 +129,7 @@ def test_weight_gradient_casts_follow_the_epilogue_choice():
 
     def dense(x, w, bias, dy):
         del w, bias
-        return jax.lax.dot_general(x, dy, (((0,), (0,)), ((), ()))).astype(jnp.float32)
+        return _weight_gradient(x, dy)
 
     operand = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
