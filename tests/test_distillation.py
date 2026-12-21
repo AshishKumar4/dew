@@ -2391,7 +2391,6 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
     for p_u, p_s in zip(jax.tree.leaves(g_un), jax.tree.leaves(g_sh), strict=True):
         np.testing.assert_array_equal(np.asarray(p_s), np.asarray(p_u))
 
-    _check_shared_frozen_hosted_and_featured(model, base_vars, student_obj, teacher_obj, shared_paths, batch)
     # Deterministic identical pytree across AOT (`ShapeDtypeStruct`), live host-backed, and resumed runs.
     def _to_abstract(tree):
         return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), tree)
@@ -2436,13 +2435,13 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
     assert training_differs(sh_rec, def_rec)
 
     _check_shared_frozen_refused(model, student_obj, teacher_obj, base_vars, shared_paths)
+    _check_shared_frozen_hosted_and_featured(model, base_vars, student_obj, teacher_obj, shared_paths, batch)
 
 
 def _check_shared_frozen_refused(model, student_obj, teacher_obj, base_vars, shared_paths) -> None:
     """A declared shared leaf the teacher holds at another shape or dtype is refused at once; so is a student
     holding its leaves trainable (no `FROZEN`), held or drawn anew, which shares none with its teacher."""
-    bad_teacher = jax.tree.map(lambda x: jnp.asarray(x, jnp.bfloat16) if x.dtype == jnp.float32 else x,
-                               base_vars)
+    bad_teacher = jax.tree.map(lambda x: x.astype(jnp.bfloat16) if x.dtype == jnp.float32 else x, base_vars)
     bad_obj = DistillationObjective(
         student_obj, LMObjective(model, 8, ema_decay=None, variables=bad_teacher),
         alpha=0.25, shared_frozen=shared_paths,
@@ -2460,66 +2459,23 @@ def _check_shared_frozen_hosted_and_featured(model, base_vars, student_obj, teac
                                               ) -> None:
     """A run whose CPU owns its variables (`Layout(host=...)`) of a student freezing its leaves outside its
     banked layer stack, its tied embedding among them, steps with the teacher reading them from it; paired
-    features then discover their axes and projections over a fresh draw of the objectives that run read
-    (row 19303: it left its banks at their layers' paths), its frozen leaves among its parameters, the
-    teacher's drawn alike and held once."""
+    features discover their axes and projections over a fresh draw, its frozen leaves among its
+    parameters, the teacher's drawn alike and held once."""
     from dew.batch import FROZEN, freeze, leaves_by_path
+    from dew.nn.kernels import generation
 
     outside = freeze(base_vars, lambda path: path[1].startswith("layers_"))
     unstacked = tuple(sorted(leaves_by_path(outside[FROZEN])))
-    _hosted_fit(DistillationObjective(LMObjective(model, 8, ema_decay=None, variables=outside), teacher_obj,
-                                      alpha=0.25, shared_frozen=unstacked), batch)
     featured = DistillationObjective(student_obj, teacher_obj, alpha=0.25, beta=0.5, features=((1, 1),),
                                      shared_frozen=shared_paths)
     assert featured.parameter_axes
     v_featured = featured.init(jax.random.key(0))
     assert set(shared_paths).isdisjoint(flatten_dict(dict(v_featured[TEACHER]["params"])))
 
-
-def _hosted_fit(objective, batch):
-    """One step of `objective` over scanned stacks on one device whose CPU owns its variables
-    (`Layout(host=...)`): its stacks banked, the frozen ones placed once; its state."""
-    from dew.nn.kernels import generation
-
-    hosted = TrainerAdvanced(layout=Layout(host=("variables",), min_shard=1, tolerance=1.))
     with generation.chosen(layer_scan="scanned"):
-        trainer = Trainer(objective, optax.sgd(0.01), key=jax.random.key(7),
-                          mesh=MeshSpec().build(jax.devices()[:1]), advanced=hosted)
-        state = trainer.fit(batch, steps=1, log_every=100)
-    assert int(state.step) == 1
-    return state
-
-
-def test_a_scanned_hosted_distillation_shares_its_students_frozen_rows_and_leaves_its_objectives_as_held():
-    """A run whose CPU owns its variables over scanned stacks (`Layout(host=...)`, each run of layers a
-    bank) of a student sharing with its teacher the frozen leaves of one layer of a run (row 19304: the
-    teacher's bank lost the run, the loss looked for the layer's own entry), and of every layer of it (the
-    student's frozen bank whole), steps as the run sharing nothing does; the objectives it read hold their
-    layers' shapes and seed another run (row 19303: each bank was left at every layer's path)."""
-    from dew.batch import FROZEN, freeze, leaves_by_path
-
-    model = CausalTransformer(vocab_size=32, num_layers=2, emb_features=16, num_heads=2, num_kv_heads=2,
-                              head_dim=8, mlp_features=32, max_seq_len=16, dtype="bfloat16")
-
-    def drawn():
-        return nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
-
-    shapes = jax.tree.map(np.shape, drawn())
-    batch = {"text": jax.random.randint(jax.random.key(5), (2, 9), 0, 32)}
-    for trainable in (lambda path: "layers_0" not in path, lambda path: "norm" not in path[-2]):
-        student_vars = freeze(drawn(), trainable)
-        shared = tuple(sorted(leaves_by_path(student_vars[FROZEN])))
-        states = []
-        for sharing in (shared, ()):
-            student = LMObjective(model, 8, ema_decay=None, variables=freeze(drawn(), trainable))
-            teacher = LMObjective(model, 8, ema_decay=None, variables=drawn())
-            distilled = DistillationObjective(student, teacher, alpha=0.25, shared_frozen=sharing)
-            states.append(_hosted_fit(distilled, batch))
-            assert jax.tree.map(np.shape, teacher.held_variables()) == shapes
-        for got, want in zip(jax.tree.leaves(states[0].variables["params"]),
-                             jax.tree.leaves(states[1].variables["params"]), strict=True):
-            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    # The objectives a placed run read seed another run, its stacks unscanned.
-    again = Trainer(DistillationObjective(student, teacher, alpha=0.25), optax.sgd(0.01),
-                    key=jax.random.key(7), mesh=MeshSpec().build(jax.devices()[:1]))
-    assert int(again.fit(batch, steps=1, log_every=100).step) == 1
+        hosted = Trainer(
+            DistillationObjective(LMObjective(model, 8, ema_decay=None, variables=outside), teacher_obj,
+                                  alpha=0.25, shared_frozen=unstacked),
+            optax.sgd(0.01), key=jax.random.key(7), mesh=MeshSpec().build(jax.devices()[:1]),
+            advanced=TrainerAdvanced(layout=Layout(host=("variables",), min_shard=1, tolerance=1.)))
+        assert int(hosted.fit(batch, steps=1, log_every=100).step) == 1

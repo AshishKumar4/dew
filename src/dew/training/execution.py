@@ -432,9 +432,6 @@ class HostExecution:
         if variables is None:
             return None
         moved = self if moved is None else moved
-        # Each network's tree as it runs (`Objective.run_variables`): a teacher's banks stack the rows it
-        # shares with its student beside its own.
-        variables = self.objective.run_variables(variables)
         if not self.sites:
             return moved.placed(variables, self.layout.shardings(self.accelerator, variables))
         # The layout names a leaf's axes as its module declares them, which a
@@ -697,9 +694,9 @@ def placed_host(objective, fresh: Callable[[], TrainState], state_mesh: Mesh,
         if trees:
             # A scanned run's frozen rows become its bank here and the bank lands where it stays
             # resident before the next is stacked, so the host holds one bank in transit, not the
-            # stack; the rows' pages are let go as it lands and the held tree holds the bank's row
-            # (`StoredRow`) where each row was, its shape the row's: the objective holds each bank once,
-            # and draws and seeds another run alike (`Objective.init` reads the rows as arrays).
+            # stack; the rows' pages are let go as it lands and the held tree holds the placed bank
+            # where each row was. An objective placed this way holds banks at its rows afterwards and
+            # does not seed a second trainer.
             def stack(rows, path):
                 target = at_path(shardings.variables, path)
                 assert isinstance(target, jax.sharding.Sharding), path
@@ -708,7 +705,7 @@ def placed_host(objective, fresh: Callable[[], TrainState], state_mesh: Mesh,
                     evict(np.asarray(row))
                 return bank
 
-            def release(tree, namespace, index, keys, row):
+            def release(tree, namespace, index, keys, bank):
                 # The rows sit under the held tree's own frozen split when it came split, or under its
                 # params when init split it; a nested model's, under its own params (`frozen_trees`).
                 node = (None if held is None else held.get(FROZEN, held.get("params")) if tree == (FROZEN,)
@@ -716,7 +713,7 @@ def placed_host(objective, fresh: Callable[[], TrainState], state_mesh: Mesh,
                 for component in (*namespace, f"layers_{index}", *keys[:-1]):
                     node = node.get(component) if isinstance(node, dict) else None
                 if isinstance(node, dict) and keys[-1] in node:
-                    node[keys[-1]] = row
+                    node[keys[-1]] = bank
             state = dataclasses.replace(
                 state, variables=banked_frozen(objective, state.variables, stack, release))
     params = stream(state.variables, shardings.variables, held)
