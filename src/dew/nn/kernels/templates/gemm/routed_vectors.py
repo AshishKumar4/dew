@@ -47,16 +47,36 @@ def direct(target, tokens: int, slots: int, banks: tuple, shards: int) -> bool:
     return repeated <= 2 * max(dependency, target.launch_seconds or 0.0) * target.memory_rate
 
 
-def _tile(target, rows: int, depth: int, width: int, dtype) -> tuple[int, int, int]:
+def _tile(target, rows: int, depth: int, width: int, dtype, *, height: int) -> tuple[int, int, int]:
     """One vector load per lane per matrix, covering at least one sector
     across a row and splitting the columns to fill the machine."""
     warp = target.multiprocessor.warp_threads
-    warps = scan.THREADS // warp
+    # One warp owns an MMA fragment. A vector reduction instead
+    # distributes the reduction axis across the whole warpgroup.
+    threads = warp if height > 1 else scan.THREADS
     elements = copies.ROW_BYTES // dtype.itemsize
     share = pl.cdiv(rows * width, target.multiprocessors)
     columns = min(pl.next_power_of_2(width), warp, max(2 * elements, pl.next_power_of_2(share)))
-    step = min(pl.next_power_of_2(depth), scan.THREADS * elements // columns)
-    return step, columns, warps
+    columns = max(columns, height)
+    step = min(pl.next_power_of_2(depth), threads * elements // columns)
+    return max(step, height), columns, threads // warp
+
+
+def _estimate(x, matrices, ids, weights, initial, dtype, *, count, height, tiles):
+    """A vector reread by every strip, a matrix shared by the rows of a dense tile."""
+    depth, width = x.shape[-1], matrices[0].shape[-1]
+    routes = x.shape[0] if ids is None else ids.size
+    elements = routes * depth * width * len(matrices)
+    read = routes * depth * tiles * x.dtype.itemsize
+    read += pl.cdiv(routes, height) * depth * width * sum(bank.dtype.itemsize for bank in matrices)
+    read += sum(a.size * a.dtype.itemsize * tiles for a in (ids, weights) if a is not None)
+    if initial is not None:
+        read += initial.size * initial.dtype.itemsize
+    # Both gated products use one sigmoid per emitted element. The
+    # single-bank projections (including squared ReLU) use none.
+    gates = routes * width if len(matrices) == 2 else 0
+    return pl.CostEstimate(flops=2 * elements, transcendentals=gates,
+                           bytes_accessed=read + count * width * dtype.itemsize)
 
 
 def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None, initial=None, dtype,
@@ -72,11 +92,11 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
     batch = ids is None and tokens > 1
     height = MmaIssuer.rows if batch else 1
     strips = pl.cdiv(count, height)
-    step, columns, warps = _tile(generation.gpu_target(), strips, depth, width, matrices[0].dtype)
-    if batch:
-        step, columns = max(step, height), max(columns, height)
+    step, columns, warps = _tile(generation.gpu_target(), strips, depth, width, matrices[0].dtype,
+                                 height=height)
     dtype = jnp.dtype(dtype)
     n = pl.cdiv(width, columns)
+
     # Trace the layer's actual hook, including the activation's clamp, form
     # and rounding. Only its arithmetic enters the Pallas program.
     def finish(totals):
@@ -154,22 +174,13 @@ def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None,
         else:
             out[row, tile] = stored
 
-    elements = tokens * slots * depth * width * len(matrices)
-    read = tokens * slots * depth * n * x.dtype.itemsize
-    read += pl.cdiv(tokens * slots, height) * depth * width * sum(bank.dtype.itemsize for bank in matrices)
+    estimate = _estimate(x, matrices, ids, weights, initial, dtype, count=count, height=height, tiles=n)
     name = ('dense_vector' if ids is None else
             'expert_vectors_in' if activation is not None else 'expert_vectors_out')
-    if ids is not None:
-        read += ids.size * n * ids.dtype.itemsize
-    if weights is not None:
-        read += weights.size * n * weights.dtype.itemsize
-    if initial is not None:
-        read += initial.size * initial.dtype.itemsize
     return launches.pallas_call(
         kernel, name=name, grid=(strips, n), interpret=routed.interpreted(),
         out_shape=outputs.output(dtype, count, width), compiler_params=triton.CompilerParams(num_warps=warps),
-        cost_estimate=pl.CostEstimate(flops=2 * elements, transcendentals=0,
-                                      bytes_accessed=read + count * width * dtype.itemsize),
+        cost_estimate=estimate,
     )(x, matrices, ids, layer, weights, initial)
 
 

@@ -408,7 +408,7 @@ def _padded_region(case: GroupedCase, *, checked=None):
 
 
 def _vector(case: GroupedCase) -> bool:
-    """A single warp's rows against a contiguous matrix, without a table or hook."""
+    """One warp tile of dense rows against a contiguous matrix, without a table or hook."""
     from .templates.mosaic_sm80 import MmaIssuer
 
     args, options = case.stated
