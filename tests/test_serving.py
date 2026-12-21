@@ -116,13 +116,13 @@ def test_a_server_decoding_on_one_device_prefills_its_split_rows_through_each_de
         assert_same_draws(ticket.result(), lone)
 
 
-PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8}
+PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8, "gated_streams": 8, "qkvz": 8}
 """Each case's declared draws of the packed layout against the plain one (check 1), sized by `seeds_for` on
 an EPYC 7713 (x86-64-v3, the level that needs most) and a 9684X, the decoder's heads 16 wide."""
 
 
 @attending("reference")
-@pytest.mark.parametrize("case", ["kv_shared", "k_eq_v", "output_gate"])
+@pytest.mark.parametrize("case", PACKED_SEEDS)
 def test_inference_projection_layout_preserves_special_attention_logits(case):
     """The inference layout of a decoder's projections (`inference_projections`, its projections packed)
     over a decoder that shares its last layer's keys and values, reads its values from its keys, or gates
@@ -131,13 +131,26 @@ def test_inference_projection_layout_preserves_special_attention_logits(case):
     weights and tokens."""
     from model_support import float64_twin
 
-    from dew.nn.projections import inference_projections
+    from dew.nn.projections import inference_projections, projection_groups, unpacked
 
     model = CausalTransformer(
         vocab_size=VOCAB, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1, head_dim=16,
         mlp_features=64, max_seq_len=64,
         kv_shared_layers=(1,) if case == "kv_shared" else None, attention_k_eq_v=case == "k_eq_v",
         v_norm=case == "k_eq_v", output_gate=case == "output_gate")
+    if case in ("gated_streams", "qkvz"):
+        from dew.nn.engram import Engram
+        from dew.nn.hyper_connections import HyperConnections
+        from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+
+        mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4,
+                                   linear_key_head_dim=8, linear_value_head_dim=8,
+                                   linear_conv_kernel_dim=4, fused_in_proj=case == "qkvz")
+        lookup = Engram(layer_ids=(0,), num_embeddings=(), max_ngram_size=2, vocab_size=32,
+                        n_heads=2, head_dim=8, compressed_vocab_size=32, ple_conv_kernel_size=2)
+        model = model.clone(vocab_size=32, dtype=jnp.bfloat16, mixer=mixer, pre_norms=False,
+                            hyper_connections=HyperConnections(hc_mult=4, head="gated", hc_lowrank=16),
+                            engram=lookup, final_norm=False)
     init = jax.jit(lambda key, tokens: nn.unbox(model.init(key, tokens)))
 
     def draw(seed):
@@ -152,6 +165,14 @@ def test_inference_projection_layout_preserves_special_attention_logits(case):
         out = module.apply(variables, tokens)
         return {"logits": out, "each": tuple(out.reshape(-1))}
 
+    if case in ("gated_streams", "qkvz"):
+        original, packed, _ = draw(0)
+        groups = projection_groups(model, original)
+        assert {"down_inject_proj", "in_proj_all", "kv_proj"} <= {group.packed for group in groups}
+        restored = unpacked(model, packed)
+        assert jax.tree.structure(restored) == jax.tree.structure(original)
+        for before, after in zip(jax.tree.leaves(original), jax.tree.leaves(restored), strict=True):
+            np.testing.assert_array_equal(before, after)
     wide = float64_twin(model)
     assert_as_exact(lambda variables, packed, tokens: logits(model, packed, tokens),
                     dew_path(lambda variables, packed, tokens: logits(model, variables, tokens)), draw,
@@ -224,12 +245,14 @@ a page of four tokens' keys (512 bytes, beside their values' bounds), so a host 
 pages."""
 
 
-def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_each_wait():
-    """A server's decode step compiled for an H100 (sm90, compile-only) through the real serving compilation
+@pytest.mark.parametrize(("target", "slots"), [("sm90", 2), ("sm103", 1)])
+def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
+    """A server's decode step through the real serving compilation
     path (`resident_formats` -> `decode_programs` with real layouts/donation -> `settled_executable`, rows
     17550, 17779): its projections' launches read their matrices ahead of their waits (`compiling.SETTLED`),
     the compiled step writes none of them first (`compiling.settled_reads`), and compiling the same program
-    unstated emits zero settled reads."""
+    unstated emits zero settled reads. On a single decode row the reduction takes the
+    weights in their depth-contiguous layout without transposing a matrix."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
@@ -244,9 +267,9 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
     # Its weights held in the dtype its projections read, each read as it is held.
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
                           jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
-    server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)), slots=2,
+    server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)), slots=slots,
                               capacity=64)
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
+    mesh = Mesh(np.array(generation.compile_only_gpus(target)), ("data",))
     on_gpu = NamedSharding(mesh, PartitionSpec())
 
     def placed(tree):
@@ -269,12 +292,21 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
     arguments = (server.model, variables, server.pad_id, server.rows.placement, 1, resident, carried, None,
                  server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head)
 
-    with compiling_for("sm90", mesh):
+    with compiling_for(target, mesh):
+        weights = serving_kernel.parameter_formats(variables, slots)
         formats, _ = serving_kernel.resident_formats(
             server.model, variables, server.pad_id, server.rows.placement, 1, shapes, shardings, None,
-            server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head)
-        decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options())
+            server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head,
+            weights=weights)
+        decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options(), weights=weights)
         compiled, settled = serving_kernel.settled_executable(decode_program.executable, arguments)
+        if slots == 1:
+            kernels = [fmt for path, fmt in jax.tree_util.tree_leaves_with_path(compiled.input_formats[0][0])
+                       if leaf_name(path) == "kernel"]
+            assert kernels and all(fmt.layout.major_to_minor == (1, 0) for fmt in kernels)
+            # Even one transpose of a dense kernel would fill this workspace.
+            assert compiled.memory_analysis().temp_size_in_bytes < model.emb_features ** 2 * 2
+            return
         unstated_args = (*arguments, False)
         unstated = decode_program.executable(*unstated_args)
 
