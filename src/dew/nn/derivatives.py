@@ -40,21 +40,19 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax._src import util as jax_util
+from jax._src import ad_util, util as jax_util
 from jax._src.ad_checkpoint import name_p
 from jax._src.api import VJP
 from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
 from jax._src.interpreters import ad
 from jax.ad_checkpoint import checkpoint_name
-from jax.core import Tracer, eval_context, eval_jaxpr
+from jax.core import ShapedArray, Tracer, eval_context, eval_jaxpr
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
 from jax.extend import core as jax_core
-from jax.sharding import NamedSharding
 
 from dew import _cache
 from dew._facts import Held
 from dew.algebra import records
-from dew.mesh import explicit_placement
 from dew.nn import programs, widening
 from dew.nn.derivative_kinds import (
     Algebra,
@@ -230,38 +228,44 @@ def differentiable(leaf) -> bool:
 
 
 def on_own_mesh(leaf) -> contextlib.AbstractContextManager:
-    """A block run under the abstract mesh `leaf` is typed on, where that is another than the context's: a
-    leaf a region reads where it lies (a gathered loop's caller-mesh leaves inside its Explicit region), whose
-    zeros, sums and placeholders the block types on its own mesh, not the region's. The context's own for a
-    leaf typed on none (an empty mesh's, a host value's), which carries no placement to keep."""
-    mesh = jax.typeof(leaf).sharding.mesh if isinstance(leaf, jax.Array) else None
+    """A block run under the abstract mesh `leaf` is typed on (`_typed`), where that is another than the
+    context's: a leaf a region reads where it lies (a gathered loop's caller-mesh leaves inside its Explicit
+    region), whose zeros, sums and placeholders the block types on its own mesh, not the region's. The
+    context's own for a leaf typed on none (an empty mesh's, a host value's), which carries no placement to
+    keep."""
+    typed = _typed(leaf)
+    mesh = None if typed is None else typed.sharding.mesh
     if mesh is None or mesh.empty or mesh == jax.sharding.get_abstract_mesh():
         return contextlib.nullcontext()
     return jax.sharding.use_abstract_mesh(mesh)
 
 
+def _typed(leaf) -> ShapedArray | None:
+    """`leaf`'s type: an array's or a `ShapeDtypeStruct`'s (`jax.typeof`, its sharding on its abstract mesh),
+    an aval itself; None for a host value."""
+    if isinstance(leaf, ShapedArray):
+        return leaf
+    return jax.typeof(leaf) if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) else None
+
+
 def zero_like(shape) -> jax.Array:
-    """A zero typed as `shape` (`ShapeDtypeStruct` or `ShapedArray`) is, which a zero of its shape alone would
-    differ from: varying over the manual axes it varies over (a batch-split forward's statistic under
-    `shard_map`, its rows' maxima), placed as it is on a mesh whose types carry the split."""
-    placed = explicit_placement(shape) if isinstance(shape.sharding, NamedSharding) else None
-    zero = jnp.zeros(shape.shape, shape.dtype, out_sharding=placed)
-    manual = shape.manual_axis_type if isinstance(shape, jax.ShapeDtypeStruct) else shape.mat
-    if manual is not None and manual.varying:
-        # Both at once on a mesh of manual and explicit axes (a `shard_map` over one of its axes).
-        return jax.lax.pcast(zero, tuple(sorted(manual.varying)), to="varying")
-    return zero
+    """A zero typed as `shape` (a `ShapeDtypeStruct` or an aval) is, which a zero of its shape alone would
+    differ from: JAX's own zero of its type (`zeros_like_aval`), its placement, its manual axes' varying,
+    reduced and unreduced parts (a batch-split forward's statistic under `shard_map`, varying as its rows'
+    maxima do) and its layout kept, made on the mesh it is typed on (`on_own_mesh`)."""
+    typed = shape if isinstance(shape, ShapedArray) else jax.typeof(shape)
+    with on_own_mesh(typed):
+        return ad_util.zeros_like_aval(typed)
 
 
 def zero_cotangent(leaf):
     """`leaf`'s zero cotangent, what a reverse rule returns for an operand it moves nothing of: a float's
     typed as its cotangent is (`to_ct_aval`: a reduced primal's unreduced, as a gathered loop's weights are
-    over its FSDP axes, a Manual varying one varying, `zero_like`) on the mesh `leaf` is typed on
-    (`on_own_mesh`); any other leaf's float0 (`zero_from_primal`)."""
+    over its FSDP axes on an Explicit mesh or a `shard_map`'s Manual one, a varying one's varying;
+    `zero_like`); any other leaf's float0 (`zero_from_primal`)."""
     if not differentiable(leaf):
         return zero_from_primal(leaf)
-    with on_own_mesh(leaf):
-        return zero_like(jax.typeof(leaf).to_ct_aval())
+    return zero_like(jax.typeof(leaf).to_ct_aval())
 
 
 def live_tangent(fn: Callable, operands, tangents, output, *, jvp: Callable = jax.jvp, kept: bool = False):

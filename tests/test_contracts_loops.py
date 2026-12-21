@@ -595,12 +595,14 @@ def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apa
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_reverse_rules_zero_for_a_gathered_matrix_is_typed_as_its_cotangent():
+@pytest.mark.parametrize("axis", ["explicit", "manual"])
+def test_a_reverse_rules_zero_for_a_reduced_matrix_is_typed_as_its_cotangent(axis):
     """A reverse rule's zero cotangent (`derivatives.zero_cotangent`, what the loop window's, the host
-    switch's and the span walk's rules return for an operand they move nothing of) of a gathered loop's
-    matrix, reduced over the FSDP axis it was gathered over (`sharding.gathered_over`), is typed as its
-    cotangent is: unreduced over that axis, as every gradient reaching the matrix is, where a zero of the
-    matrix's own type would be reduced."""
+    switch's and the span walk's rules return for an operand they move nothing of) of a matrix reduced over
+    the FSDP axis it was gathered over, on an Explicit mesh (`sharding.gathered_over`, a gathered loop's
+    weights) or a `shard_map`'s Manual axis whose values' variance it checks (`lax.pcast` to reduced), is
+    typed as its cotangent is: unreduced over that axis, as every gradient reaching the matrix is, where a
+    zero of the matrix's own type would be reduced and a zero of its shape invariant."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.derivatives import zero_cotangent
@@ -609,18 +611,27 @@ def test_a_reverse_rules_zero_for_a_gathered_matrix_is_typed_as_its_cotangent():
     mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     typed = {}
 
-    def zeros(x):
-        held = gathered_over(x, PartitionSpec("fsdp", None), "fsdp")
+    def zeroed(held):
         zero = zero_cotangent(held)
         typed.update(held=jax.typeof(held), zero=jax.typeof(zero))
-        return zero
+
+    def whole(x):
+        zeroed(jax.lax.pcast(x, "fsdp", to="reduced"))
+        return x
+
+    def reduced(x):
+        if axis == "explicit":
+            zeroed(gathered_over(x, PartitionSpec("fsdp", None), "fsdp"))
+            return x
+        return jax.shard_map(whole, in_specs=PartitionSpec(), out_specs=PartitionSpec(),
+                             check_vma=True)(jax.reshard(x, PartitionSpec()))
 
     with jax.set_mesh(mesh):
         rows = jax.device_put(jnp.ones((4, 8)), NamedSharding(mesh, PartitionSpec("fsdp", None)))
-        jax.jit(zeros).trace(rows)
+        jax.jit(reduced).trace(rows)
     held, zero = typed["held"], typed["zero"]
-    assert held.sharding.spec.reduced == {"fsdp"}, typed
-    assert zero == held.to_ct_aval() and zero.sharding.spec.unreduced == {"fsdp"}, typed
+    assert "fsdp" in held.sharding.spec.reduced | held.mat.reduced, typed
+    assert zero == held.to_ct_aval() and "fsdp" in zero.sharding.spec.unreduced | zero.mat.unreduced, typed
 
 
 SAVED_PULLBACK_SEEDS = 512
