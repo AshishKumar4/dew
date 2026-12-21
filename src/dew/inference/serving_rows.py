@@ -19,6 +19,22 @@ from dew.nn.kv_cache import POOLED, is_paged, leaf_name, row_axis
 
 if TYPE_CHECKING:
     from dew.inference.serving import Ticket
+    from dew.sampling.strategies import Speculative
+
+
+def written_slots(prompt: int, budget: int) -> int:
+    """The slots a row's cache ever holds, its write footprint: its `prompt` and every one of its `budget`
+    draws but its last, which no step feeds, sampled a token a step or drawn a speculative block a step,
+    whose verify feeds no token past its budget's last (`block_step`). What a pool admits a request by
+    (`PagedRows.refuse`), seats and grows its row to (`Row.most`)."""
+    return prompt + budget - 1
+
+
+def call_writes(decode_steps: int, plan: Speculative | None, *, admitting: bool = False) -> int:
+    """The slots past its held ones a row's call of `decode_steps` iterations writes at most (`Row.due`): a
+    token an iteration, a speculative block's `block` (its first token and the candidates after it); a call
+    that admits it one fewer where it samples, its first draw its prompt's, which the call feeds none of."""
+    return decode_steps * (1 if plan is None else plan.block) - (admitting and plan is None)
 
 
 @dataclass(eq=False)
@@ -78,6 +94,10 @@ class Row:
     resumed: int = 0
     """The draws a preemption folded into `prompt` (`Server._preempted`): the row prefills them again beside
     its request's prompt, its first `len(prompt) - resumed` tokens, and draws on from them."""
+    unfed: int = -1
+    """A speculative row's last draw, which its next block feeds first (`DecoderState.pending`), -1 where
+    none waits: a preempted row's is folded into no prompt, and its seat holds it waiting again
+    (`Admission.pending`)."""
     held: int = 0
     """The slots the row's cache holds once every call dispatched so far has run, at most: its prompt's
     pieces, and a token a call's iteration once it draws (`Server._grown`)."""
@@ -96,9 +116,8 @@ class Row:
 
     @property
     def most(self) -> int:
-        """The slots the row's cache ever holds: its request's prompt and every draw but its last, which no
-        step feeds."""
-        return len(self.prompt) - self.resumed + self.budget - 1
+        """The slots the row's cache ever holds (`written_slots`) of its request's prompt and budget."""
+        return written_slots(len(self.asked), self.budget)
 
 
 def _seated_in(group: int, free: list[list[int]], taken: list[int], row: Row) -> tuple[int, Row]:
@@ -187,13 +206,14 @@ class PagedRows:
     """
 
     def __init__(self, pages: list[Pages], chunk: int | None, width: int, *, states: int = 0,
-                 every: int | None = None, ahead: int = 1, most: int | None = None) -> None:
+                 every: int | None = None, ahead: int = 0, most: int | None = None) -> None:
         self.pages = pages
         self.chunk = chunk
         self.width = width
         """Pages in a row's table, capacity over the page size."""
         self.ahead = ahead
-        """The iterations a call runs (`Server.decode_steps`), whose draws a seated row's pages hold."""
+        """The slots past its prompt the call that seats a row writes (`call_writes`), which its pages
+        hold."""
         self.most = pages[0].count if most is None else most
         """The pages a group's part holds at most: the pool it starts with, or the one it grows to."""
         self.states = states
@@ -245,7 +265,7 @@ class PagedRows:
         return tuple(sorted(boundary for boundary in kept if boundary > row.prefilled))
 
     def refuse(self, length: int, budget: int) -> None:
-        needed = self.needed(length + budget)
+        needed = self.needed(written_slots(length, budget))
         if needed > self.most:
             where = "" if len(self.pages) == 1 else f" in each of its {len(self.pages)} groups"
             raise ValueError(f"the request needs {needed} pages; the pool holds {self.most}{where}")
@@ -278,9 +298,9 @@ class PagedRows:
             open_groups = sorted((group for group, slots in enumerate(free) if taken[group] < len(slots)),
                                  key=lambda group: (len(self.pages[group].shared(row.prompt, row.salt)),
                                                     self.pages[group].available), reverse=True)
-            # Its prompt and the draws of the call that admits it; its later draws' pages as it reaches them
-            # (`grow`).
-            total = len(row.prompt) + min(row.budget - row.resumed, self.ahead)
+            # Its prompt and what the call that admits it writes past it, to its footprint (`Row.most`); its
+            # later draws' pages as it reaches them (`grow`).
+            total = min(row.most, len(row.prompt) + self.ahead)
             for group in open_groups:
                 part = self.pages[group]
                 held = len(part.shared(row.prompt, row.salt)) * part.size

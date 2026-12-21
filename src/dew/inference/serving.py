@@ -132,7 +132,7 @@ from dew.inference.serving_kernel import (
     state_shardings,
     table_program,
 )
-from dew.inference.serving_rows import DenseRows, PagedRows, Row, Rows
+from dew.inference.serving_rows import DenseRows, PagedRows, Row, Rows, call_writes
 from dew.inference.tasks import (
     Processor,
     TextGeneration,
@@ -604,11 +604,9 @@ class Server:
 
     @property
     def written(self) -> int:
-        """The slots a drawing row's call writes at most: a token an iteration, a speculative block's `block`
-        (its pending token and the candidates its verify feeds), which its pages (`Row.due`) and its step's
-        reach hold."""
-        plan = self.rows.placement.plan
-        return self.decode_steps * (1 if plan is None else plan.block)
+        """The slots a drawing row's call writes at most (`call_writes`), which its pages (`Row.due`) and its
+        step's reach hold."""
+        return call_writes(self.decode_steps, self.rows.placement.plan)
 
     def _compile_steps(self, model: nn.Module, rows: Rows, shapes, decode_steps: int,
                        transforms: tuple[LogitsTransform, ...], stopping: Finishing,
@@ -1398,7 +1396,7 @@ class Server:
         the host tier's global page and slot: its groups' pages and slots lie at their groups' offsets."""
         if not isinstance(self.rows, PagedRows):
             return {"spills": [], "uploads": [], "state_spills": [], "state_uploads": []}
-        per, host = self.rows.pages[0].count, self.rows.pages[0].host
+        per, host = self.rows.pages[0].pool, self.rows.pages[0].host
         owed = [(group, self.rows.pages[group].drained()) for group in self._local]
         # The row states' moves, by the store's global entry and its own host tier's global slot.
         entries = self.rows.states
@@ -1603,10 +1601,9 @@ class Server:
             waiting = pending[slot // size]
             if row.prefilled < len(row.prompt) and len(waiting) < share:
                 waiting.append((slot, row))
-                # Its piece, and where it ends the prompt the call's draws after it, all but the last fed.
+                # Its piece, and where it ends the prompt what the call writes past it (`call_writes`).
                 end = self._piece_end(row)
-                # A sampled row's first draw is its prompt's, which the call feeds none of.
-                fed = self.written - (self.rows.placement.plan is None)
+                fed = call_writes(self.decode_steps, self.rows.placement.plan, admitting=True)
                 row.due = end if end < len(row.prompt) else min(row.most, end + fed)
         widest = max((self._piece_end(row) - row.prefilled for waiting in pending for _, row in waiting),
                      default=0)
@@ -1693,7 +1690,8 @@ class Server:
         assert isinstance(self.rows, PagedRows) and isinstance(self.model, Layered)
         for pages in self.rows.pages:
             pages.extend(part)
-        model = self.model.with_kv_cache(dataclasses.replace(self.model.kv_cache, pages=part * self.groups))
+        model = self.model.with_kv_cache(dataclasses.replace(self.model.kv_cache,
+                                                             pages=self.rows.pages[0].pool * self.groups))
         _log.info("a server's pool grew to %d pages a group of rows, as its rows' draws reached them", part)
         with self._context():
             shapes = jax.eval_shape(functools.partial(
@@ -1730,7 +1728,9 @@ class Server:
         del self._rows[slot]
         self.rows.release(row)
         asked = len(row.asked)
-        drawn = np.asarray(row.tokens, row.prompt.dtype)
+        # Every draw its cache held: a speculative row's last, which its next block feeds first, waits unfed
+        # again (`Row.unfed`), as prefilling it would draw the block's first token from its logits.
+        drawn = np.asarray(row.tokens[:len(row.tokens) - (row.unfed >= 0)], row.prompt.dtype)
         row.prompt = np.concatenate([row.prompt[:asked], drawn])
         row.groups = {name: np.pad(held[:asked], (0, len(drawn)), constant_values=-1)
                       for name, held in row.groups.items()}
@@ -1806,6 +1806,7 @@ class Server:
         # A preempted row draws on from its draws (`_preempted`), its grammar where they left it.
         steps = np.zeros((count,), np.int32)
         automatons = np.zeros((count,), np.int32)
+        unfed = np.full((count,), -1, np.int32)
         cross = self.cross
         # Every piece carries its row's context, so a row continuing over a former occupant's slot,
         # or after shared prefix pages, reads its own; a row without one reads none.
@@ -1835,9 +1836,11 @@ class Server:
             row.prefilled += len(piece)
             self._book_capture(slot, row)
             final[index] = row.prefilled == len(row.prompt)
-            history[index, capacity - len(row.prompt):] = row.prompt
-            history_valid[index, capacity - len(row.prompt):] = True
-            steps[index] = row.resumed
+            # Its history its prompt and every draw, a waiting one's last (`Row.unfed`) among them.
+            held = row.prompt if row.unfed < 0 else np.append(row.prompt, row.unfed)
+            history[index, capacity - len(held):] = held
+            history_valid[index, capacity - len(held):] = True
+            steps[index], unfed[index] = row.resumed + (row.unfed >= 0), row.unfed
             if final[index] and row.resumed and self.grammar is not None:
                 automatons[index] = self._automaton(row.tokens)
             adapters[index] = row.adapter
@@ -1863,15 +1866,16 @@ class Server:
             passes,
             steps,
             automatons,
+            unfed,
             *([] if cross is None else [contexts, context_lengths]),
             *pieces.values(),
         ])
-        conditioning = {} if cross is None else {CONTEXT: placed[14], CONTEXT_LENGTHS: placed[15]}
+        conditioning = {} if cross is None else {CONTEXT: placed[15], CONTEXT_LENGTHS: placed[16]}
         fields = {VALIDITY_FIELD: placed[1], **dict(zip(pieces, placed[len(placed) - len(pieces):],
                                                           strict=True))}
         names = ("slots", "budgets", "keys", "tables", "cursors", "final", "history", "history_valid",
-                 "adapters", "passes", "steps", "automatons")
-        return Admission(ModelInputs(placed[0], fields, conditioning), **dict(zip(names, placed[2:14],
+                 "adapters", "passes", "steps", "automatons", "pending")
+        return Admission(ModelInputs(placed[0], fields, conditioning), **dict(zip(names, placed[2:15],
                                                                                    strict=True)))
 
     @functools.cached_property
@@ -1924,6 +1928,7 @@ class Server:
                 if row.ticket.first is None:
                     row.ticket.first = now
                 row.tokens.extend(int(token) for token in draws.token[step, slot, kept])
+                row.unfed = row.tokens[-1] if draws.pending is not None and draws.pending[step, slot] else -1
                 row.behavior.extend(float(value) for value in draws.behavior[step, slot, kept])
                 row.raw.extend(float(value) for value in draws.raw[step, slot, kept])
                 if draws.head_ids is not None:
@@ -2282,11 +2287,9 @@ def _served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Stra
     if chunk is not None and (type(chunk) is not int or chunk < 1):
         raise ValueError("chunk must be a positive number of prompt tokens per piece")
     model, layout, rounded = _served_layout(task.model, layout, capacity)
-    # A call's iterations each write a token, a speculative block's `block` of them (`Server.written`).
-    ahead = decode_steps * (1 if plan is None else plan.block)
     model, rows = _cache_rows(cache_sized(model, rounded), layout, slots, rounded, groups, chunk,
                               prefix_cache, kept.prefix_states, kept.prefix_state_every, kept.host_pages,
-                              ahead=ahead)
+                              ahead=call_writes(decode_steps, plan, admitting=True))
     if plan is not None:
         # A block's rejected keys lie past its row's committed cursor, in its own pages as in its own row,
         # which its next block writes again (`kv_cache.committed`).
@@ -2296,9 +2299,10 @@ def _served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Stra
 
 def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, groups: int, chunk: int | None,
                 prefix_cache: bool, states: int | None, every: int | None,
-                host: int = 0, *, ahead: int = 1) -> tuple[nn.Module, Rows]:
+                host: int = 0, *, ahead: int = 0) -> tuple[nn.Module, Rows]:
     """The model over its cache's layout, its pages pooled for `slots` rows of `capacity` slots in `groups`
-    where it pages, and the rows' host side (`Server.from_task`'s arguments, `ahead` its `decode_steps`). A
+    where it pages, and the rows' host side (`Server.from_task`'s arguments, `ahead` the slots past its
+    prompt the call seating a row writes, `call_writes`). A
     pool its layout names no pages of starts at every row's `SHARED_PAGES_FROM` slots, what whole rows short
     of the crossover hold, and grows with the pages its rows take (`Server._grow_pool`) to every row's whole
     capacity, which it never needs past; a pool of named pages holds those."""
@@ -2316,15 +2320,15 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
     if layout.pages is None:
         most = rows * width
         part = min(most, rows * -(-min(capacity, SHARED_PAGES_FROM) // layout.page_size))
-        count = part * groups
     else:
         most = part = layout.pages // groups
-        count = layout.pages
-    # Only a model that declares its layout has a paged one; the default pages nothing.
+    pages = [Pages(part, layout.page_size, prefix_cache=prefix_cache, host=host // groups)
+             for _ in range(groups)]
+    # Only a model that declares its layout has a paged one; the default pages nothing. Each part lays its
+    # pages and the null page every unassigned table entry names (`Pages.pool`).
     assert isinstance(model, Layered)
-    model = model.with_kv_cache(dataclasses.replace(layout, pages=count, groups=groups))
-    return model, PagedRows([Pages(part, layout.page_size, prefix_cache=prefix_cache, host=host // groups)
-                             for _ in range(groups)], chunk, width,
+    model = model.with_kv_cache(dataclasses.replace(layout, pages=pages[0].pool * groups, groups=groups))
+    return model, PagedRows(pages, chunk, width,
                             states=rows if states is None else states, every=every, ahead=ahead, most=most)
 
 

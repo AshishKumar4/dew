@@ -1012,6 +1012,45 @@ def test_a_pool_its_rows_outgrow_preempts_the_row_seated_last_which_draws_what_i
         assert_same_draws(ticket.result(), alone)
 
 
+def test_a_pool_of_one_page_serves_a_request_whose_footprint_fills_it():
+    """A sampled request whose prompt fills a pool's one page of four and whose budget is one draw, which no
+    step feeds, fits it (`written_slots`: four slots), is seated holding that page alone and draws what it
+    draws alone (row: admission and seating charged a slot for every draw, two pages)."""
+    lone = task(Sampling(temperature=0.0), capacity=8)
+    server = Server.from_task(lone, slots=1, capacity=8,
+                              cache=PagedKV(page_size=4, pages=1, prefix_cache=False))
+    ticket = server.submit("1234", 1, key=0)
+    server.run()
+    assert_same_draws(ticket.result(), lone("1234", 1, key=0))
+
+
+def test_speculative_rows_over_a_tight_pool_write_their_own_pages_alone_and_replay_their_unfed_draw():
+    """Sampled speculative blocks (`Speculative(block=3)`) over pages of four. A row whose budget's last token
+    would land past its footprint's pages (a prompt of three and a budget of six: eight slots, two pages)
+    writes no slot past them, its verify feeding no token past its budget's last (`block_step`) and every
+    table entry past a row's pages naming the null page (`NULL_PAGE`), so the row beside it, which holds the
+    pool's first page, draws what it draws alone. A pool its rows outgrow preempts the row seated last, which
+    seats again holding its last draw unfed (`Row.unfed`), as its next block feeds it first, and every
+    request draws what it draws alone."""
+    model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=1)
+    lone = TextGeneration(model, initialized(model), RunProcessor(Digits()),
+                          sampling=Sampling(temperature=1.0, strategy=Speculative(block=3)))
+    beside = Server.from_task(lone, slots=2, capacity=128, admission=2,
+                              cache=PagedKV(page_size=4, pages=16, prefix_cache=False))
+    first, short = beside.submit("1234567", 24, key=0), beside.submit("123", 6, key=1)
+    beside.run()
+    assert_same_draws(first.result(), lone("1234567", 24, key=0))
+    assert_same_draws(short.result(), lone("123", 6, key=1))
+    tight = Server.from_task(lone, slots=3, capacity=128,
+                             cache=PagedKV(page_size=4, pages=8, prefix_cache=False))
+    budgets = [PREEMPTED_BUDGET] * len(PROMPTS)
+    tickets = workload(tight.submit, budgets)
+    tight.run()
+    assert tight.preempted
+    for ticket, alone in zip(tickets, workload(lone, budgets), strict=True):
+        assert_same_draws(ticket.result(), alone)
+
+
 def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_them_to_their_reach():
     """A server whose caller names no cache, over rows of four times the measured crossover's capacity
     (`SHARED_PAGES_FROM`), pages its rows itself (`_laid`): its pool begins at every slot's crossover of

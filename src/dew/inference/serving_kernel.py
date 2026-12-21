@@ -155,6 +155,9 @@ class Admission:
     passes: jax.Array
     steps: jax.Array
     automatons: jax.Array
+    pending: jax.Array
+    """Each row's last draw its next speculative block feeds first (`DecoderState.pending`), -1 for none: a
+    preempted row's, whose prefill holds every draw before it, the draw itself the last of `steps`."""
     prefilled: tuple[DecoderState, jax.Array] | None = None
 
 
@@ -175,6 +178,9 @@ class Draws:
     raw: jax.Array
     head_ids: jax.Array | None = None
     head_log_probs: jax.Array | None = None
+    pending: jax.Array | None = None
+    """Whether each row's last draw waits for its next speculative block to feed it first
+    (`DecoderState.pending`), `[slots]`; None where rows sample a token a step."""
 
 
 def _base_rows(model: nn.Module, rows: int) -> jax.Array | None:
@@ -341,6 +347,9 @@ def _seated(state: Slots, decoder: DecoderState, real: jax.Array, admission: Adm
         return _placed(resident, incoming, finished, groups)
 
     drawing = real & admission.final
+    if decoder.pending is not None:
+        # A preempted speculative row's last draw waits unfed again, as its next block feeds it first.
+        decoder = dataclasses.replace(decoder, pending=place(decoder.pending, admission.pending))
     return (Slots(decoder,
                   place(state.tokens, history(admission.history)),
                   place(state.valid, history(admission.history_valid)),
@@ -591,7 +600,8 @@ def _speculated(model: nn.Module, params: Variables, pad_id: int, placement: Pla
             Draws(block.tokens, kept & drawn[:, None], drawn & block.stopped, drawn & block.terminated,
                   jnp.where(kept, block.behavior, 0.0), jnp.where(kept, block.raw, 0.0),
                   *((None, None) if block.head is None
-                    else block.head.kept(kept & drawn[:, None]))))
+                    else block.head.kept(kept & drawn[:, None])),
+                  pending=None if block.state.pending is None else drawn & (block.state.pending >= 0)))
 
 
 def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Placement, decoder: DecoderState,

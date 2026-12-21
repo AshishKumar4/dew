@@ -259,10 +259,17 @@ class Transfers:
     uploads: list[tuple[int, int]] = field(default_factory=list)
 
 
+NULL_PAGE = 0
+"""The page every table entry past its row's own pages names (vLLM's null block): a page of each part of a
+pool no row ever takes (`Pages`), so a table's unassigned entries name no row's keys, and a read of one reads
+keys its row's lengths mask."""
+
+
 class Pages:
     """Free, held and cached pages of one pool of `count` pages of `size` slots, with `host` page slots in
     host memory that a reclaimed prefix page goes to (`Transfers`), and with `states` the row states a
-    shared prefix is read with (`States`), a prefix on the host read as deep as one is kept."""
+    shared prefix is read with (`States`), a prefix on the host read as deep as one is kept. Its pages are
+    numbered from one: its part of the pool lays `pool` pages, the null page (`NULL_PAGE`) before them."""
 
     def __init__(self, count: int, size: int, *, prefix_cache: bool, states: States | None = None,
                  host: int = 0) -> None:
@@ -278,8 +285,8 @@ class Pages:
         self._landing: dict[int, tuple[int, bytes]] = {}
         """The device pages an owed upload writes, each with the host slot it reads and its page's hash:
         reclaimed before the copy, such a page's keys are still the slot's, which keeps them."""
-        self._free: deque[int] = deque(range(count))
-        self._holders = np.zeros(count, np.int32)
+        self._free: deque[int] = deque(range(NULL_PAGE + 1, count + 1))
+        self._holders = np.zeros(count + 1, np.int32)
         self._cached: OrderedDict[int, None] = OrderedDict()
         """Pages held by no row whose keys a prefix hash still names, oldest release first; each
         one's digest is `_hash_of`'s."""
@@ -295,6 +302,11 @@ class Pages:
         """Pages a finished request's history named past what its prompt did (`publish`'s `transient`):
         released, they are the first reclaimed, and reclaimed they are freed, never kept on the host, so a
         history gives way to every prompt's prefix; a later prompt that reads one makes it a prefix's."""
+
+    @property
+    def pool(self) -> int:
+        """The pages its part of the pool lays: its `count` and the null page (`NULL_PAGE`)."""
+        return self.count + 1
 
     @property
     def available(self) -> int:
@@ -400,7 +412,7 @@ class Pages:
     def extend(self, count: int) -> None:
         """The pool grown to `count` pages, the new ones free past the old: every page a table names keeps its
         index, as its keys keep their place (`dew.inference.serving_kernel.grown_program`)."""
-        self._free.extend(range(self.count, count))
+        self._free.extend(range(self.pool, count + 1))
         self._holders = np.concatenate([self._holders, np.zeros(count - self.count, np.int32)])
         self.count = count
 

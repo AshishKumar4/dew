@@ -1276,8 +1276,11 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     drafted = _drafted(plan, ops, state, step, keys, base, active, budget, transform, stopping, pending)
     states, candidates = drafted.steps, drafted.candidates
     proposed = jnp.stack(candidates, axis=1)
-    fed = jnp.stack([active & (origin + at < budget) & ((at == 0) | ~walking) for at in range(block_size)],
-                    axis=1)
+    # A slot is fed where a token past it is drawn: its scores are the next token's, so the budget's last
+    # token, which ends the row, is fed by none, and a row writes no slot past its footprint
+    # (`dew.inference.serving_rows.written_slots`).
+    fed = jnp.stack([active & (origin + at + 1 < budget) & ((at == 0) | ~walking)
+                     for at in range(block_size)], axis=1)
     after, verified, seen = verify(state, proposed, fed, staging=True)
     raw = [state.logits.astype(jnp.float32)] + [verified[:, at].astype(jnp.float32)
                                                 for at in range(block_size)]
