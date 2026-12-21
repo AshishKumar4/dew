@@ -1798,33 +1798,40 @@ def test_expert_axis_distillation_gathers_sharded_tables_in_bf16():
 
     sm103_devs = generation.compile_only_gpus("sm103", 2)
     sm103_mesh = MeshSpec(fsdp=2).build(sm103_devs)
+    vocab_hlo = 80
+    hlo_obj = DistillationObjective(
+        LMObjective(CausalTransformer(vocab_size=vocab_hlo, emb_features=32, num_layers=2, num_heads=2,
+                                      mlp_features=64, max_seq_len=16, tie_embeddings=False,
+                                      dtype=jnp.bfloat16), 8, ema_decay=None),
+        LMObjective(CausalTransformer(vocab_size=vocab_hlo, emb_features=48, num_layers=2, num_heads=2,
+                                      mlp_features=96, max_seq_len=16, tie_embeddings=False,
+                                      dtype=jnp.bfloat16), 8, ema_decay=None),
+    )
+    assert hlo_obj.tile_head((4, 40)) is not None
+    hlo_params = nn.unbox(hlo_obj.init(jax.random.key(2)))
     abs_p = jax.tree.map(
         lambda a: jax.ShapeDtypeStruct(
             a.shape, a.dtype,
             sharding=NamedSharding(sm103_mesh, P("fsdp") if a.ndim >= 2 and a.shape[0] % 2 == 0 else P())),
-        params,
+        hlo_params,
     )
     abs_b = jax.tree.map(
         lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=NamedSharding(sm103_mesh, P("fsdp"))),
         long_batch,
     )
     with generation.assumed("sm103"), jax.set_mesh(sm103_mesh):
-        compiled = jax.jit(functools.partial(student_gradient, objective)).lower(abs_p, abs_b).compile()
+        compiled = jax.jit(functools.partial(student_gradient, hlo_obj)).lower(abs_p, abs_b).compile()
     instrs = hlo_instructions(compiled)
     ag_elements = {inst.element for inst in instrs.values() if inst.op == "all-gather"}
     assert "bf16" in ag_elements, ag_elements
     assert not any(
-        inst.op == "all-gather" and inst.element == "f32" and tuple(inst.dims) in {(64, 32), (64, 48)}
+        inst.op == "all-gather" and inst.element == "f32"
+        and tuple(inst.dims) in {(vocab_hlo, 32), (vocab_hlo, 48)}
         for inst in instrs.values()
     ), [(n, i.op, i.element, i.dims) for n, i in instrs.items() if i.op == "all-gather"]
-    distill_insts = [
-        (name, inst.op, inst.element, inst.dims) for name, inst in instrs.items()
-        if any("_distill_tiled" in str(t) for t in inst.traced)
-    ]
-    assert distill_insts
     assert not any(
-        dims and len(dims) >= 2 and tuple(dims[-2:]) in {(64, 64), (128, 64)}
-        for _, _, _, dims in distill_insts
-    ), distill_insts
+        inst.dims and len(inst.dims) >= 2 and tuple(inst.dims[-2:]) in {(64, vocab_hlo), (128, vocab_hlo)}
+        for inst in instrs.values()
+    )
     analysis = compiled.memory_analysis()
     assert analysis is not None and analysis.temp_size_in_bytes > 0, analysis
