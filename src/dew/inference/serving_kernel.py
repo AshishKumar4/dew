@@ -71,7 +71,6 @@ from dew.sampling.decoding import LogitsTransform, StepState
 from dew.sampling.guided import Grammar
 from dew.sampling.strategies import DecoderState, Speculative, block_step, drafting_state, row_step
 from dew.sampling.text import (
-    adapter_field,
     counted,
     decode_ops,
     drafting_depths,
