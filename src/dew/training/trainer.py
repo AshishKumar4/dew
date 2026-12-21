@@ -30,7 +30,7 @@ from jax._src import core as jax_core
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeVar as DefaultTypeVar
 
-from dew import _cache, _faults
+from dew import _cache, _coordination, _faults
 from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
@@ -104,8 +104,8 @@ from dew.objectives.base import (
 )
 from dew.objectives.drawn import Held, OwnedDraws, drawn_once, traced_draw
 from dew.objectives.lm.chunked import templated_heads
-from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise, with_bounds
-from dew.optim_schedules import ScheduleBase, schedule_states, settable_rates, with_rates
+from dew.optim import OptimConfig, OptimizerSpec, ScheduleBase, declaring, layerwise
+from dew.optim_schedules import schedule_states, settable_rates, with_config_rates
 from dew.registry import Unrecordable
 from dew.scores import Summary
 from dew.state import MODEL_STATE, TrainState, drawn_in, occupied, refuse_unreplayed, rolled_back
@@ -871,15 +871,15 @@ class Trainer(Generic[Loss, Effects]):
 
     def _handed_ahead(self) -> None:
         """Take the step compiled ahead this trainer was handed, once the process is readied
-        (`ready_process`, the backend opened at the run's share): the compiler runs it where it is tuned or
-        the run's compile would tune nothing either, a step of another target refused
-        (`AheadOfTime.runnable`), again at each try; a fit takes it before it reads a batch, a placement
-        before it places, a compile before it compiles."""
+        (`ready_process`, the backend opened at the run's share): every rank agrees on target admission
+        and local refusal (`agreed_values`) before entering later collectives (row 18990)."""
         if self._ahead_handed is None:
             return
         ready_process()
-        # Held until it is taken: a step refused here is refused again at the next fit or compile.
-        self._compiler.ahead = self._ahead_handed.runnable(list(self.device_mesh.devices.flat))
+        handed, devices = self._ahead_handed, list(self.device_mesh.devices.flat)
+        admitted, verdicts = _coordination.agreed_values(
+            "ahead-of-time target admission", lambda: handed.runnable(devices), lambda s: s is not None)
+        self._compiler.ahead = admitted if all(verdicts) else None
         self._ahead_handed = None
 
     def _started(self, resume: Resume = "auto", known: Resumed | None = None) -> Start:
@@ -936,13 +936,9 @@ class Trainer(Generic[Loss, Effects]):
         config = self._config
         if config is None:
             return state
-        steps = self._shape.updates
-        horizons = config.horizons(steps, clocked=self._shape.examples is not None)
-        schedules = {group: rate for group, (rate, _) in config.grouped_rates().items()
-                     if isinstance(rate, ScheduleBase)}
-        rates, bounds = config.rates(), config.bounds()
-        return rates_set(state, lambda held: with_bounds(with_rates(held, rates, horizons, schedules, steps),
-                                                         bounds))
+        clocked = self._shape.examples is not None
+        return rates_set(state, lambda held: with_config_rates(held, config, self._shape.updates,
+                                                               clocked=clocked))
 
     def _placing(self, start: Start, *, positioned: bool
                  ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
@@ -2092,6 +2088,11 @@ class Trainer(Generic[Loss, Effects]):
                                          (self._shape.split or 1) * self.accumulation)
         branch_due = next((b for b in plan.branches if b.due(current, {**counts, "examples": crossed})), None)
         branch = None if branch_due is None else branch_due.pending(current, self.accumulation)
+        observe_due = plan.observe is not None and (plan.observe.due(current) or ending)
+        if (bool(self.phase_passes.device)
+                and (branch is not None or evaluation_due or scored or saving or observe_due)):
+            read_taken(self, run)
+            interval.check_finite(current, self._display)
         if branch is not None and checkpoints is not None:
             # Kept once at the step boundary, agreed across processes before any due save, midway evaluation,
             # or cooldown wait makes the step look complete without its pending branch (rows 17837, 18747).

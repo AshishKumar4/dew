@@ -834,11 +834,219 @@ def _check_unconstrained_and_norm_anchor_scope(mesh, mesh1, P, ax, uk_max, rng, 
     assert isinstance(out_b.sharding, NamedSharding) and out_b.sharding.mesh == mesh_b
     np.testing.assert_array_equal(np.asarray(out_b), np.asarray(x_b) + 1.0)
 
-    # 4. Shared metadata-preserving rank & reduction transforms (rows 18807, 18823).
+    # 4. Shared metadata-preserving rank & reduction transforms (rows 18807, 18823, 19015).
     u_spec = P("fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
     assert with_partitions(u_spec, ("fsdp", None), over=("fsdp",)) == P("fsdp", None)
     s_u = NamedSharding(mesh, u_spec)
     assert drop_leading(prefix_whole(s_u, 2), 2).spec == u_spec
+    _check_explicit_conv_slice_and_vmap_seams(P)
+
+
+def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
+    """Rows 19013-19016: reduced-metadata conv ingress on mixed 3D Explicit meshes, direct divisible
+    sequence slicing, shared `leading_row`/`drop_leading` rank transforms, and Explicit vmap over
+    `causal_conv1d` without passing vmap-owned axes into `manual_map`."""
+    from jax.sharding import NamedSharding
+
+    from dew.distributed.placement import MeshSpec
+    from dew.mesh import slice_sequence
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.linear import causal_conv1d, entered_conv1d, held_conv1d
+    from dew.nn.sharding import drop_leading, leading_row
+
+    # Row 19013: `P('fsdp', None, 'tensor', reduced={'sequence'})` into portable `causal_conv1d`,
+    # `held_conv1d`, and `entered_conv1d` on an 8-device Explicit mesh.
+    mesh3 = MeshSpec(fsdp=2, tensor=2, sequence=2, explicit=("fsdp", "tensor", "sequence")).build(
+        jax.devices()[:8])
+    rng = np.random.default_rng(19013)
+    x_np = rng.standard_normal((2, 6, 4)).astype(np.float32)
+    k_np = rng.standard_normal((4, 3)).astype(np.float32)
+    h_np = rng.standard_normal((2, 2, 4)).astype(np.float32)
+    docs_np = np.ones((2, 6), np.int32)
+    valid_np = np.ones((2, 6), bool)
+    ent_np = np.ones((2, 1), np.int32)
+    eh_np = h_np[:, None, :, :]
+
+    ref_c = np.asarray(causal_conv1d(jnp.asarray(x_np), jnp.asarray(k_np)))
+    ref_h, ref_hs = held_conv1d(jnp.asarray(x_np), jnp.asarray(k_np), jnp.asarray(valid_np),
+                                jnp.asarray(h_np), right_padded=True)
+    ref_e = np.asarray(entered_conv1d(jnp.asarray(x_np), jnp.asarray(k_np), jnp.asarray(valid_np),
+                                      jnp.asarray(docs_np), jnp.asarray(eh_np), jnp.asarray(ent_np)))
+
+    sh_x = jax.device_put(jnp.asarray(x_np), NamedSharding(mesh3, P("fsdp", None, "tensor")))
+    sh_k = jax.device_put(jnp.asarray(k_np), NamedSharding(mesh3, P("tensor", None)))
+    sh_h = jax.device_put(jnp.asarray(h_np), NamedSharding(mesh3, P("fsdp", None, "tensor")))
+    sh_eh = jax.device_put(jnp.asarray(eh_np), NamedSharding(mesh3, P("fsdp", None, None, "tensor")))
+    sh_v = jax.device_put(jnp.asarray(valid_np), NamedSharding(mesh3, P("fsdp", None)))
+    sh_d = jax.device_put(jnp.asarray(docs_np), NamedSharding(mesh3, P("fsdp", None)))
+    sh_ent = jax.device_put(jnp.asarray(ent_np), NamedSharding(mesh3, P("fsdp", None)))
+
+    def _arr_spec(arr):
+        assert isinstance(arr.sharding, NamedSharding)
+        return arr.sharding.spec
+
+    with jax.set_mesh(mesh3):
+        def _tag_reduced(arr):
+            sp = jax.typeof(arr).sharding.spec
+            return jax.sharding.reshard(arr, NamedSharding(mesh3, sp.update(reduced={"sequence"})))
+
+        got_c = jax.jit(lambda x, k: causal_conv1d(_tag_reduced(x), k))(sh_x, sh_k)
+        got_h, got_hs = jax.jit(
+            lambda x, k, v, h: held_conv1d(_tag_reduced(x), k, v, _tag_reduced(h), right_padded=True)
+        )(sh_x, sh_k, sh_v, sh_h)
+        got_e = jax.jit(
+            lambda x, k, v, d, eh, en: entered_conv1d(_tag_reduced(x), k, v, d, _tag_reduced(eh), en)
+        )(sh_x, sh_k, sh_v, sh_d, sh_eh, sh_ent)
+    from reference_error import assert_rows_near
+
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    for got, ref, label in ((got_c, ref_c, "conv1d"), (got_h, ref_h, "held_conv1d"),
+                            (got_hs, ref_hs, "held_conv1d state"), (got_e, ref_e, "entered_conv1d")):
+        g, r = np.asarray(got, np.float64), np.asarray(ref, np.float64)
+        assert_rows_near(g.reshape(-1, g.shape[-1]), r.reshape(-1, r.shape[-1]), label, scaled=1e-5)
+
+    # Row 19014: divisible `ModelInputs.slice_tokens` / `slice_sequence` preserves Explicit `sequence=2`
+    # directly without gathering (indivisible slices still fall back via `whole_along`).
+    seq_mesh = MeshSpec(fsdp=2, sequence=2, explicit=("fsdp", "sequence")).build(jax.devices()[:4])
+    tok_sh = jax.device_put(jnp.arange(16, dtype=jnp.int32).reshape(2, 8),
+                            NamedSharding(seq_mesh, P("fsdp", "sequence")))
+    with jax.set_mesh(seq_mesh):
+        mi = ModelInputs(tokens=tok_sh)
+        div_sliced = jax.jit(lambda m: m.slice_tokens(stop=4))(mi)
+        shifted_div = jax.jit(lambda t: slice_sequence(t, 1, 5))(tok_sh)
+        indiv = jax.jit(lambda t: slice_sequence(t, 0, 3))(tok_sh)
+        div_exe = jax.jit(lambda t: slice_sequence(t, 0, 4)).lower(tok_sh).compile()
+    assert _arr_spec(div_sliced.tokens) == P("fsdp", "sequence")
+    assert _arr_spec(shifted_div) == P("fsdp", "sequence")
+    assert _arr_spec(indiv) == P("fsdp", None)
+    assert not [i for i in hlo_instructions(div_exe).values() if i.op == "all-gather"]
+    np.testing.assert_array_equal(np.asarray(div_sliced.tokens), np.arange(16).reshape(2, 8)[:, :4])
+    np.testing.assert_array_equal(np.asarray(shifted_div), np.arange(16).reshape(2, 8)[:, 1:5])
+    np.testing.assert_array_equal(np.asarray(indiv), np.arange(16).reshape(2, 8)[:, :3])
+
+    # Row 19015 + 19016: `leading_row` routes placement through `drop_leading`, and vmapping
+    # `causal_conv1d` over an Explicit `stage` axis never passes vmap-owned `stage` into `manual_map`.
+    stage_mesh = MeshSpec(stage=2, fsdp=2, explicit=("stage", "fsdp")).build(jax.devices()[:4])
+    bank_np = rng.standard_normal((2, 2, 4, 4)).astype(np.float32)
+    kern_np = rng.standard_normal((2, 4, 3)).astype(np.float32)
+    bank_sh = jax.device_put(jnp.asarray(bank_np), NamedSharding(stage_mesh, P("stage", "fsdp", None, None)))
+    kern_sh = jax.device_put(jnp.asarray(kern_np), NamedSharding(stage_mesh, P("stage", None, None)))
+    with jax.set_mesh(stage_mesh):
+        row0 = jax.jit(lambda b: leading_row(b, (0,)))(bank_sh)
+        expected_spec = drop_leading(NamedSharding(stage_mesh, P("stage", "fsdp", None, None)), 1).spec
+        assert _arr_spec(row0) == expected_spec
+        vmapped = jax.jit(
+            jax.vmap(causal_conv1d, in_axes=(0, 0), out_axes=0, spmd_axis_name="stage")
+        )(bank_sh, kern_sh)
+    ref_vmap = np.stack([np.asarray(causal_conv1d(jnp.asarray(bank_np[i]), jnp.asarray(kern_np[i])))
+                         for i in range(2)], axis=0)
+    gv, rv = np.asarray(vmapped, np.float64), np.asarray(ref_vmap, np.float64)
+    assert_rows_near(gv.reshape(-1, gv.shape[-1]), rv.reshape(-1, rv.shape[-1]), "vmap conv1d", scaled=1e-5)
+    _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rng)
+
+
+def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rng) -> None:
+    """Verify Explicit `sequence=2` `entered_conv1d`/`causal_conv1d`, `slice_sequence` preserving `reduced`
+    without gather, and `leading_row` communicating only a single indexed row across Explicit `stage=2`."""
+    from jax.sharding import NamedSharding
+    from reference_error import assert_rows_near
+
+    from dew.mesh import slice_sequence
+    from dew.nn.linear import causal_conv1d, entered_conv1d
+    from dew.nn.sharding import leading_row
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    x_np = rng.standard_normal((2, 8, 4)).astype(np.float32)
+    k_np = rng.standard_normal((4, 3)).astype(np.float32)
+    h_np = rng.standard_normal((2, 1, 2, 4)).astype(np.float32)
+    v_np = np.ones((2, 8), bool)
+    d_np = np.ones((2, 8), np.int32)
+    e_np = np.ones((2, 1), np.int32)
+    ref_c = np.asarray(causal_conv1d(jnp.asarray(x_np), jnp.asarray(k_np), valid=jnp.asarray(v_np),
+                                     segments=jnp.asarray(d_np)))
+    ref_e = np.asarray(entered_conv1d(jnp.asarray(x_np), jnp.asarray(k_np), jnp.asarray(v_np),
+                                      jnp.asarray(d_np), jnp.asarray(h_np), jnp.asarray(e_np)))
+    sp_3d = NamedSharding(seq_mesh, P("fsdp", "sequence", None))
+    sp_2d = NamedSharding(seq_mesh, P("fsdp", "sequence"))
+    sh_x = jax.device_put(jnp.asarray(x_np), sp_3d)
+    sh_k = jax.device_put(jnp.asarray(k_np), NamedSharding(seq_mesh, P()))
+    sh_h = jax.device_put(jnp.asarray(h_np), NamedSharding(seq_mesh, P("fsdp", None, None, None)))
+    sh_v, sh_d = jax.device_put(jnp.asarray(v_np), sp_2d), jax.device_put(jnp.asarray(d_np), sp_2d)
+    sh_e = jax.device_put(jnp.asarray(e_np), NamedSharding(seq_mesh, P("fsdp", None)))
+    with jax.set_mesh(seq_mesh):
+        got_c = jax.jit(lambda x, k, v, d: causal_conv1d(x, k, valid=v, segments=d))(sh_x, sh_k, sh_v, sh_d)
+        got_e = jax.jit(entered_conv1d)(sh_x, sh_k, sh_v, sh_d, sh_h, sh_e)
+        # Sequence-replicated activations with Explicit sequence-sharded document IDs must still normalize
+        # the padded metadata operand (e.g. 2-tap conv on sequence=2 where padded width is odd).
+        sh_x_rep = jax.device_put(jnp.asarray(x_np), NamedSharding(seq_mesh, P("fsdp", None, None)))
+        sh_k2 = jax.device_put(jnp.asarray(k_np[:, :2]), NamedSharding(seq_mesh, P()))
+        ref_rep = np.asarray(causal_conv1d(jnp.asarray(x_np), jnp.asarray(k_np[:, :2]),
+                                           valid=jnp.asarray(v_np), segments=jnp.asarray(d_np)))
+        got_rep = jax.jit(lambda x, k, v, d: causal_conv1d(x, k, valid=v, segments=d))(
+            sh_x_rep, sh_k2, sh_v, sh_d)
+        # Divisible `slice_sequence` on `P(None, 'sequence', None, reduced={'fsdp'})` stays gather-free.
+        plain_seq = jax.device_put(jnp.asarray(x_np), NamedSharding(seq_mesh, P(None, "sequence", None)))
+        red_sh = NamedSharding(seq_mesh, P(None, "sequence", None, reduced={"fsdp"}))
+
+        def _slice_reduced_in_jit(t):
+            red = jax.sharding.reshard(t, red_sh)
+            sliced = slice_sequence(red, 0, 4)
+            assert jax.typeof(sliced).sharding.spec == red_sh.spec
+            return jax.sharding.reshard(sliced, NamedSharding(seq_mesh, P(None, "sequence", None)))
+
+        red_sliced = jax.jit(_slice_reduced_in_jit)(plain_seq)
+        red_exe = jax.jit(_slice_reduced_in_jit).lower(plain_seq).compile()
+    exp_seq_mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()[:4]).reshape(2, 2), ("fsdp", "sequence"),
+        axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit))
+    with jax.set_mesh(exp_seq_mesh):
+        exp_red = jax.device_put(
+            jnp.asarray(x_np), NamedSharding(exp_seq_mesh, P(None, "sequence", None, reduced={"fsdp"})))
+        exp_sliced = jax.jit(lambda t: slice_sequence(t, 0, 4))(exp_red)
+    assert isinstance(exp_sliced.sharding, NamedSharding)
+    assert exp_sliced.sharding.spec == P(None, "sequence", None, reduced={"fsdp"})
+    np.testing.assert_allclose(np.asarray(exp_sliced), x_np[:, :4], rtol=0, atol=0)
+    assert isinstance(got_c.sharding, NamedSharding) and got_c.sharding.spec == P("fsdp", "sequence", None)
+    assert isinstance(got_e.sharding, NamedSharding) and got_e.sharding.spec == P("fsdp", "sequence", None)
+    assert isinstance(got_rep.sharding, NamedSharding) and got_rep.sharding.spec == P("fsdp", None, None)
+    assert not [i for i in hlo_instructions(red_exe).values() if i.op == "all-gather"]
+    np.testing.assert_allclose(np.asarray(red_sliced), x_np[:, :4], rtol=0, atol=0)
+    assert_rows_near(np.asarray(got_c, np.float64).reshape(-1, 4), ref_c.reshape(-1, 4),
+                     "sequence causal_conv1d", scaled=1e-5)
+    assert_rows_near(np.asarray(got_e, np.float64).reshape(-1, 4), ref_e.reshape(-1, 4),
+                     "sequence entered_conv1d", scaled=1e-5)
+    assert_rows_near(np.asarray(got_rep, np.float64).reshape(-1, 4), ref_rep.reshape(-1, 4),
+                     "replicated-x sequence-doc causal_conv1d", scaled=1e-5)
+
+    # Eager and jitted `leading_row` on a multi-row `stage=2` bank communicate 1 row, reuse one option-aware
+    # `options.program` across distinct row indices (honoring `compiler_options`), and preserve `-0.0` bits.
+    from dew.nn import sharding as sharding_mod
+    from dew.nn.kernels import options as options_mod
+    from dew.telemetry.compiles import Compiles
+
+    bank8 = rng.standard_normal((8, 2, 4)).astype(np.float32)
+    bank8[5, 0, 0] = np.float32(-0.0)
+    bank8_sh = jax.device_put(jnp.asarray(bank8), NamedSharding(stage_mesh, P("stage", "fsdp", None)))
+    bank8_bf = jax.device_put(jnp.asarray(bank8, jnp.bfloat16),
+                              NamedSharding(stage_mesh, P("stage", "fsdp", None)))
+    with jax.set_mesh(stage_mesh):
+        eager_r5 = leading_row(bank8_sh, (5,))
+        with Compiles(None) as second_read:
+            eager_r2 = leading_row(bank8_sh, (2,))
+        eager_bf5 = leading_row(bank8_bf, (5,))
+        lead_exe = jax.jit(lambda b: leading_row(b, (5,))).lower(bank8_sh).compile()
+    assert second_read.count == 0, second_read.programs
+    assert (options_mod.program(sharding_mod._take_stage_row, static_argnums=(2,))
+            is not options_mod.program(sharding_mod._take_stage_row,
+                                       step=options_mod.UNGRAPHED_OPTIONS, static_argnums=(2,)))
+    assert isinstance(eager_r5.sharding, NamedSharding) and eager_r5.sharding.spec == P("fsdp", None)
+    assert np.array_equal(np.asarray(eager_r5).view(np.uint32), bank8[5].view(np.uint32))
+    assert np.array_equal(np.asarray(eager_r2).view(np.uint32), bank8[2].view(np.uint32))
+    assert bool(np.signbit(np.asarray(eager_bf5, np.float32)[0, 0]))
+    lead_comms = [i for i in hlo_instructions(lead_exe).values()
+                  if i.op in ("all-reduce", "all-gather", "collective-permute")]
+    assert lead_comms and all(8 not in (i.dims or ()) for i in lead_comms), lead_comms
 
 
 def _check_spread_and_quant_unreduced(mesh, P) -> None:

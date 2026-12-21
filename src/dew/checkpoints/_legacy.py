@@ -9,6 +9,7 @@ collection): the one migration a resume, a frozen collection's read and a saved 
 from __future__ import annotations
 
 import collections
+import types
 from collections.abc import Mapping
 from typing import NamedTuple
 
@@ -46,6 +47,10 @@ class Migration(NamedTuple):
     dropped: Mapping[Path, frozenset[str]]
     """Each mapping's keys, as the step holds them, that hold no leaf of the template (a shortcut's jump
     rows, a knot no count reaches), which a read of the step's every leaf leaves out."""
+    wrapped_schedules: Mapping[Path, object] = types.MappingProxyType({})
+    """Each scheduled hyperparameter state (`RateState` / `ProgressState`) whose pre-change checkpoint stored
+    an Optax `WrappedScheduleState(count)`, mapped to its template state so restore reads `count` alone and
+    rebuilds the stateful schedule retaining every optimizer moment."""
 
 
 WEIGHTS: Path = ("variables", "params")
@@ -95,7 +100,14 @@ def migration(template, stored) -> Migration:
             dropped[path] = frozenset(unread)
         rows.update({(*path, name): Rows(taken, written[name][axes[name]], axes[name])
                      for name, taken in kept.items()})
-    return Migration(renames, rows, dropped)
+    from dew.optim_schedules import _scheduled
+
+    wrapped_schedules = {
+        path: leaf
+        for keypath, leaf in jax.tree_util.tree_flatten_with_path(template, is_leaf=_scheduled)[0]
+        if _scheduled(leaf) and set(held.get(path := _names(keypath), ())) == {"count"}
+    }
+    return Migration(renames, rows, dropped, wrapped_schedules)
 
 
 def _mirrored(own: Mapping[Path, object]) -> dict[Path, Path]:
@@ -136,7 +148,19 @@ def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
             getattr(leaf, "sharding", None), None if recorded is None else recorded.get(written), leaf.ndim,
             found.axis))
 
-    return _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
+    tree = _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
+    if not held.wrapped_schedules:
+        return tree
+    from dew.optim_schedules import _scheduled, wrapped_schedule_state_type
+
+    wrapped_cls = wrapped_schedule_state_type()
+
+    def wrap_legacy(keypath, leaf):
+        if _scheduled(leaf) and _names(keypath) in held.wrapped_schedules:
+            return wrapped_cls(count=leaf.updates)
+        return leaf
+
+    return jax.tree_util.tree_map_with_path(wrap_legacy, tree, is_leaf=_scheduled)
 
 
 def _written_placement(placement, written, rank: int, axis: int):
@@ -168,6 +192,49 @@ def migrated(tree, held: Migration, placed=None):
     device array put there, one in host memory taken in its devices' own, a shape or a placement's leaf
     carrying it, a host array's rows taken."""
     named = migrated_paths(tree, held)
+    if held.wrapped_schedules:
+        from dew.optim_schedules import ProgressState, RateState, placed_like, wrapped_schedule_state_type
+
+        wrapped_cls = wrapped_schedule_state_type()
+
+        def is_wrapped(node) -> bool:
+            return isinstance(node, wrapped_cls)
+
+        def unwrap_legacy(keypath, leaf):
+            path = _names(keypath)
+            if not isinstance(leaf, wrapped_cls) or path not in held.wrapped_schedules:
+                return leaf
+            target = held.wrapped_schedules[path]
+            assert isinstance(target, RateState | ProgressState)
+            updates = leaf.count
+            placed_sh = updates.sharding if isinstance(updates, jax.Array) else None
+
+            def require_concrete(target_leaf, field_name: str) -> jax.Array:
+                if isinstance(target_leaf, jax.Array):
+                    return (target_leaf if placed_sh is None or target_leaf.sharding == placed_sh
+                            else jax.device_put(target_leaf, placed_sh))
+                raise ValueError(
+                    f"cannot migrate legacy WrappedScheduleState at {path!r} onto an abstract template "
+                    f"(missing concrete {field_name}): restore with an initialized or configured "
+                    "TrainState template (e.g. Trainer.initial_state() or Trainer.fit)")
+
+            def zero_progress(target_leaf) -> jax.Array:
+                if isinstance(target_leaf, jax.Array):
+                    return target_leaf
+                if isinstance(updates, jax.Array):
+                    return placed_like(0, target_leaf, placed_sh)
+                return jnp.zeros(target_leaf.shape, target_leaf.dtype)
+
+            rates = {name: require_concrete(entry, f"rates[{name!r}]")
+                     for name, entry in target.rates.items()}
+            if isinstance(target, RateState):
+                horizons = {name: require_concrete(entry, f"horizons[{name!r}]")
+                            for name, entry in target.horizons.items()}
+                return RateState(updates, rates, horizons)
+            marks = {name: zero_progress(entry) for name, entry in target.marks.items()}
+            return ProgressState(updates, rates, marks, zero_progress(target.held))
+
+        named = jax.tree_util.tree_map_with_path(unwrap_legacy, named, is_leaf=is_wrapped)
     if not held.rows:
         return named
     targets = {} if placed is None else {_names(path): getattr(leaf, "sharding", leaf) for path, leaf
@@ -274,7 +341,8 @@ def _below(held: Migration, name: str) -> Migration:
     def below[Value](entries: Mapping[Path, Value]) -> dict[Path, Value]:
         return {path[1:]: value for path, value in entries.items() if path[:1] == (name,)}
 
-    return Migration(below(held.renames), below(held.rows), below(held.dropped))
+    return Migration(below(held.renames), below(held.rows), below(held.dropped),
+                     below(held.wrapped_schedules))
 
 
 def _rekeyed(tree, renames: Mapping[Path, Mapping[str, str]], path: Path = (), *,

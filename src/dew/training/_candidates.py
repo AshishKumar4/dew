@@ -501,8 +501,11 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
     given = placed_shapes(batch, placement)
     if prepares_apart:
         prep_prog = prepare_program(stepping, placement, split)
-        prep_micros_aval, prep_admitted_aval = jax.eval_shape(prep_prog, given)
-        prep_micro_aval = prep_micros_aval[0]
+        if candidate.prepare_signature is not None:
+            prep_micro_aval, prep_admitted_aval = candidate.prepare_signature
+        else:
+            prep_micros_aval, prep_admitted_aval = jax.eval_shape(prep_prog, given)
+            prep_micro_aval = prep_micros_aval[0]
         prep_micro_sharding = jax.tree.map(lambda leaf: leaf.sharding, prep_micro_aval)
         prep_admitted_sharding = None if prep_admitted_aval is None else replicated
         prepare = companion(prep_prog, given)
@@ -705,7 +708,9 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
                           queued=queued, prepared_live=prepared_live, prepared_arg=prepared_arg, once=once,
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
-                          traced=programs[-1] if programs else None, share=_rows_share(given))
+                          traced=programs[-1] if programs else None, share=_rows_share(given),
+                          prepare_signature=((prep_micro_aval, prep_admitted_aval)
+                                             if prepares_apart else None))
     return candidate, traced
 
 

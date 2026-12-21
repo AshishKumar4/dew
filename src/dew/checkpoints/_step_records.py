@@ -617,15 +617,15 @@ def _step_ramp_record(provenance: StepProvenance) -> Mapping[str, object] | None
 
 
 def preserve_legacy_ramp(run_directory: str, extra: Sequence[StepProvenance] = (), *,
-                         admitted_modern: bool = False, incoming_ramped: bool = True) -> None:
+                         incoming_ramped: bool = True) -> None:
     """Freeze all attested outgoing legacy generations across `run_directory`, its outgoing `run.json`'s
     rank-0 local tier, and any already-admitted generation in `extra` once before `run.json` is overwritten,
     so an interrupted relaxed resume, moved local tier, local-tier loss, or direct `RunConfig.save` keeps
     every attested generation's ramp and never attributes the new `run.json`'s ramp to an older cursor.
     Skips remote URIs without an existing sidecar (where mutable `run.json` is never attested), modern
-    self-describing saves, unramped-to-unramped overwrites (where neither outgoing nor incoming `run.json`
-    states a ramp), and repeated calls for the same directory, reading outgoing facts and each distinct
-    legacy generation once (row 18805)."""
+    self-describing saves (checked per outgoing tier), unramped-to-unramped overwrites (where neither
+    outgoing nor incoming `run.json` states a ramp), and repeated calls for the same directory, reading
+    outgoing facts and each distinct legacy generation once (rows 18805, 19090)."""
     from dew.data.ramp import recorded_ramp_record
 
     if "://" in run_directory:
@@ -634,8 +634,6 @@ def preserve_legacy_ramp(run_directory: str, extra: Sequence[StepProvenance] = (
     same_dir = str(root)
     legacy_file = root / LEGACY_RAMP_FILE
     if "://" in same_dir or _PRESERVED_RUN_DIR.get() == same_dir or legacy_file.exists():
-        return
-    if admitted_modern and not extra:
         return
     outgoing = _read_local_json_with_mtime(root / "run.json")
     if outgoing is None:

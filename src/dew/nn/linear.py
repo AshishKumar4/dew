@@ -86,6 +86,7 @@ from .sharding import (
     manual_map,
     on_shards,
     placed_on_mesh,
+    reductions_dropped,
     rows_like,
     sequence_heads,
     sequence_shards,
@@ -98,6 +99,12 @@ from .sharding import (
 
 Pieces = Sequence[tuple[int, int | None]]
 """`causal_conv1d`'s `parts`: each piece's width and the head its l2 norm runs over, or None."""
+
+
+def _conv_normalized[T](tree: T) -> T:
+    """Resolve `unreduced` sums and drop Explicit `reduced` metadata at shared convolution ingress before
+    zero-padding, stream concatenation, and gathers (rows 18819, 19013)."""
+    return reductions_dropped(sums_taken(tree))
 
 
 @overload
@@ -147,14 +154,13 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     take an fsdp run's convs too; a mesh splitting the time or channel axis
     leaves the conv to XLA's partitioner.
     """
-    # Resolve partial activation sums before zero-padding and nonlinear activation so both the row-sharded
-    # `manual_map` path and `xla_conv1d` see the true sum and keep the genuine row split (row 18819).
     x = sums_taken(x)
     dtype = x.dtype if dtype is None else jnp.dtype(dtype)
     rows = _row_split(x)
     if rows is not None:
         out = _per_row_shard(x, kernel, activation, bias, valid, segments, parts, dtype, rows)
     else:
+        x = reductions_dropped(x)
         pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
         case = short_conv.ConvCase(placed=_template_runs(), whole=not automatic_axes(), shape=x.shape,
                                    dtype=jnp.dtype(x.dtype), out=dtype, taps=kernel.shape[-1], parts=pieces)
@@ -229,41 +235,46 @@ def entered_conv1d(x, kernel, valid, documents, held, entered, *, bias=None, par
     `documents` `[B, S]` numbers each token's document from 1 (0 on padding) and `valid` marks the real
     tokens, each document's a run of them: a call over forks, each document convolving after its chain's
     last `K - 1` tokens (`forked_conv`). XLA's arithmetic, `xla_conv1d`'s."""
-    # Resolve partial activation sums before zero-padding and nonlinear activation so both the row-sharded
-    # `manual_map` path and `xla_conv1d` see the true sum and keep the genuine row split (row 18819).
-    x = sums_taken(x)
-    dtype = x.dtype if dtype is None else jnp.dtype(dtype)
-    batch, length, _ = x.shape
-    taps_count = kernel.shape[1]
-    wide = jnp.promote_types(at_least_fp32(x.dtype), dtype)
-    padded = jnp.pad(x, ((0, 0), (taps_count - 1, 0), (0, 0))).astype(wide)
-    real = jnp.asarray(valid, bool)
-    documents = jnp.asarray(documents, jnp.int32)
-    # Each real token's count of the real tokens before it in its document, and the history slot it enters.
-    begins = real & (jnp.pad(documents, ((0, 0), (1, 0)), constant_values=-1)[:, :-1] != documents)
-    rank = document_ranks(real, begins)
-    slot = jnp.take_along_axis(jnp.asarray(entered, jnp.int32), jnp.maximum(documents - 1, 0), axis=1) - 1
-    slot = jnp.where(documents > 0, slot, -1)
-    rows = jnp.arange(batch)[:, None]
-    history = jnp.asarray(held).astype(wide)
+    x, held = _conv_normalized((x, held))
 
-    def read(tap):
-        """The token `K - 1 - tap` before each, of its own document, else of the history it enters."""
-        inside = padded[:, tap:tap + length]
-        if tap == taps_count - 1:
-            return inside
-        behind = history[rows, jnp.maximum(slot, 0), jnp.clip(tap + rank, 0, taps_count - 2)]
-        behind = jnp.where((slot >= 0)[..., None], behind, 0)
-        return jnp.where((rank >= taps_count - 1 - tap)[..., None], inside, behind)
+    def run(x_in, valid_in, docs_in):
+        out_dtype = x_in.dtype if dtype is None else jnp.dtype(dtype)
+        batch, length, _ = x_in.shape
+        taps_count = kernel.shape[1]
+        wide = jnp.promote_types(at_least_fp32(x_in.dtype), out_dtype)
+        padded = jnp.pad(x_in, ((0, 0), (taps_count - 1, 0), (0, 0))).astype(wide)
+        real = jnp.asarray(valid_in, bool)
+        docs = jnp.asarray(docs_in, jnp.int32)
+        # Each real token's count of earlier real tokens in its document, and the history slot it enters.
+        begins = real & (jnp.pad(docs, ((0, 0), (1, 0)), constant_values=-1)[:, :-1] != docs)
+        rank = document_ranks(real, begins)
+        slot = jnp.take_along_axis(jnp.asarray(entered, jnp.int32), jnp.maximum(docs - 1, 0), axis=1) - 1
+        slot = jnp.where(docs > 0, slot, -1)
+        rows = jnp.arange(batch)[:, None]
+        history = jnp.asarray(held).astype(wide)
+        out_sharding = explicit_placement(jax.typeof(x_in))
 
-    taps = kernel.astype(wide)
-    spread_bias = None if bias is None else short_conv.conv_bias(bias.astype(wide), x.shape[:2])
-    windows = short_conv.preactivation([read(tap) for tap in range(taps_count)],
-                                       short_conv.spread_taps(taps, x.shape[:2]), spread_bias)
-    if activation:
-        windows = silu(windows)
-    windows = jnp.where(real[:, :, None], windows, 0)
-    return short_conv.conv_pieces(windows, parts, dtype)
+        def read(tap):
+            """The token `K - 1 - tap` before each, of its own document, else of the history it enters."""
+            inside = padded[:, tap:tap + length]
+            if tap == taps_count - 1:
+                return inside
+            indices = (rows, jnp.maximum(slot, 0), jnp.clip(tap + rank, 0, taps_count - 2))
+            behind = (history.at[indices].get(out_sharding=out_sharding)
+                      if out_sharding is not None else history[indices])
+            behind = jnp.where((slot >= 0)[..., None], behind, 0)
+            return jnp.where((rank >= taps_count - 1 - tap)[..., None], inside, behind)
+
+        taps = kernel.astype(wide)
+        spread_bias = None if bias is None else short_conv.conv_bias(bias.astype(wide), x_in.shape[:2])
+        windows = short_conv.preactivation([read(tap) for tap in range(taps_count)],
+                                           short_conv.spread_taps(taps, x_in.shape[:2]), spread_bias)
+        if activation:
+            windows = silu(windows)
+        windows = jnp.where(real[:, :, None], windows, 0)
+        return short_conv.conv_pieces(windows, parts, out_dtype)
+
+    return short_conv.with_whole_sequence(x, (valid, documents), run)
 
 
 def document_tails(x, valid, documents, width: int, count: int):
@@ -323,6 +334,7 @@ def held_conv1d(x, kernel, valid, held=None, *, bias=None, segments=None, right_
     Qwen3.5-0.8B gated delta net's decode step took 338 against 57 us, 170
     against 41 with bf16 parameters (CUPTI); at 8 rows the projection is a
     GEMM and the barrier changes nothing."""
+    x, held = _conv_normalized((x, held))
     if held is not None:
         x = jax.lax.optimization_barrier(x)
     width = kernel.shape[-1] - 1
@@ -426,6 +438,7 @@ def conv_windows(x, kernel_size: int, valid, held=None, *, segments=None, right_
     or with `each` the one after each token (`stream_histories`):
     `held_conv1d`'s stream (`_stream`), so a padding slot, a gap, another packed document's input and the
     held history read as its convolution reads them, a padding slot's window zero."""
+    x, held = _conv_normalized((x, held))
     width = kernel_size - 1
     length = x.shape[1]
     read = _stream(x, width, valid, held, segments, right_padded=right_padded)

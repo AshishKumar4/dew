@@ -508,6 +508,94 @@ def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
     return cal
 
 
+def _expected_mosaic_smem(kernel, *, include_reduction: bool) -> tuple[int, int]:
+    """Expected `(total_smem_bytes, reduction_scratch_bytes)` from Mosaic GPU's resource estimator."""
+    from collections.abc import Mapping
+
+    from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as plgpu_lowering
+    from jax.experimental.mosaic import gpu as mgpu
+
+    from dew.nn.kernels.templates import resources
+
+    (mesh,) = kernel.params["meshes"]
+    raw_params = kernel.params["compiler_params"]
+    params = raw_params.get("mosaic_gpu") if isinstance(raw_params, Mapping) else raw_params
+    assert isinstance(params, plgpu_core.CompilerParams)
+    axes = plgpu_lowering._AxisNames(mesh.grid_names, mesh.cluster_names, mesh.thread_name).reverse()
+    estimated = plgpu_lowering._estimate_resources(
+        plgpu_lowering.ResourceEstimatorContext(
+            reduction_scratch_bytes=params.reduction_scratch_bytes if include_reduction else 0,
+            axis_names=axes,
+            lowering_semantics=params.lowering_semantics,
+        ),
+        kernel.params["jaxprs"][0],
+    )
+    barrier_total = sum(
+        barrier.num_barriers * resources.BARRIER_BYTES
+        for barrier in estimated.barriers
+        if isinstance(barrier, mgpu.Barrier | mgpu.ClusterBarrier)
+    )
+    tmem_total = (
+        resources.TMEM_ADDRESS_BYTES
+        if (estimated.tmem_scratch_cols + estimated.tmem_collective_scratch_cols) > 0
+        else 0
+    )
+    return estimated.smem_scratch_bytes + barrier_total + tmem_total, params.reduction_scratch_bytes
+
+
+def _assert_sm80_reduction_exact_smem() -> None:
+    """Row 19242: verify exact per-CTA SMEM bytes via Mosaic GPU's `lowering._estimate_resources` on
+    both a multi-stage `sm80` `linear_ce` launch and a `rows.map_rows` reduction launch where
+    `reduction_scratch_bytes` strictly increases the CTA SMEM peak."""
+    from dew.nn.kernels.templates import emission, outputs, rows
+    from dew.nn.kernels.templates.gemm import linear_ce as lce_tpl
+
+    a100 = generation.gpu_target("sm80")
+    x_spec = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
+    w_spec = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
+    t_spec = jax.ShapeDtypeStruct((128,), jnp.int32)
+    row_spec = jax.ShapeDtypeStruct((4, 128), jnp.float32)
+    with generation.assumed(a100):
+        lce_tiles = lce_tpl.derive_linear_ce((128, 128, 128), jnp.bfloat16, a100)
+        assert lce_tiles is not None
+        lce_jaxpr = jax.make_jaxpr(
+            lambda x_in, w_in, t_in: lce_tpl.linear_ce(
+                x_in,
+                w_in,
+                t_in,
+                tiles=lce_tiles,
+                multiprocessors=a100.multiprocessors,
+                interpret=False,
+            )
+        )(x_spec, w_spec, t_spec).jaxpr
+        row_jaxpr = jax.make_jaxpr(
+            lambda x_in: rows.map_rows(
+                x_in,
+                lambda row, values: (values - row.argmax(values)[0],),
+                out_type=lambda padded: (
+                    outputs.output(jnp.float32, outputs.axis(padded, 0), outputs.axis(padded, 1)),
+                ),
+                name="row_max_probe",
+                pad=-jnp.inf,
+            )
+        )(row_spec).jaxpr
+    lce_found = emission.launched_kernels(lce_jaxpr)
+    assert lce_found is not None and len(lce_found) >= 1
+    lce_kernel, lce_counted = lce_found[0]
+    emitted_lce, _ = emission.emitted_launch(lce_kernel, lce_counted, a100)
+    expected_lce, lce_red = _expected_mosaic_smem(lce_kernel, include_reduction=True)
+    assert lce_red > 0 and emitted_lce.shared_bytes_cta == expected_lce
+
+    row_found = emission.launched_kernels(row_jaxpr)
+    assert row_found is not None and len(row_found) == 1
+    row_kernel, row_counted = row_found[0]
+    emitted_row, _ = emission.emitted_launch(row_kernel, row_counted, a100)
+    expected_row, row_red = _expected_mosaic_smem(row_kernel, include_reduction=True)
+    unreduced_row, _ = _expected_mosaic_smem(row_kernel, include_reduction=False)
+    assert row_red > 0 and emitted_row.shared_bytes_cta == expected_row
+    assert emitted_row.shared_bytes_cta > unreduced_row
+
+
 def _assert_selector_layer2_calibration() -> None:
     """Rows 18776, 18913-18917 (CM02): `Selective`, `merged`, and `MosaicForward`/`MosaicBackward`
     route active cells through `facts.quote_emitted` / `facts.calibrated_seconds` while keeping
@@ -533,12 +621,20 @@ def _assert_selector_layer2_calibration() -> None:
     real_cal = facts.calibrated_seconds
     assert facts.calibration_active(b200, "recurrence")
     bwd_bound = selective.SELECTIVE.bind(*mamba_ops(16), training=True, interpret=True)
-    bwd_calls: list[tuple[int, float, float]] = []
+    bwd_calls: list[tuple[int, float, float, int | None, float]] = []
 
     def _spy_bwd_cal(target, family, launches, physics_seconds, **kwargs):
         calibrated = real_cal(target, family, launches, physics_seconds, **kwargs)
         if family == "recurrence":
-            bwd_calls.append((int(launches[0]["programs"]), physics_seconds, calibrated))
+            feats = facts.extract_quote_features(target, launches, physics_seconds)
+            assert feats is not None
+            bwd_calls.append((
+                int(launches[0]["programs"]),
+                physics_seconds,
+                calibrated,
+                launches[0]["shared_bytes_cta"],
+                float(feats[10]),
+            ))
         return calibrated
 
     with pytest.MonkeyPatch.context() as mp, generation.assumed(b200):
@@ -546,60 +642,66 @@ def _assert_selector_layer2_calibration() -> None:
         mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
         base._DERIVED.clear()
         bwd_tiles = selective.SELECTIVE.derived(bwd_bound, b200)
-    # Row 18950: real shipped `b200/recurrence` calibrator (zero activation/predictor mocks) prices both
-    # walked and blocked candidates through `emission.price_launches` with distinct residual multipliers.
+    # Rows 18950 & 19242: real shipped `b200/recurrence` calibrator prices both walked and blocked
+    # candidates through `emission.price_launches` with real per-CTA SMEM (`shared_bytes_cta > 0`
+    # and `smem_pressure > 0`) and distinct residual multipliers.
     assert bwd_tiles is not None and len(bwd_calls) == 2, (bwd_tiles, bwd_calls)
-    assert all(cal != raw and cal > 0.0 for _, raw, cal in bwd_calls), bwd_calls
-    ratios = [cal / raw for _, raw, cal in bwd_calls]
+    assert all(cal != raw and cal > 0.0 for _, raw, cal, _, _ in bwd_calls), bwd_calls
+    assert all(
+        smem is not None and smem > 0 and press > 0.0 for _, _, _, smem, press in bwd_calls
+    ), bwd_calls
+    ratios = [cal / raw for _, raw, cal, _, _ in bwd_calls]
     assert ratios[0] != ratios[1], (bwd_calls, ratios)
+    _assert_sm80_reduction_exact_smem()
 
     fwd_bound = selective.SELECTIVE.bind(*mamba_ops(512), training=False, interpret=True)
-    # Row 19025: verify active forward calibration through `SELECTIVE.derived` -> `_forward_seconds`
-    # -> `emission.price_launches` -> `facts.calibrated_seconds` on forward-eligible `sm90` (`h100`).
+    # Rows 19025, 19093: verify active forward calibration through `SELECTIVE.derived` -> `_forward_seconds`
+    # -> `emission.price_launches` -> `facts.calibrated_seconds` on `h100`, proving reversing calibrated
+    # forward costs reverses the selected schedule.
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     fwd_cal_calls: list[tuple[float, float]] = []
 
-    def _spy_fwd_cal(target, family, launches, physics_seconds, **kwargs):
-        calibrated = real_cal(target, family, launches, physics_seconds, **kwargs)
-        if family == "recurrence":
-            fwd_cal_calls.append((physics_seconds, calibrated))
-        return calibrated
-
     # Shipped `h100/recurrence` is natively active (zero calibrator mocks).
     assert facts.calibration_active(h100, "recurrence")
-    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
-        mp.setattr(facts, "calibrated_seconds", _spy_fwd_cal)
-        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
-        base._DERIVED.clear()
-        active_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
-    assert active_fwd_tiles is not None and len(fwd_cal_calls) == 2, (active_fwd_tiles, fwd_cal_calls)
-    assert all(cal != raw and cal > 0.0 for raw, cal in fwd_cal_calls), fwd_cal_calls
+
+    def _run_fwd_selection(prefer_first: bool):
+        seen_idx = 0
+
+        def _spy_fwd_cal(target, family, launches, physics_seconds, **kwargs):
+            nonlocal seen_idx
+            calibrated = real_cal(target, family, launches, physics_seconds, **kwargs)
+            if family == "recurrence":
+                fwd_cal_calls.append((physics_seconds, calibrated))
+                scale = (0.01 if seen_idx == 0 else 100.0) if prefer_first else (
+                    100.0 if seen_idx == 0 else 0.01)
+                seen_idx += 1
+                return physics_seconds * scale
+            return calibrated
+
+        with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+            mp.setattr(facts, "calibrated_seconds", _spy_fwd_cal)
+            mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
+            base._DERIVED.clear()
+            return selective.SELECTIVE.derived(fwd_bound, h100)
+
+    fwd_first = _run_fwd_selection(prefer_first=True)
+    fwd_second = _run_fwd_selection(prefer_first=False)
+    assert fwd_first is not None and fwd_second is not None and fwd_first != fwd_second, (
+        fwd_first, fwd_second, fwd_cal_calls)
+    assert len(fwd_cal_calls) == 4 and all(cal != raw and cal > 0.0 for raw, cal in fwd_cal_calls), (
+        fwd_cal_calls)
 
     # Row 18948: an uncalibrated sm90 target routes through shared `facts.price_emitted` and skips
     # residual feature/quote construction (`quote_emitted` / `calibrated_seconds` never called).
     uncal_sm90 = generation.gpu_target("NVIDIA H100 NVL")
     assert not facts.calibration_active(uncal_sm90, "recurrence")
-    inactive_quotes, inactive_cals = 0, 0
-    real_quote_emitted = facts.quote_emitted
-
-    def _forbid_sel_quote(launches, target):
-        nonlocal inactive_quotes
-        inactive_quotes += 1
-        return real_quote_emitted(launches, target)
-
-    def _forbid_sel_cal(target, family, launches, physics_seconds, **kwargs):
-        nonlocal inactive_cals
-        inactive_cals += 1
-        return real_cal(target, family, launches, physics_seconds, **kwargs)
-
     with pytest.MonkeyPatch.context() as mp, generation.assumed(uncal_sm90):
-        mp.setattr(facts, "quote_emitted", _forbid_sel_quote)
-        mp.setattr(facts, "calibrated_seconds", _forbid_sel_cal)
+        mp.setattr(facts, "quote_emitted", lambda *_a, **_kw: pytest.fail("must skip quote"))
+        mp.setattr(facts, "calibrated_seconds", lambda *_a, **_kw: pytest.fail("must skip cal"))
         mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
         base._DERIVED.clear()
         inactive_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, uncal_sm90)
-    assert inactive_fwd_tiles is not None and inactive_quotes == 0 and inactive_cals == 0, (
-        inactive_fwd_tiles, inactive_quotes, inactive_cals)
+    assert inactive_fwd_tiles is not None
     _assert_selector_fwd_flip(fwd_bound, h100)
     _assert_merged_layer2_calibration(b200)
 

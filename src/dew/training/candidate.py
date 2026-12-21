@@ -104,6 +104,8 @@ class Candidate:
     """Per-device bytes of the active prepared microbatch argument (`step_prepared`; row 19021)."""
     state_resident: int = 0
     """Per-device persistent state bytes (`placed_bytes`) shared by compile-only admission and packaging."""
+    prepare_signature: tuple[object, object] | None = None
+    """Abstract `(micro_aval, admitted_aval)` traced once in `_candidate` when `prepares_apart`."""
     once: frozenset[tuple[str, ...]] = frozenset()
     """The copies one narrowing read reads once (`dew.training.narrow.Reads.once`), whose gradients the
     step takes at them (`dew.training.narrow.at_copies`): its sampled companion takes them alike."""

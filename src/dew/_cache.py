@@ -1157,6 +1157,25 @@ def untraced[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
     return variable
 
 
+_EXECUTABLE_ONLY: contextvars.ContextVar[int] = untraced(
+    contextvars.ContextVar("executable_only", default=0))
+
+
+def in_executable_only() -> bool:
+    """Whether the current context is inside an `executable_only` block forbidding new JAX traces."""
+    return _EXECUTABLE_ONLY.get() > 0
+
+
+@contextlib.contextmanager
+def enter_executable_only() -> Iterator[None]:
+    """Increment `executable_only` nesting depth with scoped ContextVar token restoration."""
+    token = _EXECUTABLE_ONLY.set(_EXECUTABLE_ONLY.get() + 1)
+    try:
+        yield
+    finally:
+        _EXECUTABLE_ONLY.reset(token)
+
+
 class Same:
     """A value that hashes by no value of its own, held by itself: equal to its own holder alone, and kept
     alive while a key holds it, so no other value takes its identity. The one such holder of a trace's keys

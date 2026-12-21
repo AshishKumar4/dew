@@ -953,6 +953,26 @@ def _fuse_oracle_estimates(
     )
 
 
+def _prior_estimate(
+    entry: _Priced,
+    policy: _CellPolicy | None,
+    sku: str,
+    family: str,
+    *,
+    profile: cost.NodeSiliconProfile | None = None,
+    ranker: cost.GraphScheduleRanker | None = None,
+) -> cost.ResidualEstimate:
+    """Calibrated Layer 2/hybrid prior for `entry` when `policy` is active, else analytical prior."""
+    from dew._rime import facts as cost
+
+    if policy is not None:
+        fitted, use_features = policy.resolve(entry.features)
+        return _estimate_priced(
+            fitted, entry, sku, family, use_features=use_features, profile=profile, ranker=ranker,
+        )
+    return cost.ResidualEstimate.from_lognormal(entry.seconds, math.log(entry.seconds), 0.35)
+
+
 def _ranked(
     space: Sequence[Hashable],
     prices: Mapping[Hashable, _Priced | None],
@@ -1033,16 +1053,9 @@ def _ranked(
                 else:
                     entry = prices[space[at]]
                     assert entry is not None
-                    if policy is not None:
-                        fitted, use_features = policy.resolve(entry.features)
-                        mixed.append(_estimate_priced(
-                            fitted, entry, sku, family, use_features=use_features,
-                            profile=active_profile, ranker=calibration.ranker,
-                        ))
-                    else:
-                        mixed.append(
-                            cost.ResidualEstimate.from_lognormal(entry.seconds, math.log(entry.seconds), 0.35)
-                        )
+                    mixed.append(_prior_estimate(
+                        entry, policy, sku, family, profile=active_profile, ranker=calibration.ranker,
+                    ))
             chosen = cost.select_candidates(mixed, min_prob_best=LIKELY)
     assert chosen is not None
     regret = {priced_at[i]: chosen.expected_regret[i] for i in range(len(priced_at))}
@@ -1127,16 +1140,27 @@ def _abstract_specs_and_fill(
     return programs.holes((ba.args, ba.kwargs), tuning_mod._standing_in, is_leaf=tuning_mod._standing_in)
 
 
+class _OracleSelection(NamedTuple):
+    """Result of off-GPU `nvgpu-lean` finalist refinement: observed simulator timings (only timed
+    candidates) and the settled `winner` (`None` when the incumbent could not be compared or an untimed
+    candidate still leads under `CandidateSelection`)."""
+
+    observations: Timings
+    winner: Hashable | None
+
+
 def _oracle_measured(
     op: KernelOp,
     ba: tokamax.BoundArguments,
     calls: Sequence[Observed] = (),
     *,
     export_platforms: tuple[str, ...] = ("cuda",),
-) -> Timings:
+) -> _OracleSelection:
     """Off-GPU target-driven finalist ranking through `nvgpu-lean` (`silicon_cal.oracle_time_finalists`
     + `facts.refine_finalists_with_oracle`) using abstract `ShapeDtypeStruct` specs alone — zero parent
-    device allocation and zero CUPTI — returning in-process `Timings` for `_settle` to install."""
+    device allocation and zero CUPTI. Keeps the incumbent and `xla_seconds > 0` candidates in ranking with
+    their priors, and leaves the incumbent installed whenever the oracle could not compare it or an untimed
+    candidate still leads (rows 19241, 19269)."""
     from dew._rime import facts as cost
     from dew.nn.kernels import silicon_cal
 
@@ -1145,71 +1169,71 @@ def _oracle_measured(
     replays = tuning_evidence.bound_replays(admission) if admission is not None else None
     with _placed_in(placed):
         target = generation.gpu_target()
-        kind = target.device_kind
-        family = op.resolved_calibration_family
+        kind, family = target.device_kind, op.resolved_calibration_family
+        derived = (admission.derived if admission is not None
+                   else op.tuning_config(_live_bucket(op, ba).heuristics_config))
         specs, fill = _abstract_specs_and_fill(ba)
         space = _space(op, ba, calls)
         timed_by_cfg = {cfg: _timed(op, fill, cfg, replays) for cfg in space}
         prices = {cfg: _priced(timed_by_cfg[cfg], specs) for cfg in space}
     if not silicon_cal.oracle_enabled_for(target):
-        return Timings({})
-    sku = _sku(kind)
-    cal = _calibration(kind)
+        return _OracleSelection(Timings({}), None)
+    sku, cal = _sku(kind), _calibration(kind)
     policy = cal._policy_for(sku, family)
     ranked, wanted = _shortlist(
         op, ba, space, prices, admission=admission, placed=placed, kind=kind, family=family,
         oracle_timings={},
     )
-    finalists = [
-        cfg for cfg in ranked[:wanted]
+    shortlist = [cfg for cfg in ranked[:wanted] if prices.get(cfg) is not None]
+    if derived in prices and prices[derived] is not None and derived not in shortlist:
+        shortlist.insert(0, derived)
+    sim_pool = [
+        cfg for cfg in shortlist
         if (entry := prices.get(cfg)) is not None and entry.xla_seconds == 0.0
     ]
-    if policy is None and len(finalists) >= 2:
-        # Uncalibrated SKU: derive the oracle finalist set from analytical uncertainty via
-        # `select_candidates` instead of forwarding the whole space or a fixed cap (row 19165).
+    if policy is None and len(sim_pool) >= 2:
+        # Uncalibrated SKU: derive the oracle finalist set via `select_candidates` (row 19165).
         prior_estimates = [
-            cost.ResidualEstimate.from_lognormal(
-                entry.seconds, math.log(entry.seconds), 0.35
-            )
-            for cfg in finalists
-            if (entry := prices[cfg]) is not None
+            _prior_estimate(entry, None, sku, family)
+            for cfg in sim_pool if (entry := prices[cfg]) is not None
         ]
         prior_sel = cost.select_candidates(prior_estimates, min_prob_best=LIKELY)
-        finalists = [finalists[i] for i in prior_sel.shortlist]
-    if len(finalists) < 2:
-        return Timings({})
+        narrowed = [sim_pool[i] for i in prior_sel.shortlist]
+        sim_pool = (
+            [derived, *(c for c in narrowed if c != derived)] if derived in sim_pool else narrowed
+        )
+    elif derived in sim_pool:
+        sim_pool = [derived, *(c for c in sim_pool if c != derived)]
+    if len(sim_pool) < 2:
+        return _OracleSelection(Timings({}), None)
     launch_counts = {
-        cfg: max(1, entry.launch_count)
-        for cfg in finalists
-        if (entry := prices.get(cfg)) is not None
+        cfg: max(1, entry.launch_count) for cfg in sim_pool if (entry := prices.get(cfg)) is not None
     }
     oracle = silicon_cal.oracle_time_finalists(
-        timed_by_cfg,
-        specs,
-        finalists,
-        kind=kind,
-        target=target,
-        placed=placed,
-        op=op,
-        launch_counts=launch_counts,
-        export_platforms=export_platforms,
+        timed_by_cfg, specs, sim_pool, kind=kind, target=target, placed=placed, op=op,
+        launch_counts=launch_counts, export_platforms=export_platforms,
     )
     if not oracle:
-        return Timings({})
-    fused, _ = _fuse_oracle_estimates(
-        finalists,
-        prices,
-        oracle,
-        cal,
-        policy,
-        sku,
-        family,
-        profile=cost.silicon_profile(kind),
+        return _OracleSelection(Timings({}), None)
+    profile = cost.silicon_profile(kind)
+    fused_sim, _ = _fuse_oracle_estimates(
+        sim_pool, prices, oracle, cal, policy, sku, family, profile=profile,
     )
-    fused_by_cfg = dict(zip(finalists, fused, strict=True))
+    fused_by_cfg = dict(zip(sim_pool, fused_sim, strict=True))
+    mixed_estimates: list[cost.ResidualEstimate] = []
+    for cfg in shortlist:
+        if cfg in fused_by_cfg:
+            mixed_estimates.append(fused_by_cfg[cfg])
+        else:
+            entry = prices[cfg]
+            assert entry is not None
+            mixed_estimates.append(_prior_estimate(
+                entry, policy, sku, family, profile=cal.profile, ranker=cal.ranker,
+            ))
+    selection = cost.select_candidates(mixed_estimates, min_prob_best=LIKELY)
     # Admit ONLY candidates that actually received observed simulator timings as BenchmarkData;
-    # untimed candidates keep their analytical priors in `fused` without fabricating timings (19165).
-    return Timings({
+    # untimed candidates keep their analytical priors without fabricating timings (row 19165).
+    observations = Timings({
         cfg: tokamax.BenchmarkData(
             compile_time_ms=0.0,
             lower_time_ms=0.0,
@@ -1220,9 +1244,14 @@ def _oracle_measured(
             },
             evaluation_times_ms=(math.exp(fused_by_cfg[cfg].log_mu) * 1e3,),
         )
-        for cfg in finalists
+        for cfg in sim_pool
         if cfg in oracle
     })
+    chosen = shortlist[selection.best_regret_index]
+    # Never replace an incumbent the oracle could not compare (`derived not in oracle`), nor install
+    # a simulated candidate when an untimed candidate still leads under `CandidateSelection` (19241).
+    winner = chosen if (derived in oracle and chosen in oracle) else None
+    return _OracleSelection(observations, winner)
 
 
 def _space(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed]) -> list[Hashable]:
@@ -1880,12 +1909,25 @@ def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = Tru
                     oracle_target = generation.gpu_target()
                     oracle_ba = _live_bucket(observed.op, observed.keyed)
                 if silicon_cal.oracle_enabled_for(oracle_target):
-                    oracle_run = _oracle_measured(observed.op, oracle_ba, group)
-                    if fresh := oracle_run.prune_errors():
-                        timings = Timings({**(held.prune_errors() if held is not None else {}), **fresh})
+                    oracle_sel = _oracle_measured(observed.op, oracle_ba, group)
+                    fresh = oracle_sel.observations.prune_errors()
+                    if oracle_sel.winner is not None and oracle_sel.winner in fresh:
                         identity, key = _launch_key(ba)
-                        _TIMINGS.setdefault((identity, kind), _Picks())[key] = timings
-                        fastest = _usable(timings, group)
+                        winner_entry = Timings({oracle_sel.winner: fresh[oracle_sel.winner]})
+                        physical_held = (
+                            {}
+                            if held is None
+                            else {
+                                cfg: reading
+                                for cfg, reading in held.prune_errors().items()
+                                if not _is_oracle_timing(reading)
+                            }
+                        )
+                        _TIMINGS.setdefault((identity, kind), _Picks())[key] = Timings({
+                            **physical_held,
+                            **winner_entry,
+                        })
+                        fastest = _usable(winner_entry, group)
             if fastest is not None:
                 decisions[index] = _timings_json(fastest)
         if timed and measuring is not None:

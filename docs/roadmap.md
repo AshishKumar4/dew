@@ -13,7 +13,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 19174]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17525, 17827, 17914, 17947, 18984, 18985, 19006, 19169, 19170, 19171]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17525, 17827, 17914, 17947, 18984, 18985, 19006, 19169, 19170, 19171, 19278]
 - P0 findings. [16706]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
@@ -48,7 +48,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16011, 16107, 16109, 16222, 16230, 16551, 18989, 18990, 18993, 18994, 18995, 19002, 19177, 19190, 19191]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16011, 16107, 16109, 16222, 16230, 16551, 18989, 18990, 18993, 18994, 18995, 19002, 19177, 19190]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
@@ -67,7 +67,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Serving and RL measured where users run them. [5315, 5568, 19187]
 - P0 findings. [16709]
-- RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [18991, 18992, 19005, 19179, 19195]
+- RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [18991, 18992, 19005]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
@@ -77,7 +77,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - algebra.md and the engine agree. [17929]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Attention tests to the testing spec's rules and native qualification. [5250, 19172, 19173]
-- The saved data plan as recorded rules, one last version, and the resume modes. [19180]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]

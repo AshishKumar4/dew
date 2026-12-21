@@ -60,9 +60,13 @@ class Observe:
                                             available=missing):
             self.take(step, state)
 
+    def due(self, step: int) -> bool:
+        """Whether this observer runs after `step`."""
+        return step % self.every == 0
+
     def at(self, step: int, state: TrainState) -> None:
         """After `step`, where the cadence asks for it."""
-        if step % self.every == 0:
+        if self.due(step):
             self.take(step, state)
 
     def last(self, step: int, state: TrainState) -> None:
