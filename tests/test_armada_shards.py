@@ -675,6 +675,12 @@ def _assert_all_over_budget_setup(ci, tmp_path) -> None:
         sib = _planned_file(ci, 480.0, case)
         assert len(sib) == 3 and sib[1]["weight"] >= 900.0
         assert max(sib[0]["weight"], sib[2]["weight"]) < 100.0
+    _assert_whole_and_alternate_deadlines(ci, tmp_path)
+
+
+def _assert_whole_and_alternate_deadlines(ci, tmp_path) -> None:
+    """Whole-file recuts, split overlays, effective-target risk, and localized alternate deadlines."""
+    f = "tests/test_setup_cold.py"
     for whole_case in (
         {"files": {f"3.12:{f}": 900.0}, "deadline_files": [f"3.12:{f}"]},
         {"files": {f"3.12:{f}": 900.0}, "unproven_files": [f"3.12:{f}"]},
@@ -799,10 +805,8 @@ def _assert_shifted_member_deadlines(ci, tmp_path) -> None:
     _assert_nonempty_shifted_members(ci, tmp_path)
 
 
-def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> None:
-    """Verify unrecorded node durations, indivisible cuts, and fine-cut deadline coarsening."""
-    # When no standing node durations exist, proven-complete 50/900/50 stays intact (row 19050), while
-    # tagged deadline keeps its 900 s bound in `unresolved_deadline` and unproven shards never supply fill.
+def _assert_unrecorded_deadlines(ci, tmp_path) -> None:
+    """Verify unrecorded node-duration deadline bounds, unproven fills, and whole-file fallbacks."""
     uf = "tests/test_unrecorded_deadline.py"
     written(tmp_path, {"test_unrecorded_deadline.py": "def test_a(): pass\ndef test_b(): pass\n"})
     try:
@@ -816,7 +820,6 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
             for e in _planned_file(ci, 480.0, {"rows": u_rows, "deadline_rows": [f"3.12:{uf}#2/3"]}, file=uf)
         ]
         assert unrec_dl == [("1/3", 50.0, None), ("2/3", 50.0, 900.0), ("3/3", 50.0, None)]
-        # Partial unrecorded deadline without whole history stays split with its 900 s bound visible.
         unrec_partial_dl = [
             (e["split"], e["weight"], e.get("unresolved_deadline"))
             for e in _planned_file(ci, 480.0, {
@@ -825,7 +828,6 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
             }, file=uf)
         ]
         assert unrec_partial_dl == [("1/3", 50.0, None), ("2/3", 50.0, 900.0), ("3/3", 50.0, None)]
-        # Unproven shard never supplies fill to missing siblings when trusted shards force a split.
         unrec_unp = [
             (e["split"], e["weight"], e.get("unresolved_deadline"))
             for e in _planned_file(ci, 480.0, {
@@ -834,8 +836,6 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
             }, file=uf)
         ]
         assert unrec_unp == [("1/3", 200.0, None), ("2/3", 200.0, None), ("3/3", 200.0, None)]
-        # Verified whole-file price floors missing unrecorded shards ((900 - 80) / 2 = 410); short unproven
-        # whole-file fragment with no standing durations falls back to the unmeasured target weight (480).
         unrec_whole_fill = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
             "files": {f"3.12:{uf}": 900.0}, "rows": {f"3.12:{uf}#1/3": 80.0},
         }, file=uf)]
@@ -852,7 +852,6 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
         assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_whole_dl] == [
             ("", 480.0, 900.0),
         ]
-        # Two below-limit unproven split fragments without standing durations also take unmeasured path.
         unrec_split_unp = _planned_file(ci, 480.0, {
             "rows": {f"3.12:{uf}#1/2": 45.0, f"3.12:{uf}#2/2": 45.0},
             "unproven_rows": [f"3.12:{uf}#1/2", f"3.12:{uf}#2/2"],
@@ -862,6 +861,11 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
         ]
     finally:
         (tmp_path / uf).unlink(missing_ok=True)
+
+
+def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> None:
+    """Verify unrecorded node durations, indivisible cuts, and fine-cut deadline coarsening."""
+    _assert_unrecorded_deadlines(ci, tmp_path)
     # With 3 indivisible units matching the 3-way cut, recutting cannot improve on 3 and #2/3 keeps 900 s.
     written(tmp_path, {
         "test_three_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(3)),
