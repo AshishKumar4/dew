@@ -112,12 +112,6 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
                   parts: None = None, dtype=None) -> jax.Array: ...
 
 
-def _conv_normalized[T](tree: T) -> T:
-    """Resolve `unreduced` sums and drop Explicit `reduced` metadata at shared convolution ingress before
-    zero-padding, stream concatenation, and gathers (rows 18819, 19013)."""
-    return reductions_dropped(sums_taken(tree))
-
-
 @overload
 def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, segments=None,
                   parts: Pieces, dtype=None) -> tuple[jax.Array, ...]: ...
