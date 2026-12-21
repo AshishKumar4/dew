@@ -47,7 +47,7 @@ class PlaneCodec:
 
 def eligible_plane_array(value, codec: PlaneCodec | None) -> bool:
     """Whether `value` uses `PlaneCodec`: a JAX array of an eligible float dtype at or above `min_bytes`."""
-    if codec is None or not isinstance(value, jax.Array):
+    if codec is None or not isinstance(value, jax.Array) or not jnp.issubdtype(value.dtype, jnp.floating):
         return False
     return (np.dtype(value.dtype) in PLANE_DTYPES
             and int(value.size) * int(value.dtype.itemsize) >= codec.min_bytes)
@@ -156,7 +156,8 @@ async def read_json_manifest(param: ocp.type_handlers.ParamInfo, filename: str) 
             {"driver": "json", "kvstore": _manifest_kvstore(param, filename)},
             open=True, context=param.ts_context)
         raw = await store.read()
-        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        val = raw.item() if isinstance(raw, np.ndarray) else raw
+        parsed = json.loads(val) if isinstance(val, str) else val
         return dict(parsed) if isinstance(parsed, Mapping) else {}
     except (ValueError, FileNotFoundError, OSError):
         return {}

@@ -142,6 +142,9 @@ def test_zigzag_deltas_rl_frozen_reference_and_chained_profiles_roundtrip_bit_ex
     from dew.objectives.lm import LMObjective
     from dew.objectives.rl.preference import DPOObjective
     from dew.optim import AdamW, OptimConfig
+    from dew.training import MeshSpec
+
+    mesh1 = MeshSpec().build(jax.devices()[:1])
 
     # 1. Exhaustive IEEE-754 edge bit patterns for ZigZag delta roundtrip across bf16, fp16, fp32.
     for dtype, ukind in ((jnp.bfloat16, np.uint16), (jnp.float16, np.uint16), (jnp.float32, np.uint32)):
@@ -172,7 +175,8 @@ def test_zigzag_deltas_rl_frozen_reference_and_chained_profiles_roundtrip_bit_ex
     dpo_dir = tmp_path / "dpo"
     dpo_ckpt = Checkpoints(str(dpo_dir), keep=Keep(latest=3))
     dpo_state = Trainer(
-        DPOObjective(model, 4, beta=0.5), optax.sgd(0.05), key=jax.random.key(0), checkpoints=dpo_ckpt,
+        DPOObjective(model, 4, beta=0.5), optax.sgd(0.05), key=jax.random.key(0),
+        mesh=mesh1, checkpoints=dpo_ckpt,
     ).fit(dpo_batch, steps=3, checkpoint_every=1, log_every=1)
     reopened = Checkpoints(str(dpo_dir))
     digests = [reopened._custom(s)["frozen"]["ema"]["params"] for s in (1, 2, 3)]
@@ -189,7 +193,7 @@ def test_zigzag_deltas_rl_frozen_reference_and_chained_profiles_roundtrip_bit_ex
     prof_tr = Trainer(
         LMObjective(model, 7, ema_decay=0.9),
         OptimConfig(optimizer=AdamW(), lr=1e-3, ema_profiles=(0.05, 0.1, 0.2)),
-        key=jax.random.key(1), checkpoints=prof_ckpt,
+        key=jax.random.key(1), mesh=mesh1, checkpoints=prof_ckpt,
     )
     prof_state = prof_tr.fit(lm_batch, steps=3, checkpoint_every=1, log_every=1)
     p_open = Checkpoints(str(prof_dir))
