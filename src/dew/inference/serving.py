@@ -83,7 +83,7 @@ import logging
 import math
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
@@ -104,12 +104,11 @@ from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
 from dew.inference.engine import Timed, Waiting, normalized, reloaded, settled
-from dew.inference.pages import Pages, States, prefix_hashes
+from dew.inference.pages import Pages, States
 from dew.inference.serving_kernel import (
     Admission,
     Dense,
     Draws,
-    Paged,
     Placement,
     StateTypes,
     Step,
@@ -133,6 +132,7 @@ from dew.inference.serving_kernel import (
     state_shardings,
     table_program,
 )
+from dew.inference.serving_rows import DenseRows, PagedRows, Row, Rows
 from dew.inference.tasks import (
     Processor,
     TextGeneration,
@@ -160,7 +160,6 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.options import Fetched, OuterProgram, compiler_options, program as outer_program
 from dew.nn.kv_cache import (
     GROUPS,
-    POOLED,
     ROUNDING_KEYS,
     SLOT_LEAVES,
     KVCache,
@@ -319,152 +318,6 @@ def _row_keys(keys: tuple[jax.Array | np.ndarray, ...], seeds: jax.Array, seeded
     return jax.vmap(folded)(jnp.where(seeded[:, None], made, jnp.stack(keys)), folds, continuations)
 
 
-@dataclass(eq=False)
-class _Row:
-    """One request on the host: its prompt, budget and key, and what it drew."""
-
-    prompt: np.ndarray
-    budget: int
-    seed: int | jax.Array
-    """The request's integer seed, or its key's data where it came as a key."""
-    fold: int
-    """What the row's key is folded by: its index in the batch it came in."""
-    ticket: Ticket
-    continuation: int = 0
-    """Which of its request's continuations the row draws (`TextGeneration.n`), its key folded by it past
-    the first (`_row_keys`)."""
-    tokens: list[int] = field(default_factory=list)
-    behavior: list[float] = field(default_factory=list)
-    raw: list[float] = field(default_factory=list)
-    head_ids: list[np.ndarray] = field(default_factory=list)
-    head_log_probs: list[np.ndarray] = field(default_factory=list)
-    """Each drawn token's distribution's likeliest tokens and their log-probabilities where the server's
-    policy records them (`Sampling.head`)."""
-    pages: list[int] = field(default_factory=list)
-    prefilled: int = 0
-    """Prompt tokens the cache holds for the row: shared prefix pages and pieces run."""
-    weights: int = 0
-    """The weights the row's prompt keys are written under: how many reloads came before its seat."""
-    group: int = 0
-    """The group of slots the row is seated in, whose part of a paged pool its pages are."""
-    context: np.ndarray | None = None
-    """The real tokens of the context a cross-attention decoder reads beside the prompt,
-    `[length, features]`; None for none. Every piece of the prompt carries it."""
-    salt: bytes = b""
-    """What the prompt's keys depend on beside its tokens, its context's digest and its groups with the
-    tokens up to its last grouped one, under which its prefix pages are named (`dew.inference.pages`);
-    empty for none."""
-    writing: tuple[bytes, ...] = ()
-    """The hashes of the full prompt pages the row writes that no page names yet (`Pages.reserve`),
-    which a prompt sharing them waits for until the row publishes them or ends."""
-    adapter: int = -1
-    """The row's adapter of an adapter set's model, its place in the set's names (`dew.lora.AdapterSet`),
-    -1 for the base model alone."""
-    passes: int | None = None
-    """The count of a looped model's passes the row's request runs (`Server.submit`'s `loop_passes`); None
-    for the loop's own, every pass."""
-    restore: int | None = None
-    """The `States` entry the row's slot starts from after its shared prefix pages, before its first piece;
-    None where it starts afresh."""
-    snapshots: tuple[int, ...] = ()
-    """The prompt lengths, page boundaries past its shared prefix, after which the row's state is kept for a
-    later prompt that shares its pages (`PagedRows.boundaries`)."""
-    groups: dict[str, np.ndarray] = field(default_factory=dict)
-    """The groups of the prompt's tokens each group field the model reads holds (`dew.nn.kv_cache.GROUPS`),
-    -1 for a token in none: the groups the prompt carries, and the blocks the server's prefix run makes
-    where it carries none (`with_served_blocks`). Empty where the row reads its prompt causally."""
-    resumed: int = 0
-    """The draws a preemption folded into `prompt` (`Server._preempted`): the row prefills them again beside
-    its request's prompt, its first `len(prompt) - resumed` tokens, and draws on from them."""
-    held: int = 0
-    """The slots the row's cache holds once every call dispatched so far has run, at most: its prompt's
-    pieces, and a token a call's iteration once it draws (`Server._grown`)."""
-    due: int = 0
-    """`held` once the call being prepared runs, which its dispatch makes `held` (`Server.step`)."""
-    synced: int = 0
-    """The pages of the row's table the device holds: an admission writes them all, a decoding row's grown
-    ones its step writes (`Server._tables`)."""
-    seat: int = 0
-    """The row's place in its server's seating order: a full pool preempts the row seated last first."""
-
-    @property
-    def asked(self) -> np.ndarray:
-        """The request's own prompt, without the draws a preemption folded into `prompt`."""
-        return self.prompt[:len(self.prompt) - self.resumed]
-
-    @property
-    def most(self) -> int:
-        """The slots the row's cache ever holds: its request's prompt and every draw but its last, which no
-        step feeds."""
-        return len(self.prompt) - self.resumed + self.budget - 1
-
-
-def _seated_in(group: int, free: list[list[int]], taken: list[int], row: _Row) -> tuple[int, _Row]:
-    """Seat `row` in `group`'s next free slot."""
-    row.group = group
-    slot = free[group][taken[group]]
-    taken[group] += 1
-    return slot, row
-
-
-class DenseRows:
-    """The host side of a dense cache: every slot owns `capacity` cache slots.
-
-    A queued request takes a free slot in the group with the most of them,
-    up to `admission` a step in each group, and prefills its whole prompt
-    in one piece, or in pieces of at most `chunk` tokens, one a step, where
-    the server runs the mixed admitting step.
-    """
-
-    width = 0
-    """Pages in a row's table: a dense row has none."""
-
-    def __init__(self, groups: int = 1, chunk: int | None = None) -> None:
-        self.chunk = chunk
-        self.placement: Placement = Dense(groups, continuing=chunk is not None)
-
-    def check(self, cache: Variables) -> None:
-        if is_paged(cache):
-            raise ValueError("a dense server's model keeps a paged cache; serve it with its KVCache")
-
-    def refuse(self, length: int, budget: int) -> None:
-        """The capacity check `check_inputs` makes covers a dense row."""
-
-    def seat(self, queue: deque[_Row], free: list[list[int]], admission: int,
-             claimed: Callable[[_Row], bool]) -> list[tuple[int, _Row]]:
-        """Seat queued requests in order; `free` is each group's free slots. A request whose ticket is no
-        longer `claimed` (cancelled while it waited) leaves the queue unseated."""
-        seated: list[tuple[int, _Row]] = []
-        taken = [0] * len(free)
-        while queue:
-            open_groups = [group for group, slots in enumerate(free)
-                           if taken[group] < min(admission, len(slots))]
-            if not open_groups:
-                break
-            group = max(open_groups, key=lambda group: len(free[group]) - taken[group])
-            row = queue.popleft()
-            if claimed(row):
-                seated.append(_seated_in(group, free, taken, row))
-        return seated
-
-    def table(self, row: _Row) -> list[int]:
-        return []
-
-    def prefilled(self, row: _Row) -> None:
-        """Nothing outlives a dense row's prompt."""
-
-    def finished(self, row: _Row, history: np.ndarray) -> int | None:
-        """Nothing outlives a dense row's draw: its slot is its storage."""
-        del row, history
-        return None
-
-    def release(self, row: _Row) -> None:
-        """A dense row's slot is its storage; freeing the slot frees it."""
-
-    def reloaded(self) -> None:
-        """A dense cache shares nothing across rows to invalidate."""
-
-
 def _abstract(tree):
     """`tree` with each array its shape, dtype and placement alone (`jax.ShapeDtypeStruct`), its buffers freed
     where nothing else holds them (`Server.release`)."""
@@ -472,213 +325,6 @@ def _abstract(tree):
                                                           sharding=getattr(leaf, "sharding", None)), tree)
 
 
-def _nbytes(leaf) -> int:
-    """A cache leaf's bytes, an array's or its shape's."""
-    return int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize
-
-
-class PagedRows:
-    """The host side of a paged cache: one `Pages` ledger per group hands out its part of the pool.
-
-    A request is seated once a group's part holds its prompt and the draws of
-    the call that seats it, `ahead` iterations, counting the prefix pages it
-    shares; a drawing row takes its next pages as its calls reach them
-    (`grow`), as vLLM's blocks are taken, so short requests hold short rows.
-    Of the groups with a free slot it takes the one holding the longest
-    cached prefix of its prompt, then the one with the most pages free. A
-    prompt prefills in pieces of at most `chunk` tokens, one piece a step.
-    Each part holds at most `most` pages, the pool it grows to
-    (`Server._grow_pool`).
-    """
-
-    def __init__(self, pages: list[Pages], chunk: int | None, width: int, *, states: int = 0,
-                 every: int | None = None, ahead: int = 1, most: int | None = None) -> None:
-        self.pages = pages
-        self.chunk = chunk
-        self.width = width
-        """Pages in a row's table, capacity over the page size."""
-        self.ahead = ahead
-        """The iterations a call runs (`Server.decode_steps`), whose draws a seated row's pages hold."""
-        self.most = pages[0].count if most is None else most
-        """The pages a group's part holds at most: the pool it starts with, or the one it grows to."""
-        self.states = states
-        """The row states each group keeps for a shared prefix where its rows hold state beside pages."""
-        self.every = every
-        """The pages between the states a prompt keeps; None keeps its deepest shared boundary's alone."""
-        self.placement: Placement = Paged(len(pages), continuing=chunk is not None
-                                          or any(part.prefix_cache for part in pages))
-        self.weights = 0
-        """How many reloads the rows have seen; a row seated before the last one keeps older keys."""
-        self.short = 0
-        """The pages the last seating lacked for a request a free slot waited for (`seat`)."""
-
-    def check(self, cache: Variables) -> None:
-        """The pool holds paged attention's keys and values, and every other
-        cached leaf is a row's own state (a recurrent mixer's memory, latent
-        attention's index keys), kept in the row's slot (`row_state`). A shared
-        prefix's pages hold its keys alone, so where rows hold state and share
-        prefixes, each group keeps the states prompts left at their page
-        boundaries (`dew.inference.pages.States`), and a row reuses a prefix as
-        deep as one is kept, starting from it. A cross-attention layer's
-        context is not left by the prompt: every piece carries it and writes
-        it again, and the pages are named under its digest."""
-        if not is_paged(cache):
-            raise ValueError("the model did not take the paged layout: none of its layers keeps a page table")
-        leaves = jax.tree_util.tree_leaves_with_path(cache)
-        if any(part.prefix_cache for part in self.pages) and any(row_state(path) for path, _ in leaves):
-            # A state gives way to a host slot as a reclaimed page does, as many as the bytes of the pages'
-            # host slots hold: a row's state is a whole recurrent memory, a page a few tokens' keys.
-            page = sum(_nbytes(leaf) // leaf.shape[row_axis(path) + 1] for path, leaf in leaves
-                       if leaf_name(path) in POOLED)
-            state = sum(_nbytes(leaf) // leaf.shape[row_axis(path)] for path, leaf in leaves
-                        if row_state(path))
-            for part in self.pages:
-                # A state of no bytes (a one-tap convolution's empty tail) fits wherever a page does.
-                part.states = States(self.states, host=part.host * page // state if state else part.host)
-
-    @property
-    def stateful(self) -> bool:
-        """Whether a shared prefix is read with the state its prompt left (`check`)."""
-        return self.pages[0].states is not None
-
-    def boundaries(self, row: _Row, size: int) -> tuple[int, ...]:
-        """The page boundaries past the row's shared prefix after which its state is kept: its deepest
-        shareable one, the pages before its last token, and every `every` pages below it."""
-        deepest = (len(row.prompt) - 1) // size
-        kept = {page * size for page in {deepest, *(range(self.every, deepest, self.every) if self.every
-                                                     else ())}}
-        return tuple(sorted(boundary for boundary in kept if boundary > row.prefilled))
-
-    def refuse(self, length: int, budget: int) -> None:
-        needed = self.needed(length + budget)
-        if needed > self.most:
-            where = "" if len(self.pages) == 1 else f" in each of its {len(self.pages)} groups"
-            raise ValueError(f"the request needs {needed} pages; the pool holds {self.most}{where}")
-
-    def needed(self, slots: int) -> int:
-        """The pages that hold a row's first `slots` slots."""
-        return -(-slots // self.pages[0].size)
-
-    def grow(self, row: _Row) -> bool:
-        """Give `row` the pages its next call's writes reach (`_Row.due`), whether its group's part had them;
-        it holds as many as it did where not."""
-        return self.pages[row.group].grow(row.pages, self.needed(row.due))
-
-    def seat(self, queue: deque[_Row], free: list[list[int]], admission: int,
-             claimed: Callable[[_Row], bool]) -> list[tuple[int, _Row]]:
-        """Seat queued requests in order while some group's part of the pool covers the next one. A row
-        prefilling the rest of its prompt in the step it is seated in writes its full prompt pages in it,
-        which a prompt seated after it in the step names at once (`Pages.reserve`'s `whole`); so a request
-        whose ticket is no longer `claimed` (cancelled while it waited) gives its reservation back before
-        any later prompt names its pages, and leaves the queue unseated. `short` is the pages a part lacked
-        for the request that stopped the seating while a slot was free, 0 where none did: the pages a pool
-        that grows takes on (`Server._grow_pool`)."""
-        seated: list[tuple[int, _Row]] = []
-        taken = [0] * len(free)
-        self.short = 0
-        for row in list(queue):
-            if any(part.waits(row.prompt, row.salt) for part in self.pages):
-                # Another row writes this prompt's next page in a later step: it reads it once written.
-                continue
-            open_groups = sorted((group for group, slots in enumerate(free) if taken[group] < len(slots)),
-                                 key=lambda group: (len(self.pages[group].shared(row.prompt, row.salt)),
-                                                    self.pages[group].available), reverse=True)
-            # Its prompt and the draws of the call that admits it; its later draws' pages as it reaches them
-            # (`grow`).
-            total = len(row.prompt) + min(row.budget - row.resumed, self.ahead)
-            for group in open_groups:
-                part = self.pages[group]
-                held = len(part.shared(row.prompt, row.salt)) * part.size
-                whole = self.chunk is None or len(row.prompt) - held <= self.chunk
-                reserved = part.reserve(row.prompt, total, row.salt, whole=whole)
-                if reserved is not None:
-                    row.pages, row.prefilled, entry, row.writing = reserved
-                    row.held = row.due = row.prefilled
-                    row.restore = None if entry is None else group * self.states + entry
-                    row.weights = self.weights
-                    if part.states is not None:
-                        row.snapshots = self.boundaries(row, part.size)
-                    break
-            else:
-                if open_groups:
-                    # A free slot, and no part's pages to seat it in.
-                    available = max(self.pages[group].available for group in open_groups)
-                    self.short = max(1, self.needed(total) - available)
-                break
-            # By identity: a row is one request, and its arrays compare by value.
-            queue.remove(row)
-            row.group = group
-            if claimed(row):
-                seated.append(_seated_in(group, free, taken, row))
-            else:
-                self.release(row)
-        return seated
-
-    def table(self, row: _Row) -> list[int]:
-        return row.pages
-
-    def prefilled(self, row: _Row) -> None:
-        """The row's prompt keys are written by the step this admission joins: its pages are shared
-        where every key came from the weights served now, and not where it was seated before a
-        reload and its earlier pieces kept the old weights' keys."""
-        if row.weights == self.weights:
-            self.pages[row.group].publish(row.prompt, row.pages, row.salt)
-        self.pages[row.group].written(row.writing)
-        row.writing = ()
-
-    def finished(self, row: _Row, history: np.ndarray) -> int | None:
-        """A finished row's `history` (its prompt and every draw its cache holds) named for a later prompt
-        that continues it, as a prompt's own prefix is (`prefilled`): its full pages by their prefix hashes
-        (`Pages.publish`), where its keys came from the weights served now; and the `States` entry, global
-        over the groups, that keeps its state at that end where rows hold state beside pages and the history
-        ends at a page's end (`kept`'s), a page's prefix hash naming it; None where none does. A history
-        gives way to every prompt's prefix (`Pages.publish`'s and `States.take`'s `transient`): it takes room
-        no prefix holds, so a pool that serves no conversation keeps the prefixes it kept."""
-        if row.weights != self.weights:
-            return None
-        part = self.pages[row.group]
-        # Named to give way first: a history keeps no page or state any prompt's prefix would.
-        part.publish(history, row.pages, row.salt, transient=True)
-        if part.states is None or not len(history) or len(history) % part.size:
-            return None
-        entry = part.states.take(prefix_hashes(history, part.size, len(history) // part.size, row.salt)[-1],
-                                 transient=True)
-        return None if entry is None else row.group * self.states + entry
-
-    def release(self, row: _Row) -> None:
-        part = self.pages[row.group]
-        part.written(row.writing)
-        row.writing = ()
-        part.release(row.pages)
-
-    def kept(self, row: _Row) -> int | None:
-        """The `States` entry, global over the groups, that keeps the row's state after its prompt's first
-        `row.prefilled` tokens, a page boundary its piece ended at (`boundaries`); None where one is held
-        already, or the row's keys came from weights a reload replaced."""
-        part = self.pages[row.group]
-        if part.states is None or row.weights != self.weights:
-            return None
-        digest = prefix_hashes(row.prompt, part.size, row.prefilled // part.size, row.salt)[-1]
-        entry = part.states.take(digest)
-        return None if entry is None else row.group * self.states + entry
-
-    def withdrawn(self) -> set[int]:
-        """The `States` entries, global over the groups, whose finished row's owed capture a prompt's state
-        took before it ran (`States.withdrawn`), each told once."""
-        held = set()
-        for group, part in enumerate(self.pages):
-            if part.states is not None:
-                held.update(group * self.states + entry for entry in part.states.withdrawn)
-                part.states.withdrawn.clear()
-        return held
-
-    def reloaded(self) -> None:
-        self.weights += 1
-        for part in self.pages:
-            part.forget()
-
-
-Rows = DenseRows | PagedRows
 
 
 def _unserved_modes(model: nn.Module, *, paged: bool = False, chunked: bool = False,
@@ -885,11 +531,11 @@ class Server:
         # Its rows' keys' PRNG implementation, and the trace states it was made under (`_context`).
         self.decode_steps, self.steps, self.prng, self._made_under = (decode_steps, 0, rows.placement.prng,
                                                                       _cache.carried())
-        self._waiting: Waiting[_Row] = Waiting("the server stopped after a device check failed")
+        self._waiting: Waiting[Row] = Waiting("the server stopped after a device check failed")
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
         self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
-        self._rows: dict[int, _Row] = {}
+        self._rows: dict[int, Row] = {}
         self._pending: tuple[checkify.Error, Draws] | None = None
         self.rows = rows
         self.grammar = grammar
@@ -899,7 +545,7 @@ class Server:
         """The rows a pool at its most pages preempted so a row seated before them drew on (`_grown`), each
         prefilled again with its draws and drawing on from them."""
         self._seats = 0
-        """Rows seated so far, each row's place among them its `_Row.seat`."""
+        """Rows seated so far, each row's place among them its `Row.seat`."""
         self._admitted = (
             None if self.mesh is None else NamedSharding(self.mesh, P(batch_axes(self.mesh) or None))
         )
@@ -1242,26 +888,9 @@ class Server:
         mesh = task.mesh
         policy = task.controls()
         transforms, stopping, strategy = policy.components()
-        layout = _laid(task, cache, capacity, strategy, prefill_mesh, chunk)
-        own = task.model.kv_cache if isinstance(task.model, Layered) else None
-        # What the server keeps of its prompts' prefixes: a paged cache's, as it names it; none where it pages
-        # its rows itself (`_laid`), for their memory alone, a caller naming one where its requests share.
-        kept = cache if isinstance(cache, PagedKV) else PagedKV(prefix_cache=False if layout != own else None)
-        prefix_cache = (_reuses_prefixes(task.model, layout, strategy, prefill_mesh)
-                        if kept.prefix_cache is None else kept.prefix_cache)
-        plan = _served_plan(strategy, chunk, prefix_cache)
-        if chunk is not None and (type(chunk) is not int or chunk < 1):
-            raise ValueError("chunk must be a positive number of prompt tokens per piece")
-        model, layout, rounded = _served_layout(task.model, layout, capacity)
         groups = row_groups(mesh)
-        model, rows = _cache_rows(cache_sized(model, rounded), layout, slots, rounded, groups, chunk,
-                                  prefix_cache, kept.prefix_states, kept.prefix_state_every, kept.host_pages,
-                                  ahead=decode_steps)
-        if plan is not None:
-            if isinstance(rows, PagedRows):
-                raise ValueError("speculative rows rewind a block's rejected keys from the cache saved "
-                                 "before it, which a dense cache holds per row; serve without page_size")
-            rows.placement = dataclasses.replace(rows.placement, plan=plan)
+        model, rows, rounded = _served_rows(task, cache, strategy, prefill_mesh, chunk, slots, capacity,
+                                            groups, decode_steps)
         with task.pinned():  # Its run's kernel pins, which every step it serves traces under (`_context`).
             return cls(
                 model,
@@ -1414,7 +1043,7 @@ class Server:
         return first.ticket
 
     def _prepared(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array, fold: int,
-                  adapter: str | None = None, continuation: int = 0, passes: int | None = None) -> _Row:
+                  adapter: str | None = None, continuation: int = 0, passes: int | None = None) -> Row:
         names = adapter_names(self.model)
         if adapter is not None and adapter not in names:
             raise ValueError(f"this server's model holds no adapter named {adapter!r}"
@@ -1500,7 +1129,7 @@ class Server:
                     hasher.update(held[:reach].tobytes())
                 hasher.update(tokens[:reach].tobytes())
             salt = hasher.digest()
-        return _Row(tokens, budget, seed, fold, Ticket(), context=context, salt=salt, groups=groups,
+        return Row(tokens, budget, seed, fold, Ticket(), context=context, salt=salt, groups=groups,
                     adapter=chosen, passes=passes)
 
     def _own_passes(self, passes: int | None) -> int | None:
@@ -1524,9 +1153,9 @@ class Server:
             raise ValueError(f"loop_passes={passes} runs no count of passes here: {refusal}")
         return passes
 
-    def _book_capture(self, slot: int, row: _Row) -> None:
+    def _book_capture(self, slot: int, row: Row) -> None:
         """Keep the state the call leaves in `slot` where the row's piece ends at a boundary it keeps
-        (`_Row.snapshots`, `PagedRows.kept`). An entry two rows book in one call keeps the later
+        (`Row.snapshots`, `PagedRows.kept`). An entry two rows book in one call keeps the later
         booking's state, as `States` names it."""
         if row.prefilled not in row.snapshots or not isinstance(self.rows, PagedRows):
             return
@@ -1534,12 +1163,12 @@ class Server:
             # A later booking of one entry replaces an earlier.
             self._captures = [*_without(self._captures, entry), (slot, entry)]
 
-    def _piece_end(self, row: _Row) -> int:
+    def _piece_end(self, row: Row) -> int:
         """Where the row's next prefill piece ends: the prompt's end, or `chunk` tokens on when the rows
         prefill in pieces, and on past `chunk` to the last member of a group the cut would split, a block
         or an image. A layer reads a group whole, so its tokens' keys and values are computed in one piece:
         a group longer than `chunk` is one longer piece. A page boundary whose state the row keeps
-        (`_Row.snapshots`) ends the piece before it, so the state the call leaves is that boundary's."""
+        (`Row.snapshots`) ends the piece before it, so the state the call leaves is that boundary's."""
         length, chunk = len(row.prompt), self.rows.chunk
         end = length if chunk is None else min(length, row.prefilled + chunk)
         # A group's members need not be adjacent: the cut moves past the last member of every group with
@@ -1905,7 +1534,7 @@ class Server:
         self.run()
         return [ticket.result() for ticket in tickets]
 
-    def _claimed(self, row: _Row) -> bool:
+    def _claimed(self, row: Row) -> bool:
         """Whether the row runs as it is seated: a request's first seated continuation claims its ticket,
         which can no longer be cancelled. One cancelled while it waited is dropped, its slot free and its
         reservation back, and so is each of its continuations, its ticket told once."""
@@ -1917,7 +1546,7 @@ class Server:
             del self._dropped[row.ticket]
         return False
 
-    def _seated(self) -> tuple[list[list[tuple[int, _Row]]], dict]:
+    def _seated(self) -> tuple[list[list[tuple[int, Row]]], dict]:
         """Seat queued requests in free slots, then pick this step's prompt pieces: each group's rows
         still prefilling, oldest first, its share of `admission` a step; and what every process agrees
         on before the step (`_agreed`): whether this process has work, its most pieces a group and its
@@ -1957,7 +1586,7 @@ class Server:
             self._rows[slot] = row
             if row.restore is not None:
                 self._restores.append((slot, row.restore))
-        pending: list[list[tuple[int, _Row]]] = [[] for _ in range(self.groups)]
+        pending: list[list[tuple[int, Row]]] = [[] for _ in range(self.groups)]
         for slot, row in self._rows.items():
             waiting = pending[slot // size]
             if row.prefilled < len(row.prompt) and len(waiting) < share:
@@ -1968,7 +1597,7 @@ class Server:
         widest = max((self._piece_end(row) - row.prefilled for waiting in pending for _, row in waiting),
                      default=0)
         fields = sorted({name for waiting in pending for _, row in waiting for name in row.groups})
-        # Whether a seated row runs a count of a looped model's passes of its own (`_Row.passes`).
+        # Whether a seated row runs a count of a looped model's passes of its own (`Row.passes`).
         counted = any(row.passes is not None for row in self._rows.values())
         # Whether work is left once the seating dropped each request cancelled as it waited (row 17725: read
         # before it, a cancelled request's place in the queue launched a call that drove no row).
@@ -1980,7 +1609,7 @@ class Server:
                          "reach": max((row.due for row in self._rows.values()), default=0)}
 
     def _grown(self, retired: list[int]) -> int:
-        """Each drawing row's slots once the next call runs (`_Row.due`: its next `decode_steps` draws fed, to
+        """Each drawing row's slots once the next call runs (`Row.due`: its next `decode_steps` draws fed, to
         its most), oldest seated first, and over a paged cache the pages they reach (`PagedRows.grow`). Where
         its group's part lacks them, a pool that grows asks for the part that holds them (returned; 0 where
         none is asked, and `_seated` seats nothing more), and one at its most preempts the row its group
@@ -2006,7 +1635,7 @@ class Server:
         return self._wanted(max(short)) if any(short) else 0
 
     def _tables(self) -> tuple[list[np.ndarray], bool]:
-        """The pages a drawing row took since the device's table last held its pages (`_Row.synced`), each at
+        """The pages a drawing row took since the device's table last held its pages (`Row.synced`), each at
         its column, as `(slots, columns, pages)` of this process's groups in order, each group's padded to the
         most its rows take a call (`decode_steps` slots' pages a row), a slot at the group's size dropped
         (`table_program`); and whether a row took any. An admitted row's admission writes its table whole."""
@@ -2075,7 +1704,7 @@ class Server:
             wanted *= 2
         return min(wanted, self.rows.most)
 
-    def _preempted(self, slot: int, row: _Row, retired: list[int]) -> None:
+    def _preempted(self, slot: int, row: Row, retired: list[int]) -> None:
         """Preempt `row` from `slot`, so a row seated before it in a pool at its most takes its pages: they go
         back (`PagedRows.release`), its slot held until the call in flight there is read (`_retiring`) and
         stopped before the next (`_stopped`), as a withdrawn row's; the row heads the queue again, its prompt
@@ -2119,7 +1748,7 @@ class Server:
                 settled(ticket, CancelledError("the request was withdrawn while it ran"))
         return left
 
-    def _admit(self, pending: list[list[tuple[int, _Row]]], waiting_most: int, longest: int,
+    def _admit(self, pending: list[list[tuple[int, Row]]], waiting_most: int, longest: int,
                grouped: list[str]) -> Admission | None:
         """This step's admission of the `pending` pieces (`_seated`), at the shape every process agreed
         on: `waiting_most` rows a group, a piece `longest` tokens wide at most, carrying the group
@@ -2271,7 +1900,7 @@ class Server:
             self.fail(failure)
             raise
         now = time.perf_counter()
-        drew: dict[int, _Row] = {}
+        drew: dict[int, Row] = {}
         for step in range(draws.drawn.shape[0]):
             for slot, row in list(self._rows.items()):
                 kept = np.flatnonzero(draws.drawn[step, slot])
@@ -2296,7 +1925,7 @@ class Server:
         for row in drew.values():
             _streamed(row)
 
-    def _kept_history(self, slot: int, row: _Row) -> None:
+    def _kept_history(self, slot: int, row: Row) -> None:
         """A finished row's history named for a later prompt that continues it (`PagedRows.finished`): its
         prompt and every draw its cache holds, every one but its last, which no step fed (a stopped row
         feeds nothing more, `Slots`); and its state there booked for the next call to keep, its slot held
@@ -2325,7 +1954,7 @@ class Server:
             if ticket not in told and not (ticket.done() and not ticket.cancelled()):
                 settled(ticket, failure)
 
-    def _finish(self, row: _Row, *, terminated: bool) -> None:
+    def _finish(self, row: Row, *, terminated: bool) -> None:
         budget = row.budget
         drawn = np.full((1, budget), self.pad_id, np.int32)
         behavior = np.zeros((1, budget), np.float32)
@@ -2371,7 +2000,7 @@ def _counted(n: int) -> int:
     return n
 
 
-def _streamed(row: _Row) -> None:
+def _streamed(row: Row) -> None:
     """A row's tokens so far to its ticket's readers (`Ticket.tokens`): a request's first continuation's,
     which alone it streams."""
     if row.continuation == 0:
@@ -2618,6 +2247,33 @@ def _rounded(capacity: int, ceiling: int, page_size: int | None) -> int:
     unit = math.lcm(64, page_size or 64)
     page = page_size or 1
     return min(-(-capacity // unit) * unit, ceiling // page * page)
+
+
+def _served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strategy,
+                 prefill_mesh: Mesh | None, chunk: int | None, slots: int, capacity: int, groups: int,
+                 decode_steps: int) -> tuple[nn.Module, Rows, int]:
+    """The task's model sized to the cache `Server.from_task` serves it over (`_laid`), the host side of
+    its rows (`_cache_rows`) and the capacity rounded to whole tiles and pages: a paged cache's prefix cache
+    as it names it, none where the server pages its rows itself, for their memory alone, a caller naming one
+    where its requests share; a speculative plan's rows dense."""
+    layout = _laid(task, cache, capacity, strategy, prefill_mesh, chunk)
+    own = task.model.kv_cache if isinstance(task.model, Layered) else None
+    kept = cache if isinstance(cache, PagedKV) else PagedKV(prefix_cache=False if layout != own else None)
+    prefix_cache = (_reuses_prefixes(task.model, layout, strategy, prefill_mesh)
+                    if kept.prefix_cache is None else kept.prefix_cache)
+    plan = _served_plan(strategy, chunk, prefix_cache)
+    if chunk is not None and (type(chunk) is not int or chunk < 1):
+        raise ValueError("chunk must be a positive number of prompt tokens per piece")
+    model, layout, rounded = _served_layout(task.model, layout, capacity)
+    model, rows = _cache_rows(cache_sized(model, rounded), layout, slots, rounded, groups, chunk,
+                              prefix_cache, kept.prefix_states, kept.prefix_state_every, kept.host_pages,
+                              ahead=decode_steps)
+    if plan is not None:
+        if isinstance(rows, PagedRows):
+            raise ValueError("speculative rows rewind a block's rejected keys from the cache saved before "
+                             "it, which a dense cache holds per row; serve without page_size")
+        rows.placement = dataclasses.replace(rows.placement, plan=plan)
+    return model, rows, rounded
 
 
 def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, groups: int, chunk: int | None,

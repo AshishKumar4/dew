@@ -1052,9 +1052,8 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
     `scatter`, `expert_projection`'s. `scales`, the gate's, up's and down's delayed-scaling NVFP4 tensor
     scales (`ExpertLinear.history`, row 12721) where a run's delayed recipe takes the experts, which runs
     them apart, and `noted`, what takes the down projection's rows (their gated product) as its recipe reads
-    them. `adapted(index, rows, out, scatter=None)`, where given, adds an adapter's update of the gate's, up's
-    and down's products (`ExpertProjection.updates`) to each one's output, which their pair, chain or
-    fused product holds no place for: they run apart."""
+    them. `adapted(index, rows, out, scatter=None)` adds an adapter's update to each projection's output
+    (`ExpertProjection.updates`), which no pair, chain or fused product holds: those run apart."""
     compute, paired = _paired(x, gate, up, dtype)
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
     hook = (None if isinstance(activation, Situ) or separate_activation(activation)
@@ -1359,8 +1358,7 @@ class ExpertLinear(nn.Module):
                             else amax_history(self, 'amax_history', (self.in_features, self.features)))
 
     def low_rank(self) -> LowRank | None:
-        """The update an adapter adds to this bank's products (`dew.lora`'s branch answers for a bank it
-        targets, `expert_low_rank`); None, the bank's products alone, for one it leaves be."""
+        """An adapter's update of this bank's products (`dew.lora`, `expert_low_rank`); None for none."""
         return None
 
 
@@ -2134,7 +2132,7 @@ class ExpertProjection:
     dtype: Dtype
     delayed: tuple[bool, ...]
     updates: tuple[LowRankSite | None, ...] = ()
-    """Each projection's adapter update (`ExpertLinear.low_rank`), its factors the parameters past the scales."""
+    """Each projection's adapter update (`ExpertLinear.low_rank`), its factors past the scales."""
     accepts_mxfp8: ClassVar[bool] = True
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
