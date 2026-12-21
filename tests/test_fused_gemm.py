@@ -176,6 +176,47 @@ def test_a_widened_read_keeps_the_matrix_low_bits_and_finishes_the_consumer_once
     np.testing.assert_array_equal(sums, (result - prior).sum(axis=-1))
 
 
+@INTERPRETS
+@pytest.mark.parametrize("precision", ["default", "high", "highest"])
+def test_named_widening_obeys_the_projection_precision(precision):
+    from op_certificates import tf32_operand
+
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def project(x, w):
+        return jnp.matmul(x.astype(jnp.float32), w, precision=precision)
+
+    # Identity isolates each weight, including values halfway between TF32 numbers.
+    x = jnp.eye(128, dtype=jnp.bfloat16)
+    raw = np.random.default_rng(19233).integers(-8192, 8193, (128, 128)).astype(np.float32) / 4096
+    with (generation.assumed("sm90", interpreted=True), generation.chosen(gemm_prologue="fused"),
+          tuning.seen() as seen):
+        result = jax.jit(algebra.rewritten(project, kernels=True))(x, jnp.asarray(raw))
+    launches = [c for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)]
+    assert len(launches) == (2 if precision == "default" else 3)
+    np.testing.assert_array_equal(result, tf32_operand(raw) if precision == "default" else raw)
+
+
+@INTERPRETS
+def test_two_losslessly_widened_fp16_operands_issue_one_native_product():
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def project(x, w):
+        return x.astype(jnp.float32) @ w.astype(jnp.float32)
+
+    x = jnp.eye(128, dtype=jnp.float16)
+    w = jnp.asarray(np.random.default_rng(19233).normal(size=x.shape), jnp.float16)
+    with (generation.assumed("sm90", interpreted=True), generation.chosen(gemm_prologue="fused"),
+          tuning.seen() as seen):
+        result = jax.jit(algebra.rewritten(project, kernels=True))(x, w)
+    call, = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)]
+    assert call["tokens"].dtype == call["kernel"].dtype == jnp.float16
+    assert result.dtype == jnp.float32
+    np.testing.assert_array_equal(result, w)
+
+
 def test_a_bound_projection_cannot_hide_a_refused_named_stage():
     from dew import algebra
     from dew.nn.dense import Dense
@@ -230,6 +271,22 @@ def test_an_accumulated_gradient_stores_its_cast_before_the_side_update(grouped)
     side, = store["epilogue_operands"]
     assert side.shape == prior.shape
     np.testing.assert_array_equal(result, update(x, dy, prior))
+
+
+def test_a_gradient_can_keep_its_private_unary_prefix_before_a_broadcast_update():
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def update(x, dy, prior):
+        return -(x.T @ dy) + prior
+
+    x = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    prior = jax.ShapeDtypeStruct((128,), x.dtype)
+    with (generation.assumed("sm90"), generation.chosen(gemm_epilogue="fused"),
+          tuning.seen() as seen):
+        jax.eval_shape(algebra.rewritten(update, kernels=True), x, x, prior)
+    store, = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicTgmm)]
+    assert store["hooks"].epilogue is not None
 
 
 def test_a_required_gradient_store_admits_only_tiles_that_run_it():
