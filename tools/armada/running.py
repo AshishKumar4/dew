@@ -617,6 +617,7 @@ def row_tests(name: str, own: list[ET.Element], done_before: Mapping[str, float]
     out: dict[str, Any] = {
         "tests": {**recalled, **own_times},
         "skipped": sorted({ci.grading.node_of(case) for case in own if case.find("skipped") is not None}),
+        "attempt_scope": "resumed" if recalled else "full",
     }
     if recalled:
         # Attempt-scoped test duration for setup inference after recall (row 19084): `row['seconds']`

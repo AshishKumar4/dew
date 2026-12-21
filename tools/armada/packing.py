@@ -72,18 +72,31 @@ def recorded_tests() -> dict[str, list[float]]:
 
 class MeasuredWeight(NamedTuple):
     """A file's measured fleet duration paired with its winning source table (`'files'` or `'rows'`),
-    cut count, heaviest individual shard duration, and optional complete 1-indexed shard samples."""
+    cut count, heaviest individual shard duration, optional complete 1-indexed shard samples, and typed
+    whole-file observation (`ShardSample`) when an uncut whole-file timing is present."""
 
     seconds: float
     source: str
     cut: int
     heaviest: float | None = None
     row_shards: Mapping[int, "ShardSample"] | None = None
+    whole: "ShardSample | None" = None
+
+
+def _grouped_flags(raw_keys: object, python: str) -> dict[tuple[str, str], set[str]]:
+    found: dict[tuple[str, str], set[str]] = {}
+    if isinstance(raw_keys, Collection) and not isinstance(raw_keys, (str, bytes)):
+        for row_name in raw_keys:
+            if isinstance(row_name, str) and ":" in row_name:
+                row_py, row_file, row_group = ci.parsed_row(row_name)
+                if row_py == python:
+                    found.setdefault((row_py, row_file), set()).add(row_group)
+    return found
 
 
 def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "CutHistory"]:
-    """Parse `timings['rows']` and optional `timings['row_members']` once per file under `python` into one
-    canonical `CutHistory` index."""
+    """Parse `timings['rows']`, `row_members`, `deadline_rows`, and `unproven_rows` once per file under
+    `python` into one canonical `CutHistory` index."""
     grouped = ci.grouped_rows(timings.get("rows", {}))
     raw_members = timings.get("row_members")
     grouped_members: dict[tuple[str, str], dict[str, list[str]]] = {}
@@ -95,8 +108,15 @@ def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "Cu
                     grouped_members.setdefault((row_py, row_file), {})[row_group] = [
                         str(m) for m in members
                     ]
+    grouped_deadlines = _grouped_flags(timings.get("deadline_rows", ()), python)
+    grouped_unproven = _grouped_flags(timings.get("unproven_rows", ()), python)
     return {
-        name: ci.cuts.history(grouped.get((python, name), {}), grouped_members.get((python, name)))
+        name: ci.cuts.history(
+            grouped.get((python, name), {}),
+            grouped_members.get((python, name)),
+            grouped_deadlines.get((python, name), ()),
+            grouped_unproven.get((python, name), ()),
+        )
         for name in files
     }
 
@@ -105,24 +125,31 @@ def measured_weights(
     files: list[str], timings: dict, python: str, histories: Mapping[str, "CutHistory"],
 ) -> dict[str, MeasuredWeight | None]:
     """Each file's seconds on the fleet under `python`, paired with the source table (`'files'` or `'rows'`),
-    cut count, heaviest observed shard, and any complete multi-shard row samples from one pre-parsed
-    `CutHistory` index: armada's estimate of its whole runs, or its rows' sum at the cut they name where the
-    timings hold none (`measured_cut`); None for a file the fleet has not timed whole or at every group of a
-    cut, which the plan estimates (`estimated`)."""
+    cut count, heaviest observed shard, any complete multi-shard row samples, and whole-file deadline flag
+    from one pre-parsed `CutHistory` index: armada's estimate of its whole runs, or its rows' sum at the cut
+    they name where the timings hold none (`measured_cut`); None for a file the fleet has not timed whole or
+    at every group of a cut, which the plan estimates (`estimated`)."""
     measured: dict[str, MeasuredWeight | None] = {}
     whole_files = timings.get("files", {})
+    deadline_files = set(timings.get("deadline_files", ()))
+    unproven_files = set(timings.get("unproven_files", ()))
     for name in files:
         hist = histories[name]
-        row_shards = hist.complete[max(hist.complete)] if hist.complete else None
-        rows = [row_shards[idx].seconds for idx in sorted(row_shards)] if row_shards is not None else (
-            [hist.whole] if hist.whole is not None else None
-        )
-        held = whole_files.get(ci.row(python, name, ""))
+        row_shards = hist.best_complete()
+        rows = ci.cuts.measured_rows(hist)
+        file_key = ci.row(python, name, "")
+        held = whole_files.get(file_key)
         if held is not None:
-            measured[name] = MeasuredWeight(held, "files", 1, held, row_shards)
+            whole_sample = ci.cuts.ShardSample(
+                held, None, None, file_key in deadline_files, file_key in unproven_files,
+            )
+            measured[name] = MeasuredWeight(held, "files", 1, held, row_shards, whole_sample)
         else:
             measured[name] = (
-                None if rows is None else MeasuredWeight(sum(rows), "rows", len(rows), max(rows), row_shards)
+                None if rows is None else MeasuredWeight(
+                    sum(rows), "rows", len(rows), max(rows), row_shards,
+                    hist.whole if len(rows) == 1 else None,
+                )
             )
     return measured
 
@@ -264,7 +291,7 @@ def borrowed(timings: dict, python: str) -> dict:
             donors,
         )
 
-    files, cold_files, _ = filled(timings.get("files", {}), "cold_files")
+    files, cold_files, file_donors = filled(timings.get("files", {}), "cold_files")
     rows, cold_rows, row_donors = filled(timings.get("rows", {}), "cold_rows")
     updated = {**timings, "files": files, "rows": rows}
     if cold_files:
@@ -277,6 +304,16 @@ def borrowed(timings: dict, python: str) -> dict:
             **{target: raw_members[donor] for target, donor in row_donors.items() if donor in raw_members},
         }
         updated["row_members"] = borrowed_members
+    for flag_key, donors in (
+        ("deadline_rows", row_donors),
+        ("unproven_rows", row_donors),
+        ("deadline_files", file_donors),
+        ("unproven_files", file_donors),
+    ):
+        if (raw_flags := set(timings.get(flag_key, ()))) and donors:
+            updated[flag_key] = sorted(
+                raw_flags | {target for target, donor in donors.items() if donor in raw_flags}
+            )
     return updated
 
 

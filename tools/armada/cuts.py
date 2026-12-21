@@ -31,12 +31,23 @@ def cut_setup(tests: list[float], seconds: float, cut: int, *,
 
 
 class ShardSample(NamedTuple):
-    """One observed shard measurement paired with its optional recorded work basis and original
-    member node IDs."""
+    """One observed shard measurement paired with its optional recorded work basis, original member node
+    IDs, deadline flag, and whether completion provenance is unknown (pre-v4 or rolled-back store)."""
 
     seconds: float
     basis: float | None = None
     members: frozenset[str] | None = None
+    deadline: bool = False
+    unproven: bool = False
+
+    def is_proven_complete(self) -> bool:
+        """Whether this shard positively proved completed execution (neither deadline nor unproven)."""
+        return not self.deadline and not self.unproven
+
+    def is_trusted_complete(self, cap: float) -> bool:
+        """One completion-aware classification across setup, pace, and additive work: positively completed
+        and within `cap`."""
+        return self.is_proven_complete() and self.seconds <= cap
 
 
 def _observed_prior(
@@ -49,28 +60,26 @@ def _observed_prior(
 ) -> tuple[list[range], list[float], list[float], list[tuple[range, float]],
            float | None, list[tuple[frozenset[str], float]]]:
     """Map prior `samples` onto current `raw_prior` ranges without guessing shifted deadline ownership
-    from numeric shard indices (rows 19072, 19081):
-    - Every over-budget shard (`seconds > keep_limit`) with verified `members` resolves against
-      `unit_nodes` by actual surviving member IDs (`member_deadlines`).
-    - Every over-budget shard lacking verified `members` (or `unit_nodes`) becomes file-scope
-      `orphaned_deadline` rather than trusting an old numeric index.
-    - Normal (`seconds <= keep_limit`) shards bind positionally to intact runs."""
+    from numeric shard indices or dropping untimed newly collected tests (rows 19072, 19081, 19097):
+    - Every over-budget shard (`seconds > keep_limit`) whose verified `members` are all accounted for in
+      `unit_nodes` resolves by actual surviving member IDs (`member_deadlines`).
+    - Every over-budget shard lacking verified `members` or containing an untimed member absent from
+      `unit_nodes` (e.g. a newly added test that timed out before earning a standing duration) becomes
+      file-scope `orphaned_deadline`.
+    - Only `is_trusted_complete(keep_limit)` shards bind positionally as additive normal work."""
     runs: list[range] = []
     est_weights: list[float] = []
     obs_weights: list[float] = []
     observed: list[tuple[range, float]] = []
     orphaned: list[float] = []
     member_deadlines: list[tuple[frozenset[str], float]] = []
+    timed_nodes = frozenset().union(*unit_nodes) if unit_nodes else frozenset()
     if samples:
         for sample in samples.values():
             if sample.seconds <= keep_limit:
                 continue
-            if sample.members and unit_nodes:
-                surviving = frozenset(
-                    node for unit in unit_nodes for node in unit if node in sample.members
-                )
-                if surviving:
-                    member_deadlines.append((surviving, sample.seconds))
+            if sample.members and unit_nodes and sample.members <= timed_nodes:
+                member_deadlines.append((sample.members, sample.seconds))
             else:
                 orphaned.append(sample.seconds)
     for index, run in enumerate(raw_prior, start=1):
@@ -80,7 +89,7 @@ def _observed_prior(
         runs.append(run)
         est_weights.append(est)
         sample = samples.get(index) if samples else None
-        if sample is not None and sample.seconds <= keep_limit:
+        if sample is not None and sample.is_trusted_complete(keep_limit):
             observed.append((run, sample.seconds))
             obs_weights.append(max(est, sample.seconds))
         else:
@@ -107,11 +116,16 @@ class CutGroup(NamedTuple):
 
 
 class CutHistory(NamedTuple):
-    """Indexed shard history of one file's row timings parsed once from `G/N` group names."""
+    """Indexed shard history of one file's row timings parsed once from `G/N` group names, carrying one
+    typed `ShardSample` for the whole-file row as well as every split shard."""
 
-    whole: float | None
+    whole: ShardSample | None
     complete: dict[int, dict[int, ShardSample]]
     partial: dict[int, dict[int, ShardSample]]
+
+    def best_complete(self) -> dict[int, ShardSample] | None:
+        """The finest complete multi-shard cut present in `complete`, or None (row 19100)."""
+        return self.complete[max(self.complete)] if self.complete else None
 
 
 class DeadlineObservation(NamedTuple):
@@ -126,10 +140,19 @@ class DeadlineObservation(NamedTuple):
 def history(
     groups: Mapping[str, float],
     members: Mapping[str, Collection[str]] | None = None,
+    deadlines: Collection[str] = (),
+    unproven: Collection[str] = (),
 ) -> CutHistory:
-    """Parse `groups` and optional per-group `members` once into `CutHistory` (ignoring collection,
-    site-judge, and variant rows)."""
-    whole = groups.get("")
+    """Parse `groups`, optional per-group `members`, `deadlines`, and `unproven` once into `CutHistory`
+    (ignoring collection, site-judge, and variant rows)."""
+    whole_sec = groups.get("")
+    deadline_set = set(deadlines)
+    unproven_set = set(unproven)
+    whole = (
+        ShardSample(whole_sec, None, None, "" in deadline_set, "" in unproven_set)
+        if whole_sec is not None
+        else None
+    )
     counts: dict[int, dict[int, ShardSample]] = {}
     for group, seconds in groups.items():
         if found := CUT.fullmatch(group):
@@ -137,7 +160,9 @@ def history(
             if total > 1:
                 raw_members = members.get(group) if members else None
                 kept_members = frozenset(str(m) for m in raw_members) if raw_members else None
-                counts.setdefault(total, {})[int(found[1])] = ShardSample(seconds, None, kept_members)
+                counts.setdefault(total, {})[int(found[1])] = ShardSample(
+                    seconds, None, kept_members, group in deadline_set, group in unproven_set,
+                )
     complete = {count: held for count, held in counts.items() if len(held) == count}
     partial = {count: held for count, held in counts.items() if len(held) < count}
     return CutHistory(whole, complete, partial)
@@ -145,23 +170,26 @@ def history(
 
 def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float,
                       samples: Mapping[int, ShardSample] | None) -> list[CutGroup]:
-    """Cut weights when no standing per-node durations exist, preserving observed shard durations without
-    subtracting an over-budget deadline from an independent baseline."""
+    """Cut weights when no standing per-node durations exist, using the same `is_trusted_complete`
+    classification so unproven/deadline shards never supply sibling fill and untrusted over-cap or
+    deadline shards carry separate `unresolved_deadline` provenance."""
     if cut > 1 and samples:
-        known = {idx: sample.seconds for idx, sample in samples.items() if 1 <= idx <= cut}
+        known = {idx: sample for idx, sample in samples.items() if 1 <= idx <= cut}
         if known:
-            if len(known) == cut:
-                return [CutGroup(known[idx]) for idx in range(1, cut + 1)]
-            normal = [val for val in known.values() if val <= keep_limit]
-            if normal:
-                fill = (
-                    max(seconds - sum(normal), 0.0) / (cut - len(normal))
-                    if seconds > sum(normal)
-                    else statistics.median(normal)
-                )
-            else:
-                fill = seconds / cut
-            return [CutGroup(known.get(idx, fill)) for idx in range(1, cut + 1)]
+            trusted = [s.seconds for s in known.values() if s.is_trusted_complete(keep_limit)]
+            fill = statistics.median(trusted) if trusted else target
+            groups: list[CutGroup] = []
+            for idx in range(1, cut + 1):
+                sample = known.get(idx)
+                if sample is None:
+                    groups.append(CutGroup(fill))
+                elif sample.is_proven_complete():
+                    groups.append(CutGroup(sample.seconds))
+                elif sample.deadline or sample.seconds > keep_limit:
+                    groups.append(CutGroup(fill, sample.seconds))
+                else:
+                    groups.append(CutGroup(fill))
+            return groups
     count = max(math.ceil(seconds / target), 1)
     return [CutGroup(seconds / count)] * count
 
@@ -172,12 +200,11 @@ def baseline_setup(session, tests: list[float], seconds: float, cut: int, *,
                    raw_prior: list[range] | None = None,
                    fallback_setup: float | None = None,
                    allow_all_over: bool = False) -> float:
-    """Reusable per-group setup derived strictly from matched non-over-budget shard observations when a
-    cut has over-budget shards (honoring each shard's `ShardSample.basis`, rows 19073, 19083); if every
-    measured shard exceeded `limit`, return `fallback_setup` (or 0.0) unless `allow_all_over` sizes a
-    self-contained complete cut directly."""
+    """Reusable per-group setup derived strictly from matched `is_trusted_complete(cap)` shard observations
+    whenever any shard is unproven, deadline-cut, or over-budget (rows 19073, 19083, 19099): never
+    extrapolate reusable setup from deadline or unknown-completion wall time."""
     cap = session.WALL_CAP * session.WALL_FILL if limit is None else limit
-    if cut > 1 and samples and any(sample.seconds > cap for sample in samples.values()):
+    if cut > 1 and samples and any(not sample.is_trusted_complete(cap) for sample in samples.values()):
         prior = session.groups(tests, cut) if raw_prior is None else raw_prior
         normal = [
             (
@@ -185,11 +212,15 @@ def baseline_setup(session, tests: list[float], seconds: float, cut: int, *,
                 sample.basis if sample.basis is not None else sum(tests[run.start:run.stop]),
             )
             for idx, run in enumerate(prior, start=1)
-            if run and (sample := samples.get(idx)) is not None and sample.seconds <= cap
+            if run and (sample := samples.get(idx)) is not None and sample.is_trusted_complete(cap)
         ]
         if normal:
             return max(sum(obs - work for obs, work in normal), 0.0) / len(normal)
-        if fallback_setup is not None or not allow_all_over:
+        if (
+            fallback_setup is not None
+            or not allow_all_over
+            or not all(sample.is_proven_complete() for sample in samples.values())
+        ):
             return 0.0 if fallback_setup is None else fallback_setup
     return cut_setup(tests, seconds, cut, measured_tests=measured_tests)
 
@@ -272,11 +303,18 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
         raw_prior=raw_prior, fallback_setup=fallback_setup,
         allow_all_over=(fallback_setup is None and samples is not None and len(samples) == cut),
     )
-    total = (
-        max(seconds, test_total + cut * setup)
-        if measured_tests is not None and basis < test_total
-        else seconds
+    all_proven = (
+        not samples
+        or (len(samples) == cut and all(sample.is_proven_complete() for sample in samples.values()))
     )
+    if all_proven:
+        total = (
+            max(seconds, test_total + cut * setup)
+            if measured_tests is not None and basis < test_total
+            else seconds
+        )
+    else:
+        total = test_total + cut * setup
     prior_runs, est_prior, obs_prior, observed, orphaned, member_deadlines = _observed_prior(
         tests, raw_prior, setup, keep_limit, samples if cut > 1 else None,
         unit_nodes=unit_nodes,
@@ -321,13 +359,12 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
 
 def measured_rows(groups: Mapping[str, float] | CutHistory) -> list[float] | None:
     """The seconds of the rows a file's measure is taken from (`measured_cut`), by their `groups` or parsed
-    `CutHistory`: each group's of a count every group of which has its row (the most groups if several counts
-    do), in group order, else its whole row's, else None."""
+    `CutHistory`: each group's of `CutHistory.best_complete()`, in group order, else its whole row's, else
+    None."""
     hist = groups if isinstance(groups, CutHistory) else history(groups)
-    if hist.complete:
-        held = hist.complete[max(hist.complete)]
+    if (held := hist.best_complete()) is not None:
         return [held[index].seconds for index in sorted(held)]
-    return [hist.whole] if hist.whole is not None else None
+    return [hist.whole.seconds] if hist.whole is not None else None
 
 
 def measured_cut(groups: Mapping[str, float] | CutHistory) -> tuple[float, int] | None:
@@ -353,7 +390,9 @@ class Imputed(NamedTuple):
 def _imputed_for(session, count: int, held: Mapping[int, ShardSample], tests: list[float]) -> Imputed:
     recorded = [sum(tests[run.start:run.stop]) for run in session.groups(tests, count)] if tests else []
     wall_budget = session.WALL_CAP * session.WALL_FILL
-    normal = {index: sample.seconds for index, sample in held.items() if sample.seconds <= wall_budget}
+    normal = {
+        index: sample.seconds for index, sample in held.items() if sample.is_trusted_complete(wall_budget)
+    }
     their = sum(recorded[index - 1] for index in normal) if recorded else 0.0
     pace = sum(normal.values()) / their if their > 0 else None
     middle = statistics.median(normal.values()) if normal else 0.0
@@ -401,15 +440,14 @@ def deadline_observation(
     exceeds the wall budget (`WALL_CAP * WALL_FILL`), so older baselines never mask a newer shard deadline."""
     wall_budget = session.WALL_CAP * session.WALL_FILL
     candidates = [
-        (max(sample.seconds for sample in held.values()), count, held)
+        (peak, count, held)
         for table in (hist.complete, hist.partial)
         for count, held in table.items()
         if count != exclude_cut
-        and max(sample.seconds for sample in held.values()) > heavier_than
+        and (peak := max(sample.seconds for sample in held.values())) >= heavier_than
         and (
-            exclude_cut is None
-            or count > exclude_cut
-            or max(sample.seconds for sample in held.values()) > wall_budget
+            (peak > heavier_than and (exclude_cut is None or count > exclude_cut or peak > wall_budget))
+            or (exclude_cut is not None and count > exclude_cut and peak > wall_budget)
         )
     ]
     if not candidates:
@@ -422,16 +460,39 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
                    measured: tuple[float, int] | None, *, measured_tests: float | None = None,
                    samples: Mapping[int, ShardSample] | None = None,
                    unit_nodes: list[frozenset[str]] | None = None,
-                   fallback_setup: float | None = None) -> list[CutGroup]:
-    """The planned groups (`CutGroup`) the plan runs a file as, from its recorded `tests`."""
+                   fallback_setup: float | None = None,
+                   whole_sample: ShardSample | None = None) -> list[CutGroup]:
+    """The planned groups (`CutGroup`) the plan runs a file as, from its recorded `tests`. Any untrusted
+    whole-file risk (`whole_sample` with `deadline=True` or over-limit `unproven=True`) applies even when
+    a measured split prices additive work, and an untrusted whole-file run cuts on honest recorded test
+    durations rather than scaling tests up to the untrusted wall time."""
+    keep_limit = _keep_limit(session, target)
+    whole_risk = (
+        whole_sample.seconds
+        if whole_sample is not None
+        and (whole_sample.deadline or (whole_sample.unproven and whole_sample.seconds > keep_limit))
+        else None
+    )
     if measured is not None and measured[1] > 1:
-        return split_plan(
+        groups = split_plan(
             session, tests, measured[0], target, measured[1],
             measured_tests=measured_tests, samples=samples,
             unit_nodes=unit_nodes, fallback_setup=fallback_setup,
         )
+        return _with_orphan(groups, whole_risk)
     seconds = seconds if measured is None else measured[0]
     total = sum(tests)
+    if whole_sample is not None and not whole_sample.is_proven_complete():
+        if total <= 0:
+            return [CutGroup(target if whole_risk is not None else seconds, whole_risk)]
+        if len(tests) <= 1:
+            return [CutGroup(total if whole_risk is not None else max(total, seconds), whole_risk)]
+        count = max(len(session.starts(session.milliseconds(tests), round(target * 1000))), 2)
+        return [
+            CutGroup(sum(tests[run.start:run.stop]), whole_risk)
+            for run in session.groups(tests, count)
+            if run
+        ]
     return split_plan(
         session, [each * seconds / total for each in tests] if total > 0 else tests, seconds, target,
     )

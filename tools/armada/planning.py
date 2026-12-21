@@ -909,10 +909,12 @@ class ResolvedCut(NamedTuple):
 
 
 class PlannedFile(NamedTuple):
-    """Single resolved planning record: whole-file projection and optional resolved cut."""
+    """Single resolved planning record: whole-file projection, optional resolved cut, and typed
+    whole-file observation (`ShardSample`)."""
 
     seconds: float | None
     cut: ResolvedCut | None
+    whole: Any = None
 
 
 def _with_basis(
@@ -924,7 +926,9 @@ def _with_basis(
     if not shard_basis:
         return dict(samples)
     return {
-        idx: ci.cuts.ShardSample(sample.seconds, shard_basis.get(idx), sample.members)
+        idx: ci.cuts.ShardSample(
+            sample.seconds, shard_basis.get(idx), sample.members, sample.deadline, sample.unproven,
+        )
         for idx, sample in samples.items()
     }
 
@@ -942,17 +946,29 @@ def _resolved_cut(seconds: float, shards: int, basis: float | None,
 
 
 def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
-                   basis: float | None, heaviest: float | None, cold_floor: float | None) -> float:
+                   basis: float | None, heaviest: float | None, cold_floor: float | None,
+                   samples: Mapping[int, Any] | None = None,
+                   whole_sample: Any = None) -> float:
     """Project a `cut`-shard total onto one whole-file run, lower-bounded by `heaviest` observed shard
-    and any applicable cold floor."""
+    and any applicable cold floor without deriving setup or additive totals from deadline/unproven runs."""
     if cut > 1 and units:
-        setup = ci.cuts.cut_setup(units, seconds, cut, measured_tests=basis)
-        whole = max(seconds - (cut - 1) * setup, heaviest or 0.0)
+        setup = ci.cuts.baseline_setup(
+            ci.session, units, seconds, cut, measured_tests=basis, samples=samples,
+            allow_all_over=(samples is not None and len(samples) == cut),
+        )
+        all_proven = not samples or all(sample.is_proven_complete() for sample in samples.values())
+        base_total = seconds if all_proven else (sum(units) + cut * setup)
+        whole = max(base_total - (cut - 1) * setup, heaviest or 0.0)
         if cold_floor is not None:
             return max(whole, cold_floor + (setup if basis is not None else 0.0))
         return whole
     if cold_floor is not None:
-        extra = ci.cuts.cut_setup(units, seconds, 1, measured_tests=basis) if basis is not None and units else 0.0
+        whole_trusted = whole_sample is None or whole_sample.is_proven_complete()
+        extra = (
+            ci.cuts.cut_setup(units, seconds, 1, measured_tests=basis)
+            if whole_trusted and basis is not None and units
+            else 0.0
+        )
         return max(seconds, cold_floor + extra)
     return seconds
 
@@ -987,6 +1003,7 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
         cold_floor = recorded.cold_floors.get(name)
         whole: float | None = None
         whole_basis: float | None = None
+        whole_sample = None
         cut_rec: ResolvedCut | None = None
         exclude_cut: int | None = None
         heaviest_seen = 0.0
@@ -994,8 +1011,10 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
             guess = guessed.get(name)
             if guess is not None:
                 cut_n = guess.cut or 1
-                whole = _project_whole(guess.seconds, cut_n, units, basis=None,
-                                       heaviest=guess.heaviest, cold_floor=cold_floor)
+                whole = _project_whole(
+                    guess.seconds, cut_n, units, basis=None,
+                    heaviest=guess.heaviest, cold_floor=cold_floor, samples=guess.samples,
+                )
                 cut_rec = _resolved_cut(guess.seconds, cut_n, None, cold_floor, guess.samples)
                 if guess.cut is not None and guess.cut > 1:
                     exclude_cut = guess.cut
@@ -1006,8 +1025,17 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                 if cold_floor is not None else (None, None)
             )
             whole_basis = basis
-            whole = _project_whole(measured_item.seconds, measured_item.cut, units, basis=basis,
-                                   heaviest=measured_item.heaviest, cold_floor=cold_floor)
+            whole_sample = measured_item.whole
+            whole_samples = (
+                _with_basis(measured_item.row_shards, shard_basis)
+                if measured_item.cut > 1
+                else None
+            )
+            whole = _project_whole(
+                measured_item.seconds, measured_item.cut, units, basis=basis,
+                heaviest=measured_item.heaviest, cold_floor=cold_floor,
+                samples=whole_samples, whole_sample=whole_sample,
+            )
             if measured_item.row_shards is not None:
                 row_sec = sum(sample.seconds for sample in measured_item.row_shards.values())
                 row_shards = len(measured_item.row_shards)
@@ -1035,7 +1063,12 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                     measured_tests=cut_rec.basis, samples=cut_rec.samples,
                     fallback_setup=cut_rec.fallback_setup,
                 )
-            elif whole is not None and whole <= budget and units:
+            elif (
+                whole is not None
+                and (whole_sample is None or whole_sample.is_proven_complete())
+                and whole <= budget
+                and units
+            ):
                 trusted_setup = ci.cuts.cut_setup(units, whole, 1, measured_tests=whole_basis)
             else:
                 trusted_setup = 0.0
@@ -1049,7 +1082,7 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                 proj_seconds, obs.cut, obs_basis, cold_floor, obs.samples,
                 shard_basis=obs_shard_basis, fallback_setup=trusted_setup,
             )
-        resolved[name] = PlannedFile(whole, cut_rec)
+        resolved[name] = PlannedFile(whole, cut_rec, whole_sample)
     return resolved
 
 
@@ -1071,12 +1104,15 @@ def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
             cut = ci.cuts.weighed_groups(
                 ci.session, recorded.units.get(name, []), item.seconds, held, measured,
                 measured_tests=basis, samples=samples, unit_nodes=unit_nodes,
-                fallback_setup=fallback_setup,
+                fallback_setup=fallback_setup, whole_sample=item.whole,
             )
             if len(cut) == 1:
-                groups[name] = [
-                    PlannedGroup("", max(cut[0].weight, item.seconds), cut[0].unresolved_deadline)
-                ]
+                weight = (
+                    cut[0].weight
+                    if cut[0].unresolved_deadline is not None
+                    else max(cut[0].weight, item.seconds)
+                )
+                groups[name] = [PlannedGroup("", weight, cut[0].unresolved_deadline)]
             else:
                 groups[name] = [
                     PlannedGroup(f"{group}/{len(cut)}", part.weight, part.unresolved_deadline)
