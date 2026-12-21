@@ -780,9 +780,17 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         centered_heads_valid(float_heads)
     with pytest.raises(ValueError):
         centering.admit(float_heads)
-    # Rows 19088, 19089, 19191: `aligned_local_chunks` preserves per-shard coordinates (including diagonal
-    # 2x2 data x sequence shards) and reshards complementary partial shardings onto a common ownership plan,
-    # while `Field.bounded` checks device batches with a 2-scalar reduction outside `executable_only`.
+    _check_aligned_local_chunks_and_bounded_media()
+
+    # Sparse `Observe(1000, ...)` with `DeviceStep` does not drain `read_taken` on non-due steps.
+    _check_sparse_observe_device_step_drains()
+
+
+def _check_aligned_local_chunks_and_bounded_media() -> None:
+    """Rows 19088, 19089, 19191, 19282: `aligned_local_chunks` preserves per-shard coordinates (including
+    diagonal 2x2 data x sequence shards) and reshards complementary partial shardings onto a common ownership
+    plan, decided as one answer for the pool, while `Field.bounded` checks device batches with a 2-scalar
+    reduction outside `executable_only`."""
     from types import SimpleNamespace
     from typing import NamedTuple
 
@@ -860,9 +868,6 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
     field_mm.bounded(mi)
     with executable_only():
         field_mm.bounded(mi)
-
-    # Sparse `Observe(1000, ...)` with `DeviceStep` does not drain `read_taken` on non-due steps.
-    _check_sparse_observe_device_step_drains()
 
 
 def _check_sparse_observe_device_step_drains() -> None:

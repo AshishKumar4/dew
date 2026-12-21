@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 import jax
 import numpy as np
-from flax import linen as nn
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import communicators
@@ -1422,6 +1421,18 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # The rung the climb fit at asks its looped block read gathered as a fitting start's does (row 16021).
         return None if split is None else self.gathered_beside(self.rung_now(), split)
 
+    def at_default_effort(self, start: Rung, ask: Callable[[Rung, str], int | None]) -> int | None:
+        """A start missing at XLA's effort asked at its own place at the default effort, before any jump or
+        recomputation: the same program, scheduled without the buffers its pipelined collectives and
+        twice-unrolled loops hold. The split it fits at, else None, the search back at `start`."""
+        if not start.pipelined or start.xla_defaults or not pipelines(self.mesh.devices.size):
+            return None
+        split = ask(dataclasses.replace(start, pipelined=False), "the step does not fit the devices at XLA's "
+                    "effort O1; compiling it again at XLA's default effort (%s)")
+        if split is None:
+            self.at(start)
+        return split
+
     def climbed(self, candidates: Sequence[int], start: Rung, resumed: tuple[int, int] | None,
                 named: list[str]) -> int | None:
         """`searched`'s climb past its start's walk, which missed (`start_walked`: where it stopped,
@@ -1462,15 +1473,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
             return split
 
-        # A start missing at XLA's effort asks its own place at the default effort first: the same program,
-        # scheduled without the buffers its pipelined collectives and twice-unrolled loops hold.
-        if start.pipelined and not start.xla_defaults and pipelines(self.mesh.devices.size):
-            unpipelined = dataclasses.replace(start, pipelined=False)
-            split = ask(unpipelined, "the step does not fit the devices at XLA's effort O1; compiling it "
-                        "again at XLA's default effort (%s)")
-            if split is not None:
-                return split
-            self.at(start)
+        if (split := self.at_default_effort(start, ask)) is not None:
+            return split
         # Try the most promising place first. Every split left untried remains available below.
         split, jumped = self.jumps(start, resumed, narrow, group, candidates, named, ask, parted)
         if split is not None:

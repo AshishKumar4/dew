@@ -2248,10 +2248,8 @@ class LMObjective(TokenScorer):
                 shares(depth_losses, depth_weights) for depth_losses, depth_weights, _ in depths)
             reported["mtp_ce"] = Ratio(mtp_total, counted)
             non_ce.append(self.mtp_weight * mtp_total)
-        extra_prediction: tuple[Ratio, ...] = ()
         if non_ce:
-            extra_total = sum(non_ce[1:], non_ce[0])
-            prediction = Ratio(prediction.total + extra_total, mass)
+            prediction = Ratio(prediction.total + sum(non_ce[1:], non_ce[0]), mass)
         if scores.refinement is not None:
             prediction, units, refined = self._refined(params, prepared, scores.refinement, drawn, weights,
                                                        mass_weights, step, prediction, units,
@@ -2275,13 +2273,10 @@ class LMObjective(TokenScorer):
             statistics, effects, metrics = balance.compose(
                 params, prediction, routing or {}, batch, queries, prepared.token_fields)
             reported.update(metrics)
-        if indexed is not None or normalized or extra_prediction:
+        if indexed is not None or normalized:  # each its own mass: an indexer's KL, a normalized prediction
             apart = () if indexed is None else (indexed,)
-            statistics = (
-                RoutedStatistics(statistics, auxiliary=apart, prediction_terms=extra_prediction)
-                if isinstance(statistics, Ratio) else dataclasses.replace(
-                    statistics, auxiliary=(*statistics.auxiliary, *apart),
-                    prediction_terms=(*statistics.prediction_terms, *extra_prediction)))
+            statistics = (RoutedStatistics(statistics, auxiliary=apart) if isinstance(statistics, Ratio)
+                          else dataclasses.replace(statistics, auxiliary=(*statistics.auxiliary, *apart)))
         if scores.moved is not None:
             # What a carried level moved (a run that carries it, `Adapted.moved`), beside the router counts,
             # which an update sums and carries on.

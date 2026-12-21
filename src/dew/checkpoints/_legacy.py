@@ -158,13 +158,13 @@ def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
     tree = _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
     if not held.wrapped_schedules and not held.short_horizons:
         return tree
-    from dew.optim_schedules import _scheduled, wrapped_schedule_state_type
+    from dew.optim_schedules import RateState, _scheduled, wrapped_schedule_state_type
 
     def wrap_legacy(keypath, leaf):
         path = _names(keypath)
         if _scheduled(leaf) and path in held.wrapped_schedules:
             return wrapped_schedule_state_type()(count=leaf.updates)
-        if path in held.short_horizons:
+        if path in held.short_horizons and isinstance(leaf, RateState):
             kept = held.short_horizons[path][0]
             return leaf._replace(horizons={name: value for name, value in leaf.horizons.items()
                                            if name in kept})
