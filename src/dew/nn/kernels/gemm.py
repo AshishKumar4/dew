@@ -909,9 +909,9 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             return called(lhs.astype(compute), rhs.astype(compute), out_dtype=out_dtype, hooks=hooks,
                           promoted=product.promoted, summed_as=summed), product
 
-        def partial():
+        def partial(*, plan):
             product = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
-            call = called(lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), out_dtype=jnp.float32,
+            call = called(*plan.operands(lhs.shape, rhs.shape), out_dtype=jnp.float32,
                           hooks=Hooks(fn, axes, prologue_broadcast=broadcast, ranges=parts),
                           promoted=product.promoted, epilogue_operands=())
             return call, product
