@@ -363,7 +363,7 @@ def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
     a balance window: the second continues the corpus past the rows the first trained as the balance dealt
     them (`compile._drawn_order`), so no row trains twice — both for fresh contiguous dealing and for
     indexed `Phases` resumed mid-window from a legacy `row-shard-strata` checkpoint before the boundary
-    (row 19267)."""
+    (row 19267), and restarted past the boundary from that run's position (row 19276)."""
     from dew import _position
     from dew.data.pipeline import Phases
 
@@ -412,6 +412,16 @@ def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
             for b0, b1 in zip(itertools.islice(r0, 4), itertools.islice(r1, 4), strict=True)
         ]
         assert got_split == [sorted(step) for step in leg_rest[3:]]
+
+    # A restart at that step (`PhasedStream.restarted`, a relaxed resume's whose active phase changed) carries
+    # phase 0's saved plan in its cursor, so phase 0 is ordered under its legacy dealing and phase 1 continues
+    # past the rows phase 0 trained as dealt, never under contiguous dealing (row 19276).
+    with contextlib.closing(indexed.train(DataPartition())) as again:
+        cursor = again.restarted(4, mid_p1)
+        assert json.loads(cursor)[_position.ENVELOPE]["plan"]["phases"][0]["rules"]["balance"] == (
+            WorkBalance.LEGACY_DEALING)
+        again.set_state(cursor)
+        assert [np.asarray(b["index"]).tolist() for b in itertools.islice(again, 4)] == leg_rest[3:]
 
 
 def kept(row: dict) -> bool:

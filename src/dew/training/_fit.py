@@ -1376,9 +1376,7 @@ def restarted(stream: object, fresh: Position | None, saved: bytes | None, step:
     every boundary kept where the run's progress places it (`StepPhases.restarted`,
     `PhasedStream.restarted`, `RampedStream.restarted`). A run bounded in examples keeps its bound on its
     own count (`FitPlan.finished`). Refused where the stream keeps no position."""
-    if isinstance(stream, StepPhases):
-        start = stream.restarted(step)
-    elif isinstance(stream, PhasedStream | RampedStream):
+    if isinstance(stream, StepPhases | PhasedStream | RampedStream):
         start = stream.restarted(step, saved)
     elif fresh is not None:
         start = fresh
