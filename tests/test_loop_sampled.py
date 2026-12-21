@@ -233,7 +233,7 @@ def _check_exit_coda_rng_keys_across_drivers() -> None:
 
     looping._Passes.opened = _spy_opened
     try:
-        adapted.apply(ids, train=True, rngs={"dropout": jax.random.key(7)})
+        adapted.model.apply(adapted.variables, ids, train=True, rngs={"dropout": jax.random.key(7)})
     finally:
         looping._Passes.opened = orig_opened
     assert seen_pass_rngs == [None], seen_pass_rngs
