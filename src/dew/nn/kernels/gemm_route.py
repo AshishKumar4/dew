@@ -511,12 +511,13 @@ def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict) 
               'dense': options['dense'], 'paired': None, 'first': options['first'],
               'gather': options['gather'], 'scatter': None, 'summed_as': summed_as}
     dtypes = hooks[-1]
-    whole = launched_whole(lhs, rhs, group_sizes, hooks[1], options['first'], options['gather'])
+    before = options.get("before", (None, (), ()))
+    whole = launched_whole(lhs, rhs, group_sizes, before[1], hooks[1], options['first'], options['gather'])
     counts = product_parts(lhs, rhs, options["precision"])
-    own = functools.partial(_gemm_call, lhs, rhs, group_sizes, None, (), (), *hooks, several=len(dtypes) > 1,
+    own = functools.partial(_gemm_call, lhs, rhs, group_sizes, *before, *hooks, several=len(dtypes) > 1,
                             formation=counts, **called)
-    parts = None if len(dtypes) > 1 else functools.partial(
-        in_bf16, lhs, rhs, group_sizes, None, (), (), *hooks, several=False, **called)
+    parts = None if before[0] is not None or len(dtypes) > 1 else functools.partial(
+        in_bf16, lhs, rhs, group_sizes, *before, *hooks, several=False, **called)
     formed, plan = parts_route(own, counts, whole, parts, epilogue=hooks[0])
     if plan is None or parts is None:
         call, product = own(formed=formed)
