@@ -179,9 +179,11 @@ def test_a_rung_keeping_an_mx_projections_codes_codes_each_operand_once():
             lowered = jax.jit(_mx_step(blocks)).lower(
                 *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
         calls = lowered_ops.custom_calls(lowered)
-        return [sum(any(shape == each and kind == "bf16"
+        # The matrix a launch reads as its one group's (`[depth, width]`) or the bank's.
+        read = ({shapes[0]}, {shapes[1], shapes[1][1:]})
+        return [sum(any(each in laid and kind == "bf16"
                         for each, kind in zip(call.operands, call.operand_types, strict=True))
-                    for call in calls) for shape in shapes[:2]]
+                    for call in calls) for laid in read]
 
     assert readers((Residual.MX_CODES,)) == [1, 1]
     assert readers(()) == [2, 2]
