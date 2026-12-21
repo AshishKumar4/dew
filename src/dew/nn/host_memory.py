@@ -353,32 +353,38 @@ def _probe_switch_branches(jaxprs: tuple[jax_core.Jaxpr, ...], out_tds: tuple[_S
     cot_flags = tuple(bool(jnp.issubdtype(aval.dtype, jnp.inexact)) for aval in out_avals)
     cot_inert = tuple(np.zeros(aval.shape, float0)
                       for aval, is_float in zip(out_avals, cot_flags, strict=True) if not is_float)
-    cot_structs = [
-        jax.ShapeDtypeStruct(ct.shape, ct.dtype, sharding=ct.sharding, manual_axis_type=ct.mat)
-        for aval, is_float in zip(out_avals, cot_flags, strict=True)
-        if is_float for ct in (aval.to_ct_aval(),)
-    ]
-    (unflat_out,) = out_treedef
-    bwd_avals: list[list[ShapedArray]] = []
-    for branch_index in range(len(jaxprs)):
-        (branch_td,) = branch_treedefs[branch_index]
+    cur_mesh = jax.sharding.get_abstract_mesh()
+    if cur_mesh.manual_axes or cur_mesh.explicit_axes:
+        cot_structs = [
+            jax.ShapeDtypeStruct(ct.shape, ct.dtype, sharding=ct.sharding, manual_axis_type=ct.mat)
+            for aval, is_float in zip(out_avals, cot_flags, strict=True)
+            if is_float for ct in (aval.to_ct_aval(),)
+        ]
+        (unflat_out,) = out_treedef
+        bwd_avals: list[list[ShapedArray]] = []
+        for branch_index in range(len(jaxprs)):
+            (branch_td,) = branch_treedefs[branch_index]
 
-        def _probe_bwd(cot_d, _pos=branch_index, _td=branch_td):
-            pool = tuple(_empty_for_aval(aval) for aval in pool_avals)
-            it_d, it_i = iter(cot_d), iter(cot_inert)
-            full_cot = unflat_out.unflatten(
-                [next(it_d) if is_float else next(it_i) for is_float in cot_flags])
-            pull_i = _td.unflatten([pool[slot] for slot in slot_maps[_pos]])
-            d_diff, _ = pull_i(full_cot)
-            return d_diff
+            def _probe_bwd(cot_d, _pos=branch_index, _td=branch_td):
+                pool = tuple(_empty_for_aval(aval) for aval in pool_avals)
+                it_d, it_i = iter(cot_d), iter(cot_inert)
+                full_cot = unflat_out.unflatten(
+                    [next(it_d) if is_float else next(it_i) for is_float in cot_flags])
+                pull_i = _td.unflatten([pool[slot] for slot in slot_maps[_pos]])
+                d_diff, _ = pull_i(full_cot)
+                return d_diff
 
-        closed_bwd = jax.make_jaxpr(_probe_bwd)(cot_structs)
-        bwd_avals.append([aval for aval in closed_bwd.out_avals if isinstance(aval, ShapedArray)])
+            closed_bwd = jax.make_jaxpr(_probe_bwd)(cot_structs)
+            bwd_avals.append([aval for aval in closed_bwd.out_avals if isinstance(aval, ShapedArray)])
 
-    bwd_targets = tuple(
-        bwd_avals[-1][slot_pos].update(manual_axis_type=jax.sharding.ManualAxisType(
-            varying=frozenset().union(*(avs[slot_pos].mat.varying for avs in bwd_avals))))
-        for slot_pos in range(len(diff_init)))
+        bwd_targets = tuple(
+            bwd_avals[-1][slot_pos].update(manual_axis_type=jax.sharding.ManualAxisType(
+                varying=frozenset().union(*(avs[slot_pos].mat.varying for avs in bwd_avals))))
+            for slot_pos in range(len(diff_init)))
+    else:
+        bwd_targets = tuple(
+            ct for leaf in diff_init
+            if isinstance((ct := jax.typeof(leaf).to_ct_aval()), ShapedArray))
     return _StagedSwitch(
         jaxprs, out_tds, hoist_maps, op_treedef, op_flags, tuple(branch_treedefs), pool_avals, slot_maps,
         out_treedef, cot_flags, cot_inert, bwd_targets)

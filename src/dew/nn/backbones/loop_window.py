@@ -298,7 +298,8 @@ def held_passes(looped, x, bank, cut, thetas, theta, *, keep: bool):
             return x, bank, entering
 
         skipped = (lambda module, carry: carry, held)
-        return sown_switch((step < cut).astype(jnp.int32), skipped, module, carry), None
+        return sown_switch((step < cut).astype(jnp.int32), skipped, module, carry,
+                           differentiated=False), None
 
     reading = nn.map_variables(later, 'params', trans_in_fn=_stopped)
     entering = stacked_zeros(x, len(steps)) if keep else None
