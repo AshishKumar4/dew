@@ -358,7 +358,7 @@ def with_adaptation_provenance(training: JSON, artifact: JSON, *,
     return out
 
 RECORDED_SINCE: Mapping[str, JSON] = MappingProxyType({
-    "token_weights": None, "ce_gate": "none", "additive": False})
+    "token_weights": None, "ce_gate": "none", "additive": False, "shared_frozen": []})
 """The settings a token scorer's training record states (`Objective.training_record`) that a record written
 before it states none of, each the value such a run had: its targets' weighting, none
 (`dew.training.startup.predated`)."""

@@ -2323,3 +2323,122 @@ def _check_sm103_distillation_hlo(short_batch, long_batch) -> None:
     assert_tiled_contractions(in_short, {vocab_hlo, vocab_hlo // 2})
     an_short = c_short.memory_analysis()
     assert an_short is not None and 0 < an_short.temp_size_in_bytes < 16 * 1024 * 1024, an_short
+
+
+def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_trains_alike():
+    """Explicit `shared_frozen` omits declared frozen leaves from `teacher['params']` deterministically
+    across concrete, abstract (`ShapeDtypeStruct`), and host-backed trees without materializing shared
+    teacher leaves, preserves exact loss/gradient/axes/student-export parity, and validates mismatches."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.batch import FROZEN, freeze, leaves_by_path
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.base import TEACHER, Step
+    from dew.objectives.distillation import DistillationObjective
+    from dew.objectives.lm.objective import LMObjective
+    from dew.training.startup import training_differs
+
+    model = CausalTransformer(
+        vocab_size=32, num_layers=2, emb_features=16, num_heads=2, num_kv_heads=2,
+        head_dim=8, mlp_features=32, max_seq_len=16, dtype="bfloat16",
+    )
+    base_vars = nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
+    student_vars = freeze(base_vars, lambda path: "layers_0" not in path)
+    shared_paths = tuple(sorted(leaves_by_path(student_vars[FROZEN]).keys()))
+    assert shared_paths
+
+    student_obj = LMObjective(model, 8, ema_decay=None, variables=student_vars)
+    teacher_obj = LMObjective(model, 8, ema_decay=None, variables=base_vars)
+
+    unshared = DistillationObjective(student_obj, teacher_obj, alpha=0.25)
+    shared = DistillationObjective(student_obj, teacher_obj, alpha=0.25, shared_frozen=shared_paths)
+
+    v_unshared = unshared.init(jax.random.key(0))
+    v_shared = shared.init(jax.random.key(0))
+    t_unshared = flatten_dict(dict(v_unshared[TEACHER]["params"]), keep_empty_nodes=True)
+    t_shared = flatten_dict(dict(v_shared[TEACHER]["params"]), keep_empty_nodes=True)
+    assert set(shared_paths).isdisjoint(t_shared)
+    assert set(shared_paths) <= set(t_unshared)
+    # No empty dicts left behind in pruned teacher params (Orbax contract).
+    assert all(not isinstance(v, dict) for v in t_shared.values())
+
+    # Student-only export tree is identical.
+    assert (jax.tree.structure(shared.student_variables(v_shared))
+            == jax.tree.structure(unshared.student_variables(v_unshared)))
+
+    # Parameter axes align exactly with stored leaves (omitting boxed shared teacher leaves).
+    axes_un = unshared.parameter_axes
+    axes_sh = shared.parameter_axes
+    shared_boxed = {(TEACHER, "params", *path) for path in shared_paths
+                    if (TEACHER, "params", *path) in axes_un}
+    assert shared_boxed
+    assert shared_boxed.isdisjoint(axes_sh)
+    assert {k: v for k, v in axes_un.items() if k not in shared_boxed} == axes_sh
+
+    # Bit-for-bit loss & gradient parity through reduce_loss.
+    batch = {"text": jax.random.randint(jax.random.key(5), (2, 9), 0, 32)}
+    step = Step(jnp.zeros((), jnp.int32), jax.random.key(6), None)
+
+    def loss_fn(obj, full_vars):
+        def inner(trainable):
+            stats, _ = obj.loss({**full_vars, "params": trainable}, batch, step)
+            return obj.reduce_loss(stats)[0]
+        return inner
+
+    l_un, g_un = jax.value_and_grad(loss_fn(unshared, v_unshared))(v_unshared["params"])
+    l_sh, g_sh = jax.value_and_grad(loss_fn(shared, v_shared))(v_shared["params"])
+    np.testing.assert_array_equal(np.asarray(l_sh), np.asarray(l_un))
+    for p_u, p_s in zip(jax.tree.leaves(g_un), jax.tree.leaves(g_sh), strict=True):
+        np.testing.assert_array_equal(np.asarray(p_s), np.asarray(p_u))
+
+    # Deterministic identical pytree across AOT (`ShapeDtypeStruct`), live host-backed, and resumed runs.
+    def _to_abstract(tree):
+        return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), tree)
+
+    aot_shared = DistillationObjective(
+        LMObjective(model, 8, ema_decay=None, variables=_to_abstract(student_vars)),
+        LMObjective(model, 8, ema_decay=None, variables=_to_abstract(base_vars)),
+        alpha=0.25, shared_frozen=shared_paths,
+    )
+    v_aot = jax.eval_shape(aot_shared.init, jax.random.key(0))
+    assert jax.tree.structure(v_aot) == jax.tree.structure(v_shared)
+
+    # Host-backed teacher leaf at a shared path is dropped in `held_variables()` without reading it.
+    class _UnreadHostLeaf:
+        def __init__(self, shape, dtype):
+            self.shape, self.dtype = shape, dtype
+            self.ndim = len(shape)
+
+        def read(self, _index=None):
+            raise AssertionError("shared frozen teacher leaf must never be materialized")
+
+    lazy_teacher = jax.tree_util.tree_map_with_path(
+        lambda p, x: _UnreadHostLeaf(x.shape, x.dtype)
+        if tuple(k.key for k in p[1:]) in shared_paths else x,
+        base_vars,
+    )
+    lazy_shared = DistillationObjective(
+        student_obj, LMObjective(model, 8, ema_decay=None, variables=lazy_teacher),
+        alpha=0.25, shared_frozen=shared_paths,
+    )
+    held_lazy = lazy_shared.held_variables()
+    assert held_lazy is not None
+    assert set(shared_paths).isdisjoint(leaves_by_path(held_lazy[TEACHER]["params"]))
+
+    # Resume record compatibility: pre-shared_frozen checkpoint matches default (); mismatches refuse.
+    def_rec = unshared.training_record()
+    sh_rec = shared.training_record()
+    legacy_rec = {k: v for k, v in def_rec.items() if k != "shared_frozen"}
+    assert training_differs(legacy_rec, def_rec) == []
+    assert training_differs(legacy_rec, sh_rec)
+    assert training_differs(sh_rec, sh_rec) == []
+    assert training_differs(sh_rec, def_rec)
+
+    # Shape/dtype mismatch on a declared shared_frozen leaf is refused immediately.
+    bad_teacher = jax.tree.map(lambda x: x.astype(jnp.bfloat16) if x.dtype == jnp.float32 else x, base_vars)
+    bad_obj = DistillationObjective(
+        student_obj, LMObjective(model, 8, ema_decay=None, variables=bad_teacher),
+        alpha=0.25, shared_frozen=shared_paths,
+    )
+    with pytest.raises(ValueError, match="shared_frozen path"):
+        bad_obj.held_variables()
