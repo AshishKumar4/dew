@@ -1175,15 +1175,16 @@ class RmsForward(_Relieved):
              interpret: bool, inverse_rounded: bool, weight_first: bool, config: RowsConfig, epilogue=None,
              gate_first: bool = False, rounded: bool = False, formed=None, return_residuals: bool = False):
         if epilogue is None and formed is None and jnp.dtype(dtype) == x.dtype and x.dtype in DTYPES:
-            if (scale is None or (jnp.dtype(stored) == x.dtype and scale.dtype == x.dtype)):
+            if scale is None or jnp.dtype(stored) == x.dtype:
                 from dew._rime import composites
 
+                w_io = None if scale is None else scale.astype(x.dtype)
                 accurate = generation.numerics().forms == "accurate"
                 if collapse is not None and branch is None and gate is None and inject is None:
                     y, read, msq = composites.mhc_collapsed_norm(
                         x, collapse.astype(jnp.float32),
-                        *((scale,) if scale is not None else ()),
-                        streams=collapse.shape[1], backward=False, has_weight=scale is not None,
+                        *((w_io,) if w_io is not None else ()),
+                        streams=collapse.shape[1], backward=False, has_weight=w_io is not None,
                         weight_offset=offset, after_cast=after_cast, eps=epsilon, accurate=accurate)
                     return (y, read, msq), None
                 if (collapse is None and (branch is None or branch.dtype == x.dtype)
@@ -1192,10 +1193,10 @@ class RmsForward(_Relieved):
                     gate_form = ("none" if gate is None else
                                  ("gate_first_rounded" if rounded else "gate_first") if gate_first else
                                  ("gate_after_rounded" if rounded else "gate_after"))
-                    weight_period = scale.shape[0] if (scale is not None and scale.ndim == 2) else 1
+                    weight_period = w_io.shape[0] if (w_io is not None and w_io.ndim == 2) else 1
                     inject_group = (x.shape[0] // branch.shape[0]) if (inject is not None and branch is not None) else 1
                     out = composites.row_norm_fwd(
-                        x, kind="rmsnorm", weight=scale, branch=branch,
+                        x, kind="rmsnorm", weight=w_io, branch=branch,
                         inject=None if inject is None else inject.astype(jnp.float32), gate=gate,
                         residual=residual, gate_form=gate_form, gate_activation=activation,
                         weight_offset=offset, after_cast=after_cast, inverse_rounded=inverse_rounded,
@@ -1256,22 +1257,23 @@ class RmsBackward(_Relieved):
              side_parts: tuple[str | None, ...] = (), formed=None, return_residuals: bool = False):
         if (epilogue is None and formed is None and cotangent is None and x.dtype in DTYPES
                 and dy.dtype == x.dtype and (ds is None or ds.dtype == x.dtype)
-                and (scale is None or (jnp.dtype(stored) == x.dtype and scale.dtype == x.dtype))):
+                and (scale is None or jnp.dtype(stored) == x.dtype)):
             from dew._rime import composites
 
+            w_io = None if scale is None else scale.astype(x.dtype)
             accurate = generation.numerics().forms == "accurate"
             if collapse is not None and gate is None and branch is None:
                 ops = [x, collapse.astype(jnp.float32), dy, mean_square.astype(jnp.float32)]
-                if scale is not None:
-                    ops.append(scale)
+                if w_io is not None:
+                    ops.append(w_io)
                 if ds is not None:
                     ops.append(ds)
                 res = composites.mhc_collapsed_norm(
-                    *ops, streams=collapse.shape[1], backward=True, has_weight=scale is not None,
+                    *ops, streams=collapse.shape[1], backward=True, has_weight=w_io is not None,
                     weight_offset=offset, after_cast=after_cast, has_read_cotangent=ds is not None,
                     accurate=accurate)
                 dstreams, dpre = res[0], res[1]
-                partial = res[2] if scale is not None else None
+                partial = res[2] if w_io is not None else None
                 return (dstreams, None, dpre, partial), None
             if (collapse is None and (gate is None or gate.dtype == x.dtype)
                     and (branch is None or branch.dtype == x.dtype)):
@@ -1279,10 +1281,10 @@ class RmsBackward(_Relieved):
                 gate_form = ("none" if gate is None else
                              ("gate_first_rounded" if rounded else "gate_first") if gate_first else
                              ("gate_after_rounded" if rounded else "gate_after"))
-                weight_period = scale.shape[0] if (scale is not None and scale.ndim == 2) else 1
+                weight_period = w_io.shape[0] if (w_io is not None and w_io.ndim == 2) else 1
                 inject_group = (x.shape[0] // branch.shape[0]) if branch is not None else 1
                 res = composites.row_norm_bwd(
-                    x, dy, mean_square.astype(jnp.float32), weight=scale, gate=gate, d_stream=ds,
+                    x, dy, mean_square.astype(jnp.float32), weight=w_io, gate=gate, d_stream=ds,
                     branch=branch, kind="rmsnorm", residual=residual, gate_form=gate_form,
                     gate_activation=activation, weight_offset=offset, after_cast=after_cast,
                     inverse_rounded=inverse_rounded, weight_first=weight_first,
@@ -1295,7 +1297,7 @@ class RmsBackward(_Relieved):
                 injected = res[pos] if branch is not None else None
                 if branch is not None:
                     pos += 1
-                partial = res[pos] if scale is not None else None
+                partial = res[pos] if w_io is not None else None
                 return (dx, dgate, injected, partial), None
         return _reverse_rows(
             x, scale, gate, mean_square, dy, ds, branch, collapse, tuple(sides), tuple(formed_sides),

@@ -880,7 +880,9 @@ def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
     """Whether `step` maps directly onto `rime.recurrence_step`."""
     return (hooks.conv is None and hooks.output is None and operands.active is None
             and hooks.reads == 'after' and not hooks.own_weight and hooks.erase == 'tied'
-            and not hooks.value_decay and hooks.decay in ('none', 'scalar', 'vector')
+            and not hooks.value_decay and hooks.ranks == 1 and hooks.turns == 0
+            and hooks.substeps == 1 and hooks.coupled is None
+            and hooks.decay in ('none', 'scalar', 'vector')
             and (hooks.delta or not hooks.gated_write)
             and operands.state.dtype == jnp.float32
             and operands.value is not None
@@ -901,7 +903,8 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
                  else "per_head" if hooks.decay == "scalar" else "per_key_dim")
     extra: list[jax.Array] = []
     if log_g is not None:
-        extra.append(log_g.astype(jnp.float32))
+        # `rime.recurrence_step` takes base-2 log decay (`ex2.approx.f32`).
+        extra.append((log_g * jnp.float32(1.0 / math.log(2.0))).astype(jnp.float32))
     if hooks.delta and beta is not None:
         extra.append(beta.astype(jnp.float32))
     if hooks.skip:

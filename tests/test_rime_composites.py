@@ -116,8 +116,10 @@ def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
         rc, raux = composites.row_chain(
             xi, bi, reduce="rmsnorm", weight=wi, eps=1e-6,
             pre_ops="add_side:0;tee_aux_out:0", post_ops="silu;clamp:-2.0,2.0")
+        rc_sum = composites.row_chain(xi, reduce="sum", post_ops="pre_sub_red")
         rd = composites.reduction(xi, kind="rmsnorm", weight=wi, eps=1e-6)
-        return mc, ms, fc, fs, r_w, r_i, r_s, r_c, gs, gd, tm, ti, tv, oa, ob, ta, tb, rc, raux, rd
+        rd_fp8, rd_sc = composites.reduction(xi, kind="rmsnorm", weight=wi, epilogue="fp8_e4m3", eps=1e-6)
+        return mc, ms, fc, fs, r_w, r_i, r_s, r_c, gs, gd, tm, ti, tv, oa, ob, ta, tb, rc, raux, rc_sum, rd, rd_fp8, rd_sc
 
     misc_outs = _assert_emits_rime(
         run_misc, x_q, logits_r, tbl, rw, scan_a, scan_b, x, w, branch,
@@ -150,10 +152,10 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
         gg = composites.grouped_gmm(ai, wg, off)
         gt = composites.grouped_tgmm(atg, ai, off)
         mv_p = composites.splitk_gemv(xmv, wg, rts, routed=True, requested_splits=2)
-        mv_o = composites.splitk_gemv_merge(mv_p, output_dtype=jnp.bfloat16)
-        m, l, t, r = composites.linear_ce(ai, wce, tg)
+        mv_o = composites.splitk_gemv_merge(mv_p, output_dtype=jnp.bfloat16, routed=True)
+        m, l, t, r = composites.linear_ce(ai, wce, tg, requested_tile_n=32)
         loss, pk, ms, rs = composites.linear_ce_merge(m, l, t, r, tg, vocab_size=48)
-        return g0, gg, gt, mv_o, loss, pk, ms, rs
+        return g0, gg, gt, mv_o, loss, pk, ms, rs, m
 
     gemm_outs = _assert_emits_rime(
         run_gemm, a, b, w_g, offsets, routes, x_mv, w_ce, targets, a_tg,
@@ -163,6 +165,7 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
         },
     )
     assert all(jnp.all(jnp.isfinite(o)) for o in gemm_outs)
+    assert gemm_outs[8].shape == (2, 16)  # ceil(48 / 32) == 2 col_tiles
     # Verify linear_ce matches exact cross-entropy reference
     ref_logits = jnp.einsum("mk,vk->mv", a.astype(jnp.float64), w_ce.astype(jnp.float64))
     ref_loss = jax.nn.logsumexp(ref_logits, axis=-1) - ref_logits[jnp.arange(16), targets]
@@ -179,26 +182,39 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
     kv_lens = jnp.asarray([12, 16], jnp.int32)
     q_qsa = jnp.asarray(rng.standard_normal((2, 16, 4, 32)), jnp.bfloat16)
 
-    def run_attn(q3i, k3i, v3i, q4i, k4i, v4i, lens, qq):
-        o3, lse3 = composites.attention(q3i, k3i, v3i, direction="forward", mask="causal", scale=0.125)
-        od, lsed = composites.attention_decode_direct(q4i, k4i, v4i, lens, scale=0.125)
-        po, plse = composites.attention_decode_split_kv(q4i, k4i, v4i, lens, scale=0.125, requested_splits=2)
+    doc_ids = jnp.ones((2, 16), jnp.int32)
+    sinks = jnp.zeros((4,), jnp.float32)
+
+    def run_attn(q3i, k3i, v3i, q4i, k4i, v4i, lens, qq, docs, snk):
+        o3, lse3 = composites.attention(q3i, k3i, v3i, direction="forward", mask="causal", scale=0.125, softcap=30.0)
+        d3 = jnp.sum(o3 * o3, axis=-1)
+        dq3, dk3, dv3 = composites.attention(
+            q3i, k3i, v3i, o3.astype(q3i.dtype), lse3, d3, jnp.zeros_like(o3),
+            direction="backward", mask="causal", scale=0.125, softcap=30.0)
+        od, lsed = composites.attention_decode_direct(q4i, k4i, v4i, lens, sinks=snk, scale=0.125, softcap=50.0)
+        po, plse = composites.attention_decode_split_kv(q4i, k4i, v4i, lens, sinks=snk, scale=0.125,
+                                                       requested_splits=2, softcap=50.0)
         om, lsem = composites.attention_decode_merge(po, plse, out_dtype=jnp.bfloat16)
-        oq, lseq = composites.qsa_attention_fwd(qq, k4i, v4i, scale=0.125, mask="causal")
-        dq, dk, dv = composites.qsa_attention_bwd(qq, k4i, v4i, oq, oq, lseq, scale=0.125, mask="causal")
-        return o3, lse3, od, lsed, om, lsem, oq, dq, dk, dv
+        oq, lseq = composites.qsa_attention_fwd(qq, k4i, v4i, sinks=snk, q_doc_ids=docs, k_doc_ids=docs,
+                                                scale=0.125, mask="causal", softcap=30.0)
+        dq, dk, dv, dsnk = composites.qsa_attention_bwd(
+            qq, k4i, v4i, oq, oq, lseq, sinks=snk, q_doc_ids=docs, k_doc_ids=docs,
+            scale=0.125, mask="causal", softcap=30.0)
+        return o3, lse3, dq3, dk3, dv3, od, lsed, om, lsem, oq, lseq, dq, dk, dv, dsnk
 
     attn_outs = _assert_emits_rime(
-        run_attn, q3, k3, v3, q4, k4, v4, kv_lens, q_qsa,
+        run_attn, q3, k3, v3, q4, k4, v4, kv_lens, q_qsa, doc_ids, sinks,
         expected_names={
             "attention", "attention_decode_direct", "attention_decode_split_kv",
             "attention_decode_merge", "qsa_attention_fwd", "qsa_attention_bwd",
         },
     )
     assert all(jnp.all(jnp.isfinite(o)) for o in attn_outs)
+    assert attn_outs[6].shape == (2, 4, 1) and attn_outs[10].shape == (2, 4, 16)  # LSE [B, Hq, Sq]
+    assert attn_outs[11].dtype == jnp.bfloat16 and attn_outs[12].dtype == jnp.float32
     np.testing.assert_allclose(
-        np.asarray(attn_outs[2].transpose(0, 2, 1, 3).reshape(8, 1, 32), np.float32),
-        np.asarray(attn_outs[4], np.float32), rtol=1e-3, atol=1e-3,
+        np.asarray(attn_outs[5].transpose(0, 2, 1, 3).reshape(8, 1, 32), np.float32),
+        np.asarray(attn_outs[7], np.float32), rtol=1e-3, atol=1e-3,
     )
 
     # Recurrence & Depthwise Conv1D family (8 composites)
@@ -220,9 +236,13 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
     wc = jnp.asarray(rng.standard_normal((32, 4)), jnp.float32)
     bc = jnp.asarray(rng.standard_normal((32,)), jnp.float32)
 
-    def run_rec(qri, kri, vri, gri, bri, qsi, ksi, vsi, hsi, pli, sl, gsi, bsi, ht, xci, wci, bci):
-        hc = composites.recurrence(kri, vri, gri, stage="inter_chunk_state", decay="per_head",
-                                   delta_rule=False, chunk_size=8)
+    gr_chunk = gr.reshape(2, 2, 8)
+    br_chunk = br.reshape(2, 2, 8)
+    def run_rec(qri, kri, vri, gri, bri, grc, brc, qsi, ksi, vsi, hsi, pli, sl, gsi, bsi, ht, xci, wci, bci):
+        hc = composites.recurrence(kri, vri, grc, brc, stage="inter_chunk_state", decay="per_head",
+                                   delta_rule=True, chunk_size=8)
+        co = composites.recurrence(qri, hc.reshape(2, 32, 16).astype(qri.dtype), grc, brc,
+                                   stage="chunk_output", decay="per_head", delta_rule=True, chunk_size=8)
         ys, hs_out = composites.recurrence_step(qsi, ksi, vsi, hsi, gsi, bsi,
                                                 decay="per_head", delta_rule=True)
         yp, pl_out = composites.recurrence_step_pool(qsi, ksi, vsi, pli, sl, sl, gsi, bsi,
@@ -236,10 +256,10 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
             requested_chunk_size=8)
         yc = composites.depthwise_conv1d_fwd(xci, wci, bias=bci, has_silu=True)
         dxc, dwc, dbc = composites.depthwise_conv1d_bwd(xci, wci, yc, bias=bci, has_silu=True)
-        return hc, ys, hs_out, yp, pl_out, dq_r, dk_r, dv_r, dg_r, db_r, dhc, dh0, dq_w, dk_w, dw_w, dg_w, yc, dxc, dwc, dbc
+        return hc, co, ys, hs_out, yp, pl_out, dq_r, dk_r, dv_r, dg_r, db_r, dhc, dh0, dq_w, dk_w, dw_w, dg_w, yc, dxc, dwc, dbc
 
     rec_outs = _assert_emits_rime(
-        run_rec, qr, kr, vr, gr, br, qs, ks, vs, hs, pool, slots, gs, bs, h_tape, xc, wc, bc,
+        run_rec, qr, kr, vr, gr, br, gr_chunk, br_chunk, qs, ks, vs, hs, pool, slots, gs, bs, h_tape, xc, wc, bc,
         expected_names={
             "recurrence", "recurrence_step", "recurrence_step_pool", "recurrence_bwd",
             "recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key",
@@ -247,7 +267,7 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
         },
     )
     assert all(jnp.all(jnp.isfinite(o)) for o in rec_outs)
-    np.testing.assert_allclose(np.asarray(rec_outs[1], np.float32), np.asarray(rec_outs[3], np.float32),
+    np.testing.assert_allclose(np.asarray(rec_outs[2], np.float32), np.asarray(rec_outs[4], np.float32),
                                rtol=0, atol=0)
 
 

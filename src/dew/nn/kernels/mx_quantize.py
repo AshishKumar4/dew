@@ -127,7 +127,8 @@ def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, i
         lead = x.shape[:-1]
         depth = x.shape[-1]
         rows_2d = math.prod(lead)
-        if not transpose and (not tiled or (x.ndim == 2 and rows_2d % 128 == 0 and depth % 128 == 0)):
+        if (not transpose and rows_2d > 0 and depth > 0 and depth % MXFP8.depth == 0
+                and (not tiled or (x.ndim == 2 and rows_2d % 128 == 0 and depth % 128 == 0))):
             from dew._rime import composites
 
             accurate = generation.numerics().forms == "accurate"
@@ -138,7 +139,9 @@ def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, i
             if not tiled:
                 scales = scales.reshape(*lead, depth // MXFP8.depth)
             return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale)
-        if transpose and x.ndim == 2 and (not tiled or (x.shape[1] % 128 == 0 and x.shape[0] % 128 == 0)):
+        if (transpose and x.ndim == 2 and x.shape[0] > 0 and x.shape[1] > 0
+                and x.shape[0] % MXFP8.depth == 0
+                and (not tiled or (x.shape[1] % 128 == 0 and x.shape[0] % 128 == 0))):
             from dew._rime import composites
 
             accurate = generation.numerics().forms == "accurate"
@@ -195,7 +198,8 @@ def gated_launch(joined: jax.Array, activation, *, out_dtype, interpret: bool, t
         lead = joined.shape[:-1]
         rows_2d = math.prod(lead)
         width = joined.shape[-1] // 2
-        if not tiled or (joined.ndim == 2 and rows_2d % 128 == 0 and width % 128 == 0):
+        if (rows_2d > 0 and width > 0 and width % MXFP8.depth == 0
+                and (not tiled or (joined.ndim == 2 and rows_2d % 128 == 0 and width % 128 == 0))):
             from dew._rime import composites
 
             accurate = generation.numerics().forms == "accurate"
