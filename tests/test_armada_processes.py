@@ -67,7 +67,8 @@ def test_a_plain_task_runs_its_tests_past_its_recycle_bound_in_fresh_processes(c
     a group's compiles held 10 GiB of a 10 GiB container in one process, each green alone); but past a dry
     prepare's time cap (tests/tier_wire.py's `PREPARE_BY`) the tests left skip in its process."""
     monkeypatch.setattr(ci, "PLAIN_RECYCLE_AT", 1)
-    monkeypatch.setattr(ci.run_keys, "record", lambda *args: set())
+    monkeypatch.delenv("DEW_RECORDS", raising=False)
+    monkeypatch.setattr(ci.run_keys, "record", lambda *args, **_kw: set())
     # Outside the checkout, which each later process finds as the commit holds it (`restored`).
     pids = tmp_path.parent / f"{tmp_path.name}-pids"
     plain = (f"import os\ndef ran():\n    open({str(pids)!r}, 'a').write(f'{{os.getpid()}} ')\n"
@@ -100,7 +101,8 @@ def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path
         "    assert not Path('left.txt').exists()\n")})
     commit(tmp_path, "the commit")
     interpreter(tmp_path, "3.12")
-    monkeypatch.setattr(ci.run_keys, "record", lambda *args: set())
+    monkeypatch.delenv("DEW_RECORDS", raising=False)
+    monkeypatch.setattr(ci.run_keys, "record", lambda *args, **_kw: set())
     out = tmp_path / "verdict.json"
     ci.tested("3.12", ["tests/test_recycled.py"], "", out, 600.0, "off", 5.0, "", {}, recycle_at=1,
               recorded=True)
