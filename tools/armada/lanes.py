@@ -379,8 +379,15 @@ def _lane_preflight(
     try:
         if (rem := left()) is not None and rem <= 0:
             return None
-        subprocess.run([f".venv-{python}/bin/python", "tools/fetched_fixtures.py", "fetch"], check=True,
-                       timeout=rem)
+        try:
+            subprocess.run(
+                [f".venv-{python}/bin/python", "tools/fetched_fixtures.py", "fetch"],
+                check=True, timeout=rem,
+            )
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 75:
+                raise ci.session.FixtureFetchInfra("transient fixture download failure") from error
+            raise
         if (rem := left()) is not None and rem <= 0:
             return None
         mem_answers = ci.run_keys.gpu_query("memory.total,memory.reserved", timeout=rem)
@@ -437,7 +444,15 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     remaining_budget = _remaining_task_budget(task_deadline)
     task_ends = None if remaining_budget is None else began + remaining_budget
     unstarted_why = "its task's deadline was reached before this unit began"
-    preflight = _lane_preflight(python, tests, network, task_ends)
+    try:
+        preflight = _lane_preflight(python, tests, network, task_ends)
+    except ci.session.FixtureFetchInfra as error:
+        names = expected_rows or [ci.row(python, file, "") for file in tests]
+        out.write_text(json.dumps({"rows": [
+            {"name": row_name, "exitCode": 75, "kind": "fixture_infra", "output": str(error)}
+            for row_name in names
+        ]}))
+        return ci.running.told(out, 0)
     if preflight is None:
         return _emit_unstarted_lane(out, python, tests, expected_rows, unstarted_why)
     total, budget, held, units = preflight

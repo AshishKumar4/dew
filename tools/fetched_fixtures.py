@@ -199,6 +199,23 @@ connection now and then (base/kernels CI runs 44663115158 and 44670885709: a res
 redirect, a short read), which another ask gets past."""
 BACKOFF = 5.0
 """Seconds `downloaded` waits before its second ask, doubled before each ask after."""
+TRANSIENT_EXIT = 75
+"""Process exit code (EX_TEMPFAIL) when a fixture download exhausts transient network/HTTP 429/5xx errors,
+distinct from pin/checksum/404 failures (exit 1)."""
+
+
+def _is_transient_download_error(error: BaseException) -> bool:
+    """Whether `error` is a transient transport or HTTP 429/5xx download outage (never pin/checksum/404)."""
+    import http.client
+    import urllib.error
+
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code == 429 or error.code >= 500
+    if isinstance(error, (urllib.error.URLError, http.client.IncompleteRead, ConnectionError, TimeoutError)):
+        return True
+    resp = getattr(error, "response", None)
+    code = getattr(resp, "status_code", None) if resp is not None else getattr(error, "code", None)
+    return isinstance(code, int) and (code == 429 or code >= 500)
 
 
 def downloaded(url: str) -> bytes:
@@ -662,7 +679,13 @@ def main(argv: list[str]) -> int:
               f"{IN_GIT:,} bytes in git")
         return 1 if problems else 0
     if command == "fetch":
-        fetch(only_absent=parsed.absent)
+        try:
+            fetch(only_absent=parsed.absent)
+        except Exception as error:
+            if _is_transient_download_error(error):
+                print(f"fetched_fixtures: transient download failure: {error}", file=sys.stderr)
+                return TRANSIENT_EXIT
+            raise
     else:
         upload()
     return 0

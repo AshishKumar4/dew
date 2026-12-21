@@ -772,6 +772,7 @@ def _task_entries(
     reading: Any,
     stamped: dict,
     file_samples: Mapping[str, Any],
+    timed: Mapping[str, float | None] | None = None,
 ) -> list[dict]:
     """Assemble planned matrix task dicts from packed `(held_rows, weight)` groups."""
     entries: list[dict] = []
@@ -793,9 +794,19 @@ def _task_entries(
             if not any(row in found for row in held_rows)
             else None
         )
+        row_weights = (
+            {
+                ci.row(python, name, group): float(row_s)
+                for name, group in held_rows
+                if not group and (row_s := timed.get(name)) is not None
+            }
+            if timed is not None and len(held_rows) > 1 and not any(r in found for r in held_rows)
+            else {}
+        )
         entries.append({"name": f"{python}-{index}", "python": python, "tests": " ".join(tokens),
                         "split": alone, **({"work_seconds": seconds} if seconds is not None else {}),
                         **({"unresolved_deadline": deadline} if deadline is not None else {}),
+                        **({"row_weights": row_weights} if row_weights else {}),
                         "rows": [ci.row(python, name, group) for name, group in held_rows],
                         "weight": weight,
                         **stamped})
@@ -881,7 +892,9 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         tasks += [([(name, group.split)], group.weight) for name, cut in groups.items() for group in cut
                   if (name, group.split) not in found]
         tasks += light_tasks(timed, groups, found, min(target, budget))
-        entries += _task_entries(python, tasks, found, unresolved, timings, reading, stamped, file_samples)
+        entries += _task_entries(
+            python, tasks, found, unresolved, timings, reading, stamped, file_samples, timed=timed,
+        )
         # The sites to run whose judge last stopped past its first look draw to that look at once
         # (`stopped_sites`).
         stops = ci.stopped_sites(python, [(name, test) for name, held in marked.items() for test in held])

@@ -71,15 +71,10 @@ def test_a_listed_file_runs_on_emulated_gpus_alone_as_a_task_of_its_own(ci, tmp_
          2.0 * emu_s, emu_s + 900.0),
         ({"files": {f"3.12:{emu_f}": 900.0}, "deadline_files": [f"3.12:{emu_f}"]},
          2.0 * emu_s, emu_s + 900.0),
-        ({"rows": {f"3.12:{emu_f}#2/3": 900.0}, "unproven_rows": [f"3.12:{emu_f}#2/3"]},
-         2.0 * emu_s, emu_s + 900.0),
         ({"rows": {f"3.12:{emu_f}": 200.0}, "active_deadlines": {f"3.12:{emu_f}": {"seconds": 850.0}}},
          200.0 + emu_s, emu_s + 850.0),
         ({"rows": {f"3.12:{emu_f}": 900.0}, "deadline_rows": [f"3.12:{emu_f}"],
           "files": {f"3.12:{emu_f}": 250.0}}, 250.0 + emu_s, emu_s + 900.0),
-        ({"rows": {f"3.12:{emu_f}": 900.0, f"3.12:{emu_f}#1/2": 120.0, f"3.12:{emu_f}#2/2": 130.0},
-          "deadline_rows": [f"3.12:{emu_f}"]}, 250.0 + emu_s, emu_s + 900.0),
-        ({"rows": {f"3.12:{emu_f}#1/2": 700.0, f"3.12:{emu_f}#2/2": 100.0}}, 800.0 + emu_s, None),
     ):
         [emu_got] = ci.planning.emulated_entries("3.12", emu_rows, {"emulated": emu_body}, {})
         assert emu_got["weight"] == want_w and emu_got.get("unresolved_deadline") == want_dl
@@ -102,6 +97,30 @@ def test_a_listed_file_runs_on_emulated_gpus_alone_as_a_task_of_its_own(ci, tmp_
         if e.get("gpu") == 1
     ]
     assert borrowed_emu["weight"] == 200.0 + emu_s and borrowed_emu.get("unresolved_deadline") is None
+    # Retain split-pricing regression coverage on an ordinary CPU file (unproven partial split stays wall
+    # risk, complete split coexists with whole-file timeout, completed split supplies additive weight) without
+    # fabricating impossible numeric splits on emulated-GPU files (row 19188).
+    cpu_f = "tests/test_a.py"
+    for split_body, want_w, want_dl in (
+        ({"rows": {f"3.12:{cpu_f}#2/3": 900.0}, "unproven_rows": [f"3.12:{cpu_f}#2/3"]},
+         None, 900.0),
+        ({"rows": {f"3.12:{cpu_f}": 900.0, f"3.12:{cpu_f}#1/2": 120.0, f"3.12:{cpu_f}#2/2": 130.0},
+          "deadline_rows": [f"3.12:{cpu_f}"]}, 250.0, 900.0),
+        ({"rows": {f"3.12:{cpu_f}#1/2": 700.0, f"3.12:{cpu_f}#2/2": 100.0}}, 800.0, None),
+    ):
+        obs = ci.packing.row_observations(split_body, "3.12", {cpu_f})
+        histories = ci.packing.cut_histories([cpu_f], split_body, "3.12", observations=obs)
+        hist = histories[cpu_f]
+        mw = ci.packing.measured_weights([cpu_f], split_body, "3.12", histories)[cpu_f]
+        assert (None if mw is None else mw.seconds) == want_w
+        alt = ci.cuts.deadline_observation(
+            ci.session, hist, heavier_than=0.0,
+            exclude_cut=(None if mw is None else mw.cut), limit=650.0,
+        )
+        whole_dl = hist.whole.seconds if (hist.whole is not None and hist.whole.deadline) else None
+        alt_dl = None if alt is None else alt.heaviest
+        got_dl = max((x for x in (whole_dl, alt_dl) if x is not None), default=None)
+        assert got_dl == want_dl
     _assert_emulated_task_deadline(ci, tmp_path, monkeypatch, emu_f)
     _assert_emulated_scope_and_fold(ci, tmp_path, monkeypatch, emu_f)
 

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Container, Iterator, Mapping
 from pathlib import Path
@@ -603,15 +604,33 @@ def rust_built(deadline: float) -> float:
     return time.monotonic() - began
 
 
+class FixtureFetchInfra(RuntimeError):
+    """Transient fixture-download infrastructure failure (HTTP 429/5xx, DNS, reset, or timeout)."""
+
+
 def fetched_absent(python: str, deadline: float, lacking: Mapping[str, object]) -> float:
     """The fixtures this commit pins and its environment's store lacks (`lacking`, fetched_fixtures' `absent`)
     fetched, within `deadline` seconds, and the seconds that took, which the task's own deadline loses
     (ci.py's `main`): the environment holds the pins of the commit it was built at, and its key reads no
     pin (tools/armada/install.sh). Where it lacks none, as for a commit that moves no pin, nothing is
-    started. A fetch that fails or outlasts `deadline` raises, the task red with its reason, before any
-    test or collection reads a fixture it lacks."""
+    started. A transient network/HTTP 429/5xx failure (exit 75) or timeout raises `FixtureFetchInfra` so
+    tasks emit typed `fixture_infra` rows; pin/checksum failures raise `CalledProcessError`."""
     began = time.monotonic()
     if lacking:
-        subprocess.run([f".venv-{python}/bin/python", "tools/fetched_fixtures.py", "fetch", "--absent"],
-                       check=True, timeout=deadline)
+        try:
+            done = subprocess.run(
+                [f".venv-{python}/bin/python", "tools/fetched_fixtures.py", "fetch", "--absent"],
+                timeout=deadline, capture_output=True, text=True, check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise FixtureFetchInfra(f"fixture fetch timed out after {deadline:.0f}s") from error
+        if done.stdout:
+            print(done.stdout, end="", flush=True)
+        if done.stderr:
+            print(done.stderr, end="", file=sys.stderr, flush=True)
+        if done.returncode == 75:
+            detail = (done.stderr or done.stdout).strip() or "transient fixture download failure"
+            raise FixtureFetchInfra(detail)
+        if done.returncode != 0:
+            raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
     return time.monotonic() - began

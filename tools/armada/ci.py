@@ -486,11 +486,44 @@ PLAN_REFUSED = 4
 commit's red, which a caller grading the commit reads as no other exit of the planner."""
 
 
+def _fixture_infra_verdict(python: str, tests: list[str], split: str, out: Path, message: str) -> int:
+    """Emit typed `fixture_infra` verdict rows for every row of a task whose absent fixture fetch failed
+    transiently before pytest started, then exit with the commit's `redExit` via `running.told`."""
+    _, group = running.split_site(split)
+    names, kept = run_keys.kept_of([token.removeprefix(prepares.TOKEN) for token in tests])
+    targets: list[tuple[str, str]] = list(kept)
+    seen = set(targets)
+    for name in names:
+        if (name, group) not in seen and (name, "") not in seen:
+            targets.append((name, group))
+            seen.add((name, group))
+    rows = [
+        {
+            "name": row(python, name, row_group),
+            "exitCode": 75,
+            "kind": "fixture_infra",
+            "output": message,
+        }
+        for name, row_group in targets
+    ]
+    out.write_text(json.dumps({"rows": rows}))
+    return running.told(out, 0)
+
+
 def main() -> int:
     parser = command_line.parser(PYTHONS, session.DEADLINE)
     args = parser.parse_args()
     if args.operation in ("task", "pytest", "gpu-tier"):  # each collects tests: the pins they read, fetched
-        args.deadline -= session.fetched_absent(args.python, args.deadline, digests.fetched.absent(Path()))
+        try:
+            lacking = digests.fetched.absent(Path())
+            args.deadline -= session.fetched_absent(args.python, args.deadline, lacking)
+        except session.FixtureFetchInfra as error:
+            if args.operation == "task":
+                return _fixture_infra_verdict(
+                    args.python, args.tests.split(), args.split, args.out, str(error),
+                )
+            print(f"fetched_fixtures: {error}", file=sys.stderr)
+            return 75
         args.deadline -= session.rust_built(args.deadline)
     if args.operation == "pythons":
         return pythons(check=args.check)

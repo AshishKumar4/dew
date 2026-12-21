@@ -162,7 +162,9 @@ def row_observations(
             if ":" in row_name and isinstance(entry, Mapping):
                 row_py, row_file, row_group = ci.parsed_row(row_name)
                 if row_py == python and (wanted is None or row_file in wanted):
-                    for sub in (entry, entry.get("graded")):
+                    raw_extra = entry.get("extra")
+                    extra_subs = raw_extra if isinstance(raw_extra, list) else ()
+                    for sub in (entry, entry.get("graded"), *extra_subs):
                         if isinstance(sub, Mapping) and "seconds" in sub:
                             raw_m = sub.get("members")
                             mems = (
