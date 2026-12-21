@@ -227,8 +227,9 @@ def test_an_accumulated_gradient_stores_its_cast_before_the_side_update():
 def test_a_required_gradient_store_admits_only_tiles_that_run_it():
     from dew import algebra
     from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm.tiling import Tiles
 
-    args = [jax.ShapeDtypeStruct((8192, n), jnp.bfloat16) for n in (2560, 1024)]
+    args = [jax.ShapeDtypeStruct((8192, n), jnp.bfloat16) for n in (128, 256)]
 
     def launch():
         with tuning.seen() as seen:
@@ -238,11 +239,11 @@ def test_a_required_gradient_store_admits_only_tiles_that_run_it():
 
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         optional = launch()
-        assert optional.config.splits > 1
+        assert isinstance(optional.config, Tiles) and optional.config.splits > 1
         with generation.chosen(gemm_epilogue="fused"):
             bound = launch()
             assert bound.arguments.arguments["hooks"].epilogue is not None
-            assert bound.config.splits == 1
+            assert isinstance(bound.config, Tiles) and bound.config.splits == 1
             pin = {grouped_matmul.MosaicTgmm: optional.config}
             with tuning.pinned(pin), pytest.raises(tuning.Unpinnable):
                 launch()
