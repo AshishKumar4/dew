@@ -1212,9 +1212,12 @@ def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
 
 def _through_taps(read: Callable, params: dict, taps: dict) -> dict:
     """`params` with each tapped leaf (`gradient_taps`) `read(leaf, tap)`, every other as it is."""
-    return {**params, **{name: jax.tree.map(lambda tap, leaf: leaf if tap is None else read(leaf, tap), tap,
-                                            params[name], is_leaf=lambda leaf: leaf is None)
-                         for name, tap in taps.items()}}
+    from dew.batch import dicts
+
+    return {**params, **{
+        name: jax.tree.map(lambda tap, leaf: leaf if tap is None else read(leaf, tap),
+                           dicts(tap), dicts(params[name]), is_leaf=lambda leaf: leaf is None)
+        for name, tap in taps.items()}}
 
 
 def taps_stopped(function: Callable, taps: dict | None) -> Callable:
