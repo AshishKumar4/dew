@@ -1029,7 +1029,7 @@ def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, cap
     return built_coordinates(segments=jnp.cumsum(begun, axis=1), valid=valid, positions=positions,
                              max_segments=capacity)
 
-def sown_switch(index, branches, module, *operands):
+def sown_switch(index, branches, module, *operands, differentiated: bool = True):
     """`nn.switch` over Flax module functions whose last branch, a pass, sows what the others do not (its
     attention's statistics, its routers' loads, captures: what a pass writes beside its state): each other
     branch's collections take the pass's shape, its own entries kept and what it does not sow zero, so
@@ -1072,7 +1072,7 @@ def sown_switch(index, branches, module, *operands):
             from .spanned import offloads
 
             switched = (host_switch(index, agreed, *operands)
-                        if (offloads(module) or on_host(operands))
+                        if differentiated and (offloads(module) or on_host(operands))
                         else jax.lax.switch(index, agreed, *operands))
             draws.furthest()
             return switched
