@@ -2168,7 +2168,7 @@ class ExpertProjection:
             update = updates[index]
             if update is None:
                 return out
-            rows = x if update.seeds is None else _whole_rows(x, self.dtype)
+            rows = x if update.key is None else _whole_rows(x, self.dtype)
             return update.added(out, rows, functools.partial(linear, recipe=False), scatter)
 
         # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).

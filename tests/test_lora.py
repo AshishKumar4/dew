@@ -954,9 +954,10 @@ def test_an_adapted_dense_on_a_gpu_takes_its_inputs_forward_mode_derivative_thro
     assert out.shape == tangent.shape == (3, 6)
 
 
-def _looped_experts() -> CausalTransformer:
-    """A two-layer decoder 32 wide of four experts, two a token, looped three passes, each later pass entered
-    through a bridge from the pass before it (`ResidualReads.bridge_init`, the loop's `loop_bridge`)."""
+def _looped_experts(**loop) -> CausalTransformer:
+    """A two-layer decoder 32 wide of four experts, two a token, looped three passes (`Loop`'s `loop` fields
+    beside), each later pass entered through a bridge from the pass before it (`ResidualReads.bridge_init`,
+    the loop's `loop_bridge`)."""
     from model_support import TINY_DECODER
 
     from dew.nn.backbones.decoder_block import Mixture
@@ -966,7 +967,23 @@ def _looped_experts() -> CausalTransformer:
     rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
     return CausalTransformer(**{"vocab_size": 37, **TINY_DECODER, "tie_embeddings": False,
                                 "mixture": Mixture(experts=4, top_k=2),
-                                "loop": Loop(3, step_norm=False, rule=rule)})
+                                "loop": Loop(3, step_norm=False, rule=rule, **loop)})
+
+
+def test_an_adapter_naming_one_tensor_of_a_module_trains_it_beside_its_frozen_siblings():
+    """`LoRA.trained` naming one tensor of a module (`gate.pass_delta`, a looped mixture's router's offsets
+    by pass, `Loop.router_deltas`) trains that tensor alone, PEFT's `modules_to_save` naming it: its router's
+    kernel beside it stays the frozen base's, as no entry names the module whole; an entry naming the module
+    (`gate`) trains both."""
+    model = _looped_experts(router_deltas=True)
+    tokens = np.asarray(jax.random.randint(jax.random.key(0), (2, 8), 0, 37))
+    variables = nn.unbox(model.init(jax.random.key(1), tokens))
+    spec = LoRA(rank=2, modules=("gate_proj", "up_proj", "down_proj"), trained=("gate.pass_delta",))
+    alone = spec.apply(model, variables, key=0)
+    assert alone.trained, alone.trained
+    assert {name.rpartition(".")[2] for name in alone.trained} == {"pass_delta"}, alone.trained
+    whole = dataclasses.replace(spec, trained=("gate",)).apply(model, variables, key=0)
+    assert {"pass_delta", "kernel"} <= {name.rpartition(".")[2] for name in whole.trained}, whole.trained
 
 
 @attending("reference")
@@ -975,7 +992,9 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
     """An adapter over a looped decoder's expert banks (`ExpertLinear`: each expert its own factors, its
     update two more of the dispatch's grouped products) that trains the loop's bridge and the layers'
     routers whole (`LoRA.trained`, PEFT's `modules_to_save`): the Trainer moves every bank's factors, the
-    routers and the bridge's gate and refinement and leaves the frozen base bitwise; its merge adds each
+    routers and the bridge's gate and refinement under AdamW's weight decay, its inputs dropped
+    (`LoRA.dropout`, a key a device's rows), and leaves the frozen base and the bridge's calibration (the
+    model's constants, which no optimizer holds) bitwise; its merge adds each
     expert's update into its own matrix of the bank (`W_e + s A_e B_e`, within two float32 reductions of
     its float64 sum) and keeps the trained leaves as trained; its record rebuilds it; and saved as PEFT
     writes it (each bank's factors `[experts, r, in]` and `[experts, out, r]`, the bridge's tensors beside
@@ -987,7 +1006,7 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
     model = _looped_experts()
     tokens = np.asarray(jax.random.randint(jax.random.key(0), (2, 9), 0, 37))
     variables = nn.unbox(model.init(jax.random.key(1), tokens[:, :-1]))
-    adapter = LoRA(rank=2, modules=("gate_proj", "up_proj", "down_proj"),
+    adapter = LoRA(rank=2, modules=("gate_proj", "up_proj", "down_proj"), dropout=0.1,
                    trained=("loop_bridge", "gate")).apply(model, variables, key=0)
     banks = {path[1:] for path in adapter.targets if path[-2] == "experts"}
     assert banks and len(banks) == len(adapter.targets), adapter.targets
@@ -996,14 +1015,15 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
 
     rows = 2 * jax.device_count()
     objective = LMObjective(adapter.model, tokens.shape[1] - 1, variables=adapter.variables, ema_decay=None)
-    trainer = Trainer(objective, optax.sgd(0.5), key=jax.random.key(3), mesh=MeshSpec(),
+    trainer = Trainer(objective, optax.adamw(0.05, weight_decay=0.5), key=jax.random.key(3), mesh=MeshSpec(),
                       advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)))
     initial = trainer.initial_state()
     data = Loader(train=lambda partition: iter([{"text": tokens[np.arange(rows) % 2]}] * 3), val=None,
                   records=rows, batch=rows)
     state = trainer.fit(data, steps=3, log_every=3)
-    for before, after in zip(*(jax.tree.leaves(tree.variables[FROZEN]) for tree in (initial, state)),
-                             strict=True):
+    assert "align_matrix" in state.variables["constants"]["loop_bridge"]
+    for before, after in zip(*(jax.tree.leaves((tree.variables[FROZEN], tree.variables["constants"]))
+                               for tree in (initial, state)), strict=True):
         np.testing.assert_array_equal(before, after)
     before, after = (traverse_util.flatten_dict(tree.variables["params"]) for tree in (initial, state))
     moved = {path for path in after if not np.array_equal(before[path], after[path])}

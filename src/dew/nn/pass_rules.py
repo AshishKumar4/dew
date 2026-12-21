@@ -247,8 +247,9 @@ class AnchorShift(nn.Module):
 
 class LoopBridge(nn.Module):
     """A later evaluation's bridge from the pass before it (`ResidualReads.bridge_init`): that pass's end `h`,
-    the block's input plus its offsets, aligned by a calibrated affine map held apart from training
-    (`(h - align_src_mean) @ align_matrix * align_scale + align_dst_mean`, the identity as drawn, which its
+    the block's input plus its offsets, aligned by a calibrated affine map held apart from training, among
+    the model's constants (`constants`, which no optimizer holds, so no weight decay moves it:
+    `(h - align_src_mean) @ align_matrix * align_scale + align_dst_mean`, the identity as drawn, which its
     caller sets from paired passes' statistics) and a trainable low-rank refinement (`adapter_a` drawn
     normal, `adapter_b` at zero), toward which the evaluation's entry moves by its knots' gate (`gate_logit`,
     each knot's the logit of `init_gate` as drawn, weighed by the evaluation's knot weights `[..., knots]`).
@@ -267,13 +268,18 @@ class LoopBridge(nn.Module):
             # Held whole before the tokens contract it, as `AnchorShift`'s shift is.
             return constrained(self.param(name, init, shape, kind), jax.sharding.PartitionSpec())
 
+        def calibrated(name: str, init, shape: tuple[int, ...], kind=jnp.float32) -> jax.Array:
+            # The caller's calibration, a constant of the model's, held whole as a parameter is.
+            return constrained(self.variable('constants', name, lambda: init(None, shape, kind)).value,
+                               jax.sharding.PartitionSpec())
+
         def identity(_, shape, kind):
             return jnp.eye(shape[0], dtype=kind)
 
-        matrix = jax.lax.stop_gradient(held('align_matrix', identity, (width, width), jnp.bfloat16))
-        source, target = (jax.lax.stop_gradient(held(name, nn.initializers.zeros, (width,)))
+        matrix = calibrated('align_matrix', identity, (width, width), jnp.bfloat16)
+        source, target = (calibrated(name, nn.initializers.zeros, (width,))
                           for name in ('align_src_mean', 'align_dst_mean'))
-        scale = jax.lax.stop_gradient(held('align_scale', nn.initializers.ones, (1,)))
+        scale = calibrated('align_scale', nn.initializers.ones, (1,))
         logit = math.log(self.init_gate / (1.0 - self.init_gate))
         gate = held('gate_logit', nn.initializers.constant(logit), (self.knots,))
         down = held('adapter_a', nn.initializers.normal(width ** -0.5), (width, self.rank))

@@ -5,9 +5,9 @@ an expert `e`, `scale * (x A[e]) B[e]` with `A` `[experts, in, r]` and `B` `[exp
 its own LoRA, as PEFT adapts each expert's own linear layer, run as two more grouped products of the
 dispatch's own rows and group sizes, so the update reads no expert's factors for another's rows and moves
 over an expert mesh as the bank does (each factor split over the experts' axis, `sharding.factor_axes`).
-Its input's dropout, where the branch draws one in a training forward, is each row's own: one stream an
-expert, its uniform draw held in the dispatch's parameters beside the factors (floats, which a reverse rule
-carries as it carries every parameter), a device's rows drawn from its first expert's."""
+Its input's dropout, where the branch draws one in a training forward, is each row's own: one key a call,
+held whole in the dispatch's parameters beside the factors, which each device's local product folds by its
+place over the dispatch's manual axes, so every device draws its own rows' masks."""
 
 from __future__ import annotations
 
@@ -44,38 +44,38 @@ class LowRankSite:
 @dataclasses.dataclass(frozen=True)
 class LowRank:
     """One expert projection's update (`ExpertLinear.low_rank`): each expert's factors `a` and `b` at
-    `site`'s scale, its input dropped at its rate from `seeds` (`[experts]` uniform draws, one stream an
-    expert) where given."""
+    `site`'s scale, its input dropped at its rate from `key` (a typed key, the call's) where given."""
 
     site: LowRankSite
     a: jax.Array
     b: jax.Array
-    seeds: jax.Array | None = None
+    key: jax.Array | None = None
 
     def leaves(self) -> tuple[jax.Array, ...]:
         """What the dispatch carries of it among its parameters, in `LowRankSite.bound`'s order."""
-        return (self.a, self.b) if self.seeds is None else (self.a, self.b, self.seeds)
+        return (self.a, self.b) if self.key is None else (self.a, self.b, self.key)
 
     def axes(self, kernel: LogicalAxes | None) -> tuple[LogicalAxes, ...]:
         """Each of `leaves`' logical axes under a bank declared `kernel`: each factor the bank's on its side
-        of the rank (`factor_axes`), the seeds its experts'."""
+        of the rank (`factor_axes`), the key whole."""
         a, b = (factor_axes(kernel or (), factor, 3, batch=1) or () for factor in LOW_RANK_FACTORS)
-        return (a, b) if self.seeds is None else (a, b, (kernel or (None,))[:1])
+        return (a, b) if self.key is None else (a, b, ())
 
     def added(self, out: jax.Array, x, product: Product, scatter=None) -> jax.Array:
         """`out`, the bank's product of the rows `x`, with the update of the same rows added, each output row
         where `scatter` places the product's."""
-        rows = x if self.seeds is None else self._dropped(x, self.seeds)
+        rows = x if self.key is None else self._dropped(x, self.key)
         delta = product(product(rows, self.a), self.b, scatter)
         return out + (jnp.asarray(self.site.scale, delta.dtype) * delta).astype(out.dtype)
 
-    def _dropped(self, rows: jax.Array, seeds: jax.Array) -> jax.Array:
+    def _dropped(self, rows: jax.Array, key: jax.Array) -> jax.Array:
         """`rows` (whole, `[rows, in]`) dropped at the site's rate, as `dropout.Dropout` drops a layer's
-        input, the mask drawn from the first of the seeds the device holds."""
+        input, the mask drawn from `key` folded by the device's place over the manual axes it runs in (the
+        dispatch's map), so each device's local product draws its own rows' mask."""
         keep = 1.0 - self.site.rate
-        key = jax.random.key(lax.convert_element_type(
-            lax.stop_gradient(seeds[0]) * jnp.float32(2 ** 24), jnp.uint32))
-        return lax.select(kept(key, keep, rows.shape), rows / jnp.asarray(keep, rows.dtype),
+        manual = tuple(jax.sharding.get_abstract_mesh().manual_axes)
+        local = jax.random.fold_in(key, jax.lax.axis_index(manual)) if manual else key
+        return lax.select(kept(local, keep, rows.shape), rows / jnp.asarray(keep, rows.dtype),
                           jnp.zeros_like(rows))
 
 

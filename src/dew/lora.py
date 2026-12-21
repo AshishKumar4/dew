@@ -980,7 +980,7 @@ class _Branch:
                 _expert_factors(module, (bank.num_experts, bank.in_features, bank.features),
                                 bank.kernel_axes or (), target.rank)
             return None
-        if context.method_name == "low_rank" and isinstance(bank := context.module, ExpertBank):
+        if context.method_name == "low_rank" and isinstance(context.module, ExpertBank):
             # An expert bank's update (`ExpertBank.low_rank`), which its layer's dispatch adds to each of
             # its grouped products (`expert_low_rank`).
             target = _stored_target(self.targets, root, module.path)
@@ -990,7 +990,7 @@ class _Branch:
                 raise ValueError(f"{'/'.join((*root, *module.path))} is an expert bank, whose grouped "
                                  "products add one adapter's update to every row; an adapter set adds each "
                                  "row's own, so serve this model's expert adapters one at a time")
-            return _expert_update(module, bank.num_experts, _scale(target, self.rslora),
+            return _expert_update(module, _scale(target, self.rslora),
                                   self.dropout if self.dropout and module.has_rng("dropout") else 0.0)
         if context.method_name == "applied_kernel":
             # A model asks for the kernel its submodule multiplies by
@@ -1109,12 +1109,11 @@ def _expert_factors(module: nn.Module, shape: tuple[int, int, int], axes: Logica
                      FACTOR_DTYPE)
 
 
-def _expert_update(module: nn.Module, experts: int, scale: float, rate: float) -> LowRank:
-    """The update of an expert bank of `experts` (`ExpertBank.low_rank`): its factors (`_expert_factors`)
-    at `scale`, and where its branch drops its input (`rate`), one stream an expert of the dropout's."""
+def _expert_update(module: nn.Module, scale: float, rate: float) -> LowRank:
+    """The update of an expert bank (`ExpertBank.low_rank`): its factors (`_expert_factors`) at `scale`, and
+    where its branch drops its input (`rate`), the dropout's key for the call."""
     a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
-    seeds = jax.random.uniform(module.make_rng("dropout"), (experts,)) if rate else None
-    return LowRank(LowRankSite(scale, rate), a, b, seeds)
+    return LowRank(LowRankSite(scale, rate), a, b, module.make_rng("dropout") if rate else None)
 
 
 def _low_rank(module: nn.Module, x: jax.Array, a: jax.Array, b: jax.Array, scale: float | jax.Array,
@@ -2165,24 +2164,29 @@ def _trained(layouts: Mapping[str, WeightLayout], wanted: Sequence[str],
     """Return the tensors PEFT's `modules_to_save` selects (`LoRA.trained`), by the name a file writes each
     under: each of a module (or a model's own parameter, `loop_theta`) whose name relative to the model is
     an entry or ends in `.` and an entry, as `_named` matches (`_saved_by`). An entry that matches none is
-    refused, as is a module some parameter of which (in `shapes`, `layer_shapes`) no tensor of `layouts`
-    binds: it would train with no name to save it under."""
+    refused, as is a module an entry selects whole (its module's name, not one tensor's: `gate`, not
+    `gate.pass_delta`) some parameter of which (in `shapes`, `layer_shapes`) no tensor of `layouts` binds: it
+    would train with no name to save it under."""
     if not wanted:
         return {}
     components = _components(layouts)
     matched: dict[str, WeightLayout] = {}
     hit = set()
+    # The modules an entry names whole, whose every parameter trains and needs a tensor to be saved under.
+    modules = set()
     for layout in layouts.values():
         name = layout.name.replace("/", ".")
-        entries = _saved_by(wanted, _component(components, name)[1])
+        relative = _component(components, name)[1]
+        entries = _saved_by(wanted, relative)
         if entries and all(path[0] == "params" for path in layout.paths):
             matched[name] = layout
             hit |= entries
+            if _saved_by(wanted, _saved_module(relative), whole=True):
+                modules |= {path[:-1] for path in layout.paths}
     missed = [entry for entry in wanted if entry not in hit]
     if missed:
         raise ValueError(f"{', '.join(missed)} match no module of this source to train")
     covered = {path for layout in matched.values() for path in layout.paths}
-    modules = {path[:-1] for path in covered}
     loose = sorted("/".join(path) for path in (("params", *held) for held in
                                                leaves_by_path(unboxed(shapes).get("params", {})))
                    if path[:-1] in modules and path not in covered)
@@ -2192,11 +2196,12 @@ def _trained(layouts: Mapping[str, WeightLayout], wanted: Sequence[str],
     return matched
 
 
-def _saved_by(entries: Collection[str], relative: str) -> set[str]:
+def _saved_by(entries: Collection[str], relative: str, *, whole: bool = False) -> set[str]:
     """The `entries` (`modules_to_save`) that select a tensor named `relative` (`lm_head.weight`): those
     that are its module's name (`_saved_module`) or its own, or end either after a `.` (a router's
-    `pass_delta` alone, beside its kernel)."""
-    names = (_saved_module(relative), relative)
+    `pass_delta` alone, beside its kernel); with `whole`, those that name `relative` itself, a module
+    (`relative` its name) an entry selects every parameter of."""
+    names = (relative,) if whole else (_saved_module(relative), relative)
     return {entry for entry in entries if any(name == entry or name.endswith("." + entry) for name in names)}
 
 
