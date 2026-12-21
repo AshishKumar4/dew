@@ -258,20 +258,14 @@ def _grids_recorded(written: Mapping[str, JSON]) -> JSON:
 
 @dataclasses.dataclass(frozen=True)
 class Keep:
-    """Keeps the union of the latest steps, periodic steps, wall-time-spaced steps and a predicate's steps.
-
-    `interval` keeps checkpoints at least this much wall time apart; it does
-    not keep every old checkpoint. `where` receives a retained-step record
-    with its metrics. `weights_only` keeps the steps `every`, `interval` and
-    `where` keep, beyond the latest, as their model alone (`ROLES`): the newest
-    steps stay whole for a resume, and an archive of a long run holds no
-    optimizer state it never resumes.
-    """
+    """Keep latest, periodic, wall-time-spaced, predicate, and (when `ranked`) best-ranked steps.
+    `weights_only` keeps archive steps beyond `latest` as model weights alone (`ROLES`)."""
     latest: int = 2
     every: int | None = None
     interval: datetime.timedelta | str | None = None
     where: Callable[[Kept], bool] | None = dataclasses.field(default=None, metadata={'record': False})
     weights_only: bool = False
+    ranked: bool = True
 
     def __post_init__(self):
         if self.latest < 0 or (self.every is not None and self.every < 1):
@@ -290,6 +284,7 @@ class Ranking:
     mode: Literal['min', 'max'] = 'min'
     top: int = 1
     weights_only: bool = False
+    implicit: bool = False
 
     @property
     def score(self) -> float | None:
@@ -300,9 +295,6 @@ class Ranking:
 
 
 def _recorded_rank(metrics):
-    # Orbax records the metrics file only when best_fn is configured. The
-    # retention policy and named readers use every independently stored rank;
-    # this hands orbax the first, or None for a save that recorded none.
     return metrics.get(next((key for key in metrics if key.startswith('checkpoint/rank/')), None))
 
 
@@ -310,15 +302,11 @@ class Metrics(Mapping):
     """Recorded scalars indexed by their names or by the objects that produced them."""
     def __init__(self, values: Mapping[str, float]):
         self._values = values
-
     def __getitem__(self, key):
         from dew.scores import recorded_name
-
         return self._values[key if isinstance(key, str) else recorded_name(key, self._values)]
-
     def __iter__(self):
         return iter(self._values)
-
     def __len__(self):
         return len(self._values)
 
@@ -828,12 +816,20 @@ class _RankedSteps(preservation.PreservationPolicy):
                  if key.startswith('checkpoint/rank/')}
         for rank in ranks:
             name = rank.removeprefix('checkpoint/rank/')
-            # Orbax's BestN over the steps a ranking scored, its scores lower-is-better (`reverse`) and the
-            # newest first, so that of two tied steps its stable sort keeps the older.
-            scored = sorted((checkpoint for checkpoint in checkpoints if rank in (checkpoint.metrics or {})),
-                            key=lambda checkpoint: -checkpoint.step)
-            best = preservation.BestN(get_metric_fn=lambda metrics, rank=rank: metrics[rank], reverse=True,
-                                      n=owner._rank_limits.get(name, 1))
+            # `Keep(ranked=False)` disables implicit fallback ranking while keeping explicit `Best` winners.
+            scored = sorted(
+                (checkpoint for checkpoint in checkpoints
+                 if rank in (checkpoint.metrics or {})
+                 and (keep.ranked or not (
+                     (custom(checkpoint.step).get('rankings') or {}).get(name) or {}
+                 ).get('implicit', False))),
+                key=lambda checkpoint: -checkpoint.step,
+            )
+            if not scored:
+                continue
+            best = preservation.BestN(
+                get_metric_fn=lambda metrics, rank=rank: metrics[rank], reverse=True,
+                n=owner._rank_limits.get(name, 1))
             for checkpoint, kept in zip(scored, best.should_preserve(scored, context=context), strict=True):
                 if kept:
                     rule = (custom(checkpoint.step).get('rankings') or {}).get(name) or {}
