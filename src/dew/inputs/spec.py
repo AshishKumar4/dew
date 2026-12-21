@@ -30,13 +30,7 @@ import numpy as np
 from dew import _cache, _records, registry
 from dew.batch import Batch, Variables
 from dew.inputs.condition import BackboneCall, BackboneEncoder, ConditionEncoder
-from dew.nn.inputs import (
-    MEDIA_INDEX_FIELDS,
-    Coordinates,
-    ModelInputs,
-    aligned_local_rows,
-    media_slots,
-)
+from dew.nn.inputs import MEDIA_INDEX_FIELDS, Coordinates, ModelInputs, aligned_local_rows, media_slots
 from dew.nn.precision import at_least_fp32
 from dew.nn.text_checkpoints import DEFAULT_MODEL
 from dew.registry import DtypeName

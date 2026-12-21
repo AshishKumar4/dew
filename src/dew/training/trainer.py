@@ -30,9 +30,8 @@ from jax._src import core as jax_core
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeVar as DefaultTypeVar
 
-from dew import _cache, _faults
+from dew import _cache, _coordination, _faults
 from dew._cleanup import attempted, exited
-from dew import _coordination
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
 from dew.batch import (

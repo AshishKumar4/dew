@@ -1171,7 +1171,7 @@ class _ShardedArray(Protocol):
     def addressable_shards(self) -> Sequence[jax.Shard]: ...
 
 
-def _is_partial_array(value: object) -> bool:
+def _is_partial_array(value) -> bool:
     """Whether `value` is a multi-process sharded array that is not fully addressable locally."""
     return isinstance(value, jax.Array) and not value.is_fully_addressable
 
