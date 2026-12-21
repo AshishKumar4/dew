@@ -1989,8 +1989,8 @@ class PhasedStream(Cursored):
             origin=opened[phase], shifts=shifts if any(shifts) else (), plan=plan))
 
     def _dealt(self, place: _position.Global | None, phase: int) -> tuple[dict | None, Mapping[int, str]]:
-        """What a restart opening `phase` carries of the phases `place` finished at this run's ends of them, its
-        current one at its end among them (`at`), each read alike (`carried_dealings`, row 19276)."""
+        """What a restart opening `phase` carries of the phases `place` finished at this run's ends of them,
+        its current one at its end among them (`at`), each read alike (`carried_dealings`, row 19276)."""
         if place is None or place.plan is None:
             return None, self._dealings
         from dew.data.balance import carried_dealings

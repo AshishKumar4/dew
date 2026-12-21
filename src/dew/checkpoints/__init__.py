@@ -1242,15 +1242,13 @@ class Checkpoints:
             return held[2]
 
         def read_local() -> _StepFacts:
-            # The stored planes are the shapes' authority (row 19176): a manifest disagreeing with them is
-            # refused with the item's metadata it describes, read here alone; the local tier stores Zarr 3.
+            # A manifest disagreeing with the stored planes, their shapes' authority, refused (row 19176).
             _planes.validate_step_planes(root, use_zarr3=True)
             return _facts(self._open_local().metadata(step))
 
         metadata: _StepFacts
         recovery = self._recovering(step) if local else None
         if recovery is not None:
-            # A holder's refusal is the pool's, agreed in the read every rank enters (`agreed`).
             own = agreed("local step metadata", lambda: None if recovery.lost else read_local())
 
             def read() -> JSON:

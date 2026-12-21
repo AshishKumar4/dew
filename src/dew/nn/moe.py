@@ -910,6 +910,9 @@ class AcceptsMxFp8[Parameters](Protocol):
 
     accepts_mxfp8: ClassVar[bool]
 
+    def __call__(self, tokens: jax.Array | formats.MxFp8, sizes: jax.Array, expert_ids: jax.Array,
+                 parameters: Parameters) -> "Projected": ...
+
 
 @runtime_checkable
 class MxFp8Only(Protocol):
@@ -918,9 +921,6 @@ class MxFp8Only(Protocol):
     (`dew.nn.expert_exchange`'s binder arms); every other takes both."""
 
     mxfp8_only: ClassVar[bool]
-
-    def __call__(self, tokens: jax.Array | formats.MxFp8, sizes: jax.Array, expert_ids: jax.Array,
-                 parameters: Parameters) -> "Projected": ...
 
 
 def _mx_dtype_ref(x: jax.Array | Gathered | formats.MxFp8) -> jax.Array:
@@ -1915,11 +1915,16 @@ def _exchange_shard[Parameters](
 
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
                                  slots=slots, landing_rows=shards * share, updates=updates, wire=wire,
-                                 wire_dtype=wire_dtype,
-                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8,
-                                 takes_rows=not (isinstance(project, MxFp8Only) and project.mxfp8_only))
+                                 wire_dtype=wire_dtype, **_wired(project))
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
+
+
+def _wired(project: Callable) -> dict[str, bool]:
+    """How `project` takes a wired exchange's rows (`_rounds`): carried `MxFp8` rows where it accepts them
+    (`AcceptsMxFp8`), and raw rows but where it takes those alone (`MxFp8Only`)."""
+    return {"wired_mxfp8": isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8,
+            "takes_rows": not (isinstance(project, MxFp8Only) and project.mxfp8_only)}
 
 
 def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array], parameters,
@@ -2075,9 +2080,7 @@ def _exchange_combined[Parameters](
 
     returned, observed = _rounds(runs_of, projected, routed, (parameters, weights), rounds, share=share,
                                  most=most, slots=slots, landing_rows=landing, updates=moves, wire=wire,
-                                 wire_dtype=wire_dtype,
-                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8,
-                                 takes_rows=not (isinstance(project, MxFp8Only) and project.mxfp8_only))
+                                 wire_dtype=wire_dtype, **_wired(project))
     # Each token's pairs' sums after its initial term, a slot leading no pair weighing nothing.
     combined = _combined_routes(returned, paired.lead.astype(jnp.float32), paired.order, paired.inverse,
                                 None if initial is None else initial.reshape(count, -1))

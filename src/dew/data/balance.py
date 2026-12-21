@@ -182,8 +182,8 @@ def carried_dealings(plans: Sequence[object], phase: int, alike: Callable[[int, 
     dealings: dict[int, str] = {}
     for index in range(phase):
         plan = plans[index] if index < len(plans) else None
-        rules = plan.get("rules") if isinstance(plan, Mapping) else None
-        if isinstance(rules, Mapping) and alike(index, plan):
+        if (isinstance(plan, Mapping) and isinstance(rules := plan.get("rules"), Mapping)
+                and alike(index, plan)):
             dealings[index] = resolved_dealing(rules)
             carried.append(plan)
         else:
