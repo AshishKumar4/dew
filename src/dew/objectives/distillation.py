@@ -209,7 +209,7 @@ def _joined_run(teacher: Variables, namespace: tuple[str, ...], keys: tuple[str,
              **flatten_dict(dict(at_path(params, (*namespace, layer)) or {}))}
             for row, layer in enumerate(layers)]
     params = _without_pruned(params, [(*namespace, layer) for layer in layers])
-    bank = flatten_dict(dict(at_path(params, at) or {}))
+    bank: dict[tuple[str, ...], object] = flatten_dict(dict(at_path(params, at) or {}))
     for inner in dict.fromkeys(inner for row in shared.values() for inner in row):
         given = [shared.get(row, {}).get(inner) for row in range(len(layers))]
         whole = given[0].bank if isinstance(given[0], BankRow) else None
@@ -345,7 +345,9 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         and that the teacher holds under the same path in its `params`, such as a
         shared embedding or Engram table. The run holds one copy, the student's,
         and the teacher reads it there, so a large frozen table is never held
-        twice. A path that is not a frozen leaf of the student's, that is also
+        twice: a layer's leaf too where a host layout banks the student's stack,
+        its run's bank whole or its row read in place. A path that is not a frozen
+        leaf of the student's, that is also
         trainable, or whose teacher leaf has another shape or dtype raises
         `ValueError`.
         """
