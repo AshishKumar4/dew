@@ -39,15 +39,16 @@ dependencies = [
     # client of the plugin through them alone (Compiled.buffer_assignment). A
     # bump runs the GPU checks docs/installation.md lists under "Bumping JAX"
     # first: CI is CPU-only.
-    "jax>=0.12.2.post32,<0.12.3",
+    "jax>=0.12.2.post32,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "jax>=0.12.2.post31,<0.12.3; sys_platform != 'linux' or platform_machine != 'x86_64'",
     # jax 0.12.2.post32 reads a compiled module one instruction at a time, past the 2 GiB a protobuf holds,
     # reads a refusal's facts off JaxRuntimeError.payloads instead of its message, names a program's private
     # functions in a native pass, states what ptxas makes of a Mosaic GPU kernel
     # (jax.extend.mosaic_gpu.assembly_report) and the scratch a Pallas lowering estimated (its kernel record),
     # lowers `rime.*` StableHLO composites directly to native GPU `KernelThunk`s via `@rime_xla`, and caches
     # prevalidated `const_args` XLA layouts in `pjit.cc` to eliminate per-dispatch Python layout overhead.
-    # Its jaxlib is 0.12.2.post32 on Linux x86_64 and 0.12.2.post31 on every other machine
-    # (docs/installation.md). jax 0.12.2.post32 requires jaxlib >=post31,<=post32.
+    # Its jax and jaxlib are 0.12.2.post32 on Linux x86_64 and 0.12.2.post31 on every other machine
+    # (docs/installation.md).
     "jaxlib==0.12.2.post32; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "jaxlib==0.12.2.post31; sys_platform != 'linux' or platform_machine != 'x86_64'",
     # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as

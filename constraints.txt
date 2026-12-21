@@ -12,7 +12,8 @@
 # BEGIN package index (site/scripts/gen_install.py)
 --extra-index-url https://pypi.dewml.dev/simple
 # END package index
-jax==0.12.2.post32
+jax==0.12.2.post32; sys_platform == 'linux' and platform_machine == 'x86_64'
+jax==0.12.2.post31; sys_platform != 'linux' or platform_machine != 'x86_64'
 rime==0.1.4
 
 # The CA bundle requests, httpx and the Hub verify TLS with: 2026.10.19 dropped emSign ECC Root CA - G3,
