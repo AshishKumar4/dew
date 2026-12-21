@@ -282,6 +282,32 @@ def test_a_paired_widening_finishes_both_accumulators_before_the_consumer(dtype)
     np.testing.assert_array_equal(result, w - 2 * v + bias)
 
 
+@INTERPRETS
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("precision", ["default", "highest"])
+def test_a_paired_widening_issues_only_the_terms_each_bank_needs(reverse, precision):
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.hooks import Hook
+
+    def project(x, w, v):
+        return gemm.gemm(x, w, paired=v, compute=jnp.float32, out_dtype=jnp.float32, precision=precision,
+                         epilogue=Hook(lambda a, b: a - b), interpret_on_cpu=True,
+                         stages=(generation.Choice.GEMM_PROLOGUE,))
+
+    rng = np.random.default_rng(19260)
+    x = jnp.eye(128, dtype=jnp.bfloat16)
+    narrow = jnp.asarray(rng.integers(-32, 33, x.shape), jnp.bfloat16)
+    wide = jnp.asarray(rng.integers(-2048, 2049, x.shape), jnp.float32) / 1024
+    w, v = (wide, narrow) if reverse else (narrow, wide)
+    with (generation.assumed("sm90", interpreted=True), generation.chosen(gemm_prologue="fused"),
+          tuning.seen() as seen):
+        result = jax.jit(project)(x, w, v)
+    calls = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)]
+    assert len(calls) == (2 if precision == "default" else 3)
+    assert sum(c.get("paired") is not None for c in calls) == 1
+    np.testing.assert_array_equal(result, w.astype(jnp.float32) - v.astype(jnp.float32))
+
+
 @pytest.mark.parametrize("depth", [128, 4096])
 def test_the_final_term_is_priced_with_the_depth_and_sides_it_launches(depth):
     from dew.nn.kernels import grouped_matmul, tuning
@@ -473,21 +499,40 @@ def test_a_split_fp32_weight_gradient_finishes_in_the_last_product():
     np.testing.assert_array_equal(result, step(x, dy))
 
 
-def test_a_refused_gradient_store_does_not_issue_partial_products():
-    from dew.nn.kernels import grouped_matmul, tuning
+@pytest.mark.parametrize("gradient", [False, True])
+def test_a_refused_gradient_store_does_not_issue_partial_products(gradient, monkeypatch):
+    from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.templates.hooks import Hook
 
-    def update(x, dy):
-        return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32,
-                           precision=jax.lax.Precision.HIGHEST, epilogue=lambda s: s + s[:1],
-                           stages=(generation.Choice.GEMM_EPILOGUE,))
+    def evaluate(hook):
+        def update(x, w):
+            sizes = jnp.array([96, 160], jnp.int32)
+            product = gemm.gemm_t if gradient else gemm.gemm
+            return product(x, w, sizes, out_dtype=jnp.float32, precision=jax.lax.Precision.HIGHEST,
+                           epilogue=Hook(hook), stages=(generation.Choice.GEMM_EPILOGUE,))
 
-    operand = jax.ShapeDtypeStruct((256, 128), jnp.float32)
-    with (generation.assumed("sm100"), generation.chosen(gemm_epilogue="fused"),
-          tuning.seen() as seen, pytest.raises(KernelRefused) as failure):
-        jax.eval_shape(update, operand, operand)
-    assert failure.value.choice == generation.Choice.GEMM_EPILOGUE
-    assert not any(isinstance(c.op, grouped_matmul.MosaicTgmm) for c in seen)
+        rows = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+        return jax.eval_shape(update, rows, rows if gradient else rows.update(shape=(2, 128, 128)))
+
+    # A failed trace rolls back tuning.seen(). Observe actual launch construction
+    # through the real binding, including products discarded by a later refusal.
+    launches = 0
+    bind = grouped_matmul._bound_launch
+
+    def observe(*args, **kwargs):
+        nonlocal launches
+        launches += 1
+        return bind(*args, **kwargs)
+
+    monkeypatch.setattr(grouped_matmul, "_bound_launch", observe)
+    with generation.assumed("sm100"), generation.chosen(gemm_epilogue="fused"):
+        with pytest.raises(KernelRefused) as failure:
+            evaluate(lambda s: s + s[:1])
+        assert failure.value.choice == generation.Choice.GEMM_EPILOGUE
+        assert launches == 0
+        evaluate(jnp.negative)
+        assert launches > 0
 
 
 def test_a_weight_gradient_can_request_its_store_on_a_measured_xla_cell():
