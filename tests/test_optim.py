@@ -221,6 +221,24 @@ def test_a_one_cycle_stepped_from_its_state_is_the_callable_a_run_before_its_sta
     np.testing.assert_array_equal(np.asarray(stated), np.asarray(jax.vmap(schedule.schedule(steps))(counts)))
 
 
+def test_a_one_cycle_state_an_earlier_dew_stepped_resumes_on_the_fall_it_stepped():
+    """A one-cycle schedule's state an earlier Dew stepped (`RateState` holding its rise and last alone, its
+    fall derived as it stepped, in float32) restores with that fall, its last less its rise as rounded (100
+    less 89.9 over 101 steps rising 90%), not the one the host derives a run anew (row 19310): an exact
+    resume steps on as it stepped; a state stepped by the plain callable keeps the host's (row 19286)."""
+    from dew.checkpoints._legacy import migrated, migration
+    from dew.optim_schedules import RateState
+
+    schedule = OneCycle(peak_value=1.0, init_value=1e-3, end_value=1e-7, warmup_fraction=0.9)
+    rates = {name: jnp.float32(value) for name, value in schedule.rates().items()}
+    horizons = {name: jnp.float32(value) for name, value in schedule.horizons(101).items()}
+    template = {"schedule": RateState(jnp.int32(7), rates, horizons)}
+    stored = {"schedule": RateState(jnp.int32(7), rates, {name: horizons[name] for name in ("rise", "last")})}
+    fall = migrated(stored, migration(template, stored))["schedule"].horizons["fall"]
+    stepped = horizons["last"] - horizons["rise"]
+    assert fall == stepped != horizons["fall"], (fall, stepped, horizons["fall"])
+
+
 @pytest.mark.parametrize("name", sorted(SCHEDULES))
 def test_a_scheduled_rate_is_as_near_float64_as_optaxs(name):
     """Compare the rate actually reported by the solver with Optax's injected unit-gradient

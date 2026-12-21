@@ -216,9 +216,11 @@ def migrated(tree, held: Migration, placed=None):
     carrying it, a host array's rows taken."""
     named = migrated_paths(tree, held)
     if held.short_horizons:
-        from dew.optim_schedules import RateState, _scheduled
+        from dew.optim_schedules import STEPPED_HORIZONS, RateState, _scheduled
 
         def filled(keypath, leaf):
+            # A horizon its Dew's step derived from the ones it held, so derived from them as restored; any
+            # other the run's own (a legacy `WrappedScheduleState`'s host-derived ones, `unwrap_legacy`).
             path = _names(keypath)
             if path not in held.short_horizons or not isinstance(leaf, RateState):
                 return leaf
@@ -227,6 +229,7 @@ def migrated(tree, held: Migration, placed=None):
             placed_sh = leaf.updates.sharding if isinstance(leaf.updates, jax.Array) else None
             return leaf._replace(horizons={
                 name: leaf.horizons[name] if name in leaf.horizons
+                else STEPPED_HORIZONS[name](leaf.horizons) if name in STEPPED_HORIZONS
                 else _concrete(entry, placed_sh, path, f"horizons[{name!r}]")
                 for name, entry in target.horizons.items()})
 

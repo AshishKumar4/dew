@@ -313,14 +313,12 @@ def _already_on(tree, mesh: Mesh | AbstractMesh) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class HostPlan:
-    """Admitted streamed host execution and prepared split-batch artifacts shared from `streaming.streamed`
-    admission through `HostRun` startup and dispatch so `HostExecution` and `host_prepare` are built and
-    compiled once (row 19178)."""
+    """The streamed host execution `streaming.streamed` admitted, handed to `HostRun` startup so it is built
+    and compiled once (row 19178), keyed by what admitted it; its prepared split batches are the
+    execution's own (`HostExecution._admitted_prepares`)."""
 
     key: tuple
     execution: HostExecution
-    prepare_executable: jax.stages.Compiled | None
-    prepared_micro: Batch | None
 
 
 class HostExecution:

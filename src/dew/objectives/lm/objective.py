@@ -1942,8 +1942,7 @@ class LMObjective(TokenScorer):
         self.refinement = refinement
         self.loss_role = loss_role
         if samples is not None and self._undrawn() is not None:
-            # A preview's generation steps the level as the forward does (`InContextDecoder`) where one
-            # can.
+            # A preview's generation steps the level as the forward does (`InContextDecoder`) where it can.
             raise ValueError(f"{self._undrawn()}; train it without samples")
         self.mtp_weight = mtp_weight
         self.z_loss = z_loss
@@ -2048,9 +2047,8 @@ class LMObjective(TokenScorer):
         """Sum the batch's indexer KL over the layers that sowed one, with
         the number of queries it counted.
 
-        A prediction depth's layer sows one query fewer per depth; its
-        leading queries are the rows' leading positions, so the weights
-        are cut to match."""
+        A prediction depth's layer sows one query fewer per depth; its leading queries are the rows' leading
+        positions, so the weights are cut to match."""
         kls = _indexer_kls(sown)
         if not kls:
             raise ValueError(
@@ -2221,6 +2219,8 @@ class LMObjective(TokenScorer):
         gate = ce_gate_values(ce_gate, losses, scores.logits, scores.distilled, width)
         ce_weights = weights if gate is None else weights * gate
         held, counted, mass_of, normalized = self._targets_weighed(weights, batch, width)
+        gated = gate is not None and normalized  # its gated CE of its gated mass, the rest apart (row 19305)
+        ce_held, _, ce_mass_of, _ = self._targets_weighed(ce_weights if gated else weights, batch, width)
         ce = Ratio(self.row_mean(losses, batch, weights=weights).total, counted)
         reported: dict[str, jax.Array | Pooled] = {"ce": ce, "perplexity": Exponentiated(ce.total, ce.mass)}
         if correct is not None:
@@ -2228,8 +2228,8 @@ class LMObjective(TokenScorer):
         prediction, mass, mass_weights, units, non_ce, ce_reported = combine_ce_terms(
             losses, weights, ce_weights, batch, passes=passes, exit_entropy=self.exit_entropy,
             pass_over=lambda count, ran: self._weights_over(self.model, count, ran, width),
-            held=held, mass_of=mass_of, row_mean=self.row_mean,
-            shares=shares, gate=gate, width=width, counted=counted)
+            held=ce_held, mass_of=mass_of, row_mean=self.row_mean,
+            shares=shares, gate=gate, width=width, counted=counted, ce_mass_of=ce_mass_of)
         reported.update(ce_reported)
         if self.z_loss:
             z_total = self.z_loss * self.row_mean(jnp.square(log_z), batch, weights=weights).total
@@ -2248,7 +2248,8 @@ class LMObjective(TokenScorer):
                 shares(depth_losses, depth_weights) for depth_losses, depth_weights, _ in depths)
             reported["mtp_ce"] = Ratio(mtp_total, counted)
             non_ce.append(self.mtp_weight * mtp_total)
-        if non_ce:
+        ungated = (Ratio(sum(non_ce[1:], non_ce[0]), mass),) if non_ce and gated else ()
+        if non_ce and not gated:
             prediction = Ratio(prediction.total + sum(non_ce[1:], non_ce[0]), mass)
         if scores.refinement is not None:
             prediction, units, refined = self._refined(params, prepared, scores.refinement, drawn, weights,
@@ -2274,9 +2275,10 @@ class LMObjective(TokenScorer):
                 params, prediction, routing or {}, batch, queries, prepared.token_fields)
             reported.update(metrics)
         if indexed is not None or normalized:  # each its own mass: an indexer's KL, a normalized prediction
-            apart = () if indexed is None else (indexed,)
-            statistics = (RoutedStatistics(statistics, auxiliary=apart) if isinstance(statistics, Ratio)
-                          else dataclasses.replace(statistics, auxiliary=(*statistics.auxiliary, *apart)))
+            apart, routed = () if indexed is None else (indexed,), (
+                statistics if isinstance(statistics, RoutedStatistics) else RoutedStatistics(statistics))
+            statistics = dataclasses.replace(routed, auxiliary=(*routed.auxiliary, *apart),
+                                             prediction_terms=(*routed.prediction_terms, *ungated))
         if scores.moved is not None:
             # What a carried level moved (a run that carries it, `Adapted.moved`), beside the router counts,
             # which an update sums and carries on.

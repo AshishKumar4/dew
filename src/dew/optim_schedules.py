@@ -208,6 +208,13 @@ class RateState(NamedTuple):
     horizons: Mapping[str, jax.Array]
 
 
+STEPPED_HORIZONS: Mapping[str, Callable[[Mapping[str, jax.Array]], jax.Array]] = {
+    "fall": lambda horizons: horizons["last"] - horizons["rise"]}
+"""The step horizons a schedule's `RateState` holds that an earlier Dew's held none of, each as that Dew's
+step derived it from the ones it held (`dew.optim.OneCycle.horizons`' fall: its last less its rise, in the
+state's float32), which a restore of such a state takes, so the run steps on as it stepped (row 19310)."""
+
+
 class ProgressState(NamedTuple):
     """A scheduled solver's schedule over a run's progress (`ScheduleBase.progressed`): its `RateState`'s
     `updates` and `rates`, the progress the run stood at as its updates reached each count its law

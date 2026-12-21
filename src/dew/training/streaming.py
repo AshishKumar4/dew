@@ -253,10 +253,7 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
         return False, headroom, None
     trainer._compiler._host_plan = HostPlan(
         key=(trainer.objective, trainer.layout, mesh, companion, sites, device_steps, split),
-        execution=execution,
-        prepare_executable=prepare_exe,
-        prepared_micro=prepared_micro,
-    )
+        execution=execution)
     # The parameters the step trains, the vjp's primal, moved there and back each attempt.
     parameters = max(device_bytes(primal, devices).values())
     # Read once an attempt, beside them, and differentiated by nothing: the averaged weights the step reads

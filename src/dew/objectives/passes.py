@@ -302,17 +302,20 @@ def combine_ce_terms(
     passes, exit_entropy: float | None, pass_over: Callable[[int, Sequence], Sequence],
     held: Callable[[jax.Array], jax.Array], mass_of: Callable,
     row_mean: Callable, shares: Callable[[jax.Array, jax.Array], jax.Array],
-    gate: jax.Array | None, width, counted: jax.Array,
+    gate: jax.Array | None, width, counted: jax.Array, ce_mass_of: Callable | None = None,
 ):
     """Combine single-pass, `pass_weights`, or `exit_entropy` CE terms with optional detached `gate`.
     The per-token denominator stays the ungated token mass (`mass_of`) so gating scales per-token CE
-    without renormalizing the gate away."""
+    without renormalizing the gate away; a loss normalizing its targets' weights takes its gated CE over its
+    own gated mass (`ce_mass_of`, `held` its gated weighing; row 19305), the mass returned the ungated."""
+    ce_mass_of = mass_of if ce_mass_of is None else ce_mass_of
     non_ce: list[jax.Array] = []
     extra_reported: dict[str, Ratio] = {}
     if passes is not None and exit_entropy is None:
         over = pass_over(len(passes[0]), passes[3])
         term = weighed(over, tuple(map(held, passes[0])))
         mass_weights, mass = mass_of(lambda weigh: weighed(over, tuple(map(weigh, passes[0]))))
+        ce_mass = ce_mass_of(lambda weigh: weighed(over, tuple(map(weigh, passes[0]))))[1]
         ce_total = row_mean(term, batch, weights=ce_weights).total
         units = shares(term, ce_weights)
     elif passes is not None and exit_entropy is not None:
@@ -320,6 +323,8 @@ def combine_ce_terms(
         term, expected, entropy = exit_objective(tuple(map(held, pass_losses)), gates, exit_entropy, width)
         mass_weights, mass = mass_of(
             lambda weigh: exit_objective(tuple(map(weigh, pass_losses)), gates, 0.0, width)[1])
+        ce_mass = ce_mass_of(
+            lambda weigh: exit_objective(tuple(map(weigh, pass_losses)), gates, 0.0, width)[1])[1]
         if gate is None:
             ce_total = row_mean(term, batch, weights=weights).total
             units = shares(term, weights)
@@ -332,9 +337,10 @@ def combine_ce_terms(
         extra_reported["exit_entropy"] = Ratio(row_mean(entropy, batch, weights=weights).total, counted)
     else:
         mass_weights, mass = mass_of(lambda weigh: weigh(losses))
+        ce_mass = ce_mass_of(lambda weigh: weigh(losses))[1]
         ce_total = row_mean(held(losses), batch, weights=ce_weights).total
         units = shares(held(losses), ce_weights)
     if gate is not None:
         extra_reported["distill/gate_mean"] = Ratio(row_mean(gate, batch, weights=weights).total, counted)
-        extra_reported["distill/gated_ce"] = Ratio(ce_total, mass)
-    return Ratio(ce_total, mass), mass, mass_weights, units, non_ce, extra_reported
+        extra_reported["distill/gated_ce"] = Ratio(ce_total, ce_mass)
+    return Ratio(ce_total, ce_mass), mass, mass_weights, units, non_ce, extra_reported
