@@ -182,8 +182,11 @@ def _written_product(index: Index, region: Region, decision: RegionDecision) -> 
     from dew.nn.kernels import fused_gemm
 
     launch = None
-    if _is_direct(region) and not region.form.transpose_lhs and decision.analysis is not None:
-        launch = decision.analysis.launch
+    if decision.analysis is not None:
+        if region.narrowed is not None:
+            launch = decision.analysis.epilogue
+        elif _is_direct(region) and not region.form.transpose_lhs:
+            launch = decision.analysis.launch
     mapped = shards.of(index, region)
     call = _fusing(index.jaxpr, region, fused_gemm, launch, mapped)
     if decision.candidate is not None and decision.analysis is not None:
@@ -847,7 +850,7 @@ def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None,
     product running the launch `selected` where given (`_written_product`), else `fused_gemm.fused` over the
     region as the program wrote it (`_replayed`); on each device's rows where `mapped` maps it."""
     if region.narrowed is not None:
-        return shards.mapped(mapped, _narrowed_call(jaxpr, region, shards.plan_of(region, mapped)))
+        return shards.mapped(mapped, _narrowed_call(jaxpr, region, shards.plan_of(region, mapped), selected))
     if (chain := _gradient_chain(jaxpr, region)) is not None:
         return _chained_gradient(jaxpr, region, chain, fused_gemm)
     replay = _replayed(jaxpr, region, fused_gemm, selected, mapped)
@@ -905,6 +908,8 @@ def _chained_gradient(jaxpr: jcore.Jaxpr, region: Region, chain: Sequence[jcore.
     """`region`'s call where its stages are a kernel gradient's chain (`_gradient_chain`): one launch whose
     epilogue rounds each fp32 sum as the product does, then binds the chain over it, stored in the region's
     output dtype."""
+    from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue
+
     product = jaxpr.eqns[region.product]
     (made,), (out,) = product.outvars, region.outputs
     rounded = forms.aval(made).dtype
@@ -918,8 +923,12 @@ def _chained_gradient(jaxpr: jcore.Jaxpr, region: Region, chain: Sequence[jcore.
             return _replayed(jaxpr, region, fused_gemm)(*inputs)
         values = dict(zip(region.inputs, inputs, strict=True))
         operands = [atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in product.invars]
+        # Keep automatic receipt matching on the original chain. A named
+        # stage also requests a legal tiled launch, even on an XLA cell.
+        named = generation.kernel_named(generation.Choice.GEMM_EPILOGUE) == "fused"
+        hook = StatedEpilogue(epilogue, ()) if named else epilogue
         return (_product(region.form, operands, product.params["precision"], forms.aval(out).dtype,
-                         fused_gemm, direct=True, epilogue=epilogue),)
+                         fused_gemm, direct=True, epilogue=hook),)
 
     return call
 
@@ -1901,7 +1910,7 @@ def narrowed_epilogue(plan: NarrowedRead, sides: Sequence, *, saved: bool, retur
     return Hook(epilogue, tuple(Side(side, ("rows", RUNS, "columns")) for side in sides))
 
 
-def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None) -> Callable:
+def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None, stage=None) -> Callable:
     """`region`'s call where it ends in a narrowed read (`_Narrowing`): its product one launch over its
     matrix's streams side by side a run at a time (`wide.interleaved`), its epilogue `narrowed_epilogue`,
     its rows flattened; the rounding it returns where the program reads it past the launch laid back in the
@@ -1933,6 +1942,8 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None) ->
         made = gemm.gemm(lhs.reshape(-1, lhs.shape[-1]), streams, None, epilogue=hook,
                          out_dtype=out, out_dtypes=(rounded, out), precision=product.params["precision"],
                          interpret_on_cpu=assumed is not None and assumed.interpreted)
+        if stage is not None:
+            generation.published(stage)
         values[final] = made[-1].reshape(*rows, width)
         if kept:
             # The matrix's own column order: each stream's runs back in place.
@@ -1948,7 +1959,7 @@ def narrowed_stage(ways: int, width: int, producer: Callable[[], tuple]):
     """A narrowed read uses unmodified rows in both forward and paired training rewrites."""
     from dew.nn.kernels import fused_gemm, selection
 
-    stage = selection.select(fused_gemm.EPILOGUE, fused_gemm.Tiling((ways, width)))
+    stage = selection.decided(fused_gemm.EPILOGUE, fused_gemm.Tiling((ways, width)))
     reason = None
     if stage.kernel != 'fused':
         reason = "the call names XLA's for a product's epilogue"
@@ -2290,11 +2301,15 @@ def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hasha
 def _takes(index: Index, region: Region) -> RegionDecision:
     """Admit the requested stages of a legal launch. Optional stages must also pay for their work
     and preserve residency. Measured XLA cells use the whole-step comparison in `step_ab`."""
+    from dew.nn.kernels import fused_gemm
+
+    backend = generation.Choice.GROUPED_MATMUL
+    if generation.kernel_named(backend) == "xla":
+        launch = generation.routed(backend, kernel="xla", forced="xla")
+        return RegionDecision(False, False, False, fused_gemm.Analysis(None, None, launch))
     if region.narrowed is not None:
         return _narrowed_takes(index, region)
     if region.laid is not None and not region.laid.placed and shards.of(index, region) is None:
-        from dew.nn.kernels import fused_gemm
-
         unplaced = fused_gemm.Analysis(None, None, None, refused="no map holds the flattened rows")
         return RegionDecision(taken=False, launchable=True, launched=True, analysis=unplaced)
     found = analyzed(index, region)
