@@ -1628,6 +1628,7 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
     if not _cache.holding(_SQUARES, key, priced, DECISIONS_HELD):
         return None
     out, partials = gemm(rows, matrix, epilogue=Hook(after, epilogue.sides), out_dtype=dtype,
+                         stages=(generation.Choice.GEMM_EPILOGUE,),
                          out_dtypes=outputs, summed_as=(dtype,), precision=precision, prologue=prologue,
                          interpret_on_cpu=interpret_on_cpu, applied=applied, applied_name=applied_name)
     # The norm reads both leaves. Saving or offloading the rows without

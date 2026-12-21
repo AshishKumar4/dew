@@ -668,6 +668,7 @@ def stores_consumer(rows, matrix, epilogue, after, outputs, consumer, *, precisi
         # projection may be a measured XLA cell with no comparable tile.
         with _cache.trial():
             case = _case(rows, bank, None, (after, sides, axes, outputs), (rows.dtype,), options)
+            case = dataclasses.replace(case, stages=(stage.choice,))
             route = _mosaic_route(case)
             return bool(route and grouped_matmul.takes_launch(case, selected=route))
     plain = (epilogue.fn, sides, axes)
