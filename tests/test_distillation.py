@@ -1413,7 +1413,8 @@ def _check_gated_resume_and_aux(student_model, teacher_model, student_vars, teac
     v_tw = nn.unbox(d_tw.init(jax.random.key(6)))
     lv_tw, g_tw = jax.value_and_grad(lambda p: d_tw.scalar_loss({**v_tw, "params": p}, batch, step_at(0))[0])(
         v_tw["params"])
-    assert np.isfinite(float(lv_tw)) and all(np.all(np.isfinite(np.asarray(g))) for g in jax.tree.leaves(g_tw))
+    assert np.isfinite(float(lv_tw)) and all(
+        np.all(np.isfinite(np.asarray(g))) for g in jax.tree.leaves(g_tw))
 
     # Reject `val_passes` / `val_primary_pass` on exit-threshold loops and `ChunkAdaptation(layers=...)`.
     from dew.nn.backbones.decoder_stack import Loop
@@ -1703,14 +1704,14 @@ def test_vocab_tiled_distillation_and_expert_axis_head_gather():
 
     _, ce_pull = jax.vjp(ce_only, h, w)
     bwd_jaxpr = jax.make_jaxpr(ce_pull)(jnp.ones((), jnp.float32))
-    from jax import core as jax_core
+    from jax.core import ShapedArray
 
     for eqn in _programs.equations(bwd_jaxpr.jaxpr):
         if eqn.primitive.name == "dot_general":
             for v in eqn.invars:
-                if isinstance(v.aval, jax_core.ShapedArray):
+                if isinstance(v.aval, ShapedArray):
                     assert t_dim not in v.aval.shape, (eqn, [
-                        x.aval.shape for x in eqn.invars if isinstance(x.aval, jax_core.ShapedArray)])
+                        x.aval.shape for x in eqn.invars if isinstance(x.aval, ShapedArray)])
 
     _check_vocab_tiled_jvp_and_token_tile(_run_case, h, w, ref_h_nan, ref_w, rows, pos, vocab)
 
@@ -1746,10 +1747,14 @@ def _check_vocab_tiled_jvp_and_token_tile(run_case, h, w, ref_h_nan, ref_w, rows
         truth_fn=as_given(lambda x, y: jvp_case(x, y, tile=(rows * pos, vocab), wide=True)),
     )
     assert np.all(np.isfinite(np.asarray(jvp_tiled[1])))
+    from jax.core import ShapedArray
+
     jvp_jaxpr = jax.make_jaxpr(lambda x, y: jvp_case(x, y, tile=(3, 12)))(h, w).jaxpr
     for eqn in _programs.equations(jvp_jaxpr):
         if eqn.primitive.name == "dot_general":
-            out_shape = eqn.outvars[0].aval.shape
+            out_aval = eqn.outvars[0].aval
+            assert isinstance(out_aval, ShapedArray)
+            out_shape = out_aval.shape
             assert vocab not in out_shape, (eqn, out_shape)
             assert all(dim <= 12 for dim in out_shape), (eqn, out_shape)
 

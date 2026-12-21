@@ -201,5 +201,5 @@ class PassReports:
     artifacts its metrics read. `depths` names each reported pass count explicitly when non-contiguous
     (e.g. `(1, 2, 4, 8)`), defaulting to `1..len(passes)`."""
 
-    passes: tuple[tuple[Ratio | Weighted | None, Artifacts], ...]
+    passes: tuple[tuple[Ratio | Weighted | None, Artifacts | None], ...]
     depths: tuple[int, ...] | None = struct.field(pytree_node=False, default=None)

@@ -9,13 +9,7 @@ import jax
 import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
-from dew.nn.categorical import (
-    TokenGate,
-    entropy,
-    label_logit,
-    rescaled,
-    target_loss,
-)
+from dew.nn.categorical import TokenGate, entropy, label_logit, rescaled, target_loss
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.precision import added_to, at_least_fp32, capped_logits, rounded_operand
 from dew.nn.programs import narrower
@@ -432,6 +426,45 @@ def _distill_bwd_tok_step(t_start, carry, t_size, *, h_flat, w_flat, t_flat, r_f
     return jax.lax.cond(weighed, active, lambda inner: inner, carry)
 
 
+def _distill_bwd_vocab_tile(
+    v_first, gradients, v_width, *, s_table, t_table, table_dtype, table_live: bool, features: int,
+    total_tokens: int, token_tile: int, h_flat, w_flat, t_flat, r_flat, tau_flat,
+    s_peaks, s_masses, s_rests, st_peaks, st_masses, tt_peaks, tt_masses, finites,
+    d_loss, d_part, d_div, has_div: bool, columns, ref_columns, cap, ref_cap, v_offset, excluded,
+    global_vocab: int, s_prec, t_prec, s_op, t_op, work, t_work, kl_work, unit_temp: bool,
+):
+    from .chunked import BF16, _over_tiles, _token_sum, running_total
+
+    d_states, d_table, d_cap, d_columns = gradients
+    stored = jax.lax.dynamic_slice_in_dim(s_table, v_first, v_width, axis=0)
+    s_mat = rounded_operand(stored.astype(work), s_op)
+    s_prod_mat = stored.astype(jnp.bfloat16) if s_prec is BF16 else s_mat
+    t_mat = None if t_table is None else jax.lax.dynamic_slice_in_dim(t_table, v_first, v_width, axis=0)
+    tok_step = functools.partial(
+        _distill_bwd_tok_step, h_flat=h_flat, w_flat=w_flat, t_flat=t_flat, r_flat=r_flat,
+        tau_flat=tau_flat, s_peaks=s_peaks, s_masses=s_masses, s_rests=s_rests, st_peaks=st_peaks,
+        st_masses=st_masses, tt_peaks=tt_peaks, tt_masses=tt_masses, finites=finites, d_loss=d_loss,
+        d_part=d_part, d_div=d_div, has_div=has_div, s_mat=s_mat, s_prod_mat=s_prod_mat,
+        s_cols_tile=columns.sliced(v_first, v_width), t_mat=t_mat,
+        t_cols_tile=ref_columns.sliced(v_first, v_width), cap=cap, ref_cap=ref_cap,
+        v_global=v_offset + v_first, excluded=excluded, global_vocab=global_vocab,
+        s_prec=s_prec, t_prec=t_prec, s_op=s_op, t_op=t_op, work=work, t_work=t_work, kl_work=kl_work,
+        unit_temp=unit_temp)
+    d_states, d_matrix, d_cap, d_tile = _over_tiles(
+        (d_states, tuple(_token_sum((v_width, features), work, total_tokens, token_tile))
+         if table_live else None,
+         d_cap, jax.tree.map(lambda terms: _token_sum((v_width,), work, total_tokens, token_tile),
+                             columns)),
+        total_tokens, token_tile, tok_step)
+    if d_table is not None and d_matrix is not None:
+        d_table = jax.lax.dynamic_update_slice_in_dim(
+            d_table, running_total(d_matrix).astype(table_dtype), v_first, axis=0)
+    d_columns = jax.tree.map(
+        lambda whole, part: jax.lax.dynamic_update_slice_in_dim(whole, running_total(part), v_first, 0),
+        d_columns, d_tile)
+    return d_states, d_table, d_cap, d_columns
+
+
 def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool, gate: TokenGate,
                  unit_temp: bool, table_axes: tuple[tuple[str, ...], tuple[str, ...]],
                  ref_axes: tuple[tuple[str, ...], tuple[str, ...]], vocab_group: tuple[str, ...],
@@ -439,7 +472,6 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     """Vocab-tiled, token-bounded distillation backward supporting both narrow table gather and
     vocab-sharded state exchange (`vocab_group`)."""
     from .chunked import (
-        BF16,
         _gather_axes,
         _live,
         _operand_dtype,
@@ -498,36 +530,15 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     vocab_tile = max(1, min(local_vocab, tile[1]))
     t_gather = t_op if narrower(jnp.dtype(t_op), ref_table.dtype) else ref_table.dtype
     t_table = _gather_axes(ref_table.astype(t_gather), ref_axes).astype(t_op) if has_div else None
-
-    def vocabulary(v_first, gradients, v_width):
-        d_states, d_table, d_cap, d_columns = gradients
-        stored = jax.lax.dynamic_slice_in_dim(s_table, v_first, v_width, axis=0)
-        s_mat = rounded_operand(stored.astype(work), s_op)
-        s_prod_mat = stored.astype(jnp.bfloat16) if s_prec is BF16 else s_mat
-        t_mat = None if t_table is None else jax.lax.dynamic_slice_in_dim(t_table, v_first, v_width, axis=0)
-        tok_step = functools.partial(
-            _distill_bwd_tok_step, h_flat=h_flat, w_flat=w_flat, t_flat=t_flat, r_flat=r_flat,
-            tau_flat=tau_flat, s_peaks=s_peaks, s_masses=s_masses, s_rests=s_rests, st_peaks=st_peaks,
-            st_masses=st_masses, tt_peaks=tt_peaks, tt_masses=tt_masses, finites=finites, d_loss=d_loss,
-            d_part=d_part, d_div=d_div, has_div=has_div, s_mat=s_mat, s_prod_mat=s_prod_mat,
-            s_cols_tile=columns.sliced(v_first, v_width), t_mat=t_mat,
-            t_cols_tile=ref_columns.sliced(v_first, v_width), cap=cap, ref_cap=ref_cap,
-            v_global=v_offset + v_first, excluded=excluded, global_vocab=global_vocab,
-            s_prec=s_prec, t_prec=t_prec, s_op=s_op, t_op=t_op, work=work, t_work=t_work, kl_work=kl_work,
-            unit_temp=unit_temp)
-        d_states, d_matrix, d_cap, d_tile = _over_tiles(
-            (d_states, tuple(_token_sum((v_width, features), work, total_tokens, token_tile))
-             if table_live else None,
-             d_cap, jax.tree.map(lambda terms: _token_sum((v_width,), work, total_tokens, token_tile),
-                                 columns)),
-            total_tokens, token_tile, tok_step)
-        if d_table is not None and d_matrix is not None:
-            d_table = jax.lax.dynamic_update_slice_in_dim(
-                d_table, running_total(d_matrix).astype(table.dtype), v_first, axis=0)
-        d_columns = jax.tree.map(
-            lambda whole, part: jax.lax.dynamic_update_slice_in_dim(whole, running_total(part), v_first, 0),
-            d_columns, d_tile)
-        return d_states, d_table, d_cap, d_columns
+    vocabulary = functools.partial(
+        _distill_bwd_vocab_tile, s_table=s_table, t_table=t_table, table_dtype=table.dtype,
+        table_live=table_live, features=features, total_tokens=total_tokens, token_tile=token_tile,
+        h_flat=h_flat, w_flat=w_flat, t_flat=t_flat, r_flat=r_flat, tau_flat=tau_flat, s_peaks=s_peaks,
+        s_masses=s_masses, s_rests=s_rests, st_peaks=st_peaks, st_masses=st_masses, tt_peaks=tt_peaks,
+        tt_masses=tt_masses, finites=finites, d_loss=d_loss, d_part=d_part, d_div=d_div, has_div=has_div,
+        columns=columns, ref_columns=ref_columns, cap=cap, ref_cap=ref_cap, v_offset=v_offset,
+        excluded=excluded, global_vocab=global_vocab, s_prec=s_prec, t_prec=t_prec, s_op=s_op, t_op=t_op,
+        work=work, t_work=t_work, kl_work=kl_work, unit_temp=unit_temp)
 
     d_states, d_table, d_cap, d_columns = _over_tiles(
         (tuple(_token_sum((total_tokens, features), work, local_vocab, vocab_tile)),

@@ -1062,13 +1062,13 @@ def _as_placed(leaf) -> np.ndarray:
 
 
 def _pass_reports_with_depths(produced) -> tuple[
-        tuple[tuple[Ratio | Weighted | None, Artifacts], ...], tuple[int, ...] | None]:
+        tuple[tuple[Ratio | Weighted | None, Artifacts | None], ...], tuple[int, ...] | None]:
     """Each pass's `(loss statistics, artifacts)` and optional explicit depths from `PassReports`."""
     found = next((artifact for artifact in _artifacts(produced) if isinstance(artifact, PassReports)), None)
     return ((), None) if found is None else (found.passes, found.depths)
 
 
-def _pass_reports(produced) -> tuple[tuple[Ratio | Weighted | None, Artifacts], ...]:
+def _pass_reports(produced) -> tuple[tuple[Ratio | Weighted | None, Artifacts | None], ...]:
     """Each pass's `(loss statistics, artifacts)` an objective's report holds (`PassReports`), none where
     it reports its model's output alone."""
     return _pass_reports_with_depths(produced)[0]
@@ -1107,6 +1107,8 @@ def _merged(produced, batch: Batch, held: Batch, index: int, *, mesh: Mesh, metr
         for metric in metrics:
             summaries.add(metric, metric(_pick(artifacts, metric.reads), real))
         for (_, pass_artifacts), held_pass in zip(reported, passes, strict=True):
+            if pass_artifacts is None:
+                continue
             cut = tuple(_real_artifact(artifact, keep) for artifact in _artifacts(pass_artifacts))
             for metric in metrics:
                 held_pass.add(metric, metric(_pick(cut, metric.reads), real))
