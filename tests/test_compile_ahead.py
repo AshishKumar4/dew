@@ -942,8 +942,12 @@ def _check_prepare_code_pretrace_and_streaming(
     def spy_compiled_prepare(self, batch_arg):
         nonlocal prep_compiled
         prep_compiled += 1
-        assert self.split == 2 and self._pre_transformed
-        return real_compiled_prepare(self, batch_arg)
+        assert self.split == 2
+        compiled = real_compiled_prepare(self, batch_arg)
+        # A language model's split admits no whole-step device verdict: its transforms stay inside the step,
+        # no `host_prepare` program compiled (row 19177).
+        assert compiled == (None, None) and not self._pre_transformed
+        return compiled
 
     with generation.assumed(h100), pytest.MonkeyPatch.context() as mp:
         mp.setattr(streaming_mod.HostExecution, "compiled_prepare", spy_compiled_prepare)
