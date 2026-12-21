@@ -83,76 +83,98 @@ class MeasuredWeight(NamedTuple):
     whole: "ShardSample | None" = None
 
 
-def _grouped_flags(raw_keys: object, python: str) -> dict[tuple[str, str], set[str]]:
+def _grouped_flags(
+    raw_keys: object, python: str, wanted: Collection[str] | None = None,
+) -> dict[tuple[str, str], set[str]]:
     found: dict[tuple[str, str], set[str]] = {}
     if isinstance(raw_keys, Collection) and not isinstance(raw_keys, (str, bytes)):
         for row_name in raw_keys:
             if isinstance(row_name, str) and ":" in row_name:
                 row_py, row_file, row_group = ci.parsed_row(row_name)
-                if row_py == python:
+                if row_py == python and (wanted is None or row_file in wanted):
                     found.setdefault((row_py, row_file), set()).add(row_group)
     return found
 
 
 class RowObservations(NamedTuple):
-    """Single parsed index of `timings['rows']`, `row_members`, `deadline_rows`, `unproven_rows`, and
-    `active_deadlines` under one Python, shared by `cut_histories` (filtering to ordinary/cut groups)
-    and `planning.emulated_entries` (explicitly opting into variant rows such as `@users`)."""
+    """Single typed index of `timings['rows']`, `row_members`, `deadline_rows`, `unproven_rows`, and
+    `active_deadlines` decoded once into `ShardSample` records under one Python, shared by both
+    `cut_histories` (CPU ordinary/cut groups) and `planning.emulated_entries` (emulated GPU rows)."""
 
-    grouped_rows: dict[tuple[str, str], dict[str, float]]
-    grouped_members: dict[tuple[str, str], dict[str, list[str]]]
-    grouped_deadlines: dict[tuple[str, str], set[str]]
-    grouped_unproven: dict[tuple[str, str], set[str]]
-    active_by_group: dict[tuple[str, str, str], list[Any]]
+    samples: dict[tuple[str, str], dict[str, "ShardSample"]]
+    active_by_group: dict[tuple[str, str, str], tuple["ShardSample", ...]]
+
+    def file_samples(self, python: str, file_name: str) -> Mapping[str, "ShardSample"]:
+        return self.samples.get((python, file_name), {})
 
     def row_sample(self, python: str, file_name: str, group: str) -> "ShardSample | None":
-        seconds = self.grouped_rows.get((python, file_name), {}).get(group)
-        if seconds is None:
-            return None
-        raw_m = self.grouped_members.get((python, file_name), {}).get(group)
-        mems = frozenset(raw_m) if raw_m else None
-        return ci.cuts.ShardSample(
-            float(seconds),
-            None,
-            mems,
-            group in self.grouped_deadlines.get((python, file_name), ()),
-            group in self.grouped_unproven.get((python, file_name), ()),
-        )
+        return self.samples.get((python, file_name), {}).get(group)
 
 
-def row_observations(timings: Mapping[str, Any], python: str) -> RowObservations:
-    """Decode per-row timings, membership, deadline/unproven flags, and active deadlines once."""
-    grouped = ci.grouped_rows(timings.get("rows", {}))
+def row_observations(
+    timings: Mapping[str, Any], python: str, files: Collection[str] | None = None,
+) -> RowObservations:
+    """Decode per-row timings, membership, deadline/unproven flags, and active deadlines once into
+    typed `ShardSample` records under `python`, scoped to `files` when supplied."""
+    wanted = set(files) if files is not None else None
+    if wanted is not None and not wanted:
+        return RowObservations({}, {})
+    grouped: dict[tuple[str, str], dict[str, float]] = {}
+    for row_name, seconds in timings.get("rows", {}).items():
+        if ":" in row_name:
+            row_py, row_file, row_group = ci.parsed_row(row_name)
+            if row_py == python and (wanted is None or row_file in wanted):
+                grouped.setdefault((row_py, row_file), {})[row_group] = seconds
     raw_members = timings.get("row_members")
     grouped_members: dict[tuple[str, str], dict[str, list[str]]] = {}
     if isinstance(raw_members, Mapping):
         for row_name, members in raw_members.items():
             if ":" in row_name and isinstance(members, list):
                 row_py, row_file, row_group = ci.parsed_row(row_name)
-                if row_py == python:
+                if row_py == python and (wanted is None or row_file in wanted):
                     grouped_members.setdefault((row_py, row_file), {})[row_group] = [
                         str(m) for m in members
                     ]
-    grouped_deadlines = _grouped_flags(timings.get("deadline_rows", ()), python)
-    grouped_unproven = _grouped_flags(timings.get("unproven_rows", ()), python)
-    active_by_group: dict[tuple[str, str, str], list[Any]] = {}
+    grouped_deadlines = _grouped_flags(timings.get("deadline_rows", ()), python, wanted)
+    grouped_unproven = _grouped_flags(timings.get("unproven_rows", ()), python, wanted)
+    decoded: dict[tuple[str, str], dict[str, Any]] = {}
+    for (row_py, row_file), by_group in grouped.items():
+        file_members = grouped_members.get((row_py, row_file), {})
+        file_deadlines = grouped_deadlines.get((row_py, row_file), ())
+        file_unproven = grouped_unproven.get((row_py, row_file), ())
+        decoded[(row_py, row_file)] = {
+            group: ci.cuts.ShardSample(
+                float(seconds),
+                None,
+                (
+                    frozenset(file_members[group])
+                    if group in file_members and file_members[group] and ci.cuts.multi_shard(group)
+                    else None
+                ),
+                group in file_deadlines,
+                group in file_unproven,
+            )
+            for group, seconds in by_group.items()
+        }
+    raw_active_by_group: dict[tuple[str, str, str], list[Any]] = {}
     if isinstance(raw_active := timings.get("active_deadlines"), Mapping):
         for row_name, entry in raw_active.items():
             if ":" in row_name and isinstance(entry, Mapping):
                 row_py, row_file, row_group = ci.parsed_row(row_name)
-                if row_py == python:
+                if row_py == python and (wanted is None or row_file in wanted):
                     for sub in (entry, entry.get("graded")):
                         if isinstance(sub, Mapping) and "seconds" in sub:
                             raw_m = sub.get("members")
                             mems = (
                                 frozenset(str(m) for m in raw_m)
-                                if isinstance(raw_m, list) and raw_m
+                                if isinstance(raw_m, list) and raw_m and ci.cuts.multi_shard(row_group)
                                 else None
                             )
-                            active_by_group.setdefault((row_py, row_file, row_group), []).append(
+                            raw_active_by_group.setdefault((row_py, row_file, row_group), []).append(
                                 ci.cuts.ShardSample(float(sub["seconds"]), None, mems, deadline=True),
                             )
-    return RowObservations(grouped, grouped_members, grouped_deadlines, grouped_unproven, active_by_group)
+    active_by_group = {key: tuple(vals) for key, vals in raw_active_by_group.items()}
+    return RowObservations(decoded, active_by_group)
 
 
 def cut_histories(
@@ -162,20 +184,17 @@ def cut_histories(
     *,
     observations: RowObservations | None = None,
 ) -> dict[str, "CutHistory"]:
-    """Build one canonical `CutHistory` per file under `python` from shared `row_observations`,
+    """Build one canonical `CutHistory` per file under `python` from shared typed `RowObservations`,
     filtering `active_deadlines` to ordinary whole-file and numeric cut rows so process variants
     (`@prepare-*`, `@users`) never taint ordinary CPU planning."""
-    obs = row_observations(timings, python) if observations is None else observations
+    obs = row_observations(timings, python, files) if observations is None else observations
     grouped_active: dict[tuple[str, str], list[Any]] = {}
     for (row_py, row_file, row_group), samples in obs.active_by_group.items():
         if row_py == python and (row_group == "" or ci.cuts.CUT.fullmatch(row_group)):
             grouped_active.setdefault((row_py, row_file), []).extend(samples)
     return {
-        name: ci.cuts.history(
-            obs.grouped_rows.get((python, name), {}),
-            obs.grouped_members.get((python, name)),
-            obs.grouped_deadlines.get((python, name), ()),
-            obs.grouped_unproven.get((python, name), ()),
+        name: ci.cuts.history_from_samples(
+            obs.file_samples(python, name),
             grouped_active.get((python, name), ()),
         )
         for name in files
@@ -343,14 +362,11 @@ def at_commit(commit: str, name: str) -> bytes | None:
     return found.stdout if found.returncode == 0 else None
 
 
-def borrowed(timings: dict, python: str) -> dict:
-    """`timings` with each file's and row's time `python` has none of taken from another Python's
-    (the most of theirs), carrying `cold_rows`/`cold_files` provenance separately from the winning donor
-    key: secondary Pythons run every file only on the census, and a file weighed by its tests' least
-    recorded times instead is dispatched late by armada's longest-first order."""
+def _borrowed_mode(timings: Mapping[str, Any], python: str) -> dict:
+    """Borrow missing per-Python timings and provenance strictly within one execution mode."""
     def filled(times: dict, cold_key: str) -> tuple[dict, list[str], dict[str, str]]:
-        cold_source = set(timings.get(cold_key, ()))
-        borrowed_cold = set(cold_source)
+        cold_source: set[str] = set(timings.get(cold_key, ()))
+        borrowed_cold: set[str] = set(cold_source)
         others: dict[str, tuple[float, str]] = {}
         # A map task's seconds are its own Python's, under its task's name (`site_task`).
         for name, seconds in times.items():
@@ -411,6 +427,16 @@ def borrowed(timings: dict, python: str) -> dict:
                     if donor in raw_active and target not in raw_active
                 },
             }
+    return updated
+
+
+def borrowed(timings: dict, python: str) -> dict:
+    """`timings` with each file's and row's time `python` has none of taken from another Python's
+    within the same execution mode (CPU and `emulated` borrowed separately so CPU evidence never
+    crosses into emulated-GPU planning)."""
+    updated = _borrowed_mode(timings, python)
+    if isinstance(raw_emulated := timings.get("emulated"), Mapping):
+        updated["emulated"] = _borrowed_mode(raw_emulated, python)
     return updated
 
 
