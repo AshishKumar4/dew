@@ -43,7 +43,7 @@ import functools
 import math
 import types
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -1299,43 +1299,42 @@ def _broadcast_owned_bits(row: jax.Array, owns: jax.Array,
     return jax.lax.bitcast_convert_type(jax.lax.psum(contrib, lead_axes), dt)
 
 
-@functools.lru_cache(maxsize=64)
-def _stage_row_program(
-    mesh: jax.sharding.Mesh,
-    lead_shape: tuple[int, ...],
-    lead_parts_exp: tuple[tuple[str, ...], ...],
-    lead_spec: jax.sharding.PartitionSpec,
-    out_spec: jax.sharding.PartitionSpec,
-    lead_axes: tuple[str, ...],
-):
-    """Reusable compiled program selecting a single indexed row across Explicit split leading axes, taking
-    the normalized index vector as a dynamic operand so repeated row reads compile once."""
-    from dew.nn.kernels.options import owned_program
+class _StageRowPlan(NamedTuple):
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh
+    lead_shape: tuple[int, ...]
+    lead_parts_exp: tuple[tuple[str, ...], ...]
+    lead_spec: jax.sharding.PartitionSpec
+    out_spec: jax.sharding.PartitionSpec
+    lead_axes: tuple[str, ...]
 
-    def take_one(local, indices):
+
+def _take_stage_row(stacked: jax.Array, indices: jax.Array, plan: _StageRowPlan) -> jax.Array:
+    """Select a single indexed row across Explicit split leading axes inside one option-aware
+    `options.program`, passing normalized indices as a dynamic operand so repeated row reads compile once."""
+    def take_one(local, positions):
         owns = jnp.ones((), dtype=bool)
-        loc_idx: list[jax.Array] = []
-        for dim, dim_axes in enumerate(lead_parts_exp):
-            pos = indices[dim]
+        local_offsets: list[jax.Array] = []
+        for dim, dim_axes in enumerate(plan.lead_parts_exp):
+            pos = positions[dim]
             if not dim_axes:
-                loc_idx.append(pos)
+                local_offsets.append(pos)
                 continue
-            shards = math.prod(mesh.shape[a] for a in dim_axes)
-            local_dim = lead_shape[dim] // shards
+            shards = math.prod(plan.mesh.shape[a] for a in dim_axes)
+            local_dim = plan.lead_shape[dim] // shards
             rank = jax.lax.axis_index(dim_axes[0] if len(dim_axes) == 1 else dim_axes)
             start = rank * local_dim
             owns = owns & (pos >= start) & (pos < start + local_dim)
-            loc_idx.append(jnp.clip(pos - start, 0, local_dim - 1))
+            local_offsets.append(jnp.clip(pos - start, 0, local_dim - 1))
         inner_mesh = jax.sharding.get_abstract_mesh()
-        inner_out = jax.sharding.NamedSharding(inner_mesh, out_spec)
-        row = local.at[tuple(loc_idx)].get(out_sharding=inner_out)
-        return _broadcast_owned_bits(row, owns, lead_axes)
+        inner_out = jax.sharding.NamedSharding(inner_mesh, plan.out_spec)
+        row = local.at[tuple(local_offsets)].get(out_sharding=inner_out)
+        return _broadcast_owned_bits(row, owns, plan.lead_axes)
 
-    return owned_program(jax.shard_map(
-        take_one, mesh=mesh, axis_names=frozenset(lead_axes),
-        in_specs=(lead_spec, jax.sharding.PartitionSpec()),
+    return jax.shard_map(
+        take_one, mesh=plan.mesh, axis_names=frozenset(plan.lead_axes),
+        in_specs=(plan.lead_spec, jax.sharding.PartitionSpec()),
         out_specs=jax.sharding.PartitionSpec(), check_vma=False,
-    ))
+    )(stacked, indices)
 
 
 def leading_row(stacked, index: tuple[int, ...]):
@@ -1365,12 +1364,14 @@ def leading_row(stacked, index: tuple[int, ...]):
         *(None,) * (stacked.ndim - len(index)),
     )
     normalized = jnp.asarray([pos % stacked.shape[dim] for dim, pos in enumerate(index)], dtype=jnp.int32)
-    prog = _stage_row_program(
+    plan = _StageRowPlan(
         raw.mesh, tuple(stacked.shape[:len(index)]), lead_parts_exp, lead_spec,
         out_sharding.spec, lead_axes,
     )
+    from dew.nn.kernels.options import program
+
     with typed_mesh(stacked):
-        return prog(stacked, normalized)
+        return program(_take_stage_row, static_argnums=(2,))(stacked, normalized, plan)
 
 
 def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding | None:

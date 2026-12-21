@@ -474,6 +474,7 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
         mp.setattr(sched_mod, "scored_rows", forbid_scored_rows)
         packed_plain = no_support_sched(unit_state, task_batch, jax.random.key(11), objective=actor_unit)
     assert score_calls == 0 and SUPPORT_KEY not in packed_plain
+    _check_mixed_share_support_agreement(sched_mod, no_support_sched, unit_state, task_batch, actor_unit)
     # Invoking the same scheduler under `ppo_nofork` keeps `share=False` in both admission and pack.
     seen_shares.clear()
     with pytest.MonkeyPatch.context() as mp:
@@ -484,6 +485,38 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
         )
     assert seen_shares and not any(seen_shares)
     assert FORK_PARENTS_KEY not in packed_nf
+
+
+def _check_mixed_share_support_agreement(sched_mod, no_support_sched, unit_state, task_batch,
+                                         actor_unit) -> None:
+    """Mixed multi-share batch: peer share records support while local share records none; `_packed` must
+    not inject `OLD_LOG_PROBS_KEY` before `agreed_records`, and the agreed batch rescores uniformly."""
+    from dew import _coordination
+    from dew.nn.progress import Progress
+    from dew.objectives.rl.scheduler import scored_rows
+    from dew.objectives.rl.sessions import SUPPORT_KEY
+
+    real_first_reader = sched_mod.first_reader_batch
+    seen_before_rescore: list[bool] = []
+
+    def spy_first_reader(mesh_in, batch_in):
+        seen_before_rescore.append(OLD_LOG_PROBS_KEY in batch_in)
+        return real_first_reader(mesh_in, batch_in)
+
+    def peer_with_support(val):
+        if isinstance(val, dict) and "support" in val:
+            return [{"routing": None, "support": True, "documents": None, "head": None}, val]
+        return [val]
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_coordination, "from_every_process", peer_with_support)
+        mp.setattr(sched_mod, "first_reader_batch", spy_first_reader)
+        packed_mixed = no_support_sched(unit_state, task_batch, jax.random.key(12), objective=actor_unit)
+    assert seen_before_rescore == [False], seen_before_rescore
+    assert SUPPORT_KEY in packed_mixed and OLD_LOG_PROBS_KEY in packed_mixed
+    expected_mixed_lp = scored_rows(actor_unit, unit_state.variables, packed_mixed,
+                                    Progress(unit_state.updates))
+    np.testing.assert_array_equal(np.asarray(packed_mixed[OLD_LOG_PROBS_KEY]), expected_mixed_lp)
 
 
 COUNT_HIGH = 11

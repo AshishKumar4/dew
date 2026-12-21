@@ -1091,10 +1091,6 @@ class RolloutScheduler:
                              "its stream (further=), and this call was handed none")
         self._own_policy(objective)
         actor, subtree = _rollout_actor(objective)
-        base_rescores = self.acquisition.rescores_for(actor)
-        if base_rescores and actor is None:
-            raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
-                            f"{type(objective).__name__}")
         share = _objective_shares(objective, self.share)
         # The reward pays the step's objective's reference penalty where it states one: the rule the trainer
         # reads to copy the reference onto the devices the call samples on (`reads_reference`).
@@ -1120,10 +1116,11 @@ class RolloutScheduler:
         # A share's packing that fails (a support past its capacity) fails every process, not one.
         packed = _within(mesh, "rollout packing",
                          lambda: self._packed(entries[0], rollouts, whitening=whitening,
-                                              rescores=base_rescores, share=share,
-                                              estimate=estimate_at_pack) if sampling else {})
+                                              share=share, estimate=estimate_at_pack) if sampling else {})
         if mesh is not None:
             packed = first_reader_batch(mesh, agreed_records(packed, self.support_capacity))
+        # Decide proximal scoring once at the agreed packed-batch boundary so mixed multi-share batches
+        # (e.g. one share with top-p support and one without) keep identical schemas across every rank.
         rescores = self.acquisition.rescores_for(actor, support=SUPPORT_KEY in packed)
         if rescores and actor is None:
             raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
@@ -1132,6 +1129,13 @@ class RolloutScheduler:
             # At the updates the step's loss reads its policy at (`Objective.progress`).
             packed[OLD_LOG_PROBS_KEY] = scored_rows(actor, state.variables, packed, Progress(state.updates),
                                                     subtree=subtree)
+        else:
+            packed = _within(mesh, "rollout packing", lambda: (
+                {**packed, OLD_LOG_PROBS_KEY: sampled_values(
+                    packed, lambda index, call: _recorded(rollouts[index], call))}
+                if sampling else packed))
+            if mesh is not None:
+                packed = first_reader_batch(mesh, packed)
         if penalized and actor is not None:
             packed = self._penalized(state, mesh, mine if sampling else None, packed, actor, subtree=subtree)
         if sampling:
@@ -1260,10 +1264,10 @@ class RolloutScheduler:
 
     def _packed(self, entry: _Entry, rollouts: Sequence[Session], *,
                 whitening: tuple[float, float] | None = None,
-                rescores: bool | None = None, share: bool | None = None,
+                share: bool | None = None,
                 estimate: bool = True) -> dict[str, np.ndarray]:
-        """The admitted rollouts packed into this call's rows, with the proximal likelihoods the
-        calls recorded where the acquisition drew them from the step's variables."""
+        """The admitted rollouts packed into this call's rows; proximal likelihoods are attached
+        uniformly after cross-rank schema agreement (`sampled`)."""
         packed = pack(rollouts, self.acquisition.width,
                       rows=self.acquisition.rows(len(entry.tasks), self.groups),
                       estimator=self.estimator, truncation=self.truncation, credit=self.credit,
@@ -1272,10 +1276,6 @@ class RolloutScheduler:
         if entry.passes is not None:
             # Every row at the count its groups drew at, which its scoring and its step's microbatches read.
             packed[LOOP_PASSES] = np.full(rows_of(packed), entry.passes, np.int32)
-        if (not (self.acquisition.rescores_for(None) if rescores is None else rescores)
-                and SUPPORT_KEY not in packed):
-            packed[OLD_LOG_PROBS_KEY] = sampled_values(
-                packed, lambda index, call: _recorded(rollouts[index], call))
         return packed
 
 

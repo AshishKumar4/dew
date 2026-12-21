@@ -1019,22 +1019,27 @@ def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rn
     assert_rows_near(np.asarray(got_rep, np.float64).reshape(-1, 4), ref_rep.reshape(-1, 4),
                      "replicated-x sequence-doc causal_conv1d", scaled=1e-5)
 
-    # Eager and jitted `leading_row` on a multi-row `stage=2` bank communicate 1 row, reuse one cached
-    # transfer program across distinct row indices, and preserve exact `-0.0` bits (float32 & bfloat16).
+    # Eager and jitted `leading_row` on a multi-row `stage=2` bank communicate 1 row, reuse one option-aware
+    # `options.program` across distinct row indices (honoring `compiler_options`), and preserve `-0.0` bits.
     from dew.nn import sharding as sharding_mod
+    from dew.nn.kernels import options as options_mod
+    from dew.telemetry.compiles import Compiles
 
     bank8 = rng.standard_normal((8, 2, 4)).astype(np.float32)
     bank8[5, 0, 0] = np.float32(-0.0)
     bank8_sh = jax.device_put(jnp.asarray(bank8), NamedSharding(stage_mesh, P("stage", "fsdp", None)))
     bank8_bf = jax.device_put(jnp.asarray(bank8, jnp.bfloat16),
                               NamedSharding(stage_mesh, P("stage", "fsdp", None)))
-    sharding_mod._stage_row_program.cache_clear()
     with jax.set_mesh(stage_mesh):
         eager_r5 = leading_row(bank8_sh, (5,))
-        eager_r2 = leading_row(bank8_sh, (2,))
+        with Compiles(None) as second_read:
+            eager_r2 = leading_row(bank8_sh, (2,))
         eager_bf5 = leading_row(bank8_bf, (5,))
         lead_exe = jax.jit(lambda b: leading_row(b, (5,))).lower(bank8_sh).compile()
-    assert sharding_mod._stage_row_program.cache_info().hits >= 2
+    assert second_read.count == 0, second_read.programs
+    assert (options_mod.program(sharding_mod._take_stage_row, static_argnums=(2,))
+            is not options_mod.program(sharding_mod._take_stage_row,
+                                       step=options_mod.UNGRAPHED_OPTIONS, static_argnums=(2,)))
     assert isinstance(eager_r5.sharding, NamedSharding) and eager_r5.sharding.spec == P("fsdp", None)
     assert np.array_equal(np.asarray(eager_r5).view(np.uint32), bank8[5].view(np.uint32))
     assert np.array_equal(np.asarray(eager_r2).view(np.uint32), bank8[2].view(np.uint32))
