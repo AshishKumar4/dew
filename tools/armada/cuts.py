@@ -132,20 +132,21 @@ class CutGroup(NamedTuple):
 
 class CutHistory(NamedTuple):
     """Indexed shard history of one file's row timings parsed once from `G/N` group names, carrying one
-    typed `ShardSample` for the whole-file row as well as every split shard."""
+    typed `ShardSample` for the whole-file row, every split shard, and active newer deadlines."""
 
     whole: ShardSample | None
     complete: dict[int, dict[int, ShardSample]]
     partial: dict[int, dict[int, ShardSample]]
+    active_deadlines: tuple[ShardSample, ...] = ()
 
     def best_complete(self) -> dict[int, ShardSample] | None:
         """The finest complete multi-shard cut present in `complete`, or None (row 19100)."""
         return self.complete[max(self.complete)] if self.complete else None
 
-    def alternate_deadlines(self, exclude_cut: int | None) -> tuple[ShardSample, ...]:
-        """Tagged deadline `ShardSample`s (preserving verified `members`) across all alternate multi-shard
-        cuts (`count != exclude_cut`), carried independently of additive cut selection."""
-        return tuple(
+    def extra_deadlines_for(self, exclude_cut: int | None) -> tuple[ShardSample, ...]:
+        """Tagged deadline `ShardSample`s (preserving verified `members`) from alternate multi-shard cuts
+        (`count != exclude_cut`) plus active newer deadlines retained beside completed p90s."""
+        alternate = tuple(
             sample
             for table in (self.complete, self.partial)
             for count, held in table.items()
@@ -153,6 +154,7 @@ class CutHistory(NamedTuple):
             for sample in held.values()
             if sample.deadline
         )
+        return (*alternate, *self.active_deadlines)
 
 
 class DeadlineObservation(NamedTuple):
@@ -169,9 +171,10 @@ def history(
     members: Mapping[str, Collection[str]] | None = None,
     deadlines: Collection[str] = (),
     unproven: Collection[str] = (),
+    active_deadlines: Sequence[ShardSample] = (),
 ) -> CutHistory:
-    """Parse `groups`, optional per-group `members`, `deadlines`, and `unproven` once into `CutHistory`
-    (ignoring collection, site-judge, and variant rows)."""
+    """Parse `groups`, optional per-group `members`, `deadlines`, `unproven`, and `active_deadlines`
+    once into `CutHistory` (ignoring collection, site-judge, and variant rows)."""
     whole_sec = groups.get("")
     deadline_set = set(deadlines)
     unproven_set = set(unproven)
@@ -192,16 +195,15 @@ def history(
                 )
     complete = {count: held for count, held in counts.items() if len(held) == count}
     partial = {count: held for count, held in counts.items() if len(held) < count}
-    return CutHistory(whole, complete, partial)
+    return CutHistory(whole, complete, partial, tuple(active_deadlines))
 
 
 def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float,
                       samples: Mapping[int, ShardSample] | None, *,
                       trusted_total: float | None = None) -> list[CutGroup]:
-    """Cut weights when no standing per-node durations exist, using the same `is_trusted_complete`
-    classification so unproven/deadline shards never supply sibling fill, independently verified
-    `trusted_total` floors missing work, and untrusted over-cap/deadline shards carry separate
-    `unresolved_deadline` provenance."""
+    """Cut weights when no standing per-node durations exist (row 19108): unproven/deadline shards never
+    supply sibling fill, independently verified `trusted_total` floors missing work, and untrusted
+    over-cap/deadline risk attaches at file scope rather than pinning to an old numeric shard index."""
     if cut > 1 and samples:
         known = {idx: sample for idx, sample in samples.items() if 1 <= idx <= cut}
         if known:
@@ -213,18 +215,20 @@ def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float
                 fill = statistics.median(trusted)
             else:
                 fill = target
-            groups: list[CutGroup] = []
-            for idx in range(1, cut + 1):
-                sample = known.get(idx)
-                if sample is None:
-                    groups.append(CutGroup(fill))
-                elif sample.is_proven_complete():
-                    groups.append(CutGroup(sample.seconds))
-                elif sample.risk_seconds(keep_limit) is not None:
-                    groups.append(CutGroup(fill, sample.seconds))
-                else:
-                    groups.append(CutGroup(fill))
-            return groups
+            file_risk = max(
+                (
+                    s.seconds for s in known.values()
+                    if not s.is_proven_complete() and s.risk_seconds(keep_limit) is not None
+                ),
+                default=None,
+            )
+            groups = [
+                CutGroup(sample.seconds)
+                if (sample := known.get(idx)) is not None and sample.is_proven_complete()
+                else CutGroup(fill)
+                for idx in range(1, cut + 1)
+            ]
+            return _with_orphan(groups, file_risk)
     count = max(math.ceil(seconds / target), 1)
     return [CutGroup(seconds / count)] * count
 
