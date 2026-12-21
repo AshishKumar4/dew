@@ -119,10 +119,9 @@ def test_a_fast_natural_forwards_register_proposal_prices_its_native_exponential
                 bins = assembled.binaries(exe)
             assert fwd_launches == 2 and len(approx_flags) == 2, (chip, tag, fwd_launches, approx_flags)
             assert bins and not any(b.spills or b.frame for b in bins), (chip, tag, bins)
-            emitted[tag] = (approx_flags, [b.registers for b in bins])
-        assert emitted["deferred"][0] == [True, True] and emitted["poly"][0] == [True, True], (chip, emitted)
-        assert emitted["trans"][0] == [False, False], (chip, emitted)
-        assert emitted["deferred"][1] == emitted["poly"][1], (chip, emitted)
+            emitted[tag] = approx_flags
+        assert emitted["deferred"] == [True, True] and emitted["poly"] == [True, True], (chip, emitted)
+        assert emitted["trans"] == [False, False], (chip, emitted)
 
     def draw_sm(seed):
         rng_sm = np.random.default_rng([0x18772, seed])

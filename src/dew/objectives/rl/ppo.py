@@ -57,7 +57,7 @@ from dew.state import TrainState
 from ..lm.objective import _predicted, _target_predecessors
 from .episodes import EpisodeCollector, EpisodeInference
 from .grpo import GRPOObjective, onto_ids
-from .scheduler import RolloutScheduler, SchedulerRecord, Synchronous, _rescores, task_ids
+from .scheduler import RolloutScheduler, SchedulerRecord, Synchronous, task_ids
 from .sessions import (
     ADVANTAGES_KEY,
     CALL_INDEX_KEY,
@@ -559,8 +559,8 @@ class PPORollout:
         if self.objective.seq_len != self.episodes.width - 1:
             raise ValueError("PPO objective and episode token budgets must agree")
         object.__setattr__(self, "rollout", RolloutScheduler(
-            Synchronous(self.episodes, rescores=_rescores(self.objective)),
-            groups=self.groups, log=self.log, scorer=self.objective))
+            Synchronous(self.episodes),
+            groups=self.groups, log=self.log, scorer=self.objective, estimates_advantages=False))
 
     def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool:
         """Delegate reference-weight requirement (`reward_kl`) to the underlying scheduler (row 17805)."""

@@ -778,7 +778,7 @@ def _plan_scope(census: bool, selected: tuple[str, Sequence[str]] | None
 
 def _task_entries(
     python: str,
-    tasks: Sequence[tuple[list[tuple[str, str]], float]],
+    tasks: Sequence[tuple[list[tuple[str, str]], float, float]],
     found: Mapping[tuple[str, str], tuple[str, str]],
     unresolved: Mapping[tuple[str, str], float],
     timings: dict,
@@ -787,9 +787,9 @@ def _task_entries(
     file_samples: Mapping[str, Any],
     timed: Mapping[str, float | None] | None = None,
 ) -> list[dict]:
-    """Assemble planned matrix task dicts from packed `(held_rows, weight)` groups."""
+    """Assemble planned matrix task dicts from packed `(held_rows, weight, fallback_weight)` groups."""
     entries: list[dict] = []
-    for index, (held_rows, weight) in enumerate(tasks, start=1):
+    for index, (held_rows, weight, fallback) in enumerate(tasks, start=1):
         # A kept row says where its green run is kept, and its group where it has one (`kept_of`); a task
         # of one file's group runs that group (`split`).
         alone = held_rows[0][1] if len(held_rows) == 1 and held_rows[0] not in found else ""
@@ -819,6 +819,7 @@ def _task_entries(
         entries.append({"name": f"{python}-{index}", "python": python, "tests": " ".join(tokens),
                         "split": alone, **({"work_seconds": seconds} if seconds is not None else {}),
                         **({"unresolved_deadline": deadline} if deadline is not None else {}),
+                        **({"fallback_weight": fallback} if fallback > weight else {}),
                         **({"row_weights": row_weights} if row_weights else {}),
                         "rows": [ci.row(python, name, group) for name, group in held_rows],
                         "weight": weight,
@@ -891,20 +892,31 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
                       + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
         sites, site_found = kept_sites(python, marked, common)
-        tasks: list[tuple[list[tuple[str, str]], float]] = [
-            (held, float(len(held))) for kept in (found, site_found)
-            for held in ci.kept_tasks(python, kept, target)]
+        # Ordinary kept rows can execute cold on a cache miss, so pack under both cold additive weight and
+        # any active unresolved-deadline bound (`19236`, `19259`). Kept check-1 site judges are lookup-only
+        # (`afforded` emits stale on miss), so keep them under lookup-count and byte budgets (`19255`).
+        kept_cold = {row: max(weighed.get(row, 0.0), unresolved.get(row, 0.0)) for row in found}
+        tasks: list[tuple[list[tuple[str, str]], float, float]] = [
+            (held, float(len(held)), cold)
+            for held, cold in ci.kept_tasks(python, found, target, weighed=kept_cold)
+        ] + [
+            (held, float(len(held)), 0.0)
+            for held, _ in ci.kept_tasks(python, site_found, target)
+        ]
         found = {**found, **site_found}
         if reach is not None:  # reach.py's: the rows and those kept (None off "on")
             there = [row for held in on_emulated.values() for row in held] if python == ci.PYTHONS[0] else []
             reach[python] = (rows_of + sites + there, found if cache == "on" else None)
         marked = {name: {test: mark for test, mark in held.items() if (name, test) not in site_found}
                   for name, held in marked.items()}
-        tasks += [([(name, "")], target) for name, seconds in timed.items()
+        tasks += [([(name, "")], target, 0.0) for name, seconds in timed.items()
                   if seconds is None and name not in groups and (name, "") not in found]
-        tasks += [([(name, group.split)], group.weight) for name, cut in groups.items() for group in cut
+        tasks += [([(name, group.split)], group.weight, 0.0) for name, cut in groups.items() for group in cut
                   if (name, group.split) not in found]
-        tasks += light_tasks(timed, groups, found, min(target, budget))
+        tasks += [
+            (held_rows, weight, 0.0)
+            for held_rows, weight in light_tasks(timed, groups, found, min(target, budget))
+        ]
         entries += _task_entries(
             python, tasks, found, unresolved, timings, reading, stamped, file_samples, timed=timed,
         )
@@ -1559,5 +1571,5 @@ def collect(python: str, tests: list[str], out: Path, deadline: float) -> int:
              "output": errors.get(name, ""), "ynn_switched": [], "cells": {},
              **(ci.grading.red_as(ci.COLLECT, []) if name in errors else {})}
             for name in tests]
-    out.write_text(json.dumps({"rows": rows}))
+    ci.running.write_verdict(out, rows)
     return 0
