@@ -20,31 +20,28 @@ from .precision import at_least_fp32
 from .sharding import explicit_placement, mapped_part, spec_partitions, with_partitions
 
 
-def _permute(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
-    """Gather a one-to-one map of rows. A missing row in either direction
-    carries the source's row count and reads zero. The transpose gathers
-    by the inverse, including across gaps between an expert's blocks."""
-    return _permuted(x, permutation, inverse)
+def _permutation(*, padded: bool):
+    """Sort orders are bijections. Block layouts have holes in either
+    direction, named by the row count and filled with zero."""
+    mode = "fill" if padded else "promise_in_bounds"
+
+    def rows(x, permutation, inverse):
+        del inverse
+        if not x.shape[0]:
+            return jnp.zeros((*permutation.shape, *x.shape[1:]), x.dtype)
+        return x.at[permutation].get(mode=mode, fill_value=0, wrap_negative_indices=False)
+
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        return tuple(rows(cotangent, operands[2], operands[1]) if index == 0
+                     else zero_from_primal(operands[index]) for index in live)
+
+    return bind(Statement("test_an_expert_permutation_holds_every_order", meaning=rows),
+                Realization(rows, pulled=pulled))
 
 
-def _permuted_rows(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
-    """The row in the source, or zero for padding and dropped slots."""
-    del inverse
-    if x.shape[0] == 0:
-        # A gather of even one row needs a nonempty source.
-        return jnp.zeros((*permutation.shape, *x.shape[1:]), x.dtype)
-    return x.at[permutation].get(mode="fill", fill_value=0, wrap_negative_indices=False)
-
-
-def _permuted_pulled(saved, operands, cotangent, live) -> tuple:
-    """`_permute`'s reverse: the cotangent's rows at the inverse, the indices' float0 zeros."""
-    del saved
-    return tuple(_permuted_rows(cotangent, operands[2], operands[1]) if index == 0
-                 else zero_from_primal(operands[index]) for index in live)
-
-
-_permuted = bind(Statement("test_an_expert_permutation_holds_every_order", meaning=_permuted_rows),
-                 Realization(_permuted_rows, pulled=_permuted_pulled))
+_permute = _permutation(padded=False)
+padded_rows = _permutation(padded=True)
 
 
 def expert_order(ids: jax.Array, bound: int, **sort) -> jax.Array:

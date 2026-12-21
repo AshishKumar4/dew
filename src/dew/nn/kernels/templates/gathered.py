@@ -94,6 +94,11 @@ def swizzled(block: tuple, dtype) -> int:
 
 
 @dataclasses.dataclass(frozen=True)
+class VectorRows(rings.Rows):
+    """A gathered step whose warp copies whole aligned vectors of each row."""
+
+
+@dataclasses.dataclass(frozen=True)
 class Committed(Ring):
     """A gathered ring tcgen05's load warps fill and its products give back (`mosaic_sm100.CommittedRing`'s
     release, their commit arriving at the slot's): each step's rows by TMA's four-row gathers (`Gathers`,
@@ -181,8 +186,10 @@ class Committed(Ring):
             # This step's entries where its await left them (`awaited`): the step's parity (`Ahead.parity`).
             operands += (self.entries, jnp.asarray(ahead.parity, jnp.int32))
             refs += (plgpu.RefType(), splat)
-        plgpu.inline_mgpu(arg_types=refs)(Gathers(bytes_, self.share, ahead is not None, rows.slots,
-                                                  topology=self.topology, bounded=bounded))(*operands)
+        copy = (WarpCopies(bytes_, self.share, rows.slots) if isinstance(rows, VectorRows) else
+                Gathers(bytes_, self.share, ahead is not None, rows.slots,
+                        topology=self.topology, bounded=bounded))
+        plgpu.inline_mgpu(arg_types=refs)(copy)(*operands)
         if ahead is not None:
             @pl.when(ahead.live)
             def _():
@@ -528,6 +535,59 @@ class RowCopies:
         `BlockCopies.copied`'s), `slot` written at its swizzle."""
         transforms = swizzling.swizzle_transforms(slot.dtype, self.swizzle)
         plgpu.inline_mgpu(arg_types=(READ, READ, plgpu.RefType(transforms)))(self)(source, rows, slot)
+
+
+@dataclasses.dataclass(frozen=True)
+class WarpCopies:
+    """Read contiguous pieces of the cotangent rows at their slot indices.
+
+    A load warp owns the same eight-row tiles as its prefetched entries. Each
+    lane tracks its copies on the slot barrier before the warp arrives once,
+    including a warp assigned no tiles. The step's boundary role zeros rows
+    outside the expert before the product reads them.
+    """
+    swizzle: int
+    share: tuple[int, int]
+    slots: int
+
+    def __call__(self, ctx, source, rows, slot, barrier, depth, remaining, *ahead):
+        del ctx
+        i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
+        index = mgpu_ir.IndexType.get()
+        byte = mgpu_ir.IntegerType.get_signless(8)
+        source_type = mgpu_ir.MemRefType(source.type)
+        (stride, _), _ = source_type.get_strides_and_offset()
+        itemsize = mgpu_utils.bitwidth(source_type.element_type) // 8
+        tiles, columns, height, span = mgpu_ir.MemRefType(slot.type).shape
+        row_bytes = columns * span * itemsize
+        staging = swizzling.TracedStaging(row_bytes, self.swizzle)
+        held = Held.read(ahead) if ahead else None
+        last = _last_entry(splat_value(remaining))
+        base = mgpu_llvm.addrspacecast(mgpu_llvm.PointerType.get(address_space=1),
+                                       mgpu_utils.memref_ptr(source))
+        dest = mgpu_utils.memref_ptr(slot)
+        lane = mgpu_arith.remui(mgpu_utils.thread_idx(), mgpu_utils.c(mgpu_utils.WARP_SIZE, i32))
+        start = mgpu_arith.muli(mgpu_arith.extui(i64, splat_value(depth)), mgpu_utils.c(row_bytes, i64))
+        for tile in warp_tiles(self.share, tiles):
+            for first in range(0, height * row_bytes, 16 * mgpu_utils.WARP_SIZE):
+                offset = mgpu_arith.addi(mgpu_arith.muli(lane, mgpu_utils.c(16, i32)),
+                                         mgpu_utils.c(first, i32))
+                row = mgpu_arith.addi(mgpu_utils.c(tile * height, i32),
+                                      mgpu_arith.divui(offset, mgpu_utils.c(row_bytes, i32)))
+                column = mgpu_arith.remui(offset, mgpu_utils.c(row_bytes, i32))
+                entry = (held.entry(row) if held is not None else
+                         mgpu_memref.load(rows, [mgpu_arith.index_cast(index, _bounded(row, last))]))
+                token = _run_of(entry, self.slots, i64)
+                base_row = mgpu_arith.muli(token, mgpu_utils.c(stride * itemsize, i64))
+                address = mgpu_arith.addi(start, mgpu_arith.addi(base_row, mgpu_arith.extui(i64, column)))
+                place = staging.address(staging.anchor(row, column))
+                mgpu_nvvm.cp_async_shared_global(mgpu_utils.getelementptr(dest, [place], byte),
+                                                 mgpu_utils.getelementptr(base, [address], byte), 16,
+                                                 mgpu_nvvm.LoadCacheModifierKind.CG)
+        tracked = barrier_of(barrier)
+        mgpu_nvvm.cp_async_mbarrier_arrive(tracked.get_ptr())
+        mgpu_utils.warp_barrier()
+        tracked.arrive(predicate=mgpu_utils.single_thread_predicate(mgpu_utils.ThreadSubset.WARP))
 
 
 @dataclasses.dataclass(frozen=True)

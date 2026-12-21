@@ -481,6 +481,18 @@ def test_the_fused_decode_step_computes_the_layers_token(computed, held):
     assert state.dtype == held
 
 
+def test_gated_decode_fuses_only_while_the_local_heads_fit_one_wave():
+    from dew.nn.linear import decode_kernel
+
+    with generation.assumed("sm103"):
+        state = jax.ShapeDtypeStruct((1, 16, 128, 128), jnp.bfloat16)
+        assert decode_kernel(state, groups=8, fuses=True) == "fused"
+        assert decode_kernel(state, groups=8, fuses=False) == "step"
+        assert decode_kernel(state.update(shape=(32, 16, 128, 128)), groups=8, fuses=True) == "step"
+        with generation.chosen(delta_decode="step"):
+            assert decode_kernel(state, groups=8, fuses=True) == "step"
+
+
 def _widths_draw(rows: int, heads: int, key_width: int, value_width: int):
     """`decode_operands` at `key_width` keys and `value_width` values a head, by seed."""
     def draw(seed):

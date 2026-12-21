@@ -34,6 +34,26 @@ def evaluated(function, operands, seed):
     return with_gradients(function)(*operands, seed)
 
 
+def test_the_contiguous_stream_read_differentiates_the_gates_in_their_input_layout():
+    from dew.nn.hyper_connections import _gated_read
+    from dew.nn.kernels import gated_read
+
+    ways, width = 4, 96
+    plain = functools.partial(_gated_read, ways)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return tuple(rng.standard_normal((2, 3, n)).astype(jnp.bfloat16)
+                     for n in (ways * width, ways * width, width))
+
+    def read(up, normed):
+        return gated_read.read(up, normed, ways, plain)
+
+    with generation.assumed("sm103", interpreted=True), generation.chosen(gated_read="pallas"):
+        assert_as_exact(jax.jit(with_gradients(read)), with_gradients(plain), draw,
+                        "a gated read in contiguous stream order", seeds=8)
+
+
 def fused_seam(epsilon: float, dtype, offset: bool, after_cast: bool, *, axes=None):
     """The fused pre-norm seam called itself (`norm_swiglu.stream_rms_norm`), interpreted on a CPU, with
     `stream_rms_normalized`'s XLA arithmetic its portable path: the program a GPU's selector runs."""

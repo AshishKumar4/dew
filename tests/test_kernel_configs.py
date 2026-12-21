@@ -1499,6 +1499,54 @@ def _block_scaled(format_: str, blocks: tuple[int, ...]):
     return run, (f32((128 * sum(blocks), 2048)), f32((len(blocks), 768, 2048)))
 
 
+def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
+    """A wider scale box reduces copy count but cannot issue ahead of the operand rings."""
+    from reference_error import assert_within_roundings
+
+    target = targets.TARGETS["sm103"]
+    fixed = 1e-6
+    clocks = dataclasses.replace(target.clocks, copy=(fixed, fixed / 65536))
+    slower = target.replace(clocked={**target.clocked, target.device_kind: clocks})
+    product, args = _block_scaled("nvfp4", (4,))
+    with generation.assumed("sm103"), tuning.seen() as seen:
+        jax.eval_shape(product, *args)
+        [(op, ba)] = [(c.op, c.arguments) for c in seen if isinstance(c.op, grouped_quantized.MosaicMxGmm)]
+        narrow = tiling.Tiles(128, 128, 256, 2, 1, family="tcgen05")
+        deeper = dataclasses.replace(narrow, stages=3)
+        spanned = dataclasses.replace(narrow, scale_span=4)
+        fourth = dataclasses.replace(narrow, stages=4)
+        for tile in (narrow, deeper, spanned, fourth):
+            assert op.takes(ba, tile, slower)
+        # FP4 stages two codes a byte. Every legal slot is visible to the planner.
+        family = op.launch_family(ba, fourth, slower)
+        plan = resources.plan([op.launch_of(ba, fourth, slower)], family, slower, programs=1)
+        assert plan is not None and plan[0].stages >= fourth.stages
+        steps = []
+        for tile in (narrow, deeper, spanned):
+            walk = op._priced(ba, tile, slower)
+            assert walk is not None
+            steps.append(walk.step_seconds)
+        # Saturate the producer. Four times the scale bytes on one in four
+        # steps keeps the same mean. Only the third operand slot doubles the lead.
+        assert steps[2] == steps[0] == 2 * steps[1]
+        assert op._walk_seconds(ba, deeper, slower) < op._walk_seconds(ba, spanned, slower)
+        # Place the ordinary transfer under the product while exposing the
+        # wider box. Its excess shows up only at the two box boundaries.
+        codes = (narrow.block_m + narrow.block_n) * narrow.block_k // 2
+        scales = codes // 8  # one scale per sixteen FP4 codes
+        floor = op._priced_step(ba, narrow, slower, placed=False)[1]
+        assert floor is not None
+        per_byte = floor / (codes + scales)
+        clocks = dataclasses.replace(target.clocks, copy=(0.0, per_byte))
+        crossing = target.replace(clocked={**target.clocked, target.device_kind: clocks})
+        ordinary = op._priced_step(ba, narrow, crossing)[1]
+        peaked = op._priced_step(ba, spanned, crossing)[1]
+        assert peaked is not None and ordinary is not None and peaked > ordinary
+        # Rate, box transfer and the two weighted contributions round independently.
+        expected = ordinary + scales * per_byte * (1 - 1 / spanned.scale_span)
+        assert_within_roundings(peaked, expected, roundings=4, dtype=np.float64)
+
+
 def _projection(name, call, operands, *launches, weights=None):
     """A replicated projection. When the experts must stay whole, check the shard they actually read."""
     from kernel_compile import Expected
@@ -2047,19 +2095,20 @@ def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_b
 
 
 def test_a_gathered_steps_price_counts_the_four_row_gathers_its_rings_swizzle_issues():
-    """A B200 stating a gather fact prices a tcgen05 step's gathered rows at the four-row gathers its ring
-    issues (row 17069), each a piece of a row at the slot's own swizzle (`gathered.swizzled`): a kernel
-    gradient's bf16 cotangent 96 columns wide, 192 bytes a row, in three 64-byte pieces; 128 wide in two of
-    128 bytes; 64 wide in one."""
+    """A BF16 cotangent 96 columns wide needs three 64-byte gathers per four rows.
+    At 64 and 128 columns the ring uses 128-byte gathers. The two layouts cross over
+    to warp copies at different bandwidths."""
     b200 = targets.TARGETS["sm100"]
     per = 1e-6  # an instruction's seconds past any step's products or shared bytes
-    clocks = dataclasses.replace(b200.clocks, gather=(0.0, per))
-    stated = b200.replace(clocked={**b200.clocked, b200.device_kind: clocks})
-    for block_n, pieces in ((96, 3), (128, 2), (64, 1)):
-        tile = tiling.Tiles(128, block_n, 64, 4, 8, family="tcgen05")
-        step = pricing.step_seconds(tile, stated, (2, 2), issued=jnp.bfloat16,
-                                    gathered_dtypes=((), (jnp.dtype(jnp.bfloat16),)), gathered_steps=True)
-        assert step == 64 / pricing.GATHER_ROWS * pieces * per, block_n
+    for bytes_per_gather in (128, 384, 1024):
+        copy = per / bytes_per_gather
+        clocks = dataclasses.replace(b200.clocks, gather=(0.0, per), copy=(0.0, copy))
+        stated = b200.replace(clocked={**b200.clocked, b200.device_kind: clocks})
+        for block_n, pieces in ((96, 3), (128, 2), (64, 1)):
+            tile = tiling.Tiles(128, block_n, 64, 4, 8, family="tcgen05")
+            step = pricing.step_seconds(tile, stated, (2, 2), issued=jnp.bfloat16,
+                                        gathered_dtypes=((), (jnp.dtype(jnp.bfloat16),)), gathered_steps=True)
+            assert step == min(64 / pricing.GATHER_ROWS * pieces * per, 64 * block_n * 2 * copy)
 
 
 @pytest.mark.parametrize("gradient", [False, True], ids=["product", "kernel gradient"])

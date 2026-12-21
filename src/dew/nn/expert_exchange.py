@@ -9,7 +9,7 @@ them."""
 import functools
 import math
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -26,6 +26,15 @@ from .programs import holes
 from .sharding import varying_like
 
 __all__ = ["exchange_share"]
+
+
+@runtime_checkable
+class MxFp8Only(Protocol):
+    """An `AcceptsMxFp8` (`dew.nn.moe`) callback that takes carried `formats.MxFp8` rows alone, no raw rows:
+    an inference callback no exchange differentiates, whose raw-row arm a forward wired exchange stages
+    none of (`_stage_active_arm`); every other takes both."""
+
+    mxfp8_only: ClassVar[bool]
 
 
 def exchange_share(slots: int, shards: int) -> int:
@@ -401,7 +410,7 @@ def _stage_active_arm(projected: Callable, plain_aval, wired_aval, leaves, wide,
     `MxFp8` arm its value runs, and beside it the raw-row arm a derivative reads wherever the projection
     takes raw rows (`takes_rows`), so a `jax.grad(jax.jit(...))` differentiating it later reads that arm's
     captures as operands of this trace (row 18922), and never for an inference callback taking `MxFp8` rows
-    alone (`dew.nn.moe.MxFp8Only`), which no exchange differentiates."""
+    alone (`MxFp8Only`), which no exchange differentiates."""
     if not wire_mxfp8 or differentiated:
         return _stage_projected(projected, plain_aval, leaves, wide, runs_aval), None
     staged_wired = _stage_projected(projected, wired_aval, leaves, wide, runs_aval)

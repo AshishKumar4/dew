@@ -130,13 +130,19 @@ def windows(block_start, group_start, group_end, tile: int, unit: int, last, xp=
     return tuple(xp.where(empty, 0, bound) for bound in (block_start, actual_start, actual_end))
 
 
+def row_slots(rows: int, tile: int, groups: int) -> int:
+    """A row can start at most one group's interval, even in a sparse decode.
+    The ordinary tile count also covers the unrouted tail."""
+    return -(-rows // tile) + min(rows, groups)
+
+
 def grouped_table(group_sizes: tables.Column, m: int, row_tile: int, first: tables.Column | None,
                   unit: int = TMA_ROWS, matrices: int | None = None) -> tables.Column:
-    """A grouped call's tile table (`TileGroup`'s columns, int32 `[cdiv(m, row_tile) + groups, 5]`) over its
+    """A grouped call's tile table (`TileGroup`'s columns, int32 `[row_slots(...), 5]`) over its
     `m` padded rows at `row_tile`-row tiles. A group's tiles start at its first row (rounded down to the
     `unit` rows its family's copies start at, `row_unit`), whole tiles after it, so that a group fitting
-    one tile reads its matrix once. When every routed row fits one tile, each group's slot is fixed:
-    its bounds come from a single running sum of the sizes (`_one_tile`). Otherwise the tiles are
+    one tile reads its matrix once. When every routed row fits one tile, the tighter
+    of the row and group counts sizes the schedule (`_one_tile`). Otherwise the tiles are
     packed in group order, the slots starting at a prefix sum of the tiles before them (`_packed`).
     The last group's interval covers any remaining rows to `m`: these tiles multiply nothing. Each group
     reads its own matrix from `first`, every group the one where they share the call's `matrices`
@@ -148,20 +154,29 @@ def grouped_table(group_sizes: tables.Column, m: int, row_tile: int, first: tabl
     matrix = xp.asarray(0 if first is None else first, np.int32)
     shared = matrices is not None and shares_matrix(matrices, sizes.shape[0], stacked=first is not None)
     last = 0 if shared else sizes.shape[0] - 1
-    if m <= row_tile and sizes.shape[0]:
+    if 0 < m <= row_tile and sizes.shape[0]:
         return _one_tile(sizes, m, matrix, last, xp)
-    return _packed(sizes, m, row_tile, pl.cdiv(m, row_tile) + sizes.shape[0], unit, matrix, last, xp)
+    return _packed(sizes, m, row_tile, row_slots(m, row_tile, sizes.shape[0]), unit, matrix, last, xp)
 
 
 def _one_tile(sizes: tables.Column, m: int, first: tables.Column, last: int, xp=jnp) -> tables.Column:
-    """One slot per group plus the tail. Empty group slots stay zero, but the final slot always
-    describes the tail, even if the groups cover all rows and its interval is empty. A slot's matrix its
-    group's past `first`, the `last`th at most."""
+    """One slot per group plus the tail. For fewer rows than groups, only
+    each nonempty group's first row owns a slot. Its matrix index remains
+    the group's index in the original bank."""
     through = np.cumsum(sizes, dtype=np.int32) if xp is np else lax.cumsum(jnp.asarray(sizes))
     starts = xp.concatenate((xp.zeros((1,), sizes.dtype), through))
     ends = xp.concatenate((through, xp.asarray([m], sizes.dtype)))
-    slots = xp.arange(sizes.shape[0] + 1, dtype=np.int32)
-    active = xp.concatenate((sizes > 0, xp.ones((1,), np.bool_)))
+    groups = sizes.shape[0]
+    if m < groups:
+        rows = xp.arange(m, dtype=np.int32)
+        owner = _owners(through, rows, xp)
+        slots = xp.concatenate((owner, xp.asarray([groups], np.int32)))
+        live = (owner < groups) & (starts[owner] == rows)
+        starts, ends = starts[slots], ends[slots]
+    else:
+        slots = xp.arange(groups + 1, dtype=np.int32)
+        live = sizes > 0
+    active = xp.concatenate((live, xp.ones((1,), np.bool_)))
     entries = TileGroup(slots, starts, starts, ends, first + xp.minimum(slots, last))
     return xp.where(active[:, None], tables.packed(entries, xp), 0)
 
@@ -276,6 +291,12 @@ def census(sizes, rows: int, tile: int, unit: int, matrices: int, share: int, fi
                   np.unique(matrix[routed]).size, int(read.sum()))
 
 
+def _owners(through, slot, xp):
+    """The first interval ending strictly after each slot. Skip empty groups."""
+    return (np.searchsorted(through, slot, side='right').astype(np.int32) if xp is np
+            else jnp.searchsorted(through, slot, side='right', method='scan_unrolled'))
+
+
 def _owned(through: tables.Column, before: tables.Column, groups: TileGroup, tile: int, tiles: int,
            xp=jnp) -> tables.Column:
     """`_packed`'s table: each slot's owning group by a search of the groups' last slots (`through`, its
@@ -287,8 +308,7 @@ def _owned(through: tables.Column, before: tables.Column, groups: TileGroup, til
     fifth of a millisecond each; on the host NumPy's, where it made a 40 GiB array of a batched product's
     32768 equal groups' tiles."""
     slot = xp.arange(tiles, dtype=np.int32)
-    owner = (np.searchsorted(through, slot, side='right') if xp is np
-             else jnp.searchsorted(through, slot, side='right', method='scan_unrolled'))
+    owner = _owners(through, slot, xp)
     held = xp.minimum(owner, through.shape[0] - 1)
     entries = TileGroup(group=groups.group[held],
                         block_start=groups.block_start[held] + (slot - before[held]) * tile,

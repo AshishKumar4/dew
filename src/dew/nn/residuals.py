@@ -143,23 +143,39 @@ OFFLOADED = _cache.OFFLOADED
 """Names a checkpoint rung explicitly offloads to pinned host memory."""
 
 
-def coalesced_context() -> bool:
-    """Whether `ATTENTION_KEPT` and `CONTEXT` share the active rung's retention tier (both saved on device
-    or both offloaded to host), so ungated template attention reuses `ATTENTION_KEPT` without duplicating
-    `CONTEXT`."""
+def _retained_together(left: Residual, right: Residual) -> bool:
+    """Both names retained in the same memory, on device or on host."""
     retained = RETAINED.value
-    if Residual.ATTENTION_KEPT not in retained or Residual.CONTEXT not in retained:
-        return False
     offloaded = OFFLOADED.value
-    return (Residual.ATTENTION_KEPT in offloaded) == (Residual.CONTEXT in offloaded)
+    return left in retained and right in retained and (left in offloaded) == (right in offloaded)
 
 
-def chain_names() -> tuple[str, ...]:
+def _one_destination(left: Residual, right: Residual) -> bool:
+    """Both names kept alike by the rung a block traces under (`recomputing`'s scope, `RECOMPUTED` set): both
+    retained in the same memory, on device or on host, or neither retained (a block of no remat saving
+    whatever its backward reads, or recomputing both). Outside any such scope a caller's own policy keeps
+    what it names (`jax.checkpoint`'s `save_only_these_names`), its destinations unknown: none shared."""
+    if RECOMPUTED.value is None:
+        return False
+    retained = RETAINED.value
+    return (left in retained) == (right in retained) and (
+        left not in retained or _retained_together(left, right))
+
+
+def coalesced_context() -> bool:
+    """Whether ungated attention can reuse its retained context."""
+    return _retained_together(Residual.ATTENTION_KEPT, Residual.CONTEXT)
+
+
+def chain_names(*, grouped: bool = False) -> tuple[str, ...]:
     """The names a gated MLP's recipe chain keeps its products under (`projections.recipe_chain`'s `names`):
     its gate's and up's, and its hidden activation's where the rung retains the gated product, which the
-    chain then keeps as a residual its backward reads (an MXFP8 chain's gated launch forms it)."""
+    chain then keeps as a residual its backward reads (an MXFP8 chain's gated launch forms it).
+    A grouped chain keeps one packed value where both names share a destination (`_one_destination`): a
+    policy separating the gate's and the up's alone splits it."""
     kept = (Residual.GATED_PRODUCT,) if Residual.GATED_PRODUCT in RETAINED.value else ()
-    return (Residual.GATE_PROJ, Residual.UP_PROJ, *kept)
+    gate, up = Residual.GATE_PROJ, Residual.UP_PROJ
+    return (gate, gate if grouped and _one_destination(gate, up) else up, *kept)
 
 
 def recurrence_output(x):

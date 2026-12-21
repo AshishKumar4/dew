@@ -101,7 +101,7 @@ from dew.nn.kv_cache import (
 from dew.nn.local_attention import local_attention
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.ngpt import NGPT, gain
-from dew.nn.norms import RMSNorm
+from dew.nn.norms import RMSNorm, RmsRead
 from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rounded_to, scaled
 from dew.nn.protocols import ProjectionGroup
 from dew.nn.qsa import (
@@ -936,7 +936,8 @@ class CausalSelfAttention(nn.Module):
                 and type(self)._output is CausalSelfAttention._output)
 
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL, train: bool = False, *, _squares: bool = False):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, train: bool = False, *,
+                 _squares: RmsRead | None = None):
         decode, kv_store, attention_metadata = call.decode, call.kv_store, call.metadata
         if self.qsa is not None and (unread := call.given(QSA_UNREAD)):
             # A QSA layer reads no pairwise mask or key runs (`QSA_UNREAD`), refused however it is built or
@@ -1001,7 +1002,7 @@ class CausalSelfAttention(nn.Module):
         if attention_metadata is not None and attention_metadata.rotary_positions is not None:
             rotary_positions = attention_metadata.rotary_positions
         own_value = value
-        project = functools.partial(self._output, squares=True) if _squares else self._output
+        project = functools.partial(self._output, squares=_squares) if _squares else self._output
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
@@ -2095,7 +2096,7 @@ class CausalSelfAttention(nn.Module):
         return tuple(name for name in sorted(self.reads - self.honours[route])
                      if getattr(metadata, name) is not None)
 
-    def _output(self, attention, gate, batch: int, length: int, own_value, progress, squares=False):
+    def _output(self, attention, gate, batch: int, length: int, own_value, progress, squares=None):
         """Apply optional DEX, XSA, output gating, nGPT norm, and output projection."""
         if self.ctx.dex is not None:
             # Lambda annealed over the run's updates, one row's apiece (`dew.nn.progress`), its learned value
@@ -2119,7 +2120,7 @@ class CausalSelfAttention(nn.Module):
         joined = attention.reshape(batch, length, self.ctx.num_heads * self.value_dim)
         if self.ctx.ngpt is not None:
             joined = l2norm(joined)
-        if squares and (out := squared_dense(self.o_proj, joined, Residual.O_PROJ)) is not None:
+        if squares and (out := squared_dense(self.o_proj, joined, Residual.O_PROJ, squares)) is not None:
             return out
         return checkpoint_name(self.o_proj(joined), Residual.O_PROJ)
 

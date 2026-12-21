@@ -252,9 +252,10 @@ def test_a_64_row_tcgen05_tile_an_extent_no_tile_divides_compiles_padded_where_i
         jax.eval_shape(lambda x, w: gemm.gemm(x, w, sizes, transpose_rhs=transpose_rhs,
                                               out_dtype=jnp.bfloat16), *shapes)
     [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    columns = (64, width) if width == 192 else (64,)
     _compile_tiles("sm100", launch.op, launch.arguments,
-                   [(f"{depth} deep, {width} wide at 64 x 64",
-                     tiling.Tiles(64, 64, 64, 2, 1, family="tcgen05.64"))])
+                   [(f"{depth} deep, {width} wide at 64 x {n}",
+                     tiling.Tiles(64, n, 64, 2, 1, family="tcgen05.64")) for n in columns])
 
 
 def _nvfp4_chain_up(*, declared: bool = True):
@@ -409,7 +410,7 @@ def _mx_kernel_gradient(held=None, *, dense: bool = False):
 def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_steps(generation_name, groups):
     """Row 16429: the 4B's up projection's MXFP8 kernel gradient (12,288 rows into 2560 by 9216) derives a
     tile whose scale rings hold the span of its walks' steps a slot its copies take least time at
-    (`MosaicMxTgmm._spanned`, `_span_seconds`), the launch legal at it: as a dense call, a whole divisor of
+    (`MosaicMxTgmm._spanned`, `_scale_traffic`), the launch legal at it: as a dense call, a whole divisor of
     the 96 128-row steps every tile walks; as 16 or 48 groups whose sizes it reads as it runs, each walk's
     slots its own (`mosaic.ScaleSpans.ragged`), more than one step, its copies at most
     `(96 + groups (span - 1)) // span` boxes (`SpanWalks.boxes`): 48 groups of two steps copy at most 72 at
@@ -1452,14 +1453,23 @@ def test_a_narrow_kernel_gradient_prices_the_half_swizzle_alongside_whole_swizzl
             return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
 
     shapes = tuple(jax.ShapeDtypeStruct((32768, width), jnp.bfloat16) for width in (8192, 320))
-    with generation.assumed("sm103"), tuning.seen() as seen:
-        target = generation.gpu_target()
-        jax.eval_shape(gradient, *shapes)
-        [(op, ba, tile)] = [(each.op, each.arguments, each.config) for each in seen
-                            if isinstance(each.op, grouped_matmul.MosaicTgmm)]
-        alternative = tiling.Tiles(128, 160, 64, 3, 1, family="tcgen05")
-        assert op.takes(ba, alternative, target)
-        assert op._walk_seconds(ba, tile, target) <= op._walk_seconds(ba, alternative, target)
+    for operands in (shapes, shapes[::-1]):
+        with generation.assumed("sm103"), tuning.seen() as seen:
+            target = generation.gpu_target()
+            jax.eval_shape(gradient, *operands)
+            [(op, ba, tile)] = [(each.op, each.arguments, each.config) for each in seen
+                                if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+            assert isinstance(tile, tiling.Tiles)
+            if operands[-1].shape[-1] == 320:
+                alternative = tiling.Tiles(128, 160, 64, 3, 1, family="tcgen05")
+                assert op.takes(ba, alternative, target)
+                assert op._walk_seconds(ba, tile, target) <= op._walk_seconds(ba, alternative, target)
+            walk = op._priced(ba, tile, target)
+            assert walk is not None and walk.holds(tile.splits)
+            for slices in range(1, walk.steps + 1):
+                if not walk.holds(slices):
+                    break
+                assert walk.seconds(tile.splits) <= walk.seconds(slices)
 
 
 def _biased_gated(acc, bias, up):

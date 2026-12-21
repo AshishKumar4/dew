@@ -421,10 +421,76 @@ def _padded_region(case: GroupedCase, *, checked=None):
     return region, temporary + library <= staged
 
 
+def _vector(case: GroupedCase) -> bool:
+    """An ordinary matrix or equal groups of rows (`batched_gemm`'s fold
+    of per-example matrices). A group may span several warp tiles. One row
+    reads its matrix with its depth contiguous where it lies so."""
+    from .templates.gemm import row_tiles
+
+    binding = case.call.bound.get(MosaicGmm.name)
+    if binding is None or not _drawn(case):
+        return False
+    args = binding[1].arguments
+    hooks, sizes = args['hooks'], args['sizes']
+    groups = args['kernel'].shape[0]
+    uniform = case.kind.dense or (row_tiles.static(sizes) and groups == case.groups
+                                   and bool((sizes * groups == case.extents[0]).all()))
+    return (uniform and not case.paired and not case.gathered and not case.scattered
+            and (not args['trans_rhs'] or case.extents[0] == 1)
+            and args.get('first') is None and not case.kind.promoted and not targets.tpu(case.call.target)
+            and hooks.epilogue is None and hooks.prologue is None and not hooks.out_dtypes
+            and args['tokens'].dtype == args['kernel'].dtype and args['tokens'].dtype in (
+                jnp.float16, jnp.bfloat16) and jnp.dtype(args['out_dtype']) in (
+                    jnp.float16, jnp.bfloat16, jnp.float32))
+
+
+def _drawn(case: GroupedCase) -> bool:
+    """A product of rows by a matrix, no derivative's: a forward, or a draw's (`_cache.EXPERT_WIRE`, where
+    no derivative is taken) reading its matrix transposed where it lies depth-contiguous, whose walk the
+    call's kind states as an input gradient's."""
+    return case.kind.made is Made.FORWARD or (
+        bool(_cache.EXPERT_WIRE.value) and case.kind.made is Made.INPUT_GRADIENT)
+
+
+def _decode_dot(case: GroupedCase) -> bool:
+    """A draw's rows that fit one warp's matrix tile: its local rows as the executed product holds them, a
+    prompt's or a verified block's past them keeping their own tiles and epilogues."""
+    from .templates.mosaic_sm80 import MmaIssuer
+
+    target = case.call.target
+    if (not _cache.EXPERT_WIRE.value or not case.kind.dense or not _drawn(case) or case.kind.fp8
+            or case.kind.promoted or not case.whole or case.product.refusal
+            or case.product.compute not in (jnp.float16, jnp.bfloat16) or case.extents[0] > MmaIssuer.rows):
+        return False
+    binding = case.call.bound.get(MosaicGmm.name)
+    if binding is None:
+        return False
+    op, ba = binding
+    if not isinstance(op, MosaicGmm) or op._scaled or op.chosen(ba) is not None:
+        return False
+    if ba.arguments['trans_rhs']:
+        return not case.required
+    if not target.tmem_columns:
+        return False
+    if ba.arguments.get("joined") is not None or ba.arguments.get("chained"):
+        return False
+    heights = (family.rows for family in op._families(ba, target) if family.gathers_four_rows)
+    return MmaIssuer.rows < min(heights, default=0)
+
+
 def _preferred_grouped(case: GroupedCase) -> str | None:
     """Compare the selected padded walk with the unpadded dot for dense projections and gradients.
     Receipts qualify the hardware and arithmetic. The current operands determine the cost. Raw
     hooks are traced only on automatic selection and only at their actual matrix shape."""
+    if _decode_dot(case):
+        # A matrix presented with its depth contiguous (`projections.presented`, its program's product
+        # naming that view) is reduced along that depth where it lies, its consumers' hooks in XLA's.
+        if case.call.bound[MosaicGmm.name][1].arguments['trans_rhs']:
+            return XLA.name
+        if case.paired:
+            return APART.name
+        if _vector(case):
+            return VECTOR.name
     checked = _side_free_dense(case)
     if checked is None:
         return None
@@ -489,6 +555,13 @@ MOSAIC = _launch_kernel(MosaicGmm.name, FP32_MEASURED)
 CUTLASS = _launch_kernel(CutlassGmm.name, DECLARED_ONLY)
 """CUTLASS's launches, on their declared cells alone (`DECLARED_ONLY`)."""
 XLA = selection.Kernel[GroupedCase]('xla', (), generic=True)
+VECTOR = selection.Kernel[GroupedCase]('vector', (
+    _Need('direction', _drawn,
+          "a vector's transpose and kernel gradient use the ordinary derivative products",
+          row=INHERENT, kind='handoff'),
+    *SUPPORTS,
+    _Need('vector', _vector, "a vector product needs plain 16-bit matrices and uniform rows", row=INHERENT),
+), generic=True)
 
 PRODUCTS_APART = selection.Kernel[GroupedCase](
     APART.name, (_Need('single', lambda case: case.paired, "the call is one product", row=INHERENT),),
@@ -549,7 +622,7 @@ call the template cannot run (its legality) takes the next route in `GROUPED`'s 
 this list."""
 
 GROUPED: selection.Op[GroupedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
-    MOSAIC, CUTLASS, PRODUCTS_APART, XLA), preferred=_preferred_grouped, declared=DECLARED)
+    MOSAIC, CUTLASS, PRODUCTS_APART, XLA, VECTOR), preferred=_preferred_grouped, declared=DECLARED)
 """The grouped selector, in a fixed order, the template first: Mosaic GPU's launch
 where it takes the call, the TPU's launch on a TPU, else XLA's program, but a
 declared cell runs its old route (`DECLARED`); CUTLASS's launches on their declared cells and by name
@@ -813,6 +886,14 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
         return finish
     if route.kernel == APART.name:
         return APART
+    if route.kernel == VECTOR.name:
+        from .templates.gemm import routed_vectors
+
+        args, options = case.stated
+        transposed = options['trans_rhs']
+        return functools.partial(routed_vectors.dense, args[0],
+                                 jnp.swapaxes(args[1], -1, -2) if transposed else args[1],
+                                 dtype=options['out_dtype'], contiguous=transposed)
     if route.kernel == 'xla':
         # A hook no tiled launch takes runs on the complete call, its original row tables kept (row 13734).
         untiled = MosaicGmm.name in case.call.bound and not case.tiled_hooks(MosaicGmm.name)
