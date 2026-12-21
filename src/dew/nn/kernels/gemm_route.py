@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import functools
+import itertools
 import math
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple
@@ -838,6 +839,30 @@ class TermPlan:
     tf32: bool = False
     direct: bool = False
 
+    @staticmethod
+    def operands(left, right):
+        """The BF16 operands a forward or gradient term reads, typed without allocating them."""
+        return tuple(jax.ShapeDtypeStruct(tuple(shape), jnp.bfloat16) for shape in (left, right))
+
+    @functools.cached_property
+    def pairs(self):
+        # An asymmetric product has fewer terms than a pair of FP32
+        # expansions. Its last cross term can still change a rounded product.
+        if min(self.counts) < bf16_part_count():
+            return sorted(itertools.product(*map(range, self.counts)), key=sum, reverse=True)
+        return terms(*self.counts)
+
+    def layout(self, lhs, rhs, transpose_rhs, gather):
+        """Result shape and, if repeating BF16 inputs saves traffic, the join axis."""
+        depth = 2 if transpose_rhs else 1
+        rows = lhs.shape[0] if gather is None else gather.shape[0]
+        width = rhs.shape[3 - depth]
+        m, n = self.counts
+        count = len(self.pairs)
+        copies = (count - (m if m > 1 else 0)) * lhs.size + (count - (n if n > 1 else 0)) * rhs.size
+        join = not self.direct and 2 * copies < 8 * (count - 1) * rows * width
+        return (rows, width), depth if join else None
+
     def forward(self, lhs, rhs, sizes, finish, arrays, axes, outputs, *, several, first, gather, scatter,
                 stages, dense, precision, transpose_rhs, interpret_on_cpu, visible_epilogue):
         def product(left, right, hook, sides, layout, dtypes, *, final, stages):
@@ -847,26 +872,19 @@ class TermPlan:
                          scatter=scatter if final else None, summed_as=_FP32,
                          visible_epilogue=final and visible_epilogue, stages=stages)
 
-        depth = 2 if transpose_rhs else 1
-        rows = lhs.shape[0] if gather is None else gather.shape[0]
+        _, join = self.layout(lhs, rhs, transpose_rhs, gather)
         return self.issue(product, lhs, rhs, finish, arrays, axes, outputs, stages=stages,
-                          depth_axis=None if self.direct else depth, outputs=rows * rhs.shape[3 - depth])
+                          depth_axis=join)
 
     def issue(self, product, lhs, rhs, epilogue, epilogue_arrays, epilogue_axes, dtypes, *, stages,
-              depth_axis=None, outputs=0, prior_axes=('rows', 'columns')):
+              depth_axis=None, prior_axes=('rows', 'columns')):
         """Issue smaller terms first, adding prior sums before applying the final consumer."""
         counts = self.counts
         left = _bf16_parts(lhs, counts[0])
         right = _bf16_parts(_tf32(rhs) if self.tf32 else rhs, counts[1])
-        pairs = terms(*counts)
-        # The product of two FP16 significands (TF32 included) fits in FP32.
-        if counts == (2, 2):
-            pairs.insert(0, (1, 1))
+        pairs = self.pairs
         producers = tuple(stage for stage in stages if stage == generation.Choice.GEMM_PROLOGUE)
-        # Joining trades replicated BF16 inputs for avoided reads and writes of FP32 partials.
-        split = [0 if count == 1 else count for count in counts]
-        repeated = 2 * ((len(pairs) - split[0]) * lhs.size + (len(pairs) - split[1]) * rhs.size)
-        if depth_axis is not None and repeated < 8 * (len(pairs) - 1) * outputs:
+        if depth_axis is not None:
             return product(jnp.concatenate([left[a] for a, _ in pairs], axis=1),
                            jnp.concatenate([right[b] for _, b in pairs], axis=depth_axis),
                            epilogue, epilogue_arrays, epilogue_axes, dtypes, final=True, stages=stages)
@@ -876,15 +894,17 @@ class TermPlan:
             summed = () if total is None else (total,)
             total = product(left[a], right[b], _added if summed else None, summed,
                             (prior_axes,) * len(summed), _FP32, final=False, stages=producers)
-        if total is None:
-            return product(left[i], right[j], epilogue, epilogue_arrays, epilogue_axes, dtypes,
-                           final=True, stages=stages)
-        # Adding the prior changes the consumer program (so no receipt applies),
-        # but not the shape of a quantized or reduced store.
-        whole = (_added if epilogue is None else
-                 StatedEpilogue(functools.partial(_summed_then, epilogue), (), stated_forms(epilogue)))
-        return product(left[i], right[j], whole, (total, *epilogue_arrays), (prior_axes, *epilogue_axes),
-                       dtypes, final=True, stages=stages)
+        hook = _with_prior(epilogue, epilogue_arrays, epilogue_axes, total, prior_axes)
+        return product(left[i], right[j], *hook, dtypes, final=True, stages=stages)
+
+
+def _with_prior(epilogue, arrays, axes, prior, prior_axes):
+    if prior is None:
+        return epilogue, arrays, axes
+    # A different consumer program, but the original output layout.
+    hook = (_added if epilogue is None else
+            StatedEpilogue(functools.partial(_summed_then, epilogue), (), stated_forms(epilogue)))
+    return hook, (prior, *arrays), (prior_axes, *axes)
 
 
 def _summed_then(epilogue, acc, prior, *sides):
@@ -923,17 +943,26 @@ def parts_route(own: Callable, counts: tuple[int, int] | None, whole: bool,
         if _parts_launched(*own(formed=True), whole=whole):
             return True, None
         partial = whole if parts_whole is None else parts_whole
-        if parts is not None and _parts_launched(*parts(), whole=partial):
-            return False, TermPlan(counts)
+        plan = TermPlan(counts)
+        if parts is not None and _parts_launched(*parts(plan=plan), whole=partial):
+            return False, plan
     return False, None
 
 
-def in_bf16(lhs, rhs, *args, **kwargs) -> tuple:
-    """`_gemm_call` of `lhs @ rhs`'s bf16 parts' launch (`parts_route`'s `parts`): each operand bf16, as
-    `TermPlan` splits it, an abstract one's type alone."""
-    parts = (jax.ShapeDtypeStruct(each.shape, jnp.bfloat16) if isinstance(each, jax.ShapeDtypeStruct)
-             else each.astype(jnp.bfloat16) for each in (lhs, rhs))
-    return _gemm_call(*parts, *args, **{**kwargs, 'summed_as': _FP32})
+def in_bf16(lhs, rhs, groups, before, sides, layout, finish, arrays, axes, dtypes, *, plan, **options):
+    """Bind the same final term that emission uses, without allocating inputs or partials."""
+    shape, join = plan.layout(lhs, rhs, options['transpose_rhs'], options['gather'])
+    left, right = list(lhs.shape), list(rhs.shape)
+    prior = None
+    if join is not None:
+        left[1] *= len(plan.pairs)
+        right[join] *= len(plan.pairs)
+    elif len(plan.pairs) > 1:
+        prior = jax.ShapeDtypeStruct(shape, jnp.float32)
+    hook = _with_prior(finish, arrays, axes, prior, ('rows', 'columns'))
+    options['summed_as'] = _FP32
+    return _gemm_call(*plan.operands(left, right), groups, before, sides, layout,
+                      *hook, dtypes, **options)
 
 
 def product_parts(lhs, rhs, precision, arrived=None) -> tuple[int, int] | None:

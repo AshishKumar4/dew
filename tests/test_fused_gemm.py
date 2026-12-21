@@ -230,10 +230,39 @@ def test_mixed_widening_preserves_both_operand_significands(precision):
     # A diagonal keeps both low parts observable without any reduction error.
     x = jnp.eye(128, dtype=jnp.float16) * jnp.float16(1 + 3 / 1024)
     raw = np.random.default_rng(19248).integers(-8192, 8193, (128, 128)).astype(np.float32) / 4096
+    # Each factor has a nonzero last part. Their product straddles a rounding boundary.
+    raw[0, :2] = (1 + 16555 / 2**23) * np.array([1, -1], np.float32)
     with generation.assumed("sm90", interpreted=True), generation.chosen(gemm_prologue="fused"):
         result = jax.jit(algebra.rewritten(project, kernels=True))(x, jnp.asarray(raw))
     matrix = tf32_operand(raw) if precision == "default" else raw
     np.testing.assert_array_equal(result, np.asarray(matrix, np.float32) * np.float32(x[0, 0]))
+
+
+@pytest.mark.parametrize("depth", [128, 4096])
+def test_the_final_term_is_priced_with_the_depth_and_sides_it_launches(depth):
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    dtype = jnp.dtype(jnp.float32)
+    lhs = jax.ShapeDtypeStruct((256, depth), dtype)
+    matrix = jax.ShapeDtypeStruct((1, depth, 256), dtype)
+    options = {"transpose_rhs": False, "precision": jax.lax.Precision.HIGHEST,
+               "interpret_on_cpu": False, "dense": True, "first": None, "gather": None}
+
+    def signature(args):
+        return tuple(a.shape for a in (args["tokens"], args["kernel"], *args["epilogue_operands"]))
+
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+        outputs = (dtype,), (dtype,)
+        found = gemm_route._launched(lhs, matrix, None, jnp.negative, (), outputs, (dtype,), options)
+        assert found is not None
+        _, (_, case) = found
+        _, bound = case.call.bound["mosaic"]
+        with tuning.seen() as seen:
+            jax.eval_shape(lambda x, w: gemm.gemm(x, w, out_dtype=dtype, precision=jax.lax.Precision.HIGHEST,
+                                                 epilogue=Hook(jnp.negative)),
+                           lhs, matrix.update(shape=matrix.shape[1:]))
+    emitted = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)]
+    assert signature(bound.arguments) == signature(emitted[-1])
 
 
 def test_a_narrow_store_rounds_after_the_promoted_matrix_terms():
