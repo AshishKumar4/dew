@@ -1017,7 +1017,7 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
                                rtol=1e-6, atol=1e-7)
 
     record = lora.installed_adapter(adapter.model)
-    assert from_record(to_record(record)) == record and record.trained
+    assert from_record(lora.AdapterRecord, to_record(record, lora.AdapterRecord)) == record and record.trained
     rebuilt = Adapter.recorded(record.apply(model), trained, record)
     np.testing.assert_array_equal(rebuilt.model.apply(trained, tokens[:, :-1]), adapted)
 
