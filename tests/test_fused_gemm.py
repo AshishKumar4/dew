@@ -492,10 +492,13 @@ def test_a_split_fp32_weight_gradient_finishes_in_the_last_product():
         result = jax.jit(algebra.rewritten(step, kernels=True))(x, dy)
     parts = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicTgmm)]
     assert len(parts) > 1
-    stores = [part for part in parts if part["hooks"].epilogue is not None]
-    store, = stores
-    previous, = store["epilogue_operands"]
-    assert previous.shape == (1, *result.shape)
+    # Every term after the first reads one prior matrix. Negation runs
+    # once after accumulation, as checked by the signed result below.
+    stores = [p for p in parts if p["hooks"].epilogue is not None]
+    assert len(stores) == len(parts) - 1
+    for store in stores:
+        previous, = store["epilogue_operands"]
+        assert previous.shape == (1, *result.shape) and previous.dtype == jnp.float32
     np.testing.assert_array_equal(result, step(x, dy))
 
 
@@ -529,7 +532,7 @@ def test_a_refused_gradient_store_does_not_issue_partial_products(gradient):
         kind = grouped_matmul.MosaicTgmm if gradient else grouped_matmul.MosaicGmm
         products = [c.arguments.arguments for c in separate if isinstance(c.op, kind)]
         assert len(products) == sum(isinstance(c.op, kind) for c in taken) > 1
-        assert products[-1]["epilogue_operands"]
+        assert sum(bool(p["epilogue_operands"]) for p in products) == len(products) - 1
         with generation.chosen(gemm_epilogue="fused"), pytest.raises(KernelRefused) as failure:
             evaluate(whole)
         assert failure.value.choice == generation.Choice.GEMM_EPILOGUE
