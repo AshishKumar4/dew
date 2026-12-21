@@ -522,15 +522,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _refined(self, ba, tile: tiling.Tiles | None, target) -> tiling.Tiles | None:
         """A derivation's `tile` as the launch takes it: its outputs staged as its epilogue reads them out
         (`_staged`), the tile taken so where it holds them (`candidate`'s `quantized.forms_refusal`: a
-        transposed output a dense call's) and its hooks' geometry (`dense_hook_geometry`), else None; a
-        block-scaled call's at its scale span (`_spanned`)."""
-        if tile is None:
-            return None
+        transposed output a dense call's) and its hooks' geometry (`dense_hook_geometry`), else None.
+        Block-scaled calls already compare and return their placed tiles."""
+        if tile is None or self.BLOCK_SCALED:
+            return tile
         if (staged := self._staged(ba, tile, target)) != tile:
             if not self._admits(ba, staged, target):
                 return None
             tile = staged
-        return self._spanned(ba, tile, target) if self.BLOCK_SCALED else tile
+        return tile
 
     def _read(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
         """The columns the launch's epilogue reads out at a time at `config` for its side tiles, None where it
@@ -591,9 +591,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 or self._balancing(ba, tile, target) is not None):
             return tile
 
+        # A wider span reduces copy work until the producer cannot hide
+        # the box boundary behind the operand steps already in flight.
+        _, useful = self._priced_step(ba, tile, target, placed=False)
+
         def price(at):
             scales = self._scale_traffic(ba, at, target, walks)
-            return scales.work, scales.seconds, -at.stages
+            return max(useful or 0.0, scales.seconds), scales.work, -at.stages
 
         best, least = tile, price(tile)
         for span in (span for span in self._scale_spans(ba, walks) if span > 1):
@@ -1010,25 +1014,30 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         def launched(tile: tiling.Tiles) -> resources.Launch:
             return tuning.once_a_call(self, ("launched", identity, target, tile),
                                       lambda: self.launch_of(ba, tile, target))
-        if walk is None and self._walks_alone(call):
-            walk = functools.partial(self._walk_seconds, call, target=target)
-        quoted = None if walk is None else (lambda tile: walk(formed(tile)))
+
+        @functools.cache
+        def completed(tile):
+            staged = formed(tile)
+            return self._spanned(call, staged, target) if self.BLOCK_SCALED else staged
+
+        @functools.cache
+        def elapsed(tile):
+            at = completed(tile)
+            return self._walk_seconds(call, at, target) if walk is None else walk(at)
+
+        quoted = elapsed if walk is not None or self._walks_alone(call) else None
         # A call one product a step (a grouped or block-scaled one's too, whose tiles no walk ranks) compares
         # its tile at one accumulator turn with its family's by its walk (`derivation._fewer_turns`).
         single = (call.arguments.get('paired') is None and not call.arguments.get('beside')
                   and not call.arguments.get('chained'))
-        @functools.cache
-        def elapsed(tile):
-            staged = formed(tile)
-            if self.BLOCK_SCALED:
-                staged = self._spanned(call, staged, target)
-            return self._walk_seconds(call, staged, target)
-
         turned = elapsed if single else None
 
         @functools.cache
         def step(tile):
             return self._priced_step(ba, tile, target, operands, placed=False)[1]
+
+        def placed_step(tile):
+            return self._priced_step(ba, completed(tile), target, operands)[1]
 
         def derive(tried: tuple) -> tiling.Tiles | None:
             return derivation.derived(tried, rows=rows, depth=depth, width=width,
@@ -1045,7 +1054,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       outputs=_stored_dtypes(ba),
                                       hooked=(hooks.column_local(ba.arguments['hooks'].epilogue)
                                               and not ba.arguments['hooks'].out_forms),
-                                      step=step, walk=quoted, narrower=self._stages_narrower(ba, tried[0]),
+                                      step=step, placed_step=placed_step if self.BLOCK_SCALED else None,
+                                      walk=quoted, narrower=self._stages_narrower(ba, tried[0]),
                                       turns_walk=turned, fits=fits, placed=placed)
 
         # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile, one
@@ -1072,7 +1082,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                     if ranked is None:
                         break
             if tiles:
-                return formed(tiles[0] if ranked is None else min(tiles, key=ranked))
+                return completed(tiles[0] if ranked is None else min(tiles, key=ranked))
         return None
 
     def _vector_units(self, ba, family: mosaic.Family) -> tuple[int, int, int]:

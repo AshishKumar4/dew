@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax.numpy as jnp
+from jax import dtypes
 
 from dew._rime import facts as unit_cost
 from dew.nn.kernels import generation, targets
@@ -469,13 +470,12 @@ UNSCALED = ScaleTraffic()
 
 def scale_traffic(tiles: "Tiles", family: mosaic.Family, dtype, target, walks) -> ScaleTraffic:
     """Each box writes the whole slot, including a ragged tail. Only live
-    steps move to tensor memory. Independent copies can overlap, but a
-    reused slot must load between its last consumer and the next first.
-    Unplaced tiles have no ring depth yet. Bound them by useful bytes."""
-    from dew.nn.kernels.templates.mosaic_sm100 import spanned_slots
-
+    steps move to tensor memory. The load warp visits the operand rings
+    before the scales at each step. At a box boundary it must transfer
+    the operands and both boxes within the operand ring's producer lead.
+    A wider box saves issues but does not extend that lead."""
     fixed, per_byte = target.copy_latency or (0.0, 0.0)
-    shared = copied = work = latency = 0.0
+    shared = copied = work = burst = 0.0
     for span, size in scale_streams(tiles, family, dtype):
         shared += size
         if walks is None:
@@ -485,10 +485,12 @@ def scale_traffic(tiles: "Tiles", family: mosaic.Family, dtype, target, walks) -
         if count:
             box = span * size
             copied += count * box / walks.total
-            elapsed = fixed + box * per_byte
-            work += count * elapsed
-            lead = (spanned_slots(tiles.stages, span) - 1) * span
-            latency = max(latency, elapsed / lead)
+            work += count * (fixed + box * per_byte)
+            burst += box
+    latency = 0.0
+    if burst:
+        operands = sum(step_staged_elements(tiles)) * dtypes.itemsize_bits(dtype) // 8
+        latency = (fixed + (operands + burst) * per_byte) / (tiles.stages - 1)
     return ScaleTraffic(shared + copied, max(latency, copied * per_byte), work)
 
 
