@@ -623,14 +623,14 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
     # Sparse `Observe(1000, ...)` with `DeviceStep` does not drain `read_taken` on non-due steps.
     import optax
 
-    from dew.data.pipeline import Dataset, DeviceStep
+    from dew.data import Memory
+    from dew.data.pipeline import DeviceStep, Pipeline
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective
     from dew.training import Observe, Trainer, trainer as trainer_mod
 
     class _NoopDeviceStep(DeviceStep):
-        def apply(self, batch, state, key):
-            del state, key
+        def __call__(self, batch):
             return batch
 
     lm_model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=2,
@@ -644,8 +644,8 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         return real_read_taken(*args, **kwargs)
 
     obs = Observe(1000, lambda st: int(st.step))
-    lm_ds = Dataset.from_iterable(
-        [{"text": np.ones((8,), np.int32)} for _ in range(12)]).batch(2).map(_NoopDeviceStep())
+    lm_ds = Pipeline(Memory(
+        [{"text": np.ones((8,), np.int32)} for _ in range(12)])).batch(2).map(_NoopDeviceStep())
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(trainer_mod, "read_taken", count_drains)
         lm_tr.fit(lm_ds, steps=3, log_every=100, observe=obs)
