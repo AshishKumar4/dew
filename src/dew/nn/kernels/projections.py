@@ -723,7 +723,7 @@ _blockwise_projection = bind(
 
 
 def _blockwise_gated_value(rows, rows_scales, w_ins, w_down, group_blocks, activation, out_dtype,
-                           interpret, kept):
+                           interpret, kept) -> "_ChainValue":
     """Join the experts' codes, then quantize the joined result's gated halves in one pass. A grouped
     accumulator cannot hold a whole block, its gate and both stores beside its group schedule."""
     from dew.nn.kernels import mx_quantize
@@ -744,10 +744,10 @@ def _blockwise_gated_value(rows, rows_scales, w_ins, w_down, group_blocks, activ
             weights, factors = blocks_quantized(down, k_major=True)
             matrix = as_mx(weights, factors.swapaxes(1, 2), SCALE_DEPTH, tiled=True)
             (out,) = plan(MxFp8(hidden, scale, tiled=True), matrix)
-            return out, (joined,), *saved
+            return _ChainValue(out, (joined,), tuple(saved))
     value = activation(*products).astype(out_dtype)
     out = _projection_value(value, down, group_blocks, out_dtype, interpret)
-    return out, (joined,), *((value,) if kept else ())
+    return _ChainValue(out, (joined,), (value,) if kept else ())
 
 
 def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret, *,
