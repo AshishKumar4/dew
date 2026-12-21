@@ -75,7 +75,7 @@ class SpannedRecord:
 
 @dataclasses.dataclass(frozen=True)
 class _SpanExchange:
-    """Single typed window exchange state for `spanned_run`: either capturing or replaying `SpannedRecord`s."""
+    """Single typed window exchange state for `spanned_run`: capturing or replaying `SpannedRecord`s."""
 
     mode: str
     records: list[SpannedRecord]
