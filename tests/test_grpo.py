@@ -400,7 +400,7 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
         Session,
         Status,
     )
-    from dew.training import Layout, Trainer
+    from dew.training import Layout, MeshSpec, Trainer
 
     class _NoForkCritic(nn.Module):
         @nn.compact
@@ -437,8 +437,9 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
             return out
 
     actor_unit = GRPOObjective(fork_actor, 11, sampling_temperature=1.0)
+    one_mesh = MeshSpec(data=1).build(jax.devices()[:1])
     unit_state, _, _ = Trainer(
-        actor_unit, optax.sgd(0.0), key=jax.random.key(0),
+        actor_unit, optax.sgd(0.0), mesh=one_mesh, key=jax.random.key(0),
         advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
     ).place()
     seen_shares: list[bool] = []

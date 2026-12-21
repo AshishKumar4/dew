@@ -13,7 +13,6 @@ import math
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 
 import jax
-import jax.numpy as jnp
 from flax import linen as nn
 from flax.linen import spmd
 from jax.core import ShapedArray
@@ -309,26 +308,11 @@ def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None
     width = max(0, hi - lo)
     shards = math.prod(placed.mesh.shape[a] for a in seq_axes)
     if width % shards == 0 and not placed.spec.unreduced:
-        with jax.sharding.use_abstract_mesh(placed.mesh.abstract_mesh):
-            if width == 0:
-                return jax.lax.broadcast_in_dim(
-                    jnp.zeros((), values.dtype),
-                    (values.shape[0], 0, *values.shape[2:]), (), out_sharding=placed)
-            start_idx = jax.lax.broadcast_in_dim(
-                jnp.int32(lo), (1,), (),
-                out_sharding=jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec()))
-            return jax.lax.gather(
-                values, start_idx,
-                jax.lax.GatherDimensionNumbers(
-                    offset_dims=tuple(range(values.ndim)),
-                    collapsed_slice_dims=(),
-                    start_index_map=(1,),
-                ),
-                slice_sizes=(values.shape[0], width, *values.shape[2:]),
-                unique_indices=True, indices_are_sorted=True,
-                mode=jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS,
-                out_sharding=placed,
-            )
+        if not placed.spec.reduced:
+            return values.at[:, lo:hi].get(out_sharding=placed)
+        plain = jax.sharding.NamedSharding(placed.mesh, placed.spec.update(reduced=frozenset()))
+        sliced = jax.sharding.reshard(values, plain).at[:, lo:hi].get(out_sharding=plain)
+        return jax.sharding.reshard(sliced, placed)
     sliced = whole_along(values, 1)[:, lo:hi]
     return jax.sharding.reshard(sliced, placed) if width % shards == 0 else sliced
 
