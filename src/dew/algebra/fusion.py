@@ -251,7 +251,14 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
         # A question, on a trial program the final regions are formed apart from: its launches certify
         # nothing (`_cache.trial`), the final splice tracing its own (`_spliced`).
         with _cache.trial():
-            selection = _taken(index, product, base).selected
+            search = _taken(index, product, base)
+            if search.denied is not None:
+                # Keep a refused edge visible across a bound launch. The
+                # same ownership check applies, and only the final live
+                # program commits the refusal.
+                written.append(frozenset(product.replayed))
+                continue
+            selection = search.selected
             if selection is None or opened.isdisjoint(selection[0].replayed):
                 continue
             if _writes(region := _written_product(index, *selection), _held_trace(region, base)):
@@ -925,8 +932,6 @@ def _chained_gradient(jaxpr: jcore.Jaxpr, region: Region, chain: Sequence[jcore.
     """`region`'s call where its stages are a kernel gradient's chain (`_gradient_chain`): one launch whose
     epilogue rounds each fp32 sum as the product does, then binds the chain over it, stored in the region's
     output dtype."""
-    from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue
-
     product = jaxpr.eqns[region.product]
     (made,), (out,) = product.outvars, region.outputs
     rounded = forms.aval(made).dtype
@@ -940,12 +945,8 @@ def _chained_gradient(jaxpr: jcore.Jaxpr, region: Region, chain: Sequence[jcore.
             return _replayed(jaxpr, region, fused_gemm)(*inputs)
         values = dict(zip(region.inputs, inputs, strict=True))
         operands = [atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in product.invars]
-        # Keep automatic receipt matching on the original chain. A named
-        # stage also requests a legal tiled launch, even on an XLA cell.
-        named = generation.kernel_named(generation.Choice.GEMM_EPILOGUE) == "fused"
-        hook = StatedEpilogue(epilogue, ()) if named else epilogue
         return (_product(region.form, operands, product.params["precision"], forms.aval(out).dtype,
-                         fused_gemm, direct=True, epilogue=hook),)
+                         fused_gemm, direct=True, epilogue=epilogue),)
 
     return call
 
@@ -1946,6 +1947,7 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None, st
         hook = narrowed_epilogue(read, sides, saved=True, returned=bool(kept))
         assumed = generation.assumption()
         made = gemm.gemm(lhs.reshape(-1, lhs.shape[-1]), streams, None, epilogue=hook,
+                         stages=(generation.Choice.GEMM_EPILOGUE,),
                          out_dtype=out, out_dtypes=(rounded, out), precision=product.params["precision"],
                          interpret_on_cpu=assumed is not None and assumed.interpreted)
         if stage is not None:
@@ -2241,6 +2243,7 @@ def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
     interpret_on_cpu = assumed is not None and assumed.interpreted
     if form.transpose_lhs:
         made = gemm.gemm_t(lhs, rhs, sizes[0] if form.grouped else None, out_dtype=out_dtype,
+                           stages=() if epilogue is None else (generation.Choice.GEMM_EPILOGUE,),
                            precision=precision, interpret_on_cpu=interpret_on_cpu, epilogue=epilogue)
         return made if form.grouped else made[0]
     if direct:

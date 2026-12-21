@@ -163,7 +163,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          layer: jax.Array | None = None, paired: jax.Array | None = None, beside: tuple = (),
          gather: jax.Array | Gather | None = None, scatter: jax.Array | combined.Combined | None = None,
          applied: jax.Array | None = None, applied_name: str | None = None, named: tuple = (),
-         selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None):
+         selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None,
+         stages: tuple[generation.Choice, ...] = ()):
     """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly
     or through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels:
@@ -230,7 +231,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         del gathered  # the rows' cotangent's statement alone (`_pulled`)
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         shared = {'several': several, 'paired': paired, 'first': first, 'scatter': scatter, **plain,
-                  'summed_as': summed_as, 'visible_epilogue': not plain['dense'] and epilogue is not None}
+                  'summed_as': summed_as, 'visible_epilogue': not plain['dense'] and epilogue is not None,
+                  'stages': stages}
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
                          epilogue_axes, dtypes, **shared)
@@ -805,7 +807,8 @@ def fp8_codes_product(lhs: jax.Array, rhs: jax.Array, **kw) -> jax.Array:
 
 def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, prologue: Hook = NO_HOOK,
            out_dtype, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
-           gather: tuple | None = None, epilogue: Callable | Hook | None = None) -> jax.Array:
+           gather: tuple | None = None, epilogue: Callable | Hook | None = None,
+           stages: tuple[generation.Choice, ...] = ()) -> jax.Array:
     """Each group's rows of `prologue(lhs)` transposed times its rows of `rhs`: `[groups, depth, width]`
     in `out_dtype`, an empty group's zero, summed as `gemm`'s `precision` asks; without `group_sizes`,
     every row one group, a dense product's (`[1, depth, width]`). A value, as `gemm`'s reverse mode
@@ -825,7 +828,7 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
     fn, sides = (epilogue.fn, epilogue.sides) if isinstance(epilogue, Hook) else (epilogue, ())
     return _gemm_t(lhs, rhs, group_sizes, prologue.fn, prologue_arrays, prologue_axes, out_dtype=out_dtype,
                    precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather, epilogue=fn,
-                   epilogue_sides=hook_sides.gradient_sides(sides))
+                   epilogue_sides=hook_sides.gradient_sides(sides), stages=stages)
 
 
 def _summed_dtype(epilogue: Callable | None, dtype, lhs, rhs, sides: tuple = (), axes_of: tuple = (),
@@ -863,7 +866,8 @@ def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tu
 
 def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, out_dtype,
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None,
-            epilogue: Callable | None = None, epilogue_sides: tuple = ((), ()), summed_as=None) -> jax.Array:
+            epilogue: Callable | None = None, epilogue_sides: tuple = ((), ()), summed_as=None,
+            stages: tuple[generation.Choice, ...] = ()) -> jax.Array:
     """`gemm_t` of side operands checked (`sides.split`), its groups the call's, each operand multiplied
     whole: in the wider of their dtypes (a wider cotangent never rounded to the rows'), stored through
     `epilogue` where given, beside its side operands and their axes (`epilogue_sides`,
@@ -882,7 +886,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     # the rows whole (`cells_mapped`).
     if (mapped := cells_mapped(functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
-            interpret_on_cpu=interpret_on_cpu), lhs, rhs, group_sizes,
+            interpret_on_cpu=interpret_on_cpu, stages=stages), lhs, rhs, group_sizes,
             (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides,
             out_dtype=out_dtype)) is not None:
         return mapped
@@ -932,7 +936,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                     return out + prior[0] if prior else out
                 summed = _in_parts(part, lhs, rhs, counts, None, (), (), (jnp.dtype(jnp.float32),))
                 return _stored_through(epilogue, summed, out_dtype, (epilogue_arrays, epilogue_axes))
-        launch = grouped_matmul.launched(*own, product=product, whole=whole)  # one product, never apart
+        launch = grouped_matmul.launched(*own, product=product, whole=whole, stages=stages)
         direct = not interpret and not targets.tpu(generation.gpu_target())
         if callable(launch) and not _UNBUILT.get():
             return launch()
@@ -947,7 +951,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                 return _gemm_t(formed, rhs, group_sizes, None, (), (), out_dtype=out_dtype,
                                precision=precision, interpret_on_cpu=interpret_on_cpu,
                                gather=(None, tables[1]), epilogue=epilogue,
-                               epilogue_sides=(epilogue_arrays, epilogue_axes), summed_as=summed)
+                               epilogue_sides=(epilogue_arrays, epilogue_axes), summed_as=summed,
+                               stages=stages)
             rows, columns = _gathered((lhs, rhs), tables)
             return kernel(rows, columns, group_sizes, prologue_arrays, (None, None), epilogue_arrays,
                           interpret=interpret)
@@ -961,7 +966,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         lambda lf, rf, s, pa, ep, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
                                                     out_dtype=out_dtype, precision=precision,
                                                     interpret_on_cpu=interpret_on_cpu, epilogue=epilogue,
-                                                    epilogue_sides=ep, summed_as=summed_as),
+                                                    epilogue_sides=ep, summed_as=summed_as, stages=stages),
         portable, dense=dense, prologue=(prologue, prologue_axes), epilogue_axes=epilogue_axes)
     # Its `custom_vmap` dispatch bound by its meaning, so reverse-mode higher orders differentiate `portable`
     # without linearizing `custom_vmap_p` (row 6104).
@@ -1785,7 +1790,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           precision: PrecisionLike, dense: bool = False, paired: jax.Array | None = None,
           first: jax.Array | None = None, gather: jax.Array | None = None, scatter: jax.Array | None = None,
           summed_as: tuple = (), joined: jax.Array | None = None, beside: tuple = (), chained: tuple = (),
-          selected: generation.Route | None = None, visible_epilogue: bool = False, rows_dtype=None):
+          selected: generation.Route | None = None, visible_epilogue: bool = False, rows_dtype=None,
+          stages: tuple[generation.Choice, ...] = ()):
     """`gemm`'s value, on grouped operands; `rows_dtype`, the dtype `lhs`'s values arrived in before their
     widening, its fp32 product's bf16 parts counted from it (`_parts_counted`); `summed_as`, the outputs of
     the product whose accumulator it recomputes (a reverse pass's, at fp32), whose sums it repeats
@@ -1832,7 +1838,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                 return _gemm(left, right, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
                              dtypes, several=False, transpose_rhs=transpose_rhs,
                              interpret_on_cpu=interpret_on_cpu, precision=precision, dense=dense, first=first,
-                             gather=gather, summed_as=summed_as or dtypes, visible_epilogue=visible)
+                             gather=gather, summed_as=summed_as or dtypes, visible_epilogue=visible,
+                             stages=stages)
             rows, depth_axis = lhs.shape[0] if gather is None else gather.shape[0], 2 if transpose_rhs else 1
             return _in_parts(part, lhs, rhs, apart, epilogue, epilogue_arrays, epilogue_axes, dtypes,
                              depth_axis=depth_axis, outputs=rows * rhs.shape[3 - depth_axis])
@@ -1841,7 +1848,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # or matrices side by side, no launch takes whole its products apart, each through the launches
         # that take it (`_apart`).
         launch = grouped_matmul.launched(*call, product=product, whole=whole, selected=selected,
-                                        visible_epilogue=visible_epilogue)
+                                        visible_epilogue=visible_epilogue, stages=stages)
         if launch is grouped_matmul.APART:
             rows, read = _apart_rows(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, gather,
                                      dtypes, epilogue is not None, whole=whole, transpose_rhs=transpose_rhs,
@@ -1859,7 +1866,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                          dtypes, several=several, transpose_rhs=transpose_rhs, precision=precision,
                          interpret_on_cpu=interpret_on_cpu, dense=dense, paired=paired, first=first,
                          scatter=scatter, summed_as=summed_as, joined=joined, beside=beside, chained=chained,
-                         selected=selected, visible_epilogue=visible_epilogue)
+                         selected=selected, visible_epilogue=visible_epilogue, stages=stages)
         if launch is None and (gather is not None or scatter is not None):
             # No launch reads the rows where they lie or writes them at their slots (mma.sync's bundle
             # gathers none, row 5213): the rows gathered first and the outputs put at their slots after, the
@@ -1890,7 +1897,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         lambda lf, ri, s, pa, ea, *, dense: _gemm(
             lf, ri, s, prologue, pa, prologue_axes, epilogue, ea, epilogue_axes, dtypes, several=several,
             transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-            dense=dense, summed_as=summed_as, selected=selected),
+            dense=dense, summed_as=summed_as, selected=selected, stages=stages, rows_dtype=rows_dtype),
         portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
         named=selected is not None)
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
