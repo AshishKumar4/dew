@@ -1205,14 +1205,18 @@ def leading_row(stacked, index: tuple[int, ...]):
     lead_axes = tuple(a for entry in lead_parts for a in mesh_axes(entry) if a in exp)
     if not lead_axes:
         return stacked.at[index].get(out_sharding=out_sharding)
+    def _lead_entry(entry):
+        kept = tuple(a for a in mesh_axes(entry) if a in exp)
+        return kept if kept else None
+
     lead_spec = jax.sharding.PartitionSpec(
-        *(tuple(a for a in mesh_axes(entry) if a in exp) or None for entry in lead_parts),
+        *(_lead_entry(entry) for entry in lead_parts),
         *(None,) * (stacked.ndim - len(index)),
     )
     normalized = tuple(pos % stacked.shape[d] for d, pos in enumerate(index))
 
     def take_one(local):
-        owns = jnp.bool_(True)
+        owns = jnp.ones((), dtype=bool)
         loc_idx: list[int | jax.Array] = []
         for d, pos in enumerate(normalized):
             dim_axes = tuple(a for a in mesh_axes(lead_parts[d]) if a in exp)

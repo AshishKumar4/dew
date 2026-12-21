@@ -881,6 +881,10 @@ def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
     sh_d = jax.device_put(jnp.asarray(docs_np), NamedSharding(mesh3, P("fsdp", None)))
     sh_ent = jax.device_put(jnp.asarray(ent_np), NamedSharding(mesh3, P("fsdp", None)))
 
+    def _arr_spec(arr):
+        assert isinstance(arr.sharding, NamedSharding)
+        return arr.sharding.spec
+
     with jax.set_mesh(mesh3):
         def _tag_reduced(arr):
             sp = jax.typeof(arr).sharding.spec
@@ -913,9 +917,9 @@ def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
         shifted_div = jax.jit(lambda t: slice_sequence(t, 1, 5))(tok_sh)
         indiv = jax.jit(lambda t: slice_sequence(t, 0, 3))(tok_sh)
         div_exe = jax.jit(lambda t: slice_sequence(t, 0, 4)).lower(tok_sh).compile()
-    assert div_sliced.tokens.sharding.spec == P("fsdp", "sequence")
-    assert shifted_div.sharding.spec == P("fsdp", "sequence")
-    assert indiv.sharding.spec == P("fsdp", None)
+    assert _arr_spec(div_sliced.tokens) == P("fsdp", "sequence")
+    assert _arr_spec(shifted_div) == P("fsdp", "sequence")
+    assert _arr_spec(indiv) == P("fsdp", None)
     assert not [i for i in hlo_instructions(div_exe).values() if i.op == "all-gather"]
     np.testing.assert_array_equal(np.asarray(div_sliced.tokens), np.arange(16).reshape(2, 8)[:, :4])
     np.testing.assert_array_equal(np.asarray(shifted_div), np.arange(16).reshape(2, 8)[:, 1:5])
@@ -931,7 +935,7 @@ def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
     with jax.set_mesh(stage_mesh):
         row0 = jax.jit(lambda b: leading_row(b, (0,)))(bank_sh)
         expected_spec = drop_leading(NamedSharding(stage_mesh, P("stage", "fsdp", None, None)), 1).spec
-        assert row0.sharding.spec == expected_spec
+        assert _arr_spec(row0) == expected_spec
         vmapped = jax.jit(
             jax.vmap(causal_conv1d, in_axes=(0, 0), out_axes=0, spmd_axis_name="stage")
         )(bank_sh, kern_sh)
@@ -995,8 +999,8 @@ def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rn
     assert isinstance(exp_sliced.sharding, NamedSharding)
     assert exp_sliced.sharding.spec == P(None, "sequence", None, reduced={"fsdp"})
     np.testing.assert_allclose(np.asarray(exp_sliced), x_np[:, :4], rtol=0, atol=0)
-    assert got_c.sharding.spec == P("fsdp", "sequence", None)
-    assert got_e.sharding.spec == P("fsdp", "sequence", None)
+    assert isinstance(got_c.sharding, NamedSharding) and got_c.sharding.spec == P("fsdp", "sequence", None)
+    assert isinstance(got_e.sharding, NamedSharding) and got_e.sharding.spec == P("fsdp", "sequence", None)
     assert not [i for i in hlo_instructions(red_exe).values() if i.op == "all-gather"]
     np.testing.assert_allclose(np.asarray(red_sliced), x_np[:, :4], rtol=0, atol=0)
     assert_rows_near(np.asarray(got_c, np.float64).reshape(-1, 4), ref_c.reshape(-1, 4),
@@ -1010,7 +1014,7 @@ def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rn
     with jax.set_mesh(stage_mesh):
         eager_r5 = leading_row(bank8_sh, (5,))
         lead_exe = jax.jit(lambda b: leading_row(b, (5,))).lower(bank8_sh).compile()
-    assert eager_r5.sharding.spec == P("fsdp", None)
+    assert isinstance(eager_r5.sharding, NamedSharding) and eager_r5.sharding.spec == P("fsdp", None)
     np.testing.assert_allclose(np.asarray(eager_r5), bank8[5], rtol=0, atol=0)
     lead_comms = [i for i in hlo_instructions(lead_exe).values()
                   if i.op in ("all-reduce", "all-gather", "collective-permute")]

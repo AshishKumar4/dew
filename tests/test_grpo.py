@@ -384,6 +384,8 @@ def _check_ppo_rescoring_and_kl_advantage_skip(sched_mod, sessions_mod) -> None:
 def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
     """Verify PPO critic `ForkedCalls` contract on live `share`, unified admission+pack share policy on phase
     switch, and unit-temperature synchronous rescoring when rollouts carry recorded top-p support."""
+    import dataclasses
+
     import optax
     from flax import linen as nn
 
@@ -391,13 +393,7 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
     from dew.nn.progress import Progress
     from dew.objectives.rl.ppo import PPOObjective
     from dew.objectives.rl.scheduler import RolloutScheduler, Synchronous, scored_rows
-    from dew.objectives.rl.sessions import (
-        FORK_PARENTS_KEY,
-        SUPPORT_KEY,
-        Call,
-        Session,
-        Status,
-    )
+    from dew.objectives.rl.sessions import FORK_PARENTS_KEY, SUPPORT_KEY, Call, Session, Status
     from dew.training import Layout, MeshSpec, Trainer
 
     class _NoForkCritic(nn.Module):
