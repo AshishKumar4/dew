@@ -160,6 +160,7 @@ from dew.data.pipeline import (
     Stage,
     TokenBudget,
     Windows,
+    WorkBalance,
     Workers,
     children,
     examples_bound,
@@ -1416,19 +1417,16 @@ def _phase_loader(source: Phases, index: int, phase: _Staged, packed: tuple[Coor
 
 
 def _consumed_by(phase: _Staged, pipeline: Pipeline, records: int, key: _OrderKeys,
-                 after: Mapping[str, _Trained], *, stepping: DataPartition) -> dict[str, _Trained]:
-    """What `phase` (staged from `pipeline`) trained of each corpus in its `records` records onto what the
-    phases before it trained (`after`, which stays as it is), by its key (`key`, `_order_keys`): where its
-    order moves rows past where a corpus is placed (`_reorders`), the places its order's twin of draws
-    (`_drawn_order`, dealt as `stepping`'s readers dealt it) holds, each corpus by its place among
-    the phase's mixes (`_placed`); else the counts the lowering's mix draws its members by in that many
-    records, each read on from where the phases before left it."""
+                 after: Mapping[str, _Trained], *, stepping: DataPartition,
+                 balance_dealing: str = WorkBalance.DEALING) -> dict[str, _Trained]:
+    """What `phase` trained of each corpus in `records` onto `after`: via `_drawn_order` (dealt under
+    `balance_dealing`) where its order reorders rows past corpus placement, else mix draw counts."""
     consumed: dict[str, _Trained] = dict(after)
     if not _reorders(phase.train):
         _delivered(phase.train, pipeline, records, after, consumed, key)
         return consumed
     written = dict(_placed(pipeline))
-    order = _drawn_order(phase.build, phase.train, stepping)
+    order = _drawn_order(phase.build, phase.train, stepping, balance_dealing=balance_dealing)
     places: dict[tuple[int, ...], list[int]] = {}
     for index in range(records):
         match order(index):
@@ -1446,18 +1444,12 @@ def _consumed_by(phase: _Staged, pipeline: Pipeline, records: int, key: _OrderKe
     return consumed
 
 
-def _drawn_order(build: _Build, pipeline: Pipeline, stepping: DataPartition
+def _drawn_order(build: _Build, pipeline: Pipeline, stepping: DataPartition, *,
+                 balance_dealing: str = WorkBalance.DEALING
                  ) -> Callable[[int], tuple[tuple[int, ...], int] | None]:
-    """The twin of draws of the global order a training read of `pipeline` by `build` counts its records in
-    (`_Build.batch_order`), by index: the corpus (its place among the phase's mixes, `_Build.corpus`) and
-    the place its `index`th record was drawn at, where the corpus's chain first repeats (`place_of`);
-    batched and through the stages after its batch that hold a place in it as its batches are
-    (`_Build.placed`), each record its batch's; a balanced batch's rows dealt as `stepping`'s readers
-    deal them (`dew.data.balance.dealt_rows`, row 17633), a repeat filling a short batch out None, which
-    trains no place
-    (`dew.data.balance.Filled`). The twin is no run's training read, so automatic loading reads it in the
-    process (`Loading.unsized`), as a phase's build is handed it before a read sizes its workers."""
-    build = dataclasses.replace(build, loading=build.loading.unsized())
+    """Twin of draws of `pipeline`'s global order by index: `(corpus, place)` or None for filled repeats,
+    dealt under `balance_dealing` (`dealt_rows`, rows 17633, 19267) using `Loading.unsized`."""
+    build = dataclasses.replace(build, loading=build.loading.unsized(), balance_dealing=balance_dealing)
     places = _drawn_records(build, pipeline)
     if build.lowering.rooted:
         places = _repeated(places, None, _name(pipeline), build.loading)
@@ -1479,7 +1471,8 @@ def _drawn_order(build: _Build, pipeline: Pipeline, stepping: DataPartition
         places, after = delivered(build, places, pipeline, stepped, stage.size, counted=False,
                                   repeats="untrained")
         rows, _ = delivered(build, rows, pipeline, stepped, stage.size, counted=False)
-        places = dealt_rows(places, rows, stage.balance, field, stepping, stage.size)
+        places = dealt_rows(places, rows, stage.balance, field, stepping, stage.size,
+                            dealing_rule=balance_dealing)
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), after,
                            counted=False)
 
@@ -1613,17 +1606,18 @@ def _compile_phases(
     reading.counted(built[0][0])
 
     @functools.cache
-    def opened(index: int, ends: tuple[int, ...], stepping: DataPartition, shifts: tuple[int, ...]) -> Loader:
+    def opened(index: int, ends: tuple[int, ...], stepping: DataPartition, shifts: tuple[int, ...],
+               dealings: tuple[str, ...]) -> Loader:
         """Phase `index` as it reads where the phases before it end and opened (`resolved`)."""
-        phase = resolved(index, ends, stepping, shifts)
+        phase = resolved(index, ends, stepping, shifts, dealings)
         return reading.counted(built[index][0] if phase is staged[index][0] else loader_of(index, phase))
 
     @functools.cache
-    def resolved(index: int, ends: tuple[int, ...], stepping: DataPartition, shifts: tuple[int, ...]
-                 ) -> _Staged:
+    def resolved(index: int, ends: tuple[int, ...], stepping: DataPartition, shifts: tuple[int, ...],
+                 dealings: tuple[str, ...]) -> _Staged:
         if not index or not _shares_corpus(source.pipelines, index, ordered):
             return staged[index][0]
-        consumed = trained_before(index, ends, stepping, shifts)
+        consumed = trained_before(index, ends, stepping, shifts, dealings)
         empty = _Trained()
         if all(consumed.get(ordered(chain), empty) == empty for chain in _corpora(source.pipelines[index])):
             return staged[index][0]
@@ -1631,15 +1625,17 @@ def _compile_phases(
 
     @functools.lru_cache(maxsize=2)
     def trained_before(index: int, ends: tuple[int, ...], stepping: DataPartition,
-                       shifts: tuple[int, ...]) -> Mapping[str, _Trained]:
-        """What the phases before `index`, ending at `ends`, trained: each its order's records from where a
-        restart opened it (`shifts`), dealt as `stepping`'s readers deal them; the last onto the rest's."""
+                       shifts: tuple[int, ...], dealings: tuple[str, ...]) -> Mapping[str, _Trained]:
+        """Trained places of phases before `index` ending at `ends`, shifted by `shifts`, under `dealings`."""
         last, before = index - 1, ends[:index - 1]
         begun = (before[-1] if before else 0) + (shifts[last] if 0 <= last < len(shifts) else 0)
+        dealing = dealings[last] if 0 <= last < len(dealings) else WorkBalance.DEALING
         return {} if not index else _consumed_by(
-            resolved(last, before, stepping, shifts[:last]), source.pipelines[last], ends[last] - begun,
-            ordered, trained_before(last, before, stepping, shifts[:last]),
-            stepping=dataclasses.replace(stepping, ramp=stages_from(stepping.ramp, begun)))
+            resolved(last, before, stepping, shifts[:last], dealings[:last]), source.pipelines[last],
+            ends[last] - begun, ordered,
+            trained_before(last, before, stepping, shifts[:last], dealings[:last]),
+            stepping=dataclasses.replace(stepping, ramp=stages_from(stepping.ramp, begun)),
+            balance_dealing=dealing)
 
     batches = tuple(phase.build.batch for phase, _ in staged)
     stages = () if tokens or per_share else phase_stages(
@@ -1667,24 +1663,25 @@ def _compile_phases(
 
 
 def _phased(partition: DataPartition,
-            opened: Callable[[int, tuple[int, ...], DataPartition, tuple[int, ...]], Loader],
+            opened: Callable[[int, tuple[int, ...], DataPartition, tuple[int, ...], tuple[str, ...]], Loader],
             built: Sequence[int | None], *, batches: tuple[int, ...], staging: PhaseStaging | None,
             ends: Sequence[int | None], tokens: bool, stop_seconds: float) -> PhasedStream:
     """Phases read in one global order (`PhasedStream`), each phase `opened` where the phases before it end
     (its end in records each of `built`'s, `ends` the steps or committed tokens each ends at): its order
     stepping by a batch ramp's stages from where the run opens it (`PhasedStream._dealt`), the phases before
-    it each by the run's from its own start, dealt over its readers as the run's (`DataPartition.dealt`)."""
+    it each by the run's from its own start, dealt over its readers as the run's (`DataPartition.dealt`)
+    under each phase's admitted balance dealing rule."""
     def global_reader(index: int, before: tuple[int, ...], ramp: tuple[RampStage, ...],
-                      shifts: tuple[int, ...]) -> GlobalReader:
-        return _global_reader(opened(index, before, partition.dealt, shifts),
+                      shifts: tuple[int, ...], dealings: tuple[str, ...]) -> GlobalReader:
+        return _global_reader(opened(index, before, partition.dealt, shifts, dealings),
                               dataclasses.replace(partition, ramp=ramp))
 
     phases = [(functools.partial(global_reader, index), end) for index, end in enumerate(built)]
     return PhasedStream(phases, stop_seconds, batches=batches, staging=staging,
                         tokens=ends if tokens else None, steps=None if tokens else ends,
                         ramp=partition.ramp or None,
-                        order_records=lambda before, shifts: opened(len(phases) - 1, before,
-                                                                    partition.dealt, shifts).order_records)
+                        order_records=lambda before, shifts, dealings: opened(
+                            len(phases) - 1, before, partition.dealt, shifts, dealings).order_records)
 
 
 class _Reads(dict[int, _Statistics]):
@@ -1717,12 +1714,13 @@ def _phases_loader(built: Sequence[Loader], training: Reader, reading: Mapping[i
                                widths=merge_facts(loaded.widths for loaded in built))
 
 
-def _read_stated(loader: Loader, partition: DataPartition) -> tuple[str, Ends]:
+def _read_stated(loader: Loader, partition: DataPartition, balance_dealing: str = WorkBalance.DEALING
+                 ) -> tuple[str, Ends]:
     """What `loader`'s training read of `partition` states before it opens (`Loader.stated`), which every
     loader a phase compiles to states (`_compiled`)."""
     if loader.stated is None:
         raise TypeError("a phase's loader states its training read; this one was not compiled for a phase")
-    return loader.stated(partition)
+    return loader.stated(partition, balance_dealing)
 
 def _global_reader(loader: Loader, partition: DataPartition) -> GlobalReader:
     """`loader`'s training read of `partition`, a phase's among phases read in one global order, which states
@@ -1936,15 +1934,13 @@ def _training_plan(
 
 
 def _training_stated(
-    partition: DataPartition, *, pipeline: Pipeline, build: _Build, plan: Plan, host: tuple[HostStep, ...]
+    partition: DataPartition, balance_dealing: str = WorkBalance.DEALING, *,
+    pipeline: Pipeline, build: _Build, plan: Plan, host: tuple[HostStep, ...]
 ) -> tuple[str, Ends]:
-    """What a training read of `partition` states before its reader is made (`Loader.stated`): its plan's
-    identity (`_training_plan`), and where it ends, as its reader would say: never where its order repeats
-    without end, else together read in one global order (`GlobalStream`), apart where each share cuts its
-    own (`dew.data.readers._PerShare`)."""
+    """Plan identity under `balance_dealing` and `Ends` for a training read of `partition`."""
     named = _training_plan(partition, pipeline=pipeline, build=build, plan=plan, host=host)
     ends: Ends = "never" if build.lowering.endless else "together" if build.global_order else "apart"
-    return named.identity(), ends
+    return named.with_balance_dealing(balance_dealing).identity(), ends
 
 
 @dataclasses.dataclass(frozen=True, eq=False)

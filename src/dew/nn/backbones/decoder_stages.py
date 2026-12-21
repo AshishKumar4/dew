@@ -51,16 +51,52 @@ def scanned() -> bool:
     """Ordinary stacks default to separate calls. A scan saves compilation work but can copy
     residuals into the pass stack and back on GPUs that cannot fuse the slice. A looped decoder's parts
     scan their like layers unless the run names separate calls: each part, and each pass of its block again,
-    would trace, lower and compile every layer (rows 16223, 16551). Within a gathered loop's region
-    (`sharding.explicit_over`, its mesh's axes Explicit) its passes keep separate calls: a layer's leaves the
-    region reads where they lie are typed on the mesh outside it, whose rows no stack of the region's
-    joins."""
+    would trace, lower and compile every layer (rows 16223, 16551). On an Explicit mesh (such as a gathered
+    loop's region, `loop_gathering._placed_passes`), stackability is derived from actual per-layer leaf
+    placements (`_explicit_stackable`, row 17118)."""
     from dew.nn.kernels.generation import Choice, kernel_named
 
     named = kernel_named(Choice.LAYER_SCAN)
     if named is not None:
         return named == "scanned"
-    return LOOPED.get() and not jax.sharding.get_abstract_mesh().explicit_axes
+    return LOOPED.get()
+
+
+def _explicit_stackable(decoder: CausalTransformer, view: StackView) -> bool:
+    """Whether every multi-layer run in `view` has uniform Explicit-mesh leaf shardings across stacked
+    iterations, so `StackView.stack` can stack them without cross-mesh mismatch (row 17118)."""
+    mesh = jax.sharding.get_abstract_mesh()
+    if not mesh.explicit_axes:
+        return True
+    periods = view.periods or (1,) * len(view.groups)
+    skip = {*view.banked, *view.staged, 'cache'}
+    for (first, count), period in zip(view.groups, periods, strict=True):
+        if count <= period:
+            continue
+        for collection, tree in decoder.variables.items():
+            if collection in skip or not isinstance(tree, Mapping):
+                continue
+            for offset in range(period):
+                expected = None
+                for layer in range(first + offset, first + count, period):
+                    entry = tree.get(f'layers_{layer}')
+                    if entry is None:
+                        continue
+                    leaves = [leaf for leaf in jax.tree.leaves(entry) if isinstance(leaf, jax.Array)]
+                    shardings = tuple(jax.typeof(leaf).sharding for leaf in leaves)
+                    if any(sharding.mesh != mesh for sharding in shardings):
+                        return False
+                    if expected is None:
+                        expected = shardings
+                    elif shardings != expected:
+                        return False
+    return True
+
+
+def span_stackable(decoder: CausalTransformer, span: tuple[int, int], period: int) -> bool:
+    """Whether `span` with sub-block `period` can stack cleanly under the active Explicit mesh."""
+    first, end = span
+    return _explicit_stackable(decoder, StackView(((first, end - first),), periods=(period,)))
 
 
 def _frozen_staged(decoder: CausalTransformer, view: StackView) -> tuple[str, ...]:
@@ -89,13 +125,14 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
                end: int, span: tuple[int, int] | None, decode: bool, *,
                reading: bool = False, period: int | None = None) -> tuple[StackView, StageSplit] | None:
     """Select a resident, banked or periodic run, or leave the span unrolled. A residual-read pass's span of
-    alike sub-blocks (`SpanReads`) is one run of their `period`, a sub-block an iteration."""
+    alike sub-blocks (`SpanReads`) is one run of their `period`, a sub-block an iteration: its pass made its
+    bank for one only where it stacks (`span_stackable`, `looping._spans`)."""
     whole = StageSplit(0, decoder.num_layers, 0)
     if period is not None:
         return StackView(((first, end - first),), periods=(period,)), whole
     if reading:
         view = StackView.planned(decoder.scan_keys, ((first, end),), periodic=True)
-        return (view, whole) if view.repeats else None
+        return (view, whole) if view.repeats and _explicit_stackable(decoder, view) else None
     if staged:
         view = resident_view(decoder)
         if span is not None:
@@ -114,8 +151,8 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
         view = dataclasses.replace(view, banked=banked)
     formed = _formed(decoder, view, decode)
     # Arbitrary captures can return non-arrays. A formed bank still has to be read as stored.
-    if not view.repeats or (not formed and 'streaming' not in decoder.variables
-                            and captures_any_method(decoder)):
+    if not view.repeats or not _explicit_stackable(decoder, view) or (
+            not formed and 'streaming' not in decoder.variables and captures_any_method(decoder)):
         return None
     if formed != banked:
         view = dataclasses.replace(view, banked=formed)

@@ -276,6 +276,9 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
     if (backend() == 'gpu' and xla_flag('xla_gpu_dot_merger_threshold_mb') is None
             and not gpu_target(generation).dot_merger and not (frozen and small)):
         options['xla_gpu_dot_merger_threshold_mb'] = 0
+    if (backend() == 'gpu' and _uses_host_offload(objective)
+            and xla_flag('xla_gpu_enable_pipelined_host_offloading') is None):
+        options['xla_gpu_enable_pipelined_host_offloading'] = True
     modules = [entry.module for entry in objective.program_key()]
     if (not gpu_target(generation).triton_gemm_fusions
             and xla_flag('xla_gpu_enable_triton_gemm') is None
@@ -1481,6 +1484,20 @@ def remat_offloaded[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> b
     moved."""
     return moved(objective, lambda module: module.recompute_offloaded()
                  if isinstance(module, OffloadsResiduals) else None)
+
+
+def _uses_host_offload[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool:
+    """Whether any trained module of `objective` actively configures host-memory residual offloading."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+
+    rec = recompute_record(objective)
+    entries = rec if isinstance(rec, list) else [rec]
+    for entry in entries:
+        if isinstance(entry, Mapping) and entry.get("offload"):
+            return True
+        if isinstance(entry, str) and (policy := REMAT_POLICIES.get(entry)) is not None and policy.offload:
+            return True
+    return False
 
 
 def offloads[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool:

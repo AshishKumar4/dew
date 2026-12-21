@@ -210,7 +210,7 @@ def slurm_tasks_here() -> int | None:
     node, from the per-node counts Slurm writes as `4` or `2(x3),1`; None
     where Slurm wrote none."""
     counts = os.environ.get("SLURM_STEP_TASKS_PER_NODE") or os.environ.get("SLURM_TASKS_PER_NODE")
-    if counts is None:
+    if not counts:
         return None
     return _per_node(counts)[int(os.environ.get("SLURM_NODEID", "0"))]
 

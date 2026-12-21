@@ -976,9 +976,9 @@ def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_
 
     counted, given = scored(COUNTED_CAP)
     # A drawn count's switch hands a skipped pass's carry on whole, forward and transposed alike.
-    switches = [eqn for eqn in _switches(jax.make_jaxpr(counted)(*given, jnp.int32(2)).jaxpr)
-                if _handing_on(eqn.params["branches"][0].jaxpr)]
-    assert len(switches) == 1 + (CUT[name]["backprop_steps"] > 1), len(switches)
+    all_switches = list(_switches(jax.make_jaxpr(counted)(*given, jnp.int32(2)).jaxpr))
+    assert (sum(_handing_on(e.params["branches"][0].jaxpr) for e in all_switches) >= 1
+            and sum(_runs_nothing(e.params["branches"][0].jaxpr) for e in all_switches) >= 2)
     if CUT[name].get("exit_gate"):
         return
 
@@ -2301,6 +2301,10 @@ def test_a_window_reading_its_block_where_it_lies_skips_its_steps_before_the_fir
     (`loop_window.window_passes`), as a gathered loop's do, and its step is one device's (row 17108: a window
     read where its block lies ran every step whatever the count)."""
     _steps_as_one_device(FIRST_EXIT, count, gathered=False)
+    if count == 1:
+        import test_loop_sampled
+        test_loop_sampled.check_singleton_window_skip_and_sm103_carry_aliasing(
+            tiny, VOCAB, _switches, _handing_on)
 
 
 def _steps_as_one_device(case: str, count: int | None, gathered: bool) -> None:

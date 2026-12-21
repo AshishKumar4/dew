@@ -46,7 +46,7 @@ from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import residual_rmsnorm
-from .pass_rules import CrossPassMemory, MemoryBank, TimeReads, halving_time, knot_weights
+from .pass_rules import CrossPassMemory, MemoryBank, TimeReads, bank_point, halving_time, knot_weights
 from .precision import at_least_fp32, computed_dot
 from .sharding import declared
 
@@ -272,9 +272,11 @@ def message_pass(module, x, bank, span: tuple[int, int], stack: Callable
     read, lanes = bank, None
     if isinstance(bank, MemoryBank):
         # The update the pass before wrote, at this pass's clock: none is computed that no pass reads.
+        assert bank.pending is not None
         lanes = module.loop_memory.update(bank.lanes, bank.pending[0], at)
         held = module.loop_memory.read(lanes, at)
-        read = jnp.concatenate([bank.point, held.astype(bank.point.dtype)[:, :, None]], axis=2)
+        point = bank_point(bank)
+        read = jnp.concatenate([point, held.astype(point.dtype)[:, :, None]], axis=2)
     summaries, entered = [], x
     for block in spec.blocks(*span):
         x = stack(x, block, read)
