@@ -392,6 +392,21 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids) -> 
     assert any(i.op == "custom-call" and i.target == "AllocateBuffer"
                for i in hlo_instructions(compiled).values())
 
+    # `_through_taps` normalizes mixed `FrozenDict`/`dict` subtrees and bare array leaves cleanly.
+    from flax.core import freeze
+
+    from dew.nn.pass_rules import _through_taps
+
+    arr_a, arr_b = jnp.ones((2,)), jnp.full((2,), 3.0)
+    mixed = _through_taps(
+        lambda leaf, tap: leaf + tap,
+        {"sub": freeze({"k": arr_a, "skip": arr_b}), "leaf": arr_a},
+        {"sub": {"k": arr_b, "skip": None}, "leaf": arr_b},
+    )
+    np.testing.assert_array_equal(np.asarray(mixed["sub"]["k"]), np.asarray([4.0, 4.0]))
+    np.testing.assert_array_equal(np.asarray(mixed["sub"]["skip"]), np.asarray([3.0, 3.0]))
+    np.testing.assert_array_equal(np.asarray(mixed["leaf"]), np.asarray([4.0, 4.0]))
+
 
 def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     """With `Loop.remat=False` and a saving `RematPolicy`, later residual-read passes retain their sub-block
