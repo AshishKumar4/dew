@@ -139,28 +139,34 @@ def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "Cu
     }
 
 
-def whole_file_sample(
-    file_key: str,
-    whole_files: Mapping[str, float],
-    deadline_files: Collection[str],
-    unproven_files: Collection[str],
-) -> "ShardSample | None":
-    """Typed whole-file observation (`ShardSample`) from `timings['files']`, paired with
-    `deadline_files` and `unproven_files`, shared by `measured_weights` and `planning.execution_seconds`."""
-    held = whole_files.get(file_key)
-    if held is None:
-        return None
-    return ci.cuts.ShardSample(
-        held,
-        None,
-        None,
-        file_key in deadline_files,
-        file_key in unproven_files,
-    )
+def whole_file_samples(
+    files: Collection[str], timings: Mapping[str, Any], python: str,
+) -> dict[str, "ShardSample"]:
+    """Decode `timings['files']` paired with `deadline_files` and `unproven_files` once per Python plan,
+    shared by `measured_weights` and `planning.execution_seconds`."""
+    if not files:
+        return {}
+    whole_files = timings.get("files", {})
+    deadline_files = set(timings.get("deadline_files", ()))
+    unproven_files = set(timings.get("unproven_files", ()))
+    samples: dict[str, ShardSample] = {}
+    for name in files:
+        file_key = ci.row(python, name, "")
+        held = whole_files.get(file_key)
+        if held is not None:
+            samples[name] = ci.cuts.ShardSample(
+                held, None, None, file_key in deadline_files, file_key in unproven_files,
+            )
+    return samples
 
 
 def measured_weights(
-    files: list[str], timings: dict, python: str, histories: Mapping[str, "CutHistory"],
+    files: list[str],
+    timings: dict,
+    python: str,
+    histories: Mapping[str, "CutHistory"],
+    *,
+    file_samples: Mapping[str, "ShardSample"] | None = None,
 ) -> dict[str, MeasuredWeight | None]:
     """Each file's seconds on the fleet under `python`, paired with the source table (`'files'` or `'rows'`),
     cut count, heaviest observed shard, any complete multi-shard row samples, and whole-file deadline flag
@@ -168,15 +174,12 @@ def measured_weights(
     they name where the timings hold none (`measured_cut`); None for a file the fleet has not timed whole or
     at every group of a cut, which the plan estimates (`estimated`)."""
     measured: dict[str, MeasuredWeight | None] = {}
-    whole_files = timings.get("files", {})
-    deadline_files = set(timings.get("deadline_files", ()))
-    unproven_files = set(timings.get("unproven_files", ()))
+    samples = whole_file_samples(files, timings, python) if file_samples is None else file_samples
     for name in files:
         hist = histories[name]
         row_shards = hist.best_complete()
         rows = ci.cuts.measured_rows(hist)
-        file_key = ci.row(python, name, "")
-        whole_sample = whole_file_sample(file_key, whole_files, deadline_files, unproven_files)
+        whole_sample = samples.get(name)
         if whole_sample is not None:
             measured[name] = MeasuredWeight(
                 whole_sample.seconds, "files", 1, whole_sample.seconds, row_shards, whole_sample,
