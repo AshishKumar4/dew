@@ -56,7 +56,7 @@ from flax.linen.module import Interceptor
 from flax.nnx import bridge
 
 from dew._cache import INTERCEPTED
-from dew._records import finite, scoped
+from dew._records import ADDED, finite, scoped
 from dew.batch import (
     FROZEN,
     Path,
@@ -1551,7 +1551,7 @@ class AdapterBinding:
     name: str
     shape: tuple[int, ...]
     transpose: tuple[int, ...] | None
-    experts: tuple[str | None, ...] = ()
+    experts: tuple[str | None, ...] = dataclasses.field(default=(), metadata={ADDED: True})
 
 
 @dataclass(frozen=True)
@@ -1591,9 +1591,9 @@ class AdapterRecord:
     dropout: float
     layouts: Mapping[str, AdapterBinding]
     bases: Mapping[str, AdapterBase] = dataclasses.field(default_factory=dict)
-    trained: Mapping[str, TrainedBinding] = dataclasses.field(default_factory=dict)
+    trained: Mapping[str, TrainedBinding] = dataclasses.field(default_factory=dict, metadata={ADDED: True})
     """The tensors the adapter trains whole (`LoRA.trained`), by the name a file writes each under."""
-    saved: tuple[str, ...] = ()
+    saved: tuple[str, ...] = dataclasses.field(default=(), metadata={ADDED: True})
     """The entries that select `trained` (`LoRA.trained`), which a saved config names."""
 
     def __post_init__(self) -> None:

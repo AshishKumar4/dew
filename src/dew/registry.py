@@ -1591,6 +1591,8 @@ def record_fields(value: DataclassInstance, owner: type, *, without: Collection[
     A field still holding its declared callable default, such as a Flax
     layer's initializer closure, is left out: no record can name a closure,
     and the class supplies the same default again when the record is read.
+    So is a field added after runs were saved with its class that holds its
+    default (`_records.ADDED`): the record is the one such a run always made.
     A Flax module's `parent` is its binding, never recorded, and its `name`
     is recorded where it was given one: a parent that keeps its submodules'
     own names (`preserve_adopted_names`) finds its weights under them."""
@@ -1602,7 +1604,8 @@ def record_fields(value: DataclassInstance, owner: type, *, without: Collection[
             held = getattr(value, field.name)
             binding = isinstance(value, nn.Module) and (field.name == 'parent' or (field.name == 'name'
                                                                                     and held is None))
-            if (_recorded(field) and not binding and field.name not in without
+            added = field.metadata.get(_records.ADDED) and _default_of(field) == held
+            if (_recorded(field) and not binding and field.name not in without and not added
                     and not (callable(held) and held is field.default)):
                 fields[field.name] = to_record(held, declared_type(owner, field.name))
     return fields
@@ -1706,6 +1709,13 @@ def recorded_names(owner: type) -> tuple[str, ...]:
     """The fields a record of the dataclass `owner` holds (`record_fields` writes them, `from_record`
     reads them): its constructor's, none marked unrecorded (`_recorded`)."""
     return tuple(field.name for field in dataclasses.fields(owner) if _recorded(field))
+
+
+def _default_of(field: dataclasses.Field) -> object:
+    """A field's declared default, its factory's where it declares one (`dataclasses.MISSING` for none)."""
+    if field.default_factory is not dataclasses.MISSING:
+        return field.default_factory()
+    return field.default
 
 
 def _recorded(field: dataclasses.Field) -> bool:
