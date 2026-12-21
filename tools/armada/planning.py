@@ -991,7 +991,7 @@ def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
             all_proven = not samples or all(sample.is_proven_complete() for sample in samples.values())
             base_total = seconds if all_proven else (sum(units) + cut * setup)
             proven_heaviest = (
-                max((sample.seconds for sample in samples.values() if sample.is_proven_complete()), default=0.0)
+                max((s.seconds for s in samples.values() if s.is_proven_complete()), default=0.0)
                 if samples
                 else (heaviest or 0.0)
             )

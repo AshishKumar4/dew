@@ -750,7 +750,9 @@ def _assert_whole_and_alternate_deadlines(ci, tmp_path) -> None:
     active_dl = _planned_file(ci, 480.0, {
         "rows": {f"3.12:{f}#1/4": 50.0, f"3.12:{f}#2/4": 950.0, f"3.12:{f}#3/4": 50.0, f"3.12:{f}#4/4": 50.0},
         "row_members": {f"3.12:{f}#2/4": [f"{f}::test_2", f"{f}::test_3"]},
-        "active_deadlines": {f"3.12:{f}#2/4": {"seconds": 900.0, "members": [f"{f}::test_3", f"{f}::test_4"]}},
+        "active_deadlines": {
+            f"3.12:{f}#2/4": {"seconds": 900.0, "members": [f"{f}::test_3", f"{f}::test_4"]},
+        },
     })
     assert [e.get("unresolved_deadline") for e in active_dl] == [None, 900.0, 900.0, None]
 
@@ -959,7 +961,9 @@ def _assert_grouped_deadline_and_scoped_plan(ci, tmp_path, monkeypatch, capsys) 
         g_rows = {f"3.12:{gf}#1/3": 50.0, f"3.12:{gf}#2/3": 900.0, f"3.12:{gf}#3/3": 50.0}
         collapsed = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {"rows": g_rows}, file=gf)]
         # Orphaned tagged 900 s split deadline on one-group file keeps additive weight separate (19109).
-        orphaned_one = _planned_file(ci, 480.0, {"rows": g_rows, "deadline_rows": [f"3.12:{gf}#2/3"]}, file=gf)
+        orphaned_one = _planned_file(
+            ci, 480.0, {"rows": g_rows, "deadline_rows": [f"3.12:{gf}#2/3"]}, file=gf,
+        )
         assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in orphaned_one] == [
             ("", 150.0, 900.0),
         ]
