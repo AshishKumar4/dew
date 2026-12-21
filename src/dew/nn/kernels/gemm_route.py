@@ -495,7 +495,8 @@ def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tupl
     return tuple(kernel for kernel, _ in found), tuple(case for _, case in found)
 
 
-def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict) -> grouped_matmul.GroupedCase:
+def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict, *,
+          stages: tuple[generation.Choice, ...] = ()) -> grouped_matmul.GroupedCase:
     """Bind the stated epilogue as `_gemm` runs it, including a product formed in bf16 parts."""
     group_sizes = DENSE_SIZES if group_sizes is None else group_sizes
     called = {'transpose_rhs': options['transpose_rhs'], 'precision': options['precision'],
@@ -511,7 +512,7 @@ def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict) 
         in_bf16, lhs, rhs, group_sizes, *before, *hooks, several=False, **called)
     formed, apart = parts_route(own, product_parts(lhs, rhs, options['precision']), whole, parts)
     call, product = own(formed=formed) if apart is None or parts is None else parts()
-    return grouped_matmul.grouped_case(*call, product=product, whole=whole)
+    return grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages)
 
 
 def _weight_block(d, matrix, group_sizes, width: int, stored, summed, options: dict) -> int | None:
@@ -653,7 +654,7 @@ def stores_consumer(rows, matrix, epilogue, after, outputs, consumer, *, precisi
     load the prologue's side tiles. The epilogue sides are common to both."""
     from dew.nn.kernels import fused_gemm
 
-    stage = selection.decided(fused_gemm.EPILOGUE, fused_gemm.Tiling((after,)))
+    stage = fused_gemm.stage_route(fused_gemm.EPILOGUE, (after,))
     if stage.kernel != 'fused':
         return False
     before = (prologue.fn, *hook_sides.split(prologue.sides, "prologue", None))
@@ -667,8 +668,8 @@ def stores_consumer(rows, matrix, epilogue, after, outputs, consumer, *, precisi
         # A named epilogue needs only the hooked launch. The unhooked
         # projection may be a measured XLA cell with no comparable tile.
         with _cache.trial():
-            case = _case(rows, bank, None, (after, sides, axes, outputs), (rows.dtype,), options)
-            case = dataclasses.replace(case, stages=(stage.choice,))
+            case = _case(rows, bank, None, (after, sides, axes, outputs), (rows.dtype,), options,
+                         stages=(stage.choice,))
             route = _mosaic_route(case)
             return bool(route and grouped_matmul.takes_launch(case, selected=route))
     plain = (epilogue.fn, sides, axes)
