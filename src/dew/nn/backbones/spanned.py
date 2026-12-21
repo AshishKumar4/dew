@@ -45,13 +45,21 @@ from ..attention_residuals import (
     split_finished,
     split_period_rows,
 )
-from ..derivatives import Realization, Statement, bind, differentiable, with_cotangent_arrived, zero_cotangent
+from ..derivatives import (
+    Realization,
+    Statement,
+    bind,
+    differentiable,
+    with_cotangent_arrived,
+    zero_cotangent,
+    zero_like,
+)
 from ..programs import holes
 from ..protocols import fixed_remat
 from ..scoped import applied_in_scope
 from ..sharding import scanned_run, with_stacked_axes, with_unstacked_axes
 from .decoder_block import RematPolicy, Rematted, scanned_remat, span_forward
-from .loop_stopping import eval_avals, zero_like
+from .loop_stopping import eval_avals
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a

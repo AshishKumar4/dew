@@ -488,10 +488,10 @@ def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids
 def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     """With `Loop.remat=False` and a saving `RematPolicy`, later residual-read passes retain their sub-block
     pullbacks via `jax.vjp(..., saveable_args=False)` without duplicating `finished`/`fixed` across
-    sub-blocks, computing what an independent unrolled (`layer_scan='plain'`) reference computes on both VJP
-    and JVP: in float64, where the two programs' sums differ by their order alone (in float32 their errors
-    against float64 are of no one ratio over draws: paired, K=6's scalars and two gradients resolve in no
-    512 seeds, K=2's in 512)."""
+    sub-blocks, on par with an independent unrolled (`layer_scan='plain'`) reference on both VJP and JVP
+    (check 1, K=2); at K=6, whose float32 errors resolve no paired ratio within 512 seeds (its scalars and
+    two gradients), computing the reference's function in float64 (`_assert_one_function`)."""
+    from reference_error import as_given, assert_as_exact, dew_path
     from test_loop import VOCAB, tiny
     from test_residual_reads import moved_reads
 
@@ -511,6 +511,7 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
                "mlp_features": 64, "loop": loop_cfg}
     m_saved = tiny(**wide_kw, dtype="float32", remat=pol)
     m_ref = tiny(**wide_kw, dtype="float32", remat=None)
+    m_f64 = tiny(**wide_kw, dtype="float64", remat=None)
 
     init_saved = jax.jit(lambda k, tok: m_ref.init(k, tok, train=True))
 
@@ -541,13 +542,16 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
 
         return jax.jit(_run)
 
-    run_saved = _eval(m_saved.clone(dtype=jnp.float64), scan_mode="scanned", wide=True, forward_jvp=True)
-    run_ref = _eval(m_ref.clone(dtype=jnp.float64), scan_mode="plain", wide=True, forward_jvp=False)
+    run_saved = _eval(m_saved, scan_mode="scanned", forward_jvp=True)
+    run_ref = dew_path(_eval(m_ref, scan_mode="plain", forward_jvp=False))
+    run_f64 = as_given(_eval(m_f64, scan_mode="plain", wide=True, forward_jvp=False))
+    assert_as_exact(run_saved, run_ref, lambda seed: (*_draw(seed), jnp.int32(2)),
+                    "saved later-pass pullbacks K=2", seeds=SAVED_PULLBACK_SEEDS, truth_fn=run_f64)
+    wide_saved = _eval(m_saved.clone(dtype=jnp.float64), scan_mode="scanned", wide=True, forward_jvp=True)
+    draws = [(*_draw(seed), jnp.int32(6)) for seed in range(2)]
     with jax.enable_x64(new_val=True):
-        for k_passes, seed in ((2, 0), (2, 1), (6, 0), (6, 1)):
-            given = (*_draw(seed), jnp.int32(k_passes))
-            _assert_programs_alike(run_saved(*given), run_ref(*given),
-                                   f"saved later-pass pullbacks K={k_passes}")
+        theirs = [_eval(m_f64, scan_mode="plain", wide=True)(*given) for given in draws]
+    _assert_one_function(wide_saved, draws, theirs, "saved later-pass pullbacks K=6")
 
     # Confirm no sub-block scan duplicates the `[blocks, B, S, D]` finished bank across sub-blocks.
     v0, t0, c0, _ = _draw(0)
@@ -567,8 +571,8 @@ def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apa
     Explicit mesh on which one layer's leaves lie on none (placed on a device alone): its layers stack as no
     one run there (`decoder_stages.span_stackable`, row 17118), so each pass reads its sub-blocks apart,
     decided before a span's bank is made (row 19275: the bank made, the stack refused, its layers ran a layer
-    at a time handed a bank none of them reads), and the step computes what it computes a layer at a time,
-    in float64 where the two programs' sums differ by their order alone."""
+    at a time handed a bank none of them reads), and the step computes the function its unrolled step does
+    (`_assert_one_function`, in float64)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
     from model_support import scanning, with_logit_cotangent
     from test_loop import VOCAB, _logits_and_gradients, drawn, tiny
@@ -583,19 +587,64 @@ def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apa
         placed = jax.device_put(variables, NamedSharding(mesh, PartitionSpec()))
         apart = jax.device_put(variables["params"]["layers_4"], jax.devices()[0])
         params = {**placed["params"], "layers_4": apart}
-        with jax.set_mesh(mesh):
-            stepped = scanning(_logits_and_gradients(model))({**placed, "params": params}, ids, cotangent)
         unrolled = _logits_and_gradients(model, train=False)(variables, ids, cotangent)
-    _assert_programs_alike(stepped, unrolled, "an off-mesh span's step")
+        with jax.set_mesh(mesh):
+            _assert_one_function(scanning(_logits_and_gradients(model)),
+                                 [({**placed, "params": params}, ids, cotangent)], [unrolled],
+                                 "an off-mesh span's step")
 
 
-def _assert_programs_alike(ours, theirs, label: str) -> None:
-    """Two float64 programs of one function, each leaf's rows within their sums' reordering of each other
-    (`reference_error.assert_rows_near`), where check 1 resolves no ratio of their float32 errors."""
-    from reference_error import assert_rows_near
+@pytest.mark.mesh(devices=2)
+def test_a_reverse_rules_zero_for_a_gathered_matrix_is_typed_as_its_cotangent():
+    """A reverse rule's zero cotangent (`derivatives.zero_cotangent`, what the loop window's, the host
+    switch's and the span walk's rules return for an operand they move nothing of) of a gathered loop's
+    matrix, reduced over the FSDP axis it was gathered over (`sharding.gathered_over`), is typed as its
+    cotangent is: unreduced over that axis, as every gradient reaching the matrix is, where a zero of the
+    matrix's own type would be reduced."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    jax.tree.map(lambda one, other: assert_rows_near(np.reshape(one, (1, -1)), np.reshape(other, (1, -1)),
-                                                     label, scaled=1e-9), ours, theirs)
+    from dew.nn.derivatives import zero_cotangent
+    from dew.nn.sharding import gathered_over
+
+    mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    typed = {}
+
+    def zeros(x):
+        held = gathered_over(x, PartitionSpec("fsdp", None), "fsdp")
+        zero = zero_cotangent(held)
+        typed.update(held=jax.typeof(held), zero=jax.typeof(zero))
+        return zero
+
+    with jax.set_mesh(mesh):
+        rows = jax.device_put(jnp.ones((4, 8)), NamedSharding(mesh, PartitionSpec("fsdp", None)))
+        jax.jit(zeros).trace(rows)
+    held, zero = typed["held"], typed["zero"]
+    assert held.sharding.spec.reduced == {"fsdp"}, typed
+    assert zero == held.to_ct_aval() and zero.sharding.spec.unreduced == {"fsdp"}, typed
+
+
+SAVED_PULLBACK_SEEDS = 512
+"""The saved later-pass pullbacks site's seeds at K=2, sized by `seeds_for` paired (armada, 12-21)."""
+
+
+def _assert_one_function(dew_fn, draws, theirs, site: str) -> None:
+    """Dew's float64 program `dew_fn` the reference's float64 function, leaf by leaf, on each of `draws`,
+    `theirs` its reference's outputs there: each leaf within float64's rounding of the computation
+    (`reference_error.certifier`), the gate's route where no count of draws resolves a site's float32
+    errors (docs/design/testing.md, `tests/recorded_truths.py`'s, the reference's truth computed live)."""
+    from reference_error import certifier
+    from truth_sketch import truth_sketch
+
+    def named(fn):
+        return lambda *given: {str(place): leaf for place, leaf in enumerate(jax.tree.leaves(fn(*given)))}
+
+    for index, (given, held) in enumerate(zip(draws, theirs, strict=True)):
+        leaves = {str(place): np.asarray(leaf, np.float64)
+                  for place, leaf in enumerate(jax.tree.leaves(held))}
+        shapes = {name: np.asarray(leaf.shape) for name, leaf in leaves.items()}
+        _, certified = certifier(site, named(dew_fn), shapes,
+                                 lambda seed, name, leaves=leaves: truth_sketch(leaves[name], seed))
+        certified(index, *given)
 
 
 @pytest.mark.mesh(devices=2)

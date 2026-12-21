@@ -33,7 +33,7 @@ from dew.batch import sows_appended
 from dew.layout import coordinates as build_coordinates
 
 from ..attention_residuals import SpannedBundle, SpannedRecord
-from ..derivatives import Realization, Statement, bind, differentiable, on_own_mesh, zero_cotangent
+from ..derivatives import Realization, Statement, bind, differentiable, on_own_mesh, zero_cotangent, zero_like
 from ..dropout import adapter_dropout
 from ..host_memory import fetched, fetched_at, on_host
 from ..inputs import AttentionMetadata
@@ -57,7 +57,7 @@ from ..programs import holes
 from ..protocols import fixed_remat
 from ..scoped import applied_in_scope, with_rngs
 from ..sharding import explicit_placement
-from .loop_stopping import eval_avals, sown_switch, zero_like
+from .loop_stopping import eval_avals, sown_switch
 from .spanned import in_recomputed, offloads, recomputed_pass
 
 
@@ -524,13 +524,6 @@ def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, 
     return (final_carry, sows_all), (init_ep_saved, x_ins, b_no_ep_ins, bf_ins, out_eps, extras)
 
 
-def _ct_zeros(leaf):
-    """Cotangent-typed zeros for `leaf`, keeping Explicit `unreduced`/`reduced` sharding, Manual varying
-    axes, and caller-mesh residency via `to_ct_aval`, `on_own_mesh`, and `zero_like`."""
-    with on_own_mesh(leaf):
-        return zero_like(jax.typeof(leaf).to_ct_aval())
-
-
 def _ct_add(acc, grad):
     """Accumulate `grad` into `acc` under `acc`'s own abstract mesh so caller-mesh leaves on `Auto` never
     collide with an enclosing `Explicit` region context."""
@@ -597,9 +590,9 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
 
         return jax.lax.cond(s_i >= 1, run_bwd, lambda acc: (acc, zero_row), carried)
 
-    start = (d_final_carry, jax.tree.map(_ct_zeros, w), jax.tree.map(_ct_zeros, s_diff),
-             jax.tree.map(_ct_zeros, o_diff), jax.tree.map(_ct_zeros, op_diff),
-             jax.tree.map(_ct_zeros, h_diff))
+    start = (d_final_carry, jax.tree.map(zero_cotangent, w), jax.tree.map(zero_cotangent, s_diff),
+             jax.tree.map(zero_cotangent, o_diff), jax.tree.map(zero_cotangent, op_diff),
+             jax.tree.map(zero_cotangent, h_diff))
     xs = (jnp.arange(window, dtype=jnp.int32), rows_in, steps_in, rngs_in, x_ins, b_no_ep_ins, bf_ins,
           d_sows_scan)
     ((d_x0, d_b0, d_bf0), d_w_total, d_s_total, d_o_total, d_op_diff_total,
