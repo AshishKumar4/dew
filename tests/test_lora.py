@@ -984,7 +984,8 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
                    trained=("loop_bridge", "gate")).apply(model, variables, key=0)
     banks = {path[1:] for path in adapter.targets if path[-2] == "experts"}
     assert banks and len(banks) == len(adapter.targets), adapter.targets
-    assert {name.partition(".")[0] for name in adapter.trained} == {"loop_bridge"}, adapter.trained
+    routers = {name for name in adapter.trained if ".mlp.gate." in name}
+    assert routers and {name.partition(".")[0] for name in set(adapter.trained) - routers} == {"loop_bridge"}
     np.testing.assert_allclose(adapter.model.apply(adapter.variables, tokens[:, :-1]),
                                model.apply(variables, tokens[:, :-1]), rtol=1e-5, atol=1e-6)
 
@@ -1002,7 +1003,8 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
     before, after = (traverse_util.flatten_dict(tree.variables["params"]) for tree in (initial, state))
     moved = {path for path in after if not np.array_equal(before[path], after[path])}
     wanted = ({(*bank, factor) for bank in banks for factor in lora.FACTORS}
-              | {("loop_bridge", name) for name in ("gate_logit", "adapter_a", "adapter_b")})
+              | {("loop_bridge", name) for name in ("gate_logit", "adapter_a", "adapter_b")}
+              | {tuple(name.split(".")) for name in routers if name.endswith(".kernel")})
     assert wanted <= moved, sorted(wanted - moved)
 
     trained = jax.tree.map(np.asarray, state.variables)
