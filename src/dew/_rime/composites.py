@@ -784,9 +784,14 @@ def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array
             is_nan, jnp.uint8(0xFF),
             jnp.where(is_zero, jnp.uint8(0), jnp.clip(raw_exp - 8, 0, 254).astype(jnp.uint8)),
         )
-        scale_f = lax.bitcast_convert_type(e8m0.astype(jnp.uint32) << jnp.uint32(23), jnp.float32)
-        safe_scale = jnp.where(is_zero | is_nan, jnp.float32(1.0), scale_f)
-        scaled = jnp.where(is_zero[..., None], jnp.float32(0.0), blocks / safe_scale[..., None])
+        inv_scale_f = lax.bitcast_convert_type(
+            (jnp.uint32(254) - jnp.minimum(e8m0.astype(jnp.uint32), jnp.uint32(254))) << jnp.uint32(23),
+            jnp.float32,
+        )
+        scaled = jnp.where(
+            is_nan[..., None], blocks,
+            jnp.where(is_zero[..., None], jnp.float32(0.0), blocks * inv_scale_f[..., None]),
+        )
         codes = jnp.clip(scaled, jnp.float32(-448.0), jnp.float32(448.0)).astype(jnp.float8_e4m3fn).reshape(*lead, cols)
         return codes, (_tile_scales_32x4(e8m0) if tiled_scales else e8m0)
     if format == "nvfp4":

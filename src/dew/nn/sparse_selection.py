@@ -286,12 +286,8 @@ def _top_k_found(scores, keep, *, top_k: int) -> jax.Array:
     from dew._rime import composites
 
     sf = scores.astype(at_least_fp32(scores.dtype))
-    sf = jnp.where(sf == jnp.float32(0.0), jnp.float32(0.0), sf)
-    eff = jnp.where(keep, sf, jnp.float32(-jnp.inf))
-    _, idx = composites.top_k_mask(eff, top_k=top_k, emit_indices=True)
-    row_i = jnp.arange(rows_n, dtype=jnp.int32)[:, None]
-    chosen = jnp.zeros((rows_n, entries), dtype=jnp.int8).at[row_i, idx].set(jnp.int8(1))
-    return (chosen & keep.astype(jnp.int8)).astype(jnp.int8)
+    mask_u8 = composites.top_k_mask(sf, keep, top_k=top_k, mask_output=True)
+    return jax.lax.bitcast_convert_type(mask_u8, jnp.int8)
 
 
 def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:

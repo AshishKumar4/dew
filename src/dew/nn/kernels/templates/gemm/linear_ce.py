@@ -731,12 +731,9 @@ def _rime_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
     in_m, in_l, in_t, in_r = ce_out[:4]
     in_b = ce_out[4] if best else None
     merged = composites.linear_ce_merge(
-        in_m, in_l, in_t, in_r, targets_i32, vocab_size=v, in_b=in_b, accurate=accurate)
-    loss, peak, mass, rest, *rest_out = merged
-    # Dew's chunked CE scores out-of-range targets by their log partition (`categorical.label_logit`).
-    tok_ok = (targets_i32 >= 0) & (targets_i32 < v)
-    loss = jnp.where(tok_ok, loss, peak + jnp.log(mass))
-    return (loss, peak, mass, rest, *rest_out)
+        in_m, in_l, in_t, in_r, targets_i32, vocab_size=v, in_b=in_b,
+        keep_oob_logsumexp=True, accurate=accurate)
+    return merged
 
 
 def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
