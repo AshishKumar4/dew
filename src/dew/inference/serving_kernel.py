@@ -763,15 +763,19 @@ Formats = Slots
 """A `Slots` whose leaves are `Format`s: the resident layout of each leaf."""
 
 
-def parameter_formats(params: Variables, rows: int) -> Variables | None:
-    """Keep depth contiguous for GPU projections serving one row per device.
-    A stacked bank keeps its expert or layer stride. A named matrix kernel, or a
-    named product of several projections at once (a fused MLP, a side-by-side
-    gate and up or attention map, joined gates), keeps the layout it consumes.
-    Each physical format preserves sharding."""
+def parameter_formats(params: Variables) -> Variables | None:
+    """Keep each GPU projection's matrix depth-contiguous (`[width, depth]`), whatever the rows a step
+    serves: a decode row reduces it along its contiguous depth (XLA), and a launch over several rows (a
+    prompt's, several slots') reads it as its transpose (`projections.presented`), whose partial last column
+    tile its copies bound with no padded copy of the weight (`partial_runs`; a `[depth, width]` matrix more
+    than a tile wide is padded to whole tiles at every call: a packed delta-net input projection's 16480
+    columns to 16512, every step of a multi-slot server). A stacked bank keeps its expert or layer stride.
+    A named matrix kernel, or a named product of several projections at once (a fused MLP, a side-by-side
+    gate and up or attention map, joined gates), keeps the layout it consumes. Each physical format
+    preserves sharding."""
     joint = (generation.Choice.GATED_MLP, generation.Choice.GATE_UP, generation.Choice.QKV,
              generation.Choice.DELTA_GATES)
-    if (rows != 1 or generation.backend() != 'gpu'
+    if (generation.backend() != 'gpu'
             or generation.kernel_named(generation.Choice.GROUPED_MATMUL) not in (None, 'xla')
             or any(generation.kernel_named(choice) == "fused" for choice in
                    (generation.Choice.GEMM_EPILOGUE, generation.Choice.GEMM_PROLOGUE))

@@ -594,7 +594,7 @@ class Server:
         """The weights in the layout the step reads them (`parameter_formats`), each written there once, and
         the order each projection reads its weight in (`contiguous_paths`); no step bound to them yet."""
         with held_by_stage(self._scanned[0]):
-            self._weight_formats = parameter_formats(self.variables, self.slots // self.groups)
+            self._weight_formats = parameter_formats(self.variables)
         if self._weight_formats is not None:
             self.variables = reloaded(self.variables, self.variables, borrowed=True,
                                       formats=self._weight_formats)
