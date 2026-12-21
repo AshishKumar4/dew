@@ -332,6 +332,28 @@ def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
         np.asarray(ext_outs[15])[1:2][None, :], np.asarray([[3.0 + float(np.log(4.0))]]),
         "linear_ce_merge_oob_lse", scaled=1e-5)
 
+    # Edge-case witnesses: grouped_tgmm tail-row & all-zero exclusion, cancellation-safe
+    # linear_ce_merge `(peak - target) + log(mass)`, and MXFP8 inf-block 0xFF scale.
+    a_tail = jnp.concatenate([jnp.ones((6, 4), jnp.float32), jnp.full((4, 4), 100.0, jnp.float32)])
+    b_tail = jnp.ones((10, 4), jnp.float32)
+    dw_tail = composites.grouped_tgmm(a_tail, b_tail, jnp.asarray([0, 3, 3, 6], jnp.int32))
+    np.testing.assert_allclose(np.asarray(dw_tail[0]), 3.0, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(dw_tail[1]), 0.0, rtol=0, atol=0.0)
+    np.testing.assert_allclose(np.asarray(dw_tail[2]), 3.0, rtol=0, atol=1e-5)
+    dw_zero = composites.grouped_tgmm(a_tail, b_tail, jnp.asarray([0, 0, 0, 0], jnp.int32))
+    np.testing.assert_array_equal(np.asarray(dw_zero), np.zeros((3, 4, 4), np.float32))
+    loss_cancel, *_ = composites.linear_ce_merge(
+        jnp.asarray([[16.0]], jnp.float32),
+        jnp.asarray([[1.0 + float(np.exp(-16.0))]], jnp.float32),
+        jnp.asarray([[16.0]], jnp.float32),
+        jnp.asarray([[float(np.exp(-16.0))]], jnp.float32),
+        jnp.asarray([0], jnp.int32),
+        vocab_size=2,
+    )
+    assert np.isclose(float(loss_cancel[0]), float(np.log1p(np.exp(-16.0))), rtol=1e-3)
+    _, inf_scales = composites.block_quantize(jnp.full((1, 32), jnp.inf, jnp.float32), format="mxfp8")
+    assert int(inf_scales[0, 0]) == 0xFF
+
 
 def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
     """GEMM/GEMV/Linear-CE (7), Attention (6), and Recurrence/Conv1D (8) composites emit & execute."""

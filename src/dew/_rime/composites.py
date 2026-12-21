@@ -773,9 +773,9 @@ def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array
         peak = jnp.max(jnp.abs(blocks), axis=-1)
         u32 = lax.bitcast_convert_type(peak, jnp.uint32)
         raw_exp = ((u32 >> jnp.uint32(23)) & jnp.uint32(0xFF)).astype(jnp.int32)
-        is_nan, is_zero = jnp.isnan(peak), peak == jnp.float32(0.0)
+        is_nonfinite, is_zero = ~jnp.isfinite(peak), peak == jnp.float32(0.0)
         e8m0 = jnp.where(
-            is_nan, jnp.uint8(0xFF),
+            is_nonfinite, jnp.uint8(0xFF),
             jnp.where(is_zero, jnp.uint8(0), jnp.clip(raw_exp - 8, 0, 254).astype(jnp.uint8)),
         )
         inv_scale_f = lax.bitcast_convert_type(
@@ -783,7 +783,7 @@ def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array
             jnp.float32,
         )
         # Preserve signed -0.0 (0x80) on zero and negative-subnormal blocks via exact power-of-two multiply.
-        scaled = jnp.where(is_nan[..., None], blocks, blocks * inv_scale_f[..., None])
+        scaled = jnp.where(is_nonfinite[..., None], blocks, blocks * inv_scale_f[..., None])
         codes = jnp.clip(
             scaled, jnp.float32(-448.0), jnp.float32(448.0),
         ).astype(jnp.float8_e4m3fn).reshape(*lead, cols)
@@ -1460,8 +1460,9 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     )
     if bias is not None:
         row_ids = jnp.arange(a_eff.shape[0], dtype=jnp.int32)
+        in_range = (row_ids >= offsets[0]) & (row_ids < offsets[-1])
         group_ids = jnp.clip(jnp.searchsorted(offsets[1:], row_ids, side="right"), 0, w.shape[0] - 1)
-        bias = bias[group_ids]
+        bias = jnp.where(in_range[:, None], bias[group_ids], jnp.zeros((), dtype=bias.dtype))
     if accum is not None:
         acc = acc + accum.astype(jnp.float32)
     return _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt)
@@ -1492,10 +1493,11 @@ def _grouped_tgmm_decomp(*operands: jax.Array, gather_mode: str, accumulate: boo
     groups = offsets.shape[0] - 1
     m_rows = a.shape[0]
     row_ids = jnp.arange(m_rows, dtype=jnp.int32)
-    group_ids = jnp.clip(jnp.searchsorted(offsets[1:], row_ids, side="right"), 0, groups - 1)
-    # Weight gradient: dW[g, n, k] = sum_{m in g} A[m, n] * B_eff[m, k].
+    in_range = (row_ids >= offsets[0]) & (row_ids < offsets[-1])
+    group_ids = jnp.searchsorted(offsets[1:], row_ids, side="right")
+    # Weight gradient: dW[g, n, k] = sum_{m in [offsets[g], offsets[g+1])} A[m, n] * B_eff[m, k].
     def group_grad(g: jax.Array) -> jax.Array:
-        mask = (group_ids == g).astype(jnp.float32)[:, None]
+        mask = (in_range & (group_ids == g)).astype(jnp.float32)[:, None]
         am = a.astype(jnp.float32) * mask
         return lax.dot_general(am, b_eff.astype(jnp.float32), (((0,), (0,)), ((), ())))
 
@@ -1669,7 +1671,7 @@ def _linear_ce_merge_decomp(*operands: jax.Array, vocab_size: int, emit_best: bo
     mass = jnp.sum(in_l * scale, axis=0)
     rest = jnp.sum(in_r * scale, axis=0)
     t_logit = jnp.sum(in_t, axis=0)
-    raw_loss = peak + jnp.log(mass) - t_logit
+    raw_loss = (peak - t_logit) + jnp.log(mass)
     loss = (raw_loss if keep_oob_logsumexp
             else jnp.where((targets >= 0) & (targets < vocab_size), raw_loss, jnp.float32(0.0)))
     if emit_best and in_b is not None:
