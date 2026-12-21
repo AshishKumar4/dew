@@ -1367,6 +1367,11 @@ class Objective(ABC, Generic[Loss, Effects]):
         clone.substitute(modules)
         return clone
 
+    def run_variables(self, variables: Variables) -> Variables:
+        """The tree its networks run as a step's snapshot assembles it (`Execution.snapshot`): the state's,
+        a model's leaves another holds at its paths by reference (`shared_frozen`), its stacks whole."""
+        return variables
+
     def bank_sites(self, store: Variables) -> tuple[DecoderBank, ...]:
         """The scanned layer stacks this objective runs, which a host layout streams as banks, as they
         lie in `store`, the variables the banks are drawn from.
@@ -1405,7 +1410,8 @@ class Objective(ABC, Generic[Loss, Effects]):
         its own compilation, and the call always goes through the public `init`. Its structure holds the
         objective weakly, as caches keyed by it outlive the fit; the value keeps it alive (`bound_draw`).
         """
-        held = self.held_variables()
+        from dew.nn.backbones.layer_names import materialized
+        held = materialized(self.held_variables())
         return bound_draw(self, type(self)._drawn, **({} if held is None else {"variables": held}))
 
     def _drawn(self, key: jax.Array, variables: Variables | None = None) -> Variables:
@@ -1446,9 +1452,11 @@ class Objective(ABC, Generic[Loss, Effects]):
         held = self.held_variables() if variables is None else variables
         if jax_core.trace_state_clean():
             # Outside any trace, one program, not each operation's, its held arrays kept (row 8682): this
-            # body's, which an override calling it then changes once (row 8730's class).
-            return drawn_once(lambda tree, draw: self._initialized(draw, tree), held, key, WHOLE,
-                              kept=(Held(self), "init"))
+            # body's, which an override calling it then changes once (row 8730's class); a placed run's
+            # rows of its banks (`StoredRow`) read as arrays where they lie.
+            from dew.nn.backbones.layer_names import materialized
+            return drawn_once(lambda tree, draw: self._initialized(draw, tree), materialized(held), key,
+                              WHOLE, kept=(Held(self), "init"))
         return self._initialized(key, held)
 
     def _initialized(self, key: jax.Array, held: Variables | None) -> Variables:

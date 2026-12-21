@@ -37,7 +37,7 @@ import copy
 import functools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, NamedTuple, Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -49,6 +49,7 @@ from typing_extensions import TypeVar
 from dew._records import JSON, UNREAD, checkpoint_training_envelope
 from dew.artifacts import Artifacts
 from dew.batch import FROZEN, LOOP_PASSES, Batch, Variables, at_path, merge, placed_at, without
+from dew.nn.backbones.layer_names import group_layers, layer_index
 from dew.nn import categorical
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import LoopGathering, OutputTable, StatesVocabulary, logits_width
@@ -176,6 +177,42 @@ def _shared_leaf(variables: Variables, path: Sequence[str]):
     frozen = variables.get(FROZEN)
     held = frozen if isinstance(frozen, Mapping) else variables.get("params")
     return at_path(held, path) if isinstance(held, Mapping) else None
+
+
+class _Held(NamedTuple):
+    """A leaf a tree holds at a layer's path (`_layer_leaf`): where it lies, the layer's leading row of it
+    (None for the layer's own entry), and the layers' paths it holds."""
+
+    leaf: object
+    row: int | None
+    at: tuple[str, ...]
+    holds: tuple[tuple[str, ...], ...]
+
+
+def _layer_leaf(tree: Variables, path: Sequence[str]) -> _Held | None:
+    """The leaf a collection `tree` holds at `path` (`layers_3/mlp/kernel`): its layer's own entry, or the
+    bank of the run a scanned stack holds it in (`layers_2_5`, a periodic run's by its position of the
+    period, `layers_2_5/layers_1`, `dew.inference.banks`) at the layer's leading row; None where it holds
+    neither."""
+    path = tuple(path)
+    if (leaf := at_path(tree, path)) is not None:
+        return _Held(leaf, None, path, (path,))
+    at = next((at for at, part in enumerate(path) if layer_index(part) is not None), None)
+    node = None if at is None else at_path(tree, path[:at])
+    layer = None if at is None else layer_index(path[at])
+    for name, bank in node.items() if isinstance(node, Mapping) else ():
+        layers = group_layers(name)
+        if layers is None or len(layers) < 2 or layer not in layers or not isinstance(bank, Mapping):
+            continue
+        positions = [layer_index(position) for position in bank]
+        period = max(positions) + 1 if positions and None not in positions else 1
+        offset = layer - layers.start
+        inside = (f"layers_{offset % period}",) if period > 1 else ()
+        if (held := at_path(bank, (*inside, *path[at + 1:]))) is not None:
+            return _Held(held, offset // period, (*path[:at], name, *inside, *path[at + 1:]),
+                         tuple((*path[:at], f"layers_{index}", *path[at + 1:])
+                               for index in layers[offset % period::period]))
+    return None
 
 
 def _without_pruned(tree: Variables, paths: Sequence[tuple[str, ...]]) -> Variables:
@@ -529,18 +566,37 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                     f"and teacher['params'] {t_spec}")
 
     def _teacher_variables(self, params: Variables) -> Variables:
-        """Teacher variables with any `shared_frozen` leaves merged by reference from the student's own
-        (`_shared_leaf`): its frozen ones, or its parameters where a view holds them there."""
+        """Teacher variables with each `shared_frozen` leaf it holds nowhere merged by reference from the
+        student's own: its frozen ones, or its parameters where a view holds them there (`_shared_leaf`),
+        each read as the student's layout holds it (`_layer_leaf`): its layer's entry, a run's bank whole
+        where the run shares it at every layer, else the layer's row of it. A teacher holding one already
+        (a step's snapshot, `run_variables`) reads its own."""
         teacher = params[TEACHER]
         if not self.shared_frozen:
             return teacher
+        frozen = params.get(FROZEN)
+        student = frozen if isinstance(frozen, Mapping) else params.get("params", {})
+        own, wanted = teacher.get("params", {}), set(self.shared_frozen)
         shared: dict[str, object] = {}
         for path in self.shared_frozen:
-            leaf = _shared_leaf(params, path)
-            if leaf is None or isinstance(leaf, Mapping):
+            if _layer_leaf(own, path) is not None or _layer_leaf(shared, path) is not None:
+                continue
+            found = _layer_leaf(student, path)
+            if found is None or isinstance(found.leaf, Mapping):
                 raise ValueError(f"shared_frozen path {'/'.join(path)!r} is missing from the student's tree")
-            shared = placed_at(shared, path, leaf)
+            if found.row is None or wanted.issuperset(found.holds):
+                shared = placed_at(shared, found.at, found.leaf)
+            else:
+                row = jax.tree.map(lambda bank, at=found.row: bank[at], found.leaf)
+                shared = placed_at(shared, path, row)
         return {**teacher, "params": merge(teacher.get("params", {}), shared)}
+
+    def run_variables(self, variables: Variables) -> Variables:
+        """The run's tree with the teacher holding the leaves it shares with the student
+        (`_teacher_variables`), so a step's snapshot banks the teacher's runs whole."""
+        if not self.shared_frozen or TEACHER not in variables:
+            return variables
+        return {**variables, TEACHER: self._teacher_variables(variables)}
 
     def held_variables(self) -> Variables | None:
         """Return the student's held tree, if any, with the teacher's under `teacher` (omitting any

@@ -41,7 +41,7 @@ from jax.typing import DTypeLike
 
 from dew.batch import Variables, merge, without
 from dew.nn.backbones.decoder_stack import DecoderBank
-from dew.nn.backbones.layer_names import group_layers, layer_index, mapped_leaves
+from dew.nn.backbones.layer_names import StoredRow, group_layers, layer_index, mapped_leaves
 from dew.nn.hyper_connections import Carried
 from dew.nn.kernels.options import program
 from dew.nn.protocols import BankedStacks
@@ -623,9 +623,11 @@ def banked(tree, sites, stack, release=None):
     pinned memory and a stacked copy beside them, which for a stack that
     fills the host is the second copy that does not fit.
 
-    `release(namespace, index, keys, bank)` is told each row leaf the bank
-    replaced, and the bank itself. The tree the rows came from can then hold
-    the bank where the row was and let the row go.
+    `release(namespace, index, keys, row)` is told each row leaf the bank
+    replaced, and its row of the bank (`StoredRow`, a record's leaves each
+    one), read only as it is read. The tree the rows came from can then hold
+    the row where it was, its shape the row's, and let the row go, the bank
+    held once.
     """
     tree = dict(tree)
     for site in sites:
@@ -662,7 +664,8 @@ def banked(tree, sites, stack, release=None):
                 for offset, row in enumerate(rows):
                     _dropped(row, keys)
                     if release is not None:
-                        release(site.namespace, first + offset, keys, node[keys[-1]])
+                        release(site.namespace, first + offset, keys,
+                                jax.tree.map(lambda leaf, at=offset: StoredRow(leaf, (at,)), node[keys[-1]]))
             for offset, row in enumerate(rows):
                 layer = f"layers_{first + offset}"
                 if row:
