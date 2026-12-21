@@ -26,7 +26,7 @@ class Layered(struct.PyTreeNode):
     reads where it lies (`gemm.gemm`'s `layer`) rather than as a slice copied out a layer at a time (1.2 GB
     a layer at Qwen3-30B-A3B's experts, half a decode step on an H100)."""
 
-    stack: "jax.Array | formats.NvFp4"
+    stack: jax.Array | formats.NvFp4
     layer: jax.Array
 
     @property
