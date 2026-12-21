@@ -1259,7 +1259,7 @@ def _check_pooled_tuning_dispatch(
     """Verify pooled tuning settlement on `dispatched` and `_counted_programs` (row 19117), and
     two-pass settled-only discovery preventing rank-local pick divergence across `_agreed_reach`
     (row 19118)."""
-    from dew import _coordination
+    from dew import _cache, _coordination
     from dew.inference import serving as serving_mod, serving_kernel
     from dew.nn.kernels import tuning, tuning_run
 
