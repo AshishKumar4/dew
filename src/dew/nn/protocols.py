@@ -76,7 +76,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Adapted",
-    "ExpertBank",
     "AffineHead",
     "BlockDenoiser",
     "BlockDrafting",
@@ -107,6 +106,7 @@ __all__ = [
     "Decoding",
     "DenoisingModel",
     "DrawsAlone",
+    "ExpertBank",
     "Exposing",
     "Generating",
     "HiddenStates",

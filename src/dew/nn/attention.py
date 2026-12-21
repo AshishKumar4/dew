@@ -1581,10 +1581,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         out = _filled(ran, filled, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
                       softcap=softcap, precision=precision, dropping=dropout_seed is not None)
     out = out if hooked or output_hook is None else _output_applied(out, output_hook)
-    if not context_named:
-        return out
     return _named_context(out, resolved, output_hook, dropout_seed, mask_fill,
-                          quantized_rule(sinks is not None, bool(dropout_rate)))
+                          quantized_rule(sinks is not None, bool(dropout_rate))) if context_named else out
 
 
 class _Arms(NamedTuple):

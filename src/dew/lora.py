@@ -44,7 +44,7 @@ from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, S
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path as FilePath
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -973,14 +973,14 @@ class _Branch:
                 self.dropout and module.has_rng("dropout")
                 and any(_targets_under(self.targets, root + path)
                         for path in stored_paths((*module.path, name))))
-        if context.method_name == "setup" and isinstance(module, ExpertBank):
+        if context.method_name == "setup" and isinstance(bank := context.module, ExpertBank):
             # A targeted expert bank's factors, declared where its parameters are (a bank's setup).
             next_fun(*args, **kwargs)
             if (target := _stored_target(self.targets, root, module.path)) is not None:
-                _expert_factors(module, (module.num_experts, module.in_features, module.features),
-                                module.kernel_axes or (), target.rank)
+                _expert_factors(module, (bank.num_experts, bank.in_features, bank.features),
+                                bank.kernel_axes or (), target.rank)
             return None
-        if context.method_name == "low_rank" and isinstance(module, ExpertBank):
+        if context.method_name == "low_rank" and isinstance(bank := context.module, ExpertBank):
             # An expert bank's update (`ExpertBank.low_rank`), which its layer's dispatch adds to each of
             # its grouped products (`expert_low_rank`).
             target = _stored_target(self.targets, root, module.path)
@@ -990,7 +990,7 @@ class _Branch:
                 raise ValueError(f"{'/'.join((*root, *module.path))} is an expert bank, whose grouped "
                                  "products add one adapter's update to every row; an adapter set adds each "
                                  "row's own, so serve this model's expert adapters one at a time")
-            return _expert_update(module, module.num_experts, _scale(target, self.rslora),
+            return _expert_update(module, bank.num_experts, _scale(target, self.rslora),
                                   self.dropout if self.dropout and module.has_rng("dropout") else 0.0)
         if context.method_name == "applied_kernel":
             # A model asks for the kernel its submodule multiplies by
@@ -1619,8 +1619,7 @@ def _kernel_shape(variables: Variables, path: Path) -> tuple[int, ...]:
     return tuple(reversed(np.shape(codes[FROZEN_FP8[0]])))
 
 
-def _node(tree: Mapping, path: Path) -> Any:
-    """What `tree` holds at `path`: a subtree or a leaf."""
+def _node(tree: Mapping, path: Path) -> Mapping:
     node = tree
     for name in path:
         node = node[name]
@@ -2112,10 +2111,10 @@ def _restored(store: Variables, shapes: Variables, trained: Mapping[str, WeightL
     """The leaves `tensors`, each a tensor trained whole by its binding in `trained`, restore: each leaf of
     its binding (`WeightLayout.restored`) in its leaf's dtype, an expert's tensor its slice of its bank,
     the bank's other experts the store's."""
-    held = thaw(store)
+    held, shaped = traverse_util.flatten_dict(thaw(store)), traverse_util.flatten_dict(dict(shapes))
     restored: dict = {}
     for name, layout in trained.items():
-        leaves = [_node(shapes, path) for path in layout.paths]
+        leaves = [shaped[path] for path in layout.paths]
         expert = layout.expert_index
         values = layout.restored(tensors[name],
                                  [tuple(np.shape(leaf))[expert is not None:] for leaf in leaves])
@@ -2126,7 +2125,7 @@ def _restored(store: Variables, shapes: Variables, trained: Mapping[str, WeightL
                 continue
             bank = restored.get(path)
             if bank is None:
-                bank = restored[path] = np.array(_node(held, path), leaf.dtype)
+                bank = restored[path] = np.array(held[path], leaf.dtype)
             bank[expert] = value
     tree: dict = {}
     for path, value in restored.items():
