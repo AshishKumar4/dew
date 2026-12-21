@@ -41,7 +41,7 @@ from jax.experimental.layout import Format
 from jax.sharding import make_single_device_sharding
 from orbax.checkpoint import future
 
-from dew._coordination import from_every_process, spans_part_of_pool
+from dew._coordination import from_every_process, pool_size, spans_part_of_pool
 from dew.checkpoints._planes import (
     PLANES_MANIFEST,
     PlaneCodec,
@@ -401,7 +401,7 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
             # sampling only a bounded prefix on device without eagerly hosting every full tensor.
             local_maps = {infos[index].name: decide_compress_device(values[index], codec, replica_id=rep_id)
                           for index in planed if meta_writers[index]}
-            if not local and jax.process_count() > 1:
+            if not local and pool_size() > 1:
                 agreed_maps = {name: cmap for rank_map in from_every_process(local_maps)
                                for name, cmap in rank_map.items()}
             else:

@@ -256,14 +256,12 @@ def _check_codec_review_contracts(tmp_path, model, mesh1, lm_batch, prof_state, 
         NamedSharding(mesh1, P()),
     )
     big_dir = tmp_path / "big_planes"
-    orig_pc, orig_fep = jax.process_count, submesh.from_every_process
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(jax, "process_count", lambda: 2)
+        mp.setattr(submesh, "pool_size", lambda: 2)
         mp.setattr(submesh, "from_every_process", lambda val: [json.loads(json.dumps(val)), {}])
         handler = _handler(PlaneCodec(min_bytes=16384))
         with ocp.Checkpointer(handler) as ckpt:
             ckpt.save(str(big_dir / "s1"), args=ocp.args.PyTreeSave({"a": big, "b": big * 2.0}))
-    assert orig_pc and orig_fep
     host_sh = NamedSharding(mesh1, P(), memory_kind="pinned_host")
     with ocp.Checkpointer(_handler(PlaneCodec(min_bytes=16384))) as ckpt:
         got_host = ckpt.restore(
