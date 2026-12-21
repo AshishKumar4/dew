@@ -1873,6 +1873,9 @@ class Checkpoints:
             local.delete(stale)
         self._local_written = (step, identity)
         self._metadata = None
+        profiles = _profiles_at(snapshot.tree)
+        profile_metadata = None if profiles is None else {**_profile_record(profiles[1]),
+                                                          "at": _named(profiles[0])}
         enc = DELTA_ENCODING if (deltas or profile_deltas) else None
         with region("checkpoint.submit_local"):
             local.save(
@@ -1882,6 +1885,7 @@ class Checkpoints:
                 custom_metadata={
                     **step_record(state_tree, deltas, _laid, control, artifact, identity, saved=saved,
                                   profile_deltas=profile_deltas, delta_encoding=enc),
+                    "profiles": profile_metadata,
                     "processes": jax.process_count(),
                     "placement": written,
                     "grids": None if grids is None else [to_record(grid, Grid) for grid in grids],
@@ -2258,7 +2262,8 @@ class Checkpoints:
         placement = (snapshot.custom_metadata or {}).get("placement", {})
         if from_local:
             self._check_placement(step, state_tree, snapshot, recovery)
-        state_tree, targets, p_targets = _plane_templates(state_tree, deltas, p_path, p_deltas)
+        state_tree, targets, p_targets, p_base_targets = _plane_templates(
+            state_tree, deltas, p_path, p_deltas)
         _refuse_reshaped(state_tree, metadata, where)
         positioned = 'position' in stored and not mapping and share is not None
         if recovery is not None and recovery.lost:
@@ -2299,7 +2304,8 @@ class Checkpoints:
             restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                             deltas[path], local=from_local,
                                                             encoding=encoding))
-        return _decode_profile_averages_device(restored, p_path, p_targets, encoding), held, legacy
+        return _decode_profile_averages_device(
+            restored, p_path, p_targets, p_deltas, p_base_targets, encoding), held, legacy
 
     def _host_restored(self, step: int, snapshot, metadata, *, local: bool, asked=None) -> dict:
         """Restore every leaf (or `asked`) as host arrays, decoding EMA and chained profile deltas."""

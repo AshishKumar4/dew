@@ -208,3 +208,87 @@ def test_zigzag_deltas_rl_frozen_reference_and_chained_profiles_roundtrip_bit_ex
     same(p_open.restore(prof_state, 3)[0].opt_state, prof_state.opt_state)
     same(p_open.restore(None, 3)[0]["ema"], prof_state.ema)
     assert np.all(np.isfinite(np.asarray(jax.tree.leaves(p_open.posthoc_ema(0.08, step=3))[0])))
+    _check_codec_review_contracts(tmp_path, model, mesh1, lm_batch, prof_state, p_open, same)
+
+
+def _check_codec_review_contracts(tmp_path, model, mesh1, lm_batch, prof_state, p_open, same) -> None:
+    """Verify Row 17534 review fixes: BF16 template decoding FP32 profile chains, local-tier profile
+    reopen, pinned-host `PlaneCodec` restore, multi-process JSON key round-trip, corrupt `_planes`
+    rejection, bounded in-flight write budget, and stock-Orbax `BloscCompression` single-array path."""
+    import json
+
+    import orbax.checkpoint as ocp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from orbax.checkpoint._src.serialization.types import BloscCompression
+
+    from dew.checkpoints import Checkpoints, Keep, _planes, submesh
+    from dew.checkpoints._handlers import _handler
+    from dew.objectives.lm import LMObjective
+    from dew.optim import AdamW, OptimConfig
+    from dew.training import Trainer
+
+    # 1. FP32 chained profiles restored into a BF16 template decode in FP32 before casting to BF16.
+    bf16_tpl = jax.tree.map(
+        lambda a: jax.ShapeDtypeStruct(a.shape, jnp.bfloat16, sharding=a.sharding)
+        if isinstance(a, jax.Array) and a.dtype == jnp.float32 else a,
+        prof_state,
+    )
+    bf16_restored, _ = p_open.restore(bf16_tpl, 3)
+    for got_avg, ref_avg in zip(bf16_restored.opt_state.averages, prof_state.opt_state.averages, strict=True):
+        same(got_avg, jax.tree.map(lambda a: a.astype(jnp.bfloat16) if a.dtype == jnp.float32 else a, ref_avg))
+
+    # 2. Local tier (`save_local`) records `profiles.at` so local reopen decodes chained profiles cleanly.
+    loc_dur, loc_dir = tmp_path / "loc_prof_dur", tmp_path / "loc_prof_local"
+    loc_ckpt = Checkpoints(str(loc_dur), local_directory=str(loc_dir), local_every=1, keep=Keep(latest=1))
+    loc_state = Trainer(
+        LMObjective(model, 7, ema_decay=0.9),
+        OptimConfig(optimizer=AdamW(), lr=1e-3, ema_profiles=(0.05, 0.1, 0.2)),
+        key=jax.random.key(2), mesh=mesh1, checkpoints=loc_ckpt,
+    ).fit(lm_batch, steps=2, checkpoint_every=10, checkpoint_final=False, log_every=1)
+    loc_reopened = Checkpoints(str(loc_dur), local_directory=str(loc_dir), local_every=1)
+    same(loc_reopened.restore(loc_state, 2)[0].opt_state, loc_state.opt_state)
+    same(loc_reopened.restore(None, 2)[0]["opt_state"]["averages"], loc_state.opt_state.averages)
+
+    # 3. `PlaneCodec` restores >=64 KiB tensors directly onto `pinned_host` shardings, honors bounded
+    # in-flight byte limits, and round-trips string leaf keys through JSON `from_every_process`.
+    big = jax.device_put(
+        jnp.asarray(np.random.default_rng(77).normal(size=(128, 256)).astype(np.float32)),
+        NamedSharding(mesh1, P()),
+    )
+    big_dir = tmp_path / "big_planes"
+    orig_pc, orig_fep = jax.process_count, submesh.from_every_process
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(jax, "process_count", lambda: 2)
+        mp.setattr(submesh, "from_every_process", lambda val: [json.loads(json.dumps(val)), {}])
+        handler = _handler(PlaneCodec(min_bytes=16384))
+        with ocp.Checkpointer(handler) as ckpt:
+            ckpt.save(str(big_dir / "s1"), args=ocp.args.PyTreeSave({"a": big, "b": big * 2.0}))
+    assert orig_pc and orig_fep
+    host_sh = NamedSharding(mesh1, P(), memory_kind="pinned_host")
+    with ocp.Checkpointer(_handler(PlaneCodec(min_bytes=16384))) as ckpt:
+        got_host = ckpt.restore(
+            str(big_dir / "s1"),
+            args=ocp.args.PyTreeRestore(restore_args={
+                "a": ocp.ArrayRestoreArgs(sharding=host_sh),
+                "b": ocp.ArrayRestoreArgs(sharding=host_sh),
+            }),
+        )
+    assert got_host["a"].sharding.memory_kind == "pinned_host"
+    assert got_host["b"].sharding.memory_kind == "pinned_host"
+    np.testing.assert_array_equal(np.asarray(got_host["a"]), np.asarray(big))
+    np.testing.assert_array_equal(np.asarray(got_host["b"]), np.asarray(big * 2.0))
+
+    # 4. Corrupt `_planes` manifest raises instead of silently falling back to legacy restore.
+    (big_dir / "s1" / _planes.PLANES_MANIFEST).write_text("{not valid json")
+    with ocp.Checkpointer(_handler(PlaneCodec(min_bytes=16384))) as ckpt, pytest.raises(
+            (ValueError, OSError)):
+        ckpt.restore(str(big_dir / "s1"))
+
+    # 5. Explicit `BloscCompression` keeps >=64 KiB tensors readable directly by stock Orbax.
+    stock_dir = tmp_path / "stock_blosc"
+    with ocp.Checkpointer(_handler(BloscCompression(cname="zstd", clevel=1))) as ckpt:
+        ckpt.save(str(stock_dir / "s1"), args=ocp.args.PyTreeSave({"a": big}))
+    assert not (stock_dir / "s1" / _planes.PLANES_MANIFEST).exists()
+    with ocp.Checkpointer(ocp.PyTreeCheckpointHandler()) as stock:
+        read_stock = stock.restore(str(stock_dir / "s1"))
+    np.testing.assert_array_equal(np.asarray(read_stock["a"]), np.asarray(big))

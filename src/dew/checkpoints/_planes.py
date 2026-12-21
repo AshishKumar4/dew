@@ -14,7 +14,7 @@ import asyncio
 import base64
 import dataclasses
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol
 
 import jax
@@ -23,6 +23,7 @@ import numpy as np
 import orbax.checkpoint as ocp
 import tensorstore as ts
 import zstandard as zstd
+from etils import epath
 from orbax.checkpoint._src.serialization.types import BloscCompression, BloscShuffle, CompressionSpec
 
 PLANES_MANIFEST = "_planes"
@@ -135,6 +136,20 @@ def decide_compress(array, codec: PlaneCodec) -> dict[str, bool]:
     return {name: sample_compressible(plane, codec) for name, plane in split_planes(prefix)}
 
 
+def decide_compress_device(value: jax.Array, codec: PlaneCodec, *,
+                           replica_id: int | None = None) -> dict[str, bool]:
+    """Choose Zstd vs raw per plane by transferring only a bounded `sample_bytes` prefix from one shard."""
+    pnames = plane_names_for(value.dtype)
+    shard = next((s for s in value.addressable_shards
+                  if replica_id is None or s.replica_id == replica_id), None)
+    if shard is None or shard.data.size == 0:
+        return dict.fromkeys(pnames, True)
+    elem_cap = max(1, codec.sample_bytes // max(1, np.dtype(value.dtype).itemsize))
+    flat = shard.data.reshape(-1)
+    prefix = np.asarray(jax.device_get(flat[:min(elem_cap, int(flat.size))]))
+    return {name: sample_compressible(plane, codec) for name, plane in split_planes(prefix)}
+
+
 def dtype_from_name(name: str) -> np.dtype:
     """Parse a serialized NumPy/JAX float dtype name, including `bfloat16`."""
     return np.dtype(jnp.bfloat16) if name == "bfloat16" else np.dtype(name)
@@ -150,18 +165,38 @@ def _manifest_kvstore(param: ocp.type_handlers.ParamInfo, filename: str) -> dict
         param.replace(name=filename), use_ocdbt=False)["kvstore"]
 
 
-async def read_json_manifest(param: ocp.type_handlers.ParamInfo, filename: str) -> Mapping[str, object]:
-    """Read a step-level JSON object (`_planes` or `_sharding`), returning `{}` when absent."""
+def _validate_planes_manifest(parsed: Mapping[str, object]) -> dict[str, object]:
+    """Validate `_planes` manifest version and per-entry schema so corruption never falls back silently."""
+    out: dict[str, object] = {}
+    for key, desc in parsed.items():
+        if not isinstance(desc, Mapping) or desc.get("format") != "zipnn_v1":
+            raise ValueError(f"invalid _planes manifest entry for {key!r}: unsupported or corrupt format")
+        for req in ("dtype", "shape", "planes", "compressed"):
+            if req not in desc:
+                raise ValueError(f"invalid _planes manifest entry for {key!r}: missing {req!r}")
+        out[str(key)] = desc
+    return out
+
+
+async def read_json_manifest(param: ocp.type_handlers.ParamInfo, filename: str, *,
+                             validate_planes: bool = False) -> Mapping[str, object]:
+    """Read a step-level JSON object (`_planes` or `_sharding`), returning `{}` only when the file is absent
+    and propagating I/O, JSON, or schema errors when present."""
+    parent = getattr(param, "parent_dir", None) or (None if param.path is None else param.path.parent)
+    if parent is not None and not (epath.Path(parent) / filename).exists():
+        return {}
     try:
         store = await ts.open(
             {"driver": "json", "kvstore": _manifest_kvstore(param, filename)},
             open=True, context=param.ts_context)
         raw = await store.read()
-        unwrapped = raw.item() if isinstance(raw, np.ndarray) else raw
-        parsed = json.loads(unwrapped) if isinstance(unwrapped, str) else unwrapped
-        return dict(parsed) if isinstance(parsed, Mapping) else {}
-    except (ValueError, FileNotFoundError, OSError):
+    except FileNotFoundError:
         return {}
+    unwrapped = raw.item() if isinstance(raw, np.ndarray) else raw
+    parsed = json.loads(unwrapped) if isinstance(unwrapped, str) else unwrapped
+    if not isinstance(parsed, Mapping):
+        raise ValueError(f"{filename} manifest must be a JSON object, got {type(parsed).__name__}")
+    return _validate_planes_manifest(parsed) if validate_planes else dict(parsed)
 
 
 async def write_planes_manifest(entries: Sequence[tuple[ocp.type_handlers.ParamInfo, dict]]) -> None:
@@ -205,48 +240,103 @@ class _HostedArray(Protocol):
     def slices(self) -> Sequence[tuple[tuple[slice, ...], np.ndarray]]: ...
 
 
+class _ByteBudget:
+    """Async byte budget bounding simultaneous host + split-plane buffers when no Orbax limiter is bound."""
+
+    def __init__(self, limit_bytes: int):
+        self._limit = max(1, int(limit_bytes))
+        self._used = 0
+        self._cond = asyncio.Condition()
+
+    async def acquire(self, needed: int) -> int:
+        grant = min(max(1, int(needed)), self._limit)
+        async with self._cond:
+            while self._used + grant > self._limit:
+                await self._cond.wait()
+            self._used += grant
+        return grant
+
+    async def release(self, grant: int) -> None:
+        async with self._cond:
+            self._used = max(0, self._used - grant)
+            self._cond.notify_all()
+
+
+@dataclasses.dataclass(frozen=True)
+class PlaneWriteEntry:
+    """One lazy plane-encoded tensor write scheduled under the step's in-flight byte budget."""
+
+    host_fn: Callable[[], _HostedArray]
+    shape: tuple[int, ...]
+    shard_shape: tuple[int, ...]
+    dtype: np.dtype
+    local_bytes: int
+    param: ocp.type_handlers.ParamInfo
+    arg: ocp.SaveArgs
+    compress_map: Mapping[str, bool]
+    write_meta: bool
+
+
 async def write_plane_arrays(
-    entries: Sequence[
-        tuple[_HostedArray, ocp.type_handlers.ParamInfo, ocp.SaveArgs, Mapping[str, bool], bool]
-    ],
+    entries: Sequence[PlaneWriteEntry],
     codec: PlaneCodec,
+    *,
+    concurrent_bytes: int | None = None,
 ) -> None:
-    """Write every plane-encoded array's Zarr planes atomically using background threads for `rotl1`."""
+    """Write every plane-encoded array's Zarr planes under Orbax's in-flight byte limiter (or a fallback
+    byte budget), hosting and splitting each tensor lazily and releasing raw shards promptly."""
     if not entries:
         return
-    ocdbt = bool(entries[0][1].is_ocdbt_checkpoint)
+    ocdbt = bool(entries[0].param.is_ocdbt_checkpoint)
     transaction = ts.Transaction(atomic=True) if ocdbt else None
     proc = jax.process_index() if ocdbt else None
+    fallback_budget = _ByteBudget(concurrent_bytes) if concurrent_bytes is not None else None
 
-    async def write_one(array, param: ocp.type_handlers.ParamInfo, arg: ocp.SaveArgs,
-                        compress_map: Mapping[str, bool], write_meta: bool) -> None:
+    async def write_one(entry: PlaneWriteEntry) -> None:
+        param = entry.param
         await param.await_path_creation()
-        if not write_meta and not array.slices:
+        if not entry.write_meta and entry.local_bytes == 0:
             return
-        pnames = plane_names_for(array.dtype)
-        split_slices = await asyncio.to_thread(_split_slices, array.slices) if array.slices else []
+        # Charge both raw hosted shard and split-plane buffers (`2x`) to the active byte limiter.
+        charge = max(1, 2 * entry.local_bytes)
+        limiter = getattr(param, "byte_limiter", None)
+        grant = 0
+        if limiter is not None:
+            await limiter.wait_for_bytes(charge)
+        elif fallback_budget is not None:
+            grant = await fallback_budget.acquire(charge)
+        try:
+            array = await asyncio.to_thread(entry.host_fn)
+            pnames = plane_names_for(entry.dtype)
+            split_slices = await asyncio.to_thread(_split_slices, array.slices) if array.slices else []
+            del array
 
-        async def write_plane(pname: str) -> None:
-            pdt = plane_dtype_for(pname)
-            spec = ocp.type_handlers.get_json_tspec_write(
-                param.replace(name=f"{param.name}/{pname}"), use_ocdbt=ocdbt,
-                global_shape=array.shape, local_shape=array.shard_shape,
-                dtype=pdt, process_index=proc, arg=arg)
-            _set_plane_compressor(spec, bool(compress_map[pname]), codec.level)
-            if write_meta:
-                store = await ts.open(spec, create=True, open=True, context=param.ts_context,
-                                      transaction=transaction)
-            else:
-                spec["assume_metadata"] = True
-                store = await ts.open(spec, open=True, context=param.ts_context, transaction=transaction)
-            if split_slices:
-                await asyncio.gather(*(
-                    store[index].write(planes[pname], can_reference_source_data_indefinitely=True)
-                    for index, planes in split_slices))
+            async def write_plane(pname: str) -> None:
+                pdt = plane_dtype_for(pname)
+                spec = ocp.type_handlers.get_json_tspec_write(
+                    param.replace(name=f"{param.name}/{pname}"), use_ocdbt=ocdbt,
+                    global_shape=entry.shape, local_shape=entry.shard_shape,
+                    dtype=pdt, process_index=proc, arg=entry.arg)
+                _set_plane_compressor(spec, bool(entry.compress_map[pname]), codec.level)
+                if entry.write_meta:
+                    store = await ts.open(spec, create=True, open=True, context=param.ts_context,
+                                          transaction=transaction)
+                else:
+                    spec["assume_metadata"] = True
+                    store = await ts.open(spec, open=True, context=param.ts_context, transaction=transaction)
+                if split_slices:
+                    await asyncio.gather(*(
+                        store[index].write(planes[pname]) for index, planes in split_slices))
 
-        await asyncio.gather(*(write_plane(pname) for pname in pnames))
+            await asyncio.gather(*(write_plane(pname) for pname in pnames))
+            del split_slices
+        finally:
+            if limiter is not None:
+                await limiter.release_bytes(charge)
+            elif fallback_budget is not None:
+                await fallback_budget.release(grant)
 
-    await asyncio.gather(*(write_one(*entry) for entry in entries))
+    await asyncio.gather(*(write_one(entry) for entry in entries))
     if transaction is not None:
         await transaction.commit_async()
 

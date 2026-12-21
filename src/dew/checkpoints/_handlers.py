@@ -21,13 +21,14 @@ handler cuts every replicated array across its replicas however small, a slice p
 run's saves several times slower than slices of at least 1 MiB (row 3512)."""
 
 
-def _types(plane_codec: PlaneCodec | None = None) -> ocp.type_handlers.TypeHandlerRegistry:
+def _types(plane_codec: PlaneCodec | None = None,
+           *, concurrent_bytes: int | None = None) -> ocp.type_handlers.TypeHandlerRegistry:
     """Orbax's standard type handlers (`supported_types`), its jax.Array handler cutting no replica's
     slice below `REPLICA_SLICE_BYTES`. Built through Orbax's public API, that handler keeps no array
     metadata store, by which alone Orbax types a key it reads, so a step records each key's
     implementation itself (`key_record`), which a restore types the key's data by (`_keyed`)."""
     arrays = SubmeshArrays(min_slice_bytes_for_replica_parallel=REPLICA_SLICE_BYTES,
-                           plane_codec=plane_codec)
+                           plane_codec=plane_codec, concurrent_bytes=concurrent_bytes)
     host_arrays = PlaneNumpyArrays()
     return ocp.type_handlers.create_type_handler_registry(*(
         (kind, arrays if kind is jax.Array else host_arrays if kind is np.ndarray
@@ -47,11 +48,11 @@ def _handler(codec: CompressionSpec | PlaneCodec = CODEC, **options) -> ocp.PyTr
     arrays to pinned host memory with an explicit copy before it reads them."""
     plane_codec = codec if isinstance(codec, PlaneCodec) else None
     orbax_codec = codec.fallback if isinstance(codec, PlaneCodec) else codec
-    options = {"enable_pinned_host_transfer": True,
-               "type_handler_registry": _types(plane_codec=plane_codec), **options}
     # The bytes in flight Orbax's own handler gives the implementation it builds, which one handed to it is
     # given too: the implementation alone leaves them unbounded.
     budget = DEFAULT_CONCURRENT_GB * 10**9
+    options = {"enable_pinned_host_transfer": True,
+               "type_handler_registry": _types(plane_codec=plane_codec, concurrent_bytes=budget), **options}
     return ocp.PyTreeCheckpointHandler(**options, handler_impl=ocp.BasePyTreeCheckpointHandler(
         compression_spec=orbax_codec, save_concurrent_bytes=budget, restore_concurrent_bytes=budget,
         **options))

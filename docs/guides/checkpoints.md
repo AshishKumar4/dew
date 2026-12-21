@@ -374,13 +374,14 @@ A committed step can still be removed by the run's retention (`keep`) before the
 
 ## Reading a checkpoint with Orbax alone
 
-A step directory is an ordinary Orbax checkpoint of PyTree items, so Orbax opens it without Dew. `model` holds the counters, the variables and the EMA; `profiles` holds the post-hoc EMA averages, where the run keeps them; and `resume` holds every other field a resume reads. A step kept for some readers alone holds their items (`projected.json` beside them lists them), and a step an earlier Dew wrote, or a mapping saved in a train state's place, is one item, `default`:
+A step directory is an Orbax checkpoint of PyTree items (`model` holds the counters, variables, and EMA; `profiles` holds post-hoc EMA averages; `resume` holds every other field a resume reads; a step kept for some readers alone lists its items in `projected.json`; an older or mapping checkpoint is one item, `default`). Under the default `PlaneCodec` (`dew.checkpoints.CODEC`), floating-point tensors of at least 64 KiB are split into standard Zarr planes (`<leaf>/exp`, `<leaf>/mant`, or `<leaf>/hi` + `<leaf>/lo`) indexed by a `_planes` manifest beside `_sharding`, so opening default checkpoints through Orbax uses `dew.checkpoints._handler()` (or pass `codec=BloscCompression(...)` when saving if plain `ocp.PyTreeCheckpointHandler()` without Dew must open every large tensor at a single array path):
 
 ```python
 import orbax.checkpoint as ocp
+from dew.checkpoints._handlers import _handler  # or ocp.PyTreeCheckpointHandler() when saved with BloscCompression
 
 items = ("model", "resume")
-manager = ocp.CheckpointManager(directory, item_handlers={name: ocp.PyTreeCheckpointHandler() for name in items})
+manager = ocp.CheckpointManager(directory, item_handlers={name: _handler() for name in items})
 step = manager.latest_step()
 read = manager.restore(step, args=ocp.args.Composite(**{name: ocp.args.PyTreeRestore() for name in items}))
 tree = {name: value for item in items for name, value in dict(read[item]).items()}

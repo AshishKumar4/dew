@@ -502,9 +502,21 @@ def _decode_delta_tree(tree, targets: Mapping, reference: Mapping, encoding: str
     return jax.tree_util.tree_map_with_path(decoded, tree)
 
 
-def _decode_profile_averages_device(restored: Mapping[str, object], profiles_path: TreePath | None,
-                                    profile_targets: Mapping[int, Mapping], encoding: str) -> dict:
-    """Decode chained delta-encoded device profile averages (`averages[1:]`) sequentially."""
+def _cast_and_place(value: jax.Array, target) -> jax.Array:
+    """Cast `value` to `target.dtype` and place it onto `target.sharding` (including `pinned_host`)."""
+    if value.dtype != target.dtype:
+        value = value.astype(target.dtype)
+    sharding = getattr(target, "sharding", None)
+    return value if sharding is None else jax.device_put(value, sharding)
+
+
+def _decode_profile_averages_device(
+    restored: Mapping[str, object], profiles_path: TreePath | None,
+    profile_targets: Mapping[int, Mapping], profile_deltas: Mapping[int, Mapping],
+    base_targets: Mapping, encoding: str,
+) -> dict:
+    """Decode chained delta-encoded device profile averages (`averages[1:]`) in their stored dtypes before
+    casting and placing each returned leaf onto the template's dtype and memory kind."""
     out = dict(restored)
     if profiles_path is None or not profile_targets:
         return out
@@ -513,8 +525,27 @@ def _decode_profile_averages_device(restored: Mapping[str, object], profiles_pat
     if found is None:
         return out
     avgs = list(_averages_of(found))
+    stored_prev = _by_path(avgs[0])
+    if base_targets:
+        avgs[0] = jax.tree_util.tree_map_with_path(
+            lambda keys, leaf: _cast_and_place(leaf, base_targets[keys]) if keys in base_targets else leaf,
+            avgs[0],
+        )
     for slot in sorted(profile_targets):
-        avgs[slot] = _decode_delta_tree(avgs[slot], profile_targets[slot], _by_path(avgs[slot - 1]), encoding)
+        slot_targets = profile_targets[slot]
+        slot_stored = profile_deltas[slot]
+        next_prev = dict(stored_prev)
+
+        def decode_one(keys, planes, slot_targets=slot_targets, slot_stored=slot_stored,
+                       prev=stored_prev, next_prev=next_prev):
+            if keys not in slot_targets:
+                return planes
+            stored_val = _decode_delta(planes, prev[keys], np.dtype(slot_stored[keys].dtype), encoding)
+            next_prev[keys] = stored_val
+            return _cast_and_place(stored_val, slot_targets[keys])
+
+        avgs[slot] = jax.tree_util.tree_map_with_path(decode_one, avgs[slot])
+        stored_prev = next_prev
     return _with(out, profiles_path, _with_averages(opt, tuple(avgs)))
 
 
@@ -566,6 +597,21 @@ def _logical_averages(
     return tree
 
 
+def _stored_base_template(keys, leaf, stored_base: Mapping, recorded: dict):
+    """Ask `averages[0]` in its stored dtype on device when a template requests a different dtype or
+    `pinned_host`, recording the caller's target for post-chain cast and placement."""
+    if keys not in stored_base:
+        return leaf
+    want = stored_base[keys]
+    sharding = getattr(leaf, "sharding", None)
+    if np.dtype(leaf.dtype) == np.dtype(want.dtype) and (
+            sharding is None or sharding.memory_kind != "pinned_host"):
+        return leaf
+    recorded[keys] = leaf
+    dev_sharding = None if sharding is None else sharding.with_memory_kind("device")
+    return jax.ShapeDtypeStruct(want.shape, want.dtype, sharding=dev_sharding)
+
+
 def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
                      profile_deltas: Mapping[int, Mapping] | None = None):
     """`state_tree` (a restore's template) with each average and chained post-hoc profile stored as byte
@@ -576,16 +622,22 @@ def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
             templated, targets[path] = _plane_template(_at(state_tree, path), planes)
             state_tree = _with(state_tree, path, templated)
     profile_targets: dict[int, dict] = {}
+    profile_base_targets: dict = {}
     if profiles_path is not None and profile_deltas:
         opt = _at(state_tree, profiles_path)
         found = None if opt is None else _power_profiles(opt)
         if found is not None:
             avgs = list(_averages_of(found))
+            stored_base = next(iter(profile_deltas.values()))
+            avgs[0] = jax.tree_util.tree_map_with_path(
+                lambda keys, leaf: _stored_base_template(keys, leaf, stored_base, profile_base_targets),
+                avgs[0],
+            )
             for slot, planes in profile_deltas.items():
                 if slot < len(avgs):
                     avgs[slot], profile_targets[slot] = _plane_template(avgs[slot], planes)
             state_tree = _with(state_tree, profiles_path, _with_averages(opt, tuple(avgs)))
-    return state_tree, targets, profile_targets
+    return state_tree, targets, profile_targets, profile_base_targets
 
 
 def _fields_of(template, fields: Mapping[str, object]) -> dict | None:
