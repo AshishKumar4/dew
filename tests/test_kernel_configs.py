@@ -1513,8 +1513,13 @@ def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
         narrow = tiling.Tiles(128, 128, 256, 2, 1, family="tcgen05")
         deeper = dataclasses.replace(narrow, stages=3)
         spanned = dataclasses.replace(narrow, scale_span=4)
-        for tile in (narrow, deeper, spanned):
+        fourth = dataclasses.replace(narrow, stages=4)
+        for tile in (narrow, deeper, spanned, fourth):
             assert op.takes(ba, tile, slower)
+        # FP4 stages two codes a byte. Every legal slot is visible to the planner.
+        family = op.launch_family(ba, fourth, slower)
+        plan = resources.plan([op.launch_of(ba, fourth, slower)], family, slower, programs=1)
+        assert plan is not None and plan[0].stages >= fourth.stages
         steps = [op._priced(ba, tile, slower).step_seconds for tile in (narrow, deeper, spanned)]
         assert steps[0] > steps[1] > steps[2]
         assert op._walk_seconds(ba, spanned, slower) < op._walk_seconds(ba, narrow, slower)
