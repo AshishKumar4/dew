@@ -865,9 +865,10 @@ def _assert_unrecorded_deadlines(ci, tmp_path) -> None:
     # One-unit file with 900 s deadline keeps additive weight 150 s and never exports 900 s `work_seconds`.
     of = "tests/test_one_unit_dl.py"
     written(tmp_path, {"test_one_unit_dl.py": "def test_only(): pass\n"})
-    old_dur = (tmp_path / "tests/test_durations.json").read_text()
+    dur_path = tmp_path / "tests/test_durations.json"
+    old_dur = dur_path.read_text()
     try:
-        (tmp_path / "tests/test_durations.json").write_text(json.dumps({f"{of}::test_only": [150.0, None, 0]}))
+        dur_path.write_text(json.dumps({f"{of}::test_only": [150.0, None, 0]}))
         for work_in, want_work in (({}, None), ({f"3.12:0:{of}::test_only": 140.0}, 140.0)):
             got = _planned_file(ci, 480.0, {
                 "files": {f"3.12:{of}": 900.0}, "deadline_files": [f"3.12:{of}"],
@@ -875,7 +876,7 @@ def _assert_unrecorded_deadlines(ci, tmp_path) -> None:
             assert [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
                     for e in got] == [("", 150.0, 900.0, want_work)]
     finally:
-        (tmp_path / "tests/test_durations.json").write_text(old_dur)
+        dur_path.write_text(old_dur)
         (tmp_path / of).unlink(missing_ok=True)
 
 
