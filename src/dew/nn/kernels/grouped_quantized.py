@@ -381,3 +381,17 @@ class MosaicMxTgmm(_ScaledTgmm):
     along their feature axes and reads block scales as `MosaicMxGmm` does."""
 
     BLOCK_SCALED: ClassVar[bool] = True
+
+    def _stored_rows(self, ba) -> int:
+        from .templates import axes
+        from .templates.gemm.row_tiles import TMA_ROWS
+
+        return axes.whole(ba.arguments.get('output_rows', self._generated_extents(ba)[0]), TMA_ROWS)
+
+    def _aligned_operands(self, ba, target, *, config):
+        # Scale tiles pad the loads and MMA grid. Keep the smaller store
+        # extent on the aligned binding, including when a probe aligns it again.
+        aligned = super()._aligned_operands(ba, target, config=config)
+        if aligned is ba:
+            return ba
+        return type(ba)(ba.op, {**aligned.arguments, 'output_rows': self._stored_rows(ba)})

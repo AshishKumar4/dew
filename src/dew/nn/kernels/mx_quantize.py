@@ -2,7 +2,9 @@
 magnitude's exponent and their E4M3 codes, the blocks along the source's last axis or, for a product that
 contracts the source's rows (a kernel gradient's tokens, a bank read transposed), along its rows with the
 codes written transposed, as `formats.MxFp8.quantized` states the rule, whose XLA arithmetic takes a pass
-for the block maximum, another for the scale's select and another for the codes' convert; and a gated MLP's
+for the block maximum, another for the scale's select and another for the codes' convert; a source a product
+and its kernel gradient both read coded in both orientations by one launch reading it once
+(`quantized_both`); and a gated MLP's
 hidden activation of a joined gate||up product quantized in the same one launch (`gated_launch`), never
 stored. Its selector (`QUANTIZE`) takes the launch where the products it feeds run block-scaled
 (`takes_launch`), else XLA's arithmetic."""
@@ -93,6 +95,22 @@ def quantized(x: jax.Array, *, transpose: bool, live: jax.Array | None = None, r
                   rounded_to=rounded_to, tiled=tiled)
 
 
+def quantized_both(x: jax.Array, *, live: jax.Array | None = None, rounded_to=None,
+                   tiled: tuple[bool, bool] = (False, False)
+                   ) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]] | None:
+    """`x`'s MXFP8 codes and scales blocked along its last axis, then along its rows with the codes written
+    transposed (`quantized`'s two orientations, each `tiled` as given), from one launch that reads `x` once,
+    where the selector takes the launch for both; None where XLA's arithmetic does either."""
+    if not all(launched(QUANTIZE, x, transpose=transpose) for transpose in (False, True)):
+        return None
+    from dew.nn.kernels.templates.rows import Coded
+
+    outputs = (Coded(transpose=False, tiled=tiled[0]), Coded(transpose=True, tiled=tiled[1]))
+    rows, columns = _codes(jax.lax.stop_gradient(x), outputs, interpret=interpreted(), live=live,
+                           rounded_to=rounded_to)
+    return rows, columns
+
+
 def launched(op: Op[QuantizeCase], x, *, transpose: bool, whole: bool | None = None) -> bool:
     """Whether `op` (`QUANTIZE`, `nvfp4_quantize.QUANTIZE`) runs its launch on `x` (blocked along its rows
     with `transpose`, each group's), as its selector decides (`QuantizeCase`); `whole`, whether the launch
@@ -123,14 +141,25 @@ def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, i
     `tiled`, the scales stored in their block-scale tiles (`mosaic_sm100.scales_tiled`'s shape) as the
     products read them. The shared block map (`rows.map_blocks`) walks its blocks of 32 along the source's
     columns or, transposed, its rows."""
+    from dew.nn.kernels.templates.rows import Coded
+
+    (codes,) = _codes(x, (Coded(transpose=transpose, tiled=tiled),), interpret=interpret, tile=tile,
+                      warps=warps, live=live, rounded_to=rounded_to)
+    return codes
+
+
+def _codes(x: jax.Array, outputs: tuple, *, interpret: bool, tile: tuple[int, int] | None = None,
+           warps: int | None = None, live: jax.Array | None = None,
+           rounded_to=None) -> tuple[tuple[jax.Array, jax.Array], ...]:
+    """The codes and scales of `x` in each of `outputs` (`rows.Coded`: `launch`'s each), one launch reading
+    each tile once and coding it in each (`rows.map_coded`)."""
     from dew.nn.kernels.templates import rows
 
     coded = _coded if rounded_to is None else functools.partial(_coded, rounded_to=jnp.dtype(rounded_to))
-    codes, scales = rows.map_blocks(x, coded, block=MXFP8.depth,
-                                    name="mx_quantize", transpose=transpose, interpret=interpret,
-                                    code_dtype=jnp.float8_e4m3fn, live=live, tile=tile, warps=warps,
-                                    tiled=tiled)
-    return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale)
+    pairs = rows.map_coded(x, coded, block=MXFP8.depth, name="mx_quantize", outputs=outputs,
+                           interpret=interpret, code_dtype=jnp.float8_e4m3fn, live=live, tile=tile,
+                           warps=warps)
+    return tuple((codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale)) for codes, scales in pairs)
 
 
 def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept: bool = False, codec=None,

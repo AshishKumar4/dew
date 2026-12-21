@@ -442,19 +442,20 @@ class RowNorm:
     it loads its operand (an attention prologue, `dew.nn.attention.scaled_dot_product_attention`'s
     `query_prologue`), which JAX differentiates as written (`RMSNorm.rows`); `whole` is its module's own call
     (`rms_normalized` at its `implementation`), what a call taking the norm before it runs, as its model's
-    eager program does."""
+    eager program does. Its `dtype` None, the rows' own; its `inverse`, where given, the rows' inverse root
+    mean square a caller formed (a projection's fp32 totals, `RmsRead`), none formed again."""
 
     epsilon: float
-    dtype: str
+    dtype: str | None
     scale_offset: bool
     scale_after_cast: bool
     implementation: str = 'auto'
     axes: LogicalAxes | None = None
     """The rows' logical axes, which its module's call places its kernel by and constrains its output to."""
 
-    def __call__(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
-        return _rms_body(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
-                         fp32_statistics=True, rounding=_cast_through)
+    def __call__(self, x: jax.Array, weight: jax.Array | None = None, *, inverse=None) -> jax.Array:
+        return _rms_body(x, weight, self.epsilon, self.dtype or x.dtype, self.scale_offset,
+                         self.scale_after_cast, fp32_statistics=True, rounding=_cast_through, inverse=inverse)
 
     def whole(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
         normed = rms_normalized(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
@@ -466,6 +467,16 @@ def _cast_through(x: jax.Array, dtype) -> jax.Array:
     """`x` rounded to `dtype` by the cast there and back (`RowNorm`'s rounding): the one a kernel's prologue
     lowers, which holds no optimization barrier nor reduced precision."""
     return x.astype(dtype).astype(x.dtype)
+
+
+@dataclasses.dataclass(frozen=True)
+class RmsRead:
+    """A norm reading a projection's fp32 row totals, as its consumer's price asks it: its arithmetic
+    (`norm`, a `RowNorm` given the inverse the totals make) and its weight's abstract `scale` beside it, no
+    weight retained in the projection's trace."""
+
+    norm: RowNorm
+    scale: jax.ShapeDtypeStruct | None
 
 
 class Squared(NamedTuple):
@@ -514,12 +525,30 @@ class RMSNorm(nn.Module):
     mamba_ssm's Block and transformers' Mamba blocks cast the residual to the norm weight's dtype before
     the norm (`self.norm(residual.to(dtype=self.norm.weight.dtype))`)."""
 
-    @property
-    def reads_squares(self) -> bool:
-        """A whole row's FP32 total is the statistic this norm consumes."""
-        return (self.fp32_statistics and self.groups == 1 and self.activation is None
-                and self.implementation == 'auto' and type(self).__call__ is RMSNorm.__call__
-                and type(self).seam is RMSNorm.seam)
+    @nn.nowrap
+    def square_read(self, rows) -> RmsRead | None:
+        """Bind the call consuming a projection's FP32 totals on its residual rows."""
+        if not (self.fp32_statistics and self.groups == 1 and self.activation is None
+                and type(self).__call__ is RMSNorm.__call__
+                and type(self).seam is RMSNorm.seam):
+            return None
+        weight = self.weight(rows.shape[-1])
+        # The projection supplies complete local rows. The norm replicates
+        # the weight and applies it at its stored dtype on every row shard.
+        scale = None if weight is None else jax.ShapeDtypeStruct(weight.shape, weight.dtype)
+        dtype = self._norm_result_dtype(weight)
+        return RmsRead(RowNorm(self._epsilon(jnp.float32), None if dtype is None else jnp.dtype(dtype).name,
+                               self.scale_offset, self.scale_after_cast, self.implementation), scale)
+
+    @nn.nowrap
+    def _norm_result_dtype(self, scale):
+        if self.dtype is not None:
+            return self.dtype
+        return scale.dtype if self.weight_dtype_reads and scale is not None else None
+
+    @nn.nowrap
+    def _epsilon(self, dtype):
+        return float(jnp.finfo(at_least_fp32(dtype)).eps) if self.epsilon is None else self.epsilon
 
     def __call__(self, x, *, axes=None):
         """The norm of `x`. `axes`, `x`'s logical axes, place the fused kernel on a mesh."""
@@ -568,8 +597,7 @@ class RMSNorm(nn.Module):
         if (not self.fp32_statistics or self.groups != 1 or self.activation is not None
                 or self.weight_dtype_reads or retyped or wide):
             return None
-        epsilon = float(jnp.finfo(at_least_fp32(dtype)).eps) if self.epsilon is None else self.epsilon
-        return RowNorm(epsilon, jnp.dtype(dtype).name, self.scale_offset, self.scale_after_cast,
+        return RowNorm(self._epsilon(dtype), jnp.dtype(dtype).name, self.scale_offset, self.scale_after_cast,
                        self.implementation, axes)
 
     def seam(self, x, branch=None, *, axes=None):
@@ -583,11 +611,9 @@ class RMSNorm(nn.Module):
         # An injected write is formed in the stream's dtype (`Injected`).
         injected = isinstance(branch, Injected)
         stream_dtype = x.dtype if branch is None or injected else jnp.result_type(x, branch)
-        epsilon = (float(jnp.finfo(at_least_fp32(stream_dtype)).eps) if self.epsilon is None
-                   else self.epsilon)
+        epsilon = self._epsilon(stream_dtype)
         scale = self.weight(x.shape[-1])
-        dtype = (self.dtype if self.dtype is not None
-                 else scale.dtype if self.weight_dtype_reads and scale is not None else x.dtype)
+        dtype = self._norm_result_dtype(scale) or x.dtype
         shape = None
         if self.groups != 1 or injected:
             # A plain residual summed first, as it broadcasts; then the groups' own last axis, which the one
@@ -617,11 +643,9 @@ class RMSNorm(nn.Module):
 
             read = collapse_by(pre, streams)
             return read, self(read, axes=axes)
-        epsilon = (float(jnp.finfo(at_least_fp32(streams.dtype)).eps) if self.epsilon is None
-                   else self.epsilon)
+        epsilon = self._epsilon(streams.dtype)
         scale = self.weight(streams.shape[-1])
-        dtype = (self.dtype if self.dtype is not None
-                 else scale.dtype if self.weight_dtype_reads and scale is not None else streams.dtype)
+        dtype = self._norm_result_dtype(scale) or streams.dtype
         return collapsed_rms_normalized(streams, pre, scale, epsilon, dtype, self.scale_offset,
                                         self.scale_after_cast, self.fp32_statistics,
                                         implementation=self.implementation, axes=axes,

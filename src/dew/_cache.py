@@ -1276,6 +1276,13 @@ OFFLOADED = _context((), priced=False)
 as `RECOMPUTED` and `RETAINED` are; registered after `TUNING_READS` so existing context labels never
 shift."""
 
+DEPTH_CONTIGUOUS = _context(default_value=frozenset(), priced=False)
+"""The stored paths (key names) of the weights the program traced reads with their depth contiguous
+(`dew.inference.serving_kernel.parameter_formats`), keyed on as `GATHERED` is: each projection reading one
+presents that matrix as it lies (`dew.nn.kernels.projections.depth_contiguous`), so no launch relayouts a
+weight, and a program traced over one physical order is never run over another; registered after
+`OFFLOADED` so existing context labels never shift."""
+
 
 def keeps_picks() -> bool:
     """Whether this process reads and stores GPU picks, XLA's and the

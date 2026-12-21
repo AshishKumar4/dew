@@ -202,7 +202,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     read, plan = compute, None
     if (before is None and lhs.dtype != compute
             and generation.Choice.GEMM_PROLOGUE in grouped_matmul.required(stages)):
-        read, plan = widened_read(lhs, rhs, compute, precision)
+        read, plan = widened_read(lhs, rhs, compute, precision, paired=paired)
     before = _prologued(before, prologue_meaning, prologue_tiling)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': group_sizes is None and layer is None}
@@ -226,7 +226,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         if plan is not None:
             return plan.forward(lhs, rhs, held(group_sizes), epilogue, epilogue_arrays, epilogue_axes,
                                 dtypes, several=several, first=first, gather=gather, scatter=scatter,
-                                stages=stages, visible_epilogue=shared["visible_epilogue"], **plain)
+                                stages=stages, visible_epilogue=shared["visible_epilogue"], paired=paired,
+                                **plain)
         return _gemm(lhs.astype(read), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, gather=gather, beside=beside,
                      selected=selected, rows_dtype=lhs.dtype, **shared)
@@ -859,10 +860,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None,
             epilogue: Callable | None = None, epilogue_sides: tuple = ((), ()), summed_as=None,
             stages: tuple[generation.Choice, ...] = ()) -> jax.Array:
-    """`gemm_t` of side operands checked (`sides.split`), its groups the call's, each operand multiplied
-    whole: in the wider of their dtypes (a wider cotangent never rounded to the rows'), stored through
-    `epilogue` where given, beside its side operands and their axes (`epilogue_sides`,
-    `sides.gradient_sides`')."""
+    """Multiply in the joint operand dtype and apply the store after the complete gradient sum."""
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import (
         cells_mapped,
@@ -872,9 +870,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         transposed_hooks,
     )
 
-    # A mesh splitting the gradient's rows or columns alone (an Explicit FSDP axis's on the rows' columns, a
-    # tensor axis's on the cotangent's, an epilogue's sides of them), each device's cells its own launch over
-    # the rows whole (`cells_mapped`).
+    # Each device computes its gradient cells over the full contraction.
     if (mapped := cells_mapped(functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
             interpret_on_cpu=interpret_on_cpu, stages=stages), lhs, rhs, group_sizes,
@@ -906,33 +902,36 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         def own(*, formed):
             product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype),
                                formed=formed)
-            return called(lhs.astype(compute), rhs.astype(compute), out_dtype=out_dtype, hooks=hooks,
+            bound = dataclasses.replace(hooks, formation=counts) if formed else hooks
+            return called(lhs.astype(compute), rhs.astype(compute), out_dtype=out_dtype, hooks=bound,
                           promoted=product.promoted, summed_as=summed), product
 
         def partial(*, plan):
             product = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
-            call = called(*plan.operands(lhs.shape, rhs.shape), out_dtype=jnp.float32,
-                          hooks=Hooks(fn, axes, prologue_broadcast=broadcast, ranges=parts),
-                          promoted=product.promoted, epilogue_operands=())
-            return call, product
+            operands = plan.operands(lhs.shape, rhs.shape)
+            shape = (group_sizes.shape[0], lhs.shape[1] // parts, rhs.shape[1])
+            for term in plan.previews(shape, epilogue, epilogue_arrays, epilogue_axes, (out_dtype,), stages,
+                                      prior_axes=hook_sides.GRADIENT_AXES):
+                bound = Hooks(fn, axes, term.hook, term.axes, prologue_broadcast=broadcast, ranges=parts)
+                call = called(*operands, out_dtype=term.outputs[0], hooks=bound,
+                              promoted=product.promoted, summed_as=jnp.float32, epilogue_operands=term.sides)
+                yield call, product, term.stages
 
         split = partial if counts and (prologue is None or counts[0] == 1) else None
-        partial_whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables) if split else whole
-        forms, plan = parts_route(own, counts, whole, split, parts_whole=partial_whole)
+        forms, plan = parts_route(own, counts, whole, split, stages=stages, epilogue=epilogue)
         if plan is not None:
-            def part(left, right, finish, arrays, axes, dtypes, *, final, stages):
-                sides = arrays, axes
-                store = final and bool(stages)
-                out = _gemm_t(left, right, None if dense else group_sizes, prologue, prologue_arrays,
-                              prologue_axes, out_dtype=dtypes[0] if store else jnp.float32,
-                              precision=precision, interpret_on_cpu=interpret_on_cpu,
-                              gather=tables if tabled else None, summed_as=jnp.dtype(jnp.float32),
-                              epilogue=finish if store else None,
-                              epilogue_sides=sides if store else ((), ()), stages=stages)
-                return out if store else _stored_through(finish, out, dtypes[0], sides)
+            def part(left, right, term):
+                return _gemm_t(left, right, None if dense else group_sizes, prologue, prologue_arrays,
+                               prologue_axes, out_dtype=term.outputs[0], precision=precision,
+                               interpret_on_cpu=interpret_on_cpu, gather=tables if tabled else None,
+                               summed_as=jnp.dtype(jnp.float32), epilogue=term.hook,
+                               epilogue_sides=(term.sides, term.axes), stages=term.stages)
 
-            return plan.issue(part, lhs, rhs, epilogue, epilogue_arrays, epilogue_axes,
+            sums = plan.issue(part, lhs, rhs, epilogue, epilogue_arrays, epilogue_axes,
                               (out_dtype,), prior_axes=hook_sides.GRADIENT_AXES, stages=stages)
+            if plan.separate:
+                return _stored_through(epilogue, sums, out_dtype, (epilogue_arrays, epilogue_axes))
+            return sums
         call, product = own(formed=forms)
         launch = grouped_matmul.launched(*call, product=product, whole=whole, stages=stages)
         direct = not interpret and not targets.tpu(generation.gpu_target())
@@ -1821,16 +1820,15 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             _gemm_call, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
             epilogue_arrays, epilogue_axes, dtypes, several=several, transpose_rhs=transpose_rhs,
             interpret=interpret, precision=precision, dense=dense, paired=paired, first=first, gather=gather,
-            scatter=scatter, summed_as=summed_as, joined=joined, beside=beside, chained=chained)
-        # A user's epilogue runs on the last part alone, handed its whole output there where no fragment
-        # computes it (`grouped_matmul._output_launch`): the parts launch as the product's own.
+            scatter=scatter, summed_as=summed_as, joined=joined, beside=beside, chained=chained,
+            formation=counts)
+        # Include the actual grouped output restriction when deciding the last term.
         parts = None if (prologue is not None or paired is not None or scatter is not None or several
                          or chained) else functools.partial(
-            in_bf16, lhs, rhs, group_sizes, None, (), (),
-            *((None, (), ()) if visible_epilogue else (epilogue, epilogue_arrays, epilogue_axes)), dtypes,
+            in_bf16, lhs, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes, dtypes,
             several=False, transpose_rhs=transpose_rhs, interpret=interpret, precision=precision, dense=dense,
-            paired=None, first=first, gather=gather, scatter=None, summed_as=summed_as)
-        forms, plan = parts_route(own, counts, whole, parts)
+            paired=None, first=first, gather=gather, scatter=None, summed_as=summed_as, stages=stages)
+        forms, plan = parts_route(own, counts, whole, parts, stages=stages, epilogue=epilogue)
         if plan is not None:
             return plan.forward(lhs, rhs, group_sizes, epilogue, epilogue_arrays, epilogue_axes, dtypes,
                                 several=several, first=first, gather=gather, scatter=scatter, stages=stages,
@@ -1900,7 +1898,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
 def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                epilogue_axes, dtypes, *, several: bool, transpose_rhs: bool, interpret: bool,
                precision: jax.lax.PrecisionLike, dense: bool, paired, first, gather, scatter,
-               summed_as: tuple, joined=None, beside: tuple = (), chained: tuple = (), formed: bool = False):
+               summed_as: tuple, joined=None, beside: tuple = (), chained: tuple = (), formed: bool = False,
+               formation=None):
     """`_gemm`'s grouped call of its operands (`grouped_matmul.gmm_call`'s launches, arguments and options)
     and the product it declares: one construction for the launch it runs and for a reverse pass's question
     of which launch a call would run (`_keeps_launch`), its operands arrays or, a question's, abstract
@@ -1917,7 +1916,7 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     stated = tuple(dtype.name for dtype in dtypes) if several and not beside else None
     hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated, prologue_broadcast=before_broadcast,
                   epilogue_broadcast=after_broadcast, out_forms=stated_forms(epilogue) if stated else None,
-                  ranges=parts)
+                  ranges=parts, formation=formation if formed else None)
     product = declared(lhs.dtype, precision, outputs=summed_as or dtypes, operands=(lhs.dtype, rhs.dtype),
                        formed=formed)
     def cast(matrix):

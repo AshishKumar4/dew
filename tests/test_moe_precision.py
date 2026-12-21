@@ -636,6 +636,47 @@ def test_an_expert_layers_gate_and_up_launch_reads_each_routes_token_where_it_li
                         for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]
 
 
+@pytest.mark.parametrize(("devices", "passes"), [(1, 1), (2, 1), (2, 2)])
+def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores(devices, passes):
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.nn.kernels.lowered import kernel_launches
+    from dew.nn.moe import ExpertMLP
+    from dew.nn.sharding import gathered_over
+
+    tokens, experts, depth, hidden = 8192, 256, 2048, 512
+    layer = ExpertMLP(num_experts=experts, hidden_features=hidden, out_features=depth,
+                      dtype=jnp.bfloat16, activation="swiglu")
+    x = jax.ShapeDtypeStruct((tokens, depth), jnp.bfloat16)
+    weights = jax.ShapeDtypeStruct((tokens, 8), jnp.float32)
+    routes = jax.ShapeDtypeStruct((tokens, 8), jnp.int32)
+    params = jax.eval_shape(layer.init, jax.random.key(0), x, weights, routes)["params"]
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103", devices), ("fsdp",),
+                             axis_types=(jax.sharding.AxisType.Explicit,))
+    split = P("fsdp") if mesh.size > 1 else P()
+
+    def step(p, x, w, ids, dy):
+        def call(p, x, w):
+            p = jax.tree.map(lambda a: gathered_over(a, split, {"fsdp"}, dtype=layer.dtype), p)
+            for _ in range(passes):
+                x = layer.apply({"params": p}, x, w, ids)
+            return x
+        y, pull = jax.vjp(call, p, x, w)
+        return y, pull(dy)
+
+    args = jax.tree.map(lambda v: v.update(sharding=NamedSharding(mesh, split)),
+                        (params, x, weights, routes, x))
+    with jax.set_mesh(mesh), compiling_for("sm103", mesh), jax.default_matmul_precision("tensorfloat32"):
+        trained = dew.jit(step).trace(*args).lower(lowering_platforms=("cuda",))
+    banks = [entry for c, count in kernel_launches(trained) if c.name.startswith("dew_tgmm")
+             for _ in range(int(count)) for entry in c.signature[1]]
+    # A completed gradient owns its FP32 result buffer. Even a single
+    # pass must keep each shard's full bank compact before reduce-scatter.
+    stored = "f32" if devices == passes == 1 else "bf16"
+    assert sorted(banks) == sorted([(v.shape, stored) for v in jax.tree.leaves(params)] * passes)
+
+
 def test_an_expert_layers_down_projection_reads_each_tokens_cotangent_where_it_lies():
     """An expert layer's combined dispatch hands its down projection the weighed sum of its rows into their
     tokens (`combined.Combined`): on an H100 the projection's input gradient reads each slot's token's

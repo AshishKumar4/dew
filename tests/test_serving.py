@@ -116,13 +116,13 @@ def test_a_server_decoding_on_one_device_prefills_its_split_rows_through_each_de
         assert_same_draws(ticket.result(), lone)
 
 
-PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8}
+PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8, "gated_streams": 8, "qkvz": 8}
 """Each case's declared draws of the packed layout against the plain one (check 1), sized by `seeds_for` on
 an EPYC 7713 (x86-64-v3, the level that needs most) and a 9684X, the decoder's heads 16 wide."""
 
 
 @attending("reference")
-@pytest.mark.parametrize("case", ["kv_shared", "k_eq_v", "output_gate"])
+@pytest.mark.parametrize("case", PACKED_SEEDS)
 def test_inference_projection_layout_preserves_special_attention_logits(case):
     """The inference layout of a decoder's projections (`inference_projections`, its projections packed)
     over a decoder that shares its last layer's keys and values, reads its values from its keys, or gates
@@ -131,13 +131,26 @@ def test_inference_projection_layout_preserves_special_attention_logits(case):
     weights and tokens."""
     from model_support import float64_twin
 
-    from dew.nn.projections import inference_projections
+    from dew.nn.projections import inference_projections, projection_groups, unpacked
 
     model = CausalTransformer(
         vocab_size=VOCAB, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1, head_dim=16,
         mlp_features=64, max_seq_len=64,
         kv_shared_layers=(1,) if case == "kv_shared" else None, attention_k_eq_v=case == "k_eq_v",
         v_norm=case == "k_eq_v", output_gate=case == "output_gate")
+    if case in ("gated_streams", "qkvz"):
+        from dew.nn.engram import Engram
+        from dew.nn.hyper_connections import HyperConnections
+        from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+
+        mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4,
+                                   linear_key_head_dim=8, linear_value_head_dim=8,
+                                   linear_conv_kernel_dim=4, fused_in_proj=case == "qkvz")
+        lookup = Engram(layer_ids=(0,), num_embeddings=(), max_ngram_size=2, vocab_size=32,
+                        n_heads=2, head_dim=8, compressed_vocab_size=32, ple_conv_kernel_size=2)
+        model = model.clone(vocab_size=32, dtype=jnp.bfloat16, mixer=mixer, pre_norms=False,
+                            hyper_connections=HyperConnections(hc_mult=4, head="gated", hc_lowrank=16),
+                            engram=lookup, final_norm=False)
     init = jax.jit(lambda key, tokens: nn.unbox(model.init(key, tokens)))
 
     def draw(seed):
@@ -152,6 +165,14 @@ def test_inference_projection_layout_preserves_special_attention_logits(case):
         out = module.apply(variables, tokens)
         return {"logits": out, "each": tuple(out.reshape(-1))}
 
+    if case in ("gated_streams", "qkvz"):
+        original, packed, _ = draw(0)
+        groups = projection_groups(model, original)
+        assert {"down_inject_proj", "in_proj_all", "kv_proj"} <= {group.packed for group in groups}
+        restored = unpacked(model, packed)
+        assert jax.tree.structure(restored) == jax.tree.structure(original)
+        for before, after in zip(jax.tree.leaves(original), jax.tree.leaves(restored), strict=True):
+            np.testing.assert_array_equal(before, after)
     wide = float64_twin(model)
     assert_as_exact(lambda variables, packed, tokens: logits(model, packed, tokens),
                     dew_path(lambda variables, packed, tokens: logits(model, variables, tokens)), draw,
@@ -224,15 +245,18 @@ a page of four tokens' keys (512 bytes, beside their values' bounds), so a host 
 pages."""
 
 
-def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_each_wait():
-    """A server's decode step compiled for an H100 (sm90, compile-only) through the real serving compilation
+@pytest.mark.parametrize(("target", "slots"), [("sm90", 2), ("sm103", 1), ("sm100", 1)])
+def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
+    """A server's decode step through the real serving compilation
     path (`resident_formats` -> `decode_programs` with real layouts/donation -> `settled_executable`, rows
     17550, 17779): its projections' launches read their matrices ahead of their waits (`compiling.SETTLED`),
     the compiled step writes none of them first (`compiling.settled_reads`), and compiling the same program
-    unstated emits zero settled reads."""
+    unstated emits zero settled reads. On a single decode row the reduction takes the
+    weights in their depth-contiguous layout without transposing a matrix."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
+    from dew.batch import unboxed
     from dew.inference import serving_kernel
     from dew.nn.kernels import generation
     from dew.nn.kernels.options import compiler_options
@@ -244,9 +268,9 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
     # Its weights held in the dtype its projections read, each read as it is held.
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
                           jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
-    server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)), slots=2,
+    server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)), slots=slots,
                               capacity=64)
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
+    mesh = Mesh(np.array(generation.compile_only_gpus(target)), ("data",))
     on_gpu = NamedSharding(mesh, PartitionSpec())
 
     def placed(tree):
@@ -269,18 +293,137 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
     arguments = (server.model, variables, server.pad_id, server.rows.placement, 1, resident, carried, None,
                  server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head)
 
-    with compiling_for("sm90", mesh):
+    with compiling_for(target, mesh):
+        weights = serving_kernel.parameter_formats(variables, slots)
         formats, _ = serving_kernel.resident_formats(
             server.model, variables, server.pad_id, server.rows.placement, 1, shapes, shardings, None,
-            server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head)
-        decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options())
-        compiled, settled = serving_kernel.settled_executable(decode_program.executable, arguments)
+            server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head,
+            weights=weights)
+        decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options(), weights=weights)
+        compiled, settled = serving_kernel.settled_executable(
+            decode_program.executable, arguments, contiguous=serving_kernel.contiguous_paths(weights))
+        if slots == 1:
+            inputs = unboxed(compiled.input_formats[0][0])
+            kernels = [fmt for path, fmt in jax.tree_util.tree_leaves_with_path(inputs)
+                       if leaf_name(path) == "kernel"]
+            assert kernels and all(fmt.layout.major_to_minor == (1, 0) for fmt in kernels)
+            # Even one transpose of a dense kernel would fill this workspace.
+            assert compiled.memory_analysis().temp_size_in_bytes < model.emb_features ** 2 * 2
+            return
         unstated_args = (*arguments, False)
         unstated = decode_program.executable(*unstated_args)
 
     assert settled is True
     assert settled_count(compiled) > 0
     assert settled_count(unstated) == 0
+
+
+def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_they_lie():
+    """A one-row server lays its dense kernels and expert banks depth-contiguous (`parameter_formats`), and
+    its mixed step multiplies a prompt's rows by the same weights. Each product reads its matrix as it lies:
+    the decode row reduces a laid kernel along the contiguous depth (XLA) while a row-major kernel beside it
+    keeps its vector, a prompt's rows take the launches a row-major weight's would, and no kernel or bank
+    is transposed for either (sm103, compile-only)."""
+    import re
+
+    from flax import linen as nn
+    from jax.experimental.layout import Format, Layout
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew import _cache
+    from dew.nn import moe
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import generation
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    width, hidden, experts, slots = 1024, 256, 16, 4
+    names = ("gate_proj", "up_proj", "down_proj")
+    mixture = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16)
+
+    class Projected(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            laid = Dense(width, use_bias=False, dtype=jnp.bfloat16, name="laid_proj")(x)
+            return Dense(width, use_bias=False, dtype=jnp.bfloat16, name="row_proj")(laid)
+
+    def spec(shape, dtype=jnp.bfloat16):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=on_gpu)
+
+    kernel = spec((width, width))
+    banks = (spec((experts, width, hidden)), spec((experts, width, hidden)), spec((experts, hidden, width)))
+    weights = {f"bf16[{','.join(map(str, leaf.shape))}]" for leaf in (kernel, *banks)}
+
+    def step(x, kernel, row, banks, routing, ids):
+        y = Projected().apply({"params": {"laid_proj": {"kernel": kernel}, "row_proj": {"kernel": row}}}, x)
+        held = {name: {"kernel": bank} for name, bank in zip(names, banks, strict=True)}
+        return mixture.apply({"params": held}, y, routing, ids)
+
+    def compiled(rows: int, laid: bool):
+        placed = ((Format(Layout((1, 0)), on_gpu), on_gpu,
+                   tuple(Format(Layout((0, 2, 1)), on_gpu) for _ in banks))
+                  if laid else (on_gpu, on_gpu, (on_gpu,) * len(banks)))
+        contiguous = frozenset({("params", "laid_proj", "kernel"),
+                                *(("params", name, "kernel") for name in names)})
+        arguments = (spec((rows, width)), kernel, kernel, banks, spec((rows, slots), jnp.float32),
+                     spec((rows, slots), jnp.int32))
+        with (compiling_for("sm103", mesh), moe.inference_exchanges(),
+              _cache.DEPTH_CONTIGUOUS(new_value=contiguous if laid else frozenset()),
+              generation.routes() as routes):
+            lowered = jax.jit(step, in_shardings=(on_gpu, *placed, on_gpu, on_gpu)).lower(*arguments)
+            executable = lowered.compile()
+        text = executable.as_text()
+        # A weight-sized array the step writes is a copy of a weight in another layout.
+        written = [line for line in text[text.find("ENTRY"):].splitlines()
+                   if re.search(r"= (bf16\[[\d,]+\])\{[\d,]+\} (fusion|copy|transpose)\(", line)
+                   and re.search(r"= (bf16\[[\d,]+\])", line)[1] in weights]
+        chosen = sorted((route.choice.value, route.kernel) for route in routes
+                        if route.choice is generation.Choice.GROUPED_MATMUL)
+        return written, chosen
+
+    decoded, decoded_routes = compiled(1, laid=True)
+    assert not decoded and {("grouped_matmul", "xla"), ("grouped_matmul", "vector")} <= set(decoded_routes)
+    prompt, prompt_routes = compiled(256, laid=True)
+    assert not prompt, prompt
+    assert prompt_routes == compiled(256, laid=False)[1]
+
+
+def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
+    """A one-row server's storage order never overrides a named route: where a product of several
+    projections at once is named (a fused MLP, side-by-side projections, joined gates), the server keeps
+    their kernels as that product reads them, and a named fused MLP's prompt rows run fused; unnamed, the
+    same kernels lie depth-contiguous (`parameter_formats`; sm103, compile-only)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew import _cache
+    from dew.inference import serving_kernel
+    from dew.nn import moe
+    from dew.nn.kernels import generation
+    from dew.nn.mlp import GatedMLP
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    width, hidden = 1024, 2048
+    mlp = GatedMLP(hidden_features=hidden, out_features=width, activation="swiglu", dtype=jnp.bfloat16)
+    shapes = {"gate_proj": (width, hidden), "up_proj": (width, hidden), "down_proj": (hidden, width)}
+    params = {"params": {name: {"kernel": jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=on_gpu)}
+                         for name, shape in shapes.items()}}
+
+    def served(**chosen):
+        with compiling_for("sm103", mesh), generation.chosen(**chosen):
+            contiguous = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 1))
+            with (moe.inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous),
+                  generation.routes() as routes):
+                jax.jit(mlp.apply).lower(params, jax.ShapeDtypeStruct((256, width), jnp.bfloat16,
+                                                                      sharding=on_gpu))
+        return contiguous, {route.kernel for route in routes if route.choice is generation.Choice.GATED_MLP}
+
+    assert served()[0] == {("params", name, "kernel") for name in shapes}
+    for choice in ("gate_up", "qkv", "delta_gates"):
+        assert not served(**{choice: "joined"})[0], choice
+    assert served(gated_mlp="fused") == (frozenset(), {"fused"})
 
 
 def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:
@@ -828,6 +971,47 @@ def test_an_offloaded_cache_serves_what_a_resident_one_serves(paged):
         assert_same_generation(mine, theirs)
 
 
+def test_a_decode_executable_binds_a_snapshot_including_unused_leaves():
+    """A different parameter prefix reuses the physical program with the same dynamic inputs."""
+    from dew.inference.serving_kernel import _bound_weights
+    from dew.nn.kernels.options import program
+
+    def project(parameters, x):
+        return x @ parameters["weight"]
+
+    inputs = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
+    first = {"unused": inputs, "weight": jnp.eye(4)}
+    second = {**first, "weight": -first["weight"]}
+    ready = program(project, keep_unused=True).executable(first, inputs)
+    captured = _bound_weights(ready, first)
+    np.testing.assert_array_equal(captured(inputs), inputs)
+    np.testing.assert_array_equal(_bound_weights(ready, second)(inputs), -inputs)
+    np.testing.assert_array_equal(ready(first, inputs), inputs)
+
+
+def test_served_snapshots_release_bound_arguments_and_reuse_their_programs():
+    """No bound weight survives release. Identically shaped replacements change the draws."""
+    from dew.batch import unboxed
+
+    model = decoder()
+    params = unboxed(initialized(model))
+    policy = task().sampling
+    first = TextGeneration(model, params, RunProcessor(Digits()), sampling=policy)
+    server = Server.from_task(first, slots=1, capacity=model.max_seq_len)
+    prompt = PROMPTS[0]
+    previous = server([prompt], 3, key=7)[0]
+    programs = set(server._bindings)
+    assert programs
+    server.release()
+    assert not server._bindings
+    changed = jax.tree.map(lambda w: -w if jnp.issubdtype(w.dtype, jnp.floating) else w, params)
+    server.reload(changed)
+    loaded = server([prompt], 3, key=7)[0]
+    assert set(server._bindings) == programs
+    assert_same_draws(loaded, first.bind(changed)(prompt, 3, key=7))
+    assert not np.array_equal(previous.host().raw_log_probs, loaded.host().raw_log_probs)
+
+
 def test_a_server_draws_at_its_tasks_progress_and_at_each_version_it_loads():
     """A server built from a task that draws at a run's progress (a DEX decoder half way through its
     anneal, `TextGeneration.progress`) draws as the task does, and reloaded at another version's
@@ -1278,9 +1462,9 @@ def _check_pooled_tuning_dispatch(
     seen_counted_args: list[tuple[bool, bool]] = []
     real_dispatched = serving_kernel.dispatched
 
-    def spy_dispatched(prog, *, read_picks: bool = False, pooled: bool = False):
+    def spy_dispatched(prog, *, read_picks: bool = False, pooled: bool = False, **held):
         seen_counted_args.append((read_picks, pooled))
-        return real_dispatched(prog, read_picks=read_picks, pooled=pooled)
+        return real_dispatched(prog, read_picks=read_picks, pooled=pooled, **held)
 
     mp.setattr(serving_mod, "dispatched", spy_dispatched)
     mp.setattr(small_server, "pooled", True)

@@ -240,22 +240,21 @@ class WritesSquares(Protocol):
 class ReadsSquares(Protocol):
     """A norm accepting `Squared` in place of its rows."""
 
-    @property
-    def reads_squares(self) -> bool: ...
+    def square_read(self, rows): ...
 
 
-def _output_statistics(producer: nn.Module, norm: nn.Module) -> dict:
+def _output_statistics(producer: nn.Module, norm: nn.Module, rows) -> dict:
     """Request a sum of squares only across an unobserved, direct edge.
     Capturing or modifying either module must see its original array."""
     from ..dense import intercepting, observed
     from ..kernels import generation
 
-    if (not producer.is_initializing() and generation.kernel_named(generation.Choice.RMS_NORM) is None
+    if (not producer.is_initializing()
             and 'tcgen05' in generation.gpu_target().architecture.issuers
             and not any(intercepting(module) or observed(module) for module in (producer, norm))
             and isinstance(producer, WritesSquares) and isinstance(norm, ReadsSquares)
-            and producer.writes_squares and norm.reads_squares):
-        return {"_squares": True}
+            and producer.writes_squares and (read := norm.square_read(rows)) is not None):
+        return {"_squares": read}
     return {}
 
 
@@ -1373,7 +1372,14 @@ class DecoderBlock(nn.Module):
         if (self.cross_pass is not None or self.depth_sites) and len(self._mixer_sites()) > 1:
             held = self.self_attn.variables.get('params', {})
             mixer = tuple(group for group in mixer if group.packed in held)
-        return (*mixer, *declared_groups(*([self.mlp] if self.feedforward is not None else [])))
+        other = []
+        if self.feedforward is not None:
+            other.append(self.mlp)
+        if self.hyper_connections is not None and self.hyper_connections.gated:
+            other.extend((self.attn_gated, self.ffn_gated))
+        if self.engram is not None:
+            other.append(self.engram_layer)
+        return (*mixer, *declared_groups(*other))
 
     @nn.nowrap
     def cache_spec(self, rows: int) -> CacheSpec:
@@ -1916,7 +1922,7 @@ class DecoderBlock(nn.Module):
             return self.self_attn(
                 x,
                 call,
-                **(_output_statistics(self.self_attn, self.attention_output_norm)
+                **(_output_statistics(self.self_attn, self.attention_output_norm, x)
                    if self.wiring.output_norms and self.mixer_conv is None else {}),
                 **routes,
                 **(
@@ -1933,7 +1939,7 @@ class DecoderBlock(nn.Module):
         with projection_role("mlp"):
             direct = self.wiring.output_norms and self.parallel is None and self.feedforward_conv is None
             hidden = self.mlp(rows, **self._feedforward_inputs(attention_metadata, rows.shape),
-                              **(_output_statistics(self.mlp, self.mlp_output_norm) if direct else {}),
+                              **(_output_statistics(self.mlp, self.mlp_output_norm, rows) if direct else {}),
                               **({} if self.parallel is not None else routes),
                               **({"train": train} if isinstance(self.mlp, ReadsTrain)
                                  and self.mlp.reads_train else {}))
