@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import sys
+import inspect
 from collections.abc import Callable, Mapping
 from typing import NamedTuple, TypeGuard
 
@@ -359,7 +359,9 @@ def wrapped_schedule_state_type() -> type:
     resolved directly from Optax's defining module without initializing a JAX array."""
     found = vars(optax).get("WrappedScheduleState")
     if found is None:
-        found = vars(sys.modules[optax.WrappedSchedule.__module__])["WrappedScheduleState"]
+        mod = inspect.getmodule(optax.WrappedSchedule)
+        assert mod is not None
+        found = vars(mod)["WrappedScheduleState"]
     assert isinstance(found, type)
     return found
 
