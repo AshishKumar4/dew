@@ -514,7 +514,8 @@ def _mapped(x, transform: Callable, *, block: int, name: str, outputs: tuple[Cod
                      warps=_warps() if warps is None else warps, interpret=interpret)
     if decoded:
         return mapped[0].reshape(x.shape)
-    pairs = tuple(layout.laid(*mapped[2 * at:2 * at + 2], pack, copies) for at, layout in enumerate(layouts))
+    pairs = tuple(layout.laid(mapped[2 * at], mapped[2 * at + 1], pack, copies)
+                  for at, layout in enumerate(layouts))
     return pairs, tuple(each.reshape(*x.shape[:-1], depth) for each in mapped[2 * len(layouts):])
 
 

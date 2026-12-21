@@ -115,8 +115,15 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
 @functools.cache
 def _cast_into(dtype: np.dtype, placement: Format | jax.sharding.Sharding | None) -> Callable:
     """A leaf cast to `dtype` in one program whose output lies on `placement` (its layout where a `Format`):
-    the cast's values written once, where the served leaf lies."""
-    return jax.jit(lambda leaf: leaf.astype(dtype), out_shardings=placement)
+    the cast's values written once, where the served leaf lies, compiled through Dew's compile point."""
+    from dew.nn.kernels import options
+
+    return options.program(functools.partial(_cast, dtype=dtype), out_shardings=placement)
+
+
+def _cast(leaf: jax.Array, *, dtype: np.dtype) -> jax.Array:
+    """`leaf` in `dtype` (`_cast_into`'s program)."""
+    return leaf.astype(dtype)
 
 
 def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
