@@ -57,7 +57,7 @@ from ..protocols import fixed_remat
 from ..scoped import applied_in_scope, with_rngs
 from ..sharding import explicit_placement
 from .loop_stopping import eval_avals, sown_switch, zero_like
-from .spanned import capturing_spanned, in_recomputed, recomputed_pass, replaying_spanned
+from .spanned import SpannedRecord, capturing_spanned, in_recomputed, recomputed_pass, replaying_spanned
 
 
 def counted_branch(step, passes, backprop_steps: int | None) -> jax.Array:
@@ -468,37 +468,55 @@ def _zero_for(leaf):
     return zero_from_primal(leaf)
 
 
-def _split_diff(operands: list):
-    flags = [_is_float_leaf(h) for h in operands]
-    diff = [h for h, f in zip(operands, flags, strict=True) if f]
-    inert = [h for h, f in zip(operands, flags, strict=True) if not f]
+def _split_diff(tree):
+    leaves, treedef = jax.tree.flatten(tree)
+    flags = [_is_float_leaf(h) for h in leaves]
+    diff = [h for h, f in zip(leaves, flags, strict=True) if f]
+    inert = [h for h, f in zip(leaves, flags, strict=True) if not f]
 
     def rebuild(d_operands):
         it_d, it_i = iter(d_operands), iter(inert)
-        return [next(it_d) if f else next(it_i) for f in flags]
+        return treedef.unflatten([next(it_d) if f else next(it_i) for f in flags])
 
     def cotangents(d_diff):
         it_d = iter(d_diff)
-        return [next(it_d) if f else _zero_for(h) for h, f in zip(operands, flags, strict=True)]
+        return treedef.unflatten([
+            next(it_d) if f else _zero_for(h) for h, f in zip(leaves, flags, strict=True)
+        ])
 
     return diff, rebuild, cotangents
 
 
-def _window_dedup_forward(fwd_prog, idx_fwd, sown_avals, extra_avals, w, s, o, rngs_in, x0, b0, bf0, rows_in,
+@dataclasses.dataclass(frozen=True)
+class _StagedWindow:
+    """Single typed staged contract for `_dedup_window_passes` (plain meaning, forward capture, and reverse
+    replay programs, unified hoisted index maps, and saved output avals)."""
+
+    plain: object
+    forward: object
+    replay: object
+    idx_plain: tuple[int, ...]
+    idx_fwd: tuple[int, ...]
+    idx_rep: tuple[int, ...]
+    sown_avals: object
+    extra_avals: object
+
+
+def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, rows_in,
                           steps_in, cut_in, op_in, hoisted_in):
     """Forward scan for `_dedup_window_passes`: saves `init_ep` once and each step's outgoing endpoint bank
     `out_eps` (`W + 1` banks total instead of `2W`)."""
-    h_f = [hoisted_in[i] for i in idx_fwd]
+    h_f = [hoisted_in[i] for i in staged.idx_fwd]
     init_ep = _span_endpoints_of(b0)
-    zero_sows = jax.tree.map(zero_like, sown_avals)
-    zero_extra = jax.tree.map(zero_like, extra_avals)
+    zero_sows = jax.tree.map(zero_like, staged.sown_avals)
+    zero_extra = jax.tree.map(zero_like, staged.extra_avals)
 
     def step(carry, xs):
         r_i, s_i, rng_i = xs
         x_in, b_in, bf_in = carry
 
         def run_s(c):
-            return fwd_prog(w, s, o, rng_i, *c, r_i, s_i, cut_in, op_in, *h_f)
+            return staged.forward(w, s, o, rng_i, *c, r_i, s_i, cut_in, op_in, *h_f)
 
         def skip_s(c):
             return c, zero_sows, zero_extra
@@ -518,9 +536,10 @@ def _ct_zeros(leaf):
     return zero_like(jax.typeof(leaf).to_ct_aval())
 
 
-def _window_dedup_pulled(replay_prog, idx_rep, window: int, saved, operands, cotangent, live):
-    """Reverse scan for `_dedup_window_passes`: reads `ep_in` from `init_ep` / `out_eps[t - 1]` and hands
-    `out_eps[t]` to `spanned_run` via `replaying_spanned` with zero redundant forward sub-blocks."""
+def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, cotangent, live):
+    """Reverse scan for `_dedup_window_passes`: reads `ep_in` from `init_ep` / `out_eps[t - 1]`, hands
+    `out_eps[t]` to `spanned_run` via `replaying_spanned`, and differentiates every trainable operand (`w`,
+    static/caller-mesh params `s`, floating collections `o`, operators, and hoisted captures)."""
     init_ep, x_ins, b_no_ep_ins, bf_ins, out_eps, extras = saved
     w, s, o, rngs_in, _x0, _b0, _bf0, rows_in, steps_in, cut_in, op_in, hoisted_in = operands
     d_final_carry, d_sows_all = cotangent
@@ -528,6 +547,8 @@ def _window_dedup_pulled(replay_prog, idx_rep, window: int, saved, operands, cot
         lambda leaf: None if _is_float_leaf(leaf) else np.zeros(leaf.shape[1:], float0), d_sows_all)
     d_sows_scan = jax.tree.map(
         lambda leaf: leaf if _is_float_leaf(leaf) else jnp.zeros((window,), jnp.float32), d_sows_all)
+    s_diff, rebuild_s, s_cotangents = _split_diff(s)
+    o_diff, rebuild_o, o_cotangents = _split_diff(o)
     op_diff, rebuild_op, op_cotangents = _split_diff(op_in)
     h_diff, rebuild_h, h_cotangents = _split_diff(hoisted_in)
     zero_row = None if rows_in is None else jax.tree.map(lambda leaf: jnp.zeros_like(leaf[0]), rows_in)
@@ -546,32 +567,34 @@ def _window_dedup_pulled(replay_prog, idx_rep, window: int, saved, operands, cot
             is_leaf=lambda leaf: leaf is None)
 
         def run_bwd(acc):
-            dc, dw_a, dop_a, dh_a = acc
+            dc, dw_a, ds_a, do_a, dop_a, dh_a = acc
 
-            def step_diff(w_, x_, b_, bf_, r_, op_d, h_d):
+            def step_diff(w_, s_d, o_d, x_, b_, bf_, r_, op_d, h_d):
                 h_all = rebuild_h(h_d)
-                h_r = [h_all[i] for i in idx_rep]
-                return replay_prog(w_, s, o, rng_i, x_, b_, bf_, r_, s_i, cut_in, rebuild_op(op_d), ep_out,
-                                   extra_i, *h_r)
+                h_r = [h_all[i] for i in staged.idx_rep]
+                return staged.replay(w_, rebuild_s(s_d), rebuild_o(o_d), rng_i, x_, b_, bf_, r_, s_i,
+                                     cut_in, rebuild_op(op_d), ep_out, extra_i, *h_r)
 
-            _, pull = jax.vjp(step_diff, w, x_in, b_in, bf_in, r_i, op_diff, h_diff)
-            d_w, d_x, d_b, d_bf, d_r, d_op, d_h = pull((dc, d_sow_restored))
+            _, pull = jax.vjp(step_diff, w, s_diff, o_diff, x_in, b_in, bf_in, r_i, op_diff, h_diff)
+            d_w, d_s, d_o, d_x, d_b, d_bf, d_r, d_op, d_h = pull((dc, d_sow_restored))
             return (
-                ((d_x, d_b, d_bf), jax.tree.map(jnp.add, dw_a, d_w), jax.tree.map(jnp.add, dop_a, d_op),
+                ((d_x, d_b, d_bf), jax.tree.map(jnp.add, dw_a, d_w), jax.tree.map(jnp.add, ds_a, d_s),
+                 jax.tree.map(jnp.add, do_a, d_o), jax.tree.map(jnp.add, dop_a, d_op),
                  jax.tree.map(jnp.add, dh_a, d_h)),
                 d_r,
             )
 
         return jax.lax.cond(s_i >= 1, run_bwd, lambda acc: (acc, zero_row), carried)
 
-    start = (d_final_carry, jax.tree.map(_ct_zeros, w), jax.tree.map(_ct_zeros, op_diff),
+    start = (d_final_carry, jax.tree.map(_ct_zeros, w), jax.tree.map(_ct_zeros, s_diff),
+             jax.tree.map(_ct_zeros, o_diff), jax.tree.map(_ct_zeros, op_diff),
              jax.tree.map(_ct_zeros, h_diff))
     xs = (jnp.arange(window, dtype=jnp.int32), rows_in, steps_in, rngs_in, x_ins, b_no_ep_ins, bf_ins,
           out_eps, extras, d_sows_scan)
-    ((d_x0, d_b0, d_bf0), d_w_total, d_op_diff_total, d_h_diff_total), d_rows_all = jax.lax.scan(
-        back, start, xs, reverse=True)
-    computed = (d_w_total, None, None, None, d_x0, d_b0, d_bf0, d_rows_all, None, None,
-                op_cotangents(d_op_diff_total), h_cotangents(d_h_diff_total))
+    ((d_x0, d_b0, d_bf0), d_w_total, d_s_total, d_o_total, d_op_diff_total,
+     d_h_diff_total), d_rows_all = jax.lax.scan(back, start, xs, reverse=True)
+    computed = (d_w_total, s_cotangents(d_s_total), o_cotangents(d_o_total), None, d_x0, d_b0, d_bf0,
+                d_rows_all, None, None, op_cotangents(d_op_diff_total), h_cotangents(d_h_diff_total))
     slots: list[tuple] = []
     for raw_group, grad_group in zip(operands, computed, strict=True):
         if grad_group is None:
@@ -617,11 +640,11 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
                     {"params": _merge_window_params(s, w), **o}, rng_i,
                     x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in)
             ep_out = _span_endpoints_of(bank_out)
-            if len(cap) != 1 or ep_out is None or cap[0][0] is not ep_out:
+            if len(cap) != 1 or ep_out is None or cap[0].endpoints is not ep_out:
                 eligible[0] = False
                 return (x_out, bank_out, buffers_out), {}, ()
             return (x_out, bank_out, buffers_out), {k: v for k, v in written.items() if k in mapped_set}, (
-                cap[0][1], cap[0][2])
+                cap[0].sown, cap[0].saved_steps)
 
         def plain_fn(w, s, o, rng_i, x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in):
             out, written = apply(
@@ -631,7 +654,7 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
 
         def replay_fn(w, s, o, rng_i, x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in, ep_out,
                       extra_saved):
-            with in_recomputed(), replaying_spanned([(ep_out, extra_saved[0], extra_saved[1])]):
+            with in_recomputed(), replaying_spanned([SpannedRecord(ep_out, extra_saved[0], extra_saved[1])]):
                 out, written = apply(
                     {"params": _merge_window_params(s, w), **o}, rng_i,
                     x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in)
@@ -649,24 +672,26 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
         replay_prog, hoist_rep = jax.closure_convert(
             replay_fn, *base_sample, _span_endpoints_of(bank), extra_avals)
         hoisted_all, (idx_plain, idx_fwd, idx_rep) = _unify_hoisted(hoist_plain, hoist_fwd, hoist_rep)
+        staged = _StagedWindow(plain_prog, fwd_prog, replay_prog, tuple(idx_plain), tuple(idx_fwd),
+                               tuple(idx_rep), sown_avals, extra_avals)
 
         def value(w, s, o, rngs_in, x0, b0, bf0, rows_in, steps_in, cut_in, op_in, hoisted_in):
-            h_p = [hoisted_in[i] for i in idx_plain]
-            zero_sows = jax.tree.map(zero_like, sown_avals)
+            h_p = [hoisted_in[i] for i in staged.idx_plain]
+            zero_sows = jax.tree.map(zero_like, staged.sown_avals)
 
             def step(carry, xs):
                 r_i, s_i, rng_i = xs
                 return jax.lax.cond(
                     s_i >= 1,
-                    lambda c: plain_prog(w, s, o, rng_i, *c, r_i, s_i, cut_in, op_in, *h_p),
+                    lambda c: staged.plain(w, s, o, rng_i, *c, r_i, s_i, cut_in, op_in, *h_p),
                     lambda c: (c, zero_sows),
                     carry,
                 )
 
             return jax.lax.scan(step, (x0, b0, bf0), (rows_in, steps_in, rngs_in))
 
-        forward = functools.partial(_window_dedup_forward, fwd_prog, idx_fwd, sown_avals, extra_avals)
-        pulled = functools.partial(_window_dedup_pulled, replay_prog, idx_rep, window)
+        forward = functools.partial(_window_dedup_forward, staged)
+        pulled = functools.partial(_window_dedup_pulled, staged, window)
         bound = bind(
             Statement("test_a_cut_residual_read_window_deduplicates_adjacent_endpoints", meaning=value),
             Realization(value, forward=forward, nested=False, pulled=pulled))

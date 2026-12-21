@@ -1428,13 +1428,16 @@ class _Passes:
         x, bank, self.left = first_pass(module, module.norm(x + self.injected) if loop.reinject else x,
                                         store=self.prelude, **self.inputs)
         # Whether the block or its exit coda draws from a stream of the call's (`make_rng`, rows 15800,
-        # 17710), each later pass alike.
+        # 17710), each later pass alike. Only when a deterministic block has a stochastic exit coda do we
+        # pre-split per-pass RNG keys (`self.pass_rngs`), preserving Flax's existing dropout schedule for
+        # ordinary stochastic loops.
         self.draws = _draws(module) > before
-        if (not self.draws and self.exiting and self.span[1] < module.num_layers
-                and not module.is_initializing()):
-            self.draws = bool(drawn_streams(
-                module, lambda lifted: self.exit_of(lifted, x, None, stop=True)))
-        if (self.draws and loop.steps > 1 and not module.is_initializing()
+        coda_draws = (not self.draws and self.exiting and self.span[1] < module.num_layers
+                      and not module.is_initializing()
+                      and bool(drawn_streams(module, lambda lifted: self.exit_of(lifted, x, None, stop=True))))
+        if coda_draws:
+            self.draws = True
+        if (coda_draws and loop.steps > 1 and not module.is_initializing()
                 and module.scope is not None):
             streams = sorted(name for name in module.scope.rngs if name != "params")
             if streams:
@@ -2083,7 +2086,7 @@ class _Passes:
 
         # A skipped pass hands its carry on: its exits' row as `exit_buffers` wrote it, its taps as is.
         skip, held = (lambda module, carry: carry), (lambda module, carry: ran(module, carry, held=True))
-        run, held = (recomputed_pass(each, self.model, offload=False) if self.loop.remat else each
+        run, held = (recomputed_pass(each, self.model) if self.loop.remat else each
                      for each in (ran, held))
         branches = (skip, run) if backprop is None else (skip, held, run)
         return taps_stopped(lambda module, carry: sown_switch(

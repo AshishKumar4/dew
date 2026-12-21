@@ -1408,7 +1408,7 @@ class DecoderBlock(nn.Module):
         # spanned run whose reverse recomputes it, outside its checkpoint where its policy says so
         # (`spanned_local`), as the rung computes, in its forward and its reverse's replay of it alike.
         policy = self.remat
-        spanned = policy is not None and policy.spanned_local and _SPAN_FORWARD.get()
+        spanned = policy is not None and policy.spanned_local and not policy.offload and _SPAN_FORWARD.get()
         retained = () if policy is None or decode else (*policy.save, *policy.offload)
         offloaded = () if policy is None or decode else policy.offload
         # Ordinary training already saves the down projection's input. Its producer
