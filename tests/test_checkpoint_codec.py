@@ -445,17 +445,17 @@ def _check_namespace_replica_async_donated_and_config(tmp_path, model, mesh1, lm
     with ocp.Checkpointer(ocp.PyTreeCheckpointHandler()) as stock:
         read_stock = stock.restore(str(cfg_dir / "1" / "default"))
     np.testing.assert_array_equal(np.asarray(read_stock["a"]), np.asarray(big))
-    _check_tight_four_shard_and_local_planes(tmp_path, big)
+    _check_tight_four_shard_and_local_planes(tmp_path, model, mesh1, lm_batch, same)
     _check_aged_profiles_and_manifest_domain_validation(tmp_path, model, mesh1, lm_batch, big, same)
 
 
-def _check_tight_four_shard_and_local_planes(tmp_path, big) -> None:
+def _check_tight_four_shard_and_local_planes(tmp_path, model, mesh1, lm_batch, same) -> None:
     """Verify Row 19134 (4 distinct local shards under a tight 64 KiB restore limiter never deadlock and
     stage oversized shards in bounded tiles) and Row 19176 (cold local-tier Zarr v3 plane restore)."""
     import orbax.checkpoint as ocp
     from jax.sharding import NamedSharding, PartitionSpec as P
 
-    from dew.checkpoints import Checkpoints, PlaneCodec, submesh
+    from dew.checkpoints import Checkpoints, PlaneCodec, _planes, submesh
 
     mesh4 = jax.sharding.Mesh(np.asarray(jax.devices()[:4]), ("d",))
     sh4 = NamedSharding(mesh4, P("d", None))
@@ -481,16 +481,20 @@ def _check_tight_four_shard_and_local_planes(tmp_path, big) -> None:
             args=ocp.args.PyTreeRestore(restore_args={"x": ocp.ArrayRestoreArgs(sharding=sh4)}),
         )
     np.testing.assert_array_equal(np.asarray(got4["x"]), np.asarray(sharded4))
-    local_base, local_tier = tmp_path / "local_pers", tmp_path / "local_tier"
-    local_ckpt = Checkpoints(str(local_base), local_directory=str(local_tier),
-                             local_every=1, codec=PlaneCodec(min_bytes=16384))
-    local_ckpt.save_local(1, {"a": big}, None)
-    local_ckpt.wait()
-    reopen_local = Checkpoints(str(local_base), local_directory=str(local_tier),
-                               local_every=1, codec=PlaneCodec(min_bytes=16384))
-    assert reopen_local.stored(1)["a"].shape == big.shape
-    got_local, _ = reopen_local.restore(None, 1)
-    np.testing.assert_array_equal(np.asarray(got_local["a"]), np.asarray(big))
+    # A run's local tier (Zarr v3) holds its planes, read back cold by a run that resumes from it alone.
+    from dew.objectives.lm import LMObjective
+
+    def local_run() -> Trainer:
+        return Trainer(LMObjective(model, 7), optax.sgd(0.1), key=jax.random.key(2), mesh=mesh1,
+                       checkpoints=Checkpoints(str(tmp_path / "local_pers"),
+                                               local_directory=str(tmp_path / "local_tier"), local_every=1,
+                                               codec=PlaneCodec(min_bytes=512)))
+
+    local_state = local_run().fit(lm_batch, steps=2, log_every=1, checkpoint_every=10, checkpoint_final=False)
+    reopened = local_run().checkpoints
+    assert reopened.latest == 2 and reopened.committed() == []
+    assert any((tmp_path / "local_tier").rglob(_planes.PLANES_MANIFEST))
+    same(reopened.restore(local_state, 2)[0].variables, local_state.variables)
 
 
 def _check_aged_profiles_and_manifest_domain_validation(

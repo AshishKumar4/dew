@@ -275,17 +275,17 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
         key = (type(target), tuple(sorted(batch)))
         if key in self._weight_space_cache:
             return self._weight_space_cache[key]
-        abs_batch = jax.tree.map(
-            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
-            if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) or hasattr(leaf, "shape")
-            else leaf,
-            batch,
-        )
+        # The batch's arrays traced by their shapes alone (`jax.eval_shape`), any other leaf as it is.
+        leaves, tree = jax.tree.flatten(batch)
+        arrayed = [index for index, leaf in enumerate(leaves) if hasattr(leaf, "shape")]
         estimating = self._forward_only()
         active = False
 
-        def probe() -> None:
+        def probe(*arrays) -> None:
             nonlocal active
+            held = list(leaves)
+            for index, array in zip(arrayed, arrays, strict=True):
+                held[index] = array
             rng = jax.random.key(0)
             variables = estimating.fresh_variables(rng, None)
             flat = leaves_by_path(variables["params"])
@@ -293,7 +293,7 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
             tables: list[TableUse] = []
             step = Step(jnp.zeros((), jnp.int32), rng, variables.get("ema"), training=True)
             with nn.intercept_methods(self._capture_interceptor(sites, tables)):
-                estimating._statistics_and_shares(variables, abs_batch, step)
+                estimating._statistics_and_shares(variables, tree.unflatten(held), step)
             sited: set[Path] = set()
             for site in sites:
                 if site.kind == "dense":
@@ -306,7 +306,8 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
             others = [path for path in flat if path not in sited]
             active = bool(others or (tables and sited))
 
-        jax.eval_shape(probe)
+        jax.eval_shape(probe, *(jax.ShapeDtypeStruct(jnp.shape(leaves[index]), jnp.result_type(leaves[index]))
+                                for index in arrayed))
         self._weight_space_cache[key] = active
         return active
 
