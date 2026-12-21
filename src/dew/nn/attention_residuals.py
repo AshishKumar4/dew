@@ -575,6 +575,22 @@ class SpanState:
         return SpanCarry(out, self.closed(out))
 
 
+class SpannedBundle(NamedTuple):
+    """Typed `(sown, saved_steps)` residuals returned beside `SpanOffsets.endpoints` by a window-captured
+    `spanned_run` (`loop_window._dedup_window_passes`)."""
+
+    sown: object
+    saved_steps: object
+
+
+class SpannedRecord(NamedTuple):
+    """Typed `(endpoints, sown, saved_steps)` handed back to `spanned_run` during window replay."""
+
+    endpoints: jax.Array
+    sown: object
+    saved_steps: object
+
+
 class SpanCarry(NamedTuple):
     """The stream and its `SpanState`, what a scan over a residual-read pass's sub-blocks carries and returns
     (`SpanReads`)."""
@@ -608,6 +624,8 @@ class SpanReads:
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
     active_rows: int | None = struct.field(pytree_node=False, default=None)
+    capture_bundle: bool = struct.field(pytree_node=False, default=False)
+    replay_record: SpannedRecord | None = None
 
     def rows(self, first: int, count: int):
         assert self.parameters is not None, "a first pass's sub-blocks read nothing"

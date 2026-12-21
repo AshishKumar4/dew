@@ -37,7 +37,6 @@ from dew._devices import deviceless, run_flag
 from dew._facts import Facts, stated
 from dew._rime import facts as _rime_facts
 from dew._stated import Unestablished
-from dew.nn.host_memory import host_branch_allocations
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.kernels.templates import refusals
 from dew.nn.nested import staged
@@ -1006,7 +1005,7 @@ class OuterProgram:
                 # process holds leave it to probe, so a cold start and a warm one traced one program apart
                 # in it alone (row 16621).
                 read, _ = partial_eval.dce_jaxpr(program, used_outputs=True, instantiate=True)
-                rewritten = host_branch_allocations(algebra.rewritten_program(read))
+                rewritten = algebra.rewritten_program(read)
                 if rewritten is not program:
                     traced = algebra.program.traced_as(traced, rewritten)
                 return traced, made, program

@@ -325,74 +325,88 @@ def test_a_cut_residual_read_window_deduplicates_on_fsdp_mesh():
     v_m = nn.unbox(m_m.init(jax.random.key(3), toks[:, :12], train=True))
     manual_out = _run_manual_moe_step(m_m, v_m, toks[:, :12], passes=2)
     assert np.isfinite(np.asarray(manual_out)).all(), manual_out
-    _check_dedup_coda_grads_and_offload_spanned(tiny, VOCAB, rule, toks[:, :12])
+    _check_dedup_coda_grads_and_offload_spanned(tiny, VOCAB, rule, toks[:, :12], built_mesh)
 
 
-def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids) -> None:
-    """Verify `_dedup_window_passes` differentiates trainable exit-coda leaves in `static_params` and
-    `RematPolicy(spanned_local=True, offload=(Residual.Q_PROJ,))` preserves host offload on `sm103`."""
+def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids, built_mesh) -> None:
+    """Verify (1) `_dedup_window_passes` differentiates caller-mesh exit-coda leaves in `static_params`
+    on gathered Explicit FSDP with nonzero coda gradients; (2) `RematPolicy(spanned_local=True,
+    offload=(Residual.Q_PROJ,))` offloads the spanned `Q_PROJ` residual inside the span and both dedup
+    and fallback windows offload endpoints under public `jax.jit` on `sm103`; (3) `_through_taps`
+    normalizes mixed `FrozenDict`/`dict` trees."""
     import numpy as np
+    import optax
+    from jax.sharding import NamedSharding, PartitionSpec as P
     from reference_error import assert_rows_near
 
     from dew.nn.backbones import loop_window
     from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.nn.kernels import generation, options
+    from dew.nn.backbones.layer_names import group_layers
+    from dew.nn.kernels import generation
     from dew.nn.residuals import Residual
+    from dew.objectives.lm import LMObjective
     from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
     loop_ex = Loop(steps=4, layers=(1, 7), gathered=True, step_norm=False, remat=True,
                    backprop_steps=2, sampler="exp", exits=True, rule=rule)
     pol_ex = RematPolicy(save=(Residual.Q_PROJ, Residual.K_PROJ, Residual.V_PROJ), spanned_local=True)
     m_ex = tiny(num_layers=8, dtype="float32", remat=pol_ex, loop=loop_ex)
-    v_ex = nn.unbox(m_ex.init(jax.random.key(41), ids, train=True))
-    cot = jax.random.normal(jax.random.key(42), (*ids.shape, vocab), jnp.float32) * 0.1
+    obj_ex = LMObjective(m_ex, 12, pass_weights="mean")
+    tr_ex = Trainer(obj_ex, optax.adam(1e-3), split=1, key=jax.random.key(41), mesh=MeshSpec(fsdp=2),
+                    advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
+                    checkpoints=None, tracker=None)
+    tr_ex.device_mesh = built_mesh
+    v_ex = tr_ex.place()[0].variables
+    row_sh = NamedSharding(built_mesh, P("fsdp", None))
+    cot_sh = NamedSharding(built_mesh, P("fsdp", None, None))
+    ids_sh = jax.device_put(ids, row_sh)
+    cot = jax.device_put(
+        jax.random.normal(jax.random.key(42), (*ids.shape, vocab), jnp.float32) * 0.1, cot_sh)
 
     def run_grad(*, dedup: bool):
         orig = loop_window._dedup_window_passes
+        seen_static: list[set[str]] = []
         if not dedup:
             loop_window._dedup_window_passes = lambda *a, **kw: None
+        else:
+            orig_split = loop_window._split_window_params
+
+            def _spy_split(model, views):
+                act, stat = orig_split(model, views)
+                seen_static.append({k for k, v in stat.items() if jax.tree.leaves(v)})
+                return act, stat
+
+            loop_window._split_window_params = _spy_split
         try:
             def loss(p):
-                y, st = m_ex.apply({**v_ex, "params": p}, ids, train=True, mutable=["exits"],
+                y, st = m_ex.apply({**v_ex, "params": p}, ids_sh, train=True, mutable=["exits"],
                                    loop_passes=jnp.int32(4))
                 ex = sum((jnp.sum(a ** 2) for a in jax.tree.leaves(st)
                           if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float32))
                 return jnp.sum(y * cot) + 0.1 * ex
 
-            with generation.chosen(layer_scan="scanned"):
-                return jax.jit(jax.grad(loss))(v_ex["params"])
+            with jax.set_mesh(built_mesh), generation.chosen(layer_scan="scanned"):
+                return jax.jit(jax.grad(loss))(v_ex["params"]), seen_static
         finally:
             loop_window._dedup_window_passes = orig
+            if dedup:
+                loop_window._split_window_params = orig_split
 
-    g_dedup = run_grad(dedup=True)
-    g_ref = run_grad(dedup=False)
+    g_dedup, seen_static = run_grad(dedup=True)
+    g_ref, _ = run_grad(dedup=False)
+    coda_keys = [k for k in g_dedup if (run_r := group_layers(k)) is not None and 7 in run_r]
+    assert coda_keys, list(g_dedup)
+    assert seen_static and any(k in seen_static[0] for k in coda_keys), (seen_static, coda_keys)
+    assert any(float(np.max(np.abs(np.asarray(leaf)))) > 0.0
+               for k in coda_keys for leaf in jax.tree.leaves(g_dedup[k])), coda_keys
     for a, b in zip(jax.tree.leaves(g_dedup), jax.tree.leaves(g_ref), strict=True):
         arr_a, arr_b = np.asarray(a, np.float64), np.asarray(b, np.float64)
         a2 = arr_a.reshape(-1, arr_a.shape[-1]) if arr_a.ndim else arr_a.reshape(1, 1)
         b2 = arr_b.reshape(-1, arr_b.shape[-1]) if arr_b.ndim else arr_b.reshape(1, 1)
         assert_rows_near(a2, b2, "dedup exit-coda grad", scaled=1e-4)
 
-    # `spanned_local=True` with `offload=(Residual.Q_PROJ,)` preserves host offload on `sm103`.
-    pol_sp_off = RematPolicy(save=(Residual.K_PROJ, Residual.V_PROJ), offload=(Residual.Q_PROJ,),
-                             spanned_local=True)
-    m_sp_off = tiny(num_layers=8, dtype="float32", remat=pol_sp_off,
-                    loop=Loop(steps=4, layers=(1, 7), step_norm=False, remat=True,
-                              backprop_steps=2, sampler="exp", exits=False, rule=rule))
-    gpu_mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 1)), ("data",))
-    spec = jax.sharding.NamedSharding(gpu_mesh, jax.sharding.PartitionSpec())
-    abs_p = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=spec), v_ex["params"])
-    with (generation.assumed("sm103"), generation.chosen(layer_scan="scanned", attention="xla"),
-          jax.set_mesh(gpu_mesh)):
-        compiled = options.jit(lambda p, x, c, k: jax.value_and_grad(
-            lambda w: jnp.sum(m_sp_off.apply({"params": w}, x, train=True, loop_passes=k) * c))(p)
-        ).lower(abs_p, jax.ShapeDtypeStruct(ids.shape, ids.dtype, sharding=spec),
-                jax.ShapeDtypeStruct(cot.shape, cot.dtype, sharding=spec),
-                jax.ShapeDtypeStruct((), jnp.int32, sharding=spec)).compile()
-    analysis = compiled.memory_analysis()
-    assert analysis is not None and analysis.host_temp_size_in_bytes > 0, analysis
-    assert any(i.op in ("copy-start", "copy-done")
-               or (i.op == "custom-call" and i.target == "AllocateBuffer")
-               for i in hlo_instructions(compiled).values())
+    _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab, rule, ids)
 
     # `_through_taps` normalizes mixed `FrozenDict`/`dict` subtrees and bare array leaves cleanly.
     from flax.core import freeze
@@ -408,6 +422,59 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids) -> 
     np.testing.assert_array_equal(np.asarray(mixed["sub"]["k"]), np.asarray([4.0, 4.0]))
     np.testing.assert_array_equal(np.asarray(mixed["sub"]["skip"]), np.asarray([3.0, 3.0]))
     np.testing.assert_array_equal(np.asarray(mixed["leaf"]), np.asarray([4.0, 4.0]))
+
+
+def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids) -> None:
+    """Compile 6-layer all-loop models (`layers=(0, 6)`, zero prelude/coda layers) with public `jax.jit` on
+    `sm103` to verify (a) `RematPolicy(spanned_local=True, offload=(Residual.Q_PROJ,))` offloads `Q_PROJ`
+    inside the span (not prelude/coda), and (b) both dedup (`step_gate=False`) and fallback
+    (`step_gate=True`) windows honor host endpoint offloading under public `jax.jit`."""
+    import numpy as np
+
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.kernels import generation
+    from dew.nn.residuals import Residual
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    pol_off = RematPolicy(save=(Residual.K_PROJ, Residual.V_PROJ), offload=(Residual.Q_PROJ,),
+                          spanned_local=True)
+    pol_save = RematPolicy(save=(Residual.Q_PROJ, Residual.K_PROJ, Residual.V_PROJ), offload=(),
+                           spanned_local=True)
+    gpu_mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 1)), ("data",))
+    spec = jax.sharding.NamedSharding(gpu_mesh, jax.sharding.PartitionSpec())
+    abs_ids = jax.ShapeDtypeStruct(ids.shape, ids.dtype, sharding=spec)
+    abs_cot = jax.ShapeDtypeStruct((*ids.shape, vocab), jnp.float32, sharding=spec)
+    abs_k = jax.ShapeDtypeStruct((), jnp.int32, sharding=spec)
+
+    def compile_all_loop(pol, use_rule):
+        model = tiny(num_layers=6, dtype="float32", remat=pol,
+                     loop=Loop(steps=4, layers=(0, 6), step_norm=False, remat=True,
+                               backprop_steps=2, sampler="exp", exits=False, rule=use_rule))
+        params = nn.unbox(model.init(jax.random.key(43), ids, train=True))["params"]
+        abs_p = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=spec), params)
+        with (generation.assumed("sm103"), generation.chosen(layer_scan="scanned", attention="xla"),
+              jax.set_mesh(gpu_mesh)):
+            return jax.jit(lambda p, x, c, k: jax.value_and_grad(
+                lambda w: jnp.sum(model.apply({"params": w}, x, train=True, loop_passes=k) * c))(p)
+            ).lower(abs_p, abs_ids, abs_cot, abs_k).compile()
+
+    comp_off = compile_all_loop(pol_off, rule)
+    comp_save = compile_all_loop(pol_save, rule)
+    an_off, an_save = comp_off.memory_analysis(), comp_save.memory_analysis()
+    assert an_save is not None and an_save.host_temp_size_in_bytes == 0, an_save
+    assert an_off is not None and an_off.host_temp_size_in_bytes > 0, an_off
+    host_ops = [inst for inst in hlo_instructions(comp_off).values()
+                if inst.op in ("copy-start", "copy-done")
+                or (inst.op == "custom-call" and inst.target == "AllocateBuffer")]
+    assert any(any(tag in frame for frame in inst.traced
+                   for tag in ("decoder_block", "self_attn", "_rematted", "q_proj"))
+               for inst in host_ops), [inst.traced for inst in host_ops]
+
+    # Fallback window (`step_gate=True`, bypassing dedup) also offloads endpoints under public `jax.jit`.
+    gated_rule = dataclasses.replace(rule, step_gate=True)
+    comp_fb = compile_all_loop(pol_off, gated_rule)
+    an_fb = comp_fb.memory_analysis()
+    assert an_fb is not None and an_fb.host_temp_size_in_bytes > 0, an_fb
 
 
 def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
@@ -605,7 +672,7 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
     with no outer `window_passes` while loop while keeping inner `spanned_run` rolled."""
     import numpy as np
 
-    from dew.nn.kernels import generation, options
+    from dew.nn.kernels import generation
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.telemetry.instrumentation import hlo_instructions
 
@@ -629,7 +696,7 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
         return jax.value_and_grad(loss)(params)
 
     with generation.assumed("sm103"), generation.chosen(layer_scan="scanned"), jax.set_mesh(gpu_mesh):
-        compiled = options.jit(_gpu_step).lower(
+        compiled = jax.jit(_gpu_step).lower(
             abs_p, jax.ShapeDtypeStruct(tok.shape, tok.dtype, sharding=spec_all),
             jax.ShapeDtypeStruct(cot.shape, cot.dtype, sharding=spec_all),
             jax.ShapeDtypeStruct((), jnp.int32, sharding=spec_all)).compile()

@@ -20,7 +20,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from typing import Protocol, runtime_checkable
 
 import jax
@@ -36,6 +36,8 @@ from dew.batch import sows_appended
 
 from ..attention_residuals import (
     SpanCarry,
+    SpannedBundle,
+    SpannedRecord,
     SpanReads,
     SpanState,
     merge_period_rows,
@@ -44,7 +46,7 @@ from ..attention_residuals import (
     split_finished,
     split_period_rows,
 )
-from ..derivatives import Realization, Statement, bind, unheld_while, with_cotangent_arrived
+from ..derivatives import Realization, Statement, bind, with_cotangent_arrived
 from ..programs import holes
 from ..protocols import fixed_remat
 from ..scoped import applied_in_scope
@@ -64,27 +66,6 @@ then recomputes each sub-block from the kept endpoints, whatever its run's rung 
 in the trace's key and read by no kernel's price (`_cache.outside_pricing`), as
 `decoder_block._SCANNED_REMAT`."""
 
-@dataclasses.dataclass(frozen=True)
-class SpannedRecord:
-    """Typed endpoints, sows, and step residuals captured from one non-pulled `spanned_run`."""
-
-    endpoints: jax.Array
-    sown: object
-    saved_steps: object
-
-
-@dataclasses.dataclass(frozen=True)
-class _SpanExchange:
-    """Single typed window exchange state for `spanned_run`: capturing or replaying `SpannedRecord`s."""
-
-    mode: str
-    records: list[SpannedRecord]
-
-
-_SPAN_EXCHANGE: contextvars.ContextVar[_SpanExchange | None] = unheld_while(_cache.untraced(
-    contextvars.ContextVar("dew.nn.backbones.spanned: window span exchange", default=None)))
-
-
 @contextlib.contextmanager
 def in_recomputed() -> Iterator[None]:
     """Mark the dynamic extent as inside a recomputed loop pass (`in_recomputed_pass`)."""
@@ -95,38 +76,13 @@ def in_recomputed() -> Iterator[None]:
         _RECOMPUTED.reset(token)
 
 
-@contextlib.contextmanager
-def capturing_spanned() -> Iterator[list[SpannedRecord]]:
-    """Capture a `SpannedRecord` from each non-pulled `spanned_run` within a window pass."""
-    captured: list[SpannedRecord] = []
-    token = _SPAN_EXCHANGE.set(_SpanExchange("capture", captured))
-    try:
-        yield captured
-    finally:
-        _SPAN_EXCHANGE.reset(token)
-
-
-@contextlib.contextmanager
-def replaying_spanned(saved: Sequence[SpannedRecord]) -> Iterator[None]:
-    """Supply previously captured `SpannedRecord`s to `spanned_run` during window replay."""
-    queue = list(saved)
-    token = _SPAN_EXCHANGE.set(_SpanExchange("replay", queue))
-    try:
-        yield
-        if queue:
-            raise RuntimeError(f"unused replaying_spanned entries: {len(queue)}")
-    finally:
-        _SPAN_EXCHANGE.reset(token)
-
-
 def recomputed_pass[**Given, Value](function: Callable[Given, Value],
-                                    model: nn.Module | None = None, *,
-                                    offload: bool = True) -> Callable[Given, Value]:
+                                    model: nn.Module | None = None) -> Callable[Given, Value]:
     """A loop's pass `function` (a Flax module function) checkpointed whole whatever the rung
     (`fixed_remat`), its backward recomputing it but for its spans' endpoints and sows
-    (`SPANNED_ENDPOINTS`), which it keeps, in pinned host memory where `offload` holds and `model`'s rung
-    offloads residuals (`offloads`), on the device otherwise: a pass kept nothing, and its backward ran every
-    span's sub-blocks forward once more before each span's reverse recomputed them a sub-block at a time."""
+    (`SPANNED_ENDPOINTS`), which it keeps, in pinned host memory where `model`'s rung offloads residuals
+    (`offloads`), on the device otherwise: a pass kept nothing, and its backward ran every span's sub-blocks
+    forward once more before each span's reverse recomputed them a sub-block at a time."""
     @functools.wraps(function)
     def recomputed(*args: Given.args, **kwargs: Given.kwargs) -> Value:
         with in_recomputed():
@@ -135,7 +91,7 @@ def recomputed_pass[**Given, Value](function: Callable[Given, Value],
     kept = (jax.checkpoint_policies.save_and_offload_only_these_names(
                 names_which_can_be_saved=(), names_which_can_be_offloaded=(SPANNED_ENDPOINTS,),
                 offload_src="device", offload_dst="pinned_host")
-            if offload and model is not None and offloads(model)
+            if model is not None and offloads(model)
             else jax.checkpoint_policies.save_only_these_names(SPANNED_ENDPOINTS))
     return nn.remat(fixed_remat(recomputed), policy=kept)
 
@@ -257,17 +213,20 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
                 apply, slices, path, first, period, reading, moving, arrays, metadata_of, operands)
 
         return _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed, count, moving,
-                             pulled, row_groups)
+                             pulled, row_groups,
+                             capture_bundle=bool(not pulled and reading is not None and reading.capture_bundle),
+                             replay_record=reading.replay_record if (not pulled and reading is not None) else None)
 
-    endpoints, sown = applied_in_scope(run, spanning, rows=count)
+    endpoints, sown, bundle = applied_in_scope(run, spanning, rows=count)
     for name, tree in with_stacked_axes(sown, 1).items():
         for key, subtree in tree.items():
             run.put_variable(name, key, subtree)
-    return endpoints[-1] if state is None else _closed(stream, state, endpoints)
+    return endpoints[-1] if state is None else _closed(stream, state, endpoints, bundle=bundle)
 
 
 def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed, count: int,
-                  moving: tuple[int, ...], pulled: bool, row_groups: tuple[tuple[int, int], ...] = ()):
+                  moving: tuple[int, ...], pulled: bool, row_groups: tuple[tuple[int, int], ...] = (), *,
+                  capture_bundle: bool = False, replay_record: SpannedRecord | None = None):
     """Build the scanned forward and write-once custom reverse binding for `spanned_run`."""
     def scanned(w_in, o_in, rngs_in, r_in, stream_in, initial_in, fixed_in, rw_in, metadata, hoisted_in,
                 *, is_vjp: bool):
@@ -307,17 +266,13 @@ def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed,
         return (endpoints, sown), (endpoints, saved_steps)
 
     reverse = functools.partial(_pulled, replayed, count, moving, pulled, row_groups)
-    has_bank = call_operands[5] is not None
-    exchange = _SPAN_EXCHANGE.get() if not pulled and has_bank else None
-    if exchange is not None and exchange.mode == "capture":
+    if capture_bundle:
         w_c, o_c, rngs_c, r_c, stream_c, initial_c, fixed_c, rw_c = call_operands
         endpoints, sown, saved_steps = scanned(
             w_c, o_c, rngs_c, r_c, stream_c, initial_c, fixed_c, rw_c, arrays, hoisted, is_vjp=False)
-        exchange.records.append(SpannedRecord(endpoints, sown, saved_steps))
-        return endpoints, sown
-    if exchange is not None and exchange.mode == "replay":
-        rec = exchange.records.pop(0)
-        r_endpoints, r_sown, r_saved = rec.endpoints, rec.sown, rec.saved_steps
+        return endpoints, sown, SpannedBundle(sown, saved_steps)
+    if replay_record is not None:
+        r_endpoints, r_sown, r_saved = replay_record.endpoints, replay_record.sown, replay_record.saved_steps
 
         def replay_value(*given):
             return value(*given[:-3])
@@ -338,11 +293,13 @@ def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed,
         spanned = bind(
             Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=replay_value),
             Realization(replay_value, forward=replay_fwd, nested=False, pulled=replay_rev))
-        return spanned(*call_operands, arrays, hoisted, r_endpoints, r_sown, r_saved)
+        endpoints, sown = spanned(*call_operands, arrays, hoisted, r_endpoints, r_sown, r_saved)
+        return endpoints, sown, None
     spanned = bind(
         Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
         Realization(value, forward=forward, nested=False, pulled=reverse))
-    return spanned(*call_operands, arrays, hoisted)
+    endpoints, sown = spanned(*call_operands, arrays, hoisted)
+    return endpoints, sown, None
 
 
 def _staged(row: Callable, operands: tuple, metadata: list, moving: tuple[int, ...], *,
@@ -390,7 +347,8 @@ def _row_of(program: Callable) -> Callable:
     return row
 
 
-def _closed(stream: jax.Array, state: SpanState, endpoints: jax.Array) -> SpanCarry:
+def _closed(stream: jax.Array, state: SpanState, endpoints: jax.Array, *,
+            bundle: SpannedBundle | None = None) -> SpanCarry:
     """The carry past a span's last sub-block, from the `stream` it opened at and its sub-blocks' `endpoints`:
     each sub-block's offset written lazily as `SpanOffsets` (reusing `SPANNED_ENDPOINTS`), the finished ones
     where `state` reads them."""
@@ -398,7 +356,7 @@ def _closed(stream: jax.Array, state: SpanState, endpoints: jax.Array) -> SpanCa
 
     last, opened = endpoints[-1], _opened(stream, endpoints)
     finished = None if state.finished is None else (endpoints - opened).astype(state.finished.dtype)
-    written = SpanOffsets(stream[None].astype(endpoints.dtype), endpoints)
+    written = SpanOffsets(stream[None].astype(endpoints.dtype), endpoints, bundle=bundle)
     return SpanCarry(last, SpanState(last, finished, written, jnp.asarray(endpoints.shape[0], jnp.int32)))
 
 
@@ -667,12 +625,9 @@ def _chunked_step(apply, slices: tuple[tuple[int, int], ...], path: tuple[str, .
 
 __all__ = [
     "SPANNED_ENDPOINTS",
-    "SpannedRecord",
-    "capturing_spanned",
     "in_recomputed",
     "in_recomputed_pass",
     "offloads",
     "recomputed_pass",
-    "replaying_spanned",
     "spanned_run",
 ]

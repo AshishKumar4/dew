@@ -769,7 +769,7 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
     from reference_error import assert_rows_near
 
     from dew import _cache, _devices
-    from dew.nn.kernels import generation, options
+    from dew.nn.kernels import generation
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.objectives.lm.objective import LMObjective
     from dew.telemetry.instrumentation import hlo_instructions
@@ -801,8 +801,8 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
     tok_m = jax.device_put(tok, NamedSharding(manual_mesh, P("fsdp", None)))
     cot_m = jax.device_put(cot, NamedSharding(manual_mesh, P("fsdp", None, None)))
     with generation.chosen(layer_scan="scanned"):
-        off_y, off_g = options.jit(make_manual(m_off))(variables, tok_m, cot_m)
-        save_y, save_g = options.jit(make_manual(m_save))(variables, tok_m, cot_m)
+        off_y, off_g = jax.jit(make_manual(m_off))(variables, tok_m, cot_m)
+        save_y, save_g = jax.jit(make_manual(m_save))(variables, tok_m, cot_m)
     assert_rows_near(np.asarray(off_y, np.float64).reshape(-1, 32),
                      np.asarray(save_y, np.float64).reshape(-1, 32),
                      "all-Manual offloaded MoE output", scaled=1e-4)
@@ -812,7 +812,7 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
         b2 = arr_b.reshape(-1, arr_b.shape[-1]) if arr_b.ndim else arr_b.reshape(1, 1)
         assert_rows_near(a2, b2, "all-Manual offloaded MoE grad", scaled=1e-3)
 
-    # Compile `options.jit(make_manual(m_off))` on `sm103` and verify pinned-host allocation & unrolled scan.
+    # Compile public `jax.jit(gpu_manual)` on `sm103` and verify pinned-host allocation & unrolled scan.
     gpu_mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 2)), ("fsdp",))
     spec_rep = NamedSharding(gpu_mesh, P())
     spec_row = NamedSharding(gpu_mesh, P("fsdp", None))
@@ -827,7 +827,7 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
         return y, jax.lax.psum(g, "fsdp")
 
     with generation.assumed("sm103"), generation.chosen(layer_scan="scanned"), jax.set_mesh(gpu_mesh):
-        compiled = options.jit(gpu_manual).lower(
+        compiled = jax.jit(gpu_manual).lower(
             abs_v, jax.ShapeDtypeStruct(tok.shape, tok.dtype, sharding=spec_row),
             jax.ShapeDtypeStruct(cot.shape, cot.dtype, sharding=spec_cot)).compile()
     instrs = hlo_instructions(compiled)
@@ -852,15 +852,27 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(_devices, "backend_open", lambda: False)
         mp.setattr(_devices, "cuda_plugin", lambda: True)
-        for env_key in ("LOCAL_WORLD_SIZE", "SLURM_NTASKS_PER_NODE", "OMPI_COMM_WORLD_LOCAL_SIZE",
+        for env_key in ("LOCAL_WORLD_SIZE", "SLURM_NTASKS_PER_NODE", "SLURM_STEP_TASKS_PER_NODE",
+                        "SLURM_TASKS_PER_NODE", "SLURM_NODEID", "OMPI_COMM_WORLD_LOCAL_SIZE",
                         "MV2_COMM_WORLD_LOCAL_SIZE", "MPI_LOCALNRANKS", "PALS_LOCAL_SIZE",
                         "PMI_LOCAL_SIZE", "SLURM_NNODES", "SLURM_STEP_NUM_NODES", "SLURM_NTASKS",
                         _devices.HOST_PREALLOCATE, _devices.HOST_LIMIT_MB):
             mp.delenv(env_key, raising=False)
         mp.setattr(_devices, "host_memory_bytes", lambda: 64 * 1024 ** 3)
-        mp.setenv("SLURM_NTASKS_PER_NODE", "8(x2)")
+        mp.setenv("SLURM_STEP_TASKS_PER_NODE", "4(x2),2")
+        mp.setenv("SLURM_NODEID", "1")
         _devices.preallocate_gpu_pool()
         assert os.environ[_devices.HOST_PREALLOCATE] == "false"
+        assert int(os.environ[_devices.HOST_LIMIT_MB]) == int(64 * 1024 * 0.75 // 4)
+        mp.delenv(_devices.HOST_LIMIT_MB, raising=False)
+        mp.setenv("SLURM_NODEID", "2")
+        _devices.preallocate_gpu_pool()
+        assert int(os.environ[_devices.HOST_LIMIT_MB]) == int(64 * 1024 * 0.75 // 2)
+        mp.delenv(_devices.HOST_LIMIT_MB, raising=False)
+        mp.delenv("SLURM_STEP_TASKS_PER_NODE", raising=False)
+        mp.delenv("SLURM_NODEID", raising=False)
+        mp.setenv("SLURM_NTASKS_PER_NODE", "8(x2)")
+        _devices.preallocate_gpu_pool()
         assert int(os.environ[_devices.HOST_LIMIT_MB]) == int(64 * 1024 * 0.75 // 8)
         mp.delenv(_devices.HOST_LIMIT_MB, raising=False)
         mp.delenv("SLURM_NTASKS_PER_NODE", raising=False)
