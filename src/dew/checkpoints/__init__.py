@@ -1236,27 +1236,21 @@ class Checkpoints:
     def _step_metadata(self, step: int, *, local: bool = False) -> _StepFacts:
         """Share Orbax's array metadata across reads until a save or close while the step's stored generation
         holds (`_planes.step_generation`), its planes validated as it is read (row 19176); a missing local
-        copy's, its first surviving holder's for every rank, read anew inside a read they agree on."""
+        copy's, its first surviving holder's for every rank (`_from_holder`), read anew each time."""
         root = epath.Path(self.local_path) / str(step) if local else epath.Path(self.path(step))
         recovery = self._recovering(step) if local else None
         stored: str | None = None
         if recovery is not None:
-
-            def read_local() -> _StepFacts:
-                _planes.validate_step_planes(root, use_zarr3=True)
-                return _facts(self._open_local().metadata(step))
-
-            own = agreed("local step metadata", lambda: None if recovery.lost else read_local())
-
+            # The first surviving holder's copy, validated and read once inside the read every rank agrees on
+            # (`_from_holder`), its refusal the pool's, every rank taking it alike.
             def read() -> JSON:
-                assert own is not None
+                _planes.validate_step_planes(root, use_zarr3=True)
+                own = _facts(self._open_local().metadata(step))
                 return {"custom": own.custom_metadata, "tree": _tree_record(_item_metadata(own))}
 
             recorded = record(self._from_holder(recovery.holders, read), "recovered step")
-            metadata = (_StepFacts(dict(record(recorded["custom"], "custom metadata")),
-                                   record(_from_tree_record(json_value(recorded["tree"], "tree")),
-                                          "item metadata"))
-                        if own is None else own)
+            metadata = _StepFacts(dict(record(recorded["custom"], "custom metadata")), record(
+                _from_tree_record(json_value(recorded["tree"], "tree")), "item metadata"))
         else:
             stored = _planes.step_generation(root)
             held = self._metadata

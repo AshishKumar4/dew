@@ -241,6 +241,44 @@ def test_a_one_cycle_state_an_earlier_dew_stepped_resumes_on_the_fall_it_stepped
     assert fall == stepped != horizons["fall"], (fall, stepped, horizons["fall"])
 
 
+def test_a_one_cycle_state_resumed_unchanged_steps_its_first_update_on_its_own_fall():
+    """A run's one-cycle state holding the fall an earlier Dew stepped (its last less its rise in float32,
+    `_legacy`'s migration of it, row 19310), configured as a resumed run's is (`with_config_rates`) at its
+    unchanged 101 steps rising 90%: it keeps that fall, which its reported rate and first update read, not
+    the host's another run derives; a reclocked run takes its own."""
+    import optax
+
+    from dew.optim_schedules import RateState, _scheduled, stepped_rate, with_config_rates
+
+    schedule = OneCycle(peak_value=1.0, init_value=1e-3, end_value=1e-7, warmup_fraction=0.9)
+    config, params = OptimConfig(optimizer=Adam(), schedule=schedule, clip=0), {"w": jnp.ones(())}
+    solver, host = config.build(101), schedule.horizons(101)
+    stepped = jnp.float32(host["last"]) - jnp.float32(host["rise"])
+
+    def resumed(node):
+        if not isinstance(node, RateState):
+            return node
+        return node._replace(updates=jnp.full_like(node.updates, 95),
+                             horizons={**node.horizons, "fall": stepped})
+
+    def rate(state) -> jax.Array:
+        injected = [node for node in jax.tree.leaves(
+            state, is_leaf=lambda node: isinstance(node, optax.InjectStatefulHyperparamsState))
+            if isinstance(node, optax.InjectStatefulHyperparamsState)]
+        return injected[0].hyperparams["learning_rate"]
+
+    held = jax.tree.map(resumed, solver.init(params), is_leaf=_scheduled)
+    configured = with_config_rates(held, config, 101, clocked=True)
+    rates = {name: jnp.float32(value) for name, value in schedule.rates().items()}
+    horizons = {name: jnp.float32(value) for name, value in host.items()}
+    own = stepped_rate(schedule, 101, RateState(jnp.int32(95), rates, {**horizons, "fall": stepped}))
+    assert rate(configured) == own != stepped_rate(schedule, 101, RateState(jnp.int32(95), rates, horizons))
+    update, _ = solver.update({"w": jnp.ones(())}, configured, params)
+    assert update["w"] == -own, (update, own)
+    reclocked = with_config_rates(held, config, 120, clocked=True)
+    assert rate(reclocked) != own
+
+
 @pytest.mark.parametrize("name", sorted(SCHEDULES))
 def test_a_scheduled_rate_is_as_near_float64_as_optaxs(name):
     """Compare the rate actually reported by the solver with Optax's injected unit-gradient

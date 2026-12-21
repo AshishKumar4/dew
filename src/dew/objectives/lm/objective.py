@@ -2076,8 +2076,7 @@ class LMObjective(TokenScorer):
         with self._watched(prepared, step.watched is not None):
             _, gathered = self._hidden_states(
                 thaw(params), inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
-                collections=collections, packing=packing,
-                progress=self.progress(step))
+                collections=collections, packing=packing, progress=self.progress(step))
         statistics, kl = self._warmup_statistics(gathered[INDEXER_COLLECTION], prepared, batch)
         reported: dict[str, jax.Array | Ratio] = {"indexer_kl": kl}
         qk, inspected, amax = step.observed(gathered)
@@ -2146,9 +2145,8 @@ class LMObjective(TokenScorer):
                                                        logits=logits, terms=terms, ce_gate=ce_gate)
         assert scores.logits is not None or not logits
         whole = None if scores.logits is None else constrain(scores.logits, LOGITS)
-        # Its final states and their head where its scores are the model's head's alone; an adaptation
-        # scores through more than that head (`ChunkAdaptation`), which a caller reading the states would
-        # leave out.
+        # Its final states and their head where its scores are the model's head's alone; an adaptation scores
+        # through more than that head (`ChunkAdaptation`), which a caller reading the states would leave out.
         return statistics, aux, Prediction(whole, scores.losses, scores.weights, scores.layers,
                                            final=scores.hidden if self.predicts_by_head else None,
                                            distilled=scores.distilled)
@@ -2218,9 +2216,10 @@ class LMObjective(TokenScorer):
 
         gate = ce_gate_values(ce_gate, losses, scores.logits, scores.distilled, width)
         ce_weights = weights if gate is None else weights * gate
-        _, counted, mass_of, normalized = self._targets_weighed(weights, batch, width)
-        gated = gate is not None and normalized  # its gated CE of its gated mass, the rest apart (row 19305)
-        held, _, ce_mass_of, _ = self._targets_weighed(ce_weights if gated else weights, batch, width)
+        held, counted, mass_of, normalized = self._targets_weighed(weights, batch, width)
+        gated, ce_mass_of = gate is not None and normalized, None  # gated CE of its gated mass (row 19305)
+        if gated:
+            held, _, ce_mass_of, _ = self._targets_weighed(ce_weights, batch, width)
         ce = Ratio(self.row_mean(losses, batch, weights=weights).total, counted)
         reported: dict[str, jax.Array | Pooled] = {"ce": ce, "perplexity": Exponentiated(ce.total, ce.mass)}
         if correct is not None:
@@ -2251,10 +2250,12 @@ class LMObjective(TokenScorer):
         ungated = (Ratio(sum(non_ce[1:], non_ce[0]), mass),) if non_ce and gated else ()
         if non_ce and not gated:
             prediction = Ratio(prediction.total + sum(non_ce[1:], non_ce[0]), mass)
-        if scores.refinement is not None:
-            prediction, units, refined = self._refined(params, prepared, scores.refinement, drawn, weights,
-                                                       mass_weights, step, prediction, units,
-                                                       passes and passes[0], rows)
+        if scores.refinement is not None:  # a gated loss's its own term over the ungated mass (row 19305)
+            joined, units, refined = self._refined(
+                params, prepared, scores.refinement, drawn, weights, mass_weights, step,
+                Ratio(jnp.zeros_like(prediction.total), mass) if gated else prediction, units,
+                passes and passes[0], rows)
+            prediction, ungated = (prediction, (*ungated, joined)) if gated else (joined, ungated)
             reported.update(refined)
         indexed = None
         if self.indexer is not None:
@@ -2340,8 +2341,7 @@ class LMObjective(TokenScorer):
                  mass_weights: jax.Array, step: Step, prediction: Ratio, units: jax.Array, losses,
                  row_weights: jax.Array | None
                  ) -> tuple[Ratio, jax.Array, dict[str, Ratio]]:
-        """Join the document-weighted refinement term and attribute each token's
-        share in proportion to its effective target mass."""
+        """Join the document-weighted refinement term, each token's share at its effective target mass."""
         term = self.refinement
         assert term is not None
         assert drawn is not None, "the refinement query draws times before the forward"

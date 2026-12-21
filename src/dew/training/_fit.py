@@ -1433,7 +1433,7 @@ class FitArguments(TypedDict, total=False):
     examples: int | None
     max_tokens: int | None
     log_every: int | str | Counted
-    eval_every: int | str | Counted | None
+    eval_every: int | str | Counted | AtSteps | None
     checkpoint_every: int | str | Counted | AtSteps | datetime.timedelta | None
     checkpoint_final: bool
     scored_to: str | os.PathLike[str] | None
