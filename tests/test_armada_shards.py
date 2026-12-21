@@ -718,12 +718,15 @@ def _assert_all_over_budget_setup(ci, tmp_path) -> None:
         "deadline_rows": [f"3.12:{f}#2/3"],
     })
     assert len(sub_dl) == 3 and all(e.get("unresolved_deadline") == 400.0 for e in sub_dl)
-    # Finer partial tagged 400 s deadline is preserved even beside an older 500 s completed 2-way cut.
-    finer_sub_dl = _planned_file(ci, 480.0, {
-        "rows": {f"3.12:{f}#1/2": 500.0, f"3.12:{f}#2/2": 500.0, f"3.12:{f}#2/3": 400.0},
-        "deadline_rows": [f"3.12:{f}#2/3"],
-    })
-    assert len(finer_sub_dl) == 3 and all(e.get("unresolved_deadline") == 400.0 for e in finer_sub_dl)
+    # Finer partial tagged 400 s deadline is preserved both beside an older 500 s completed 2-way cut
+    # AND when a third partial cut carries a heavier 550 s completed shard.
+    for extra_rows, want_len in (({}, 3), ({f"3.12:{f}#1/4": 550.0}, 4)):
+        finer_sub_dl = _planned_file(ci, 480.0, {
+            "rows": {f"3.12:{f}#1/2": 500.0, f"3.12:{f}#2/2": 500.0, f"3.12:{f}#2/3": 400.0, **extra_rows},
+            "deadline_rows": [f"3.12:{f}#2/3"],
+        })
+        assert len(finer_sub_dl) == want_len
+        assert all(e.get("unresolved_deadline") == 400.0 for e in finer_sub_dl)
 
 
 def _assert_nonempty_shifted_members(ci, tmp_path) -> None:

@@ -133,6 +133,21 @@ class CutHistory(NamedTuple):
         """The finest complete multi-shard cut present in `complete`, or None (row 19100)."""
         return self.complete[max(self.complete)] if self.complete else None
 
+    def alternate_deadline(self, exclude_cut: int | None) -> float | None:
+        """Heaviest tagged deadline across all alternate multi-shard cuts (`count != exclude_cut`),
+        carried independently of which cut is chosen to price additive work."""
+        return max(
+            (
+                sample.seconds
+                for table in (self.complete, self.partial)
+                for count, held in table.items()
+                if count != exclude_cut
+                for sample in held.values()
+                if sample.deadline
+            ),
+            default=None,
+        )
+
 
 class DeadlineObservation(NamedTuple):
     """Heavier observed multi-shard cut (`cut`, exact `samples`, and `heaviest` observed seconds)
@@ -481,10 +496,11 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
                    samples: Mapping[int, ShardSample] | None = None,
                    unit_nodes: list[frozenset[str]] | None = None,
                    fallback_setup: float | None = None,
-                   whole_sample: ShardSample | None = None) -> list[CutGroup]:
+                   whole_sample: ShardSample | None = None,
+                   extra_deadline: float | None = None) -> list[CutGroup]:
     """The planned groups (`CutGroup`) the plan runs a file as, from its recorded `tests`. Any untrusted
-    whole-file risk (`whole_sample` with `deadline=True` or over-limit `unproven=True`) applies even when
-    a measured split prices additive work, and an untrusted whole-file run cuts on honest recorded test
+    whole-file risk (`whole_sample`) or alternate-cut tagged deadline (`extra_deadline`) applies even when
+    another cut prices additive work, and an untrusted whole-file run cuts on honest recorded test
     durations rather than scaling tests up to the untrusted wall time."""
     limit = keep_limit(session, target)
     whole_risk = (
@@ -492,6 +508,7 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
         if whole_sample is not None and not whole_sample.is_proven_complete()
         else None
     )
+    overlay = max((val for val in (whole_risk, extra_deadline) if val is not None), default=None)
     trusted_whole = (
         whole_sample.seconds
         if whole_sample is not None and whole_sample.is_proven_complete()
@@ -504,23 +521,24 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
             unit_nodes=unit_nodes, fallback_setup=fallback_setup,
             trusted_total=trusted_whole,
         )
-        return _with_orphan(groups, whole_risk)
+        return _with_orphan(groups, overlay)
     seconds = seconds if measured is None else measured[0]
     total = sum(tests)
     if whole_sample is not None and not whole_sample.is_proven_complete():
         if total <= 0:
-            return [CutGroup(target if whole_risk is not None else seconds, whole_risk)]
+            return [CutGroup(target if overlay is not None else seconds, overlay)]
         if len(tests) <= 1:
-            return [CutGroup(total if whole_risk is not None else max(total, seconds), whole_risk)]
+            return [CutGroup(total if overlay is not None else max(total, seconds), overlay)]
         count = max(len(session.starts(session.milliseconds(tests), round(target * 1000))), 2)
         return [
-            CutGroup(sum(tests[run.start:run.stop]), whole_risk)
+            CutGroup(sum(tests[run.start:run.stop]), overlay)
             for run in session.groups(tests, count)
             if run
         ]
-    return split_plan(
+    groups = split_plan(
         session, [each * seconds / total for each in tests] if total > 0 else tests, seconds, target,
     )
+    return _with_orphan(groups, overlay)
 
 
 def weighed(session, tests: list[float], seconds: float, target: float,
