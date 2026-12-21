@@ -1970,8 +1970,7 @@ def narrowed_stage(ways: int, width: int, producer: Callable[[], tuple]):
 
 def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
     """Price the admitted narrowed launch against its plain projection and separate consumer."""
-    from dew.nn.kernels import fused_gemm, gemm
-    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels import fused_gemm
 
     plan = region.narrowed
     assert plan is not None
@@ -1981,19 +1980,14 @@ def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
         return RegionDecision(taken=False, launchable=False, launched=True, analysis=named)
     mapped = shards.of(index, region)
     shapes = _shapes(region.inputs, laid := shards.plan_of(region, mapped))  # As `analyzed` types them.
-    try:
-        with (weighed_widths(region), forms.meshed((*region.inputs, *region.outputs)), shards.weighed(mapped),
-              generation.routes(alone=True) as found, gemm.unbuilt()):
-            jax.eval_shape(_narrowed_call(index.jaxpr, region, laid), *shapes)
-    except KernelRefused as refusal:
-        refused = fused_gemm.Analysis.rejected(refusal)
-        return RegionDecision(taken=False, launchable=False, launched=True, analysis=refused)
-    launch = next((route for route in reversed(found) if route.choice == "grouped_matmul"), None)
-    template = launch is not None and launch.refusal is None and launch.kernel != "xla"
+    with weighed_widths(region), forms.meshed((*region.inputs, *region.outputs)), shards.weighed(mapped):
+        found = fused_gemm.analysis(_narrowed_call(index.jaxpr, region, laid), *shapes)
+    if found.refused is not None:
+        return RegionDecision(taken=False, launchable=False, launched=True, analysis=found)
     fused, apart, cheaper = _narrowed_priced(index, region, mapped)
-    return RegionDecision(taken=template and (epilogue.forced == "fused" or cheaper),
+    return RegionDecision(taken=found.template and (epilogue.forced == "fused" or cheaper),
                           launchable=False, launched=True,
-                          analysis=fused_gemm.Analysis(epilogue, None, launch, fused, apart, cheaper))
+                          analysis=fused_gemm.Analysis(epilogue, None, found.launch, fused, apart, cheaper))
 
 
 def _narrowed_priced(index: Index, region: Region, mapped: shards.Shards | None
@@ -2303,10 +2297,6 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     and preserve residency. Measured XLA cells use the whole-step comparison in `step_ab`."""
     from dew.nn.kernels import fused_gemm
 
-    backend = generation.Choice.GROUPED_MATMUL
-    if generation.kernel_named(backend) == "xla":
-        launch = generation.routed(backend, kernel="xla", forced="xla")
-        return RegionDecision(False, False, False, fused_gemm.Analysis(None, None, launch))
     if region.narrowed is not None:
         return _narrowed_takes(index, region)
     if region.laid is not None and not region.laid.placed and shards.of(index, region) is None:

@@ -267,6 +267,33 @@ class SegmentBound:
     max_segments: int | None = struct.field(pytree_node=False)
 
 
+def window_predecessors(segments, finals: int = 1, forks: Forks | None = None, max_segments: int = 1, *,
+                        xp=jnp):
+    """The slot whose output predicts each token `[B, S]` over `segments` with `finals` trailing target slots
+    (shared by `Coordinates.predecessors` and host preference FLOP geometry)."""
+    segments = xp.asarray(segments, np.int32)
+    batch, length = segments.shape
+    inputs = length - finals
+    body, tail = segments[:, :inputs], segments[:, inputs:]
+    count = max_segments if forks is None else forks.count
+    first, end = document_spans(body, count, xp=xp)
+    if forks is not None:
+        before = forks.predecessors(body, xp=xp)
+        parents = xp.asarray(forks.parents, np.int32)
+    else:
+        slots = xp.broadcast_to(xp.arange(inputs, dtype=np.int32), (batch, inputs))
+        opening = slots == xp.take_along_axis(first, xp.maximum(body - 1, 0), axis=1)
+        before = xp.where((body > 0) & ~opening, slots - 1, -1).astype(np.int32)
+        parents = xp.zeros((batch, count), np.int32)
+    number = xp.maximum(tail - 1, 0)
+    last = xp.take_along_axis(end, number, axis=1) - 1
+    held = xp.take_along_axis(end, number, axis=1) > xp.take_along_axis(first, number, axis=1)
+    parent = xp.take_along_axis(parents, number, axis=1)
+    above = xp.where(parent > 0, xp.take_along_axis(end, xp.maximum(parent - 1, 0), axis=1) - 1, -1)
+    after = xp.where(tail > 0, xp.where(held, last, above), -1).astype(np.int32)
+    return xp.concatenate([before, after], axis=1)
+
+
 @struct.dataclass
 class Coordinates:
     """Where each token of a batch sits, built once (`coordinates`) and read by every token mixer.
@@ -330,27 +357,7 @@ class Coordinates:
 
     def _predecessors(self, *, xp=jnp):
         assert self.segments is not None
-        segments = xp.asarray(self.segments, np.int32)
-        batch, length = segments.shape
-        inputs = length - self.finals
-        body, tail = segments[:, :inputs], segments[:, inputs:]
-        count = self.max_segments if self.forks is None else self.forks.count
-        first, end = document_spans(body, count, xp=xp)
-        if self.forks is not None:
-            before = self.forks.predecessors(body, xp=xp)
-            parents = xp.asarray(self.forks.parents, np.int32)
-        else:
-            slots = xp.broadcast_to(xp.arange(inputs, dtype=np.int32), (batch, inputs))
-            opening = slots == xp.take_along_axis(first, xp.maximum(body - 1, 0), axis=1)
-            before = xp.where((body > 0) & ~opening, slots - 1, -1).astype(np.int32)
-            parents = xp.zeros((batch, count), np.int32)
-        number = xp.maximum(tail - 1, 0)
-        last = xp.take_along_axis(end, number, axis=1) - 1
-        held = xp.take_along_axis(end, number, axis=1) > xp.take_along_axis(first, number, axis=1)
-        parent = xp.take_along_axis(parents, number, axis=1)
-        above = xp.where(parent > 0, xp.take_along_axis(end, xp.maximum(parent - 1, 0), axis=1) - 1, -1)
-        after = xp.where(tail > 0, xp.where(held, last, above), -1).astype(np.int32)
-        return xp.concatenate([before, after], axis=1)
+        return window_predecessors(self.segments, self.finals, self.forks, self.max_segments, xp=xp)
 
     def tokens(self) -> dict[str, jax.Array]:
         """The token-aligned fields it holds (`TOKEN_ALIGNED`), by name: what a check of a batch's token

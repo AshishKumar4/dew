@@ -5,6 +5,7 @@ in them (`bounds`). The decoder's methods of these names read them here, within 
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 import jax
@@ -179,6 +180,56 @@ def _scored_alone(decoder: CausalTransformer) -> bool:
             and decoder.linear_product("lm_head"))
 
 
+def head_layer_names(decoder: CausalTransformer) -> tuple[str, ...]:
+    """The dense submodules `output_table` reads as a single matrix product."""
+    return (
+        *([] if decoder.tie_embeddings else ["lm_head"]),
+        *([] if decoder.embedding_features is None else ["project_out"]),
+    )
+
+
+def static_output_table(decoder: CausalTransformer) -> bool:
+    """Whether `decoder`'s architecture and static wrappers admit an `OutputTable` matrix head
+    (shared by `output_table` and `decoder_counts.selected_logits_flops`)."""
+    if not decoder.vocab_head or decoder.head_transform is not None or decoder.continuum is not None:
+        return False
+    names = head_layer_names(decoder)
+    if not names:
+        return True
+    for cls in type(decoder).__mro__:
+        if "_dew_input_quantization" in vars(cls):
+            wrapper = cls._dew_wrapper()
+            if any(name in wrapper.frozen_fp8 for name in names):
+                return False
+    return True
+
+
+def variables_admit_output_table(decoder: CausalTransformer, variables: Mapping) -> bool:
+    """Whether `variables` keeps `decoder`'s head layers as plain `params/<layer>/kernel` matrices
+    (not frozen FP8, packed ternary, or adapted), matching `output_table`'s runtime check."""
+    from dew.batch import FROZEN
+    from dew.nn.kernels.formats import TernaryWeights
+    from dew.quantization import QUANTIZATION
+
+    if not static_output_table(decoder):
+        return False
+    params = variables.get("params", {})
+    frozen = variables.get(FROZEN, {})
+    quant = variables.get(QUANTIZATION, {})
+    for name in head_layer_names(decoder):
+        keys: set[str] = set()
+        if isinstance(params, Mapping) and isinstance(params.get(name), Mapping):
+            keys.update(params[name])
+        if isinstance(frozen, Mapping) and isinstance(frozen.get(name), Mapping):
+            keys.update(frozen[name])
+        if keys != {"kernel"}:
+            return False
+        layer_quant = quant.get(name) if isinstance(quant, Mapping) else None
+        if isinstance(layer_quant, Mapping) and isinstance(layer_quant.get("kernel"), TernaryWeights):
+            return False
+    return True
+
+
 def output_table(decoder: CausalTransformer) -> OutputTable | None:
     """Return the head as the matrix `logits_from_hidden` contracts, read from the bound variables
     (`head_table`). None where no matrix alone is the head: no head (`vocab_head`), past a `head_transform`
@@ -186,13 +237,11 @@ def output_table(decoder: CausalTransformer) -> OutputTable | None:
     level, or where `lm_head`'s or `project_out`'s parameters are not its kernel alone: `dew.lora`'s
     factors beside it, which its interceptor adds, or no kernel, a frozen FP8 layer's; or where it serves a
     packed ternary kernel (`dense.packed_ternary`)."""
-    if not decoder.vocab_head:
+    if not static_output_table(decoder):
         return None
-    layers = [*([] if decoder.tie_embeddings else [decoder.lm_head]),
-              *([] if decoder.embedding_features is None else [decoder.project_out])]
-    if (decoder.head_transform is not None or decoder.continuum is not None
-            or any(set(layer.variables.get("params", {})) != {"kernel"} or packed_ternary(layer)
-                   for layer in layers)):
+    layers = [getattr(decoder, name) for name in head_layer_names(decoder)]
+    if any(set(layer.variables.get("params", {})) != {"kernel"} or packed_ternary(layer)
+           for layer in layers):
         return None
     return head_table(decoder)
 
