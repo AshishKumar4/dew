@@ -15,6 +15,13 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   model keeps keys to page. A decoding step reads each row to the power of two its slots reach, so a QSA
   layer within its budget decodes as plain paged attention and a longer context scores its own windows, not
   the capacity's. `Server.preempted` counts the rows preempted.
+- `LoRA.trained` (`--lora.trained`, PEFT's `modules_to_save`) trains modules of the base whole beside
+  the factors (a head, a looped decoder's `loop_bridge`): they train, merge, record, save under their own
+  names with `modules_to_save` in the config, and load back. An adapter adapts an expert bank
+  (`ExpertLinear`, `[experts, in, out]`), each expert its own factors (`[experts, in, r]`,
+  `[experts, r, out]`, split over the experts' axis as the bank is) added through the dispatch's grouped
+  products; a source that writes each expert apart (Mixtral's `experts.3.w1`) saves and loads each
+  expert's factors under its own PEFT names, and merging adds each expert's update into its own matrix.
 - A residual-read loop's later evaluations can bridge from the pass before (`ResidualReads.bridge_init`,
   `bridge_rank`): each entry moves by its knots' gate toward the previous pass's end, aligned by a
   calibrated map its caller sets and a trainable low-rank refinement.
