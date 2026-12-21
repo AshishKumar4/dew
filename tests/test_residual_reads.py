@@ -2231,6 +2231,25 @@ def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
     np.testing.assert_array_equal(np.asarray(ran), np.full(3, 2.0))
 
 
+def test_a_bf16_loops_tied_head_takes_its_products_operands_as_its_output_table_does():
+    """A bf16 decoder over a residual-read loop, its head tied to its embeddings, whose final states the loop
+    leaves in float32: its logits (`logits_from_hidden`) multiply the states by the table in the model's
+    compute dtype, bf16 operands, as its output table (`OutputTable.logits`, the chunked loss's head) and an
+    untied head do, bit for bit (row: the tied head took the states' float32, a float32 product of the whole
+    vocabulary beside its loss's bf16 one)."""
+    from test_loop import tiny
+
+    model = tiny(num_layers=4, dtype="bfloat16",
+                 loop=Loop(2, layers=(0, 4), step_norm=False, rule=ResidualReads(2, TimeReads(2))))
+    tokens = ids(length=8, seed=1)
+    variables = jax.jit(model.init)(jax.random.key(0), tokens)
+    hidden = jax.jit(functools.partial(model.apply, method="hidden_states"))(variables, tokens)
+    assert model.tie_embeddings and hidden.dtype == jnp.float32
+    logits = jax.jit(functools.partial(model.apply, method="logits_from_hidden"))(variables, hidden)
+    table = model.apply(variables, method="output_table")
+    np.testing.assert_array_equal(logits, table.logits(hidden).astype(logits.dtype))
+
+
 def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptors():
     """`RematPolicy.spanned_chunk` splits a periodic `spanned_local` sub-block into physical replay chunks
     (both even and uneven), preserving `SPANNED_ENDPOINTS`, auxiliary sows, Flax interceptors, and Check 1
