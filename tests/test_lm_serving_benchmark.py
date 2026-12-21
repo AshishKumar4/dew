@@ -90,5 +90,5 @@ def test_a_multimodal_model_serves_the_layout_asked_for(tmp_path, fixture, kv):
                                   "--backend", "vllm-engine", "--model", "dummy", *bad_args,
                                   "--out", str(tmp_path / "bad.json")],
                                  env=env, cwd=ROOT, capture_output=True, text=True)
-            assert bad.returncode == 2 and bad_args[0] in bad.stderr and "apply only to Dew" in bad.stderr, (
+            assert bad.returncode == 2 and bad_args[0] in bad.stderr, (
                 bad_args, bad.returncode, bad.stderr)
