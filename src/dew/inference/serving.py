@@ -1866,7 +1866,7 @@ class Server:
                             "history_valid": history_valid, "adapters": adapters, "passes": passes,
                             "steps": steps, "automatons": automatons, "pending": unfed})
         tokens_placed = inputs.pop("tokens")
-        return Admission(ModelInputs(tokens_placed, fields, inputs), **rows)
+        return Admission(ModelInputs(tokens_placed, fields, inputs), **rows, prefilled=None)
 
     @functools.cached_property
     def _grammar_tables(self) -> tuple[np.ndarray, np.ndarray]:
