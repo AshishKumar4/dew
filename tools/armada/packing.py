@@ -162,7 +162,9 @@ def row_observations(
             if ":" in row_name and isinstance(entry, Mapping):
                 row_py, row_file, row_group = ci.parsed_row(row_name)
                 if row_py == python and (wanted is None or row_file in wanted):
-                    for sub in (entry, entry.get("graded")):
+                    raw_extra = entry.get("extra")
+                    extra_subs = raw_extra if isinstance(raw_extra, list) else ()
+                    for sub in (entry, entry.get("graded"), *extra_subs):
                         if isinstance(sub, Mapping) and "seconds" in sub:
                             raw_m = sub.get("members")
                             mems = (
@@ -255,12 +257,6 @@ def measured_weights(
     return measured
 
 
-def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | None:
-    """What `name` took under `python` at the cut its rows in `timings` name, and that cut's count
-    (`cuts.measured_cut`, over its rows by their groups, `grouped_rows`)."""
-    return ci.cuts.measured_cut(ci.grouped_rows(timings.get("rows", {})).get((python, name), {}))
-
-
 def estimated(files: list[str], recorded: Mapping[str, list[float]],
               histories: Mapping[str, "CutHistory"]) -> dict[str, "Imputed"]:
     """For each of `files`, which no run measured whole or at every group of one cut (`measured_weights`
@@ -294,21 +290,16 @@ def packed(weights: dict[str, float], count: int) -> list[tuple[float, list[str]
 
 
 PLACED = ("src/", "tests/", "tools/", "examples/", "recipes/", "docs/", "tutorials/", "site/", ".github/",
-          "kernels/", "stubs/", "licenses/", "images/", ".thresh/", "rust/")
+          "kernels/", "stubs/", "licenses/", "images/", ".thresh/")
 """Where a changed file is placed by the records (executed.py): a Python file a test ran, a page, a notebook
 or a workflow it read (followed.py's `HIDDEN_INPUTS`), a fixture its openers read. A native kernel package's
 sources (kernels/), which the environment installs as a built wheel, never as these files, a type stub, a
 license, an image and thresh's annotations are placed alike: each is the input of the files whose runs read
-it, of none where none does. rust/ is placed by its extension (digests.py's `NATIVE_BUILD`, owned by
-tools/rust_inputs.py): Cargo sources and licenses/highs-LICENSE key rows whose runs read `_rime.abi3.so`
-(`native_build`), while rust/lean/ is placed without re-keying normal CI rows or rebuilding Cargo. A change
-elsewhere is placed by none, and runs the whole suite (`policy`): a workflow change reran every file while no
-trains ran with the cache off, 0.75% of rows reused), a change to a kernel package's wrapper ran a train's
-whole suite on both Pythons, and a Rust head ran every train holding one cold."""
+it, of none where none does. A change elsewhere is placed by none, and runs the whole suite (`policy`)."""
 
 
 PLACED_FILES = ("README.md", "CONTRIBUTING.md", "AGENTS.md", "LICENSE", "CHANGELOG.md", "MANIFEST.in",
-                ".gitattributes", "constraints.txt", "rust-toolchain.toml")
+                ".gitattributes", "constraints.txt")
 """The checkout's own files at its root that tests read as a page is read, and the changelog, which no test
 reads (test_changelog_merge writes its own) and most heads add an entry to: placed by none, it turned the
 cache off for every train holding such a head, which then ran its whole suite on every round (train 149: 30

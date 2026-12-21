@@ -548,8 +548,8 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     new signature before first dispatch."""
     summaries = _Accumulators()
     loss_sums = _LossSums()
-    # Each pass's metrics and loss where the objective reports its passes, as many as its first report holds.
-    passes: list[tuple[_Accumulators, _LossSums]] = []
+    # Each pass's explicit depth, metrics and loss where the objective reports its passes.
+    passes: list[tuple[int, _Accumulators, _LossSums]] = []
     scores: dict[str, float] = {}
     previews: tuple[Artifact, ...] = ()
     last = None
@@ -612,7 +612,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                         produced = _merged(produced, batch, held, scored, mesh=mesh, metrics=metrics,
                                            written=written,
                                            summaries=summaries, root=root,
-                                           passes=tuple(held for held, _ in passes))
+                                           passes=tuple(held for _, held, _ in passes))
             if scored == 0 and preview_enabled:
                 previews = _previewed(objective, variables, batch, context, preview_key=preview_key,
                                       scored=produced, root=root)
@@ -631,15 +631,15 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             sum(counts[1] for counts in pooled), sum(counts[2] for counts in pooled)]
         if scored and warm:
             # The reduction compiles here; a part of the split's loss is no score to check.
-            for sums in (loss_sums, *(sums for _, sums in passes)):
+            for sums in (loss_sums, *(sums for _, _, sums in passes)):
                 sums.reduced(objective, mesh)
         elif scored:
             scores = _finalized(metrics, summaries, split=split, root=root)
             loss_value = loss_sums.value(objective, mesh)
             if loss_value is not None and f'{split}/loss' not in scores:
                 scores[f'{split}/loss'] = loss_value
-            for at, (held, sums) in enumerate(passes, start=1):
-                named = f"{split}/pass_{at}"
+            for depth, held, sums in passes:
+                named = f"{split}/pass_{depth}"
                 scores.update(_finalized(metrics, held, split=named, root=root))
                 pass_loss = sums.value(objective, mesh)
                 if pass_loss is not None:
@@ -887,7 +887,7 @@ def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate
             _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluate,
                           score_key=key, loss_sums=totals, passes=passes)
         if start < WARM_BATCHES:
-            for sums in (totals, *(held for _, held in passes)):
+            for sums in (totals, *(held for _, _, held in passes)):
                 sums.reduction(objective, mesh)
     return totals, passes
 
@@ -1019,7 +1019,7 @@ def _real_batch(batch: Batch, keep: np.ndarray) -> Batch:
 
 def _scored_batch(objective: Objective[Loss, Effects], variables: Variables, batch: Batch, context: Step,
                   index: int, *, loss: bool, evaluate: bool, score_key: jax.Array, loss_sums: _LossSums,
-                  passes: list[tuple[_Accumulators, _LossSums]]):
+                  passes: list[tuple[int, _Accumulators, _LossSums]]):
     """What the objective produces of one placed batch, its scoring dispatched under one agreement
     (`_dispatched`), with its loss statistics added to `loss_sums` and each of its passes' to that pass's
     (`passes`, grown to as many as its report holds): `_score_split`'s batch before its metrics merge it,
@@ -1027,9 +1027,11 @@ def _scored_batch(objective: Objective[Loss, Effects], variables: Variables, bat
     statistics, produced = agreed(f"scoring batch {index}", lambda: _dispatched(
         objective, variables, batch, context, index, loss=loss, evaluate=evaluate, score_key=score_key))
     loss_sums.add(statistics)
-    reported = _pass_reports(produced)
-    passes.extend((_Accumulators(), _LossSums()) for _ in range(len(reported) - len(passes)))
-    for (pass_statistics, _), (_, sums) in zip(reported, passes, strict=True):
+    reported, depths = _pass_reports_with_depths(produced)
+    if len(reported) > len(passes):
+        labels = tuple(range(1, len(reported) + 1)) if depths is None else depths
+        passes.extend((labels[i], _Accumulators(), _LossSums()) for i in range(len(passes), len(reported)))
+    for (pass_statistics, _), (_, _, sums) in zip(reported, passes, strict=True):
         sums.add(pass_statistics)
     return produced
 
@@ -1059,11 +1061,17 @@ def _as_placed(leaf) -> np.ndarray:
     return host.astype(jax.dtypes.canonicalize_dtype(host.dtype), copy=False)
 
 
-def _pass_reports(produced) -> tuple[tuple[Ratio | Weighted | None, Artifacts], ...]:
+def _pass_reports_with_depths(produced) -> tuple[
+        tuple[tuple[Ratio | Weighted | None, Artifacts | None], ...], tuple[int, ...] | None]:
+    """Each pass's `(loss statistics, artifacts)` and optional explicit depths from `PassReports`."""
+    found = next((artifact for artifact in _artifacts(produced) if isinstance(artifact, PassReports)), None)
+    return ((), None) if found is None else (found.passes, found.depths)
+
+
+def _pass_reports(produced) -> tuple[tuple[Ratio | Weighted | None, Artifacts | None], ...]:
     """Each pass's `(loss statistics, artifacts)` an objective's report holds (`PassReports`), none where
     it reports its model's output alone."""
-    return next((artifact.passes for artifact in _artifacts(produced) if isinstance(artifact, PassReports)),
-                ())
+    return _pass_reports_with_depths(produced)[0]
 
 
 def _merged(produced, batch: Batch, held: Batch, index: int, *, mesh: Mesh, metrics: Sequence[Metric],
@@ -1099,6 +1107,8 @@ def _merged(produced, batch: Batch, held: Batch, index: int, *, mesh: Mesh, metr
         for metric in metrics:
             summaries.add(metric, metric(_pick(artifacts, metric.reads), real))
         for (_, pass_artifacts), held_pass in zip(reported, passes, strict=True):
+            if pass_artifacts is None:
+                continue
             cut = tuple(_real_artifact(artifact, keep) for artifact in _artifacts(pass_artifacts))
             for metric in metrics:
                 held_pass.add(metric, metric(_pick(cut, metric.reads), real))

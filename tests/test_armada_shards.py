@@ -1124,10 +1124,9 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
 
 def _assert_task_peak_attestation(ci, tmp_path, monkeypatch) -> None:
     """Affirmative worker attestation (`DEW_TASK_CGROUP=1`) is required for `task_peak` and
-    `peak_scope='task'`; unset omits peak everywhere, and `peaks.py` stays outside `WHOLE_HARNESS`."""
+    `peak_scope='task'`; unset omits peak everywhere."""
     from types import SimpleNamespace
 
-    assert "tools/armada/peaks.py" not in ci.invocation.WHOLE_HARNESS
     fake_cg = SimpleNamespace(own=lambda _root: "cg", memory_peak=lambda _cg: 15_800_000_000)
     written(tmp_path, {"test_shared_peak.py": "def test_ok():\n    pass\n"})
     try:

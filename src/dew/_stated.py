@@ -500,11 +500,12 @@ def _pytreedef_synthetic(tree, at: str, entry: tuple[type | None, frozenset[str]
 class _CanonWalker:
     """Iterative reflection walker feeding Rust `CanonSession` in `O(V + E + B)` with zero recursion."""
 
-    def __init__(self, known: Mapping[int, JSON], installed: bool) -> None:
+    def __init__(self, known: Mapping[int, JSON], installed: bool, *, unordered: bool = False) -> None:
         from dew.nn.kernels.options import OuterProgram
 
         self.known = known
         self.installed = installed
+        self.unordered = unordered
         self.outer_program_type = OuterProgram
         self.pytreedef_type = type(jax.tree.structure(()))
         self.session = _rime.CanonSession()
@@ -731,19 +732,32 @@ class _CanonWalker:
         if isinstance(cur, set | frozenset):
             nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.SET, payload=b"")
             if inserted:
-                schildren = [(t_cur, cur_at, entry), *((each, cur_at, entry) for each in cur)]
+                members = [(each, cur_at, entry) for each in cur]
+                if self.unordered:
+                    schildren = [
+                        (t_cur, cur_at, entry),
+                        (_Synthetic(_NK.UNORDERED_SET, b"", members), cur_at, entry),
+                    ]
+                else:
+                    schildren = [(t_cur, cur_at, entry), *members]
                 self._push_children(nid, schildren, use_known=use_known)
             return nid
         if isinstance(cur, Mapping):
             nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.MAP, payload=b"")
             if inserted:
-                mchildren = [
-                    (t_cur, cur_at, entry),
-                    *((_Synthetic(_NK.MAP_ENTRY, b"",
-                                  [(k, cur_at, entry), (v, f"{cur_at}[{k!r}]", entry)]),
-                       cur_at, entry)
-                      for k, v in cur.items()),
+                entries = [
+                    (_Synthetic(_NK.MAP_ENTRY, b"",
+                                [(k, cur_at, entry), (v, f"{cur_at}[{k!r}]", entry)]),
+                     cur_at, entry)
+                    for k, v in cur.items()
                 ]
+                if self.unordered:
+                    mchildren = [
+                        (t_cur, cur_at, entry),
+                        (_Synthetic(_NK.UNORDERED_MAP, b"", entries), cur_at, entry),
+                    ]
+                else:
+                    mchildren = [(t_cur, cur_at, entry), *entries]
                 self._push_children(nid, mchildren, use_known=use_known)
             return nid
         if isinstance(cur, functools.partial):
@@ -871,7 +885,7 @@ class _CanonWalker:
             f"{cur_at}: a {t_cur.__module__}.{t_cur.__qualname__} has no form an identity can state"
         )
 
-    def walk(self, value, at: str) -> tuple[str, dict[str, int]]:
+    def _build_root(self, value, at: str) -> int:
         root_slot = [0]
         self.stack = [("visit", value, at, _EMPTY_ENTRY, True, root_slot, 0)]
         while self.stack:
@@ -889,7 +903,13 @@ class _CanonWalker:
             if nid is None:
                 nid = self._visit_library_value(cur, cur_at, entry, use_known=use_known)
             target_list[slot_idx] = nid
-        return self.session.finalize(root_slot[0])
+        return root_slot[0]
+
+    def walk(self, value, at: str) -> tuple[str, dict[str, int]]:
+        return self.session.finalize(self._build_root(value, at))
+
+    def walk_config_key(self, domain: str, value, at: str) -> str:
+        return self.session.finalize_config_key(domain, self._build_root(value, at))
 
 
 _LEGACY_CODES: weakref.WeakKeyDictionary[types.CodeType, str] = weakref.WeakKeyDictionary()
@@ -1205,6 +1225,23 @@ def _canon_walk(
     return _CanonWalker(known, installed).walk(value, at)
 
 
+def config_key(
+    domain: str,
+    value,
+    at: str,
+    known: Mapping[int, JSON] = _NONE_KNOWN,
+    *,
+    installed: bool = False,
+) -> str:
+    """Domain-separated portable canonical config key (`rime-canon::ConfigKey`), refusing graphs
+    with non-portable unordered cyclic ties."""
+    token = _INSTALLED.set(installed)
+    try:
+        return _CanonWalker(known, installed, unordered=True).walk_config_key(domain, value, at)
+    finally:
+        _INSTALLED.reset(token)
+
+
 def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *,
                       installed: bool = False) -> tuple[str, dict[str, int]]:
     """Canonicalizes `value` in Rust `CanonSession` (`O(V + E + B)`) and returns
@@ -1254,8 +1291,3 @@ def tree_shape(tree, at: str, again: Callable[..., JSON]) -> JSON:
     kind, held = node
     return ["node", again(kind, at=at), again(held, at=f"{at} (a {kind.__qualname__}'s node data)"),
             [tree_shape(child, at, again) for child in tree.children()]]
-
-
-def source_digest(path: Path) -> str:
-    """The digest of the file at `path`'s bytes."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()

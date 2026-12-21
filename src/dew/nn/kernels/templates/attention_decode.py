@@ -221,17 +221,18 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
             slices, tile = priced
             if slices == 1:
                 return single()
-            # Complete and certify the priced tile at the call's bound arguments; fall back to `streamed`.
+            # Complete and certify the priced tile unless the live split already has a pin or stored pick.
             sliced_op, sliced_ba = bound(splits=slices)
-            launched = sliced_op._launchable(sliced_ba, tile, target)
-            if launched is not None:
-                if require_decides and not sliced_op.deciding(sliced_ba, launched, target=target):
-                    return None
-                certified = sliced_op._certified(sliced_ba, launched)
-                if (isinstance(certified, attention_mosaic.Tiles)
-                        and sliced_op.takes(sliced_ba, certified, target)
-                        and sliced_op.pinnable(sliced_ba, certified)):
-                    return planned(certified, sliced_op, sliced_ba, slices)
+            if sliced_op.chosen(sliced_ba) is None:
+                launched = sliced_op._launchable(sliced_ba, tile, target)
+                if launched is not None:
+                    if require_decides and not sliced_op.deciding(sliced_ba, launched, target=target):
+                        return None
+                    certified = sliced_op._certified(sliced_ba, launched)
+                    if (isinstance(certified, attention_mosaic.Tiles)
+                            and sliced_op.takes(sliced_ba, certified, target)
+                            and sliced_op.pinnable(sliced_ba, certified)):
+                        return planned(certified, sliced_op, sliced_ba, slices)
         else:
             # Unpriced fallback: size slices by `MosaicForward.streamed` at the stateless walk's tile.
             sizing_op, sizing_ba = bound(splits=1)
@@ -252,6 +253,7 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
     """Rank `counts` slices with their streaming key tiles by walk and merge cost, and one slice where
     `alone`."""
     merge_cache: dict[tuple, float | None] = {}
+    merge_calibrated = cost.calibration_active(target, "attention")
 
     def merge_seconds(tile: attention_mosaic.Tiles, slices: int, staged) -> float | None:
         launch = merge_launch_for(query, value, spans, hooks, tile, slices, staged=staged, scale=scale,
@@ -260,7 +262,7 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
             return 0.0
         key_m = (launch.padded.shape, launch.stacked.shape)
         if key_m not in merge_cache:
-            merge_cache[key_m] = merged.priced_launch(launch, target)
+            merge_cache[key_m] = merged.priced_launch(launch, target, calibrated=merge_calibrated)
         return merge_cache[key_m]
 
     # The single tile priced, where the plan may take it (`alone`), as its one-slice launch runs

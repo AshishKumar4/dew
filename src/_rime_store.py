@@ -13,7 +13,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import _rime
+import rime as _rime
 
 _JSON_VERDICT_STEM_RE = re.compile(r"[0-9a-f]{40}")
 _BIN_VERDICT_STEM_RE = re.compile(r"[0-9a-f]{64}")

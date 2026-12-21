@@ -646,3 +646,45 @@ def test_a_download_a_transient_failure_cuts_is_asked_again_and_any_other_failur
     with pytest.raises(urllib.error.URLError):
         store.downloaded("https://example/f")
     assert len(waits) == 3 + store.ATTEMPTS - 1
+    # CLI `fetch` maps exhausted transient HTTP 503/429 and transport errors to `TRANSIENT_EXIT` (75),
+    # while non-transient HTTP 404 and pin/checksum errors keep raising (exit != 75) (row 19183).
+    monkeypatch.setattr(store, "fetch", lambda **_kw: (_ for _ in ()).throw(
+        urllib.error.HTTPError("u", 503, "busy", None, None)
+    ))
+    assert store.main(["fetch", "--absent"]) == store.TRANSIENT_EXIT
+    monkeypatch.setattr(store, "fetch", lambda **_kw: (_ for _ in ()).throw(
+        urllib.error.HTTPError("u", 429, "rate", None, None)
+    ))
+    assert store.main(["fetch", "--absent"]) == store.TRANSIENT_EXIT
+    monkeypatch.setattr(store, "fetch", lambda **_kw: (_ for _ in ()).throw(
+        urllib.error.HTTPError("u", 404, "gone", None, None)
+    ))
+    with pytest.raises(urllib.error.HTTPError):
+        store.main(["fetch", "--absent"])
+    monkeypatch.setattr(store, "fetch", lambda **_kw: (_ for _ in ()).throw(
+        ValueError("does not match its pin")
+    ))
+    with pytest.raises(ValueError):
+        store.main(["fetch", "--absent"])
+    # Hub `LocalEntryNotFoundError` wrapping transient 503 or `httpx.ConnectError` exits 75, while
+    # a 404 cause or bare missing local entry stays permanent (row 19219).
+    import httpx
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    def raise_wrapped(cause: BaseException | None):
+        def _boom(**_kw):
+            if cause is None:
+                raise LocalEntryNotFoundError("not cached")
+            raise LocalEntryNotFoundError("not cached") from cause
+        return _boom
+
+    monkeypatch.setattr(store, "fetch", raise_wrapped(httpx.ConnectError("dial failed")))
+    assert store.main(["fetch", "--absent"]) == store.TRANSIENT_EXIT
+    monkeypatch.setattr(store, "fetch", raise_wrapped(urllib.error.HTTPError("u", 503, "busy", None, None)))
+    assert store.main(["fetch", "--absent"]) == store.TRANSIENT_EXIT
+    monkeypatch.setattr(store, "fetch", raise_wrapped(urllib.error.HTTPError("u", 404, "gone", None, None)))
+    with pytest.raises(LocalEntryNotFoundError):
+        store.main(["fetch", "--absent"])
+    monkeypatch.setattr(store, "fetch", raise_wrapped(None))
+    with pytest.raises(LocalEntryNotFoundError):
+        store.main(["fetch", "--absent"])

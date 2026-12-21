@@ -447,14 +447,18 @@ class GatedResidual(nn.Module):
             down, injected = concatenated_dense(normed, (down_proj, inject_proj))
         else:
             down, injected = down_proj(normed), inject_proj(normed)
-        up_proj, gates = dense(hc * width, name='input_mix_weight_up'), silu(down / hc)
+        up_proj = dense(hc * width, name='input_mix_weight_up')
+
+        def gates(rows):
+            return silu(rows / hc)
+
         # Its read as stated, which the algebra pass writes as one product of the up projection whose
         # epilogue reads the streams in place (`fusion._narrowed`, `wide.Narrowed`): where the projection
         # runs on each device's rows, the read runs beside it there (`joined.mapped_with`).
         gated = functools.partial(_gated_read, hc)
-        read = mapped_with(up_proj, gates, gated, normed)
+        read = mapped_with(up_proj, down, gates, gated, normed)
         if read is None:
-            read = gated(up_proj(gates), normed)
+            read = gated(up_proj(gates(down)), normed)
         return GatedRead(read, None if injected is None else 2 * logistic(injected / hc),
                          summed.reshape(streams.shape))
 

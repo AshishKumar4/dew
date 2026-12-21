@@ -14,9 +14,7 @@ the second (78.4 ms, docs/performance.md).
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import importlib.metadata
-import json
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -25,6 +23,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 
 import jax
+import rime as _rime
 from jax.sharding import Mesh
 
 from dew import _cache
@@ -89,8 +88,8 @@ def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], 
                 mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
                 settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None,
                 gather_rate: float | None = None, target_key: str | None = None,
-                device_independent: bool = False) -> str | None:
-    """Canonical SHA-256 digest of a step's traced inputs, settings, policy, code closure, and target,
+                device_independent: bool = False, examples: int | None = None) -> str | None:
+    """Canonical `rime-canon` digest of a step's traced inputs, settings, policy, code closure, and target,
     shared by `rung_key` and `AheadOfTime` pre-trace cache keys (row 18761)."""
     leaves, structure = jax.tree.flatten(arguments)
     configured = _configured(settings)
@@ -104,16 +103,18 @@ def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], 
         # `handed(ahead)` (`portable=False`) produce the same digest after target validation.
         gen, interp, _ = effective_policy[-1]
         effective_policy = (*effective_policy[:-1], (gen, interp, False))
+    axis_types = [axis.name for axis in mesh.axis_types] if device_independent else []
     try:
-        traced = stated([list(modules), list(device), step, structure,
-                         [_leaf_identity(leaf, device_independent=device_independent) for leaf in leaves],
-                         trace_context(), configured, effective_policy, gather_rate],
-                        "the step a rung record names")
+        traced = str(stated([list(modules), list(device), step, structure,
+                             [_leaf_identity(leaf, device_independent=device_independent) for leaf in leaves],
+                             trace_context(), configured, effective_policy, gather_rate, axis_types,
+                             examples],
+                            "the step a rung record names"))
     except Unestablished as unstated:
         _log.info("the step keeps no rung record, its rung decided as it compiles: %s", unstated)
         return None
-    allocator = sorted(f"{name}={value}" for name, value in os.environ.items()
-                       if name.startswith(('XLA_PYTHON_CLIENT_', 'TF_GPU_ALLOCATOR')))
+    allocator = [(name, value) for name, value in os.environ.items()
+                 if name.startswith(('XLA_PYTHON_CLIENT_', 'TF_GPU_ALLOCATOR'))]
     if target_key is None:
         target_key = (gpu_target()._rime_handle.semantic_key()
                       if jax.default_backend() == 'gpu' or assumption() is not None
@@ -123,30 +124,50 @@ def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], 
     except Unestablished as unstated:
         _log.info("the step keeps no rung record, its rung decided as it compiles: %s", unstated)
         return None
-    axis_types = [axis.name for axis in mesh.axis_types] if device_independent else []
-    program = json.dumps([RECORD_VERSION, traced, code, list(splits), dict(mesh.shape), axis_types,
-                          target_key, jax.__version__, importlib.metadata.version('jaxlib'),
-                          allocator, remat])
-    return hashlib.sha256(program.encode()).hexdigest()
+    mesh_shape = [(axis, int(size)) for axis, size in mesh.shape.items()]
+    runtime_versions = [("jax", jax.__version__), ("jaxlib", importlib.metadata.version("jaxlib"))]
+    return _rime.derive_rung_program_key(
+        RECORD_VERSION,
+        traced,
+        code,
+        [int(s) for s in splits],
+        mesh_shape,
+        target_key,
+        runtime_versions,
+        allocator,
+        remat,
+    )
+
+
+def _rung_key_and_record(
+    modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
+    mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
+    settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None,
+    gather_rate: float | None = None, examples: int | None = None,
+) -> tuple[dict[str, JSON], str] | None:
+    digest = step_digest(modules, arguments, splits, mesh, step, remat, settings=settings,
+                         device=device, policy=policy, gather_rate=gather_rate, examples=examples)
+    if digest is None:
+        return None
+    devices = [device for device in mesh.devices.flat if device.process_index == jax.process_index()]
+    limits = sorted({f"{device.device_kind}, limit {device_memory(device).get('bytes_limit')}"
+                     for device in devices})
+    devices_seen: list[JSON] = [*limits]
+    # Repeated XLA flags take their last value, so preserve order.
+    flags = computation_flags()
+    key: dict[str, JSON] = {'program': digest, 'devices': devices_seen, 'xla_flags': ' '.join(flags)}
+    return key, _rime.derive_rung_record_key(digest, limits, list(flags))
 
 
 def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
              mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
              settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None,
-             gather_rate: float | None = None
+             gather_rate: float | None = None, examples: int | None = None,
              ) -> dict[str, JSON] | None:
     """Identify a search by its program settings, numerical policy, kernel choices and placement."""
-    digest = step_digest(modules, arguments, splits, mesh, step, remat, settings=settings,
-                         device=device, policy=policy, gather_rate=gather_rate)
-    if digest is None:
-        return None
-    devices = [device for device in mesh.devices.flat if device.process_index == jax.process_index()]
-    limits = {f"{device.device_kind}, limit {device_memory(device).get('bytes_limit')}"
-              for device in devices}
-    devices_seen: list[JSON] = [*sorted(limits)]
-    # Repeated XLA flags take their last value, so preserve order.
-    flags = computation_flags()
-    return {'program': digest, 'devices': devices_seen, 'xla_flags': ' '.join(flags)}
+    built = _rung_key_and_record(modules, arguments, splits, mesh, step, remat, settings=settings,
+                                 device=device, policy=policy, gather_rate=gather_rate, examples=examples)
+    return None if built is None else built[0]
 
 
 def _configured(settings: StepSettings) -> Mapping[str, object] | None:
@@ -186,11 +207,10 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
         if isinstance(value, ModuleType):
             raise Unestablished(f"the step reads {value.__name__}, outside its code closure")
     held = [] if stated_class(type(objective)) else [
-        json.dumps(stated(type(objective), "the objective's class"), sort_keys=True)]
+        str(stated(type(objective), "the objective's class"))]
     # A value of the user's own code nothing of Dew's reads (a model of their own, `reached`'s second) is
     # its code as an identity states it, as the objective's class is; one no identity states keeps no record.
-    held += [json.dumps(stated(value, f"the step's {type(value).__name__}"), sort_keys=True)
-             for value in unread]
+    held += [str(stated(value, f"the step's {type(value).__name__}")) for value in unread]
     try:
         return [*scoped_code("dew.training.compiler", modules_run), *held]
     except Unscoped as unscoped:
@@ -200,19 +220,22 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
 def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
                   mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
                   settings: StepSettings, policy: tuple, device: Sequence[object] = (),
-                  gather_rate: float | None = None, consult: bool = True
+                  gather_rate: float | None = None, consult: bool = True,
+                  examples: int | None = None,
                   ) -> tuple[Path | None, dict[str, JSON], JSON]:
     """Where this step's rung record is kept and its key, and the rung it records, read once where `consult`
     (a plan the run holds already reads none). A pool uses the rung only on unanimous agreement. A record kept
     for another key, a stale or copied file, is a miss its run's rung replaces (`keep_rung`)."""
     def read() -> tuple[Path | None, dict[str, JSON], JSON]:
         directory = rung_records()
-        key = None if directory is None else rung_key(modules, arguments, splits, mesh, step, remat,
-                                                       settings=settings, policy=policy, device=device,
-                                                       gather_rate=gather_rate)
-        if directory is None or key is None:
+        built = None if directory is None else _rung_key_and_record(
+            modules, arguments, splits, mesh, step, remat,
+            settings=settings, policy=policy, device=device, gather_rate=gather_rate, examples=examples,
+        )
+        if directory is None or built is None:
             return None, {}, None
-        path = directory / f"{hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()}.json"
+        key, record_hex = built
+        path = directory / f"{record_hex}.json"
         found = _cache.read_kept(path) if consult else None
         if found is None:
             return path, key, None

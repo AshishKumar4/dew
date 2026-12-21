@@ -214,6 +214,24 @@ class Analysis:
     widened: bool = False
     """Whether its launch took its rows' producer as their base widened (`Widened`, `_prologue`): the base
     read at its own dtype, the product computing in the wider one, no prologue stage of its own."""
+    denied: tuple[str, str, tuple[Refusal, ...]] | None = None
+    """A forced stage refused during discovery. Keep the causes without caching the trace or exception."""
+
+    @classmethod
+    def rejected(cls, error: KernelRefused) -> "Analysis":
+        stage = error.choice in (Choice.GEMM_PROLOGUE, Choice.GEMM_EPILOGUE)
+        denied = (error.choice, error.kernel, tuple(error.refusals)) if stage else None
+        return cls(None, None, None, refused=str(error), denied=denied)
+
+    def raise_refusal(self) -> None:
+        if self.denied is not None:
+            choice, kernel, (first, *rest) = self.denied
+            raise KernelRefused(choice, kernel, first, iter(rest))
+
+    @property
+    def template(self) -> bool:
+        """Whether the product has an accepted native launch for this region."""
+        return self.launch is not None and self.launch.refusal is None and self.launch.kernel != "xla"
 
 
 def analysis(region, *inputs) -> Analysis:
@@ -229,7 +247,7 @@ def analysis(region, *inputs) -> Analysis:
             with generation.probing() as found, gemm.unbuilt():
                 jax.eval_shape(functools.partial(_fuse, region), inputs)
     except KernelRefused as refusal:
-        return Analysis(None, None, None, refused=str(refusal))
+        return Analysis.rejected(refusal)
     finally:
         _PRICED.reset(token)
 
@@ -598,6 +616,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     (precision, out_dtype), (*operand_fusions, out_fusion) = declared, fusions
     lhs_fusion, *rest_fusions = operand_fusions
     lhs, prologue, formed, compute = _prologue(lhs_fusion, gathered=has_gather)
+    stages = (Choice.GEMM_PROLOGUE,) if formed is not None or compute is not None else ()
     # The dtype its product multiplies in: a widened base's widened one (`Widened`), else its rows'.
     operands = jnp.dtype(lhs.dtype if compute is None else compute)
     # A pytree operand's fusions read as its leaves' values (a `Gather`'s table's); the matrix (`_matrix`).
@@ -620,7 +639,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # The product as its unfused path launches it, at its declared result, with `hooks`.
         return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
                          precision=precision, gather=gather, scatter=scatter, compute=compute,
-                         interpret_on_cpu=interpret_on_cpu, **hooks)
+                         interpret_on_cpu=interpret_on_cpu,
+                         stages=stages if hooks or compute is not None else (), **hooks)
 
     def weighed(call):
         # `call()`'s value, whether its launch keeps the residency of the same launch of the bare product
@@ -682,7 +702,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
                          out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
                          out_dtypes=dtypes if several else None, precision=precision, compute=compute,
                          gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
-                         named=(None,) * outputs + names, **prologue)
+                         named=(None,) * outputs + names, stages=(Choice.GEMM_EPILOGUE, *stages), **prologue)
 
     if collected is None:
         consumed = hooked()
@@ -1018,12 +1038,12 @@ def _stage[S: tuple](op: Op[Tiling], found: S | Refusal) -> S | None:
     """The stage its analysis `found`, where `op`'s selector runs it in the kernel; None where it runs in
     XLA's program. The selector decides and reports either way: a refusal is a requirement the fused kernel
     fails, so it selects XLA, or raises where the call names the fused kernel."""
-    match found:
-        case Refusal():
-            select(op, Tiling(found))
-            return None
-        case _:
-            return found if select(op, Tiling(found)).kernel == 'fused' else None
+    # A portable product overrides an explicit fusion request. Still
+    # analyze automatic stages so the caller can inspect their refusals.
+    portable = (generation.kernel_named(op.choice) == 'fused'
+                and generation.kernel_named(Choice.GROUPED_MATMUL) == 'xla')
+    stage = select(op, Tiling(found), named='xla' if portable else None)
+    return found if not isinstance(found, Refusal) and stage.kernel == 'fused' else None
 
 
 EPILOGUE: Op[Tiling] = Op(Choice.GEMM_EPILOGUE, (

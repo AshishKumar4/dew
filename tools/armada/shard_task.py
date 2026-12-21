@@ -525,8 +525,6 @@ def _run_one_shard_task(
     fetched_src: Path,
     base_src_caches: Sequence[Path],
     worktrees: threading.Lock,
-    rust_handoff_so: Path | None,
-    rust_direct_ready: bool,
     task_seconds: float,
 ) -> _TaskOutcome:
     """Execute one shard task inside an isolated detached worktree, converting any setup/spawn
@@ -549,7 +547,6 @@ def _run_one_shard_task(
             "DEW_MAINLINE": str(task.get("main") or mainline),
             "TMPDIR": str(task_tmp),
             "ARMADA_ARTIFACTS": str(task_art),
-            **({"DEW_RUST_READY": "1"} if rust_direct_ready else {}),
         }
         cmd = [
             "python3",
@@ -581,9 +578,6 @@ def _run_one_shard_task(
             if cache_dir.is_dir():
                 rel_cache = cache_dir.relative_to(base_repo)
                 shutil.copytree(cache_dir, task_tree / rel_cache, dirs_exist_ok=True)
-        if rust_direct_ready and rust_handoff_so is not None:
-            (task_tree / "src").mkdir(parents=True, exist_ok=True)
-            shutil.copy2(rust_handoff_so, task_tree / "src" / "_rime.abi3.so")
         rc, output, timed_out, cpu_seconds = ran(cmd, cwd=str(task_tree), env=env, seconds=task_seconds)
         return _TaskOutcome(
             out_file=out_file,
@@ -747,8 +741,6 @@ def run_shard(
     workers: int,
     cpu_class: str,
     base_env: Mapping[str, str],
-    rust_handoff_so: Path | None = None,
-    rust_direct_ready: bool = False,
     task_seconds: float = 1200.0,
 ) -> dict[str, dict[str, Any]]:
     """Run every task of one GHA shard in its own isolated detached worktree, atomically committing each
@@ -778,8 +770,6 @@ def run_shard(
                 fetched_src=fetched_src,
                 base_src_caches=base_src_caches,
                 worktrees=worktrees,
-                rust_handoff_so=rust_handoff_so,
-                rust_direct_ready=rust_direct_ready,
                 task_seconds=task_seconds,
             ): task
             for task in tasks

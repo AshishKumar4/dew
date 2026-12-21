@@ -17,9 +17,9 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 from jax.typing import DTypeLike
 
-import _rime
 from dew._cache import ALGEBRA, Same
 from dew._rime.algebra import RuleSpec
 from dew.algebra import terms

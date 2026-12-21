@@ -12,12 +12,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import rime as _rime
 import sympy
 from jax import lax
 from reference_error import assert_as_exact
 from sympy.core.sympify import sympify
 
-import _rime
 from dew._rime.algebra import Term, TypedJobBuilder, func_id, rel_id
 from dew.algebra import engine, rules, terms
 

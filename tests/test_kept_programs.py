@@ -8,23 +8,70 @@ import pytest
 
 @pytest.mark.mesh(devices=2)
 def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
-    """Verify a matching device loads the file and a second device builds its own program."""
-    from dew.nn.kernels.options import owned_program
+    """Verify a matching device loads kept single- and multi-output programs via native
+    `PlacedProgramKey` bindings while a second device or reordered device tuple builds its own."""
+    import dataclasses
+    import pickle
+
+    from dew.nn.kernels.options import owned_program, placed, program_digest
     from dew.telemetry.compiles import Costs
-    from dew.training.ahead import keeping, kept
+    from dew.training.ahead import _KEPT_BINDING_VERSION, AheadPrograms, keeping, kept
+
+    # Multi-output lowerings carry distinct ordered `global_out_aval.<idx>` keys and never collide.
+    probe = jnp.ones(4, dtype=jnp.float32)
+    multi_a = program_digest(jax.jit(lambda x: (x, x.astype(jnp.float16))).lower(probe))
+    multi_b = program_digest(jax.jit(lambda x: (x.astype(jnp.float16), x)).lower(probe))
+    assert len(multi_a) == 64 and multi_a != multi_b
+    assert placed(multi_a, (0, 1)) != placed(multi_a, (1, 0))
 
     first, second = jax.devices()[:2]
     values = jnp.arange(12, dtype=jnp.float32)
     with keeping() as programs:
         np.asarray(owned_program(lambda held: held * 3)(jax.device_put(values, first)))
-    programs.save(tmp_path / "kept.programs")
+        out_a, out_b = owned_program(lambda held: (held * 3, held + 1))(jax.device_put(values, first))
+        np.asarray(out_a), np.asarray(out_b)
+    saved = programs.save(tmp_path / "kept.programs")
+    assert saved.kept is not None and len(saved.kept) == 2
+    assert saved.kept_binding_version == _KEPT_BINDING_VERSION
+    assert all("@" not in key and len(key) == 64 for key in saved.kept)
+
+    # Row 19163: pre-cutover keyed `keeping().save()` archives (missing `kept_binding_version`) and
+    # version-mismatched keyed archives must fail loudly at `AheadPrograms.load`, while pre-cutover
+    # named archives (`kept=None`) migrate cleanly.
+    def _write_without_binding_version(obj: AheadPrograms, dest) -> None:
+        raw = object.__new__(AheadPrograms)
+        for field in dataclasses.fields(AheadPrograms):
+            if field.name != "kept_binding_version":
+                object.__setattr__(raw, field.name, getattr(obj, field.name))
+        dest.write_bytes(pickle.dumps(raw, protocol=pickle.HIGHEST_PROTOCOL))
+
+    legacy_kept = tmp_path / "legacy_kept.programs"
+    _write_without_binding_version(saved, legacy_kept)
+    with pytest.raises(ValueError):
+        AheadPrograms.load(legacy_kept)
+
+    wrong_ver = tmp_path / "wrong_ver.programs"
+    dataclasses.replace(saved, kept_binding_version=99).save(wrong_ver)
+    with pytest.raises(ValueError):
+        AheadPrograms.load(wrong_ver)
+
+    legacy_named = tmp_path / "legacy_named.programs"
+    _write_without_binding_version(dataclasses.replace(saved, kept=None), legacy_named)
+    migrated = AheadPrograms.load(legacy_named)
+    assert migrated.kept is None and migrated.kept_binding_version is None
+
     with kept(tmp_path / "kept.programs"):
         for device in (first, second):
             costs = Costs()
             with costs:
                 answer = owned_program(lambda held: held * 3)(jax.device_put(values, device))
-            assert answer.devices() == {device}
+                pair_a, pair_b = owned_program(lambda held: (held * 3, held + 1))(
+                    jax.device_put(values, device)
+                )
+            assert answer.devices() == {device} and pair_a.devices() == {device}
             np.testing.assert_array_equal(np.asarray(answer), np.asarray(values) * 3)
+            np.testing.assert_array_equal(np.asarray(pair_a), np.asarray(values) * 3)
+            np.testing.assert_array_equal(np.asarray(pair_b), np.asarray(values) + 1)
             assert costs.totals["verified_seconds"] > 0
             assert (costs.totals["deserialized_seconds"] > 0) == (device == first)
 

@@ -39,7 +39,7 @@ import contextlib
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -58,6 +58,7 @@ from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import holding
 from ..kv_retention import kept_rows
+from ..mixer_base import MixerBase
 from ..moe import passed_with
 from ..pass_rules import (
     MemoryBank,
@@ -96,6 +97,7 @@ from ..precision import at_least_fp32
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks, VisitDrafting
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView
 from .layer_names import group_layers
+from .layer_plan import LayerSpec, ResolvedKind
 from .loop_gathering import _block_reader, _placed_passes, first_exit_apart
 from .loop_stopping import (
     PassExit,
@@ -722,6 +724,32 @@ def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, *
     return coda(model, x)
 
 
+@runtime_checkable
+class _LayerSpecProvider(Protocol):
+    """Unbound backbone exposing layer specs and KV sharing without requiring a Flax scope."""
+
+    @property
+    def per_layer_types(self) -> Sequence[str]: ...
+
+    @property
+    def layer_mixer(self) -> MixerBase: ...
+
+    @property
+    def kv_sharing(self) -> Mapping[int, int]: ...
+
+    @property
+    def num_layers(self) -> int: ...
+
+    @property
+    def loop(self) -> Loop | None: ...
+
+    def layer_kinds(self, types: Sequence[str]) -> dict[str, ResolvedKind]: ...
+
+    def layer_specs(
+        self, types: Sequence[str], kinds: dict[str, ResolvedKind], mixer_spec: MixerBase
+    ) -> Sequence[LayerSpec]: ...
+
+
 def _coda_reads_block(model, span: tuple[int, int] | None = None) -> bool:
     """Whether a layer after a loop's block reads what a layer of the block publishes (`kv_store`): a
     sharing layer after it whose provider (`kv_sharing`) lies in the block, or a layer after it reading a key
@@ -730,17 +758,31 @@ def _coda_reads_block(model, span: tuple[int, int] | None = None) -> bool:
     Its coda then reads the last pass's publications, as the unlooped stack's reads its provider's
     (`_Passes.fixed` traces that pass unrolled); a coda reading none, or only what it writes itself, drops
     them across the passes' scan."""
-    if not model.provides:
-        # No layer publishes, so no coda reads a publication (a DiT's blocks, a U-Net's transformers).
-        return False
+    if model.scope is None:
+        if not isinstance(model, _LayerSpecProvider):
+            return False
+        types = model.per_layer_types
+        specs = model.layer_specs(types, model.layer_kinds(types), model.layer_mixer)
+        if not any(spec.provider is not None for spec in specs):
+            return False
+        default_mixer = model.layer_mixer
+    else:
+        if not model.provides:
+            # No layer publishes, so no coda reads a publication (a DiT's blocks, a U-Net's transformers).
+            return False
+        specs, default_mixer = model.specs, model.mixer
     # The block `span`, else the loop's last (`Loop.schedule`).
-    first, end = span if span is not None else model.loop.schedule(model.num_layers)[-1]
-    specs, providers = model.specs, model.kv_sharing
+    if span is not None:
+        first, end = span
+    else:
+        assert model.loop is not None
+        first, end = model.loop.schedule(model.num_layers)[-1]
+    providers = model.kv_sharing
     if any(first <= providers.get(layer, -1) < end for layer in range(end, model.num_layers)):
         return True
     written: dict[str, int] = {}
     for layer in range(first, model.num_layers):
-        mixer = specs[layer].kind.mixer or model.mixer
+        mixer = specs[layer].kind.mixer or default_mixer
         reads, writes = (frozenset(), frozenset()) if mixer is None else mixer.publications(
             kv_shared=specs[layer].kv_shared)
         if layer >= end and any(first <= written.get(key, -1) < end for key in reads):
@@ -970,6 +1012,17 @@ def count_refusal(loop: Loop, *, known: bool = False) -> str | None:
     return None
 
 
+def model_count_refusal(model, *, decode: bool = False, known: bool = False) -> str | None:
+    """Why `model` cannot run a caller-supplied pass count (`_refuse_count`, validation setup):
+    either `count_refusal(model.loop)` or a coda reading publications of the looped block."""
+    if (refusal := count_refusal(model.loop, known=known)) is not None:
+        return refusal
+    if not decode and model.loop.walk.latest and _coda_reads_block(model):
+        return ("a count of passes given per call runs its passes under one scan, which leaves no "
+                "publication of its last pass for the layers after the block, which read one")
+    return None
+
+
 def _refuse_count(model, passes, *, decode: bool):
     """A count of passes given per call (`run_loop`'s `passes`, a `CheckedPasses`' own), refused where one
     scan of every pass cannot run it (`_Passes.counted_step`), or a cached call's first passes (a draft's)."""
@@ -990,9 +1043,8 @@ def _refuse_count(model, passes, *, decode: bool):
         raise ValueError("a count of passes given per call switches each pass on it, which returns no "
                          "method's non-array: capture the modules' calls (capture_intermediates=True)")
     # A cached call and a sampled walk carry the last counted pass's publications (`counted_passes`).
-    if not decode and loop.walk.latest and _coda_reads_block(model):
-        raise ValueError("a count of passes given per call runs its passes under one scan, which leaves no "
-                         "publication of its last pass for the layers after the block, which read one")
+    if (refusal := model_count_refusal(model, decode=decode, known=known)) is not None:
+        raise ValueError(refusal)
     return passes
 
 

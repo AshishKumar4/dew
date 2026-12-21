@@ -21,7 +21,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import _rime
+import rime as _rime
 
 if TYPE_CHECKING:
     import jax

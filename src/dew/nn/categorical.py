@@ -22,6 +22,8 @@ no term to a sum over the classes.
 from __future__ import annotations
 
 import functools
+import math
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -31,11 +33,16 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.float_bits import exact_power2
 from dew.nn.precision import at_least_fp32, widened_reduction
 
-__all__ = ["brier", "cross_entropy", "entropy", "group_divergence", "kl_divergence", "label_derivative",
-           "label_entry", "label_logit", "label_terms", "log_probs", "partition", "probabilities",
-           "ranked_probability", "rescaled", "segment_log_partition", "segment_partition", "smoothed",
-           "soft_cross_entropy", "softmax_tangent", "spherical", "supported_likelihoods", "tangent_at_logits",
-           "target_loss", "token_log_probs"]
+__all__ = ["TokenGate", "brier", "cross_entropy", "entropy", "group_divergence", "kl_divergence",
+           "label_derivative", "label_entry", "label_logit", "label_terms", "log_probs", "partition",
+           "probabilities", "ranked_probability", "rescaled", "segment_log_partition", "segment_partition",
+           "smoothed", "soft_cross_entropy", "softmax_tangent", "spherical", "supported_likelihoods",
+           "tangent_at_logits", "target_loss", "token_gate", "token_log_probs"]
+
+TokenGate = Literal["none", "entropy_top20", "entropy_full", "probability"]
+"""Per-token detached cross-entropy gate: uniform (`none`), EAFT top-20 normalized entropy (`entropy_top20`,
+2026.findings-emnlp.703 §3.3 Eq. 3), clipped full-vocab entropy at the ln(20) scale (`entropy_full`), or
+DFT/ASFT target probability (`probability`)."""
 
 
 def widened(logits: jax.Array, where: jax.Array | None = None) -> jax.Array:
@@ -486,6 +493,26 @@ def entropy(logits: jax.Array, where: jax.Array | None = None) -> jax.Array:
     log_p = log_probs(logits, where)
     held = jnp.where(jnp.isneginf(log_p), 0.0, log_p)
     return -(jnp.exp(log_p) * held).sum(axis=-1)
+
+
+def token_gate(logits: jax.Array, losses: jax.Array, gate: TokenGate,
+               where: jax.Array | None = None) -> jax.Array:
+    """Detached per-token cross-entropy gate in `[0, 1]` over untempered `logits` (`TokenGate`)."""
+    dtype = at_least_fp32(losses.dtype)
+    if gate == "none":
+        return jnp.ones(losses.shape, dtype)
+    if gate == "probability":
+        return jax.lax.stop_gradient(jnp.exp(-losses.astype(dtype)))
+    kept = min(20, logits.shape[-1])
+    if kept <= 1:
+        return jnp.zeros(losses.shape, dtype)
+    scale = jnp.asarray(1.0 / math.log(kept), dtype)
+    if gate == "entropy_top20":
+        top_logits, _ = jax.lax.top_k(widened(logits, where), kept)
+        return jax.lax.stop_gradient(jnp.clip(entropy(top_logits).astype(dtype) * scale, 0.0, 1.0))
+    if gate == "entropy_full":
+        return jax.lax.stop_gradient(jnp.clip(entropy(logits, where).astype(dtype) * scale, 0.0, 1.0))
+    raise ValueError(f"unknown token gate {gate!r}")
 
 
 def smoothed(targets: jax.Array, where: jax.Array | None = None, share: float = 0.0) -> jax.Array:

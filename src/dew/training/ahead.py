@@ -411,6 +411,67 @@ class AheadOfTime:
     """Narrowed compute-copy `(path, dtype_name)` table captured alongside `pretrace_key` so pre-trace loads
     reconstruct `Candidate.copies` without tracing the loss."""
 
+    def artifact_key(self, *, has_sampled: bool = True, has_prepare: bool = False) -> str:
+        """Canonical `rime-canon::AheadArtifactKey` binding this compiled artifact to its target,
+        ordered mesh shape, build-target compatibility digest, lowered step program, companion and
+        startup bundle digests, topology, and ordered XLA flags."""
+        from dew import _rime, _stated
+
+        build_digest = (
+            self.built.compatibility_digest()
+            if self.built is not None
+            else _stated.config_key(
+                "dew.ahead.target_fallback.v1",
+                {
+                    "generation": self.generation,
+                    "devices": self.devices,
+                    "target": None if self.target is None else self.target._rime_handle.semantic_key(),
+                },
+                "AheadOfTime.target",
+            )
+        )
+        sampled_program = None if not has_sampled or self.sampled is None else self.sampled.program
+        prepare_program = None if not has_prepare or self.prepare is None else self.prepare.program
+        bundle_digest: str | None = None
+        if (
+            sampled_program is not None
+            or prepare_program is not None
+            or self.starts
+            or self.copies
+            or self.refusals
+        ):
+            bundle_fields: dict[str, object] = {
+                "sampled": sampled_program,
+                "starts": sorted(self.starts),
+                "copies": self.copies,
+                "refusals": sorted(map(str, self.refusals)),
+            }
+            if prepare_program is not None:
+                bundle_fields["prepare"] = prepare_program
+            bundle_digest = _stated.config_key(
+                "dew.ahead.bundle.v1",
+                bundle_fields,
+                "AheadOfTime.bundle",
+            )
+        program_hex = self.program
+        if len(program_hex) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in program_hex):
+            program_hex = _rime.blake3_domain_bytes("dew.ahead.program_compat.v1", program_hex.encode())
+        mesh_shape = [(str(axis), int(size)) for axis, size in self.mesh.items()]
+        topology = None if self.built is None else self.built.topology
+        xla_flags = (
+            [] if self.built is None else [span for span in self.built.flags if span.startswith("-")]
+        )
+        return _rime.derive_ahead_artifact_key(
+            self.generation,
+            int(self.devices),
+            mesh_shape,
+            build_digest,
+            program_hex,
+            bundle_digest,
+            topology,
+            xla_flags,
+        )
+
     def taking(self) -> contextlib.AbstractContextManager[None]:
         """A fit can request several startup programs. Verify the shared target once in this
         scope. Each program must still match its own lowering before the first load or reuse."""
@@ -844,6 +905,33 @@ class BuildTarget:
             found.append(f"TPU compiler {self.tpu_compiler!r}, not {other.tpu_compiler!r}")
         return found
 
+    def compatibility_digest(self) -> str:
+        """Portable `rime-canon::ConfigKey` over this target's binary-compatibility facts (excluding
+        device memory limit and compile-only topology, matching `differences`)."""
+        from dew import _stated
+
+        flags = tuple(span for span in self.flags if span.startswith("-"))
+        libraries = {name: version for name, version in self.libraries if version is not None}
+        return _stated.config_key(
+            "dew.ahead.build_target.v1",
+            {
+                "generation": self.generation,
+                "multiprocessors": self.multiprocessors,
+                "devices": self.devices,
+                "jax": self.jax,
+                "jaxlib": self.jaxlib,
+                "flags": flags,
+                "host": self.host,
+                "cpu": self.cpu,
+                "plugin": self.plugin,
+                "libraries": libraries,
+                "chips": self.chips,
+                "device_kind": self.device_kind,
+                "tpu_compiler": self.tpu_compiler,
+            },
+            "BuildTarget",
+        )
+
     def own_devices(self) -> list:
         """This process's devices of the build's platform, which its loaders load onto and check (`held`):
         the host's CPUs for a CPU's build (`cpu`), which a GPU's process holds beside its GPUs, else the
@@ -885,6 +973,11 @@ def programs_need(device, programs: Iterable[tuple[CompiledMemory | None, int, i
     return least_limit(device, [admission(memory, held, built) for memory, held, built in stated])
 
 
+_KEPT_BINDING_VERSION = 1
+"""Current `Keeping.save()` placed-key format (`rime-canon` `PlacedProgramKey`, row 19163). Pre-cutover
+archives lacking this version used `digest@device_ids` and would silently miss every lookup under `kept()`."""
+
+
 @dataclasses.dataclass(frozen=True)
 class AheadPrograms:
     """Named programs compiled ahead for GPUs this process need not have (`compile_programs`): each program's
@@ -911,6 +1004,10 @@ class AheadPrograms:
     (`options.placed`; `KeptProgram`, `keeping`): a process of their target runs each for a call that lowers
     to that program under those options over those devices (`kept`); None for a file of named programs
     alone."""
+    kept_binding_version: int | None = None
+    """Format version of `kept`'s `options.placed` keys (`_KEPT_BINDING_VERSION` for `keeping().save()`,
+    `None` for named `compile_programs` archives). Refused at load if missing or mismatched on a keyed
+    archive so pre-cutover archives never silently miss every lookup (row 19163)."""
 
     def save(self, path: str | Path) -> None:
         """Write the programs to `path`, for `load` in a process of their target."""
@@ -920,6 +1017,11 @@ class AheadPrograms:
     def load(path: str | Path) -> AheadPrograms:
         """The programs `save` wrote to `path`."""
         programs = _saved(path, AheadPrograms, "programs")
+        if programs.kept is not None and programs.kept_binding_version != _KEPT_BINDING_VERSION:
+            raise ValueError(
+                f"{path} holds kept programs with binding key version {programs.kept_binding_version!r} "
+                f"(expected {_KEPT_BINDING_VERSION}): rebuild and save them again with keeping()"
+            )
         _current(path, "programs", [*programs.programs.values(),
                                     *(each.executable for each in (programs.kept or {}).values())])
         return programs
@@ -951,11 +1053,30 @@ _OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies"})
 defaults (`None`, `()`) so they still reach trace-and-fingerprint admission (row 18795)."""
 
 
+class _AheadUnpickler(pickle.Unpickler):
+    """Unpickler for saved AOT files that migrates pre-cutover `_rime.*` class references onto the
+    standalone `rime` wheel so pre-cutover GPU artifacts reach compatibility checks cleanly."""
+
+    def find_class(self, module: str, name: str):
+        if module == "_rime":
+            import rime
+
+            if (migrated := getattr(rime, name, None)) is not None:
+                return migrated
+            raise ValueError(f"pre-cutover artifact references removed `_rime.{name}`")
+        return super().find_class(module, name)
+
+
 def _saved[Saved: (AheadOfTime, AheadPrograms)](path: str | Path, kind: type[Saved], what: str) -> Saved:
     """What a `save` of `kind` wrote to `path`, refused where it is not one (`what` it holds), or where it
     was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`), migrating known
-    optional pre-trace cache fields on prior `AheadOfTime` artifacts."""
-    loaded = pickle.loads(Path(path).read_bytes())
+    optional pre-trace cache fields and pre-cutover `_rime` handles on prior artifacts."""
+    try:
+        loaded = _AheadUnpickler(io.BytesIO(Path(path).read_bytes())).load()
+    except (ModuleNotFoundError, AttributeError, ValueError, TypeError, pickle.UnpicklingError) as err:
+        raise ValueError(
+            f"{path} holds {what} saved by an incompatible Dew ({err}): compile it ahead again"
+        ) from err
     if not isinstance(loaded, kind):
         raise ValueError(f"{path} holds no {what} compiled ahead of time")
     if isinstance(loaded, AheadOfTime) and kind is AheadOfTime:
@@ -963,6 +1084,19 @@ def _saved[Saved: (AheadOfTime, AheadPrograms)](path: str | Path, kind: type[Sav
         known = {field.name for field in dataclasses.fields(AheadOfTime)}
         if not (held - known) and (known - held) and (known - held) <= _OPTIONAL_AHEAD_FIELDS:
             rebuilt = kind(**vars(loaded))
+            _same_fields(path, rebuilt, what)
+            return rebuilt
+    if isinstance(loaded, AheadPrograms) and kind is AheadPrograms:
+        held = set(vars(loaded))
+        known = {field.name for field in dataclasses.fields(AheadPrograms)}
+        if not (held - known) and (known - held) == {"kept_binding_version"}:
+            if loaded.kept is not None:
+                raise ValueError(
+                    f"{path} holds kept programs saved with pre-cutover binding keys "
+                    f"(expected binding format v{_KEPT_BINDING_VERSION}): "
+                    "rebuild and save them again with keeping()"
+                )
+            rebuilt = kind(**{**vars(loaded), "kept_binding_version": None})
             _same_fields(path, rebuilt, what)
             return rebuilt
     _same_fields(path, loaded, what)
@@ -1092,7 +1226,10 @@ class Keeping:
         target = dataclasses.replace(BuildTarget.of(devices), memory=need)
         cpu_stated(target, devices)
         # Each compiled on this process's devices, which made its every choice itself.
-        programs = AheadPrograms(target, {}, tuned=True, at_run=(), kept=dict(self.kept))
+        programs = AheadPrograms(
+            target, {}, tuned=True, at_run=(), kept=dict(self.kept),
+            kept_binding_version=_KEPT_BINDING_VERSION,
+        )
         programs.save(path)
         return programs
 
@@ -1146,10 +1283,9 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
                      "every call compiles: %s", path, "; ".join(differences))
         yield programs
         return
-    # Each by its fingerprint on the devices it was compiled for (`options.placed`): loaded onto those, it
-    # runs a call lowered over them alone.
-    with options.taking({options.placed(key.partition("@")[0], each.devices): each.loaded
-                         for key, each in programs.kept.items()}):
+    # Each entry carries its native `PlacedProgramKey` (`options.placed`) straight from save to load,
+    # so a call matches only when lowered to the same program over those exact devices in order.
+    with options.taking({key: each.loaded for key, each in programs.kept.items()}):
         yield programs
 
 
@@ -1930,8 +2066,8 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     """Select a compile-only target for a step or host companion. Hold the same numerics, phase,
     saved rung, device generation and shardings that a live run uses for verification: the resume `known`
     where its caller chose and admitted it (`_first_step`), its rung installed, else chosen here."""
-    if trainer.tune_kernels or pgle_runs():
-        raise ValueError(f"{what} cannot run kernel tuning or AutoPGLE on absent GPUs")
+    if pgle_runs():
+        raise ValueError(f"{what} cannot run AutoPGLE on absent GPUs")
     devices = list(trainer.device_mesh.devices.flat)
     generations = {gpu_target(device.device_kind).generation for device in devices}
     found = frozenset(device.platform for device in devices)
@@ -1949,6 +2085,16 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     # facts as its run does (row 13252); a canonical GPU's stands for any of its generation.
     kind = None if on_tpus or not set(devices) <= _HOSTS_GPUS else host_kind(devices)
     stated = None if on_tpus else built_target(generation, devices[0].core_count, capacity, device_kind=kind)
+    if trainer.tune_kernels:
+        from dew.nn.kernels import tuning_run
+
+        if (
+            on_tpus
+            or tuning_run.tuning_mode(tune_kernels=True, physical=False, target=stated) != "oracle"
+        ):
+            raise ValueError(
+                f"{what} cannot run kernel tuning on absent GPUs without a compatible nvgpu-lean oracle"
+            )
     on = generation if stated is None else stated
     # A canonical target's devices stand for any GPU of the generation; a host's own topology's, for its own.
     portable = not on_tpus and not set(devices) <= _HOSTS_GPUS

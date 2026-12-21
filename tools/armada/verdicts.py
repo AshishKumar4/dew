@@ -28,7 +28,7 @@ def verdict_rows(verdict: dict) -> dict[str, list[dict]]:
                                  capture_output=True, text=True).stdout.split())
     rows: dict[str, list[dict]] = {}
     for row_ in verdict["rows"]:
-        if ":" not in row_["name"]:
+        if ":" not in row_["name"] or row_.get("execution_mode") not in (None, "cpu"):
             continue
         python, name, split_ = ci.parsed_row(row_["name"])
         if (python == ci.PYTHONS[0] and split_ != ci.COLLECT and not ci.invocation.SITE.fullmatch(split_)

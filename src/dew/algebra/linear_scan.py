@@ -60,9 +60,9 @@ from collections.abc import Callable, Iterator
 import jax
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 from jax.extend import core as jcore
 
-import _rime
 from dew._cache import ALGEBRA
 from dew._rime import op_work as _rime_op_work
 from dew._rime.algebra import Affine, Chunk, Token, TypedJobBuilder, decode_checked_dag

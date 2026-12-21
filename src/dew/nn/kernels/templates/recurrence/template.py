@@ -919,9 +919,27 @@ class Mosaic(base.Template[mainloop.Tiles]):
             trained = derive(chunk, training=True, refused=frozenset(refused[True]))
             if trained is None:
                 return None
+            # The forward alone must not be displaced when only the training product stepped due to a
+            # training-only refusal (`refused[True]` or process/scoped `refusals_at`): derive its
+            # baseline against unrefused `base_trained` unless that baseline itself was refused for
+            # forward alone.
+            has_refusal = bool(refused[True]) or bool(refusals.refusals_at(self, ba, target))
+            base_trained = (
+                derive(chunk, training=True, refused=frozenset(), honour_refusals=False)
+                if has_refusal else trained
+            )
+            forward_ref = (
+                base_trained
+                if (
+                    base_trained is not None
+                    and base_trained not in refused[False]
+                    and not self._refused(ba, base_trained, target, training=False)
+                )
+                else trained
+            )
             # The training call's tiles serve a forward alone only where no compile refused them for it.
-            serves = (trained not in refused[False]
-                      and self._product_holds(ba, trained, target, training=False))
+            serves = (forward_ref not in refused[False]
+                      and self._product_holds(ba, forward_ref, target, training=False))
             # The forward alone runs at `chunk` on its own tiles, else on the training call's block where they
             # serve it: where none of its own hold, or where its own run the states launch past one wave and
             # the training call's run theirs in one (or both past it), at its own states ring (`_ringed`).
@@ -929,8 +947,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
             here = derive(chunk, training=False, refused=unavailable)
             if here is None or (target.multiprocessors is not None and not narrower and serves and (
                     not self._one_wave(ba, here, target)
-                    or self._one_wave(ba, trained, target, training=True))):
-                here = self._ringed(ba, trained, target, unavailable) if serves else None
+                    or self._one_wave(ba, forward_ref, target, training=True))):
+                here = self._ringed(ba, forward_ref, target, unavailable) if serves else None
             # Its own longer chunks up to the first whose resources hold none (a longer one stages more).
             longer, size = [], 2 * chunk
             while size <= alone_chunk:
@@ -1248,7 +1266,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
     def _derive(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, *,
                 training: bool, refused: Set[mainloop.Tiles] = frozenset(),
-                issuers: mainloop.Issuers | None = None) -> mainloop.Tiles | None:
+                issuers: mainloop.Issuers | None = None,
+                honour_refusals: bool = True) -> mainloop.Tiles | None:
         """`derived`'s rules at `chunk`, the fast backward's with them where `training`, past the tiles a
         compile `refused` (`_staged`), the walks on `issuers`' (`_derived_on`)."""
         family = bundle(target, _dtype(ba))
@@ -1261,7 +1280,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # launch in one wave.
         staged = functools.cache(lambda index: self._staged(ba, blocks[index], target, chunk,
                                                             training=training, refused=refused,
-                                                            issuers=issuers))
+                                                            issuers=issuers,
+                                                            honour_refusals=honour_refusals))
         start = next((index for index in range(len(blocks)) if staged(index) is not None), None)
         if start is None:
             return None
@@ -1283,7 +1303,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
             # reads its head's keys apart.
             programs = self._programs(ba, chosen, target, training=training)
             waves = -(-programs // (target.multiprocessors * held))
-            walked = self._walked(ba, chosen, target, waves, training=training, refused=refused)
+            walked = self._walked(ba, chosen, target, waves, training=training, refused=refused,
+                                  honour_refusals=honour_refusals)
             return self._split(ba, walked, target, training=training, refused=refused)
         # Narrower only while the fast backward holds where it held at the block given way from, and only
         # while the block's states ring holds one stage: of one wave, the widest whose ring holds two.
@@ -1334,7 +1355,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return self._programs(ba, tiles, target, training=training) <= held
 
     def _walked(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget,
-                waves: int, *, training: bool = True, refused: Set[mainloop.Tiles] = frozenset()
+                waves: int, *, training: bool = True, refused: Set[mainloop.Tiles] = frozenset(),
+                honour_refusals: bool = True
                 ) -> mainloop.Tiles:
         """`tiles` with the value blocks of one sequence and head a walk program takes (`Tiles.walkers`),
         one a consumer role beside one producer, where its states launch's programs fill `waves` waves of
@@ -1355,7 +1377,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 continue
             grouped = self._staged(ba, tiles.block_v, target, tiles.chunk, walkers=walkers,
                                    wide=tiles.block_o or tiles.block_v, training=training, refused=refused,
-                                   issuers=tiles.issuers)
+                                   issuers=tiles.issuers, honour_refusals=honour_refusals)
             if grouped is not None and (not training or self._backward_holds(ba, grouped, target)
                                         == self._backward_holds(ba, tiles, target)):
                 return grouped
@@ -1431,7 +1453,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
     def _staged(self, ba: tokamax.BoundArguments, block: int, target: targets.GpuTarget, chunk: int, *,
                 walkers: int = 1, wide: int | None = None, training: bool = False,
-                refused: Set[mainloop.Tiles] = frozenset(), issuers: mainloop.Issuers | None = None
+                refused: Set[mainloop.Tiles] = frozenset(), issuers: mainloop.Issuers | None = None,
+                honour_refusals: bool = True
                 ) -> mainloop.Tiles | None:
         """`block`'s tiles at `chunk` and `walkers` walk roles (`Tiles.walkers`), their launches on `issuers`
         (`derived`'s candidate's walks; the bundle's where None), with the output block legal
@@ -1452,7 +1475,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                                             wide=wide, issuers=issuers):
             if shallowest is not None and tiles.local_scores != shallowest[0].local_scores:
                 break
-            if tiles in refused or self._refused(ba, tiles, target, training=training):
+            if tiles in refused or (honour_refusals and self._refused(ba, tiles, target, training=training)):
                 continue
             shallowest = shallowest or (tiles, launches)
             if _output_hides(launches, target, columns // tiles.output_block):
@@ -1472,7 +1495,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
             if deep in refused:
                 continue
             deepened = self._product_launches(ba, deep, target, training=training)
-            if self._product_holds(ba, deep, target, training=training, launches=deepened):
+            holds = (
+                self._product_holds(ba, deep, target, training=training, launches=deepened)
+                if honour_refusals
+                else self._product_fits(ba, deep, target, training=training, launches=deepened)
+            )
+            if holds:
                 rings.append((deep, deepened))
         def hidden(ring) -> tuple:
             deep, deepened = ring
@@ -1592,8 +1620,15 @@ def _product_refusals(op, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, tar
                       ) -> frozenset[refusals.Refused]:
     """`_refusals` of `tiles`' training call and of its forward alone, at its own tiles where it has them
     (`Tiles.forward`)."""
-    return _refusals(op, ba, tiles, target) | (_refusals(op, ba, tiles.forward, target) if tiles.forward
-                                               else frozenset())
+    alone = (
+        frozenset(
+            (kernel, roles)
+            for kernel, roles in _refusals(op, ba, tiles.forward, target)
+            if _of(kernel, training=False)
+        )
+        if tiles.forward else frozenset()
+    )
+    return _refusals(op, ba, tiles, target) | alone
 
 
 def _refused_kernels(op, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget

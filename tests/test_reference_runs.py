@@ -134,18 +134,43 @@ def test_lm_fine_tune_steps_are_as_exact_as_torch():
 
 
 def test_reference_reads_work_without_importing_dew_or_jax(tmp_path):
-
+    """Isolated reference helpers load `common` without importing `dew`, `jax`, `flax`, or `rime`;
+    `torch_qwen35_step.py --requirements cuda` pins Dew's `rime` wheel and package index, while
+    `--requirements cpu` stays `rime`-free."""
     from dew.telemetry.workload import WorkloadWork
 
     work = WorkloadWork(1234.0, 8, "analytic, real tokens, causal half", "native-config", (2, 5))
     path = tmp_path / "work.json"
     work.write(path)
     script = (
-        "import sys; sys.path.insert(0, sys.argv[1]); from common import WorkloadWork; "
-        "record = WorkloadWork.read(sys.argv[2]); "
-        "assert record.training_flops_per_step == 1234.0; "
-        "assert record.tokens_per_step == 8; assert record.batch_shape == (2, 5); "
-        "assert not ({\"dew\", \"jax\", \"flax\"} & sys.modules.keys())"
+        "import importlib.abc, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "class _BlockRime(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'rime' or fullname.startswith('rime.'):\n"
+        "            raise ModuleNotFoundError(f'blocked {fullname}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockRime())\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from common import WorkloadWork, host, register_plain_causal_sdpa, warmup_cosine\n"
+        "record = WorkloadWork.read(sys.argv[2])\n"
+        "assert record.training_flops_per_step == 1234.0\n"
+        "assert record.tokens_per_step == 8 and record.batch_shape == (2, 5)\n"
+        "assert warmup_cosine(1, init=0.0, peak=1.0, warmup=2, decay_steps=10, end=0.0) == 0.5\n"
+        "assert isinstance(host(), dict) and callable(register_plain_causal_sdpa)\n"
+        "assert not ({'dew', 'jax', 'flax', 'rime'} & sys.modules.keys())\n"
+        "step_script = Path(sys.argv[1]) / 'torch_qwen35_step.py'\n"
+        "def _reqs(mode):\n"
+        "    out = subprocess.run(\n"
+        "        [sys.executable, str(step_script), '--requirements', mode],\n"
+        "        capture_output=True, text=True, check=True,\n"
+        "    )\n"
+        "    return out.stdout.splitlines()\n"
+        "cpu_reqs = _reqs('cpu')\n"
+        "cuda_reqs = _reqs('cuda')\n"
+        "assert not any(line.startswith('rime==') for line in cpu_reqs)\n"
+        "assert any(line.startswith('--extra-index-url https://pypi.dewml.dev/') for line in cuda_reqs)\n"
+        "assert any(line.startswith('rime==') for line in cuda_reqs)\n"
     )
     result = subprocess.run([sys.executable, "-c", script, str(REPO_ROOT / "tools" / "reference_runs"),
                              str(path)], capture_output=True, text=True)

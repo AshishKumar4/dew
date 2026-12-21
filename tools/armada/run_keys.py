@@ -350,7 +350,7 @@ def cpu_class() -> str:
     return digests.host().cpu_class()
 
 
-def device_class(network: bool = False) -> str:
+def device_class(network: bool = False, *, timeout: float | None = None) -> str:
     """The class a task's results belong to: on a CUDA lane (`JAX_PLATFORMS`, as tests/lane_environment.py
     reads it) the models of the GPUs it sees as the driver names them, before the CPU's class, whose float32
     the lane's CPU devices compute (`cpu_class`); else the CPU's class alone. A network lane's (`gpu_lane`) is
@@ -359,17 +359,18 @@ def device_class(network: bool = False) -> str:
     if "cuda" not in os.environ.get("JAX_PLATFORMS", "").split(","):
         held = cpu_class()
     else:
-        held = "-".join([*(re.sub(r"[^A-Za-z0-9.]+", "-", model) for model in sorted(set(gpu_query("name")))),
+        models = gpu_query("name", timeout=timeout)
+        held = "-".join([*(re.sub(r"[^A-Za-z0-9.]+", "-", model) for model in sorted(set(models))),
                          cpu_class()])
     return f"{held}-network" if network else held
 
 
-def gpu_query(field: str) -> list[str]:
+def gpu_query(field: str, *, timeout: float | None = None) -> list[str]:
     """`nvidia-smi`'s `field` of each GPU this process sees (`CUDA_VISIBLE_DEVICES`, when set)."""
     given = os.environ.get("CUDA_VISIBLE_DEVICES")
     return subprocess.run(["nvidia-smi", f"--query-gpu={field}", "--format=csv,noheader,nounits",
                            *(["-i", given] if given else [])], capture_output=True, text=True,
-                          check=True).stdout.split("\n")[:-1]
+                          check=True, timeout=timeout).stdout.split("\n")[:-1]
 
 
 @functools.cache
@@ -412,7 +413,8 @@ def baseline_target(python: str, place: str, held: str = "__worker__") -> str:
     return baseline_key(commit, python, place, held)
 
 
-def has_prepare_baseline(python: str, place: str, held: str, row: dict, token: str) -> bool:
+def has_prepare_baseline(python: str, place: str, held: str, row: dict, token: str, *,
+                         until: float | None = None) -> bool:
     """A reused prepare can consume this commit's own baseline; it cannot establish one."""
     commit = head_commit()
     if commit is None:  # no commit baseline is required outside a checkout
@@ -420,7 +422,7 @@ def has_prepare_baseline(python: str, place: str, held: str, row: dict, token: s
     if not isinstance(row.get("unprepared"), list):
         return False
     try:
-        baseline = recorded(baseline_key(commit, python, place, held), token)
+        baseline = recorded(baseline_key(commit, python, place, held), token, until=until)
     except ValueError:  # a malformed baseline establishes no cells
         return False
     return (isinstance(baseline, dict) and baseline.get("unprepared") == row["unprepared"]
@@ -788,7 +790,8 @@ def _installed(venv: Path) -> dict[str, list[str]]:
 def record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
            opened: set[str] | None = None, unkeyed: Container[str] = (),
            changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
-           until: float | None = None, classes: Sequence[str] = ()) -> set[str]:
+           until: float | None = None, classes: Sequence[str] = (), *,
+           held_class: str | None = None) -> set[str]:
     """`_record`, its rows' keys made on this commit's table of module units where one is kept, the table
     kept again where they digested more (`digest_table`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
@@ -796,7 +799,8 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
         return {r["name"] for r in rows if due(r) and head_commit() is not None}
     kept = digest_table(token, until)
     try:
-        return _record(python, rows, log, common, network, opened, unkeyed, changed, began_in, until, classes)
+        return _record(python, rows, log, common, network, opened, unkeyed, changed, began_in, until,
+                       classes, held_class=held_class)
     finally:
         kept()
 
@@ -824,7 +828,8 @@ outside `invocation.WHOLE_HARNESS` so updating them never forces a shared result
 def _record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
             opened: set[str] | None = None, unkeyed: Container[str] = (),
             changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
-            until: float | None = None, classes: Sequence[str] = ()) -> set[str]:
+            until: float | None = None, classes: Sequence[str] = (), *,
+            held_class: str | None = None) -> set[str]:
     """Keep each row a task ran with the files its tests executed and read, every data file the task's
     processes opened (`opened`, the task's watch: None where it was blind, and no row keeps a key), where
     they read the backend and its peak memory on a GPU and its children's pools: `gpu_tier` reads the
@@ -844,7 +849,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         return set()
     # Each green dry prepare's baseline first, whatever of its admission to reuse below (record, key,
     # epoch): a prepare's main pointer cannot precede its required baseline.
-    held = device_class(network)
+    held = device_class(network) if held_class is None else held_class
     unnamed = baselines(python, rows, held)
     unrevoked: list[str] = []
     executed = followed.recorded(log, installed(python), MIRRORED)
