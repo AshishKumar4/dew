@@ -1327,7 +1327,7 @@ def _check_pooled_spill_retry_agreement() -> None:
     from dew.nn.kernels.templates import report
 
     spilled, kept = ("pooled-launch-id", "cfg-b"), ("pooled-launch-id", "cfg-a")
-    peer = [["pooled-launch-id", repr("cfg-b"), "spill_kernel", "consumer"]]
+    peer = [["pooled-launch-id", "cfg-b", "spill_kernel", "consumer"]]
 
     def pooled(peer_items, peer_unresolved=False):
         # The pool of this process and a peer: their refusals, then whether each resolved every one.
@@ -1339,10 +1339,11 @@ def _check_pooled_spill_retry_agreement() -> None:
         agreed = report._agreed_refusals([], None, pooled(peer))
         alone = report._agreed_refusals([], None, None)
         with pytest.raises(RuntimeError):
-            report._agreed_refusals([], None, pooled([["other-id", repr("cfg-b"), "k", "c"]]))
+            report._agreed_refusals([], None, pooled([["other-id", "cfg-b", "k", "c"]]))
         with pytest.raises(RuntimeError):
             report._agreed_refusals([], None, pooled(peer, peer_unresolved=True))
     assert agreed == [(spilled, ("spill_kernel", "consumer"))] and alone == [], (agreed, alone)
+
 
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=4)

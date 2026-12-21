@@ -11,6 +11,7 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
+import json
 import logging
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -66,7 +67,6 @@ from dew.nn.kernels.templates.refusals import (
     _snapshot,
     _withdrawn_captures,
     called,
-    config_text,
     names,
     reading,
     refusals_of,
@@ -896,26 +896,27 @@ def _unit_cotangent(out: jax.Array) -> jax.Array | np.ndarray:
 def _agreed_refusals(
     refusals: list[tuple[tuple[str, Hashable], Refused]],
     program: jax.stages.Lowered,
-    pool_gather: Callable[[bool | list[list[str]]], list] | None,
+    pool_gather: Callable[[_records.JSON], list] | None,
 ) -> list[tuple[tuple[str, Hashable], Refused]]:
     """Agree certification spill refusals across a pooled compile before any rank enters collective retuning
-    (row 19211): exchanges JSON `(identity, config, kernel, spilled_in)` quadruples, each config by the text
-    every process tells it apart by (`config_text`, one launch signature's tiles a pinned tuning takes among
-    them), and resolves each to the launch the pool-identical lowered `program` makes at it, in the pool's
-    order, so asymmetric local `_kept()` state never splits the pool; where any rank resolves one to no
+    (row 19211): exchanges `(identity, config, kernel, spilled_in)` quadruples, each config as Dew's JSON
+    for it (`tuning.encoded`, which a stored verdict keys it by), and resolves each to the launch the
+    pool-identical lowered `program` makes at it, in the pool's order, so asymmetric local `_kept()` state
+    never splits the pool and one launch signature's tiles stay apart; where any rank resolves one to no
     launch of its program, the pool agrees so and every rank refuses the vote before any retunes."""
+    from dew.nn.kernels.tuning import encoded
+
     if pool_gather is None or jax.process_count() <= 1:
         return refusals
-    local_wire = [[identity, config_text(config), kernel, spilled_in]
-                  for (identity, config), (kernel, spilled_in) in refusals]
-    launches = {(identity, config_text(config)): (identity, config)
+    launches = {json.dumps([identity, encoded(config)], sort_keys=True): (identity, config)
                 for identity, config in _launches(program)}
     merged: dict[tuple[tuple[str, Hashable], Refused], None] = {}
-    unresolved: list[tuple[str, str]] = []
-    for rank_items in pool_gather(local_wire):
+    unresolved: list[_records.JSON] = []
+    for rank_items in pool_gather([[identity, encoded(config), kernel, spilled_in]
+                                   for (identity, config), (kernel, spilled_in) in refusals]):
         for identity, config, kernel, spilled_in in rank_items:
-            if (launch := launches.get((identity, config))) is None:
-                unresolved.append((identity, config))
+            if (launch := launches.get(json.dumps([identity, config], sort_keys=True))) is None:
+                unresolved.append([identity, config])
             else:
                 merged.setdefault((launch, (kernel, spilled_in)), None)
     if any(pool_gather(bool(unresolved))):
@@ -927,7 +928,7 @@ def kept(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
          relower: Callable[[], jax.stages.Lowered], first: compiling.Attempt | None = None,
          read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None,
          kept_from: list[jax.stages.Lowered] | None = None,
-         pool_gather: Callable[[bool | list[list[str]]], list] | None = None) -> jax.stages.Compiled:
+         pool_gather: Callable[[_records.JSON], list] | None = None) -> jax.stages.Compiled:
     """`lowered` compiled and kept (`settled`), its first compile `first` or one in this thread."""
     return settled(lowered, options, relower,
                    compiling.attempted(lowered, options) if first is None else first, read=read,
@@ -938,7 +939,7 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
             relower: Callable[[], jax.stages.Lowered], first: compiling.Attempt, *,
             read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None,
             kept_from: list[jax.stages.Lowered] | None = None,
-            pool_gather: Callable[[bool | list[list[str]]], list] | None = None) -> jax.stages.Compiled:
+            pool_gather: Callable[[_records.JSON], list] | None = None) -> jax.stages.Compiled:
     """The program kept of `lowered`'s first compile (`first`), read through its kernels' binaries (`read`,
     `binaries` where None): where a template launch's kernel spills, its config is refused (`refused`), the
     miss recorded (`misses`, logged), and the program `relower`ed and compiled, again while a launch spills
@@ -1018,7 +1019,7 @@ def _stepped_alone(
     options: jax.stages.CompilerOptions | None,
     stepped: set[str],
     *,
-    pool_gather: Callable[[bool | list[list[str]]], list] | None = None,
+    pool_gather: Callable[[_records.JSON], list] | None = None,
 ) -> tuple[jax.stages.Lowered, list]:
     """The program `relower`ed past the refusals in scope (`_proposing`'s), the launches `stepped` names (by
     identity) relowered again past each config whose kernel spills compiled alone (`lowered.compiled_alone`)

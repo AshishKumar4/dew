@@ -272,13 +272,6 @@ def _digest(text: str) -> str:
     return hashlib.blake2b(text.encode(), digest_size=5).hexdigest()
 
 
-def config_text(config: Hashable) -> str:
-    """The text a launch's config is told apart by in every process (its `repr`, the same code's alike): what
-    a certification's program is named by (`_certification_name`) and a pooled spill vote resolves
-    (`report._agreed_refusals`)."""
-    return repr(config)
-
-
 def staged() -> int | None:
     """The scratch memory a program of the launch tracing (`launching`) stages at its config, as its template
     states it (`Template.staged_bytes`) on the target in effect: what a TPU kernel scopes its VMEM to
@@ -686,8 +679,7 @@ def targeting(mesh: jax.sharding.Mesh) -> Iterator[None]:
 def _certification_name(op: str, identity: str, config: Hashable, reverse: bool) -> str:
     """A certification's program's name in JAX's trace, lowering and compile events, so a start's receipt
     tells each certification's program apart: its op, its launch's identity and its config, digested."""
-    suffix = '_reverse' if reverse else ''
-    return f"certified_{op}_l{_digest(identity)}_c{_digest(config_text(config))}{suffix}"
+    return f"certified_{op}_l{_digest(identity)}_c{_digest(repr(config))}{'_reverse' if reverse else ''}"
 
 
 def is_certification(called: str) -> bool:

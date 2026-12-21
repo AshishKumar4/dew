@@ -14,6 +14,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import hashlib
 import json
 import math
 from collections.abc import Coroutine, Mapping, Sequence
@@ -720,23 +721,39 @@ async def place_plane_slice(
     }
 
 
-def validate_step_planes(root: epath.Path, *, use_zarr3: bool) -> tuple[tuple[str, str], ...]:
+def validate_step_planes(root: epath.Path, *, use_zarr3: bool) -> None:
     """Check every `_planes` manifest under the step directory `root` against its item's stored plane domains
     (`open_validated_plane_stores`), raising `CorruptPlanesManifest` where one disagrees, as a read of the
     step's metadata takes it (`Checkpoints.stored`) before any template or restore trusts its shapes (row
-    19176). Dew's items are OCDBT stores, Zarr 3 where `use_zarr3` (the local tier's). What it validated:
-    each manifest's item and its text, by which a read of the step's metadata is kept."""
+    19176). Dew's items are OCDBT stores, Zarr 3 where `use_zarr3` (the local tier's)."""
     directories = _manifested(root)
-    if not directories:
-        return ()
-    manifests = run_sync(_validated_directories(directories, use_zarr3))
-    return tuple(sorted((directory.name, json.dumps(manifest, sort_keys=True))
-                        for directory, manifest in zip(directories, manifests, strict=True)))
+    if directories:
+        run_sync(_validated_directories(directories, use_zarr3))
 
 
-async def _validated_directories(directories: Sequence[epath.Path], use_zarr3: bool) -> list[Mapping]:
-    """`validate_step_planes` over `directories`, items' directories each holding a `_planes` manifest: their
-    manifests, each validated."""
+def step_generation(root: epath.Path) -> str:
+    """The stored generation of the step directory `root`: a digest of every file its items' metadata reads,
+    which is every file beside their array data (an OCDBT store's `d`): Orbax's tree and sharding records,
+    each `_planes` manifest, and each OCDBT manifest, which every write of an array commits anew. A read of
+    the step's metadata, its planes validated, holds while this does (`Checkpoints._step_metadata`)."""
+    digest = hashlib.blake2b(digest_size=16)
+
+    def walk(directory: epath.Path, depth: int) -> None:
+        for entry in sorted(directory.iterdir(), key=lambda held: held.name):
+            if entry.is_dir():
+                if depth and entry.name != "d":
+                    walk(entry, depth - 1)
+            else:
+                digest.update(f"{entry.relative_to(root)}\0".encode())
+                digest.update(entry.read_bytes())
+
+    if root.exists():
+        walk(root, 2)
+    return digest.hexdigest()
+
+
+async def _validated_directories(directories: Sequence[epath.Path], use_zarr3: bool) -> None:
+    """`validate_step_planes` over `directories`, items' directories each holding a `_planes` manifest."""
     context = ts.Context({"cache_pool#ocdbt": {"total_bytes_limit": 0}})
 
     def info(directory: epath.Path, name: str) -> ocp.type_handlers.ParamInfo:
@@ -752,4 +769,3 @@ async def _validated_directories(directories: Sequence[epath.Path], use_zarr3: b
             assert isinstance(desc, Mapping)
             checks.append(open_validated_plane_stores(info(directory, manifest_name(key)), desc))
     await asyncio.gather(*checks)
-    return manifests

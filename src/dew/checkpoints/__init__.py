@@ -974,7 +974,7 @@ class Checkpoints:
         self._provisional: int | None = None
         self._planned: tuple[Sequence[preservation.PolicyCheckpointInfo],
                              preservation.PreservationContext] | None = None
-        self._metadata: tuple[bool, int, tuple[tuple[str, str], ...], _StepFacts] | None = None
+        self._metadata: tuple[bool, int, str, _StepFacts] | None = None
         self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
         self._local_written: tuple[int, str] | None = None
         self._recovery: _Recovery | None = None
@@ -1234,13 +1234,12 @@ class Checkpoints:
         return self._manager
 
     def _step_metadata(self, step: int, *, local: bool = False) -> _StepFacts:
-        """Share Orbax's array metadata across shape and value reads until a save or close, while the step's
-        plane manifests, validated against their stored domains at each read (row 19176), stay as they were.
-        For a missing local copy, the first surviving holder supplies the metadata to every rank, read anew
-        each time inside the read every rank agrees on (`agreed`), a holder's refusal the pool's."""
+        """Share Orbax's array metadata across reads until a save or close while the step's stored generation
+        holds (`_planes.step_generation`), its planes validated as it is read (row 19176); a missing local
+        copy's, its first surviving holder's for every rank, read anew inside a read they agree on."""
         root = epath.Path(self.local_path) / str(step) if local else epath.Path(self.path(step))
         recovery = self._recovering(step) if local else None
-        metadata: _StepFacts
+        stored: str | None = None
         if recovery is not None:
 
             def read_local() -> _StepFacts:
@@ -1258,19 +1257,19 @@ class Checkpoints:
                                    record(_from_tree_record(json_value(recorded["tree"], "tree")),
                                           "item metadata"))
                         if own is None else own)
-            planes = None
         else:
-            planes = _planes.validate_step_planes(root, use_zarr3=local)
+            stored = _planes.step_generation(root)
             held = self._metadata
-            if held is not None and held[:3] == (local, step, planes):
+            if held is not None and held[:3] == (local, step, stored):
                 return held[3]
-            metadata = (_facts(self._open_local().metadata(step)) if local
-                        else _facts(self._open().metadata(step), self._payloads(step)))
+            _planes.validate_step_planes(root, use_zarr3=local)
+            metadata = _facts(self._open_local().metadata(step)) if local else _facts(
+                self._open().metadata(step), self._payloads(step))
         selected = None if self._reading_resume is None else self._reading_resume[0]
         if selected is not None and step == selected.step and (
                 (metadata.custom_metadata or {}).get("save") != selected.custom.get("save")):
             raise ValueError(f"checkpoint {step} in {self.directory} was replaced during resume")
-        self._metadata = None if planes is None else (local, step, planes, metadata)
+        self._metadata = None if stored is None else (local, step, stored, metadata)
         return metadata
 
     @property
