@@ -51,6 +51,11 @@ class Migration(NamedTuple):
     """Each scheduled hyperparameter state (`RateState` / `ProgressState`) whose pre-change checkpoint stored
     an Optax `WrappedScheduleState(count)`, mapped to its template state so restore reads `count` alone and
     rebuilds the stateful schedule retaining every optimizer moment."""
+    short_horizons: Mapping[Path, tuple[frozenset[str], object]] = types.MappingProxyType({})
+    """Each schedule's state (`RateState`) the step holds fewer step horizons of than the template states (a
+    schedule's derived ones an earlier Dew held none of, `dew.optim.OneCycle.horizons`' fall): the names it
+    holds, which a restore reads alone, beside the template's state, whose own horizons fill the rest, as
+    every run states them (`dew.optim_schedules.with_rates`)."""
 
 
 WEIGHTS: Path = ("variables", "params")
@@ -100,14 +105,16 @@ def migration(template, stored) -> Migration:
             dropped[path] = frozenset(unread)
         rows.update({(*path, name): Rows(taken, written[name][axes[name]], axes[name])
                      for name, taken in kept.items()})
-    from dew.optim_schedules import _scheduled
+    from dew.optim_schedules import RateState, _scheduled
 
-    wrapped_schedules = {
-        path: leaf
-        for keypath, leaf in jax.tree_util.tree_flatten_with_path(template, is_leaf=_scheduled)[0]
-        if _scheduled(leaf) and set(held.get(path := _names(keypath), ())) == {"count"}
-    }
-    return Migration(renames, rows, dropped, wrapped_schedules)
+    states = [(_names(keypath), leaf)
+              for keypath, leaf in jax.tree_util.tree_flatten_with_path(template, is_leaf=_scheduled)[0]
+              if _scheduled(leaf)]
+    wrapped_schedules = {path: leaf for path, leaf in states if set(held.get(path, ())) == {"count"}}
+    short_horizons = {path: (frozenset(stored), leaf) for path, leaf in states
+                      if isinstance(leaf, RateState) and "updates" in held.get(path, ())
+                      and (stored := set(held.get((*path, "horizons"), ()))) < set(leaf.horizons)}
+    return Migration(renames, rows, dropped, wrapped_schedules, short_horizons)
 
 
 def _mirrored(own: Mapping[Path, object]) -> dict[Path, Path]:
@@ -149,15 +156,18 @@ def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
             found.axis))
 
     tree = _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
-    if not held.wrapped_schedules:
+    if not held.wrapped_schedules and not held.short_horizons:
         return tree
     from dew.optim_schedules import _scheduled, wrapped_schedule_state_type
 
-    wrapped_cls = wrapped_schedule_state_type()
-
     def wrap_legacy(keypath, leaf):
-        if _scheduled(leaf) and _names(keypath) in held.wrapped_schedules:
-            return wrapped_cls(count=leaf.updates)
+        path = _names(keypath)
+        if _scheduled(leaf) and path in held.wrapped_schedules:
+            return wrapped_schedule_state_type()(count=leaf.updates)
+        if path in held.short_horizons:
+            kept = held.short_horizons[path][0]
+            return leaf._replace(horizons={name: value for name, value in leaf.horizons.items()
+                                           if name in kept})
         return leaf
 
     return jax.tree_util.tree_map_with_path(wrap_legacy, tree, is_leaf=_scheduled)
@@ -183,6 +193,19 @@ def _written_placement(placement, written, rank: int, axis: int):
                                       memory_kind=placement.memory_kind)
 
 
+def _concrete(target_leaf, placed, path: Path, field: str) -> jax.Array:
+    """A schedule state's field `field` at `path`, as the restore's template holds it concretely (the run's
+    rates and horizons, which an earlier Dew's step held none of), placed as `placed` places its count;
+    refused on an abstract template, which holds no value of it."""
+    if isinstance(target_leaf, jax.Array):
+        return (target_leaf if placed is None or target_leaf.sharding == placed
+                else jax.device_put(target_leaf, placed))
+    raise ValueError(
+        f"cannot migrate the schedule state at {path!r} an earlier Dew wrote onto an abstract template "
+        f"(missing concrete {field}): restore with an initialized or configured TrainState template "
+        "(e.g. Trainer.initial_state() or Trainer.fit)")
+
+
 def migrated(tree, held: Migration, placed=None):
     """`tree`, read as the step holds it, as the template holds it (`migration`): each mapping keyed by the
     template's names, the keys holding none of its leaves left out, and each stacked leaf its rows the
@@ -192,6 +215,22 @@ def migrated(tree, held: Migration, placed=None):
     device array put there, one in host memory taken in its devices' own, a shape or a placement's leaf
     carrying it, a host array's rows taken."""
     named = migrated_paths(tree, held)
+    if held.short_horizons:
+        from dew.optim_schedules import RateState, _scheduled
+
+        def filled(keypath, leaf):
+            path = _names(keypath)
+            if path not in held.short_horizons or not isinstance(leaf, RateState):
+                return leaf
+            target = held.short_horizons[path][1]
+            assert isinstance(target, RateState)
+            placed_sh = leaf.updates.sharding if isinstance(leaf.updates, jax.Array) else None
+            return leaf._replace(horizons={
+                name: leaf.horizons[name] if name in leaf.horizons
+                else _concrete(entry, placed_sh, path, f"horizons[{name!r}]")
+                for name, entry in target.horizons.items()})
+
+        named = jax.tree_util.tree_map_with_path(filled, named, is_leaf=_scheduled)
     if held.wrapped_schedules:
         from dew.optim_schedules import ProgressState, RateState, placed_like, wrapped_schedule_state_type
 
@@ -210,13 +249,7 @@ def migrated(tree, held: Migration, placed=None):
             placed_sh = updates.sharding if isinstance(updates, jax.Array) else None
 
             def require_concrete(target_leaf, field_name: str) -> jax.Array:
-                if isinstance(target_leaf, jax.Array):
-                    return (target_leaf if placed_sh is None or target_leaf.sharding == placed_sh
-                            else jax.device_put(target_leaf, placed_sh))
-                raise ValueError(
-                    f"cannot migrate legacy WrappedScheduleState at {path!r} onto an abstract template "
-                    f"(missing concrete {field_name}): restore with an initialized or configured "
-                    "TrainState template (e.g. Trainer.initial_state() or Trainer.fit)")
+                return _concrete(target_leaf, placed_sh, path, field_name)
 
             def zero_progress(target_leaf) -> jax.Array:
                 if isinstance(target_leaf, jax.Array):
@@ -342,7 +375,7 @@ def _below(held: Migration, name: str) -> Migration:
         return {path[1:]: value for path, value in entries.items() if path[:1] == (name,)}
 
     return Migration(below(held.renames), below(held.rows), below(held.dropped),
-                     below(held.wrapped_schedules))
+                     below(held.wrapped_schedules), below(held.short_horizons))
 
 
 def _rekeyed(tree, renames: Mapping[Path, Mapping[str, str]], path: Path = (), *,

@@ -1234,6 +1234,28 @@ def _check_bt11_migration_and_context_contracts(
         jax.tree.leaves(base_state.opt_state), jax.tree.leaves(concrete_restored.opt_state), strict=True,
     ):
         np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(orig_leaf))
+
+    # A schedule's state an earlier Dew held fewer step horizons of (a derived one it held none of, as
+    # `OneCycle.horizons`' fall) restores with the run's own for the rest (row 19286).
+    def to_short_horizons(_path, node):
+        held = node.hyperparams_states.get("b1")
+        if isinstance(held, RateState):
+            short = held._replace(horizons={name: value for name, value in held.horizons.items()
+                                            if name != "warmup"})
+            return node._replace(hyperparams_states={**node.hyperparams_states, "b1": short})
+        return node
+
+    short_dir = tmp_path / "b1_short_horizons"
+    with Checkpoints(str(short_dir)) as writer:
+        writer.save(2, dataclasses.replace(
+            base_state, opt_state=injected_edited(base_state.opt_state, to_short_horizons)),
+            saved=saved_pos, share=DataPartition())
+        writer.wait()
+    short_restored, _ = Checkpoints(str(short_dir)).restore(base_state, 2)
+    for orig_leaf, got_leaf in zip(
+        jax.tree.leaves(base_state.opt_state), jax.tree.leaves(short_restored.opt_state), strict=True,
+    ):
+        np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(orig_leaf))
     resumed_done = make_b1_trainer(checkpoints=Checkpoints(str(legacy_dir))).fit(batch, steps=4, log_every=4)
     for fresh_leaf, resumed_leaf in zip(
         jax.tree.leaves(fresh_done.variables), jax.tree.leaves(resumed_done.variables), strict=True,

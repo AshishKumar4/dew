@@ -204,6 +204,23 @@ RATE_MULTIPLIERS = 64
 """The multipliers a draw scales a schedule's rates by, one rate of each step's leaf apiece."""
 
 
+def test_a_one_cycle_stepped_from_its_state_is_the_callable_a_run_before_its_state_stepped():
+    """A one-cycle schedule over 101 steps rising 90% of them (89.9 steps) is, at every count, the value the
+    plain callable an earlier Dew stepped gave (`ScheduleBase.schedule`, a momentum's held as Optax's
+    `WrappedScheduleState`), from the rates and step horizons a run's state holds in float32: its fall's
+    length (100 less 89.9) is taken on the host as the callable's was, not from the two rounded (row 19286).
+    Its fall runs from 1 to 1e-7, so lengths two ulps apart move its values past their rounding."""
+    from dew.optim_schedules import RateState, stepped_rate
+
+    schedule = OneCycle(peak_value=1.0, init_value=1e-3, end_value=1e-7, warmup_fraction=0.9)
+    steps = 101
+    rates = {name: jnp.float32(value) for name, value in schedule.rates().items()}
+    horizons = {name: jnp.float32(value) for name, value in schedule.horizons(steps).items()}
+    counts = jnp.arange(steps + 1)
+    stated = jax.vmap(lambda count: stepped_rate(schedule, steps, RateState(count, rates, horizons)))(counts)
+    np.testing.assert_array_equal(np.asarray(stated), np.asarray(jax.vmap(schedule.schedule(steps))(counts)))
+
+
 @pytest.mark.parametrize("name", sorted(SCHEDULES))
 def test_a_scheduled_rate_is_as_near_float64_as_optaxs(name):
     """Compare the rate actually reported by the solver with Optax's injected unit-gradient

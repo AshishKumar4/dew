@@ -410,10 +410,14 @@ def reclocked(opt_state: optax.OptState, made: optax.OptState) -> optax.OptState
     optimizer makes (`made`, its init's shapes and its schedules' states, `schedule_states`): a schedule
     over a run's progress (`ProgressState`) that the run counts in updates keeps its updates and rates
     alone (`RateState`), a legacy `optax.WrappedScheduleState(count)` carries its `count` into `updates`
-    while taking the run's own rates and horizons, and one the run reads over its progress starts its marks
+    while taking the run's own rates and horizons, one holding fewer step horizons than the run states takes
+    the run's, and one the run reads over its progress starts its marks
     at none, as the run's clock starts afresh (`Trainer.fit`'s `state`)."""
     def converted(own, held):
-        if not _scheduled(own) or type(own) is type(held):
+        # A state of the run's own form keeps itself, but for step horizons the run states more of (a
+        # schedule's derived ones, `OneCycle.horizons`' fall), which it takes as the run's own.
+        if not _scheduled(own) or (type(own) is type(held) and (
+                not isinstance(own, RateState) or set(own.horizons) == set(held.horizons))):
             return held
         if isinstance(held, wrapped_schedule_state_type()):
             updates, rates = held.count, own.rates
