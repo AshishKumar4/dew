@@ -786,18 +786,20 @@ def _chain(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, ou
                                  interpret, **_chain_options(rounded, grouped, None))[0]
 
 
-def _chain_options(rounded, grouped: bool, names) -> dict:
+def _chain_options(rounded, grouped: bool, names, *, held: bool = False) -> dict:
     """A chain's `rounded` (the dtype its matrices' masters are taken in where its quantizations read them,
     MXFP8's alone: `recipe_chain`'s `rounded_to`), `grouped` (a gated expert MLP's, `recipe_chain`'s
-    `group_sizes`, whatever its count of banks: its first projections one product, `_mx_gated_chain_value`)
-    and whether its `names` name a hidden activation it keeps (`_hidden_named`) as its value's keywords,
-    none where None or false."""
+    `group_sizes`, whatever its count of banks: its first projections one product, `_mx_gated_chain_value`),
+    whether its `names` name a hidden activation it keeps (`_hidden_named`) and whether it holds its
+    backward's codes (`held`, an MXFP8 chain's under a rung keeping them, `_ChainCodes`) as its value's
+    keywords, none where None or false."""
     kept = _hidden_named(names)
     # A kept hidden activation is the gated launch's (`_mx_gated_chain_value`), its first projections one
     # product whatever the chain's banks; its reverse the chain's own (a dense one's input gradient two
     # products summed, as the chain naming none forms it).
     return {**({} if rounded is None else {"rounded": rounded}),
-            **({"grouped": True} if grouped or kept else {}), **({"kept": True} if kept else {})}
+            **({"grouped": True} if grouped or kept else {}), **({"kept": True} if kept else {}),
+            **({"held": True} if held else {})}
 
 
 def _hidden_named(names) -> bool:
@@ -809,9 +811,13 @@ def _hidden_named(names) -> bool:
 def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
                    live, names, rounded, grouped):
     del live
+    held = recipe == "mxfp8" and _codes_held(x)
     out, products, *hidden = _CHAINS[recipe].value(
         x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
-        **_chain_options(rounded, grouped, names))
+        **_chain_options(rounded, grouped, names, held=held))
+    # The codes its backward reads where it holds them, a residual a rung keeping them saves.
+    codes = (jax.tree.map(lambda leaf: checkpoint_name(leaf, Residual.MX_CODES), hidden.pop()) if held
+             else None)
     # Keep the producer's packed output intact unless the two projections
     # have different destinations. Dense chains may use the grouped forward
     # while retaining independent products for their own backward.
@@ -825,7 +831,7 @@ def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activa
         products = tuple(checkpoint_name(product, name)
                          for product, name in zip(products, names[:2][-len(products):], strict=True))
         hidden = [checkpoint_name(each, names[2]) for each in hidden]
-    return out, (x, w_ins, w_down, group_blocks, products, *hidden)
+    return out, (x, w_ins, w_down, group_blocks, products, tuple(hidden), codes)
 
 
 def _chain_backward(recipe, activation, out_dtype, interpret, live, names, rounded, grouped, residuals,
@@ -855,8 +861,16 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     one product (a grouped chain's), their reverse mode that one's (`joined`): the rows' cotangent
     one product of theirs side by side, as the joined
     projection apart forms it. A kept hidden activation (`_chain_forward`'s) the down projection's rows as
-    the forward stored them, none formed again."""
-    x, w_ins, w_down, group_blocks, products, *hidden = residuals
+    the forward stored them, none formed again; held codes (`_ChainCodes`, an MXFP8 chain's) the ones its
+    products read, none coded again."""
+    x, w_ins, w_down, group_blocks, products, hidden, codes = residuals
+    # Held codes reach each reverse mode beside its residuals (`_mx_backward`'s, `_mx_gradients`' `held`);
+    # a chain holding none passes none, another recipe's reverse taking none.
+    firsts = [()] * len(w_ins) if codes is None else [(codes.rows, each) for each in codes.ins]
+    down_held = () if codes is None else (None, codes.down)
+
+    def held(pair: tuple) -> dict:
+        return {"held": pair} if pair else {}
 
     together = None
     if joined is not None:
@@ -879,10 +893,10 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
         # Rematerialize inside the transpose quantizer so no activation or
         # shared fp32 intermediate survives until the activation pullback.
         d_activated, d_w_down = joined(activated, (w_down,), group_blocks, cotangent, interpret,
-                                       gated=(together, activation))
+                                       gated=(together, activation), **held(down_held))
     else:
-        d_activated, d_w_down, *_ = backward(out_dtype, interpret, (activated, w_down, group_blocks),
-                                            cotangent)
+        d_activated, d_w_down, *_ = backward(out_dtype, interpret,
+                                            (activated, w_down, group_blocks, *down_held), cotangent)
     # Form the activation's derivative at the rounded projections. A
     # shared FP32 gate slope would otherwise live across both down dots.
     # The grouped chain keeps the two outputs in its joined layout.
@@ -892,13 +906,14 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
                                 interpret_on_cpu=interpret, packed=together) if len(products) > 1 else None
     if joined is not None:
         dy = jnp.concatenate(pull(d_activated), axis=-1) if gradients is None else gradients[0]
-        d_x, d_w = joined(x, w_ins, group_blocks, dy, interpret)
+        d_x, d_w = joined(x, w_ins, group_blocks, dy, interpret,
+                          **held(() if codes is None else (codes.rows, codes.joined())))
         pieces = d_w if isinstance(d_w, tuple) else jnp.split(d_w, len(w_ins), axis=-1)
         return d_x, tuple(part.astype(w.dtype) for part, w in zip(pieces, w_ins, strict=True)), d_w_down
     if gradients is None:
         gradients = pull(d_activated)
-    pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks), masked(d_product))
-                   for w_in, d_product in zip(w_ins, gradients, strict=True)]
+    pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks, *pair), masked(d_product))
+                   for w_in, pair, d_product in zip(w_ins, firsts, gradients, strict=True)]
     d_x = functools.reduce(jnp.add, [d_rows for d_rows, *_ in pulled_back])
     return d_x, tuple(d_w for _, d_w, *_ in pulled_back), d_w_down
 
@@ -1064,27 +1079,73 @@ def _mx_forward(x, w, group_blocks, out_dtype, interpret, rounded=None):
 
 def _held_codes(x, w, group_blocks, out_dtype, interpret, rounded):
     """An MX projection's codes its backward reads, coded by its forward where the rung traced keeps them
-    (`Residual.MX_CODES` retained, as a memory plan with the room for them asks): its rows in both
-    orientations and its matrix in both, one launch each reading it once (`MxFp8.quantized_both`), the
-    forward's product reading one of each and the backward's the other (`kept`: the rows' transposed, the
-    matrix's along its width), each laid as its product's plan reads it. None where no rung keeps them, the
-    rows come coded, or the kernel gradient decodes its operands off the template."""
-    if isinstance(x, MxFp8) or Residual.MX_CODES not in RETAINED.value:
-        return None
+    (`_codes_held`): its rows in both orientations and its matrix in both, one launch each reading it once
+    (`MxFp8.quantized_both`), the forward's product reading one of each and the backward's the other
+    (`kept`: the rows' transposed, the matrix's along its width), each laid as its product's plan reads it.
+    None where no rung keeps them, the rows come coded, or the kernel gradient decodes its operands off the
+    template (`_transposed_rows_tiled`)."""
     bank = as_groups(w)
-    cotangent = jax.ShapeDtypeStruct((x.shape[0], bank.shape[-1]), out_dtype)
-    gradient = _gradient_planned(x, jax.ShapeDtypeStruct(bank.shape, w.dtype), group_blocks, cotangent,
-                                 interpret)
-    if not gradient.plan.tiled:
+    if not _codes_held(x) or not _transposed_rows_tiled(x, (bank,), group_blocks, out_dtype, interpret):
         return None
     forward = _mx_planned(x, (bank,), group_blocks, transpose=True, out_dtype=out_dtype, interpret=interpret,
                           decoded=_mx_decoded(x.dtype, w.dtype))
-    backward = _mx_planned(cotangent, (bank,), group_blocks, transpose=False, out_dtype=x.dtype,
-                           interpret=interpret, decoded=_mx_decoded(out_dtype, w.dtype))
-    rows, columns = MxFp8.quantized_both(x, tiled=(forward.plan.tiled, gradient.plan.tiled))
-    width_blocked, depth_blocked = MxFp8.quantized_both(bank, rounded_to=rounded,
-                                                        tiled=(backward.tiled, forward.tiled))
+    rows, columns = MxFp8.quantized_both(x, tiled=(forward.plan.tiled, True))
+    depth_blocked, (width_blocked,) = _both_coded((bank,), x.shape[0], group_blocks, out_dtype, x.dtype,
+                                                  interpret, rounded, forward.tiled)
     return forward, rows, depth_blocked, (columns, width_blocked)
+
+
+def _codes_held(x) -> bool:
+    """Whether an MX product of rows `x` holds the codes its backward reads: the rung traced keeps them
+    (`Residual.MX_CODES` retained, as a memory plan with the room for them asks) and the rows come plain."""
+    return not isinstance(x, MxFp8) and Residual.MX_CODES in RETAINED.value
+
+
+def _held_chain(x, matrices: tuple, group_blocks, out_dtype, interpret) -> bool:
+    """Whether an MXFP8 chain of rows `x` and first `matrices` holds the codes its backward reads
+    (`_ChainCodes`): its rows come plain and its last first projection's kernel gradient reads its rows'
+    codes on the template (`_transposed_rows_tiled`; a joined reverse's laid again where it differs)."""
+    return not isinstance(x, MxFp8) and _transposed_rows_tiled(x, matrices[-1:], group_blocks, out_dtype,
+                                                                interpret)
+
+
+def _transposed_rows_tiled(x, matrices: tuple, group_blocks, out_dtype, interpret) -> bool:
+    """Whether the kernel gradient of `x`'s product with `matrices` side by side (`_mx_gradients`', its
+    cotangent `out_dtype`'s) reads its rows' codes on the template, transposed in its tiles, as a forward
+    holding them codes them: else it decodes them off it, and a forward holds none."""
+    width = sum(each.shape[-1] for each in matrices)
+    bank = jax.ShapeDtypeStruct((*matrices[0].shape[:-1], width), _bank_dtype(matrices))
+    cotangent = jax.ShapeDtypeStruct((x.shape[0], width), out_dtype)
+    return _gradient_planned(x, bank, group_blocks, cotangent, interpret, banks=len(matrices)).plan.tiled
+
+
+def _both_coded(matrices: tuple, rows: int, group_blocks, out_dtype, in_dtype, interpret, rounded,
+                forward_tiled: bool) -> tuple[MxFp8, tuple[MxFp8, ...]]:
+    """`matrices`' MX codes in both orientations, one launch each reading it once (`MxFp8.quantized_both`,
+    their values rounded to `rounded` where given): blocked along their depth and joined side by side
+    (`MxFp8.concatenated`) as a forward product laid `forward_tiled` reads them, and each along its width
+    as its input gradient's plan reads it (`_mx_gradients`': a cotangent of `rows` rows of `out_dtype`, the
+    gradient `in_dtype`'s; a joined reverse joins them, laid again where its plan tiles them otherwise)."""
+    coded = []
+    for each in matrices:
+        cotangent = jax.ShapeDtypeStruct((rows, each.shape[-1]), out_dtype)
+        backward = _mx_planned(cotangent, (each,), group_blocks, transpose=False, out_dtype=in_dtype,
+                               interpret=interpret, decoded=_mx_decoded(out_dtype, each.dtype))
+        coded.append(MxFp8.quantized_both(each, rounded_to=rounded, tiled=(backward.tiled, forward_tiled)))
+    return MxFp8.concatenated([depth for _, depth in coded]), tuple(width for width, _ in coded)
+
+
+class _ChainCodes(NamedTuple):
+    """An MXFP8 chain's codes its backward reads, held by its forward (`_codes_held`): its rows' transposed
+    (`rows`, its first projections' kernel gradients'), its first matrices' along their width (`ins`, each
+    its own) and its down matrix's (`down`), each laid as its product's plan reads it."""
+    rows: MxFp8
+    ins: tuple[MxFp8, ...]
+    down: MxFp8
+
+    def joined(self) -> MxFp8:
+        """The first matrices' codes side by side, as a joined reverse reads them (`_mx_gradients`)."""
+        return MxFp8.concatenated(self.ins, depth=True)
 
 
 def _one_group_tokens(x: jax.Array, group_blocks: jax.Array) -> tuple[jax.Array, jax.Array] | None:
@@ -1106,12 +1167,12 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent, rounded=None):
 
 
 def _mx_gradients(x, matrices: tuple, group_blocks, cotangent, interpret, rounded=None, *, gated=None,
-                  held: tuple[MxFp8, MxFp8] | None = None):
+                  held: tuple[MxFp8 | None, MxFp8 | None] | None = None):
     """Both gradients use the same joined cotangent. Its columns are independent when quantizing and
     contracting over tokens. Where the kernel gradient reads its codes on the template, one launch codes the
     cotangent for both products (`MxFp8.quantized_both`), its rows the input gradient's and their transpose
-    the kernel gradient's, reading it once. `held`, the rows' transposed codes and the matrix's along its
-    width the forward kept (`_held_codes`), none coded again."""
+    the kernel gradient's, reading it once. `held`, the rows' transposed codes and the matrices' along their
+    width the forward kept (`_held_codes`, `_ChainCodes`; either None, coded here), none coded again."""
     banks = tuple(as_groups(w) for w in matrices)
     decoded = _mx_decoded(cotangent.dtype, *(w.dtype for w in matrices))
     shape = (*matrices[0].shape[:-1], cotangent.shape[-1])
@@ -1241,20 +1302,31 @@ _mx_projection = bind(
 
 
 def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret, rounded=None,
-                          kept=False):
+                          kept=False, held=False):
     """`_scaled_chain_value` of a gated expert MLP's groups (`recipe_chain`'s `group_sizes`), whose
     up epilogue would store the hidden activation's scales transposed from each group's first row, which a
     dense call's stores take alone: the gate's and up's products one product of their matrices side by side
     (their quantizations joined, `_mx_quantized_product`), the activation of its halves quantized in one
     launch reading both (`MxFp8.gated`), stored only where `kept`, its scales in the tiles the down product
     reads where the template takes it, then the down product. Its first projections' rounded products the
-    joined product's halves, and where `kept` the hidden activation that launch stores beside its codes."""
+    joined product's halves, and where `kept` the hidden activation that launch stores beside its codes;
+    with `held`, last, the codes its backward reads where its forward holds them (`_held_chain`), else
+    None."""
     gate, up = (as_groups(each) for each in w_ins)
     width = up.shape[-1]
     row_dtype = x.codes.dtype if isinstance(x, MxFp8) else x.dtype
+    decoded = _mx_decoded(row_dtype, gate.dtype, up.dtype)
+    holding = held and _held_chain(x, (gate, up), group_blocks, out_dtype, interpret)
+    first = {}
+    if holding:
+        planned = _mx_planned(x, (gate, up), group_blocks, transpose=True, out_dtype=out_dtype,
+                              interpret=interpret, decoded=decoded)
+        x, columns = MxFp8.quantized_both(x, tiled=(planned.plan.tiled, True))
+        banks, ins = _both_coded((gate, up), _row_count(x), group_blocks, out_dtype, row_dtype, interpret,
+                                 rounded, planned.tiled)
+        first = {"planned": planned, "banks": banks}
     joined = _mx_quantized_product(x, (gate, up), group_blocks, transpose=True, rounded=rounded,
-                                   out_dtype=out_dtype, interpret=interpret,
-                                   decoded=_mx_decoded(row_dtype, gate.dtype, up.dtype))
+                                   out_dtype=out_dtype, interpret=interpret, decoded=decoded, **first)
     down = as_groups(w_down)
     hidden_laid = MxFp8.laid(jax.ShapeDtypeStruct((_row_count(x), width), out_dtype))
     plan = scaled_plan(hidden_laid, MxFp8.laid(down, transpose=True), group_blocks,
@@ -1265,23 +1337,31 @@ def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype,
         hidden, *values = MxFp8.gated(joined, activation, out_dtype=out_dtype, tiled=tiled, kept=True)
     else:
         hidden, values = MxFp8.gated(joined, activation, out_dtype=out_dtype, tiled=tiled), []
-    bank = MxFp8.quantized(down, transpose=True, tiled=tiled, rounded_to=rounded)
+    codes = []
+    if holding:
+        bank, (down_rows,) = _both_coded((down,), _row_count(x), group_blocks, out_dtype, out_dtype,
+                                         interpret, rounded, tiled)
+        codes = [_ChainCodes(columns, ins, down_rows)]
+    else:
+        bank = MxFp8.quantized(down, transpose=True, tiled=tiled, rounded_to=rounded)
+        codes = [None] if held else []
     (out,) = plan(hidden, bank)
-    return out, (joined,), *values
+    return out, (joined,), *values, *codes
 
 
 def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype,
-                        interpret, rounded=None, grouped=False, kept=False):
+                        interpret, rounded=None, grouped=False, kept=False, held=False):
     """Decide each product on its own operands. The first projections share rows, so those
     scales can be tiled only if every consumer reads tiles. A dense up projection stores its
     activation as the down projection's codes and transposed scales when the template spans
     that epilogue. Otherwise the plain up product and activation quantizer each run their
-    selected route. NVFP4 uses the delayed scales, MXFP8 the block scales alone."""
+    selected route. NVFP4 uses the delayed scales, MXFP8 the block scales alone. With `held` (MXFP8's),
+    last, the codes its backward reads where its forward holds them (`_held_chain`), else None."""
     from dew.nn.kernels.templates.gemm import quantized
 
     if grouped:
         return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret,
-                                     rounded, kept)
+                                     rounded, kept, held)
     nv = recipe == "nvfp4"
     code = jnp.float4_e2m1fn if nv else jnp.float8_e4m3fn
     raw = x.codes if isinstance(x, MxFp8) else x
@@ -1301,9 +1381,17 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
                            whole=launched_whole(*sources, matrix, group_blocks), epilogue=epilogue,
                            forms=forms, scalars=tensor_scales[1:] if finish else (), dense=finish)
 
-    def product(taken, rows, matrix, *gates):
-        bank = (NvFp4Block.quantized(matrix, transpose=True, tiled=taken.tiled) if nv else
-                MxFp8.quantized(matrix, transpose=True, rounded_to=rounded, tiled=taken.tiled))
+    holding = held and _held_chain(x, banks, group_blocks, out_dtype, interpret)
+    widths = []
+
+    def product(taken, rows, matrix, *gates, in_dtype=raw.dtype):
+        if holding:
+            bank, (width_blocked,) = _both_coded((matrix,), _row_count(x), group_blocks, out_dtype, in_dtype,
+                                                 interpret, rounded, taken.tiled)
+            widths.append(width_blocked)
+        else:
+            bank = (NvFp4Block.quantized(matrix, transpose=True, tiled=taken.tiled) if nv else
+                    MxFp8.quantized(matrix, transpose=True, rounded_to=rounded, tiled=taken.tiled))
         return taken(rows, bank, *gates)
 
     *gate, up = banks
@@ -1311,8 +1399,11 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
     first = [plan(raw, matrix, x) for matrix in gate]
     chosen = fused if fused.tiled else plan(raw, up, x)
     tiled = chosen.tiled and all(each.tiled for each in first)
-    rows = (NvFp4Block.quantized(raw, tensor_scales[0], tiled=tiled) if nv else
-            _mx_rows_operand(x, tiled=tiled))
+    if holding:
+        rows, columns = MxFp8.quantized_both(x, tiled=(tiled, True))
+    else:
+        rows = (NvFp4Block.quantized(raw, tensor_scales[0], tiled=tiled) if nv else
+                _mx_rows_operand(x, tiled=tiled))
     gated = tuple(product(each, rows, matrix)[0] for each, matrix in zip(first, gate, strict=True))
     if fused.tiled:
         value, codes, scales = product(chosen, rows, up, *gated)
@@ -1324,8 +1415,11 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
         activated = activation(*gated, value).astype(out_dtype)
         hidden = (NvFp4Block.quantized(activated, tensor_scales[1]) if nv else MxFp8.quantized(activated))
     down = as_groups(w_down)
-    (out,) = product(plan(hidden.codes, down, hidden, dtype=out_dtype), hidden, down)
-    return out, (*gated, value)
+    (out,) = product(plan(hidden.codes, down, hidden, dtype=out_dtype), hidden, down, in_dtype=out_dtype)
+    if not held:
+        return out, (*gated, value)
+    # The products' order the matrices': the gates', the up's, the down's.
+    return out, (*gated, value), _ChainCodes(columns, tuple(widths[:-1]), widths[-1]) if holding else None
 
 
 @whole_first

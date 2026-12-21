@@ -3,6 +3,7 @@
 import contextlib
 import functools
 import itertools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -167,50 +168,116 @@ def test_a_rung_keeping_an_mx_projections_codes_codes_each_operand_once():
     room for them asks), its projection checkpointed under the rung's policy as a block's is: its forward
     codes its rows and its matrix each in one launch reading it once, in both orientations, and its backward
     reads the codes the policy kept, its replay coding neither again; a rung keeping none codes each in each
-    pass. Its gradients those of the projection's own. A B200's step, lowered; interpreted, its sums (with
-    the codes kept as the rung keeps them, no checkpoint: an interpreted launch's callbacks are effects a
-    checkpoint's derivative refuses)."""
-    from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.nn.kernels import lowered as lowered_ops
-    from dew.nn.residuals import Residual, recomputing
+    pass. Its gradients those of the projection's own (`_rung_pulled`)."""
+    from dew.nn.residuals import Residual
 
     blocks = jnp.asarray([3], jnp.int32)
     shapes = ((384, 256), (1, 256, 128), (384, 128))
 
-    def rung_step(kept: tuple, *, interpret: bool = False):
-        project = functools.partial(projections.mxfp8_projection, group_blocks=blocks, out_dtype=jnp.bfloat16,
-                                    interpret_on_cpu=interpret)
-        if not interpret:
-            project = jax.checkpoint(project, policy=RematPolicy(save=kept).checkpoint_policy())
-
-        def step(x, w, cotangent):
-            out, pull = jax.vjp(project, x, w)
-            return out, pull(cotangent)
-
-        return step
+    def projected(interpret: bool):
+        return functools.partial(projections.mxfp8_projection, group_blocks=blocks, out_dtype=jnp.bfloat16,
+                                 interpret_on_cpu=interpret)
 
     def readers(kept: tuple) -> list[int]:
-        with (recomputing((), retained=kept), generation.assumed("sm100"),
-              jax.default_device(generation.compile_only_gpus("sm100")[0])):
-            lowered = jax.jit(rung_step(kept)).lower(
-                *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
-        calls = lowered_ops.custom_calls(lowered)
-        # The matrix a launch reads as its one group's (`[depth, width]`) or the bank's.
-        read = ({shapes[0]}, {shapes[1], shapes[1][1:]})
-        return [sum(any(each in laid and kind == "bf16"
-                        for each, kind in zip(call.operands, call.operand_types, strict=True))
-                    for call in calls) for laid in read]
+        step = _pulled_step(_rung_checkpointed(projected(False), kept))
+        return _bf16_readers(_rung_lowered(step, kept, shapes), *shapes[:2])
 
     assert readers((Residual.MX_CODES,)) == [1, 1]
     assert readers(()) == [2, 2]
+    _assert_rung_sums_alike(_pulled_step(projected(True)), shapes)
+
+
+@pytest.mark.parametrize("form", ["dense", "kept", "experts"])
+def test_a_rung_keeping_an_mx_chains_codes_codes_each_operand_once(form):
+    """A rung keeping an MX chain's codes beside its first products (a gated MLP's: a dense chain's, one
+    keeping its hidden activation, an expert one's of two groups), the chain checkpointed under the rung's
+    policy: its forward codes its rows and each matrix in one launch reading it once, in both orientations,
+    and its backward reads the codes kept, coding none again; a rung keeping its products alone codes its
+    rows once a pass and once more for each first projection's kernel gradient apart (a joined one's
+    once), and each matrix once a pass. Its value and gradients those of the chain's own (`_rung_pulled`)."""
+    from dew.nn.residuals import Residual
+
+    experts = form == "experts"
+    groups = 2 if experts else 1
+    shapes = ((384, 256), (groups, 256, 512), (groups, 256, 512), (groups, 512, 128), (384, 128))
+    products = (Residual.GATE_PROJ, Residual.UP_PROJ, *((Residual.GATED_PRODUCT,) if form == "kept" else ()))
+
+    def chained(interpret: bool):
+        def chain(rows, gate, up, down):
+            return projections._chained(
+                "mxfp8", rows, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=jnp.bfloat16, gate=gate,
+                live=rows.shape[0], interpret=interpret, names=products, grouped=experts,
+                group_blocks=jnp.asarray([2, 1] if experts else [3], jnp.int32))
+
+        return chain
+
+    def readers(kept: tuple) -> list[int]:
+        saved = (*products, *kept)
+        step = _pulled_step(_rung_checkpointed(chained(False), saved))
+        rows, gate, _, down = _bf16_readers(_rung_lowered(step, saved, shapes), *shapes[:4])
+        # Each first matrix's readers its own, the gate's and the up's alike in shape.
+        return [rows, gate, down]
+
+    held, apart = readers((Residual.MX_CODES,)), readers(())
+    assert held == [1, 2, 1], held
+    assert apart == [2 if experts else 3, 4, 2], apart
+    _assert_rung_sums_alike(_pulled_step(chained(True)), shapes, retained=products)
+
+
+def _pulled_step(function: Callable) -> Callable:
+    """A step of `function`: its output, and its operands' cotangents of a cotangent, its last operand."""
+    def step(*operands):
+        *inputs, cotangent = operands
+        out, pull = jax.vjp(function, *inputs)
+        return out, pull(cotangent)
+
+    return step
+
+
+def _rung_checkpointed(function: Callable, saved: tuple) -> Callable:
+    """`function` checkpointed as a rung saving `saved` checkpoints its block (`RematPolicy`'s policy)."""
+    from dew.nn.backbones.decoder_block import RematPolicy
+
+    return jax.checkpoint(function, policy=RematPolicy(save=saved).checkpoint_policy())
+
+
+def _rung_lowered(step: Callable, retained: tuple, shapes: tuple):
+    """`step` of bfloat16 operands of `shapes` lowered for a B200 inside a rung retaining `retained`."""
+    from dew.nn.residuals import recomputing
+
+    with (recomputing((), retained=retained), generation.assumed("sm100"),
+          jax.default_device(generation.compile_only_gpus("sm100")[0])):
+        return jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+
+
+def _bf16_readers(lowered, *shapes: tuple[int, ...]) -> list[int]:
+    """Each bfloat16 operand of `shapes`' count of launches reading it in `lowered`, at any shape a launch
+    reads it as: its own, a one-group bank's matrix, or a bank's rows flattened."""
+    from dew.nn.kernels import lowered as lowered_ops
+
+    def laid(shape):
+        return {shape, shape[1:] if shape[0] == 1 else shape, (int(np.prod(shape[:-1])), shape[-1])}
+
+    calls = lowered_ops.custom_calls(lowered)
+    return [sum(any(each in laid(shape) and kind == "bf16"
+                    for each, kind in zip(call.operands, call.operand_types, strict=True))
+                for call in calls) for shape in shapes]
+
+
+def _assert_rung_sums_alike(step: Callable, shapes: tuple, *, retained: tuple = ()):
+    """`step`'s values and cotangents, its launches interpreted on a CPU, bitwise alike inside a rung keeping
+    its MX codes beside `retained` and one keeping `retained` alone, no checkpoint taken (an interpreted
+    launch's callbacks are effects a checkpoint's derivative refuses): the held codes those its own
+    quantizations make."""
+    from dew.nn.residuals import Residual, recomputing
 
     rng = np.random.default_rng(19301)
     operands = [jnp.asarray(rng.standard_normal(shape) / 4, jnp.bfloat16) for shape in shapes]
 
     def pulled(kept: tuple):
-        with (recomputing((), retained=kept), generation.assumed("sm100", interpreted=True),
+        with (recomputing((), retained=(*retained, *kept)), generation.assumed("sm100", interpreted=True),
               generation.chosen(mxfp8="mosaic")):
-            return jax.jit(rung_step(kept, interpret=True))(*operands)
+            return jax.jit(step)(*operands)
 
     for got, want in zip(jax.tree.leaves(pulled((Residual.MX_CODES,))), jax.tree.leaves(pulled(())),
                          strict=True):
@@ -712,11 +779,7 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
 def _mx_step(blocks):
     """An MX projection's step over groups of `blocks` 128-row blocks: its output, and the input's and the
     matrices' cotangents of a cotangent."""
-    def step(x, w, cotangent):
-        out, pull = jax.vjp(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype), x, w)
-        return out, pull(cotangent)
-
-    return step
+    return _pulled_step(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype))
 
 
 def _scale_swizzles(lowered) -> list:
