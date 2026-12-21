@@ -379,8 +379,9 @@ def _check_node_perturbation_flops(model, width: int) -> None:
     normed_obj = _CountedSupervised(
         _NormedDense(), lambda o, b: jnp.sum((o - b["y"]) ** 2, -1), inputs="x",
         work=lambda _b: 100.0, draws=3, weight_draws=5)
-    assert dense_obj.training_flops(None, sup_in) == (2 + 2 * 3) * 100.0
-    assert normed_obj.training_flops(None, sup_in) == (2 + 2 * 3 + 2 * 5) * 100.0
+    # `work` declares a training step's forward and backward: one forward is a third of it.
+    assert dense_obj.training_flops(None, sup_in) == (2 + 2 * 3) * (100.0 / 3)
+    assert normed_obj.training_flops(None, sup_in) == (2 + 2 * 3 + 2 * 5) * (100.0 / 3)
 
 
 def test_a_world_model_run_reports_its_updates_gradient_programs_work():

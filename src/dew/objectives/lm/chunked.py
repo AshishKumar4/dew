@@ -374,8 +374,13 @@ def _online_softmax(first, second):
     """The online softmax's combine of two parts of a row, each `(maximum, total, rest)`: the larger
     maximum, and each part's two sums of exponentials rescaled to it and added. A function of the module,
     the one object every row's `jax.lax.reduce` carries as its combine: JAX traces it once a type, and what
-    reads the reduction's equation knows it by this function (check 2's contract, tests/certified.py)."""
-    larger = jnp.maximum(first[0], second[0])
+    reads the reduction's equation knows it by this function (check 2's contract, tests/certified.py).
+
+    The larger maximum carries no derivative, as `jax.nn.logsumexp` holds its own: every value the row's
+    terms form is the same at any shift, so each sum's derivative is taken with its maximum held, each
+    element's `exp(x - m) dx`, and no tangent of a maximum enters to cancel against its sums' (a vocabulary
+    tiled row's forward-mode derivative, merged over its tiles, adds positive terms alone)."""
+    larger = jax.lax.stop_gradient(jnp.maximum(first[0], second[0]))
     total = rescaled(first[0], first[1], larger) + rescaled(second[0], second[1], larger)
     beside = rescaled(first[0], first[2], larger) + rescaled(second[0], second[2], larger)
     return larger, total, beside

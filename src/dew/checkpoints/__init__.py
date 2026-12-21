@@ -1239,6 +1239,9 @@ class Checkpoints:
         held = self._metadata
         if held is not None and held[:3] == (local, step, stamp):
             return held[3]
+        # The stored planes are the shapes' authority (row 19176): a manifest disagreeing with them is
+        # refused here, before any shape this read returns is trusted; the local tier stores Zarr 3.
+        _planes.validate_step_planes(root, use_zarr3=local)
         metadata: _StepFacts
         recovery = self._recovering(step) if local else None
         if recovery is not None:

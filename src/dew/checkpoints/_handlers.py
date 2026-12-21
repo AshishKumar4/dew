@@ -4,8 +4,6 @@ takes both (`_handler`) and the local tier's ordered directory creation (`ORDERE
 
 from __future__ import annotations
 
-import asyncio
-
 import jax
 import numpy as np
 import orbax.checkpoint as ocp
@@ -13,7 +11,7 @@ from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import DEFAULT_CON
 from orbax.checkpoint._src.serialization.types import CompressionSpec, ZstdCompression
 from orbax.checkpoint.checkpoint_manager import AsyncOptions
 
-from dew.checkpoints._planes import _DEFAULT_FALLBACK, PlaneCodec, validate_item_planes_async
+from dew.checkpoints._planes import _DEFAULT_FALLBACK, PlaneCodec
 from dew.checkpoints.submesh import PlaneNumpyArrays, SubmeshArrays
 
 BLOSC_CODEC: CompressionSpec = _DEFAULT_FALLBACK
@@ -71,23 +69,6 @@ back to Blosc Zstd-1 BITSHUFFLE for smaller and non-float arrays. Legacy Zstd an
 transparently as written."""
 
 
-class _PlanePyTreeHandler(ocp.PyTreeCheckpointHandler):
-    """Orbax `PyTreeCheckpointHandler` that validates any `_planes` manifest against authoritative
-    TensorStore plane domains inside `metadata()` using the handler's own Zarr/OCDBT format even when
-    Orbax's cached `_METADATA` JSON exists on disk (row 19176)."""
-
-    def __init__(self, *, plane_use_ocdbt: bool = True, plane_use_zarr3: bool = False, **kwargs):
-        super().__init__(**kwargs)
-        self._plane_use_ocdbt = plane_use_ocdbt
-        self._plane_use_zarr3 = plane_use_zarr3
-
-    def metadata(self, directory):
-        meta = super().metadata(directory)
-        asyncio.run(validate_item_planes_async(
-            directory, use_ocdbt=self._plane_use_ocdbt, use_zarr3=self._plane_use_zarr3))
-        return meta
-
-
 def _handler(codec: CompressionSpec | PlaneCodec = CODEC, **options) -> ocp.PyTreeCheckpointHandler:
     """Orbax's pytree handler as every save of Dew's takes it: its arrays stored in `codec`, moving its
     arrays to pinned host memory with an explicit copy before it reads them."""
@@ -96,12 +77,9 @@ def _handler(codec: CompressionSpec | PlaneCodec = CODEC, **options) -> ocp.PyTr
     # The bytes in flight Orbax's own handler gives the implementation it builds, which one handed to it is
     # given too: the implementation alone leaves them unbounded.
     budget = DEFAULT_CONCURRENT_GB * 10**9
-    use_ocdbt = bool(options.get("use_ocdbt", True))
-    use_zarr3 = bool(options.get("use_zarr3", False))
     options = {"enable_pinned_host_transfer": True,
                "type_handler_registry": _types(plane_codec=plane_codec, concurrent_bytes=budget), **options}
-    return _PlanePyTreeHandler(
-        plane_use_ocdbt=use_ocdbt, plane_use_zarr3=use_zarr3,
+    return ocp.PyTreeCheckpointHandler(
         **options,
         handler_impl=ocp.BasePyTreeCheckpointHandler(
             compression_spec=orbax_codec, save_concurrent_bytes=budget, restore_concurrent_bytes=budget,

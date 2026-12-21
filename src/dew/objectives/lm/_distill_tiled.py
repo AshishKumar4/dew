@@ -50,10 +50,12 @@ def _distill_merge_kl(st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, own, t_safe, s_
     else:
         s_k = own.astype(kl_work) / tau[:, None]
         t_k = t_safe.astype(kl_work) / tau[:, None]
-        st_p_t = jnp.max(s_k, axis=-1)
+        # Each tile's maxima held, as the rows' own (`chunked._online_softmax`): the merged terms are the same
+        # at any shift, so no maximum's tangent enters to cancel against its sums'.
+        st_p_t = jax.lax.stop_gradient(jnp.max(s_k, axis=-1))
         st_p_safe = jnp.where(jnp.isfinite(st_p_t), st_p_t, zero)
         st_m_t = jnp.sum(jnp.exp(s_k - st_p_safe[:, None]), axis=-1)
-        tt_p_t = jnp.max(t_k, axis=-1)
+        tt_p_t = jax.lax.stop_gradient(jnp.max(t_k, axis=-1))
         tt_p_safe = jnp.where(jnp.isfinite(tt_p_t), tt_p_t, zero)
         tt_m_t = jnp.sum(jnp.exp(t_k - tt_p_safe[:, None]), axis=-1)
     tt_p_ref = jnp.where(jnp.isfinite(tt_p_t), tt_p_t, zero)

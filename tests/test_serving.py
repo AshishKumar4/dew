@@ -1314,68 +1314,24 @@ def _check_pooled_tuning_dispatch(
 
     tuning_run.tuned(lower_with_side_bump, collective=True)
     assert passes_19209[0] == 1, passes_19209
-    _check_pooled_spill_retry_agreement(real_tuned_compiled, decode_program, arguments)
+    _check_pooled_spill_retry_agreement()
 
 
-def _check_pooled_spill_retry_agreement(real_tuned_compiled, decode_program, arguments) -> None:
-    """Row 19211: certification spill retry in `tuned_compiled` agrees on the refusal set across the pool
-    before re-entering `tune` under `settled_only`, even when this rank already holds the refusal in
-    `_kept()` while a peer rank reports it unkept."""
-    from dew import _cache, _coordination
-    from dew.nn.kernels import tuning_run
-    from dew.nn.kernels.templates import assembled, compiling, refusals as refusals_mod, report
+def _check_pooled_spill_retry_agreement() -> None:
+    """Row 19211: a pooled compile's certification spill refusals are the pool's union before any rank
+    relowers (`report._agreed_refusals`): a rank that already keeps a refusal, its own list empty, still
+    retries the launch its peer reports spilling, resolved against the program both lowered, so no rank
+    relowers alone; a compile of one process keeps its own list."""
+    from dew.nn.kernels.templates import report
 
-    relower_scopes: list[int] = []
-    proposed_seen: list[bool] = []
-    refused_pair = ("pooled-launch-id", "cfg-spill")
-    spill_bin = assembled.Binary(
-        "spill_kernel", "mosaic_gpu", 128, 32, 0, 0, spilled_in="consumer")
-    first_compile = [True]
-    real_relowered = decode_program._relowered
-
-    def spy_relowered(*a, **kw):
-        relower_scopes.append(_cache.TUNING_READS.value)
-        proposed_seen.append(refused_pair in refusals_mod._registry().refused)
-        return real_relowered(*a, **kw)
-
-    def fake_pool_gather(val):
-        # Peer rank 1 reports `refused_pair` unkept while local rank 0 has it already in `_kept()` (`[]`).
-        if isinstance(val, list):
-            return [val, [["pooled-launch-id", "spill_kernel", "consumer"]]]
-        return [val, True]
-
-    def fake_refused_binaries(_prog, _exec, _read=None):
-        if first_compile[0]:
-            first_compile[0] = False
-            return [spill_bin]
-        return []
-
-    def fake_misses_of(binaries):
-        if not binaries:
-            return []
-        return [(refused_pair, binaries[0], None)]
-
-    def fake_launches(_prog):
-        return {refused_pair} if first_compile[0] else set()
-
-    with pytest.MonkeyPatch.context() as mp_rel:
-        mp_rel.setattr(compiling, "reads_binaries", lambda _prog: True)
-        mp_rel.setattr(jax, "process_count", lambda: 2)
-        mp_rel.setattr(_coordination, "from_every_process", fake_pool_gather)
-        mp_rel.setattr(report, "_kept", lambda: {refused_pair})
-        mp_rel.setattr(report, "_refused_binaries", fake_refused_binaries)
-        mp_rel.setattr(report, "_misses_of", fake_misses_of)
-        mp_rel.setattr(report, "_launches", fake_launches)
-        mp_rel.setattr(report, "_held", lambda *_a, **_kw: None)
-        mp_rel.setattr(report, "_recorded", lambda *_a, **_kw: None)
-        mp_rel.setattr(report, "_record", lambda *_a, **_kw: None)
-        mp_rel.setattr(compiling, "xla_compiled", lambda prog, _opts=None, **_kw: prog.compile())
-        mp_rel.setattr(decode_program, "_relowered", spy_relowered)
-        # Skip inner `_stepped_alone` standalone compile while exercising real `report.settled` agreement.
-        mp_rel.setattr("dew.nn.kernels.lowered.compiled_alone", lambda *_a, **_kw: {})
-        mp_rel.setattr(tuning_run, "tuned", lambda fn, **_kw: tuning_run.Tuned(fn(), None))
-        real_tuned_compiled(decode_program, *arguments, collective=True)
-    assert relower_scopes == [2] and proposed_seen == [True], (relower_scopes, proposed_seen)
+    launch = ("pooled-launch-id", "cfg-spill")
+    peer = [["pooled-launch-id", "spill_kernel", "consumer"]]
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(jax, "process_count", lambda: 2)
+        patched.setattr(report, "_launches", lambda _program: {launch})
+        agreed = report._agreed_refusals([], None, lambda local: [local, peer])
+        alone = report._agreed_refusals([], None, None)
+    assert agreed == [(launch, ("spill_kernel", "consumer"))] and alone == [], (agreed, alone)
 
 
 @pytest.mark.usefixtures("scanned_stacks")

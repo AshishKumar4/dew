@@ -17,6 +17,7 @@ import dataclasses
 import json
 import math
 from collections.abc import Coroutine, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -25,7 +26,12 @@ import orbax.checkpoint as ocp
 import tensorstore as ts
 import zstandard as zstd
 from etils import epath
+from orbax.checkpoint._src.asyncio_utils import run_sync
+from orbax.checkpoint._src.serialization import limits
 from orbax.checkpoint._src.serialization.types import BloscCompression, BloscShuffle, CompressionSpec
+
+if TYPE_CHECKING:
+    from jaxlib._jax import Device
 
 PLANES_MANIFEST = "_planes"
 """Step-level JSON manifest beside `_sharding` mapping URL-safe base64 array names to plane descriptors."""
@@ -163,6 +169,11 @@ def dtype_from_name(name: str) -> np.dtype:
 def manifest_key(name: str) -> str:
     """URL-safe base64 key under which `name` is stored in `_planes` and `_sharding`."""
     return base64.urlsafe_b64encode(name.encode()).decode()
+
+
+def manifest_name(key: str) -> str:
+    """The logical array name a `_planes` or `_sharding` key stores (`manifest_key`'s inverse)."""
+    return base64.urlsafe_b64decode(key.encode("ascii")).decode("utf-8")
 
 
 def plane_store_prefix(name: str) -> str:
@@ -572,150 +583,74 @@ async def open_validated_plane_stores(
     return domain_shape, dtype, pnames, stores
 
 
+def _manifested(root: epath.Path) -> list[epath.Path]:
+    """A step directory `root`'s item directories (and `root` itself) that hold a `_planes` manifest."""
+    if not root.exists():
+        return []
+    return [sub for sub in (root, *(entry for entry in root.iterdir() if entry.is_dir()))
+            if (sub / PLANES_MANIFEST).exists()]
+
+
 def planes_stamp(root: epath.Path) -> tuple[tuple[str, float, int], ...]:
     """Lightweight `(item, mtime, size)` fingerprint of any `_planes` manifests under `root` so warm
     metadata caches invalidate whenever plane manifests change on disk (row 19176)."""
-    if not root.exists():
-        return ()
-    stamps: list[tuple[str, float, int]] = []
-    for sub in (root, *(entry for entry in root.iterdir() if entry.is_dir())):
-        manifest = sub / PLANES_MANIFEST
-        if manifest.exists():
-            stat = manifest.stat()
-            stamps.append((sub.name, float(stat.mtime), int(stat.length)))
-    return tuple(sorted(stamps))
+    stats = ((sub.name, (sub / PLANES_MANIFEST).stat()) for sub in _manifested(root))
+    return tuple(sorted((name, float(stat.mtime), int(stat.length)) for name, stat in stats))
 
 
-async def _plane_read_setup(
-    param: ocp.type_handlers.ParamInfo, desc: Mapping[str, object],
-    target_dtype: np.dtype | None, concurrent_bytes: int | None,
-    opened: OpenedPlanes | None,
-) -> tuple[tuple[int, ...], np.dtype, tuple[str, ...], dict[str, ts.TensorStore],
-           np.dtype, bool, object, int, int, int]:
-    """Open validated plane stores and derive shared dtype, limiter, and itemsize parameters."""
-    global_shape, dtype, pnames, stores = (
-        await open_validated_plane_stores(param, desc) if opened is None else opened)
-    out_dtype = dtype if target_dtype is None else np.dtype(target_dtype)
-    casting = out_dtype != dtype
+@dataclasses.dataclass(frozen=True)
+class _PlaneRead:
+    """A plane-encoded array opened for reading (`_opened_read`): its stored domain, dtype and planes
+    (`open_validated_plane_stores`), the dtype a read returns, and the limiter each decode reserves its host
+    bytes on (Orbax's `ParamInfo.byte_limiter`) with that limiter's ceiling (`cap`, 0 where unbounded)."""
+
+    shape: tuple[int, ...]
+    dtype: np.dtype
+    names: tuple[str, ...]
+    stores: Mapping[str, ts.TensorStore]
+    out_dtype: np.dtype
+    limiter: limits.ByteLimiter | None
+    cap: int
+    concurrent_bytes: int | None
+
+    def need(self, raw: int) -> int:
+        """The host bytes a decode of `raw` stored bytes holds at its peak: its planes and their join, and
+        the output it casts to where that is another dtype (row 19134)."""
+        cast = raw * self.out_dtype.itemsize // self.dtype.itemsize if self.out_dtype != self.dtype else 0
+        return 3 * raw + cast
+
+    def whole(self, raw: int) -> bool:
+        """Whether one reservation holds a decode of `raw` stored bytes whole."""
+        return self.cap == 0 or self.need(raw) <= self.cap
+
+    def reserved(self, raw: int) -> contextlib.AbstractAsyncContextManager[None]:
+        """One atomic, non-nested reservation of a decode of `raw` stored bytes (`_reserved_bytes`)."""
+        return _reserved_bytes(self.limiter, self.need(raw), self.concurrent_bytes)
+
+    def chunks(self, index: tuple[slice, ...]) -> list[tuple[tuple[slice, ...], tuple[slice, ...], int]]:
+        """`index` cut into contiguous pieces each of whose decodes the limiter's ceiling holds."""
+        itemsize = self.dtype.itemsize
+        per_raw = self.need(itemsize)
+        return _slice_chunks(index, self.shape, itemsize, max(1, self.cap * itemsize // per_raw))
+
+    async def decoded(self, index: tuple[slice, ...]) -> np.ndarray:
+        """The array's values at `index`: each plane read, joined, and cast to the read's dtype."""
+        raw = dict(zip(self.names, await asyncio.gather(*(self.stores[p][index].read() for p in self.names)),
+                       strict=True))
+        joined = await asyncio.to_thread(join_planes, raw, self.dtype)
+        raw.clear()
+        return joined if self.out_dtype == self.dtype else joined.astype(self.out_dtype)
+
+
+async def _opened_read(param: ocp.type_handlers.ParamInfo, desc: Mapping[str, object],
+                       target_dtype: np.dtype | None, concurrent_bytes: int | None,
+                       opened: OpenedPlanes | None) -> _PlaneRead:
+    """`param`'s planes opened and validated (`open_validated_plane_stores`, or `opened` where the caller
+    already did), as a read of them in `target_dtype` (the stored dtype where None) takes them."""
+    shape, dtype, names, stores = await open_validated_plane_stores(param, desc) if opened is None else opened
     limiter = param.byte_limiter
-    cap = _limiter_cap(limiter, concurrent_bytes)
-    return (global_shape, dtype, pnames, stores, out_dtype, casting, limiter, cap,
-            int(dtype.itemsize), int(out_dtype.itemsize))
-
-
-@contextlib.asynccontextmanager
-async def reading_plane_slice(
-    param: ocp.type_handlers.ParamInfo, desc: Mapping[str, object],
-    slices: Sequence[tuple[slice, ...]] | None = None, *,
-    target_dtype: np.dtype | None = None,
-    concurrent_bytes: int | None = None,
-    opened: OpenedPlanes | None = None,
-):
-    """Read plane-encoded slices under Orbax's `ParamInfo.byte_limiter` using one atomic non-nested
-    reservation per decode (never deadlocking across concurrent shards) and charging actual `join_planes` +
-    output peak bytes until the caller finishes consuming or transferring the piece (row 19134)."""
-    (global_shape, dtype, pnames, stores, out_dtype, casting, limiter, cap,
-     itemsize, out_itemsize) = await _plane_read_setup(
-        param, desc, target_dtype, concurrent_bytes, opened)
-    req_slices = [tuple(slice(0, dim) for dim in global_shape)] if slices is None else list(slices)
-    slice_shapes = [tuple(stop - start for start, stop in _slice_bounds(idx, global_shape))
-                    for idx in req_slices]
-    total_raw = sum(math.prod(sh) * itemsize for sh in slice_shapes)
-    total_out = sum(math.prod(sh) * out_itemsize for sh in slice_shapes)
-    whole_need = 3 * total_raw + (total_out if casting else 0)
-    if cap == 0 or whole_need <= cap:
-        async with _reserved_bytes(limiter, whole_need, concurrent_bytes):
-            pieces: list[np.ndarray] = []
-            for index in req_slices:
-                raw = dict(zip(pnames, await asyncio.gather(*(stores[p][index].read() for p in pnames)),
-                               strict=True))
-                joined = await asyncio.to_thread(join_planes, raw, dtype)
-                raw.clear()
-                pieces.append(joined.astype(out_dtype) if casting else joined)
-            yield pieces
-        return
-    # Host NumPy output exceeds `cap`: decode chunk-by-chunk with single non-nested atomic reservations.
-    scratch_mult = 3 * itemsize + (out_itemsize if casting else 0)
-    max_raw = max(1, (cap * itemsize) // max(1, scratch_mult))
-    pieces = []
-    for index, slice_shape in zip(req_slices, slice_shapes, strict=True):
-        out = np.empty(slice_shape, dtype=out_dtype)
-        for g_idx, l_idx, raw_bytes in _slice_chunks(index, global_shape, itemsize, max_raw):
-            need = 3 * raw_bytes + (raw_bytes * out_itemsize // max(1, itemsize) if casting else 0)
-            async with _reserved_bytes(limiter, min(need, cap), concurrent_bytes):
-                raw = dict(zip(pnames, await asyncio.gather(*(stores[p][g_idx].read() for p in pnames)),
-                               strict=True))
-                joined = await asyncio.to_thread(join_planes, raw, dtype)
-                raw.clear()
-                out[l_idx] = joined.astype(out_dtype) if casting else joined
-        pieces.append(out)
-    yield pieces
-
-
-async def place_plane_slice(
-    param: ocp.type_handlers.ParamInfo,
-    desc: Mapping[str, object],
-    shard_slices: tuple[slice, ...],
-    devices: Sequence[jax.Device],
-    *,
-    memory_kind: str | None,
-    target_dtype: np.dtype | None = None,
-    concurrent_bytes: int | None = None,
-    opened: OpenedPlanes | None = None,
-) -> dict[jax.Device, jax.Array]:
-    """Read and place one shard slice onto `devices` under a single atomic non-nested `byte_limiter`
-    reservation held until H2D transfer completes (`block_until_ready`). Oversized shards stage directly to
-    device in bounded host tiles and concatenate on device so host memory never exceeds `cap` (row 19134)."""
-    from jax.sharding import make_single_device_sharding
-
-    (global_shape, dtype, pnames, stores, out_dtype, casting, limiter, cap,
-     itemsize, out_itemsize) = await _plane_read_setup(
-        param, desc, target_dtype, concurrent_bytes, opened)
-    bounds = _slice_bounds(shard_slices, global_shape)
-    shard_shape = tuple(stop - start for start, stop in bounds)
-    shard_raw = math.prod(shard_shape) * itemsize
-    shard_out = math.prod(shard_shape) * out_itemsize
-    whole_need = 3 * shard_raw + (shard_out if casting else 0)
-    shardings = {dev: make_single_device_sharding(dev, memory_kind=memory_kind) for dev in devices}
-
-    async def put_ready(piece: np.ndarray) -> dict[jax.Device, jax.Array]:
-        placed = {dev: jax.device_put(piece, sh) for dev, sh in shardings.items()}
-        await asyncio.to_thread(lambda: jax.block_until_ready(list(placed.values())))
-        return placed
-
-    if cap == 0 or whole_need <= cap:
-        async with _reserved_bytes(limiter, whole_need, concurrent_bytes):
-            raw = dict(zip(pnames, await asyncio.gather(*(stores[p][shard_slices].read() for p in pnames)),
-                           strict=True))
-            joined = await asyncio.to_thread(join_planes, raw, dtype)
-            raw.clear()
-            piece = joined.astype(out_dtype) if casting else joined
-            return await put_ready(piece)
-
-    # Oversized shard: stage bounded host tiles directly to device and concatenate on device.
-    scratch_mult = 3 * itemsize + (out_itemsize if casting else 0)
-    max_raw = max(1, (cap * itemsize) // max(1, scratch_mult))
-    chunks = _slice_chunks(shard_slices, global_shape, itemsize, max_raw)
-    split_axis = next((ax for ax, s in enumerate(chunks[0][1])
-                       if (s.stop or 0) - (s.start or 0) < shard_shape[ax]), 0)
-    dev_tiles: dict[jax.Device, list[jax.Array]] = {dev: [] for dev in devices}
-    for g_idx, _, raw_bytes in chunks:
-        need = 3 * raw_bytes + (raw_bytes * out_itemsize // max(1, itemsize) if casting else 0)
-        async with _reserved_bytes(limiter, min(need, cap), concurrent_bytes):
-            raw = dict(zip(pnames, await asyncio.gather(*(stores[p][g_idx].read() for p in pnames)),
-                           strict=True))
-            joined = await asyncio.to_thread(join_planes, raw, dtype)
-            raw.clear()
-            tile = joined.astype(out_dtype) if casting else joined
-            placed_tile = await put_ready(tile)
-            del tile
-        for dev, device_array in placed_tile.items():
-            dev_tiles[dev].append(device_array)
-    return {
-        dev: tiles[0] if len(tiles) == 1 else jax.device_put(
-            jnp.concatenate(tiles, axis=split_axis), shardings[dev])
-        for dev, tiles in dev_tiles.items()
-    }
+    return _PlaneRead(shape, dtype, names, stores, dtype if target_dtype is None else np.dtype(target_dtype),
+                      limiter, _limiter_cap(limiter, concurrent_bytes), concurrent_bytes)
 
 
 async def read_plane_slice(
@@ -725,38 +660,96 @@ async def read_plane_slice(
     concurrent_bytes: int | None = None,
     opened: OpenedPlanes | None = None,
 ) -> list[np.ndarray]:
-    """Read index slices (or the full array when `slices is None`) from a plane-encoded array."""
-    async with reading_plane_slice(
-        param, desc, slices, target_dtype=target_dtype, concurrent_bytes=concurrent_bytes,
-        opened=opened,
-    ) as pieces:
-        return pieces
+    """Read index slices (or the full array when `slices is None`) from a plane-encoded array under Orbax's
+    `ParamInfo.byte_limiter`: one atomic non-nested reservation for the whole read where the limiter's
+    ceiling holds it, else one per chunk, so concurrent shards never deadlock (row 19134)."""
+    read = await _opened_read(param, desc, target_dtype, concurrent_bytes, opened)
+    asked = [tuple(slice(0, dim) for dim in read.shape)] if slices is None else list(slices)
+    shapes = [tuple(stop - start for start, stop in _slice_bounds(index, read.shape)) for index in asked]
+    total = sum(math.prod(shape) for shape in shapes) * read.dtype.itemsize
+    if read.whole(total):
+        async with read.reserved(total):
+            return [await read.decoded(index) for index in asked]
+    pieces = []
+    for index, shape in zip(asked, shapes, strict=True):
+        out = np.empty(shape, dtype=read.out_dtype)
+        for g_idx, l_idx, raw_bytes in read.chunks(index):
+            async with read.reserved(raw_bytes):
+                out[l_idx] = await read.decoded(g_idx)
+        pieces.append(out)
+    return pieces
 
 
-async def validate_item_planes_async(
-    item_dir: epath.PathLike,
+async def place_plane_slice(
+    param: ocp.type_handlers.ParamInfo,
+    desc: Mapping[str, object],
+    shard_slices: tuple[slice, ...],
+    devices: Sequence[Device],
     *,
-    use_ocdbt: bool,
-    use_zarr3: bool,
-    ts_context: ts.Context | None = None,
-) -> None:
-    """Validate an item directory's `_planes` manifest (if present) against its authoritative TensorStore
-    plane domains using Orbax's own `(use_ocdbt, use_zarr3, ts_context)` (row 19176)."""
-    root = epath.Path(item_dir)
-    if not (root / PLANES_MANIFEST).exists():
-        return
-    ctx = ts_context if ts_context is not None else ts.Context({"cache_pool#ocdbt": {"total_bytes_limit": 0}})
-    probe = ocp.type_handlers.ParamInfo(
-        name="", parent_dir=root, ts_context=ctx, is_ocdbt_checkpoint=use_ocdbt, use_zarr3=use_zarr3)
-    manifest = await read_json_manifest(probe, PLANES_MANIFEST, validate_planes=True)
-    if not manifest:
-        return
+    memory_kind: str | None,
+    target_dtype: np.dtype | None = None,
+    concurrent_bytes: int | None = None,
+    opened: OpenedPlanes | None = None,
+) -> dict[Device, jax.Array]:
+    """Read and place one shard slice onto `devices` under a single atomic non-nested `byte_limiter`
+    reservation held until H2D transfer completes (`block_until_ready`). Oversized shards stage directly to
+    device in bounded host tiles and concatenate on device so host memory never exceeds `cap` (row 19134)."""
+    from jax.sharding import make_single_device_sharding
+
+    read = await _opened_read(param, desc, target_dtype, concurrent_bytes, opened)
+    shard_shape = tuple(stop - start for start, stop in _slice_bounds(shard_slices, read.shape))
+    shardings = {dev: make_single_device_sharding(dev, memory_kind=memory_kind) for dev in devices}
+
+    async def put_ready(piece: np.ndarray) -> dict[Device, jax.Array]:
+        placed = {dev: jax.device_put(piece, sh) for dev, sh in shardings.items()}
+        await asyncio.to_thread(lambda: jax.block_until_ready(list(placed.values())))
+        return placed
+
+    shard_raw = math.prod(shard_shape) * read.dtype.itemsize
+    if read.whole(shard_raw):
+        async with read.reserved(shard_raw):
+            return await put_ready(await read.decoded(shard_slices))
+
+    # Oversized shard: stage bounded host tiles directly to device and concatenate on device.
+    chunks = read.chunks(shard_slices)
+    split_axis = next((ax for ax, s in enumerate(chunks[0][1])
+                       if (s.stop or 0) - (s.start or 0) < shard_shape[ax]), 0)
+    dev_tiles: dict[Device, list[jax.Array]] = {dev: [] for dev in devices}
+    for g_idx, _, raw_bytes in chunks:
+        async with read.reserved(raw_bytes):
+            placed_tile = await put_ready(await read.decoded(g_idx))
+        for dev, device_array in placed_tile.items():
+            dev_tiles[dev].append(device_array)
+    return {
+        dev: tiles[0] if len(tiles) == 1 else jax.device_put(
+            jnp.concatenate(tiles, axis=split_axis), shardings[dev])
+        for dev, tiles in dev_tiles.items()
+    }
+
+
+def validate_step_planes(root: epath.Path, *, use_zarr3: bool) -> None:
+    """Check every `_planes` manifest under the step directory `root` against its item's stored plane domains
+    (`open_validated_plane_stores`), raising `CorruptPlanesManifest` where one disagrees, as a read of the
+    step's metadata takes it (`Checkpoints.stored`) before any template or restore trusts its shapes (row
+    19176). Dew's items are OCDBT stores, Zarr 3 where `use_zarr3` (the local tier's)."""
+    items = _manifested(root)
+    if items:
+        run_sync(_validated_items(items, use_zarr3))
+
+
+async def _validated_items(items: Sequence[epath.Path], use_zarr3: bool) -> None:
+    """`validate_step_planes` over `items`, item directories each holding a `_planes` manifest."""
+    context = ts.Context({"cache_pool#ocdbt": {"total_bytes_limit": 0}})
+
+    def info(item: epath.Path, name: str) -> ocp.type_handlers.ParamInfo:
+        return ocp.type_handlers.ParamInfo(name=name, parent_dir=item, ts_context=context,
+                                           is_ocdbt_checkpoint=True, use_zarr3=use_zarr3)
+
+    manifests = await asyncio.gather(*(
+        read_json_manifest(info(item, ""), PLANES_MANIFEST, validate_planes=True) for item in items))
     checks = []
-    for key, desc in manifest.items():
-        assert isinstance(desc, Mapping)
-        name = base64.urlsafe_b64decode(key.encode("ascii")).decode("utf-8")
-        param = ocp.type_handlers.ParamInfo(
-            name=name, parent_dir=root, ts_context=ctx, is_ocdbt_checkpoint=use_ocdbt, use_zarr3=use_zarr3)
-        checks.append(open_validated_plane_stores(param, desc))
-    if checks:
-        await asyncio.gather(*checks)
+    for item, manifest in zip(items, manifests, strict=True):
+        for key, desc in manifest.items():
+            assert isinstance(desc, Mapping)
+            checks.append(open_validated_plane_stores(info(item, manifest_name(key)), desc))
+    await asyncio.gather(*checks)

@@ -576,8 +576,6 @@ def _check_aged_profiles_and_manifest_domain_validation(
         Checkpoints(str(dom_dir)).restore(None, 1)
     with pytest.raises(_planes.CorruptPlanesManifest):
         Checkpoints(str(dom_dir)).restore(placed_a, 1)
-    with ocp.Checkpointer(_handler(PlaneCodec(min_bytes=16384))) as ckpt:
-        with pytest.raises(_planes.CorruptPlanesManifest):
-            ckpt.metadata(str(dom_dir / "1" / "default"))
-        with pytest.raises(_planes.CorruptPlanesManifest):
-            ckpt.restore(str(dom_dir / "1" / "default"))
+    with ocp.Checkpointer(_handler(PlaneCodec(min_bytes=16384))) as ckpt, pytest.raises(
+            _planes.CorruptPlanesManifest):
+        ckpt.restore(str(dom_dir / "1" / "default"))
