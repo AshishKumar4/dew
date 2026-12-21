@@ -455,12 +455,17 @@ class GatedResidual(nn.Module):
             down, injected = concatenated_dense(normed, (down_proj, inject_proj))
         else:
             down, injected = down_proj(normed), inject_proj(normed)
-        gates = silu(down / hc)
+        def gates(rows):
+            return silu(rows / hc)
+
         # A row walk reads adjacent streams in place. A narrowed epilogue
         # keeps the read beside the projection on each device's rows.
         gated = functools.partial(_gated_read, hc)
         if separate:
-            read = gated_read.read(up_proj(gates), normed, hc, gated, axes=RESIDUAL)
+            up = mapped_with(up_proj, down, gates, lambda value: value)
+            if up is None:
+                up = up_proj(gates(down))
+            read = gated_read.read(up, normed, hc, gated, axes=RESIDUAL)
             if inject_proj is not None:
                 injected = inject_proj(normed)
         else:
@@ -471,9 +476,9 @@ class GatedResidual(nn.Module):
                 from dew.nn.derivatives import bound_span
 
                 gated = bound_span(Protected(), gated)
-            read = mapped_with(up_proj, gates, gated, normed)
+            read = mapped_with(up_proj, down, gates, gated, normed)
             if read is None:
-                read = gated(up_proj(gates), normed)
+                read = gated(up_proj(gates(down)), normed)
         return GatedRead(read, None if injected is None else 2 * logistic(injected / hc),
                          summed.reshape(streams.shape))
 
