@@ -91,7 +91,7 @@ resolve() {
     --exclude-newer-package "dew-flash-attn-cu13=$FLASH" -P dew-flash-attn-cu12 -P dew-flash-attn-cu13 \
     $(for package in $UNDATED; do echo --exclude-newer-package "$package=false"; done) \
     --exclude-newer-package "certifi=$CERTIFI" -P certifi --emit-index-url \
-    -P fasttext-numpy2-wheel \
+    -P fasttext-numpy2-wheel -P rime \
     $(dated "$JAXLIB" jaxlib jax-cuda12-plugin jax-cuda12-pjrt jax-cuda13-plugin jax-cuda13-pjrt libtpu ml-dtypes) \
     $(dated "$ORBAX" orbax-checkpoint etils) \
     $(for package in openenv daytona daytona-api-client daytona-api-client-async daytona-toolbox-api-client \

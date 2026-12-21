@@ -8,9 +8,15 @@ import sys
 from pathlib import Path
 
 import yaml
-from test_sync_tree import laid
 
 ROOT = Path(__file__).parents[1]
+
+
+def laid(root: Path, files: dict[str, str]) -> None:
+    """Each of `files` (its path under `root`, its text) written, its directories made."""
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
 
 
 def test_train_gha_prebuilt_venv_cache_install(tmp_path: Path) -> None:

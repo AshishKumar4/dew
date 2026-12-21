@@ -10,12 +10,12 @@ from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
 
 import jax
+import rime as _rime
 from google.protobuf import empty_pb2
 from google.protobuf.message import DecodeError
 from google.protobuf.unknown_fields import UnknownFieldSet
 from jax.extend import mosaic_gpu as mosaic_gpu_records
 
-import _rime
 from dew.nn.kernels.templates.kernel_names import LAUNCH_SUFFIX, MOSAIC_TARGET, kernel_of, launch_name
 from dew.nn.kernels.templates.sass import (
     moves_of,

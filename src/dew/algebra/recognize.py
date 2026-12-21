@@ -32,14 +32,14 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 from jax._src import core as jax_core
 from jax.extend import core as jcore
 
-import _rime
 from dew import _cache
 from dew._facts import Held
 from dew._rime.algebra import TypedJobBuilder
-from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, setting, terms
+from dew.algebra import SATURATION, cost, engine, forms, fusion, normal_form, rules, setting, terms
 from dew.algebra.forms import aval, meshed, typed
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
@@ -486,6 +486,8 @@ def _equalities(index: fusion.Index, places: tuple[int, ...], members: Sequence[
     if not pairs:
         return
     nodes, seeds, root_bindings = builder.build()
+    leaves_payload, params_payload = cost.region_payload(region)
+    literals_contract, _ = cost.region_contract(region)
     builtin, extra = engine.split_native_rulesets(admitted)
     equal = _rime.native_algebra_check_equivalences(
         nodes,
@@ -495,12 +497,16 @@ def _equalities(index: fusion.Index, places: tuple[int, ...], members: Sequence[
         region.depth,
         builtin,
         pairs,
+        leaves_payload,
+        params_payload,
+        literals=literals_contract,
         growth=SATURATION.growth,
         iter_depth=SATURATION.depth,
         extra_rulesets=extra,
     )
+    proved = ("exact",) if accurate else ("exact", "reorders")
     for number, start, end in pair_map:
-        if all(equal[start:end]):
+        if all(status in proved for status in equal[start:end]):
             yield number
 
 

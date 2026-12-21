@@ -58,11 +58,33 @@ WHEELS = {
 KINDS = ("gemm", "attention", "gdn", "elementwise", "reduce", "layout", "optimizer", "unclassified")
 
 
+def _rime_cuda_requirements() -> tuple[list[str], str]:
+    """Read Dew's pinned `rime==<version>` and package index lines from `constraints.txt` so the
+    CUDA reference environment resolves the exact standalone wheel without duplicating its pin."""
+    constraints = Path(__file__).resolve().parents[2] / "constraints.txt"
+    indexes: list[str] = []
+    rime_version: str | None = None
+    for raw in constraints.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line.startswith("--extra-index-url "):
+            indexes.append(line)
+        elif line.startswith("rime=="):
+            rime_version = line.removeprefix("rime==").split()[0]
+    if not indexes or rime_version is None:
+        raise RuntimeError(f"constraints.txt ({constraints}) does not pin rime and Dew's package index")
+    return indexes, rime_version
+
+
 class Requirements(argparse.Action):
     """Print the wheel lock before required training arguments are considered."""
 
     def __call__(self, parser, namespace, values, option_string=None):
         assert isinstance(values, str)  # One choice (nargs=None).
+        if values == "cuda":
+            indexes, rime_version = _rime_cuda_requirements()
+            for index_line in indexes:
+                print(index_line)
+            print(f"rime=={rime_version}")
         for package, version in (BASE_PINS | (CUDA_PINS if values == "cuda" else {})).items():
             wheel_package = "torch" if values == "cpu" else "causal-conv1d"
             print(WHEELS[values] if package == wheel_package else f"{package}=={version}")
@@ -96,7 +118,10 @@ def versions(smoke: bool) -> dict:
         raise RuntimeError("the reference wheel lock requires Python 3.12")
     installed = {dist.metadata["Name"].lower().replace("_", "-"): dist.version
                  for dist in importlib.metadata.distributions()}
-    for package, wanted in (BASE_PINS | ({} if smoke else CUDA_PINS)).items():
+    expected = dict(BASE_PINS | ({} if smoke else CUDA_PINS))
+    if not smoke:
+        expected["rime"] = _rime_cuda_requirements()[1]
+    for package, wanted in expected.items():
         actual = installed.get(package)
         if actual is None or actual.split("+", 1)[0] != wanted:
             raise RuntimeError(f"expected {package}=={wanted}, found {actual}")

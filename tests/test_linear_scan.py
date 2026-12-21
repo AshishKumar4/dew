@@ -10,10 +10,10 @@ import operator
 
 import numpy as np
 import pytest
+import rime as _rime
 import sympy
 from sympy.matrices.expressions import MatrixSymbol
 
-import _rime
 from dew._rime.algebra import Chunk, Token
 from dew.algebra import scan
 

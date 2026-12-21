@@ -13,18 +13,18 @@ import functools
 import gzip
 import itertools
 import json
+import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-import _rime
+import rime as _rime
 
 if TYPE_CHECKING:
     import numpy as np
     from jax.experimental import pallas as pl
-
-    from _rime import LaunchFeatureDict
+    from rime._rime import LaunchFeatureDict, ScheduleGraphDict
 
 CUDA_EXPONENTIALS: float = _rime.CUDA_EXPONENTIALS
 INTEGER_PER_CLOCK: float = _rime.INTEGER_PER_CLOCK
@@ -39,6 +39,8 @@ Control = _rime.Control
 Multiprocessor = _rime.Multiprocessor
 Architecture = _rime.Architecture
 CandidateSelection = _rime.CandidateSelection
+GraphScheduleRanker = _rime.GraphScheduleRanker
+NodeSiliconProfile = _rime.NodeSiliconProfile
 ResidualEstimate = _rime.ResidualEstimate
 ResidualCalibrator = _rime.ResidualCalibrator
 Chain = _rime.Chain
@@ -53,6 +55,7 @@ VALUE_TYPES: tuple[type, ...] = (
     Control,
     Multiprocessor,
     Architecture,
+    NodeSiliconProfile,
     ResidualCalibrator,
     Chain,
     Work,
@@ -71,6 +74,7 @@ target_by_sku = _rime.facts_target_by_sku
 sku_bounds_summary = _rime.facts_sku_bounds_summary
 sku_roofline_bound = _rime.facts_sku_roofline_bound
 select_candidates = _rime.facts_select_candidates
+refine_finalists_with_oracle = _rime.facts_refine_finalists_with_oracle
 extract_residual_features = _rime.facts_extract_residual_features
 is_free_primitive_name = _rime.facts_is_free_primitive
 reconcile_nvgpu_lean_facts = _rime.reconcile_nvgpu_lean_facts
@@ -196,11 +200,48 @@ def _device_kind_of(target: TargetLike | str) -> str:
     return target._rime_handle.device_kind
 
 
+HYBRID_RANKER_WEIGHT: float = 0.30
+"""Blending weight for `default_schedule_ranker` over Layer 1 + GBDT log-runtime predictions
+(10-fold group-disjoint multi-GPU CV: cuts top-1 regret from 6.64% to 2.20% and P95 from 30.34% to 11.04%)."""
+
+
+def _load_packaged_json(filename: str):
+    return json.loads(gzip.decompress(Path(__file__).with_name(filename).read_bytes()))
+
+
 @functools.cache
 def default_calibrator() -> ResidualCalibrator:
     """Pre-calibrated Layer 2 GBDT `ResidualCalibrator` shipped with Dew."""
-    raw = Path(__file__).with_name("residual_calibrator.json.gz").read_bytes()
-    return ResidualCalibrator.from_dict(json.loads(gzip.decompress(raw)))
+    return ResidualCalibrator.from_dict(_load_packaged_json("residual_calibrator.json.gz"))
+
+
+@functools.cache
+def default_schedule_ranker() -> GraphScheduleRanker:
+    """Pre-calibrated listwise `GraphScheduleRanker` neural IR ranker shipped with Dew."""
+    return GraphScheduleRanker.from_dict(_load_packaged_json("schedule_ranker.json.gz"))
+
+
+def blend_with_schedule_ranker(
+    calibrator: ResidualCalibrator,
+    sku: str,
+    family: str,
+    physics_seconds: float,
+    estimate: ResidualEstimate,
+    graph: ScheduleGraphDict | None,
+    *,
+    ranker: GraphScheduleRanker | None,
+    weight: float = HYBRID_RANKER_WEIGHT,
+) -> ResidualEstimate:
+    """Blend a catalog-basis Layer 2 GBDT `estimate` with `ranker`'s listwise `ScheduleGraph` residual
+    prediction over Layer 1 when `(sku, family)` has active Layer 2 calibration."""
+    if ranker is None or graph is None or weight <= 0.0:
+        return estimate
+    if not calibrator.gbdt_active_for(sku=sku, family=family):
+        return estimate
+    layer1_mu = calibrator.predict(physics_seconds, sku=sku, family=family, features=None).log_mu
+    gnn_mu = layer1_mu + float(ranker.predict_log_residual(graph))
+    blended_mu = (1.0 - weight) * estimate.log_mu + weight * gnn_mu
+    return ResidualEstimate.from_lognormal(estimate.physics_seconds, blended_mu, estimate.log_sigma)
 
 
 def launch_feature_input(
@@ -210,17 +251,20 @@ def launch_feature_input(
     warps: float,
     live: Sequence[int] = (),
     *,
-    shared_bytes_cta: int = 0,
+    shared_bytes_cta: int | None = None,
 ) -> LaunchFeatureDict:
-    """Canonical per-launch summary dict accepted by `extract_residual_features`."""
-    return {
+    """Canonical per-launch summary dict accepted by `extract_residual_features`, preserving
+    unknown `shared_bytes_cta=None` (omitted) distinctly from explicit `shared_bytes_cta=0`."""
+    out: LaunchFeatureDict = {
         "work": work,
         "programs": max(1, int(programs)),
         "resident": max(1, int(resident)),
         "warps": float(warps),
         "live_regs": float(max(live)) if live else 0.0,
-        "shared_bytes_cta": int(shared_bytes_cta),
     }
+    if shared_bytes_cta is not None:
+        out["shared_bytes_cta"] = int(shared_bytes_cta)
+    return out
 
 
 def has_lean_work(work: Work) -> bool:
@@ -279,6 +323,191 @@ def calibration_active(
     return bool(cal.gbdt_active_for(sku=sku, family=family))
 
 
+def silicon_profile(
+    target: TargetLike | str,
+    *,
+    sm_clock_mhz: float | None = None,
+    dram_bytes_per_s: float | None = None,
+    l2_bytes_per_s: float | None = None,
+    tensor16_flops_per_s: float | None = None,
+    launch_gap_seconds: float | None = None,
+) -> NodeSiliconProfile | None:
+    """Resolve a pinned-SKU `NodeSiliconProfile` from live probe measurements or catalog defaults,
+    returning `None` for non-pinned SKUs."""
+    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
+    if sku is None:
+        return None
+    if (
+        sm_clock_mhz is None
+        and dram_bytes_per_s is None
+        and l2_bytes_per_s is None
+        and tensor16_flops_per_s is None
+        and launch_gap_seconds is None
+    ):
+        return NodeSiliconProfile.catalog(sku)
+    clock = (
+        float(sm_clock_mhz)
+        if sm_clock_mhz is not None
+        else NodeSiliconProfile.catalog(sku).spec_clock_mhz
+    )
+    return NodeSiliconProfile.from_probe(
+        sku,
+        clock,
+        dram_bytes_per_s=dram_bytes_per_s,
+        l2_bytes_per_s=l2_bytes_per_s,
+        tensor16_flops_per_s=tensor16_flops_per_s,
+        launch_gap_seconds=launch_gap_seconds,
+    )
+
+
+_log = logging.getLogger(__name__)
+
+
+def is_valid_sm_clock(target: TargetLike | str, sm_clock_mhz: float | None) -> bool:
+    """Whether `sm_clock_mhz` is a physically valid operating clock for `target`'s pinned SKU
+    (rejecting idle P8 spikes and non-finite readings via `NodeSiliconProfile.from_probe`)."""
+    if sm_clock_mhz is None or not math.isfinite(sm_clock_mhz) or sm_clock_mhz <= 0.0:
+        return False
+    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
+    if sku is None:
+        return False
+    try:
+        NodeSiliconProfile.from_probe(sku, float(sm_clock_mhz))
+    except ValueError:
+        return False
+    return True
+
+
+def validated_silicon_profile(
+    target: TargetLike | str,
+    *,
+    sm_clock_mhz: float | None = None,
+    base: NodeSiliconProfile | None = None,
+    dram_bytes_per_s: float | None = None,
+    l2_bytes_per_s: float | None = None,
+    tensor16_flops_per_s: float | None = None,
+    launch_gap_seconds: float | None = None,
+) -> NodeSiliconProfile | None:
+    """Build or update a pinned-SKU `NodeSiliconProfile` through native physical-range validation,
+    discarding out-of-range idle clock or throughput samples cleanly while retaining prior valid
+    `base` scales (or catalog defaults) instead of raising `ValueError`."""
+    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
+    if sku is None:
+        return None
+    catalog = NodeSiliconProfile.catalog(sku)
+    prior = base if base is not None and base.sku == sku else None
+    fallback_clock = prior.measured_clock_mhz if prior is not None else catalog.spec_clock_mhz
+    valid_clock = fallback_clock
+    if is_valid_sm_clock(sku, sm_clock_mhz):
+        assert sm_clock_mhz is not None
+        valid_clock = float(sm_clock_mhz)
+    elif sm_clock_mhz is not None:
+        _log.debug("discarding out-of-range SM clock %s MHz for %s", sm_clock_mhz, sku)
+
+    def _reclock(existing: NodeSiliconProfile, clock_mhz: float) -> NodeSiliconProfile:
+        new_scale = clock_mhz / float(existing.spec_clock_mhz)
+        ratio = new_scale / float(existing.clock_scale)
+        updated = dict(existing.to_dict())
+        updated["measured_clock_mhz"] = clock_mhz
+        updated["clock_scale"] = new_scale
+        # L2 and tensor units are SM-clocked; HBM DRAM bandwidth and launch gap stay independent.
+        # Validate each projected scale independently so one out-of-range rate never discards valid
+        # HBM DRAM, launch gap, or sibling scales.
+        for field, base_val in (("l2_scale", existing.l2_scale), ("tensor_scale", existing.tensor_scale)):
+            scaled = float(base_val) * ratio
+            candidate = dict(updated)
+            candidate[field] = scaled
+            try:
+                NodeSiliconProfile.from_dict(candidate)
+                updated[field] = scaled
+            except ValueError:
+                updated[field] = new_scale
+        return NodeSiliconProfile.from_dict(updated)
+
+    has_rates = any(
+        val is not None
+        for val in (dram_bytes_per_s, l2_bytes_per_s, tensor16_flops_per_s, launch_gap_seconds)
+    )
+    if prior is not None and not has_rates:
+        return _reclock(prior, valid_clock)
+    if has_rates:
+        try:
+            return NodeSiliconProfile.from_probe(
+                sku,
+                valid_clock,
+                dram_bytes_per_s=dram_bytes_per_s,
+                l2_bytes_per_s=l2_bytes_per_s,
+                tensor16_flops_per_s=tensor16_flops_per_s,
+                launch_gap_seconds=launch_gap_seconds,
+            )
+        except ValueError as err:
+            _log.debug("discarding out-of-range silicon probe rates for %s (%s)", sku, err)
+    if prior is not None:
+        return _reclock(prior, valid_clock)
+    return NodeSiliconProfile.from_probe(sku, valid_clock)
+
+
+def normalize_measured_to_catalog(
+    measured_seconds: float,
+    profile: NodeSiliconProfile,
+    *,
+    features: Sequence[float] | None = None,
+    launch_count: int = 1,
+) -> float:
+    """Map a live-device pure-kernel CUPTI duration (`DeviceTime.behind`, excluding inter-launch
+    host gaps) onto the pinned catalog operating point (`catalog_work + launch_count *
+    spec_launch_gap_seconds`) so locally fitted calibrators match `profile.adjust_estimate`."""
+    if not math.isfinite(measured_seconds) or measured_seconds <= 0.0:
+        return measured_seconds
+    n_launches = max(0, int(launch_count))
+    mult = (
+        float(profile.runtime_multiplier_for_features(features))
+        if features is not None
+        else 1.0 / float(profile.clock_scale)
+    )
+    if not math.isfinite(mult) or mult <= 0.0:
+        return measured_seconds
+    catalog_s = measured_seconds / mult + n_launches * float(profile.spec_launch_gap_seconds)
+    return catalog_s if math.isfinite(catalog_s) and catalog_s > 0.0 else measured_seconds
+
+
+def schedule_graph_of(
+    target: TargetLike | str,
+    launches: Sequence[LaunchFeatureDict],
+    physics_seconds: float,
+    *,
+    sm_clock_mhz: float | None = None,
+    agg_features: Sequence[float] | None = None,
+) -> ScheduleGraphDict | None:
+    """Build a canonical per-launch `ScheduleGraph` dict (`node_features`, `edges`, `global_features`)
+    for `GraphScheduleRanker` from emitted native launches on a pinned SKU."""
+    agg = (
+        tuple(agg_features)
+        if agg_features is not None
+        else extract_quote_features(target, launches, physics_seconds, sm_clock_mhz=sm_clock_mhz)
+    )
+    if agg is None:
+        return None
+    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
+    if sku is None:
+        return None
+    node_features: list[list[float]] = []
+    for launch in launches:
+        try:
+            _, nf = extract_residual_features(
+                sku, [launch], rime_seconds=None, sm_clock_mhz=sm_clock_mhz
+            )
+            node_features.append(list(nf))
+        except ValueError:
+            node_features.append(list(agg))
+    edges = [(i, i + 1) for i in range(len(node_features) - 1)]
+    return {
+        "node_features": node_features,
+        "edges": edges,
+        "global_features": list(agg),
+    }
+
+
 def calibrated_seconds(
     target: TargetLike | str,
     family: str,
@@ -286,26 +515,44 @@ def calibrated_seconds(
     physics_seconds: float,
     *,
     calibrator: ResidualCalibrator | None = None,
+    ranker: GraphScheduleRanker | None = None,
     sm_clock_mhz: float | None = None,
+    profile: NodeSiliconProfile | None = None,
 ) -> float:
-    """Calibrated expected runtime in seconds when Layer 2 GBDT is active for `(sku, family)`;
-    returns `physics_seconds` unchanged otherwise (Layer 1 is a monotone per-cell multiplier)."""
+    """Calibrated expected runtime in seconds when Layer 2 GBDT (+ shipped `GraphScheduleRanker`
+    hybrid blend) is active for `(sku, family)` or a live `NodeSiliconProfile` adjusts the estimate;
+    returns `physics_seconds` unchanged otherwise."""
     if physics_seconds <= 0 or not launches:
         return physics_seconds
-    if not calibration_active(target, family, calibrator=calibrator):
+    gbdt_active = calibration_active(target, family, calibrator=calibrator)
+    if not gbdt_active and profile is None:
         return physics_seconds
     sku = sku_for_device(_device_kind_of(target), pinned_only=True)
-    assert sku is not None
     cal = default_calibrator() if calibrator is None else calibrator
+    effective_ranker = default_schedule_ranker() if (calibrator is None and ranker is None) else ranker
     features = extract_quote_features(target, launches, physics_seconds, sm_clock_mhz=sm_clock_mhz)
-    if features is None:
+    if gbdt_active and features is not None:
+        assert sku is not None
+        est = cal.predict(physics_seconds, sku=sku, family=family, features=features)
+        if effective_ranker is not None:
+            graph = schedule_graph_of(
+                target, launches, physics_seconds, sm_clock_mhz=sm_clock_mhz, agg_features=features
+            )
+            est = blend_with_schedule_ranker(
+                cal, sku, family, physics_seconds, est, graph, ranker=effective_ranker
+            )
+    elif profile is not None:
+        est = ResidualEstimate.from_lognormal(physics_seconds, math.log(physics_seconds), 0.0)
+    else:
         return physics_seconds
-    return cal.predict(physics_seconds, sku=sku, family=family, features=features).mu_seconds
+    if profile is not None:
+        est = profile.adjust_estimate(est, features=features, launch_count=len(launches))
+    return est.mu_seconds
 
 
 class EmittedLaunch(NamedTuple):
     """Single typed emitted-launch record shared by `quote_emitted`, `emission.quote_launches`, `merged`,
-    and `attention_mosaic` (row 18914)."""
+    and `attention_mosaic` (rows 18914, 18984)."""
 
     name: str
     work: Work
@@ -313,6 +560,7 @@ class EmittedLaunch(NamedTuple):
     resident: int
     warps: float
     live: tuple[int, ...] = ()
+    shared_bytes_cta: int | None = None
 
 
 class NativeQuote(NamedTuple):
@@ -330,9 +578,17 @@ class NativeQuote(NamedTuple):
             grouped[name] += seconds
         return dict(grouped)
 
-    def calibrated(self, target: TargetLike, family: str) -> float:
+    def calibrated(
+        self,
+        target: TargetLike,
+        family: str,
+        *,
+        profile: NodeSiliconProfile | None = None,
+    ) -> float:
         """Calibrated whole-product seconds on `target` for `family`."""
-        return calibrated_seconds(target, family, self.launches, self.seconds)
+        if profile is None:
+            return calibrated_seconds(target, family, self.launches, self.seconds)
+        return calibrated_seconds(target, family, self.launches, self.seconds, profile=profile)
 
 
 def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> NativeQuote:
@@ -348,7 +604,12 @@ def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> Nati
         total += seconds
         launch_inputs.append(
             launch_feature_input(
-                launch.work, launch.programs, launch.resident, launch.warps, launch.live
+                launch.work,
+                launch.programs,
+                launch.resident,
+                launch.warps,
+                launch.live,
+                shared_bytes_cta=launch.shared_bytes_cta,
             )
         )
         per_kernel.append((launch.name, seconds))

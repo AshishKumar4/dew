@@ -446,13 +446,18 @@ def _triton_slot_span(block: int, total_slices: int, *, passes: int = 3) -> floa
     return steps * (held / 4 if held >= 4 else (held / 4) ** 0.27)
 
 
-def priced_launch(launch: MergeLaunch, target: targets.GpuTarget) -> float | None:
-    """Price a native merge with the lowering and channel block the call selects, or None when exhausted."""
+def priced_launch(
+    launch: MergeLaunch, target: targets.GpuTarget, *, calibrated: bool = True,
+) -> float | None:
+    """Price a native merge with the lowering and channel block the call selects, or None when exhausted.
+    Pass `calibrated=False` when combining with an uncalibrated caller launch on the analytical scale."""
     if not launch.native:
         return None
     merge = selection.forced(generation.Choice.MERGE)
     selected = _selected_candidate(launch, target, merge=merge)
-    return None if selected is None else selected.seconds
+    if selected is None:
+        return None
+    return selected.seconds if calibrated else cost.launch_seconds(selected.work, selected.programs, target)
 
 
 def _mosaic_op(launch: MergeLaunch, target: targets.GpuTarget) -> "MergedPadded":

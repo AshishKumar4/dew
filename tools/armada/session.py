@@ -585,25 +585,6 @@ def sized(entry: dict, heavy: set[str]) -> dict:
     return {**entry, "size": "large"} if runs & heavy else entry
 
 
-def rust_built(deadline: float) -> float:
-    """rust/'s Python extension where this checkout's tests import it (tools/build_rust.sh: a key built once on a
-    fleet, its store's copy taken after, no build where the checkout leaves rust/ as built before), within `deadline`
-    seconds, and the seconds that took, which the task's own deadline loses (ci.py's `main`). When a gang host
-    already built and verified the extension into this exact bind-mounted attempt checkout (`DEW_RUST_READY=1`),
-    verify that attempt-local file directly instead of invoking `build_rust.sh` again offline. A checkout with no
-    rust/ spends none; a missing prepared extension or a build that fails or outlasts `deadline` raises before any
-    test imports what it builds."""
-    began = time.monotonic()
-    if Path("rust").is_dir():
-        if os.environ.get("DEW_RUST_READY") == "1":
-            dest = Path(os.environ.get("DEW_RUST_DESTINATION") or "src") / "_rime.abi3.so"
-            if not (dest.is_file() and dest.stat().st_size > 0):
-                raise RuntimeError(f"DEW_RUST_READY=1 set but prepared extension is missing or empty: {dest}")
-            return time.monotonic() - began
-        subprocess.run(["sh", "tools/build_rust.sh"], check=True, timeout=deadline)
-    return time.monotonic() - began
-
-
 class FixtureFetchInfra(RuntimeError):
     """Transient fixture-download infrastructure failure (HTTP 429/5xx, DNS, reset, or timeout)."""
 

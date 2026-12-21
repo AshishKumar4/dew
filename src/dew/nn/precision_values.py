@@ -3,9 +3,9 @@
 (`templates.product_modes`) reads them without the precision seams (`dew.nn.precision`)."""
 import jax
 import jax.numpy as jnp
+import rime as _rime
 from jax.typing import DTypeLike
 
-import _rime
 from dew import _facts
 
 

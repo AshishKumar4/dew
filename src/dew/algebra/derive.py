@@ -36,14 +36,14 @@ import math
 import numbers
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 from jax.extend import core as jcore
 
-import _rime
 from dew import _cache
 from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, recording, replay
@@ -53,6 +53,9 @@ from dew.algebra import cost, derive_moments, engine, extract, records, rules, s
 from dew.algebra.forms import Refused, inlined
 from dew.algebra.terms import Term
 from dew.nn.kernels.targets import GpuTarget
+
+if TYPE_CHECKING:
+    from rime._rime import NativeDerivationPlanDict
 
 Axes = tuple[str, ...]
 
@@ -372,7 +375,7 @@ def _derived_afresh(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> _Forms:
 
 
 def _unpack_held_forms(
-    planned: _rime.NativeDerivationPlanDict,
+    planned: NativeDerivationPlanDict,
     held_forms: Sequence[Term],
     reduction_count: int,
 ) -> tuple[

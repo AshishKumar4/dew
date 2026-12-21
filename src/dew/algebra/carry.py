@@ -13,8 +13,8 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import rime as _rime
 
-import _rime
 from dew._cache import ALGEBRA
 from dew._rime.algebra import TypedJobBuilder
 from dew.algebra import cost, engine, extract, forms, records, rules, setting, terms, walks

@@ -57,10 +57,10 @@ from typing import TYPE_CHECKING
 
 import jax
 import numpy as np
+import rime as _rime
 from jax.core import ShapedArray
 from jax.extend.core import Jaxpr, Primitive, primitives
 
-import _rime
 from dew import _code, _environment, _files
 from dew._builds import dew_cache_dir
 from dew.algebra import records, rules, terms

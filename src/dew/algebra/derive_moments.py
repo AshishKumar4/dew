@@ -10,8 +10,8 @@ from collections.abc import Hashable
 import jax
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 
-import _rime
 from dew._rime.algebra import NodeArg, TypedJobBuilder, func_id
 from dew.algebra import terms
 from dew.algebra.terms import Term

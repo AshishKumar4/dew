@@ -253,13 +253,14 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
     """Rank `counts` slices with their streaming key tiles by walk and merge cost, and one slice where
     `alone`."""
     merge_cache: dict[tuple, float] = {}
+    merge_calibrated = cost.calibration_active(target, "attention")
 
     def merge_seconds(tile: attention_mosaic.Tiles, slices: int, staged) -> float:
         launch = merge_launch_for(query, value, spans, hooks, tile, slices, staged=staged, scale=scale,
                                   target=target, finished=finished)
         key_m = (launch.padded.shape, launch.stacked.shape)
         if key_m not in merge_cache:
-            seconds = merged.priced_launch(launch, target)
+            seconds = merged.priced_launch(launch, target, calibrated=merge_calibrated)
             merge_cache[key_m] = 0.0 if seconds is None else seconds
         return merge_cache[key_m]
 

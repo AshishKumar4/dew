@@ -34,10 +34,10 @@ from types import ModuleType
 import jax
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 
-import _rime
 from dew import _cache, parity
 from dew.algebra import _component_sharing, _generated, error, printed, rules, unit_norm
 from dew.algebra._generated import case_of
