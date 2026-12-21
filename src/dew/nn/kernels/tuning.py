@@ -868,8 +868,7 @@ class KernelOp(tokamax.Op):
         store is read in at the first lookup of each GPU model."""
         from dew.nn.kernels.pick_store import _stored_picks
 
-        kind = (device_kind
-                or (jax.sharding.get_abstract_mesh().abstract_device or get_default_device()).device_kind)
+        kind = device_kind or Placement.current().device_kind()
         if _SETTLED_ONLY.get():
             return _SETTLED_PICKS.setdefault((_identity(self), kind), _Picks())
         with _LOADING:
@@ -1324,6 +1323,13 @@ class Placement(NamedTuple):
     def current(cls) -> Placement:
         """The context's own."""
         return cls(jax.sharding.get_abstract_mesh(), mesh_lib.get_concrete_mesh(), generation.assumption())
+
+    def device_kind(self) -> str:
+        """GPU/device model keying this placement's picks: concrete mesh device, abstract mesh device, or
+        default device."""
+        if not self.concrete.empty:
+            return self.concrete.devices.flat[0].device_kind
+        return (self.abstract.abstract_device or get_default_device()).device_kind
 
     def __reduce__(self) -> tuple:
         """Rebuilt in another process (a prepare's record, `arm_store`) whole but for its concrete devices,

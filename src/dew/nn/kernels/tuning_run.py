@@ -140,10 +140,9 @@ def _gaps(stored: _Store) -> list[Gap]:
 
 
 def _mesh_kind(placed: Placement) -> str:
-    """The GPU model a launch traced at `placed` keys its picks by, as tokamax reads a launch's cache: its
-    abstract mesh's abstract device's, else the default device's; its concrete mesh states the GPU's facts
-    alone (`Placement`)."""
-    return (placed.abstract.abstract_device or get_default_device()).device_kind
+    """The GPU model a launch traced at `placed` keys its picks by, matching tokamax's cache lookup
+    (`Placement.device_kind`)."""
+    return placed.device_kind()
 
 
 @contextlib.contextmanager
