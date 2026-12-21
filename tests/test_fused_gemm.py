@@ -519,16 +519,17 @@ def test_a_refused_gradient_store_does_not_issue_partial_products(gradient):
     def whole(s):
         return s + s[:1]
 
-    # Each intermediate is cheaper to store than repeating these deep operands.
-    # An optional whole-output consumer must switch the complete product to XLA.
+    # An optional whole-output update must preserve every term, including
+    # the final local addition of the prior. Only the consumer runs outside.
     with generation.assumed("sm100"):
-        with tuning.seen() as rejected:
+        with tuning.seen() as separate:
             evaluate(whole)
         with tuning.seen() as taken:
             evaluate(jnp.negative)
         kind = grouped_matmul.MosaicTgmm if gradient else grouped_matmul.MosaicGmm
-        assert not any(isinstance(c.op, kind) for c in rejected)
-        assert sum(isinstance(c.op, kind) for c in taken) > 1
+        products = [c.arguments.arguments for c in separate if isinstance(c.op, kind)]
+        assert len(products) == sum(isinstance(c.op, kind) for c in taken) > 1
+        assert products[-1]["epilogue_operands"]
         with generation.chosen(gemm_epilogue="fused"), pytest.raises(KernelRefused) as failure:
             evaluate(whole)
         assert failure.value.choice == generation.Choice.GEMM_EPILOGUE
