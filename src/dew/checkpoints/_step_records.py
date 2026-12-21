@@ -159,7 +159,9 @@ def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:
 
 
 def step_record(tree: Mapping[str, object], deltas: Mapping[str, list[str]], laid: _Laid,
-                control: dict | None, artifact: JSON, identity: str) -> dict:
+                control: dict | None, artifact: JSON, identity: str, *,
+                profile_deltas: Mapping[str, list[str]] | None = None,
+                delta_encoding: str | None = None) -> dict:
     """Metadata shared by both tiers. The control snapshot belongs to this exact update. Record the
     writer's environment when the step carries a cursor, so data resume can explain a mismatch."""
     from dew.data.plan import running_environment
@@ -167,6 +169,8 @@ def step_record(tree: Mapping[str, object], deltas: Mapping[str, list[str]], lai
     return {"deltas": dict(deltas), "control": copy.deepcopy(control or {}), "rung": laid.rung,
             "artifact": artifact, "training": laid.training, "boxed": boxed_record(laid.boxed),
             "keys": key_record(tree), "save": identity,
+            **({"profile_deltas": dict(profile_deltas)} if profile_deltas else {}),
+            **({"delta_encoding": delta_encoding} if delta_encoding is not None else {}),
             **({"environment": running_environment()} if "position" in tree else {})}
 
 

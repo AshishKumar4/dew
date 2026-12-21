@@ -26,7 +26,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from typing import TypeGuard
 
 import jax
@@ -37,7 +38,20 @@ import tensorstore as ts
 from jax.experimental.layout import Format
 from orbax.checkpoint import future
 
-from dew._coordination import spans_part_of_pool
+from dew._coordination import from_every_process, spans_part_of_pool
+from dew.checkpoints._planes import (
+    PLANES_MANIFEST,
+    PlaneCodec,
+    decide_compress,
+    dtype_from_name,
+    eligible_plane_array,
+    manifest_key,
+    plane_names_for,
+    read_json_manifest,
+    read_plane_slice,
+    write_plane_arrays,
+    write_planes_manifest,
+)
 
 SHARDINGS = "_sharding"
 """The file of a step's directory Orbax 0.12 reads an array's placement from where a restore states none: one
@@ -95,13 +109,15 @@ class Hosted:
     slices: tuple[tuple[tuple[slice, ...], np.ndarray], ...]
 
 
-def hosted(value: jax.Array) -> Hosted:
-    """Each global index of `value` this process holds, once, whatever replica holds it, read to the host
-    (`jax.device_get`, an explicit transfer); none where it holds none."""
+def hosted(value: jax.Array, *, replica_id: int | None = None) -> Hosted:
+    """Each global index of `value` this process holds (filtered to `replica_id` when given), once, read
+    to the host (`jax.device_get`, an explicit transfer); none where it holds none."""
     first: dict[tuple, jax.Shard] = {}
     for shard in value.addressable_shards:
+        if replica_id is not None and shard.replica_id != replica_id:
+            continue
         first.setdefault(_unique(shard.index), shard)
-    pieces = jax.device_get([shard.data for shard in first.values()])
+    pieces = jax.device_get([shard.data for shard in first.values()]) if first else []
     return Hosted(value.shape, value.sharding.shard_shape(value.shape), value.dtype,
                   tuple((shard.index, piece) for shard, piece in zip(first.values(), pieces, strict=True)))
 
@@ -175,14 +191,30 @@ def _placement(arg: ocp.ArrayRestoreArgs) -> jax.sharding.Sharding | None:
     return arg.sharding if isinstance(arg.sharding, jax.sharding.Sharding) else None
 
 
+def _parse_sharding_metadata(raw: object) -> ocp.metadata.ShardingMetadata | None:
+    """Deserialize an entry of Orbax's `_sharding` JSON file back into its `ShardingMetadata`."""
+    text = raw if isinstance(raw, str) else json.dumps(raw)
+    try:
+        kind = json.loads(text).get("sharding_type")
+    except (ValueError, AttributeError):
+        return None
+    if kind == "NamedSharding":
+        return ocp.metadata.NamedShardingMetadata.from_serialized_string(text)
+    if kind == "SingleDeviceSharding":
+        return ocp.metadata.SingleDeviceShardingMetadata.from_serialized_string(text)
+    return None
+
+
 class SubmeshArrays(ocp.type_handlers.ArrayHandler):
     """Orbax's `ArrayHandler`, which also writes and reads an array on a strict part of the pool (module
-    docstring): the processes that hold it write its shards and the first of them its metadata, and read it
-    back, and a process that holds none of it makes it with no shard."""
+    docstring) and large float tensors under `PlaneCodec`: the processes that hold it write its shards and
+    the first of them its metadata, and read it back, and a process that holds none of it makes it with no
+    shard."""
 
     def __init__(self, *, primary_host: int | None = 0, replica_id: int | None = 0,
                  use_replica_parallel: bool | None = None,
-                 min_slice_bytes_for_replica_parallel: int | None = None):
+                 min_slice_bytes_for_replica_parallel: int | None = None,
+                 plane_codec: PlaneCodec | None = None):
         # The options Dew's handlers set, at Orbax's defaults: an array several processes hold is written by
         # Orbax's handler of the same options, its first holder its writer (`serialize`).
         super().__init__(primary_host=primary_host, replica_id=replica_id,
@@ -192,6 +224,7 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
         self._replica = replica_id
         self._parallel = use_replica_parallel
         self._min_slice = min_slice_bytes_for_replica_parallel
+        self._plane_codec = plane_codec
 
     async def serialize(self, values, infos, args=None):
         args = list(args or [ocp.SaveArgs()] * len(values))
@@ -199,11 +232,18 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
         local = primary is None and self._replica is None
         whole: list[int] = []
         alone: list[int] = []
+        planed: list[int] = []
+        held_apart_indices: set[int] = set()
         shared: dict[int | None, list[int]] = {}
         for index, value in enumerate(values):
             held_apart = (apart(value) and isinstance(value.sharding, jax.sharding.NamedSharding)
                           and isinstance(args[index], HeldApart))
-            if local and (held_apart or not apart(value)) and omitted_replicas(value):
+            if held_apart:
+                held_apart_indices.add(index)
+            if (self._plane_codec is not None and eligible_plane_array(value, self._plane_codec)
+                    and args[index].dtype is None and (held_apart or not apart(value))):
+                planed.append(index)
+            elif local and (held_apart or not apart(value)) and omitted_replicas(value):
                 # A local tier's array whose held shards Orbax's own write would leave some of, each index
                 # written once by this process (`hosted`), whatever replica holds it.
                 alone.append(index)
@@ -252,19 +292,74 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
                 _stored([hosted(physical[index]) for index in alone], [infos[index] for index in alone],
                         [args[index] for index in alone]),
                 name="serialize_submesh_arrays"))
+        if planed:
+            codec = self._plane_codec
+            assert codec is not None
+            me = jax.process_index()
+            hosted_planed = {index: hosted(values[index], replica_id=None if local else self._replica)
+                             for index in planed}
+            meta_writers = {index: (local or (_owner(values[index].sharding) == me
+                                              if index in held_apart_indices else primary == me))
+                            for index in planed}
+            local_maps = {index: decide_compress(hosted_planed[index], codec)
+                          for index in planed if meta_writers[index]}
+            if not local and jax.process_count() > 1:
+                agreed_maps = {idx: cmap for rank_map in from_every_process(local_maps)
+                               for idx, cmap in rank_map.items()}
+            else:
+                agreed_maps = local_maps
+            plane_entries = [(hosted_planed[index], infos[index], args[index],
+                              agreed_maps[index], meta_writers[index]) for index in planed]
+            futures.append(future.CommitFutureAwaitingContractedSignals(
+                write_plane_arrays(plane_entries, codec), name="serialize_plane_arrays"))
+            if recording:
+                manifest_entries = [
+                    (infos[index], {
+                        "format": "zipnn_v1",
+                        "dtype": np.dtype(hosted_planed[index].dtype).name,
+                        "shape": list(hosted_planed[index].shape),
+                        "chunks": list(hosted_planed[index].shard_shape),
+                        "planes": list(plane_names_for(hosted_planed[index].dtype)),
+                        "compressed": {k: bool(v) for k, v in agreed_maps[index].items()},
+                    }) for index in planed
+                ]
+                futures.append(future.CommitFutureAwaitingContractedSignals(
+                    write_planes_manifest(manifest_entries), name="serialize_planes_manifest"))
         return futures
 
-    async def deserialize(self, infos, args=None):
+    async def metadata(self, infos):
+        if not infos:
+            return []
+        manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
+        if not manifest:
+            return await super().metadata(infos)
+        std_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) not in manifest]
+        plane_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) in manifest]
+        out: list = [None] * len(infos)
+        if std_idx:
+            for i, meta in zip(std_idx, await super().metadata([infos[i] for i in std_idx]), strict=True):
+                out[i] = meta
+        if plane_idx:
+            exp_infos = [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_idx]
+            exp_metas, sharding_map = await asyncio.gather(
+                super().metadata(exp_infos), read_json_manifest(infos[0], SHARDINGS))
+            for i, exp_meta in zip(plane_idx, exp_metas, strict=True):
+                key = manifest_key(infos[i].name)
+                desc = manifest[key]
+                assert isinstance(desc, Mapping)
+                sharding = _parse_sharding_metadata(sharding_map[key]) if key in sharding_map else None
+                out[i] = dataclasses.replace(
+                    exp_meta, name=infos[i].name, dtype=dtype_from_name(str(desc["dtype"])),
+                    sharding=sharding)
+        return out
+
+    async def _deserialize_standard(self, infos, args=None):
         # Orbax's own read where every array is placed where this process holds part of it.
         if args is None or not infos or all(
                 not isinstance(arg, ocp.ArrayRestoreArgs) or (isinstance(arg.sharding, jax.sharding.Sharding)
                                                               and arg.sharding.addressable_devices)
                 for arg in args):
             return await super().deserialize(infos, args)
-        # Each array's placement as the restore states it, else as the step's sharding record does, so a row
-        # another stage holds is known before Orbax reads it; and the shape and dtype of one this process
-        # holds none of as the restore states them, else as the step's files do (a local tier's process wrote
-        # none of an array it held none of): Orbax's metadata of the step, read where either is unstated.
         stated = [_placement(arg) if _placed(arg) else None for arg in args]
         unread = [index for index, (arg, placed) in enumerate(zip(args, stated, strict=True))
                   if _placed(arg) and (placed is None or (
@@ -272,7 +367,6 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
         read = dict(zip(unread, await self.metadata([infos[index] for index in unread]) if unread else [],
                         strict=True))
         placed_args = list(args)
-        # Each array placed where this process holds none of it, with its placement.
         unheld: dict[int, tuple[ocp.ArrayRestoreArgs, jax.sharding.Sharding]] = {}
         for index, arg in enumerate(args):
             placed = stated[index]
@@ -294,4 +388,126 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
             shape = read[index].shape if arg.global_shape is None else arg.global_shape
             dtype = read[index].dtype if arg.dtype is None else arg.dtype
             restored[index] = jax.make_array_from_single_device_arrays(tuple(shape), placed, [], dtype=dtype)
+        return restored
+
+    async def deserialize(self, infos, args=None):
+        if not infos:
+            return []
+        manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
+        if not manifest:
+            return await self._deserialize_standard(infos, args)
+        std_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) not in manifest]
+        plane_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) in manifest]
+        restored: list = [None] * len(infos)
+        if std_idx:
+            std_args = None if args is None else [args[i] for i in std_idx]
+            for i, value in zip(std_idx, await self._deserialize_standard(
+                    [infos[i] for i in std_idx], std_args), strict=True):
+                restored[i] = value
+        if plane_idx:
+            sharding_map = await read_json_manifest(infos[0], SHARDINGS)
+
+            async def restore_one(index: int):
+                info = infos[index]
+                key = manifest_key(info.name)
+                desc = manifest[key]
+                assert isinstance(desc, Mapping)
+                global_shape = tuple(int(d) for d in desc["shape"])  # type: ignore[union-attr]
+                stored_dtype = dtype_from_name(str(desc["dtype"]))
+                arg = None if args is None else args[index]
+                want_dtype = getattr(arg, "dtype", None) if arg is not None else None
+                target_dtype = np.dtype(want_dtype) if want_dtype is not None else stored_dtype
+                if arg is not None and getattr(arg, "restore_type", None) is np.ndarray:
+                    [full] = await read_plane_slice(info, desc, None)
+                    return full.astype(target_dtype) if target_dtype != stored_dtype else full
+                target_format = (arg.sharding if isinstance(arg, ocp.ArrayRestoreArgs)
+                                 and isinstance(arg.sharding, Format) else None)
+                placed = (target_format.sharding if target_format is not None
+                          else _placement(arg) if _placed(arg) else None)
+                if placed is None and key in sharding_map:
+                    meta_sh = _parse_sharding_metadata(sharding_map[key])
+                    placed = None if meta_sh is None else meta_sh.to_jax_sharding()
+                if not isinstance(placed, jax.sharding.Sharding):
+                    [full] = await read_plane_slice(info, desc, None)
+                    if target_dtype != stored_dtype:
+                        full = full.astype(target_dtype)
+                    return jax.asarray(full)
+                if not placed.addressable_devices:
+                    return jax.make_array_from_single_device_arrays(
+                        global_shape, placed, [], dtype=target_dtype)
+                dev_map = placed.addressable_devices_indices_map(global_shape)
+                unique_map: dict[tuple, tuple[slice, ...]] = {}
+                for idx in dev_map.values():
+                    unique_map.setdefault(_unique(idx), idx)
+                keys = list(unique_map.keys())
+                pieces = await read_plane_slice(info, desc, list(unique_map.values()))
+                if target_dtype != stored_dtype:
+                    pieces = [piece.astype(target_dtype) for piece in pieces]
+                by_key = dict(zip(keys, pieces, strict=True))
+                shards = [jax.device_put(by_key[_unique(idx)], dev) for dev, idx in dev_map.items()]
+                arr = jax.make_array_from_single_device_arrays(
+                    global_shape, placed, shards, dtype=target_dtype)
+                return arr if target_format is None else jax.device_put(arr, target_format)
+
+            for i, value in zip(plane_idx, await asyncio.gather(*(restore_one(i) for i in plane_idx)),
+                                strict=True):
+                restored[i] = value
+        return restored
+
+
+class PlaneNumpyArrays(ocp.type_handlers.NumpyHandler):
+    """Orbax's `NumpyHandler` that also reads `PlaneCodec`-encoded arrays straight onto the host (`on_host`,
+    `restore(None)`) without placing them on a JAX device."""
+
+    async def metadata(self, infos):
+        if not infos:
+            return []
+        manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
+        if not manifest:
+            return await super().metadata(infos)
+        std_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) not in manifest]
+        plane_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) in manifest]
+        out: list = [None] * len(infos)
+        if std_idx:
+            for i, meta in zip(std_idx, await super().metadata([infos[i] for i in std_idx]), strict=True):
+                out[i] = meta
+        if plane_idx:
+            exp_metas = await super().metadata(
+                [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_idx])
+            for i, exp_meta in zip(plane_idx, exp_metas, strict=True):
+                desc = manifest[manifest_key(infos[i].name)]
+                assert isinstance(desc, Mapping)
+                out[i] = dataclasses.replace(exp_meta, name=infos[i].name,
+                                             dtype=dtype_from_name(str(desc["dtype"])))
+        return out
+
+    async def deserialize(self, infos, args=None):
+        if not infos:
+            return []
+        manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
+        if not manifest:
+            return await super().deserialize(infos, args)
+        std_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) not in manifest]
+        plane_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) in manifest]
+        restored: list = [None] * len(infos)
+        if std_idx:
+            std_args = None if args is None else [args[i] for i in std_idx]
+            for i, value in zip(std_idx, await super().deserialize(
+                    [infos[i] for i in std_idx], std_args), strict=True):
+                restored[i] = value
+        if plane_idx:
+            async def read_one(index: int) -> np.ndarray:
+                info = infos[index]
+                desc = manifest[manifest_key(info.name)]
+                assert isinstance(desc, Mapping)
+                stored_dtype = dtype_from_name(str(desc["dtype"]))
+                arg = None if args is None else args[index]
+                want_dtype = getattr(arg, "dtype", None) if arg is not None else None
+                target_dtype = np.dtype(want_dtype) if want_dtype is not None else stored_dtype
+                [full] = await read_plane_slice(info, desc, None)
+                return full.astype(target_dtype) if target_dtype != stored_dtype else full
+
+            for i, value in zip(plane_idx, await asyncio.gather(*(read_one(i) for i in plane_idx)),
+                                strict=True):
+                restored[i] = value
         return restored

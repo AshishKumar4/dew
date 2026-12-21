@@ -87,7 +87,7 @@ from dew._files import is_uri, write_atomically
 from dew._records import JSON, duration, json_value, record, share
 from dew.batch import PARAMETER_ROOTS, Variables, under_roots
 from dew.checkpoints import _host
-from dew.checkpoints._handlers import CODEC, ORDERED_DIRECTORIES, CompressionSpec, _handler
+from dew.checkpoints._handlers import CODEC, ORDERED_DIRECTORIES, CompressionSpec, PlaneCodec, _handler
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
 from dew.checkpoints._legacy import Migration, asked, asked_fields, migrated, migrated_fields, migration
@@ -125,20 +125,25 @@ from dew.checkpoints._published import (
 from dew.checkpoints._replicas import Grid, _covered, _from_replicas, _zeros
 from dew.checkpoints._room import Room, landed, need, written
 from dew.checkpoints._state_trees import (
+    DELTA_ENCODING,
     TreePath,
     _at,
     _averaged,
     _by_path,
     _clip_states_unpooled,
     _decode_delta,
+    _decode_host_deltas,
+    _decode_profile_averages_device,
+    _decode_profile_averages_host,
+    _delta_encoding,
     _ema_deltas,
     _fields_of,
-    _from_delta_planes,
     _held_apart,
     _item_metadata,
     _logical_averages,
     _named,
     _plane_templates,
+    _profile_deltas,
     _profile_record,
     _profiles_at,
     _snapshot_weights,
@@ -172,7 +177,7 @@ from dew.checkpoints.averaging import (
     averaged as averaged,
     averaged_pinned as averaged_pinned,
 )
-from dew.checkpoints.submesh import SubmeshArrays, save_args
+from dew.checkpoints.submesh import PlaneNumpyArrays, SubmeshArrays, save_args
 from dew.mesh import LogicalAxes
 from dew.nn import sharding
 from dew.nn.finite import refuse_non_finite
@@ -900,7 +905,7 @@ class Checkpoints:
     SIGUSR1 to process 0 or on Enter. `faults="raise"` ends the run at the first such failure.
     """
 
-    codec: ClassVar[CompressionSpec] = CODEC
+    codec: ClassVar[CompressionSpec | PlaneCodec] = CODEC
     """The codec its saves store each array in (`CODEC`); a step written under another reads as written."""
 
     def __init__(self, directory: str, *, keep: int | Keep = Keep.latest,
@@ -1263,8 +1268,11 @@ class Checkpoints:
             me = jax.process_index()
             multiprocessing = MultiprocessingOptions(primary_host=me, active_processes={me},
                                                      barrier_sync_key_prefix=f'local{me}')
+            pcodec = self.codec if isinstance(self.codec, PlaneCodec) else None
             registry = ocp.type_handlers.create_type_handler_registry(
-                (jax.Array, SubmeshArrays(primary_host=None, replica_id=None, use_replica_parallel=False)))
+                (jax.Array, SubmeshArrays(primary_host=None, replica_id=None,
+                                          use_replica_parallel=False, plane_codec=pcodec)),
+                (np.ndarray, PlaneNumpyArrays()))
             # orbax creates no directory for a manager over a subset of the pool.
             epath.Path(self.local_path).mkdir(parents=True, exist_ok=True)
             options = ocp.CheckpointManagerOptions(
@@ -1450,15 +1458,16 @@ class Checkpoints:
         landed(self)
         self._project()
         if isinstance(state, Mapping):
-            profiles, state_tree, frozen, deltas = None, snapshot.tree, {}, {}
+            profiles, state_tree, frozen, deltas, profile_deltas = None, snapshot.tree, {}, {}, {}
             payloads = {ONE_ITEM: state_tree}
         else:
             self._identify_run()
             # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
             self._hold(artifact, tokenizer)
             profiles = None if weights_only else _profiles_at(snapshot.tree)
-            held, frozen = self._frozen(snapshot.tree, _laid.held_apart)
-            state_tree, deltas = _with_ema_deltas(held) if any(frozen.values()) else snapshot.encoded
+            held, frozen = self._frozen(snapshot.tree, _laid.held_apart, frozen_ema=_laid.frozen_ema)
+            state_tree, deltas, profile_deltas = (
+                _with_ema_deltas(held) if any(frozen.values()) else snapshot.encoded)
             payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
         profile_metadata = None if profiles is None else {**_profile_record(profiles[1]),
                                                           'at': _named(profiles[0])}
@@ -1469,7 +1478,9 @@ class Checkpoints:
         rankings = () if ranking is None else (ranking,) if isinstance(ranking, Ranking) else ranking
         rules = self._ranked(rankings, scores)
         identity = _save or generation()
-        custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity),
+        enc = DELTA_ENCODING if (deltas or profile_deltas) else None
+        custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
+                                profile_deltas=profile_deltas, delta_encoding=enc),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
                   "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping)}
@@ -1610,21 +1621,14 @@ class Checkpoints:
         if failures:
             raise failures[0]
 
-    def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False
+    def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False, *,
+                frozen_ema: bool = False
                 ) -> tuple[Mapping[str, object], dict[str, dict[str, str]]]:
-        """Return `state_tree` with the collections but `params` of each of its variables trees
-        (`_variable_trees`: the variables and the EMA, the run's and each DiLoCo group's, stacked) held
-        in the store (`FROZEN_STORE`), and each one's digest under its tree's name, which the step records.
-
-        An EMA collection no average moves has its weights' content, so it is
-        the same entry. A collection the store lacks is written now, before
-        the step, by every process, as process 0 finds the store. A stored
-        collection that no kept step, this step nor the one still in flight
-        records is deleted first, by process 0.
-        """
+        """Deduplicate frozen collections (and `ema['params']` when `frozen_ema`) into `FROZEN_STORE`."""
         trees = _variable_trees(state_tree)
         held = {_named(path): {str(name): value for name, value in collections.items()
-                               if name != 'params' and jax.tree.leaves(value)}
+                               if (name != 'params' or (frozen_ema and path[-1] == 'ema'))
+                               and jax.tree.leaves(value)}
                 for path, collections in trees.items()}
         digests = {tree: {name: _digest(value) for name, value in values.items()}
                    for tree, values in held.items()}
@@ -1655,8 +1659,11 @@ class Checkpoints:
         kept_tree: Mapping[str, object] = state_tree
         for path, collections in trees.items():
             values = held[_named(path)]
-            kept_tree = _with(kept_tree, path, {name: value for name, value in collections.items()
-                                                if name not in values})
+            remaining = {name: value for name, value in collections.items() if name not in values}
+            if not remaining and len(path) == 1:
+                kept_tree = {name: value for name, value in kept_tree.items() if name != path[0]}
+            else:
+                kept_tree = _with(kept_tree, path, remaining)
         return kept_tree, digests
 
     def _store(self, path: epath.Path, value: Variables, held_apart: bool) -> None:
@@ -1773,7 +1780,7 @@ class Checkpoints:
             held = facts.trees[PROFILES]
             restored = self._restored(step, None, {PROFILES: jax.tree.map(lambda _: host, held)}, local=False,
                                       partial=False, by_payload=True)
-            return tuple(restored[PROFILES]['averages'])
+            return _decode_profile_averages_host(restored[PROFILES]['averages'], facts.custom_metadata)
         raise ValueError(f"the checkpoint at step {step} holds its post-hoc EMA profiles in its optimizer's "
                          "state, one item, as an earlier Dew wrote it: read them with the Dew that wrote it")
 
@@ -1850,7 +1857,7 @@ class Checkpoints:
         snapshot = self._stage_item(step, state, saved, share, rollout, _laid)
         written = placement(snapshot.tree)
         grids = Grid.each({name: leaf for name, leaf in snapshot.tree.items() if name != 'position'})
-        coded, deltas = snapshot.encoded
+        coded, deltas, profile_deltas = snapshot.encoded
         state_tree = dict(coded)
         if saved is not None:
             state_tree['position'] = jax.tree.map(
@@ -1861,13 +1868,15 @@ class Checkpoints:
             local.delete(stale)
         self._local_written = (step, identity)
         self._metadata = None
+        enc = DELTA_ENCODING if (deltas or profile_deltas) else None
         with region("checkpoint.submit_local"):
             local.save(
                 step,
                 args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, _laid.held_apart)),
                 force=True,
                 custom_metadata={
-                    **step_record(state_tree, deltas, _laid, control, artifact, identity),
+                    **step_record(state_tree, deltas, _laid, control, artifact, identity,
+                                  profile_deltas=profile_deltas, delta_encoding=enc),
                     "processes": jax.process_count(),
                     "placement": written,
                     "grids": None if grids is None else [to_record(grid, Grid) for grid in grids],
@@ -2075,12 +2084,16 @@ class Checkpoints:
         step = self.pinned(step)
         snapshot = self._step_metadata(step, local=step == self._local_latest())
         _refuse_profiles_alone(step, snapshot)
-        stored = _logical_averages(stored_shapes(_item_metadata(snapshot)), _ema_deltas(snapshot))
+        p_path, p_deltas = _profile_deltas(snapshot)
+        stored = _logical_averages(stored_shapes(_item_metadata(snapshot)), _ema_deltas(snapshot),
+                                   p_path, p_deltas)
         frozen = epath.Path(self.directory) / FROZEN_STORE
-        with ocp.PyTreeCheckpointer() as checkpointer:
+        with ocp.Checkpointer(_handler()) as checkpointer:
             for tree, names in ((snapshot.custom_metadata or {}).get('frozen') or {}).items():
                 path = tuple(tree.split('/'))
                 collections = _at(stored, path)
+                if collections is None and names:
+                    collections = {}
                 if isinstance(collections, Mapping):
                     stored = _with(stored, path, {**collections, **{
                         name: stored_shapes(_item_metadata(checkpointer.metadata(frozen / digest)))
@@ -2216,7 +2229,9 @@ class Checkpoints:
             # Each leaf an earlier Dew wrote otherwise asked, read and decoded as the step holds it (an
             # average's planes as the weights they differ from: rows 17119, 17181, 17315), handed back.
             state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
-            legacy = migration(state_tree, _logical_averages(metadata, deltas))
+            p_path, p_deltas = _profile_deltas(snapshot)
+            encoding = _delta_encoding(snapshot)
+            legacy = migration(state_tree, _logical_averages(metadata, deltas, p_path, p_deltas))
             # A pool's local step read where it was written, which its placement check holds it to.
             state_tree = asked_fields(state_tree, legacy,
                                       metadata if from_local and jax.process_count() > 1 else None)
@@ -2225,7 +2240,7 @@ class Checkpoints:
             placement = (snapshot.custom_metadata or {}).get("placement", {})
             if from_local:
                 self._check_placement(step, state_tree, snapshot, recovery)
-            state_tree, targets = _plane_templates(state_tree, deltas)
+            state_tree, targets, p_targets = _plane_templates(state_tree, deltas, p_path, p_deltas)
             _refuse_reshaped(state_tree, metadata, where)
             positioned = 'position' in stored and not mapping and share is not None
             if recovery is not None and recovery.lost:
@@ -2270,7 +2285,9 @@ class Checkpoints:
                 restored = self._recovered(dict(restored), placement, recovery, positioned)
             for path, wanted in targets.items():
                 restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
-                                                                deltas[path], local=from_local))
+                                                                deltas[path], local=from_local,
+                                                                encoding=encoding))
+            restored = _decode_profile_averages_device(restored, p_path, p_targets, encoding)
         # Each compacted leaf where the run's template places it, derived on the rows it holds (row 17320).
         restored = migrated_fields(self._with_frozen(dict(restored), frozen, held), legacy,
                                    _fields_of(placed, restored))
@@ -2284,32 +2301,16 @@ class Checkpoints:
         return restored, saved
 
     def _host_restored(self, step: int, snapshot, metadata, *, local: bool, asked=None) -> dict:
-        """Every leaf `step` holds as a host array (`restore` with no template), or those `asked` names (its
-        files' leaves' shapes, an average's byte planes as planes), each EMA read stored as its planes'
-        differences from the weights read back into the average it holds (`_from_delta_planes`)."""
+        """Restore every leaf (or `asked`) as host arrays, decoding EMA and chained profile deltas."""
         untyped = _host_read(from_local=local)
         read = jax.tree.map(lambda _: untyped, dict(metadata) if asked is None else asked)
         restored = self._restored(step, asked, read, local=local, partial=asked is not None)
         restored = dict(jax.tree.map(np.asarray, restored) if local else restored)
-        for path, deltas in _ema_deltas(snapshot).items():
-            if _at(restored, path) is None:
-                continue
-            weights = _by_path(_at(restored, _averaged(path)))
-            restored = _with(restored, path, jax.tree_util.tree_map_with_path(
-                lambda keys, leaf, deltas=deltas, weights=weights: _from_delta_planes(leaf, weights[keys])
-                if keys in deltas else leaf, _at(restored, path)))
-        return restored
+        return _decode_host_deltas(restored, snapshot)
 
     def _averages(self, step: int, metadata, restored, path: TreePath, targets: dict, deltas: dict, *,
-                  local: bool) -> Variables:
-        """Return the restored average at `path` with each plane stack of `targets` turned
-        back into the leaf it holds, typed and placed as the template has it.
-
-        Undoing a difference takes the weight it was taken from, in its
-        stored dtype. The weights the restore has just read serve where the
-        template asked for them in that dtype, off pinned host memory; the
-        rest are read here, placed as the leaves they undo.
-        """
+                  local: bool, encoding: str = "xor") -> Variables:
+        """Decode byte-plane deltas at `path` against their stored weights onto each target placement."""
         lives, unread = {}, {}
         weights_path = _averaged(path)
         held = _by_path(_at(restored, weights_path))
@@ -2344,7 +2345,7 @@ class Checkpoints:
             if keys not in targets:
                 return planes
             target = targets[keys]
-            value = _decode_delta(planes, lives[keys], np.dtype(target.dtype))
+            value = _decode_delta(planes, lives[keys], np.dtype(target.dtype), encoding)
             sharding = getattr(target, "sharding", None)
             return value if sharding is None else jax.device_put(value, sharding)
         return jax.tree_util.tree_map_with_path(average, _at(restored, path))
