@@ -67,6 +67,7 @@ from dew.training.memory import (
     LiveSet,
     MemoryMiss,
     admitted_or_missed,
+    at_effort,
     ceiling_headroom,
     code_bytes,
     compile_limit,
@@ -76,6 +77,7 @@ from dew.training.memory import (
     limit_exited,
     local_devices,
     offloads,
+    pipelines,
     placeable,
     placed_beside,
     pool_record,
@@ -369,7 +371,8 @@ class Probe:
     def named(self) -> str:
         tile = ("" if self.rung["head_tile"] is None else ", the head tiled" if self.rung["head_fused"]
                 else ", the head tiled, its gradient in the backward")
-        defaults = ", XLA's default options" if self.rung["xla_defaults"] else ""
+        defaults = (", XLA's default options" if self.rung["xla_defaults"]
+                    else ", XLA's default effort" if not self.rung.get("pipelined") else "")
         return f"{self.split} x {self.rows} rows at remat {self.rung['remat']!r}{tile}{defaults}"
 
 
@@ -442,7 +445,9 @@ class Rung:
     each layer's gathered compute weights for its backward (`gathered`, `StepSettings.gathered`), a place the
     offline frontier alone asks (`FitSearch.above`); and whether its looped decoder reads its block gathered
     once (`loop_gathered`, `StepSettings.loop_gathered`), a place the search asks beside the one its ladder
-    names (`FitSearch.gathered_beside`, `FitSearch.jumped`)."""
+    names (`FitSearch.gathered_beside`, `FitSearch.jumped`); and whether its own options compile at XLA's
+    effort (`pipelined`, `memory.EFFORT`), which a step over several GPUs reads first and without it next, at
+    each place before XLA's defaults (`FitSearch.own_defaults`)."""
     modules: tuple[nn.Module, ...]
     tile: tuple[int, int] | None
     fused: bool
@@ -451,15 +456,23 @@ class Rung:
     ns_group: int | None = None
     gathered: bool = False
     loop_gathered: bool = False
+    pipelined: bool = True
 
     @staticmethod
     def of(objective, xla_defaults: bool, narrow: bool, ns_group: int | None = None,
-           gathered: bool = False, loop_gathered: bool = False) -> Rung:
+           gathered: bool = False, loop_gathered: bool = False, pipelined: bool = True) -> Rung:
         """Where `objective` stands, under XLA's defaults or not, reading narrow copies or not, joining its
-        Newton-Schulz stacks `ns_group` at a time (all where None), keeping its gathered weights or not, and
-        reading its looped block gathered or not."""
+        Newton-Schulz stacks `ns_group` at a time (all where None), keeping its gathered weights or not,
+        reading its looped block gathered or not, and its options at XLA's effort or not."""
         return Rung(tuple(entry.module for entry in objective.program_key()), head_tile_of(objective),
-                    head_fused_of(objective), xla_defaults, narrow, ns_group, gathered, loop_gathered)
+                    head_fused_of(objective), xla_defaults, narrow, ns_group, gathered, loop_gathered,
+                    pipelined)
+
+    @property
+    def options(self) -> tuple[bool, bool]:
+        """The XLA options it compiles under: XLA's defaults or the step's own, and those at XLA's effort or
+        not (`xla_defaults`, `pipelined`)."""
+        return self.xla_defaults, self.pipelined
 
     def put(self, objective) -> None:
         """`objective` at this rung: its modules and its head's tile and fusion. The options and copies are
@@ -477,19 +490,20 @@ class Ladder[LossT, EffectsT]:
     ns_group: int | None
     gathered: bool
     loop_gathered: bool
+    pipelined: bool
 
     def current(self) -> dict[str, JSON]:
         return rung_record(self.objective, self.xla_defaults, narrow=self.narrow, ns_group=self.ns_group,
-                           gathered=self.gathered, loop_gathered=self.loop_gathered)
+                           gathered=self.gathered, loop_gathered=self.loop_gathered, pipelined=self.pipelined)
 
     def rung_now(self) -> Rung:
         return Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group, self.gathered,
-                       self.loop_gathered)
+                       self.loop_gathered, self.pipelined)
 
     def at(self, rung: Rung) -> None:
         rung.put(self.objective)
         self.xla_defaults, self.narrow, self.ns_group = rung.xla_defaults, rung.narrow, rung.ns_group
-        self.gathered, self.loop_gathered = rung.gathered, rung.loop_gathered
+        self.gathered, self.loop_gathered, self.pipelined = rung.gathered, rung.loop_gathered, rung.pipelined
 
 
 def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float | None:
@@ -528,7 +542,7 @@ def kept_at(rung: Rung, start: Rung) -> tuple[Callable[[Held], bool], Callable[[
     other options or another stacks' group."""
     said = None if rung.modules == start.modules else keeping.stated(rung.modules)
     tiles = start.tile is None and rung.tile is not None
-    if ((said is None and rung.modules != start.modules) or rung.xla_defaults != start.xla_defaults
+    if ((said is None and rung.modules != start.modules) or rung.options != start.options
             or rung.ns_group != start.ns_group or (rung.narrow and not start.narrow)
             or (not tiles and (rung.tile, rung.fused) != (start.tile, start.fused))):
         return None
@@ -611,7 +625,7 @@ def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Run
     resets: tuple[Callable[[Rung], Rung], ...] = (
         lambda at: dataclasses.replace(at, narrow=start.narrow),
         lambda at: dataclasses.replace(at, tile=start.tile, fused=start.fused),
-        lambda at: dataclasses.replace(at, xla_defaults=start.xla_defaults))
+        lambda at: dataclasses.replace(at, xla_defaults=start.xla_defaults, pipelined=start.pipelined))
     for undone in resets:
         made = _changed(rung, undone)
         if not made:
@@ -623,7 +637,7 @@ def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Run
         if found is None:
             # Different scheduling may help, but until a pair measures that saving prefer
             # alternatives that actually shrink the graph over a change of XLA defaults.
-            if rung.xla_defaults != undone(rung).xla_defaults:
+            if rung.options != undone(rung).options:
                 continue
             return None
         predicted -= max(found, 0)
@@ -633,8 +647,8 @@ def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Run
 def _changed(rung: Rung, undone: Callable[[Rung], Rung]) -> tuple[tuple[str, JSON], ...]:
     """The fields `undone` resets on `rung`, as `rung` holds them: the change `rung` makes of that kind."""
     back = undone(rung)
-    return tuple((name, getattr(rung, name)) for name in ("tile", "fused", "narrow", "xla_defaults")
-                 if getattr(rung, name) != getattr(back, name))
+    names = ("tile", "fused", "narrow", "xla_defaults", "pipelined")
+    return tuple((name, getattr(rung, name)) for name in names if getattr(rung, name) != getattr(back, name))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1471,17 +1485,35 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                       "--target.capacity-gib plans it on its GPUs offline, at each remat "
                       "policy asked, to tell what else fits", remat)
 
-    def own_defaults(self) -> tuple[bool, ...]:
-        """Whether each place of the ladder is asked under the step's options alone, or under XLA's defaults
-        too where those are another program (`compiled_options`): the step's own options as its program reads
-        them, the compile's stop past the limit no option of the program's (`limited`), are XLA's defaults or
-        not."""
-        return (False, True) if unlimited(self.chosen) != self.required else (False,)
+    def own_defaults(self) -> tuple[tuple[bool, bool], ...]:
+        """The XLA options each place of the ladder is asked under, in order (`Rung.options`, which `ladder`
+        reads against its start's): the step's own at XLA's effort, then at XLA's default effort, which holds
+        less, then XLA's defaults where those are another program (`compiled_options`): the step's own options
+        as its program reads them, the compile's stop past the limit no option of the program's (`limited`),
+        are XLA's defaults or not."""
+        own = ((False, True), (False, False))
+        return (*own, (True, False)) if unlimited(self.chosen) != self.required else own
+
+    def tiers(self, start: Rung, defaults: Sequence[tuple[bool, bool]]) -> list[tuple[bool, bool]]:
+        """`defaults` (`own_defaults`) as `start`'s ladder asks them: the effort a step over these devices
+        compiles at none of (`memory.pipelines`) read as `start` reads it, one program; and a start compiled
+        at XLA's default effort, as a run resumed from a record before efforts, climbing at it."""
+        pipelining = pipelines(self.mesh.devices.size)
+        tiers: list[tuple[bool, bool]] = []
+        for on, effort in defaults:
+            if not on and not pipelining:
+                effort = start.pipelined
+            elif not on and effort and not start.pipelined:
+                continue
+            if (on, effort) not in tiers:
+                tiers.append((on, effort))
+        return tiers
 
     def ladder(self, start: Rung, narrow: bool, ns_group: int | None, *, remat_set: bool,
-               defaults: tuple[bool, ...]) -> list[list[Rung]]:
+               defaults: Sequence[tuple[bool, bool]]) -> list[list[Rung]]:
         """Group unasked head and XLA alternatives by increasing remat, restoring the objective
         afterwards. A user-pinned policy allows only the head changes within that policy."""
+        tiers = self.tiers(start, defaults)
         self.at(start)
         places = [Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)]
         while recompute_more(self.objective, self.base) and not self.past_selective():
@@ -1493,10 +1525,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         for place in places:
             if not ladder or ladder[-1][0].modules != place.modules:
                 ladder.append([])
-            ladder[-1].extend(dataclasses.replace(place, xla_defaults=on) for on in defaults)
+            ladder[-1].extend(dataclasses.replace(place, xla_defaults=on, pipelined=effort)
+                              for on, effort in tiers)
         self.at(start)
-        own = (start.modules, start.tile, start.fused, start.xla_defaults)
-        ladder = [[rung for rung in rungs if (rung.modules, rung.tile, rung.fused, rung.xla_defaults) != own]
+        own = (start.modules, start.tile, start.fused, start.options)
+        ladder = [[rung for rung in rungs if (rung.modules, rung.tile, rung.fused, rung.options) != own]
                   for rungs in ladder]
         return [rungs for rungs in ladder if rungs]
 
@@ -1652,7 +1685,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             # measured peak over budget, try the unmeasured heads before the copy-only variant.
             dropped = dataclasses.replace(start, narrow=False)
             if dropped not in self.asked and any(self.gather(self.copies_short(named[0]))):
-                for rung in (place for place in alternatives((False,)) if place not in self.asked):
+                owned = alternatives(self.own_defaults()[:2])
+                for rung in (place for place in owned if place not in self.asked):
                     split = ask(rung, "trying a smaller head before dropping copies: %s") or parted(rung)
                     if split is not None:
                         return split
@@ -1797,13 +1831,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         recomputation, without copies where the step reads them, its Newton-Schulz stacks parted one at a
         time where the optimizer joins any (`Parting`): at a split, recomputing more, dropping copies, parting
         stacks and tiling the head each keep less."""
-        least: dict[tuple[tuple[int, int] | None, bool, bool], Rung] = {}
+        least: dict[tuple[tuple[int, int] | None, bool, tuple[bool, bool]], Rung] = {}
         # The start first: the ladder leaves out its own head at its own recomputation.
         for rung in (start, *(rung for rungs in ladder for rung in rungs)):
-            least[rung.tile, rung.fused, rung.xla_defaults] = rung
+            least[rung.tile, rung.fused, rung.options] = rung
         # A tiled head holds a tile of the logits where the whole head holds them all: no floor where a tile
         # of its options is one.
-        tiled = {xla_defaults for tile, _, xla_defaults in least if tile is not None}
+        tiled = {options for tile, _, options in least if tile is not None}
         least = {key: rung for key, rung in least.items() if key[0] is not None or key[2] not in tiled}
         parts = self.parting is not None and bool(self.parting.estimate)
         floors: list[Rung] = []
@@ -2216,7 +2250,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # Every process reads the same places: the count gathered, as the search gathers it.
         groups = (None, 1) if origin.ns_group is None and self.stacks_count() else (plan.ns_group,)
         start = dataclasses.replace(origin, ns_group=groups[0])
-        ladder = self.ladder(start, start.narrow, start.ns_group, remat_set=explicit, defaults=(False, True))
+        ladder = self.ladder(start, start.narrow, start.ns_group, remat_set=explicit,
+                             defaults=((False, True), (False, False), (True, False)))
         places = self.placed(start, [rung for places in ladder for rung in places])
         order = [*(dataclasses.replace(start, ns_group=group) for group in groups[1:]),
                  *(dataclasses.replace(place, ns_group=group) for place in places for group in groups)]
@@ -2370,7 +2405,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             numbered: dict[tuple[int, int], int] = {}
             for pair in common:
                 place = places[pair[0]]
-                stated = (place.modules, place.xla_defaults, place.ns_group, pair[1])
+                stated = (place.modules, place.options, place.ns_group, pair[1])
                 if stated not in classes:
                     classes.append(stated)
                 numbered[pair] = classes.index(stated)

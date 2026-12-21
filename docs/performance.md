@@ -2008,8 +2008,8 @@ combined to 128 MiB, MaxText's GPU value, lose on the 8B:
 
 Three runs of the 9B's FSDP 2 arm at 99397ff40 spread 0.8%.
 
-On 2026-12-21, XLA's effort O1 was measured in place of naming the
-scheduler alone, and it was not adopted. Toolbox's pipelined-collective
+On 2026-12-21, XLA's effort O1 joined the options as a place of the plan
+(`memory.EFFORT`, `Rung.pipelined`). Toolbox's pipelined-collective
 flags above are ignored because XLA gates those passes on the compile's
 effort (`IsPassEnabledAtOptimizationEffort`). At O1 the compile turns on
 the latency-hiding scheduler, the collective pipeliner for all-gathers and
@@ -2028,10 +2028,11 @@ MB). Its all-gathers stayed synchronous under both option sets. On two
 compile-only H100s, a looped block read sharded peaked 4 to 5% higher at O1
 (5.42 to 5.68 GB for a 2-layer block, 6.13 to 6.38 GB for a 4-layer one).
 The same block read gathered was unchanged. That cost is past the headroom
-of a run planned within 4% of its devices, and a step that misses under
-the options falls back to XLA's defaults (`Rung.xla_defaults`), without
-the scheduler. O1 waits for the planner to try a place at it before it
-tries the options without it.
+of a run planned within 4% of its devices. So the plan reads each place
+at O1 first, then under the options at XLA's default effort, and only
+then under XLA's defaults (`FitSearch.own_defaults`), which drop the
+scheduler. A run that states its own effort (`jax_optimization_level`)
+keeps it.
 
 ### fsdp splits a parameter's leading dimension, 2026-10-12
 

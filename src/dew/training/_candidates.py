@@ -64,7 +64,7 @@ from dew.training.ahead import stepping_whole, whole_steps
 from dew.training.candidate import Candidate
 from dew.training.diloco import group_of
 from dew.training.distributed import microbatch, microbatch_shapes
-from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
+from dew.training.memory import at_effort, layer_gathers, resident_on, step_options, unlimited
 from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
 from dew.training.narrow import (
     HandedCopies,
@@ -974,7 +974,7 @@ def commit_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
 
 def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective: Objective[LossT, EffectsT],
                                  state: TrainState, batch: Batch, generation: str | GpuTarget, narrow: bool,
-                                 xla_defaults: bool = False
+                                 xla_defaults: bool = False, pipelined: bool = True
                                  ) -> tuple[list[tuple[str, jax.stages.Lowered]],
                                             jax.stages.CompilerOptions | None]:
     """The step (and optional split `prepare` companion; row 18949) `compile` builds first, traced as on a
@@ -984,8 +984,9 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
     that rung keeps them (`narrow`), and the plan's first split: a run that does not fit splits its batch
     or recomputes more, no other kernel. A step whose state the host holds lowers its programs apart
     (`StepCompiler._lowered_host`). Beside it, the XLA options its plan compiles it under, a compile's limit
-    aside (`unlimited`): the step's own (`step_options`), or at a rung of XLA's defaults (`xla_defaults`)
-    those its modules need alone (`compiler_options`), as `FitSearch.compiled_options` chooses them; a
+    aside (`unlimited`): the step's own (`step_options`), at XLA's effort where its rung is `pipelined`
+    (`at_effort`), or at a rung of XLA's defaults (`xla_defaults`) those its modules need alone
+    (`compiler_options`), as `FitSearch.compiled_options` chooses them; a
     step's fingerprint is its program under them (`dew.training.ahead._fingerprint`)."""
     settings = stepping.settings
     mesh = gpu_mesh(settings.device_mesh, generation)
@@ -999,8 +1000,8 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
         # the candidate's canonical per-leaf narrow copy dtypes (`candidate.copies`, row 18762).
         variables = candidate.prepared.variables
         gathered = layer_gathers(objective, variables, mesh.size, copies=candidate.copies)
-        options = (compiler_options() or None if xla_defaults
-                   else step_options(objective, candidate.micro, variables, mesh, gathered))
+        options = (compiler_options() or None if xla_defaults else
+                   at_effort(step_options(objective, candidate.micro, variables, mesh, gathered), pipelined))
         programs = [("step", candidate.lowered)]
         if candidate.prepare is not None:
             programs.append(("prepare", candidate.prepare()))

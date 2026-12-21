@@ -877,7 +877,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         self.ahead = ahead
         self.stated_links = dict(links or {})
         self._bandwidths: dict[tuple[Mesh, str], float | None] = {}
-        self.narrow, self.xla_defaults = True, False
+        self.narrow, self.xla_defaults, self.pipelined = True, False, True
         self.ns_group = None
         self.gathered = self.loop_gathered = False
         self._resumed_rung: JSON = None
@@ -1008,6 +1008,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         self.xla_defaults = self.xla_defaults or boolean(
             fields.get("xla_defaults", False), "rung xla_defaults")
         self.narrow = self.narrow and boolean(fields.get("narrow", True), "rung narrow")
+        # A record before efforts compiled at XLA's default effort (`Rung.pipelined`).
+        self.pipelined = self.pipelined and boolean(fields.get("pipelined", False), "rung pipelined")
         if (group := fields.get("ns_group")) is not None:
             self.ns_group = integer(group, "rung ns_group")
         # The plan chooses the gathered views independently of the remat ladder.
@@ -1102,7 +1104,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 settings, loop_gathered=self.stated_gathering(stepping, state.variables)))
             (programs, options), routes = routed(
                 lambda: lowered_for(stepping, self.objective, state, batch, target, self.narrow,
-                                    self.xla_defaults))
+                                    self.xla_defaults, self.pipelined))
             raise Lowered(target, programs, routes, options=options)
         # A state pools its window's microbatches where it holds one part filled: the window, laid out for
         # its split, binds it. Read on the host: a reduction on the devices compiles a program of the
@@ -1666,7 +1668,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a
         # checkpoint or a saved plan climbed to.
-        origin = Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group)
+        origin = Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group,
+                         pipelined=self.pipelined)
         stated = self.remat_stated
         recorded = self._replayable(recorded, str(source), staged=bool(stepping.staging.sites))
         self.climb_to(recorded)
@@ -1700,6 +1703,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
+            pipelined=self.pipelined,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
             frontier=frontier, gather_rate=self.gather_rate)
         if search.provisional:

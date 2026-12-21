@@ -53,7 +53,7 @@ from dew.nn.backbones.decoder_stack import DecoderBank
 from dew.nn.backbones.layer_names import layer_index
 from dew.nn.inspection import unscaled, unscaling
 from dew.nn.kernels.options import Option, abstract_signature, owned_program, program
-from dew.training.memory import compiled_if_it_fits, step_options
+from dew.training.memory import at_effort, compiled_if_it_fits, step_options
 from dew.training.transaction import Realization, discovered_probes, placed_as_rows, refuse_unread_probes
 
 if TYPE_CHECKING:
@@ -408,8 +408,10 @@ class HostExecution:
         step's forward and pullback take too, so the two differ by the host boundary alone: the
         tokens each accelerator device steps of `batch`, whether the step trains next to frozen
         weights, and the accelerator's devices: the resident step's own (`memory.step_options`) on the
-        accelerator's mesh."""
-        return dict(step_options(self.objective, batch, variables, self.accelerator, self.gathered) or {})
+        accelerator's mesh, at XLA's default effort (`memory.at_effort`), since a host step's plan holds no
+        place to read it again without XLA's effort, which holds more."""
+        own = step_options(self.objective, batch, variables, self.accelerator, self.gathered)
+        return dict(at_effort(own, False) or {})
 
     def snapshot(self, variables, *, moved=None):
         """The declared stacks as banks, everything else as it is stored, each moved by `moved` (this

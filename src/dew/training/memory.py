@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
+from jax._src import config as jax_config
 from jax.sharding import AbstractMesh, Mesh, NamedSharding
 
 from dew import communicators
@@ -66,7 +67,24 @@ one at a time (`step_compiler_options`): at two, a ragged all-to-all inside a wh
 overlapped an outer one still in flight, with no edge between them, on the one barrier counter their
 communicator holds, which neither orders."""
 
+EFFORT = 'optimization_level'
+"""The effort XLA compiles a step over several GPUs at where its plan's place reads it so
+(`dew.training.planning.Rung.pipelined`; `COLLECTIVES`: O1). XLA turns on several collective optimizations
+together by its own rule (`IsPassEnabledAtOptimizationEffort`, xla/backends/gpu/hlo/utils/flag_utils.h): the
+collective pipeliner for all-gathers and all-reduces, beside the reduce-scatters it pipelines at any effort (a
+loop's next trip's gather issued in this one, its last trip's reduction carried into the next); host-offload
+pipelining (a trip's residual moved to the host while the next computes); and the unrolling of every loop that
+holds a collective twice (`DoubleBufferLoopUnrolling`'s auto rule), so its scheduler overlaps one trip's
+collectives with the other's compute. The pipeliner reaches only the outermost loops, while a looped decoder
+nests each pass's layer scan inside its passes' loop. Unrolled twice, that scan reduces one layer's gradient
+while the next layer computes. Compiled for eight sm103 devices, a looped decoder's synchronous
+reduce-scatters fell from 20 of 30 launches to 8 of 26 at O1, while a looped block read sharded peaked 4 to
+5% higher (docs/performance.md, "Collectives over several GPUs"). So the plan reads each place at O1 first and
+without it next, before XLA's defaults (`FitSearch.own_defaults`). A run that states its own effort
+(`jax_optimization_level`) keeps it."""
+
 COLLECTIVES = {
+    EFFORT: 'O1',
     'xla_gpu_enable_latency_hiding_scheduler': True,
     OVERLAP_LIMIT: 2,
     'xla_gpu_all_reduce_combine_threshold_bytes': 1 << 30,
@@ -79,7 +97,8 @@ COLLECTIVES = {
     'xla_while_loop_all_reduce_dus_code_motion_max_size_bytes': 1 << 30,
 }
 """NVIDIA JAX-Toolbox's collective options for a GPU step over several devices: the scheduler overlaps
-each collective with compute, and the collectives combine into few large ones. Measured in
+each collective with compute, loops pipeline theirs where the plan's place compiles at XLA's effort
+(`EFFORT`), and the collectives combine into few large ones. Measured in
 docs/performance.md, "Collectives over several GPUs". A step that gathers its layers' parameters combines
 its all-gathers up to one layer's instead (`gathered_layer_bytes`).
 
@@ -176,6 +195,31 @@ def collects(devices: int) -> bool:
     return backend() == 'gpu' and devices > 1
 
 
+def pipelines(devices: int) -> bool:
+    """Whether a step over `devices` compiles at XLA's effort (`EFFORT`) where its plan's place reads it so
+    (`Rung.pipelined`): one taking the collective options (`collects`) whose run states no effort of its
+    own."""
+    return collects(devices) and _stated(EFFORT) is None
+
+
+def at_effort(options: jax.stages.CompilerOptions | None, pipelined: bool
+              ) -> jax.stages.CompilerOptions | None:
+    """`options`, a step's own (`step_compiler_options`), as a place of its plan compiles them: at XLA's
+    effort (`EFFORT`) where the place is `pipelined`, else at XLA's default effort, which holds less."""
+    if pipelined or options is None or EFFORT not in options:
+        return options
+    return {name: value for name, value in options.items() if name != EFFORT} or None
+
+
+def _stated(name: str) -> object | None:
+    """What the run itself states for the collective option `name` (`COLLECTIVES`): JAX's compile effort
+    where it sets one (`jax_optimization_level` past its default), else XLA_FLAGS' (`xla_flag`)."""
+    if name == EFFORT:
+        level = str(jax_config.optimization_level.value)
+        return None if level == 'UNKNOWN' else level
+    return xla_flag(name)
+
+
 def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, *,
                           gathered: int | None = None, experts: bool = False
                           ) -> jax.stages.CompilerOptions | None:
@@ -223,7 +267,7 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
     generation = device_generation()
     options: dict[str, Option] = {}
     if collects(devices):
-        options.update({name: value for name, value in COLLECTIVES.items() if xla_flag(name) is None})
+        options.update({name: value for name, value in COLLECTIVES.items() if _stated(name) is None})
         if experts and xla_flag(OVERLAP_LIMIT) is None:
             options[OVERLAP_LIMIT] = 1
         if gathered and xla_flag(GATHER_THRESHOLD) is None:
@@ -374,7 +418,7 @@ def remat_stated[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool
 
 def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], xla_defaults: bool, *,
                                  narrow: bool, ns_group: int | None = None, gathered: bool = False,
-                                 loop_gathered: bool = False) -> dict[str, JSON]:
+                                 loop_gathered: bool = False, pipelined: bool = True) -> dict[str, JSON]:
     """The rung of the fit ladder a step compiles at, as a checkpoint records it: the objective's head tile
     and whether that head is fused, its trained modules' remat (`recompute_record`), whether the step keeps
     XLA's default options, beside each head (`dew.training.planning.FitSearch.ladder`), whether it reads the
@@ -383,13 +427,15 @@ def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], xla_defa
     and, where it does, that it keeps each layer's gathered compute weights from its forward for its backward
     (`gathered`, `dew.nn.residuals.keeping_gathered`; absent where it does not, as every record before it),
     and, where it does, that its looped decoder reads its block gathered once (`loop_gathered`,
-    `dew.nn.backbones.loop_gathering.planned_gathering`; absent where it does not). Each decides the program a
-    step runs."""
+    `dew.nn.backbones.loop_gathering.planned_gathering`; absent where it does not), and, where it does, that
+    its own options compile at XLA's effort (`pipelined`, `EFFORT`; absent where they do not, as every record
+    before it, which compiled at XLA's default effort). Each decides the program a step runs."""
     tile = head_tile_of(objective)
     found: dict[str, JSON] = {'head_tile': None if tile is None else list(tile),
                               'head_fused': head_fused_of(objective), 'remat': recompute_record(objective),
                               'xla_defaults': xla_defaults, 'narrow': narrow, 'ns_group': ns_group}
     found = {**found, 'loop_gathered': True} if loop_gathered else found
+    found = {**found, 'pipelined': True} if pipelined else found
     return {**found, 'gathered': True} if gathered else found
 
 
