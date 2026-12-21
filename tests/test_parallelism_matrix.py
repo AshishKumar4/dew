@@ -131,7 +131,8 @@ def _check_tp_and_mixed_dim_handed_copies() -> None:
                 expected_tp = (P(("fsdp",), None, "tensor") if spec == P("fsdp", "tensor")
                                else P(("fsdp",), "tensor", None))
                 assert copy.shape == (2, 8, 8)
-                assert copy.sharding == NamedSharding(mesh, expected_tp), (explicit, spec, copy.sharding.spec)
+                assert copy.sharding.is_equivalent_to(NamedSharding(mesh, expected_tp), copy.ndim), (
+                    explicit, spec, copy.sharding.spec)
 
                 seen_inside: list[P] = []
 
