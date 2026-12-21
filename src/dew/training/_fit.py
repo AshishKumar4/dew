@@ -402,15 +402,21 @@ class FitPlan:
     def scores_at_save(self, *, paused: bool) -> bool:
         """Whether a checkpoint written between evaluations is scored (`saved_suites`; rows 15980, 15993,
         18907, 19145): a deliberate pause scores wherever the run validates; a periodic cadence save scores
-        whenever a `best` or `stop` policy depends on at least one validation suite without its own cadence
-        (unrelated cadenced suites never silence an uncadenced policy suite)."""
+        whenever a `best` or `stop` policy reads a training scalar or a validation suite without its own
+        cadence (unrelated cadenced suites never silence an uncadenced policy suite)."""
         if paused:
             return bool(self.best or self.stop or self.validation)
         if not (self.best or self.stop):
             return False
         needed = self.saved_suites(paused=False)
-        target_suites = tuple(self.suites) if needed is None else needed
-        return any(self.suites[name].every is None for name in target_suites)
+        if needed is None:
+            return any(suite.every is None for suite in self.suites.values())
+        # A policy reading a training scalar, which the save's evaluation carries, scores every save (row
+        # 15993); one reading suites where one of them runs on no cadence of its own (row 19145).
+        policies = (*self.best, *(() if self.stop is None else (self.stop,)))
+        return (any(selection.split not in self.suites and selection.split != Summary.SPLIT
+                    for selection in policies)
+                or any(self.suites[name].every is None for name in needed))
 
     def saved_suites(self, *, paused: bool) -> tuple[str, ...] | None:
         """The suites a checkpoint written between evaluations scores where it is scored (`scores_at_save`):
