@@ -48,10 +48,11 @@ class Kernels:
     gate_up: Literal['apart', 'joined'] | None = None
     gated_delta_rule: Literal['fla', 'mosaic_gpu', 'tpu', 'xla'] | None = None
     gated_mlp: Literal['apart', 'fused', 'wide'] | None = None
+    # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
+    gated_read: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     gemm_epilogue: Literal['fused', 'xla'] | None = None
     gemm_prologue: Literal['fused', 'xla'] | None = None
-    grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'xla'] | None = None
-    # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
+    grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'vector', 'xla'] | None = None
     indexer_scores: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     layer_scan: Literal['plain', 'scanned'] | None = None
     linear_ce: Literal['mosaic', 'xla'] | None = None

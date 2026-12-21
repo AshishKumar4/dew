@@ -21,11 +21,13 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn, struct
 from jax._src import config as jax_config
+from jax._src.interpreters import pxla
 from jax.experimental import checkify
 from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 
-from dew.batch import Variables
+from dew import _cache
+from dew.batch import Variables, unboxed
 from dew.inference.tasks import merge_sized
 from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
@@ -34,6 +36,7 @@ from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE
 from dew.nn.block_draft import CheckedPasses
 from dew.nn.cross_attention import CROSS_CACHE
 from dew.nn.inputs import Admitted, ModelInputs, default_placement
+from dew.nn.kernels import generation
 from dew.nn.kernels.options import (
     UNGRAPHED_OPTIONS,
     Option,
@@ -760,6 +763,100 @@ Formats = Slots
 """A `Slots` whose leaves are `Format`s: the resident layout of each leaf."""
 
 
+def parameter_formats(params: Variables, rows: int) -> Variables | None:
+    """Keep depth contiguous for GPU projections serving one row per device.
+    A stacked bank keeps its expert or layer stride. A named matrix kernel, or a
+    named product of several projections at once (a fused MLP, a side-by-side
+    gate and up or attention map, joined gates), keeps the layout it consumes.
+    Each physical format preserves sharding."""
+    joint = (generation.Choice.GATED_MLP, generation.Choice.GATE_UP, generation.Choice.QKV,
+             generation.Choice.DELTA_GATES)
+    if (rows != 1 or generation.backend() != 'gpu'
+            or generation.kernel_named(generation.Choice.GROUPED_MATMUL) not in (None, 'xla')
+            or any(generation.kernel_named(choice) == "fused" for choice in
+                   (generation.Choice.GEMM_EPILOGUE, generation.Choice.GEMM_PROLOGUE))
+            or any(generation.kernel_named(choice) not in (None, 'apart') for choice in joint)):
+        return None
+
+    from dew.nn.moe import EXPERT_AXES
+    from dew.nn.sharding import layers_of
+
+    def order(path, value):
+        if (isinstance(value, jax.Array | jax.ShapeDtypeStruct) and value.ndim >= 2
+                and value.dtype in (jnp.bfloat16, jnp.float16) and leaf_name(path) == 'kernel'
+                and value.sharding is not None and min(value.sharding.shard_shape(value.shape)[-2:]) > 1):
+            _, stacked = layers_of(path)
+            rank = value.ndim - stacked
+            if rank == 2 or (rank == 3 and leaf_name(path[:-1]) in EXPERT_AXES):
+                layout = (*range(value.ndim - 2), value.ndim - 1, value.ndim - 2)
+                return Format(Layout(major_to_minor=layout), value.sharding)
+        return None
+
+    # Read each parameter's own path through any Flax axis metadata.
+    # The compiled argument keeps the original boxes around its formats.
+    leaves = jax.tree_util.tree_leaves_with_path(unboxed(params))
+    formats = [order(path, value) for path, value in leaves]
+    # An expert layer's banks share one order: its paired and chained products read them as one walk.
+    banks: dict[tuple, list[int]] = {}
+    for at, (path, _) in enumerate(leaves):
+        if leaf_name(path) == 'kernel' and leaf_name(path[:-1]) in EXPERT_AXES:
+            banks.setdefault(tuple(path[:-2]), []).append(at)
+    for members in banks.values():
+        if not all(formats[at] is not None for at in members):
+            for at in members:
+                formats[at] = None
+    return jax.tree.unflatten(jax.tree.structure(params), formats) if any(formats) else None
+
+
+def contiguous_paths(formats: Variables | None) -> frozenset[tuple[str, ...]]:
+    """The stored path (key names) of each weight `formats` lays depth-contiguous (`parameter_formats`), as
+    a projection names the weight it reads (`dew.nn.kernels.projections.depth_contiguous`)."""
+    if formats is None:
+        return frozenset()
+    laid = jax.tree_util.tree_leaves_with_path(formats, is_leaf=lambda leaf: isinstance(leaf, Format))
+    return frozenset(tuple(entry.key for entry in path if isinstance(entry, jax.tree_util.DictKey))
+                     for path, leaf in laid if isinstance(leaf, Format))
+
+
+
+
+def _bound_weights(compiled: jax.stages.Compiled, params: Variables) -> jax.stages.Compiled:
+    """Bind a server's immutable parameter prefix in JAX's compiled-call ABI.
+
+    JAX places constant arguments against the physical layouts once, then
+    validates the full call on the first invocation. Subsequent C++ dispatch
+    needs layout checks only on dynamic inputs. The original executable and
+    its cache entry remain available to other servers and snapshots.
+    """
+    call = compiled._params
+    prefix = [*call.const_args, *jax.tree.leaves(params)]
+    executable = call.executable
+    descriptor = executable._unloaded_executable if isinstance(executable, pxla.MeshExecutable) else None
+    if descriptor is None:
+        raise TypeError(f"a server binds its weights into a mesh executable's dispatch, not "
+                        f"{type(executable).__name__}'s")
+    dynamic = descriptor.dispatch_in_layouts[len(prefix):]
+    dispatch = dataclasses.replace(descriptor, dispatch_in_layouts=(None,) * len(prefix) + tuple(dynamic))
+    args, kwargs = compiled.args_info
+    return jax.stages.Compiled(dispatch.load(), prefix, (args[1:], kwargs), compiled.out_tree,
+                               call.no_kwargs, in_types=call.in_types, out_types=call.out_types)
+
+
+type Bindings = dict[jax.stages.Compiled, jax.stages.Compiled]
+
+
+def _invoke(program: OuterProgram, compiled: jax.stages.Compiled, bindings: Bindings | None,
+            arguments: tuple, settled: bool):
+    """Share one bound call per executable across steps using this snapshot."""
+    _, params, _, _, _, *dynamic, _ = arguments
+    given = (*arguments, settled)
+    if bindings is None:
+        return program.invoked(compiled, given, {}, params, *dynamic)
+    if (bound := bindings.get(compiled)) is None:
+        bound = bindings[compiled] = _bound_weights(compiled, params)
+    return program.invoke_with(compiled, given, {}, lambda: bound(*dynamic))
+
+
 def state_shardings(mesh: Mesh | None, state: Slots, *, offloaded: bool = False) -> Slots:
     """Where each leaf of the resident state lives: `state` with a sharding at every leaf, an offloaded
     pool's (`KVCache.offloaded`) in pinned host memory.
@@ -822,7 +919,8 @@ def state_shardings(mesh: Mesh | None, state: Slots, *, offloaded: bool = False)
 
 
 def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
-              options: Mapping[str, Option] | None = None) -> OuterProgram:
+              options: Mapping[str, Option] | None = None, *,
+              weights: Variables | None = None) -> OuterProgram:
     """The step program over a state split into resident and carried halves, an outer program
     (`dew.nn.kernels.options.program`, one for every layout, placement and options).
 
@@ -835,8 +933,11 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
     and the admitting step's); pass XLA_FLAGS to change the backend's
     defaults. See docs/performance.md for the measurements.
     """
+    # JAX places constants as a contiguous prefix. Keep unused weights in
+    # the ABI even when one branch reads only some of a model's matrices.
     return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12, 13), donate_argnums=(5,),
-                         in_shardings=(None, resident, carried, rows, None, None, None, None),
+                         keep_unused=True,
+                         in_shardings=(weights, resident, carried, rows, None, None, None, None),
                          out_shardings=(None, (resident, carried, None)))
 
 
@@ -844,7 +945,7 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                       state: Slots, shardings: Slots, rows: NamedSharding | None,
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
                       grammar: Grammar | None, progress: Progress, head: int = 0, *,
-                      pooled: bool = False
+                      pooled: bool = False, weights: Variables | None = None, bindings: Bindings | None = None
                       ) -> tuple[Formats, Step | None]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, and the decode-only
     step that chose it where it takes the state in that layout.
@@ -871,7 +972,8 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
         return jax.tree.map(lambda leaf, sharding: None if leaf is None else jax.ShapeDtypeStruct(
             leaf.shape, leaf.dtype, sharding=sharding), half, shardings, is_leaf=lambda leaf: leaf is None)
 
-    program = _compiled(automatic(resident), automatic(carried), rows, compiler_options() or None)
+    program = _compiled(automatic(resident), automatic(carried), rows, compiler_options() or None,
+                        weights=weights)
     arguments = (model, params, pad_id, placement, steps, abstract(resident), abstract(carried), None,
                  transforms, stopping, grammar, progress, head)
     from dew.nn.kernels import tuning_run
@@ -879,17 +981,18 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     # Compile the settled tuned lowering directly at the agreed boundary (`collective=pooled` so single-
     # process servers under jax.distributed never enter a pool-wide collective; row 18968).
     compiled, settled = settled_executable(
-        functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments)
+        functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments,
+        contiguous=contiguous_paths(weights))
     formats = joined(*compiled.output_formats[1][:2])
-    return formats, _reusable(program, compiled, settled, formats)
+    return formats, _reusable(program, compiled, settled, formats, bindings)
 
 
 type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Draws]]]
 """A step program as a server calls it: `_stepped`'s arguments, the static ones among them."""
 
 
-def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: bool, formats: Formats
-              ) -> Step | None:
+def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: bool, formats: Formats,
+              bindings: Bindings | None = None) -> Step | None:
     """`compiled`, `program`'s layout-choosing decode step, as a `Step`, where it reads every leaf of the
     state in `formats` (an input left at the default layout reads a row-major leaf as one), so it takes the
     state its own outputs leave; else None. An executable takes its jit's dynamic arguments alone, so
@@ -917,12 +1020,12 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
              grammar, progress, head=0):
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
                      stopping, grammar, progress, head)
-        return program.invoked(compiled, (*arguments, settled), {}, params, resident, carried,
-                               admission, transforms, stopping, grammar, progress)
+        return _invoke(program, compiled, bindings, arguments, settled)
     return step
 
 
-def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple
+def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple, *,
+                       contiguous: frozenset[tuple[str, ...]] = frozenset()
                        ) -> tuple[jax.stages.Compiled, bool]:
     """The executable `compiled_by` compiles of a server's step (`OuterProgram.executable`, `compiled`) at
     `arguments` (`_stepped`'s), stating its weights settled
@@ -930,16 +1033,18 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
     wait, the step's projections' weight streams beside the launch before them, row 17550) where its compile
     writes none of them first (`compiling.settled_reads`: no layout's copy, resharding or output over a
     weight); else, the refusal logged, its executable stating none. The executable and whether it states
-    them."""
+    them. Its projections read the weights `contiguous` names where they lie (`parameter_formats`), the
+    compiler's consumer rewrites after the model's trace among them."""
     # `_stepped`'s last static argument, whether its weights are stated settled.
     stated, unstated = (*arguments, True), (*arguments, False)
-    compiled = compiled_by(*stated)
-    try:
-        compiling.settled_reads(compiled)
-    except compiling.SettledWritten as written:
-        _log.warning("a serving step reads its weights after each launch's wait: %s", written)
-        return compiled_by(*unstated), False
-    return compiled, True
+    with inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous):
+        compiled = compiled_by(*stated)
+        try:
+            compiling.settled_reads(compiled)
+        except compiling.SettledWritten as written:
+            _log.warning("a serving step reads its weights after each launch's wait: %s", written)
+            return compiled_by(*unstated), False
+        return compiled, True
 
 
 def row_state(path) -> bool:
@@ -1161,7 +1266,9 @@ def opened_in(formats: Formats) -> OuterProgram:
     return outer_program(opened, static_argnums=(0, 2, 3, 4, 5, 6, 7), out_shardings=formats)
 
 
-def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool = False) -> Step:
+def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool = False,
+               bindings: Bindings | None = None, contiguous: frozenset[tuple[str, ...]] = frozenset()
+               ) -> Step:
     """`program`, a server's step, as a `Step` that runs its executables (`settled_executable`), one
     for each size of admission its bucketing pads to and each trace context it runs in (`Fetched`'s), called
     with the dynamic arguments alone: a server's weights, cache and policies keep their shapes and placements
@@ -1188,17 +1295,19 @@ def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool 
                 from dew.nn.kernels import tuning_run
 
                 held = executables[key] = settled_executable(
-                    functools.partial(tuning_run.tuned_compiled, program, collective=True), arguments)
+                    functools.partial(tuning_run.tuned_compiled, program, collective=True), arguments,
+                    contiguous=contiguous)
             else:
                 with tuning.reading() if read_picks else contextlib.nullcontext():
-                    held = executables[key] = settled_executable(program.executable, arguments)
+                    held = executables[key] = settled_executable(program.executable, arguments,
+                                                                contiguous=contiguous)
         executable, settled = held
-        return program.invoked(executable, (*arguments, settled), {}, params, resident, carried,
-                               admission, transforms, stopping, grammar, progress)
+        return _invoke(program, executable, bindings, arguments, settled)
     return step
 
 
-def decode_programs(formats: Formats, rows: NamedSharding | None, options: dict[str, Option]
+def decode_programs(formats: Formats, rows: NamedSharding | None, options: dict[str, Option], *,
+                    weights: Variables | None = None
                     ) -> tuple[OuterProgram, OuterProgram]:
     """`_compiled` over `formats` and the run's `options`
     (`dew.nn.kernels.options.compiler_options`), for the decoding step and
@@ -1215,5 +1324,5 @@ def decode_programs(formats: Formats, rows: NamedSharding | None, options: dict[
     (`resident_formats`)."""
     halves = split_donated(formats)
     admission = UNGRAPHED_OPTIONS if jax.default_backend() == "gpu" else {}
-    return (_compiled(*halves, rows, options or None),
-            _compiled(*halves, rows, {**admission, **options} or None))
+    return (_compiled(*halves, rows, options or None, weights=weights),
+            _compiled(*halves, rows, {**admission, **options} or None, weights=weights))

@@ -113,9 +113,8 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
             return jax.lax.dynamic_slice_in_dim(stack, first, group_sizes.shape[0])
         rhs = layer_of(rhs)
         paired = None if paired is None else layer_of(paired)
-    matrices = tuple(jnp.swapaxes(each, 1, 2) if transpose_rhs else each
-                     for each in (rhs, *(() if paired is None else (paired,)), *beside,
-                                  *(matrix for _, matrix in chained)))
+    given = (rhs, *(() if paired is None else (paired,)), *beside, *(matrix for _, matrix in chained))
+    matrices = tuple(jnp.swapaxes(each, 1, 2) if transpose_rhs else each for each in given)
     rows = ((lhs, *(each for each, _ in chained)) if chained else (lhs,) * len(matrices) if joined is None
             else (lhs, joined))
     epilogue = mosaic_gpu.joined_sum if joined is not None else epilogue
@@ -140,11 +139,12 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         accs = []
         for index, (product, each) in enumerate(zip(products, matrices, strict=True)):
             if dense:
-                matrix = each[0].astype(lhs.dtype)
-                target = (direct_dtype(product, 1, matrix, 0, dtypes[index], precision, wide)
+                # A transposed read's matrix as given (`[width, depth]`), contracted along the depth it holds.
+                matrix = given[index][0].astype(lhs.dtype)
+                target = (direct_dtype(product, 1, matrix, int(transpose_rhs), dtypes[index], precision, wide)
                           if direct else wide)
-                accs.append(xla_products.xla_dot(product, matrix, precision=precision,
-                                                 preferred_element_type=target))
+                accs.append(xla_products.xla_dot(product, matrix, transposed=transpose_rhs,
+                                                 precision=precision, preferred_element_type=target))
             else:
                 accs.append(xla_products.xla_ragged_dot(product, each.astype(lhs.dtype), group_sizes,
                                                         precision=precision, preferred_element_type=wide))

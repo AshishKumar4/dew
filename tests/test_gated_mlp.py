@@ -141,8 +141,9 @@ def test_a_scanned_block_saves_the_output_projection_with_its_rms_statistic():
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("depth", "emitted"), [(2048, 0), (6656, 0), (12352, 2)])
-def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, emitted):
+@pytest.mark.parametrize(("depth", "emitted", "bias"), [(2048, 0, False), (6656, 0, False),
+                                                         (12352, 2, False), (12352, 2, True)])
+def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, emitted, bias):
     from flax import linen as nn
     from kernel_compile import lowered_for
 
@@ -154,7 +155,7 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, em
     hidden, tokens = 4096, 4096
     model = CausalTransformer(vocab_size=1024, num_layers=1, emb_features=depth, mlp_features=hidden,
                               num_heads=16, num_kv_heads=4, head_dim=128, max_seq_len=tokens,
-                              dtype=jnp.bfloat16, sandwich_norms=True)
+                              dtype=jnp.bfloat16, sandwich_norms=True, o_proj_bias=bias, mlp_bias=bias)
     block, = model.counted_blocks()
     x = jax.ShapeDtypeStruct((1, tokens, depth), jnp.bfloat16)
     params = jax.eval_shape(block.init, jax.random.key(0), x)
@@ -186,8 +187,72 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, em
     layer = GatedMLP(hidden_features=16, out_features=8, activation=jax.nn.relu, linear=wrapped)
     values = jnp.arange(24, dtype=jnp.float32).reshape(3, 8)
     variables = layer.init(jax.random.key(5), values)
-    np.testing.assert_array_equal(layer.apply(variables, values, _squares=True),
+    np.testing.assert_array_equal(layer.apply(variables, values, _squares=_read_for(values)),
                                   layer.apply(variables, values))
+
+
+def _read_for(x, **options):
+    from dew.nn.norms import RMSNorm
+
+    norm = RMSNorm(**options)
+    return norm.apply({"params": {"scale": jnp.ones(x.shape[-1], jnp.float32)}}, x, method=norm.square_read)
+
+
+@pytest.mark.parametrize(("implementation", "depth", "choices", "expected"), [
+    ("auto", 12352, {"gemm_epilogue": "xla"}, False),
+    ("pallas", 12352, {}, True),
+    ("xla", 12352, {"gemm_epilogue": "fused"}, False),
+    ("auto", 2048, {"gemm_epilogue": "fused"}, True),
+    ("auto", 2048, {"gemm_epilogue": "fused", "grouped_matmul": "xla"}, False),
+])
+def test_sandwich_statistics_respect_both_the_epilogue_and_the_norm_choice(
+        implementation, depth, choices, expected):
+    from dew.nn.kernels.projections import squared_product
+    from dew.nn.norms import Squared
+
+    rows = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
+
+    def project(x, matrix, residual):
+        request = _read_for(residual, implementation=implementation)
+        if request is None:
+            return None
+        return squared_product(x, matrix, None, request, precision=None)
+
+    matrix = jax.ShapeDtypeStruct((rows.shape[1], depth), rows.dtype)
+    residual = rows.update(shape=(rows.shape[0], depth))
+    with (generation.assumed("sm103"), jax.default_matmul_precision("tensorfloat32"),
+          generation.chosen(**choices)):
+        result = jax.eval_shape(project, rows, matrix, residual)
+    assert isinstance(result, Squared) == expected
+
+
+def test_priced_sandwich_norm_uses_the_layers_weight_cast_and_epsilon():
+    from jax.core import eval_jaxpr
+
+    from dew._rime import facts as cost
+    from dew.nn.norms import rms_normalized
+
+    x = (jnp.arange(4 * 128, dtype=jnp.float32).reshape(4, 128) % 11 - 5).astype(jnp.bfloat16)
+    scale = jnp.linspace(-0.7, 0.7, x.shape[1], dtype=jnp.float32)
+    with generation.assumed("sm103"):
+        norm = _read_for(x, scale_offset=True, scale_after_cast=True, epsilon=0.125)
+        source = jax.ShapeDtypeStruct(x.shape, x.dtype)
+        ordinary, projected = fused_gemm._rms_passes(source, generation.gpu_target(), norm)
+
+    def quoted(weight):
+        total = jnp.square(x.astype(jnp.float32)).sum(-1, keepdims=True)
+        return eval_jaxpr(projected, (), x, total, weight)[0]
+
+    def actual(weight):
+        return rms_normalized(x, weight, 0.125, x.dtype, scale_offset=True, scale_after_cast=True,
+                              fp32_statistics=True, implementation="xla")
+
+    expected = with_gradients(actual)(scale, x)
+    traffic = cost.stored(*(v.aval for v in (*projected.invars, *projected.outvars)))
+    assert traffic == 2 * x.nbytes + scale.nbytes + 2 * x.shape[0] * 4
+    np.testing.assert_array_equal(eval_jaxpr(ordinary, (), x, scale)[0], expected[0])
+    for value, reference in zip(with_gradients(quoted)(scale, x), expected, strict=True):
+        np.testing.assert_array_equal(value, reference)
 
 
 @pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])

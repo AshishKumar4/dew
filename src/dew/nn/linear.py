@@ -43,7 +43,7 @@ from jax.sharding import PartitionSpec as P
 from dew.algebra.scan import RESET_DECAY
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, inferred_like, mesh_axes
-from dew.nn.dense import Dense, watched_or_owned
+from dew.nn.dense import Dense, column_product, watched_or_owned
 from dew.nn.kernels import recurrence, short_conv
 from dew.nn.kv_cache import (
     AdmittedRows,
@@ -55,6 +55,7 @@ from dew.nn.kv_cache import (
     kept,
     stated,
 )
+from dew.nn.protocols import ProjectionGroup
 from dew.nn.residuals import Residual, recurrence_output
 
 from . import norms
@@ -1312,20 +1313,30 @@ bf16; beside them each kernel's own widths of whole warpgroups (`_widths`: a thr
 step's values one block a head, as its conv's history and its gated norm read a head whole)."""
 
 
+def _decode_preferred(case: DecodeCase) -> str:
+    """A fused norm assigns a whole value head to a program. Hide the extra
+    conv and gate work in an underfilled wave, using the local state shape."""
+    rows, heads, _, _ = case.shape
+    if case.fuses and case.normed and _step_fits(case, fused=True):
+        sms = generation.gpu_target().multiprocessors
+        if sms and rows * heads <= sms:
+            return 'fused'
+    return 'step'
+
+
 DELTA_DECODE: Op[DecodeCase] = Op(Choice.DELTA_DECODE, (
     Kernel('fused', (*_LAUNCH, _widths(fused=True),
                      Requirement('unfused', lambda case: case.fuses,
                                  "the caller has no conv, gates or gated norm for the fused step to take; "
                                  "its token runs the step alone", row=INHERENT, kind='handoff'))),
     Kernel('step', (*_LAUNCH, _widths(fused=False))),
-    Kernel('xla', (), generic=True)), lambda case: 'step',
+    Kernel('xla', (), generic=True)), _decode_preferred,
     named_from={(Choice.GATED_DELTA_RULE, 'xla'): 'xla'})
 """The decode selector of both recurrence callers (a gated delta net's layer, `decode_step`'s), by what each
 kernel takes (no table of GPUs): the step (`recurrence.step` alone, `decode_gated_delta_rule`) between a
-caller's own conv and norm on any GPU the template's step runs on, its preference (the fused step won at
-one row alone and lost at 32 and 128 rows), or the portable recurrence where a caller names the rule's
-math (`generation.chosen`), so a reference decodes unfused;
-the fused step (`recurrence.step` with the layer's conv, gates and norm) where a call names it; else the
+caller's own conv and norm when its heads fill several waves, or the portable recurrence where a caller
+names the rule's math (`generation.chosen`), so a reference decodes unfused;
+the fused step (`recurrence.step` with the layer's conv, gates and norm) within one wave or by name; else the
 portable recurrence ('xla'), a kernel the token does not take handing it to the next. Both kernels update
 the state in place and take their derivatives from the portable step (`recurrence.step`)."""
 
@@ -1349,6 +1360,7 @@ GATED_DELTA_AXES: dict[str, LogicalAxes] = {
     # Qwen3-Next's checkpoint fuses the same projections (`fused_in_proj`).
     "in_proj_qkvz": ("embed", "linear"),
     "in_proj_ba": ("embed", "kv"),
+    "in_proj_all": ("embed", "linear"),
     "out_proj": ("attention", "embed"),
 }
 """The logical axes of Gated DeltaNet's projections, by name, as it declares them where it makes them."""
@@ -1456,6 +1468,17 @@ class GatedDeltaNet(nn.Module):
         return {**{name: (self.emb_features, width) for name, width in widths.items()},
                 'out_proj': (self.value_features, self.emb_features)}
 
+    @nn.nowrap
+    def _input_group(self) -> ProjectionGroup:
+        projections = self.projections()
+        inputs = tuple(name for name in projections if name != 'out_proj')
+        return ProjectionGroup.of(tuple(self.path), 'in_proj_all', inputs, projections)
+
+    def projection_groups(self) -> tuple[ProjectionGroup, ...]:
+        """Pack the input maps in the checkpoint's order when their placements agree."""
+        group = self._input_group()
+        return (group,) if group.held(self.variables.get('params', {})) else ()
+
     def setup(self):
         if self.num_v_heads % self.num_k_heads:
             raise ValueError(
@@ -1472,7 +1495,11 @@ class GatedDeltaNet(nn.Module):
         dense = functools.partial(
             Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
             dot_general=float32_dot_general)
-        for name, (_, outputs) in self.projections().items():
+        maps = self.projections()
+        if self.has_variable('params', 'in_proj_all'):
+            group = self._input_group()
+            maps = {group.packed: (self.emb_features, sum(group.widths)), 'out_proj': maps['out_proj']}
+        for name, (_, outputs) in maps.items():
             setattr(self, name, dense(outputs, name=name, kernel_axes=GATED_DELTA_AXES[name]))
         self.conv1d = DepthwiseConv1d(features=self.conv_features,
                                        kernel=self.conv_kernel, name='conv1d')
@@ -1549,6 +1576,25 @@ class GatedDeltaNet(nn.Module):
             active=None if valid is None else valid[:, 0]))
         return out[:, None], final
 
+    def _gates_apart(self, x, group: ProjectionGroup) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        """The packed input maps' outputs where `delta_gates='apart'` names each gate's own product: the
+        gates' columns of `in_proj_all` each multiplied alone and the queries, keys, values and z in one
+        product (`dense.column_product`), as the unpacked layer runs them. A wrapper owning the packed
+        product (an adapter, a quantization) leaves no column product to take, which is refused."""
+        qkv, z, *gates = group.widths
+        spans = ((0, qkv + z), *((start, start + width) for start, width in
+                                 zip(np.cumsum((qkv + z, *gates[:-1])).tolist(), gates, strict=True)))
+        products = [column_product(self.in_proj_all, x, (span,)) for span in spans]
+        taken = [product for product in products if product is not None]
+        if len(taken) != len(products):
+            raise ValueError(f"{'/'.join(self.path)}: delta_gates='apart' names each gate's own product, and "
+                             "a wrapper multiplies this layer's packed in_proj_all whole; serve its maps "
+                             "unpacked or name no delta_gates kernel")
+        rest, *gated = taken
+        mixed, z = jnp.split(checkpoint_name(constrain(rest, RESIDUAL), Residual.DELTA_PROJ), [qkv], axis=-1)
+        b, a = (checkpoint_name(constrain(gate, HEADS[:3]), Residual.DELTA_PROJ) for gate in gated)
+        return mixed, z, b, a
+
     def _project(self, x):
         """(mixed, z, b, a) of `x`: the conv's input `[B, S, conv_features]`, the
         queries, keys and values flat over heads in that order, z
@@ -1569,7 +1615,16 @@ class GatedDeltaNet(nn.Module):
             # Each output named (`Residual.DELTA_PROJ`), which a rung keeps rather than recompute the GEMM.
             return checkpoint_name(constrain(dense(x), axes), Residual.DELTA_PROJ)
 
-        if not self.fused_in_proj:
+        if self.has_variable('params', 'in_proj_all'):
+            group = self._input_group()
+            if not self.fused_in_proj and generation.kernel_named(Choice.DELTA_GATES) == 'apart':
+                return self._gates_apart(x, group)
+            parts = group.split(projected(self.in_proj_all))
+            if not self.fused_in_proj:
+                mixed, z, b, a = parts
+                return mixed, z, constrain(b, HEADS[:3]), constrain(a, HEADS[:3])
+            qkvz, ba = parts
+        elif not self.fused_in_proj:
             gates = (self.in_proj_b, self.in_proj_a)
             if joins(gates, Choice.DELTA_GATES, x):
                 joined = constrain(joined_dense(x, gates, axis=-1), HEADS)
@@ -1577,13 +1632,15 @@ class GatedDeltaNet(nn.Module):
             else:
                 b, a = (projected(dense, HEADS[:3]) for dense in gates)
             return projected(self.in_proj_qkv), projected(self.in_proj_z), b, a
+        else:
+            qkvz, ba = projected(self.in_proj_qkvz), projected(self.in_proj_ba)
         # One row group per key head: its q, its k, then the v and z of the
         # value heads it serves (modeling_qwen3_next.py:558-586).
         per_key = self.per_v * self.head_v_dim
-        qkvz = projected(self.in_proj_qkvz).reshape(B, S, self.num_k_heads, 2 * self.head_k_dim + 2 * per_key)
+        qkvz = qkvz.reshape(B, S, self.num_k_heads, 2 * self.head_k_dim + 2 * per_key)
         query, key, value, z = jnp.split(
             qkvz, [self.head_k_dim, 2 * self.head_k_dim, 2 * self.head_k_dim + per_key], axis=-1)
-        ba = projected(self.in_proj_ba).reshape(B, S, self.num_k_heads, 2 * self.per_v)
+        ba = ba.reshape(B, S, self.num_k_heads, 2 * self.per_v)
         b, a = jnp.split(ba, 2, axis=-1)
         mixed = jnp.concatenate([query.reshape(B, S, -1), key.reshape(B, S, -1), value.reshape(B, S, -1)],
                                 axis=-1)

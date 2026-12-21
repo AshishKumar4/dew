@@ -50,6 +50,7 @@ from dew.mesh import inferred_like
 from dew.nn.activations import logistic
 from dew.nn.blocks import TokenEmbedding, table_rows
 from dew.nn.dense import Dense
+from dew.nn.protocols import ProjectionGroup
 
 from .flops import conv_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
@@ -538,6 +539,16 @@ class PLELayer(nn.Module):
         return {'conv_state': Opened((rows, span - 1, self.hc_mult * self.emb_features),
                                      compute_dtype(self, self.dtype))}
 
+    @nn.nowrap
+    def _kv_group(self) -> ProjectionGroup:
+        return ProjectionGroup(tuple(self.path), 'kv_proj', ('key_proj', 'value_proj'),
+                               (self.hc_mult * self.emb_features, self.emb_features))
+
+    def projection_groups(self) -> tuple[ProjectionGroup, ...]:
+        """One key per stream and a shared value read the same embedding."""
+        group = self._kv_group()
+        return (group,) if group.held(self.variables.get('params', {})) else ()
+
     @nn.compact
     def __call__(self, streams, hash_ids, call: MixerCall = PLAIN_CALL):
         batch, length, hc, width = streams.shape
@@ -550,9 +561,13 @@ class PLELayer(nn.Module):
                                   dot_general=float32_dot_general)
         norm = functools.partial(RMSNorm, epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=dtype)
         # Each norm's rows placed as the residual's: its fused kernel runs on a mesh as a layer's norm does.
-        key = norm(name='norm_key')(dense(hc * width, name='key_proj')(looked), axes=RESIDUAL)
-        key = key.reshape(batch, length, hc, width)
-        value = dense(width, name='value_proj')(looked)
+        group = self._kv_group()
+        if self.has_variable('params', group.packed):
+            key, value = group.split(dense(sum(group.widths), name=group.packed)(looked))
+        else:
+            key, value = (dense(n, name=name)(looked)
+                          for name, n in zip(group.members, group.widths, strict=True))
+        key = norm(name='norm_key')(key, axes=RESIDUAL).reshape(batch, length, hc, width)
         query = norm(name='norm_query')(streams.reshape(batch, length, hc * width), axes=RESIDUAL)
         query = query.reshape(key.shape)
         dot = jnp.sum(key * query, axis=-1)

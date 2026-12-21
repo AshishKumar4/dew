@@ -51,6 +51,8 @@ from dew.nn.protocols import ProjectionGroup
 from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice
 from .kernels.projections import (
+    bias_epilogue,
+    depth_contiguous,
     held_whole,
     joined_columns,
     kernel_path,
@@ -62,6 +64,7 @@ from .kernels.projections import (
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
 from .kernels.templates.gemm import launched_whole
+from .kernels.templates.hooks import NO_HOOK
 from .sharding import on_shards
 
 
@@ -73,9 +76,10 @@ class Projections:
     its kernel and bias as its own call declares them (`held`, `_held`), whether the run's low-precision
     recipe takes any one's product apart or their joined product (`recipe`), and whether one recipe product
     of them would quantize them otherwise than apart (`recipe_apart`; both `projections.recipe_joins`),
-    and whether a caller reads any one's own call (`observed`, `dense.observed`); `leaves`
-    the held leaves, the one read of them a join's operands are prepared from (`prepared`), None where any is
-    not held."""
+    and whether a caller reads any one's own call (`observed`, `dense.observed`); whether any one's kernel
+    lies with its depth contiguous (`laid`: a one-row server's, `projections.depth_contiguous`), which its own
+    call reads where it lies; `leaves` the held leaves, the one read of them a join's operands are prepared
+    from (`prepared`), None where any is not held."""
 
     dense: bool
     dot_general: bool
@@ -84,6 +88,7 @@ class Projections:
     recipe: bool
     observed: bool
     recipe_apart: bool = False
+    laid: bool = False
     leaves: "Leaves | None" = dataclasses.field(default=None, compare=False)
 
 
@@ -120,7 +125,8 @@ def projections_of(projections: Sequence[nn.Module], depth: int | None = None) -
                         and projection.dot_general_cls is None for projection in projections),
         intercepted=any(intercepting(projection) or projection.product_owned() for projection in projections),
         held=leaves is not None, recipe=joins is not None, recipe_apart=joins is False,
-        observed=any(observed(projection) for projection in projections), leaves=leaves)
+        observed=any(observed(projection) for projection in projections),
+        laid=any(depth_contiguous(kernel_path(projection)) for projection in projections), leaves=leaves)
 
 
 def _leaves(projections: Sequence[Dense], depth: int | None) -> Leaves | None:
@@ -156,6 +162,9 @@ def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *
         Requirement('dense', lambda case: of(case).dense,
                     f"a projection is not a plain Dense, whose call {stands_in} reproduces", row=INHERENT,
                     kind='handoff'),
+        Requirement('laid', lambda case: not of(case).laid,
+                    f"a projection's kernel lies with its depth contiguous (a one-row server's), which its "
+                    f"own call reads where it lies and {stands_in} does not", row=INHERENT, kind='handoff'),
         Requirement('dot_general', lambda case: of(case).dot_general,
                     f"a projection takes a dot_general other than {stands_in}'s (`float32_dot_general`)",
                     row=INHERENT, kind='handoff'),
@@ -335,29 +344,42 @@ def _projection(projection: nn.Module, x: jax.Array):
     if not x.size or (plan := _concatenation((projection,), x)) is None:
         return None
     leaves, recipe = plan
-    if leaves.stored[0] is not None:
-        return None
     operands = prepared(x, leaves.layers, leaves)
     inputs, matrix = operands.inputs[0], operands.kernels[0]
     layer, = leaves.layers
-    shards = mapped_shards(inputs, (matrix,), (kernel_path(layer),), inputs.dtype, layer.precision)
-    return inputs, matrix, shards, recipe, layer.precision
+    bias, stored = operands.biases[0], operands.stored[0]
+    once = bias is not None and _rounds_once(layer, inputs, matrix, bias, stored)
+    side = stored if once else bias
+    path = kernel_path(layer)
+    if side is None:
+        shards = mapped_shards(inputs, (matrix,), (path,), inputs.dtype, layer.precision)
+    else:
+        bias_path = (*path[:-1], jax.tree_util.DictKey("bias"))
+        placement = shard_placement(inputs, (matrix, side), (path, bias_path))
+        shards = None if placement is None else placement[:2]
+    return inputs, matrix, shards, recipe, layer.precision, side, once
 
 
-def squared_dense(projection: nn.Module, x: jax.Array, name):
+def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
     """Project rows with their squared block sums when that regional price wins."""
     if (plan := _projection(projection, x)) is None:
         return None
-    inputs, matrix, shards, recipe, precision = plan
-    if recipe or (shards is None and not launched_whole(inputs, matrix)):
+    inputs, matrix, shards, recipe, precision, side, once = plan
+    if recipe or (shards is None and not launched_whole(inputs, matrix, side)):
         return None
 
-    def local(tokens, weight):
+    def local(tokens, weight, bias=None):
         rows = tokens.reshape(-1, tokens.shape[-1])
-        out = squared_product(rows, weight, name, precision=precision)
+        after = (NO_HOOK if bias is None else
+                 bias_epilogue(bias, weight.shape[-1], rows.dtype, rounded_once=once))
+        if after is None:
+            return None
+        out = squared_product(rows, weight, name, norm, precision=precision, epilogue=after)
         return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
 
-    return _mapped(local, inputs, (matrix,), shards)
+    # Widen before entering the map so each shard's bias sum leaves it in fp32.
+    args = (matrix,) if side is None else (matrix, side.astype(jnp.promote_types(side.dtype, jnp.float32)))
+    return _mapped(local, inputs, args, shards)
 
 
 def mapped_with(projection: Dense, x: jax.Array, before: Callable[[jax.Array], jax.Array],
@@ -369,8 +391,8 @@ def mapped_with(projection: Dense, x: jax.Array, before: Callable[[jax.Array], j
     `concatenates`): the caller's own call then."""
     if (plan := _projection(projection, x)) is None:
         return None
-    inputs, kernel, shards, _, _ = plan
-    if shards is None:
+    inputs, kernel, shards, _, _, bias, _ = plan
+    if shards is None or bias is not None:
         return None
     dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
 

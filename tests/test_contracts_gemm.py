@@ -1188,13 +1188,17 @@ def test_rows_gathered_wide_holds_every_order():
 
 def test_an_expert_permutation_holds_every_order():
     """`moe._permute`, a bijection of rows bound with its reverse, the cotangent's rows at its inverse."""
-    from dew.nn import moe
+    from dew.nn import moe, programs
 
     permutation = jnp.asarray([3, 0, 4, 1, 2], jnp.int32)
     inverse = jnp.argsort(permutation).astype(jnp.int32)
     (rows,) = normal_draw(16616, (5, 3))
     (direction,) = normal_draw(16617, (5, 3))
     (cotangent,) = normal_draw(16618, (5, 3))
+    traced = jax.make_jaxpr(moe._permute)(rows, permutation, inverse)
+    gathers = [eq for eq in programs.equations(traced.jaxpr) if eq.primitive is jax.lax.gather_p]
+    assert gathers and all(eq.params["mode"] == jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS
+                           for eq in gathers)
     assert_contract(lambda rows: moe._permute(rows, permutation, inverse), (rows,), (direction,), cotangent,
                     "an expert permutation", plain_fn=lambda rows: rows[permutation], taking=BOUND_ORDERS)
 
@@ -1204,7 +1208,9 @@ def test_an_expert_permutation_holds_every_order():
     (padded,) = normal_draw(16619, (8, 3))
 
     def placed(x):
-        return moe._permute(x, slots, places)
+        from dew.nn.expert_routes import padded_rows
+
+        return padded_rows(x, slots, places)
 
     def reference(x):
         return jnp.pad(x[:4].reshape(2, 2, 3), ((0, 0), (0, 2), (0, 0))).reshape(8, 3)

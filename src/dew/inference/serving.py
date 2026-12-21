@@ -103,16 +103,18 @@ from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
-from dew.inference.engine import Timed, Waiting, normalized, reloaded, settled
+from dew.inference.engine import Timed, Waiting, checked, laid_formats, normalized, reloaded, settled
 from dew.inference.pages import Pages
 from dew.inference.serving_kernel import (
     Admission,
+    Bindings,
     Dense,
     Draws,
     Placement,
     StateTypes,
     Step,
     admitted_types,
+    contiguous_paths,
     decode_programs,
     dispatched,
     entry_programs,
@@ -124,6 +126,7 @@ from dew.inference.serving_kernel import (
     opened_in,
     page_programs,
     page_shapes,
+    parameter_formats,
     prefill_program,
     resident_formats,
     row_state,
@@ -181,7 +184,7 @@ from dew.nn.protocols import (
     cache_ceiling,
 )
 from dew.nn.scatter import DROPPED
-from dew.nn.sharding import FORWARD, placing, whole
+from dew.nn.sharding import FORWARD, held_by_stage, placing, whole
 from dew.nn.visibility import with_served_blocks
 from dew.sampling.decoding import Finishing, LogitsTransform, StopStrings
 from dew.sampling.guided import Grammar
@@ -581,10 +584,23 @@ class Server:
                                  f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
+            self._lay_weights()
             self._compile_steps(model, rows, shapes, decode_steps, transforms, stopping, grammar, progress)
             self._types = types
             self._open()
             self._move_programs(self._formats)
+
+    def _lay_weights(self) -> None:
+        """The weights in the layout the step reads them (`parameter_formats`), each written there once, and
+        the order each projection reads its weight in (`contiguous_paths`); no step bound to them yet."""
+        with held_by_stage(self._scanned[0]):
+            self._weight_formats = parameter_formats(self.variables, self.slots // self.groups)
+        if self._weight_formats is not None:
+            self.variables = reloaded(self.variables, self.variables, borrowed=True,
+                                      formats=self._weight_formats)
+            self._weight_formats = laid_formats(self.variables, self._weight_formats)
+        self._contiguous = contiguous_paths(self._weight_formats)
+        self._bindings: Bindings = {}
 
     def _read_leaves(self, rows: Rows, cache: Variables) -> None:
         """What the server reads off its free slots' decode cache (`cache`, its types): the leaves a prompt's
@@ -619,8 +635,10 @@ class Server:
         formats, chosen = resident_formats(
             model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
             state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
-            stopping, grammar, progress, self.sampling.head, pooled=self.pooled)
-        step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options())
+            stopping, grammar, progress, self.sampling.head, pooled=self.pooled, weights=self._weight_formats,
+            bindings=self._bindings)
+        step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options(),
+                                                   weights=self._weight_formats)
         self._step = self._dispatch(step_prog)
         self._admitting = self._dispatch(admitting_prog)
         if chosen is not None:
@@ -631,7 +649,8 @@ class Server:
 
     def _dispatch(self, program: OuterProgram) -> Step:
         """Build a step dispatcher honoring this server's tuning-pick and pooled-collective policy."""
-        return dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled)
+        return dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled, bindings=self._bindings,
+                          contiguous=self._contiguous)
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -674,6 +693,7 @@ class Server:
                              "any process it spans; settle them (run) first")
         # Each array's shape, dtype and placement alone: the weights' are what `reload` places the next
         # weights by.
+        self._bindings.clear()
         self.variables = _abstract(self.variables)
         if self.prefill_mesh is not None:
             self._prefill_variables = _abstract(self._prefill_variables)
@@ -772,7 +792,8 @@ class Server:
         (`Dense.counted`), and the decoding steps that read their rows to a reach (`Dense.reach`), over the
         state's formats as the server's own steps: made at the first step that runs one, and kept, one
         executable a placement (`dispatched`) until the pool grows (`_grow_pool`)."""
-        step, admitting = decode_programs(self._formats, self._admitted, compiler_options())
+        step, admitting = decode_programs(self._formats, self._admitted, compiler_options(),
+                                         weights=self._weight_formats)
         return self._dispatch(step), self._dispatch(admitting)
 
     def _move_programs(self, formats) -> None:
@@ -981,18 +1002,20 @@ class Server:
             path for path, _ in jax.tree_util.tree_flatten_with_path(self._source_shapes)[0]]
         with self._context():
             if laid_out:
-                incoming = normalized(variables, self._source_shapes)
+                incoming = checked(variables, self._source_shapes)
             else:
                 incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
                 if staged:
                     incoming = normalized(restaged(sites, incoming, served), self._source_shapes)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
-        # row 10822).
+        # row 10822), straight into the layout the step reads it in (`parameter_formats`); a prefill mesh's
+        # copy placed from it on its own.
         packed = pack_projections(incoming, self._weight_groups)
-        self.variables = reloaded(packed, self.variables, borrowed=borrowed)
+        self.variables = reloaded(packed, self.variables, borrowed=borrowed, formats=self._weight_formats)
         if self.prefill_mesh is not None:
             self._prefill_variables = _on_mesh(self.variables, self.prefill_mesh)
+        self._bindings.clear()
         if progress is not None:
             self.progress = progress
         self.rows.reloaded()

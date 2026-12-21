@@ -62,7 +62,7 @@ launch cannot run it, which a call naming the launch is refused (`selection.Kern
 
 
 def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple, group_sizes, *,
-             interpret_on_cpu: bool = False, packed: bool = False) -> tuple | None:
+             interpret_on_cpu: bool = False, packed: jax.Array | None = None) -> tuple | None:
     """`lhs`'s and the side operands' cotangents from the multiplied operand's `d_operand` through the
     prologue's `meaning` rounded to `dtype` (every operand `[rows, depth]`), from the rows' launch where its
     selector takes it (`PULLED`): each in its operand's dtype, a grouped call's unrouted rows (past
@@ -79,15 +79,15 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     if select(PULLED, case).kernel != 'pallas':
         return None
     active = () if group_sizes is None else (_row_mask(group_sizes, lhs.shape[0]),)
-    parts = (1 + len(sides),) if packed else (1,) * (1 + len(sides))
-    if packed:
-        floating = d_operand, jnp.concatenate((lhs, *sides), axis=-1)
+    parts = (1 + len(sides),) if packed is not None else (1,) * (1 + len(sides))
+    if packed is not None:
+        floating = d_operand, packed
 
     def launch(*operands):
         return _pulled(*operands, transform=case.program,
                        parts=(1, *parts) + (rows.Scalars(1),) * len(active), output_parts=parts,
                        dtypes=tuple(each.dtype for each in floating[1:]),
-                       aliases=((1, 0),) if packed else (),
+                       aliases=((1, 0),) if packed is not None else (),
                        interpret=routed.interpreted() or xla_products.interpreted(interpret_on_cpu))
 
     if spec is None:

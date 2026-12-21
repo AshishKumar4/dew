@@ -1,5 +1,6 @@
 """MXFP8 projection arithmetic, device selection and epilogue identity."""
 
+import contextlib
 import functools
 import itertools
 
@@ -35,6 +36,18 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
     assert result.shape == inputs.shape
     assert any(isinstance(each.op, grouped_quantized.MosaicMxGmm)
                and each.arguments.arguments["hooks"].out_forms for each in seen)
+
+    # A named MLP has the same quantizing store as a direct recipe chain.
+    # Its gate has already rounded before it becomes the up product's side.
+    gated = mlp.clone(activation="swiglu")
+    params = jax.eval_shape(gated.init, jax.random.key(1), inputs)
+    with (generation.assumed("sm103"), generation.run_precision(MXFP8), projection_role("mlp"),
+          tuning.seen() as seen, generation.routes() as routes):
+        result, _, _ = jax.eval_shape(with_gradients(gated.apply), params, inputs, inputs)
+    stores = [c.arguments.arguments["hooks"] for c in seen
+              if isinstance(c.op, grouped_quantized.MosaicMxGmm)]
+    assert result.shape == inputs.shape and any(h.out_forms and h.epilogue_axes for h in stores)
+    assert any(r.choice == generation.Choice.PROLOGUE_PULLBACK and r.kernel == "pallas" for r in routes)
 
     def train(x, w, g):
         y, pull = jax.vjp(lambda x, w: projections.recipe_projection(x, w, out_dtype=x.dtype), x, w)
@@ -119,6 +132,34 @@ def test_recipe_projections_consume_partial_rows_before_padding_and_quantization
     for got, want in zip(actual, expected, strict=True):
         assert got is not None
         np.testing.assert_array_equal(got, want)
+
+
+def test_a_cotangent_both_gradients_read_is_coded_by_one_launch_reading_it_once():
+    """A source two products read in both orientations (an MX projection's cotangent: its input gradient's
+    rows and its kernel gradient's transposed) is coded by one launch reading it once
+    (`MxFp8.quantized_both`, `rows.map_blocks`' orientations), bitwise each orientation's own quantization,
+    its scales tiled or not in each, its rows past a live bound read as zeros in both; and a B200's MX step
+    reads its cotangent in that one launch, where each orientation's launch read it apart."""
+    from dew.nn.kernels import lowered as lowered_ops
+
+    rng = np.random.default_rng(19001)
+    x = rng.standard_normal((2, 256, 256)) * np.exp2(rng.integers(-8, 8, (2, 256, 1)))
+    x, live = jnp.asarray(x, jnp.bfloat16), jnp.int32(200)
+    with generation.assumed("sm100", interpreted=True):
+        for tiled in itertools.product((False, True), repeat=2):
+            both = formats.MxFp8.quantized_both(x, live=live, tiled=tiled)
+            apart = (formats.MxFp8.quantized(x, live=live, tiled=tiled[0]),
+                     formats.MxFp8.quantized(x, transpose=True, live=live, tiled=tiled[1]))
+            for got, want in zip(jax.tree.leaves(both), jax.tree.leaves(apart), strict=True):
+                np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
+
+    shapes, step = ((384, 256), (1, 256, 128), (384, 128)), _mx_step(jnp.asarray([3], jnp.int32))
+    with generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]):
+        lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+    readers = [call for call in lowered_ops.custom_calls(lowered)
+               if any(shape == shapes[2] and kind == "bf16"
+                      for shape, kind in zip(call.operands, call.operand_types, strict=True))]
+    assert len(readers) == 1, readers
 
 
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])
@@ -471,11 +512,19 @@ def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():
         return gemm.block_scaled_gradient(lhs, rhs, sizes, gemm.MXFP8)
 
     spec = jax.ShapeDtypeStruct
-    with generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]):
-        lowered = jax.jit(gradient).lower(spec((896, 32), jnp.bfloat16), spec((896, 64), jnp.bfloat16),
-                                          spec((4,), jnp.int32))
-    launch, = [call for call, _ in kernel_launches(lowered) if call.name.startswith("dew_tgmm")]
-    assert launch.signature[1][0][0][:2] == (4, 32)
+    for depth in (32, 576):
+        with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
+              tuning.seen() as seen):
+            lowered = jax.jit(gradient).lower(spec((896, depth), jnp.bfloat16), spec((896, 64), jnp.bfloat16),
+                                              spec((4,), jnp.int32))
+            quoted, = [c.op._priced(c.arguments, c.config, generation.gpu_target()) for c in seen
+                       if isinstance(c.op, grouped_quantized.MosaicMxTgmm)
+                       and isinstance(c.config, tiling.Tiles)]
+        launch, = [call for call, _ in kernel_launches(lowered) if call.name.startswith("dew_tgmm")]
+        shape, dtype = launch.signature[1][0]
+        assert shape[:2] == (4, depth) and dtype == "f32"
+        assert quoted is not None
+        assert round(quoted.stored * quoted.step_seconds * quoted.bandwidth) == np.prod(shape) * 4
 
 
 @INTERPRETS
@@ -519,14 +568,11 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     for kernel in ("mosaic", "xla"):
         np.testing.assert_array_equal(product(kernel, tiled=True), product(kernel, tiled=False))
 
-    def step(x, w, cotangent):
-        return jax.vjp(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype), x, w)[1](
-            cotangent)
-
     shapes = ((384, 256), (2, 256, 256), (384, 256))
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
           generation.routes() as routes):
-        lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+        lowered = jax.jit(_mx_step(blocks)).lower(
+            *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
     assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
     # The step as a B200 runs it (its launches' branch alone): no scale laid out by a pass of its own.
     swizzles = _scale_swizzles(lowered)
@@ -606,6 +652,16 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
     for got_each, want_each in zip((got.codes, got.scales, hidden), want, strict=True):
         np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                       np.asarray(want_each).view(np.uint8))
+
+
+def _mx_step(blocks):
+    """An MX projection's reverse step over groups of `blocks` 128-row blocks: the input's and the matrices'
+    cotangents of a cotangent."""
+    def step(x, w, cotangent):
+        return jax.vjp(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype), x, w)[1](
+            cotangent)
+
+    return step
 
 
 def _scale_swizzles(lowered) -> list:
@@ -790,6 +846,48 @@ def _wide_concatenations(lowered) -> list:
 
 
 @pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
+def test_expert_gate_and_up_share_a_checkpoint_only_when_their_destinations_agree(preset):
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    from dew.nn import moe
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.residuals import Residual, recomputing
+
+    sizes = jnp.array([100, 0, 256], jnp.int32)
+    (rows, gate, up, down, dy), activation = _gated_experts(sizes)
+    pair = (Residual.GATE_PROJ, Residual.UP_PROJ)
+
+    def chain(rows, gate, up, down):
+        return moe._recipe_chain(rows, (gate, up, down), activation, sizes, rows.dtype)
+
+    with generation.run_precision(preset), projection_role("experts"):
+        reference = jax.jit(with_gradients(chain))(rows, gate, up, down, dy)
+        # A block of no rung keeps neither: one destination, the packed product saved whole, never split and
+        # joined again; a caller's own policy, outside any block's, keeps the one it names.
+        for policy, scope, widths in ((None, recomputing((), retained=()), [2 * gate.shape[-1]]),
+                                      (jax.checkpoint_policies.save_only_these_names(Residual.UP_PROJ),
+                                       contextlib.nullcontext(), [up.shape[-1]])):
+            with scope:
+                step = chain if policy is None else jax.checkpoint(chain, policy=policy)
+                saved = saved_residuals(step, rows, gate, up, down)
+            products = [a.shape[-1] for a, source in saved if isinstance(a, ShapedArray)
+                        and any(label in source for label in pair)]
+            assert products == widths, saved
+        for keep in (pair, pair[:1], pair[1:]):
+            policy = RematPolicy(save=keep)
+            with recomputing((), retained=keep):
+                step = jax.checkpoint(chain, policy=policy.checkpoint_policy())
+                saved = saved_residuals(step, rows, gate, up, down)
+                result = jax.jit(with_gradients(step))(rows, gate, up, down, dy)
+            products = [a.shape for a, source in saved if isinstance(a, ShapedArray)
+                        and any(label in source for label in pair)]
+            assert len(products) == 1 and products[0][-1] == len(keep) * gate.shape[-1], saved
+            for got, expected in zip(result, reference, strict=True):
+                np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
 def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_launch(preset):
     """A B200's grouped MX chain, lowered: its three products the template's, its hidden activation the gated
     quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them, and
@@ -797,15 +895,16 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     from jax.extend.mlir import ir
     from jax.extend.mlir.dialects import stablehlo
 
-    from dew.nn import programs
+    from dew.nn import moe, programs
+    from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.kernels.lowered import kernel_call, kernel_launches, read_operations
+    from dew.nn.residuals import Residual, recomputing
 
     sizes = jnp.asarray([256, 128, 384], jnp.int32)
     (rows, gate, up, down, _), activation = _gated_experts(sizes)
 
     def step(rows, gate, up, down):
-        return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
-                                        group_sizes=sizes)
+        return moe._recipe_chain(rows, (gate, up, down), activation, sizes, rows.dtype)
 
     specs = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (rows, gate, up, down))
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
@@ -813,7 +912,10 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
         with generation.routes() as routes:
             lowered = jax.jit(step).lower(*specs)
             program = jax.make_jaxpr(step)(*specs)
-        trained = jax.jit(with_gradients(step)).lower(*specs, specs[0])
+        kept = (Residual.GATE_PROJ, Residual.UP_PROJ)
+        with recomputing((), retained=kept):
+            checkpointed = jax.checkpoint(step, policy=RematPolicy(save=kept).checkpoint_policy())
+            trained = jax.jit(with_gradients(checkpointed)).lower(*specs, specs[0])
     # The down matrix and the joined gate/up bank each contract the routed rows once.
     gradients = [(tuple(shape for shape, _ in call.signature[1]), count)
                  for call, count in kernel_launches(trained) if call.name.startswith("dew_tgmm")]
@@ -840,6 +942,9 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     # The pullback reuses the packed gate and up input, whose last reader it is.
     (packed, outputs), = read_operations(trained, reused)
     assert packed[0][-1] == 2 * up.shape[-1] and outputs == (packed,)
+    assert not any(all(shape[:-1] == packed[0][:-1] and dtype == packed[1] for shape, dtype in operands)
+                   and sum(shape[-1] for shape, _ in operands) == packed[0][-1]
+                   for operands in _wide_concatenations(trained))
     choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
     assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 2, routes
     names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))

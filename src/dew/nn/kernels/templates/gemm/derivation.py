@@ -44,7 +44,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
             candidate, launch_of, grouped: bool, depths: tuple[int, ...] | None = None, ragged: bool = False,
             units: tuple[int, int, int] = (1, 1, 1), dense: bool = False,
             programs: int | None = None, outputs: tuple = (), hooked: bool = False,
-            step: Callable | None = None, walked_rows: int | None = None,
+            step: Callable | None = None, placed_step: Callable | None = None, walked_rows: int | None = None,
             walk: Callable | None = None, narrower: bool = False,
             turns_walk: Callable | None = None, gathered: Gathered | None = None,
             fits: Callable[[int, int], bool] | None = None, placed: dict | None = None) -> Tiles | None:
@@ -64,7 +64,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     `outputs`, the dtypes its tiles store, where the derivation states their staging (`_ring_staged`);
     `hooked`, whether a column-local epilogue's hook computes them, its tile read out a chunk at a time
     (`hooks.ColumnLocal`: its side tiles and outputs a chunk's beside the ring); `step(tile)`, the
-    launch's price of a step including its scales, gathers and decodes, else a plain step at `dtype`;
+    launch's lower bound per step including its scales, gathers and decodes, else a plain step at `dtype`.
+    Where ring placement changes the cost, `placed_step` prices the resident tile for selection.
     `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads;
     `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone,
     at staged widths too where the launch stages them whole (`narrower`, `_derived_columns`); `turns_walk`,
@@ -137,7 +138,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
                            multiprocessors=multiprocessors, target=target, candidate=candidate,
                            launch_of=launch_of, grouped=grouped, depths=depths, ragged=ragged, units=units,
                            dense=dense, programs=programs, outputs=outputs, hooked=hooked, step=step,
-                           walked_rows=walked_rows, walk=walk, narrower=narrower, gathered=gathered,
+                           walked_rows=walked_rows, placed_step=placed_step, walk=walk, narrower=narrower,
+                           gathered=gathered,
                            fits=fits,
                            placed={} if placed is None else placed)
     held = on(layouts)
@@ -152,8 +154,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
 def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, multiprocessors: int,
                 target, candidate, launch_of, grouped: bool, depths: tuple[int, ...] | None, ragged: bool,
                 units: tuple[int, int, int], dense: bool, programs: int | None, outputs: tuple, hooked: bool,
-                step: Callable | None, walked_rows: int | None, walk: Callable | None,
-                narrower: bool, gathered: Gathered | None,
+                step: Callable | None, placed_step: Callable | None, walked_rows: int | None,
+                walk: Callable | None, narrower: bool, gathered: Gathered | None,
                 fits: Callable[[int, int], bool] | None, placed: dict, halved: bool = False) -> Tiles | None:
     """Dew: `derived`'s tile on `layouts` at their accumulator turns, at the widths below the widest
     swizzle's where `halved` (`_derived_columns`)."""
@@ -171,8 +173,9 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
     if step is None:
         size = dtypes.itemsize_bits(dtype) / 8
         step = functools.partial(pricing.step_seconds, target=target, issued=dtype, itemsizes=(size, size))
-    price_of = functools.cache(functools.partial(  # each tile priced once (`_best_width`, `_scheduled`)
-        _tile_cost, family=family, rows=rows, width=width, padded=padded, step=step, walk=ranked))
+    cost = functools.partial(_tile_cost, family=family, rows=rows, width=width, padded=padded, walk=ranked)
+    price_of = functools.cache(functools.partial(cost, step=placed_step or step))
+    floor = functools.partial(cost, step=step) if placed_step else price_of
     # What a row of its tiles reads besides the callables its caller answers alike (`derived`'s `placed`).
     facts = (layouts, rows, depth, width, dtype, multiprocessors, target, grouped, depths, ragged, units,
              dense, outputs, hooked, walked_rows, narrower, gathered, walk is None)
@@ -191,12 +194,11 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
                                 layouts=layouts, target=target, programs=programs, price_of=price_of,
                                 outputs=outputs, hooked=hooked)
         def bound(block_m: int, block_n: int) -> tuple[float, float] | None:
-            # The least price of a row's tiles at every step on every layout, its placement's none: a tile's
-            # price reads its shape (`_tile_cost`), never its ring or its staging. None where the launch's
-            # walk ranks the tiles (its waves read the ring), or the target states no rate.
+            # Exclude only rows whose cheapest unplaced step already loses.
+            # A complete walk depends on placement and has no such bound.
             if ranked is not None:
                 return None
-            prices = [price_of(shaped(layout, block_m, block_n, step))
+            prices = [floor(shaped(layout, block_m, block_n, step))
                       for layout in layouts for step in steps]
             priced = [each for each in prices if each is not None]
             return min(priced) if len(priced) == len(prices) else None

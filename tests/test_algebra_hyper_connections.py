@@ -904,7 +904,7 @@ def _check_narrowed_forward_sm103(b300, hc: int, width: int, rank: int, bf16, nm
                      "fp8 narrowed sum", scaled=2e-2)
 
 
-def _check_gated_read_extras(step, typed, b300, hc: int, width: int, rank: int, bf16) -> None:
+def _check_gated_read_extras(step, scoped, typed, b300, hc: int, width: int, rank: int, bf16) -> None:
     """Verify `gemm_epilogue='xla'` stays off `read_reverse`, standalone bf16 `logistic` saves no fp32 slope,
     and `other` fusion applies strictly to autodiff `add_jaxvals_p` under fast numerics."""
     import numpy as np
@@ -921,11 +921,12 @@ def _check_gated_read_extras(step, typed, b300, hc: int, width: int, rank: int, 
     from dew.nn.numerics import Numerics
 
     wide_dim = hc * width
-    with compiling_for("sm103", b300), generation.chosen(gemm_epilogue="xla"), nn.logical_axis_rules(
-            DEFAULT_RULES):
-        xla_low = dew.jit(step).trace(*typed).lower()
-        xla_calls = [call.name.split("__")[0] for call in kernel_calls(xla_low, unrun=True)]
-    assert "gated_read_reverse" not in xla_calls, xla_calls
+    with compiling_for("sm103", b300), nn.logical_axis_rules(DEFAULT_RULES):
+        for call, choice in ((step, {"gemm_epilogue": "xla"}), (step, {"gated_read": "xla"}), (scoped, {})):
+            with generation.chosen(**choice):
+                xla_low = dew.jit(call).trace(*typed).lower()
+                xla_calls = [call.name for call in kernel_calls(xla_low, unrun=True)]
+            assert not any(name.startswith("gated_read_") for name in xla_calls), xla_calls
 
     x_spec = jax.ShapeDtypeStruct((2, 32, wide_dim), bf16)
     log_jaxpr = jax.make_jaxpr(lambda x, dy: jax.vjp(activations.logistic, x)[1](dy))(x_spec, x_spec)
@@ -1056,7 +1057,8 @@ def _check_gated_read_sm103(make_step, mode: str, hc: int, width: int, rank: int
     ]
     assert not f32_slopes, f32_slopes
     if mode == "unsharded":
-        _check_gated_read_extras(aot_step, typed, b300, hc, width, rank, bf16)
+        scoped = make_step(aot_site, local=True)
+        _check_gated_read_extras(aot_step, scoped, typed, b300, hc, width, rank, bf16)
 
 
 def test_a_gated_heads_projection_exposes_the_values_its_pullback_reads():
@@ -1117,10 +1119,13 @@ def test_a_gated_sites_backward_reaches_read_reverse_without_saving_an_f32_slope
     site = hyper_connections.GatedResidual(spec, width, dtype=bf16)
     f64_site = hyper_connections.GatedResidual(spec, width, dtype=jnp.float64)
 
-    def make_step(module, *, remat: bool = False):
+    def make_step(module, *, remat: bool = False, local: bool = False):
+        from dew import kernels
+
         def step(variables, streams, d_read, d_inj):
             def fwd(v, s):
-                out = module.apply(v, s)
+                with kernels.use(gated_read="xla") if local else contextlib.nullcontext():
+                    out = module.apply(v, s)
                 assert isinstance(out, hyper_connections.GatedRead)
                 return out.read, out.injection
 
