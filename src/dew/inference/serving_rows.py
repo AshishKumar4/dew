@@ -93,7 +93,8 @@ class Row:
     (`Admission.pending`)."""
     held: int = 0
     """The slots the row's cache holds once every call dispatched so far has run, at most: its prompt's
-    pieces, and a token a call's iteration once it draws (`Server._grown`)."""
+    pieces, and once it draws, its prompt and every draw read beside what the calls not yet read write
+    (`Server._grown`, `Server._settle`)."""
     due: int = 0
     """`held` once the call being prepared runs, which its dispatch makes `held` (`Server.step`)."""
     synced: int = 0

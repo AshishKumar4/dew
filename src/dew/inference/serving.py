@@ -1925,7 +1925,11 @@ class Server:
         """Read the previous call's draws into their rows, iteration by
         iteration and each iteration's tokens in order (one a token a step, a
         speculative block's kept slots); resolve the rows that ended at the
-        iteration's last."""
+        iteration's last. Each row that drew holds the slots of its prompt and
+        every draw read (one a token past its cache's own, which a next call may
+        feed) and at most what the call in flight writes (`Row.held`): a
+        speculative block's rejected proposals hold none, the next call writing
+        over them (row 19309: held grew by every call's whole block)."""
         if self._pending is None:
             return
         error, draws = jax.tree.map(_held_here, self._pending)
@@ -1960,6 +1964,7 @@ class Server:
                     _streamed(row)
                     self._finish(row, terminated=bool(draws.ended[step, slot]))
         for row in drew.values():
+            row.held = min(row.held, len(row.asked) + len(row.tokens) + self.written)
             _streamed(row)
 
     def _kept_history(self, slot: int, row: Row) -> None:

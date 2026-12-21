@@ -1258,6 +1258,28 @@ def test_speculative_rows_over_a_tight_pool_write_their_own_pages_alone_and_repl
         assert_same_draws(ticket.result(), alone)
 
 
+def test_speculative_rows_take_the_pages_of_their_kept_draws_and_their_calls_in_flight():
+    """Sampled speculative blocks (`Speculative(block=4)`) over pages of four, long budgets: a row holds the
+    pages of its prompt and its kept draws and of at most what the call in flight and the next write
+    (`Row.held`, read back to its kept draws as each call is read, `Server._settle`), whatever its
+    proposals' rejections, and draws what it draws alone (row 19309: its held slots grew by every call's
+    whole block, rejected proposals among them, and a pool grew or preempted at the block's rate)."""
+    model = decoder().clone(max_seq_len=256, num_nextn_predict_layers=1)
+    lone = TextGeneration(model, initialized(model), RunProcessor(Digits()),
+                          sampling=Sampling(temperature=1.0, strategy=Speculative(block=4)))
+    server = Server.from_task(lone, slots=2, capacity=256,
+                              cache=PagedKV(page_size=4, pages=128, prefix_cache=False))
+    tickets = [server.submit(prompt, 96, key=index) for index, prompt in enumerate(("12", "98"))]
+    while server.busy:
+        server.step()
+        for row in server._rows.values():
+            if row.prefilled == len(row.prompt):
+                kept = len(row.asked) + len(row.tokens)
+                assert len(row.pages) <= server.rows.needed(kept + 2 * server.written), (kept, len(row.pages))
+    for index, (ticket, prompt) in enumerate(zip(tickets, ("12", "98"), strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, 96, key=index))
+
+
 def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_them_to_their_reach():
     """A server whose caller names no cache, over rows of four times the measured crossover's capacity
     (`SHARED_PAGES_FROM`), pages its rows itself (`_laid`): its pool begins at every slot's crossover of
