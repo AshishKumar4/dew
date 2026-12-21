@@ -535,7 +535,7 @@ def test_a_save_writes_a_banks_trained_expert_off_its_own_leaf_building_no_bank(
     written = load_file(tmp_path / lora.PEFT_WEIGHTS)
     for name, layout in adapter.trained.items():
         kept = functools.reduce(lambda node, key: node[key], (*layout.paths[0][:-1], lora.KEPT_EXPERTS),
-                                params)
+                                {"params": params})
         np.testing.assert_array_equal(written[lora.PEFT_PREFIX + name], np.asarray(kept)[0].T)
 
 
