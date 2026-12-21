@@ -32,7 +32,7 @@ def _run_manual_moe_step(model, variables, tokens, *, passes: int):
     """Run an all-Manual `shard_map(check_vma=True)` MoE step with `ROUTER_COLLECTION` sows."""
     import numpy as np
 
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, options
     from dew.nn.moe import ROUTER_COLLECTION
 
     manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
@@ -53,7 +53,7 @@ def _run_manual_moe_step(model, variables, tokens, *, passes: int):
                                jnp.asarray(0.0, jnp.float32))[None]
 
     with generation.chosen(layer_scan="scanned"):
-        return _manual(
+        return options.jit(_manual)(
             variables, jax.device_put(tokens, jax.sharding.NamedSharding(
                 manual_mesh, jax.sharding.PartitionSpec("data"))))
 
@@ -390,7 +390,8 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids) -> 
                 jax.ShapeDtypeStruct((), jnp.int32, sharding=spec)).compile()
     analysis = compiled.memory_analysis()
     assert analysis is not None and analysis.host_temp_size_in_bytes > 0, analysis
-    assert any(i.op == "custom-call" and i.target in ("AllocateBuffer", "MoveToHost", "MoveToDevice")
+    assert any(i.op in ("copy-start", "copy-done")
+               or (i.op == "custom-call" and i.target == "AllocateBuffer")
                for i in hlo_instructions(compiled).values())
 
     # `_through_taps` normalizes mixed `FrozenDict`/`dict` subtrees and bare array leaves cleanly.
@@ -501,7 +502,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     from test_residual_reads import moved_reads
 
     from dew.nn.backbones.decoder_block import Mixture, RematPolicy
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, options
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.nn.residuals import Residual
 
