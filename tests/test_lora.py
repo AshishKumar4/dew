@@ -945,3 +945,92 @@ def test_an_adapted_dense_on_a_gpu_takes_its_inputs_forward_mode_derivative_thro
         out, tangent = jax.eval_shape(tangent_of, x)
     assert ("low_rank", "fused") in {(route.choice, route.kernel) for route in found}, found
     assert out.shape == tangent.shape == (3, 6)
+
+
+def _looped_experts() -> CausalTransformer:
+    """A two-layer decoder 32 wide of four experts, two a token, looped three passes, each later pass entered
+    through a bridge from the pass before it (`ResidualReads.bridge_init`, the loop's `loop_bridge`)."""
+    from model_support import TINY_DECODER
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import PassReads, ResidualReads
+
+    rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
+    return CausalTransformer(**{"vocab_size": 37, **TINY_DECODER, "tie_embeddings": False,
+                                "mixture": Mixture(experts=4, top_k=2),
+                                "loop": Loop(3, step_norm=False, rule=rule)})
+
+
+@attending("reference")
+def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_merges_and_saves_them(
+        tmp_path):
+    """An adapter over a looped decoder's expert banks (`ExpertLinear`: each expert its own factors, its
+    update two more of the dispatch's grouped products) that trains the loop's bridge whole (`LoRA.trained`,
+    PEFT's `modules_to_save`): drawn, it computes the base; the Trainer moves every bank's factors and the
+    bridge's gate and refinement and leaves the frozen base bitwise; its merge adds each expert's update into
+    its own matrix of the bank and computes the adapted model; its record rebuilds it; and saved as PEFT
+    writes it (each bank's factors `[experts, r, in]` and `[experts, out, r]`, the bridge's tensors beside
+    them and named in `modules_to_save`), it loads over the base onto the model the Trainer left."""
+    from flax import traverse_util
+
+    from dew.registry import from_record, to_record
+
+    model = _looped_experts()
+    tokens = np.asarray(jax.random.randint(jax.random.key(0), (2, 9), 0, 37))
+    variables = nn.unbox(model.init(jax.random.key(1), tokens[:, :-1]))
+    adapter = LoRA(rank=2, modules=("gate_proj", "up_proj", "down_proj"),
+                   trained=("loop_bridge",)).apply(model, variables, key=0)
+    banks = {path[1:] for path in adapter.targets if path[-2] == "experts"}
+    assert banks and len(banks) == len(adapter.targets), adapter.targets
+    assert {name.partition(".")[0] for name in adapter.trained} == {"loop_bridge"}, adapter.trained
+    np.testing.assert_allclose(adapter.model.apply(adapter.variables, tokens[:, :-1]),
+                               model.apply(variables, tokens[:, :-1]), rtol=1e-5, atol=1e-6)
+
+    rows = 2 * jax.device_count()
+    objective = LMObjective(adapter.model, tokens.shape[1] - 1, variables=adapter.variables, ema_decay=None)
+    trainer = Trainer(objective, optax.sgd(0.5), key=jax.random.key(3), mesh=MeshSpec(),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)))
+    initial = trainer.initial_state()
+    data = Loader(train=lambda partition: iter([{"text": tokens[np.arange(rows) % 2]}] * 3), val=None,
+                  records=rows, batch=rows)
+    state = trainer.fit(data, steps=3, log_every=3)
+    for before, after in zip(*(jax.tree.leaves(tree.variables[FROZEN]) for tree in (initial, state)),
+                             strict=True):
+        np.testing.assert_array_equal(before, after)
+    before, after = (traverse_util.flatten_dict(tree.variables["params"]) for tree in (initial, state))
+    moved = {path for path in after if not np.array_equal(before[path], after[path])}
+    wanted = ({(*bank, factor) for bank in banks for factor in lora.FACTORS}
+              | {("loop_bridge", name) for name in ("gate_logit", "adapter_a", "adapter_b")})
+    assert wanted <= moved, sorted(wanted - moved)
+
+    trained = jax.tree.map(np.asarray, state.variables)
+    adapted = adapter.model.apply(trained, tokens[:, :-1])
+    merged = adapter.merge(trained)
+    np.testing.assert_allclose(model.apply(merged, tokens[:, :-1]), adapted, rtol=1e-4, atol=1e-5)
+    bank = sorted(banks)[0]
+    held = traverse_util.flatten_dict(thaw(trained)["params"])
+    a, b = (held[(*bank, factor)].astype(np.float64) for factor in lora.FACTORS)
+    expected = held[(*bank, "kernel")] + adapter.scale(adapter.targets[("params", *bank)]) * np.einsum(
+        "eir,ero->eio", a, b)
+    np.testing.assert_allclose(traverse_util.flatten_dict(merged["params"])[(*bank, "kernel")], expected,
+                               rtol=1e-6, atol=1e-7)
+
+    record = lora.installed_adapter(adapter.model)
+    assert from_record(to_record(record)) == record and record.trained
+    rebuilt = Adapter.recorded(record.apply(model), trained, record)
+    np.testing.assert_array_equal(rebuilt.model.apply(trained, tokens[:, :-1]), adapted)
+
+    adapter.save(trained, tmp_path)
+    config = json.loads((tmp_path / lora.PEFT_CONFIG).read_text())
+    assert config["modules_to_save"] == ["loop_bridge"], config
+    written = load_file(tmp_path / lora.PEFT_WEIGHTS)
+    name = lora.PEFT_PREFIX + ".".join(bank)
+    for factor in lora.FACTORS:
+        np.testing.assert_array_equal(written[f"{name}.{factor}.weight"],
+                                      np.transpose(held[(*bank, factor)], (0, 2, 1)))
+    np.testing.assert_array_equal(written[lora.PEFT_PREFIX + "loop_bridge.gate_logit"],
+                                  held[("loop_bridge", "gate_logit")])
+    loaded = LoRA.load(model, variables, tmp_path)
+    assert loaded.targets == adapter.targets and loaded.trained.keys() == adapter.trained.keys()
+    np.testing.assert_array_equal(loaded.model.apply(loaded.variables, tokens[:, :-1]), adapted)

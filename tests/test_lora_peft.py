@@ -28,12 +28,12 @@ from reference_error import (
     assert_as_exact_over_orders,
     with_gradients,
 )
-from safetensors.numpy import load_file
+from safetensors.numpy import load_file, save_file
 from sampling_gate import assert_draws_as_declared
 from tool_support import run_from
 
 from dew import lora
-from dew.batch import merge
+from dew.batch import merge, thaw
 from dew.interop.pretrained import Pretrained
 from dew.lora import Adapter, LoRA, Target
 from dew.objectives.base import Step
@@ -445,3 +445,68 @@ def test_a_multi_axis_target_steps_as_its_flattened_matrix_does():
     with pytest.raises(GateFailure):
         assert_as_exact(adapted(faulted), peft, draw, "multi-axis LoRA at twice its scale",
                         seeds=MULTI_AXIS_SEEDS, truth_fn=flattened)
+
+
+MIXTRAL = ROOT / "tests" / "fixtures" / "hf" / "mixtral-tiny"
+
+
+@attending("reference")
+def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_experts_own(tmp_path):
+    """An adapter over a Mixtral source's experts, which its checkpoint writes an expert apart
+    (`block_sparse_moe.experts.3.w1.weight`, `WeightLayout.expert_index`) and Dew holds as one bank: its
+    factors one pair a bank (`[experts, in, r]` and `[experts, r, out]`), saved under each expert's own
+    names as PEFT adapts each expert's linear layer (`...experts.3.w1.lora_A.weight`, `[r, in]`), beside
+    the head it trains whole (`modules_to_save`); merged, each expert's matrix is its own plus its own update
+    (`W_e + s A_e B_e`, in float64 here); loaded, it computes what it computed; and a file that adapts some
+    of a bank's experts loads with zero factors for the rest, which update nothing."""
+    decoder = Pretrained.load(MIXTRAL, dtype="float32")
+    tokens = np.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
+    spec = LoRA(rank=2, modules=("w1", "w2", "w3"), alpha=4.0, trained=("lm_head",))
+    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
+    assert all(path[-2] == "experts" for path in adapter.targets), adapter.targets
+    assert set(adapter.trained) == {"lm_head.weight"}, adapter.trained
+    # Each B drawn off zero, so every expert's update moves its products.
+    params = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: (np.random.default_rng(len(path)).normal(0.0, 0.2, leaf.shape).astype(leaf.dtype)
+                            if path[-1].key == "lora_B" else leaf), adapter.variables["params"])
+    variables = {**adapter.variables, "params": params}
+    adapted = adapter.model.apply(variables, tokens)
+
+    merged = adapter.merge(variables)
+    np.testing.assert_allclose(decoder.model.apply(merged, tokens), adapted, rtol=1e-4, atol=1e-5)
+    whole = thaw(variables)
+    for path, target in adapter.targets.items():
+        node = whole
+        for name in path:
+            node = node[name]
+        kernel, a, b = (np.asarray(node[key], np.float64) for key in ("kernel", "lora_A", "lora_B"))
+        found = np.asarray(merged["params"][path[1]][path[2]][path[3]][path[4]]["kernel"])
+        np.testing.assert_allclose(found, kernel + adapter.scale(target) * np.einsum("eir,ero->eio", a, b),
+                                   rtol=1e-6, atol=1e-7)
+
+    adapter.save(variables, tmp_path / "whole")
+    written = load_file(tmp_path / "whole" / lora.PEFT_WEIGHTS)
+    config = json.loads((tmp_path / "whole" / lora.PEFT_CONFIG).read_text())
+    assert config["modules_to_save"] == ["lm_head"], config
+    gate = ("params", "layers_0", "mlp", "experts", "gate_proj")
+    held = {key: np.asarray(leaf) for key, leaf in
+            zip(lora.FACTORS, (params[gate[1]][gate[2]][gate[3]][gate[4]][key] for key in lora.FACTORS))}
+    prefix = lora.PEFT_PREFIX + "model.layers.0.block_sparse_moe.experts"
+    for expert in range(4):
+        for key in lora.FACTORS:
+            np.testing.assert_array_equal(written[f"{prefix}.{expert}.w1.{key}.weight"], held[key][expert].T)
+    assert lora.PEFT_PREFIX + "lm_head.weight" in written
+    loaded = LoRA.load(decoder.model, decoder.variables, tmp_path / "whole", layouts=decoder.layouts)
+    np.testing.assert_array_equal(loaded.model.apply(loaded.variables, tokens), adapted)
+
+    (tmp_path / "some").mkdir()
+    (tmp_path / "some" / lora.PEFT_CONFIG).write_text((tmp_path / "whole" / lora.PEFT_CONFIG).read_text())
+    save_file({key: value for key, value in written.items() if ".experts.3.w1." not in key},
+              str(tmp_path / "some" / lora.PEFT_WEIGHTS), {"format": "pt"})
+    some = LoRA.load(decoder.model, decoder.variables, tmp_path / "some", layouts=decoder.layouts)
+    node = thaw(some.variables)
+    for name in gate:
+        node = node[name]
+    for key in lora.FACTORS:
+        np.testing.assert_array_equal(np.asarray(node[key])[3], 0)
+        np.testing.assert_array_equal(np.asarray(node[key])[:3], held[key][:3])

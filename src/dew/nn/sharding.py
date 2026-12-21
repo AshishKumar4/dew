@@ -1942,25 +1942,26 @@ ADAPTER_RANK = "adapter_rank"
 
 LOW_RANK_FACTORS = ("lora_A", "lora_B")
 """The low-rank factors an adapted module holds beside its kernel (`dew.lora`): `lora_A` of shape
-`[in..., r]` and `lora_B` of `[r, out...]`, which it declares with the kernel's axes on each one's side
-of the rank (`factor_axes`)."""
+`[in..., r]` and `lora_B` of `[r, out...]`, an expert bank's each expert's (`[experts, in, r]` and
+`[experts, r, out]`), which it declares with the kernel's axes on each one's side of the rank
+(`factor_axes`)."""
 
 
-def factor_axes(kernel: LogicalAxes, factor: str, ndim: int) -> LogicalAxes | None:
+def factor_axes(kernel: LogicalAxes, factor: str, ndim: int, *, batch: int = 0) -> LogicalAxes | None:
     """The axes of a layer's low-rank `factor` (`LOW_RANK_FACTORS`) of `ndim` dimensions, under a
-    kernel declared `kernel`: `lora_A`'s are the kernel's leading `ndim - 1` axes, its inputs, then
-    `ADAPTER_RANK`; `lora_B`'s `ADAPTER_RANK` then the kernel's trailing `ndim - 1`, its outputs; none
-    under a kernel its module names no axes of (`kernel` empty). Read off the factor alone, so a tree
-    holding one factor without the other (an optimizer's masked partition, a parameter group) declares
-    it as the whole adapter does."""
-    sides = ndim - 1
+    kernel declared `kernel` whose leading `batch` axes each factor holds too (an expert bank's experts):
+    `lora_A`'s are those and the kernel's input axes after them, then `ADAPTER_RANK`; `lora_B`'s those,
+    `ADAPTER_RANK`, then the kernel's trailing output axes; none under a kernel its module names no axes
+    of (`kernel` empty). Read off the factor alone, so a tree holding one factor without the other (an
+    optimizer's masked partition, a parameter group) declares it as the whole adapter does."""
+    sides = ndim - 1 - batch
     if not kernel:
         return None
-    if not 0 < sides < len(kernel):
+    if not 0 < sides < len(kernel) - batch:
         raise ValueError(f"a {factor} of {ndim} dimensions does not split a kernel declared {kernel}")
     if factor == "lora_A":
-        return (*kernel[:sides], ADAPTER_RANK)
-    return (ADAPTER_RANK, *kernel[len(kernel) - sides:])
+        return (*kernel[:batch + sides], ADAPTER_RANK)
+    return (*kernel[:batch], ADAPTER_RANK, *kernel[len(kernel) - sides:])
 
 
 def looked_up(path, ndim: int) -> bool:

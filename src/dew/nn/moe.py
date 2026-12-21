@@ -53,6 +53,7 @@ from dew.nn.copies import compute_read, read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
+from dew.nn.expert_low_rank import LowRank, LowRankSite
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import narrower
@@ -806,7 +807,7 @@ class Layered(struct.PyTreeNode):
         return self.stack.dtype
 
 
-def _expert_kernel(path: tuple[str, ...]) -> bool:
+def expert_kernel(path: tuple[str, ...]) -> bool:
     """Whether a run's parameter at `path` is an `ExpertMLP`'s expert kernel (`EXPERT_AXES`)."""
     return len(path) >= 3 and path[-1] == 'kernel' and path[-2] in EXPERT_AXES and path[-3] == 'experts'
 
@@ -817,7 +818,7 @@ def _layered(value) -> bool:
 
 def holds_experts(params: Mapping) -> bool:
     """Whether a banked run's `params` hold an `ExpertMLP`'s expert kernels (`experts_apart`)."""
-    return any(map(_expert_kernel, leaves_by_path(params)))
+    return any(map(expert_kernel, leaves_by_path(params)))
 
 
 def experts_apart(variables: Mapping[str, Mapping]) -> dict:
@@ -827,7 +828,7 @@ def experts_apart(variables: Mapping[str, Mapping]) -> dict:
     params: dict = {}
     moved: dict = {}
     for keys, leaf in leaves_by_path(variables.get('params', {})).items():
-        node = moved if _expert_kernel(keys) else params
+        node = moved if expert_kernel(keys) else params
         for key in keys[:-1]:
             node = node.setdefault(key, {})
         node[keys[-1]] = leaf
@@ -930,7 +931,7 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array
                       group_sizes: jax.Array, dtype: Dtype | None, implementation: str,
                       precision: PrecisionLike, bias: jax.Array | None = None,
                       scatter: jax.Array | Combined | None = None,
-                      tensor_scale: jax.Array | None = None) -> jax.Array:
+                      tensor_scale: jax.Array | None = None, recipe: bool = True) -> jax.Array:
     """The grouped matmul of `x`'s expert-sorted rows, `[rows, in]`, through
     each expert's matrix in `kernel`, `[experts, in, out]`, `group_sizes`
     counting each expert's leading rows, under one precision contract for both
@@ -950,7 +951,8 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array
     layer too), scaled in the product's prologue (`_streamed`), but by a run's recipe, which takes them
     gathered; with `scatter`, each output row lands at its entry's row (`gemm.gemm`'s `scatter`, a
     permutation). `tensor_scale`, the rows' NVFP4 tensor scale under a delayed-scaling recipe that takes the
-    experts (`ExpertLinear.history`, `projections.recipe_projection`'s), which it requires (row 12721).
+    experts (`ExpertLinear.history`, `projections.recipe_projection`'s), which it requires (row 12721); none
+    where not `recipe` (an adapter's factors', `expert_low_rank`, which train in the compute dtype).
 
     `gemm.gemm` selects each grouped launch where it runs. Both 'auto' and
     'pallas' use this selection. 'xla' forces ragged dot, also the CPU route.
@@ -962,16 +964,16 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array
     compute = canonicalize_dtype(_mx_dtype_ref(x), _held(stack),
                                  *(() if bias is None else (bias,)), dtype=dtype)
     with projection_role("experts"):
-        if recipe_role() is not None and not packed:
+        if recipe and recipe_role() is not None and not packed:
             recipe_rows = x if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
-            recipe = projections.recipe_projection(
+            taken = projections.recipe_projection(
                 recipe_rows, stack if layer is None else stack[layer], group_sizes,
                 out_dtype=compute, bias=None if bias is None else rounded_operand(bias, compute),
                 tensor_scale=tensor_scale, rounded_to=compute)
         else:
-            recipe = None
-    if recipe is not None:
-        return _scattered(recipe, scatter)
+            taken = None
+    if taken is not None:
+        return _scattered(taken, scatter)
     tokens, rows, prologue = _streamed(_plain_rows(x, compute), compute, hooked=not packed)
     with _named(implementation):
         # A combined call's product weighs its rows in its own launch's call but where packed, of a stacked
@@ -1024,7 +1026,8 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
                   precision: PrecisionLike, activation: GatedActivation, limit: float | None,
                   scatter: jax.Array | Combined | None = None,
                   scales: tuple[jax.Array | None, ...] | None = None,
-                  noted: Callable[[jax.Array], None] | None = None) -> jax.Array:
+                  noted: Callable[[jax.Array], None] | None = None,
+                  adapted: Callable[..., jax.Array] | None = None) -> jax.Array:
     """A gated expert MLP's output (gate, up and down projections of `x`'s expert-sorted rows, the gated
     product of `activation` between them, clamped by `limit`), as `dew.nn.gated_mlp.fused_products` runs a
     dense one (row 1376): the gate and up projections one paired product, their roundings and their gated
@@ -1049,7 +1052,9 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
     `scatter`, `expert_projection`'s. `scales`, the gate's, up's and down's delayed-scaling NVFP4 tensor
     scales (`ExpertLinear.history`, row 12721) where a run's delayed recipe takes the experts, which runs
     them apart, and `noted`, what takes the down projection's rows (their gated product) as its recipe reads
-    them."""
+    them. `adapted(index, rows, out, scatter=None)`, where given, adds an adapter's update of the gate's, up's
+    and down's products (`ExpertProjection.updates`) to each one's output, which their pair, chain or
+    fused product holds no place for: they run apart."""
     compute, paired = _paired(x, gate, up, dtype)
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
     hook = (None if isinstance(activation, Situ) or separate_activation(activation)
@@ -1087,8 +1092,8 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
             whole=launched_whole(paired, down_stack, group_sizes, permutation), group_sizes=group_sizes,
             gather=rows, scatter=permutation, layer=down_layer, prologue=prologue.get('prologue'))
     # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
-    if paired is None or hook is None or not fused:
-        if (hook is not None and scales is None and noted is None
+    if paired is None or hook is None or not fused or adapted is not None:
+        if (hook is not None and scales is None and noted is None and adapted is None
                 and (chained := _recipe_chain(x, (gate, up, down), hook, group_sizes, compute)) is not None):
             return _scattered(chained, scatter)
         gate_scale, up_scale, down_scale = scales or (None, None, None)
@@ -1096,13 +1101,16 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
                                      (gate_scale, up_scale))
                               if paired is None else
                               _paired_call(paired, group_sizes, compute, implementation, precision))
+        if adapted is not None:
+            gate_rows, up_rows = adapted(0, x, gate_rows), adapted(1, x, up_rows)
         gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                               checkpoint_name(up_rows, Residual.UP_PROJ))
         hidden = named_gated_product(gated_product(activation)(*swiglu_clamped(gate_rows, up_rows, limit)))
         if noted is not None:
             noted(hidden)
-        return _computed(expert_projection(hidden, down, group_sizes, compute, implementation, precision,
-                                           scatter=scatter, tensor_scale=down_scale), compute)
+        out = _computed(expert_projection(hidden, down, group_sizes, compute, implementation, precision,
+                                          scatter=scatter, tensor_scale=down_scale), compute)
+        return out if adapted is None else adapted(2, hidden, out, scatter)
     gate_rows, up_rows, hidden = _paired_call(
         paired, group_sizes, compute, implementation, precision, epilogue=rounded_gated(hook, compute),
         named=(Residual.GATE_PROJ, Residual.UP_PROJ, None))
@@ -1350,6 +1358,11 @@ class ExpertLinear(nn.Module):
             self.history = (None if isinstance(self.kernel, formats.NvFp4)
                             else amax_history(self, 'amax_history', (self.in_features, self.features)))
 
+    def low_rank(self) -> LowRank | None:
+        """The update an adapter adds to this bank's products (`dew.lora`'s branch answers for a bank it
+        targets, `expert_low_rank`); None, the bank's products alone, for one it leaves be."""
+        return None
+
 
 type Projected = tuple[jax.Array, tuple[jax.Array, ...]]
 """What an expert layer's projection hands its dispatch (`expert_dispatch`): a row per slot, and the
@@ -1364,9 +1377,14 @@ def admitted_amax(x: jax.Array | Gathered | formats.MxFp8, group_sizes: jax.Arra
     (`projections.recipe_projection`): those `group_sizes` admits, the first `sum(group_sizes)` as
     computed in `compute` (a slot capacity dropped, past them, it never quantizes), finite
     (`projections.nvfp4_amax`); its derivative none (row 12721)."""
-    rows = x.decoded(compute) if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
+    rows = _whole_rows(x, compute)
     admitted = jnp.arange(rows.shape[0]) < jnp.sum(group_sizes)
     return jax.lax.stop_gradient(projections.nvfp4_amax(jnp.where(admitted[:, None], rows, 0)))
+
+
+def _whole_rows(x: jax.Array | Gathered | formats.MxFp8, compute: Dtype) -> jax.Array:
+    """`x`'s rows whole in `compute`: gathered where read where they lie, decoded where quantized."""
+    return x.decoded(compute) if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
 
 
 def expert_dispatch[Parameters](
@@ -2113,6 +2131,8 @@ class ExpertProjection:
     swiglu_limit: float | None
     dtype: Dtype
     delayed: tuple[bool, ...]
+    updates: tuple[LowRankSite | None, ...] = ()
+    """Each projection's adapter update (`ExpertLinear.low_rank`), its factors the parameters past the scales."""
     accepts_mxfp8: ClassVar[bool] = True
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
@@ -2123,6 +2143,8 @@ class ExpertProjection:
         # quantizes for each holding one, the dispatch's to return (`Projected`): the gate and up
         # projections' its rows', the down projection's its hidden rows'.
         scales = tuple(next(held) if delayed else None for delayed in self.delayed)
+        updates = (tuple(None if site is None else site.bound(held) for site in self.updates)
+                   or (None,) * len(self.delayed))
         hidden_rows: list[jax.Array] = []
 
         def observed() -> tuple[jax.Array, ...]:
@@ -2135,10 +2157,19 @@ class ExpertProjection:
 
         def linear(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array,
                    scatter: jax.Array | Combined | None = None,
-                   tensor_scale: jax.Array | None = None) -> jax.Array:
+                   tensor_scale: jax.Array | None = None, recipe: bool = True) -> jax.Array:
             return jnp.asarray(expert_projection(
                 x, kernel, sizes, self.dtype, self.implementation, self.precision, scatter=scatter,
-                tensor_scale=tensor_scale))
+                tensor_scale=tensor_scale, recipe=recipe))
+
+        def adapted(index: int, x, out: jax.Array, scatter: jax.Array | Combined | None = None) -> jax.Array:
+            # A projection's adapter update of the same rows (`LowRank.added`): its factors' products no
+            # recipe's, its dropout's rows whole.
+            update = updates[index]
+            if update is None:
+                return out
+            rows = x if update.seeds is None else _whole_rows(x, self.dtype)
+            return update.added(out, rows, functools.partial(linear, recipe=False), scatter)
 
         # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
         slots = tokens.slots if isinstance(tokens, Gathered) else None
@@ -2147,17 +2178,19 @@ class ExpertProjection:
         # covers both (residuals.RESIDUALS).
         if self.activation == 'relu2':
             up_scale, down_scale = scales
-            up = checkpoint_name(linear(tokens, kernels[0], tensor_scale=up_scale), Residual.UP_PROJ)
+            up = checkpoint_name(adapted(0, tokens, linear(tokens, kernels[0], tensor_scale=up_scale)),
+                                 Residual.UP_PROJ)
             hidden_rows.append(relu2(up))
-            out = checkpoint_name(linear(hidden_rows[0], kernels[1], slots, down_scale), Residual.DOWN_PROJ)
-            return out, observed()
+            out = adapted(1, hidden_rows[0], linear(hidden_rows[0], kernels[1], slots, down_scale), slots)
+            return checkpoint_name(out, Residual.DOWN_PROJ), observed()
         # The gate and up projections read the same rows: one paired product, their gated product its
         # epilogue and the down projection's prologue (`gated_experts`).
         gate, up, down = kernels
         out = checkpoint_name(gated_experts(
             tokens, gate, up, down, sizes, self.dtype, self.implementation, self.precision, self.activation,
             self.swiglu_limit, slots, scales=scales if any(self.delayed) else None,
-            noted=hidden_rows.append if self.delayed[-1] else None), Residual.DOWN_PROJ)
+            noted=hidden_rows.append if self.delayed[-1] else None,
+            adapted=adapted if any(update is not None for update in updates) else None), Residual.DOWN_PROJ)
         return out, observed()
 
 
@@ -2269,16 +2302,24 @@ class ExpertMLP(nn.Module):
                         if narrowed_before_dispatch(kernel, compute) else kernel
                         for name, kernel in zip(names, kernels, strict=True))
         histories = tuple(layer.history for layer in self._projections())
+        # Each projection's adapter update (`ExpertLinear.low_rank`), its factors carried after the scales.
+        updates = tuple(layer.low_rank() for layer in self._projections())
+        held = [update for update in updates if update is not None]
         project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,
-                                   compute, tuple(history is not None for history in histories))
+                                   compute, tuple(history is not None for history in histories),
+                                   tuple(None if update is None else update.site for update in updates)
+                                   if held else ())
         scales = delayed_scales(histories)
         joined = (initial if initial is not None and not self.scale_inputs
                   and initial.dtype == jnp.dtype(compute) else None)
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
         axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
-                  for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales))
+                  for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales),
+                *(axes for update, name in zip(updates, names, strict=True) if update is not None
+                  for axes in update.axes(EXPERT_AXES[name])))
+        factors = tuple(leaf for update in held for leaf in update.leaves())
         slots, observed = expert_dispatch(
-            project, x, indices, (*kernels, *scales), axes, num_experts=self.num_experts,
+            project, x, indices, (*kernels, *scales, *factors), axes, num_experts=self.num_experts,
             dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,
             input_weights=weights, capacity_factor=self.capacity_factor, gathered_project=project,
             sizes=sizes, combined=not self.scale_inputs, initial=joined, wire_dtype=compute)
