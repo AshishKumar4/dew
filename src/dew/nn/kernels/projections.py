@@ -846,8 +846,13 @@ def _chain_backward(recipe, activation, out_dtype, interpret, live, names, round
     backward = functools.partial(chained.backward, **rounding)
     joined = (functools.partial(chained.joined, **rounding) if grouped and chained.joined is not None
               else None)
-    return (*_chain_pulled(backward, activation, out_dtype, interpret, live, residuals, cotangent,
-                           joined=joined), None, None)
+    pulled = _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, cotangent,
+                           joined=joined)
+    # Each gradient placed as its operand is: a product's cotangent lies as the product laid it, which
+    # operands placed apart (a whole gate, an up split by its columns, the down its hidden rows follow) do
+    # not share.
+    x, w_ins, w_down, *_ = residuals
+    return (*jax.tree.map(placed_like, pulled, (x, w_ins, w_down)), None, None)
 
 
 def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, cotangent, *,
@@ -911,10 +916,7 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
         d_x, d_w = joined(x, w_ins, group_blocks, dy, interpret,
                           **held(() if codes is None else (codes.rows, codes.joined())))
         pieces = d_w if isinstance(d_w, tuple) else jnp.split(d_w, len(w_ins), axis=-1)
-        # Each matrix's gradient placed as the matrix is: the one product's pieces lie as it laid them, which
-        # matrices placed apart (a whole gate, an up split by its columns) do not share.
-        return d_x, tuple(placed_like(part.astype(w.dtype), w)
-                          for part, w in zip(pieces, w_ins, strict=True)), d_w_down
+        return d_x, tuple(part.astype(w.dtype) for part, w in zip(pieces, w_ins, strict=True)), d_w_down
     if gradients is None:
         gradients = pull(d_activated)
     pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks, *pair), masked(d_product))
