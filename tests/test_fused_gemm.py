@@ -133,6 +133,43 @@ def test_a_named_stage_must_run_inside_the_selected_backend(monkeypatch, stage):
         assert error.value.choice == stage
 
 
+def test_a_named_prologue_follows_a_widened_operand_without_a_tile_callback():
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def project(rows, matrix):
+        return rows.astype(jnp.float32) @ matrix
+
+    x = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((512, 256), jnp.float32)
+    with generation.assumed("sm90"), jax.default_matmul_precision("default"):
+        for choices, expected in (({}, False), ({"gemm_prologue": "fused"}, True),
+                                  ({"gemm_prologue": "fused", "grouped_matmul": "xla"}, False)):
+            with generation.chosen(**choices), tuning.seen() as seen:
+                jax.eval_shape(algebra.rewritten(project, kernels=True), x, w)
+            assert any(isinstance(c.op, grouped_matmul.MosaicGmm) for c in seen) == expected
+
+
+def test_a_bound_projection_cannot_hide_a_refused_named_consumer():
+    from dew import algebra
+    from dew.nn.dense import Dense
+    from dew.nn.kernels.selection import KernelRefused
+
+    layer = Dense(256, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+
+    def scaled(x, w, bias):
+        return layer.apply({"params": {"kernel": w}}, x) * bias[0]
+
+    args = [jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in ((256, 512), (512, 256), (256,))]
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        run = algebra.rewritten(scaled, kernels=True)
+        assert jax.eval_shape(run, *args).shape == (256, 256)
+        with generation.chosen(gemm_epilogue="fused"), pytest.raises(KernelRefused) as error:
+            jax.eval_shape(run, *args)
+        assert error.value.choice == generation.Choice.GEMM_EPILOGUE
+        assert error.value.first.code == "scalar_prefetch"
+
+
 def _weight_gradient(x, dy):
     rows = tuple(range(x.ndim - 1))
     return jax.lax.dot_general(x, dy, ((rows, rows), ((), ()))).astype(jnp.float32)
