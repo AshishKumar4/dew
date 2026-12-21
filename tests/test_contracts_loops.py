@@ -634,6 +634,46 @@ def test_a_reverse_rules_zero_for_a_reduced_matrix_is_typed_as_its_cotangent(axi
     assert zero == held.to_ct_aval() and "fsdp" in zero.sharding.spec.unreduced | zero.mat.unreduced, typed
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_spans_reverse_carries_a_reduced_matrixs_cotangent_typed_as_its_cotangent():
+    """A residual-read loop's spans (`spanned_run`) under a `shard_map` over two devices that checks its
+    values' variance, each feed-forward's output shifted by its input through a matrix the caller holds
+    reduced over the rows' axis (`lax.pcast` to reduced, a gathered weight's type), which each sub-block's
+    program closes over (an interceptor's trainable matrix, hoisted): the span's reverse walk carries that
+    matrix's cotangent from a zero typed as its cotangent, unreduced, and sums it on its own mesh, so the
+    step differentiates it (row 19291: a zero of the matrix's own reduced type seeded the walk)."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    rule = ResidualReads(block_size=4, read_at=TimeReads(knots=2, anchor_shift=True), adapter_rank=4)
+    model = CausalTransformer(vocab_size=37, num_layers=8, emb_features=64, num_heads=4, num_kv_heads=2,
+                              head_dim=16, mlp_features=128, loop=Loop(steps=2, step_norm=False, rule=rule))
+    tokens = jnp.asarray(np.random.default_rng(19291).integers(0, 37, (2, 16)), jnp.int32)
+    variables = model.init(jax.random.key(19291), tokens, train=True)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
+    whole, rows = jax.sharding.PartitionSpec(), jax.sharding.PartitionSpec("data")
+
+    def shifted(matrix):
+        def intercept(call, args, kwargs, context):
+            out = call(*args, **kwargs)
+            if context.method_name != "__call__" or context.module.name != "mlp":
+                return out
+            return out + (args[0] @ matrix.astype(args[0].dtype)).astype(out.dtype)
+        return intercept
+
+    @functools.partial(jax.shard_map, mesh=mesh, in_specs=(whole, rows), out_specs=whole, check_vma=True)
+    def gradient(matrix, batch):
+        def loss(matrix):
+            with nn.intercept_methods(shifted(jax.lax.pcast(matrix, "data", to="reduced"))):
+                out = model.apply(variables, batch, train=True)
+            return jax.lax.psum(jnp.sum(out.astype(jnp.float32)), "data")
+
+        return jax.grad(loss)(matrix)
+
+    matrix = jnp.zeros((64, 64), jnp.float32)
+    traced = jax.jit(gradient).trace(matrix, tokens)
+    assert traced.out_info.shape == matrix.shape
+
+
 SAVED_PULLBACK_SEEDS = 512
 """The saved later-pass pullbacks site's seeds at K=2, sized by `seeds_for` paired (armada, 12-21)."""
 
