@@ -205,17 +205,33 @@ distinct from pin/checksum/404 failures (exit 1)."""
 
 
 def _is_transient_download_error(error: BaseException) -> bool:
-    """Whether `error` is a transient transport or HTTP 429/5xx download outage (never pin/checksum/404)."""
+    """Whether `error` (or its Hub transport `__cause__`/`__context__`, e.g. `LocalEntryNotFoundError`
+    wrapping a 429/5xx or `httpx.TransportError`) is a transient download outage, never a 4xx/pin error."""
     import http.client
     import urllib.error
 
-    if isinstance(error, urllib.error.HTTPError):
-        return error.code == 429 or error.code >= 500
-    if isinstance(error, (urllib.error.URLError, http.client.IncompleteRead, ConnectionError, TimeoutError)):
-        return True
-    resp = getattr(error, "response", None)
-    code = getattr(resp, "status_code", None) if resp is not None else getattr(error, "code", None)
-    return isinstance(code, int) and (code == 429 or code >= 500)
+    try:
+        import httpx
+
+        transport_types: tuple[type[BaseException], ...] = (httpx.TransportError,)
+    except ImportError:
+        transport_types = ()
+
+    seen: set[int] = set()
+    cur: BaseException | None = error
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, urllib.error.HTTPError):
+            return cur.code == 429 or cur.code >= 500
+        if isinstance(cur, (urllib.error.URLError, http.client.IncompleteRead,
+                            ConnectionError, TimeoutError, *transport_types)):
+            return True
+        resp = getattr(cur, "response", None)
+        code = getattr(resp, "status_code", None) if resp is not None else getattr(cur, "code", None)
+        if isinstance(code, int):
+            return code == 429 or code >= 500
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
 
 
 def downloaded(url: str) -> bytes:

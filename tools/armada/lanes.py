@@ -9,8 +9,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Container, Mapping
+from collections.abc import Callable, Container, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -194,7 +195,19 @@ def lane_units(python: str, tests: list[str], within: float | None = None) -> di
     return units
 
 
-def gpu_prepared(python: str, tests: list[str], out: Path, *, processes: int, deadline: float) -> int:
+def _emit_fixture_infra(
+    out: Path, python: str, tests: list[str], expected_rows: list[str] | None, error: BaseException,
+) -> None:
+    """Write typed `fixture_infra` rows for every planned unit/file before pytest or prepare starts."""
+    names = expected_rows or [ci.row(python, file, "") for file in tests]
+    out.write_text(json.dumps({"rows": [
+        {"name": row_name, "exitCode": 75, "kind": "fixture_infra", "output": str(error)}
+        for row_name in names
+    ]}))
+
+
+def gpu_prepared(python: str, tests: list[str], out: Path, *, processes: int, deadline: float,
+                 expected_rows: list[str] | None = None) -> int:
     """A GPU lane's prepare, on its node's CPU before its files' GPU run (`gpu_lane`) and with no GPU drawn:
     each of `tests` run once in a process of its own on the CPU alone, under the prepare's word
     (tests/tier_wire.py's PREPARE, under which tests/conftest.py has each test prepare its check-1 sites'
@@ -221,8 +234,11 @@ def gpu_prepared(python: str, tests: list[str], out: Path, *, processes: int, de
     def left() -> float:
         return deadline - (time.monotonic() - began)
 
-    subprocess.run([f".venv-{python}/bin/python", "tools/fetched_fixtures.py", "fetch"], check=True,
-                   timeout=max(1.0, left()))
+    try:
+        ci.session.fetch_fixtures(python, max(1.0, left()))
+    except ci.session.FixtureFetchInfra as error:
+        _emit_fixture_infra(out, python, tests, expected_rows, error)
+        return 1
     units = ci.lane_units(python, tests, max(1.0, left()))
     verdicts = {name: out.with_name(f"{out.name}.{index}") for index, name in enumerate(units)}
     threads = str(max(1, ci.prepares.booked_cpus() // processes))
@@ -287,6 +303,30 @@ def lane_measures(python: str, units: dict[str, tuple[str, str, str]], held: str
             or borrowed.get(ci.grading.owning(file)) for name, (file, group, _) in units.items()}
 
 
+def _write_lane_verdict(
+    out: Path,
+    python: str,
+    units: Mapping[str, tuple[str, str, str]],
+    tests: list[str],
+    rows_by_unit: Mapping[str, list[dict]],
+    unheld: Mapping[str, str],
+    short: Mapping[str, str],
+    unstarted_why: str,
+) -> None:
+    """Atomically write the combined lane verdict `out` from cached per-unit rows plus stale placeholders
+    for not-yet-completed units and `unheld` units (row 19207)."""
+    rows = [{**verdict, "output": f"{short[name]}\n{verdict.get('output', '')}"} if name in short else verdict
+            for name in tests if name in rows_by_unit
+            for verdict in rows_by_unit[name]]
+    rows += [ci.stale_row(python, units[name][0], ci.varied(units[name][1], units[name][2]), unstarted_why)
+             for name in tests if name not in rows_by_unit]
+    rows += [ci.stale_row(python, file, ci.varied(group, variant), unheld[name])
+             for name, (file, group, variant) in units.items() if name in unheld]
+    tmp = out.with_name(f"{out.name}.tmp")
+    tmp.write_text(json.dumps({"rows": rows}))
+    tmp.replace(out)
+
+
 def _run_lane_units(
     python: str,
     units: Mapping[str, tuple[str, str, str]],
@@ -304,23 +344,23 @@ def _run_lane_units(
     cache: str,
     common: str,
     network: bool,
-) -> tuple[set[str], list[str]]:
-    """Run `tests` within `budget` and optional shared `task_ends`, returning `(started, unstarted)`."""
+    held_class: str,
+    on_unit_verdict: Callable[[str], None],
+    on_unit_done: Callable[[str], None],
+) -> None:
+    """Run `tests` within `budget` and optional shared `task_ends`, reusing preflight `held_class` and
+    flushing changed snapshots through the lane's single aggregate verdict owner (row 19207)."""
     waiting = sorted(tests, key=lambda name: -holds[name])
     running: dict[concurrent.futures.Future, str] = {}
-    started: set[str] = set()
-    unstarted: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(processes) as pool:
         while waiting or running:
             rem = None if task_ends is None else task_ends - time.monotonic()
             if waiting and rem is not None and rem <= 0:
-                unstarted.extend(waiting)
                 waiting.clear()
             free = budget - sum(holds[name] for name in running.values())
             fits = next((name for name in waiting if holds[name] <= free), None)
             if fits is not None and len(running) < processes:
                 waiting.remove(fits)
-                started.add(fits)
                 # Its pool taken at its first op, or grown where it holds the whole share, as this lane
                 # says whatever its own environment does: a GPU node's session grows every job's pool.
                 environ = {"XLA_PYTHON_CLIENT_MEM_FRACTION": str(shares[fits] / total),
@@ -331,15 +371,17 @@ def _run_lane_units(
                 running[pool.submit(ci.tested, python, [file], group, verdicts[fits], unit_deadline, cache,
                                     ci.session.GRACE, common,
                                     {**environ, **(ci.VARIANTS[variant][1] if variant else {})}, None,
-                                    network, variant=variant, publish_by=task_ends)] = fits
+                                    network, variant=variant, publish_by=task_ends,
+                                    held_class=held_class,
+                                    on_local_verdict=lambda name=fits: on_unit_verdict(name))] = fits
                 continue
             if not running:
                 break
             done, _ = concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)
             for future in done:
+                name = running.pop(future)
                 future.result()
-                del running[future]
-    return started, unstarted
+                on_unit_done(name)
 
 
 def _remaining_task_budget(task_deadline: float | None) -> float | None:
@@ -379,15 +421,7 @@ def _lane_preflight(
     try:
         if (rem := left()) is not None and rem <= 0:
             return None
-        try:
-            subprocess.run(
-                [f".venv-{python}/bin/python", "tools/fetched_fixtures.py", "fetch"],
-                check=True, timeout=rem,
-            )
-        except subprocess.CalledProcessError as error:
-            if error.returncode == 75:
-                raise ci.session.FixtureFetchInfra("transient fixture download failure") from error
-            raise
+        ci.session.fetch_fixtures(python, rem)
         if (rem := left()) is not None and rem <= 0:
             return None
         mem_answers = ci.run_keys.gpu_query("memory.total,memory.reserved", timeout=rem)
@@ -447,11 +481,7 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     try:
         preflight = _lane_preflight(python, tests, network, task_ends)
     except ci.session.FixtureFetchInfra as error:
-        names = expected_rows or [ci.row(python, file, "") for file in tests]
-        out.write_text(json.dumps({"rows": [
-            {"name": row_name, "exitCode": 75, "kind": "fixture_infra", "output": str(error)}
-            for row_name in names
-        ]}))
+        _emit_fixture_infra(out, python, tests, expected_rows, error)
         return ci.running.told(out, 0)
     if preflight is None:
         return _emit_unstarted_lane(out, python, tests, expected_rows, unstarted_why)
@@ -495,19 +525,34 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     # Before any test writes under tests/, the inputs every file's key hashes.
     common = ci.lane_inputs(python)
     verdicts = {name: out.with_name(f"{out.name}.{index}") for index, name in enumerate(tests)}
-    started, unstarted = _run_lane_units(
+    verdict_lock = threading.Lock()
+    rows_by_unit: dict[str, list[dict]] = {}
+    wrote_aggregate = False
+
+    def publish_unit(name: str) -> None:
+        nonlocal wrote_aggregate
+        unit_rows = json.loads(verdicts[name].read_text())["rows"]
+        with verdict_lock:
+            if rows_by_unit.get(name) == unit_rows and wrote_aggregate:
+                return
+            rows_by_unit[name] = unit_rows
+            _write_lane_verdict(
+                out, python, units, tests, rows_by_unit, unheld, short, unstarted_why,
+            )
+            wrote_aggregate = True
+
+    def ensure_unit(name: str) -> None:
+        if name not in rows_by_unit:
+            publish_unit(name)
+
+    _run_lane_units(
         python, units, tests, holds, shares, verdicts,
         budget=budget, total=total, processes=processes, threads=threads,
         deadline=deadline, task_ends=task_ends, cache=cache, common=common, network=network,
+        held_class=held, on_unit_verdict=publish_unit, on_unit_done=ensure_unit,
     )
-    rows = [{**verdict, "output": f"{short[name]}\n{verdict.get('output', '')}"} if name in short else verdict
-            for name in tests if name in started
-            for verdict in json.loads(verdicts[name].read_text())["rows"]]
-    rows += [ci.stale_row(python, units[name][0], ci.varied(units[name][1], units[name][2]), unstarted_why)
-             for name in unstarted]
-    rows += [ci.stale_row(python, file, ci.varied(group, variant), unheld[name])
-             for name, (file, group, variant) in units.items() if name in unheld]
-    out.write_text(json.dumps({"rows": rows}))
+    if not wrote_aggregate:
+        _write_lane_verdict(out, python, units, tests, rows_by_unit, unheld, short, unstarted_why)
     return 0
 
 
@@ -548,8 +593,9 @@ def lane_asked(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
             parser.error("gpu-lane --prepare names its --tests, and takes neither --network nor --cache")
         prepare_budget = _remaining_task_budget(args.task_deadline)
         prepare_deadline = args.deadline if prepare_budget is None else min(args.deadline, prepare_budget)
+        expected = args.expected_rows.split() if args.expected_rows else None
         return ci.gpu_prepared(ci.PYTHONS[0], args.tests.split(), args.out, processes=args.processes,
-                               deadline=prepare_deadline)
+                               deadline=prepare_deadline, expected_rows=expected)
     if args.cache is None:
         parser.error("gpu-lane names the test cache's policy (--cache)")
     tests = args.tests.split() if args.tests is not None else list(ci.network_files(ci.PYTHONS[0]))

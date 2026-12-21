@@ -111,10 +111,10 @@ if [ "${_NVGPU_LEAN_BOOT_ONLY:-}" = "1" ]; then
 fi
 
 if [ -n "${DEW_TASK_DEADLINE_AT:-}" ]; then
-  # One supervisor owns the bootstrap process group, non-reentrant signal unwinding (SIGTERM/SIGINT raise
-  # to unwind `proc.wait` cleanly before group reap), staging cleanup, and stale-verdict handoff.
+  # Reuse Armada's process-group/lifeline owner (`tools/armada/child_groups.py`) for bootstrap launch,
+  # teardown, non-reentrant signal unwinding, staging cleanup, and stale-verdict handoff (row 19208).
   exec python3 -c '
-import os, pathlib, shutil, signal, subprocess, sys, tempfile, time
+import importlib.util, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
 
 class Cancelled(BaseException):
     def __init__(self, sig):
@@ -125,25 +125,18 @@ deadline_at = float(os.environ["DEW_TASK_DEADLINE_AT"])
 rem = deadline_at - time.time()
 if rem <= 0:
     os.execvpe(cmd[0], cmd, dict(os.environ))
+cg_path = pathlib.Path(script).resolve().parent / "armada" / "child_groups.py"
+spec = importlib.util.spec_from_file_location("armada_child_groups", cg_path)
+assert spec is not None and spec.loader is not None
+child_groups = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(child_groups)
 cache = os.environ["NVGPU_LEAN_CACHE"]
 os.makedirs(cache, exist_ok=True)
 stage_root = None
 proc = None
+stopped = False
+surviving = []
 raw = None
-
-def stop_group(sig):
-    try:
-        os.killpg(proc.pid, sig)
-    except ProcessLookupError:
-        pass
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
 
 def on_signal(signum, _frame):
     global pending_sig, raise_on_signal
@@ -169,7 +162,7 @@ try:
         "_NVGPU_LEAN_ENV_OUT": str(env_out),
         "NVGPU_LEAN_STAGE_ROOT": stage_root,
     }
-    proc = subprocess.Popen(["bash", script], env=boot_env, start_new_session=True)
+    proc = child_groups.start(["bash", script], env=boot_env)
     try:
         raise_on_signal = True
         if pending_sig is not None:
@@ -183,18 +176,28 @@ try:
 except subprocess.TimeoutExpired:
     expired = True
     if proc is not None:
-        stop_group(signal.SIGTERM)
+        surviving = child_groups.stop([proc], grace=5.0, interrupt=signal.SIGTERM)
+        stopped = True
     rc = 124
 except Cancelled as exc:
     if proc is not None:
-        stop_group(exc.sig)
+        surviving = child_groups.stop([proc], grace=5.0, interrupt=exc.sig)
+        stopped = True
     rc = 128 + exc.sig
 finally:
     raise_on_signal = False
-    if stage_root is not None:
+    if proc is not None and not stopped:
+        surviving = child_groups.stop([proc])
+    if stage_root is not None and not surviving:
         shutil.rmtree(stage_root, ignore_errors=True)
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 signal.signal(signal.SIGINT, signal.SIG_DFL)
+if surviving:
+    print(
+        f"nvgpu_lean_run: bootstrap process(es) {surviving} outlived SIGKILL; refusing handoff",
+        file=sys.stderr,
+    )
+    raise SystemExit(125)
 if pending_sig is not None:
     raise SystemExit(128 + pending_sig)
 if expired:
