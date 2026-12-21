@@ -663,7 +663,16 @@ def test_the_fused_norms_and_products_hold_every_order():
     is a normal float32 and the plain formula, the norm and the product as written, is."""
     import test_norm_swiglu as norms
 
+    from dew.nn.kernels import norm_swiglu
+    from dew.nn.norms import _rms_body
     from dew.nn.sharding import MLP_HIDDEN, RESIDUAL
+
+    def projected(rows, scale):
+        statistic = jax.lax.stop_gradient(jnp.square(rows).sum(axis=-1, keepdims=True))
+        body = functools.partial(_rms_body, epsilon=1e-6, dtype=rows.dtype, scale_offset=False,
+                                 scale_after_cast=False, fp32_statistics=True)
+        return norm_swiglu.rms_norm(rows, scale, 1e-6, rows.dtype, offset=False, after_cast=False,
+                                    portable=body, axes=RESIDUAL, total=statistic)
 
     rows = (2, 3, 16)
     x, branch, gate, up = normal_draw(2661, rows, rows, rows, rows)
@@ -704,6 +713,8 @@ def test_the_fused_norms_and_products_hold_every_order():
                                           plain_sinkhorn, (mixing,), (dmixing,), mixed),
         "a memory's blend": (norms.fused_blend(axes=RESIDUAL), plain_blend, (lanes, blend, rate, total),
                              (dlanes, dblend, drate, dtotal), blended),
+        "a projection's RMS norm": (projected, lambda x, w: plain_rms(x) * w, (x, scale), (dx, dscale),
+                                    cotangent),
         "an unweighted RMS norm": (norms.fused_unweighted(1e-6, axes=RESIDUAL), plain_rms, (x,), (dx,),
                                    cotangent),
         "an RMS norm with an activation": (norms.fused_activated(1e-6, jax.nn.swish, axes=RESIDUAL),

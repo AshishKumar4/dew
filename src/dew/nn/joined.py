@@ -58,6 +58,7 @@ from .kernels.projections import (
     recipe_joins,
     recipe_takes,
     shard_placement,
+    squared_product,
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
 from .kernels.templates.gemm import launched_whole
@@ -216,11 +217,11 @@ def join_case(projections: Sequence[nn.Module], x: jax.Array | jax.ShapeDtypeStr
               widths: bool = True) -> JoinCase:
     """The `JoinCase` of `projections` over their input `x`, their agreement in width asked where `widths`
     (`_agree`: a concatenation's projections are each their own width, `concatenates`)."""
-    found = projections_of(projections)
+    found = projections_of(projections, x.shape[-1])
     wide, kept = False, True
     # Projections not all plain Denses no join takes (the `dense` requirement): their product's width is moot.
-    if found.leaves is not None and plain_denses(projections):
-        first = projections[0]
+    if found.leaves is not None:
+        first = found.leaves.layers[0]
 
         # The dtype the first's call computes its product in, its input, kernel and stored bias promoted as
         # its call promotes them (`prepared`, `Dense._linear`), read abstractly: no cast is traced.
@@ -232,7 +233,8 @@ def join_case(projections: Sequence[nn.Module], x: jax.Array | jax.ShapeDtypeStr
         # A cast of the input (fp32 rows into fp16 projections) widens each call's input cotangent back
         # before they sum, where one product sums them in fp16: two partials of 40,960 its infinity.
         kept = rows.dtype == x.dtype
-    return JoinCase(projections=found, uniform=_agree(projections, widths=widths), wide=wide, kept=kept)
+    return JoinCase(projections=found, uniform=found.dense and _agree(projections, widths=widths),
+                    wide=wide, kept=kept)
 
 
 def _agree(projections: Sequence[nn.Module], *, widths: bool) -> bool:
@@ -293,10 +295,18 @@ def concatenates(projections: Sequence[nn.Module], x: jax.Array) -> TypeGuard[Se
     intercepting or caller capturing one's own call, no recipe taking them apart, a 16-bit product, each
     kernel held) but their widths' agreement, which a concatenation, each its own columns, does not ask.
     Initialization creates each projection's parameters through its own call."""
+    return _concatenation(projections, x) is not None
+
+
+def _concatenation(projections: Sequence[nn.Module], x: jax.Array):
+    """Read the accepted kernels and their recipe once, including for a single projection."""
     if projections[0].is_initializing():
-        return False
+        return None
     case = join_case(projections, x, widths=False)
-    return all(requirement.holds(case) for requirement in JOIN_SUPPORTS)
+    leaves = case.projections.leaves
+    if leaves is None or not all(rule.holds(case) for rule in JOIN_SUPPORTS):
+        return None
+    return leaves, case.projections.recipe
 
 
 @dataclasses.dataclass(frozen=True)
@@ -319,6 +329,37 @@ def prepared(x: jax.Array, projections: Sequence[Dense], leaves: Leaves) -> Prep
     return Prepared(inputs, kernels, biases, leaves.stored)
 
 
+def _projection(projection: nn.Module, x: jax.Array):
+    """A plain projection's one promoted read and the shard map gathering
+    its weight. No consumer may bypass a wrapper or an observed call."""
+    if not x.size or (plan := _concatenation((projection,), x)) is None:
+        return None
+    leaves, recipe = plan
+    if leaves.stored[0] is not None:
+        return None
+    operands = prepared(x, leaves.layers, leaves)
+    inputs, matrix = operands.inputs[0], operands.kernels[0]
+    layer, = leaves.layers
+    shards = mapped_shards(inputs, (matrix,), (kernel_path(layer),), inputs.dtype, layer.precision)
+    return inputs, matrix, shards, recipe, layer.precision
+
+
+def squared_dense(projection: nn.Module, x: jax.Array, name):
+    """Project rows with their squared block sums when that regional price wins."""
+    if (plan := _projection(projection, x)) is None:
+        return None
+    inputs, matrix, shards, recipe, precision = plan
+    if recipe or (shards is None and not launched_whole(inputs, matrix)):
+        return None
+
+    def local(tokens, weight):
+        rows = tokens.reshape(-1, tokens.shape[-1])
+        out = squared_product(rows, weight, name, precision=precision)
+        return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
+
+    return _mapped(local, inputs, (matrix,), shards)
+
+
 def mapped_with(projection: Dense, x: jax.Array, after: Callable[..., jax.Array], *rows: jax.Array
                 ) -> jax.Array | None:
     """`after(projection(x), *rows)` where a launch takes each device's rows' product of `projection`
@@ -328,22 +369,17 @@ def mapped_with(projection: Dense, x: jax.Array, after: Callable[..., jax.Array]
     (`fusion._narrowed`'s epilogue); its operands cast as the projection's own call casts them (`prepared`).
     None elsewhere (no such split, a projection with a bias, or one no join takes as its own plain product,
     `concatenates`): the caller's own call then."""
-    if not concatenates((projection,), x) or projection.use_bias:
+    if (plan := _projection(projection, x)) is None:
         return None
-    leaves = _leaves((projection,), x.shape[-1])
-    assert leaves is not None  # a join takes held kernels alone (`concatenates`)
-    operands = prepared(x, (projection,), leaves)
-    inputs, kernel = operands.inputs[0], operands.kernels[0]
-    shards = mapped_shards(inputs, (kernel,), (kernel_path(projection),), inputs.dtype, projection.precision)
+    inputs, kernel, shards, _, _ = plan
     if shards is None:
         return None
-    split, gathered = shards
     dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
 
     def taken(product):
         def each(inputs, kernel, *rows):
             return after(product(inputs, kernel), *rows)
-        return on_shards(each, split, (inputs, kernel, *rows), gathered=gathered)
+        return _mapped(each, inputs, (kernel, *rows), shards)
 
     return _biased(projection, inputs, kernel, dimensions, None, lambda bias: bias, taken=taken)
 

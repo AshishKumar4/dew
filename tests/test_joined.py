@@ -456,14 +456,14 @@ def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(rows
     """A gated residual site's projections of rows of 8,192 on a compile-only B300
     (`joined.concatenated_dense`: a site's 320-wide rank beside its 4-wide inject, and two whole-tile
     widths), lowered and compiled end to end with gradients: side by side where `gemm_route.beside_pays`
-    prices no slower (whole tiles), else one concatenated launch (`(320, 4)`), with one shared forward
-    launch covering `sum(widths)`, one shared input-gradient launch, one shared kernel-gradient launch,
+    prices no slower (whole tiles), else an unpadded dot for the joined width (`(320, 4)`), with one
+    shared forward, one shared input gradient and one shared kernel gradient,
     split outputs of the declared shapes, and zero register spills (rows 17769, 17970, 17978)."""
     from kernel_compile import compiling_for
 
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
     from dew.nn.kernels.templates import assembled, refusals
 
     pair = _ConcatenatedPair(widths=widths)
@@ -478,6 +478,23 @@ def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(rows
     assert not refusals.misses()
     outputs, _, _ = traced.out_info
     assert tuple(out.shape for out in outputs) == ((1, rows, widths[0]), (1, rows, widths[1]))
+    if not beside:
+        # The local dot wins for the unaligned width. Each contraction must
+        # still see both sets of columns together at their actual extent.
+        def shapes(op):
+            if op.name == "stablehlo.dot_general":
+                return typed(op.operands), typed(op.results)
+            return None
+
+        tokens = (x.shape, "bf16")
+        bank = ((x.shape[-1], sum(widths)), "bf16")
+        joined = ((1, rows, sum(widths)), "bf16")
+        gradient = ((sum(widths), x.shape[-1]), "bf16")
+        dots = read_operations(lowered, shapes)
+        assert len(dots) == 3 and set(dots) == {
+            ((tokens, bank), (joined,)), ((joined, tokens), (gradient,)), ((joined, bank), (tokens,))}
+        assert not kernel_calls(lowered, unrun=True)
+        return
     forwards = [obs for obs in launches
                 if isinstance(obs.op, grouped_matmul.MosaicGmm) and not obs.arguments.arguments["trans_rhs"]]
     input_grads = [obs for obs in launches

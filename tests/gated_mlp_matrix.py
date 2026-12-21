@@ -31,7 +31,7 @@ CHOICES = frozenset({"gated_mlp"})
 """The `generation.CHOICES` entries the cells run."""
 KERNELS = {"gated_mlp": frozenset({"fused", "wide"})}
 """The paired and wide-accumulator forms, each exercised against the projections apart."""
-NAMED = {"grouped_matmul": "mosaic", "swiglu": "xla"}
+NAMED = {"grouped_matmul": "mosaic"}
 """The layer's other choices as every cell names them."""
 
 
@@ -99,7 +99,8 @@ def a_fused_mlps_training_step_is_on_par(case: tuple[str, ...]) -> None:
 
     def under(kernel, run):
         def arm(*operands):
-            with generation.chosen(**NAMED, gated_mlp=kernel):
+            activation = {"swiglu": "xla"} if kernel == "apart" else {}
+            with generation.chosen(**NAMED, gated_mlp=kernel, **activation):
                 return run(*operands)
         return arm
 

@@ -17,14 +17,9 @@ from .grouped_mosaic import (
     Extents,
     SpanWalks,
     _beside_widths,
-    _epilogue_sides,
-    _hook_work,
     _Mosaic,
-    _multiprocessors,
     _PaddedArgument,
     _ranged_dims,
-    _rows_bytes,
-    _side_bytes,
     _side_dims,
     _width,
 )
@@ -341,8 +336,7 @@ class MosaicTgmm(_Mosaic):
         side operands' bytes an output element beside it (a momentum's fp32 tile, a column's vectors: read
         whatever hides their latency), and each tile's wait on them, staged whole a share a tile
         (`mosaic_tgmm._side_tiles`), where its family copies them as it finishes (`pricing.side_awaits`)."""
-        from .templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, row_tiles
-        from .templates.gemm.locality import effective_hooks
+        from .templates.gemm import mosaic_tgmm, row_tiles
 
         transpose_seconds = 0.0
         if tile.swapped:
@@ -359,11 +353,7 @@ class MosaicTgmm(_Mosaic):
         tail = self._planned_tail(ba, tile, target)
         ba = self._aligned(ba, target, config=tile)
         depth, _, width = self._generated_extents(ba)
-        # The rows' bytes their prologue's side tiles' too (`_rows_bytes`: a parted prologue's ranges).
-        itemsizes = (_rows_bytes(ba), jax.dtypes.itemsize_bits(ba.arguments['cotangent'].dtype) / 8)
-        step = pricing.step_seconds(tile, target, itemsizes, issued=self._operand_dtype(ba),
-                                    terms=mosaic_gpu.formed_terms(self._formed(ba)),
-                                    gathered_dtypes=self._gathered_dtypes(ba), gathered_steps=True)
+        itemsizes, step = self._priced_step(ba, tile, target)
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=True)
         groups = ba.arguments['sizes'].shape[0]
         whole_steps = bool(ba.arguments.get('whole_steps'))
@@ -391,31 +381,9 @@ class MosaicTgmm(_Mosaic):
             clipped = tuple((n * tile.block_k - read) * bounded
                             for n, read in zip(counts, direct, strict=True))
             operands = sum(counts) * tile.block_k * sum(row_bytes) - sum(clipped)
-        part = (tile.share, pricing.tile_columns(tile, family))
-        hooks = effective_hooks(ba)
-        dtype = jnp.dtype(ba.arguments['out_dtype'])
-        columns = mosaic_tgmm.gradient_read_columns(family, tile, dtype, hooks.after())
-        loaded = pricing.read_out_seconds(tile, family, target, read=columns, dtypes=(dtype,))
-        finishing = pricing.finishing_seconds(_hook_work(hooks, 'epilogue', family), groups * depth * width,
-                                              target)
-        awaits = pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
-                                     turns=pricing.walk_turns(tile, family),
-                                     tail=None if tail is None else tail.tail)
-        # Its sides' bytes the stored stream's, but where its finish's copies charge them (`Awaits.moved`).
-        read = _side_bytes(ba, groups * depth, width)
-        return walk.priced(operand_bytes=operands, clipped=clipped,
-                           tmem=pricing.read_out_seconds(tile, family, target, read=columns),
-                           partial_tmem=pricing.read_out_seconds(tile, family, target),
-                           held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
-                           transpose_seconds=transpose_seconds,
-                           stored=dtype.itemsize + (0.0 if awaits.moved else read),
-                           copied=read if awaits.moved else 0.0,
-                           itemsizes=itemsizes, multiprocessors=_multiprocessors(target), step_seconds=step,
-                           bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
-                           partial_bytes=self._slice_bytes(ba, tile, target),
-                           serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
-                           else 0.0, tail=tail, awaited=awaits, finishing=finishing, loaded=loaded,
-                           partial_load=pricing.read_out_seconds(tile, family, target, dtypes=(jnp.float32,)))
+        return self._finished_walk(ba, tile, walk, target, operands=operands, sizes=itemsizes,
+                                   step=step, held=groups * depth, width=width, tail=tail,
+                                   clipped=clipped, transpose=transpose_seconds)
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_tgmm.tgmm`): each slice a
@@ -534,7 +502,7 @@ class MosaicTgmm(_Mosaic):
              out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
              exact_sums: bool = False, dense: bool = False, config: tiling.Tiles,
              return_residuals: bool = False,
-             whole_steps: bool = False, step_scales: tuple = (), mx_scales: tuple = ()
+             whole_steps: bool = False, step_scales: tuple = (), mx_scales: tuple = (), banks: int = 1
              ) -> tuple[jax.Array | tuple[jax.Array, ...], None]:
         # The call as the launch runs it, its depth and width padded to whole tiles (`_aligned_operands`), its
         # output sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_tgmm.tgmm`'s;
@@ -554,13 +522,25 @@ class MosaicTgmm(_Mosaic):
         # receipt's timed tail matches the call's own extents, not its padded ones.
         bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, beside, epilogue_operands,
                           out_dtype=out_dtype, interpret=interpret, hooks=hooks, exact_sums=exact_sums,
-                          dense=dense, whole_steps=whole_steps, step_scales=step_scales, mx_scales=mx_scales)
+                          dense=dense, whole_steps=whole_steps, step_scales=step_scales, mx_scales=mx_scales,
+                          banks=banks)
         call = self._aligned_operands(bound, target, config=config).arguments
         # Bind every product in logical row order. A scale block contracts contiguous rows, so
         # its two physical code arrays enter the walk transposed.
         lhs, rhs = call['tokens'], call['cotangent']
         programs = self._launched(config, self.K_MAJOR and interpret, target)
         # The gradient, or with cotangents side by side one each (a tuple, `mosaic_tgmm.tgmm`'s `beside`).
+        # Joined gate/up codes are one stream. Where each bank ends on a
+        # column tile, each CTA can store straight into its master's gradient.
+        outputs = None
+        if banks > 1 and hooks.epilogue is None and not beside and width == rhs.shape[1]:
+            from .templates.gemm import pricing
+            from .templates.gemm.beside import Beside
+
+            block = pricing.tile_columns(config, self.launch_family(bound, config, target))
+            if width % (banks * block) == 0:
+                widths = (width // banks,) * banks
+                outputs = Beside(Beside.started(widths, block), widths, block, transpose_rhs=False)
         out = mosaic_tgmm.tgmm(
             lhs.T if self.K_MAJOR else lhs, rhs.T if self.K_MAJOR else rhs, sizes,
             tiles=config, out_dtype=out_dtype, k_major=self.K_MAJOR,
@@ -568,12 +548,15 @@ class MosaicTgmm(_Mosaic):
             multiprocessors=programs, interpret=INTERPRETED if interpret else False,
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
-            whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), ranges=hooks.ranges,
+            whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), outputs=outputs,
+            output_rows=depth if self.BLOCK_SCALED else None,
+            ranges=hooks.ranges,
             epilogue=None if hooks.epilogue is None else hooks.after(),
             epilogue_operands=tuple(call.get('epilogue_operands') or ()), epilogue_axes=hooks.epilogue_axes,
             **self._stated(bound, config, target))
         if isinstance(out, tuple):
             # Each cotangent's gradient its own columns, padded to whole tiles as the launch ran it.
-            widths = (width, *(each.shape[1] for each in beside))
+            widths = outputs.widths if outputs else (width, *(each.shape[1] for each in beside))
             return tuple(each[:, :depth, :own] for each, own in zip(out, widths, strict=True)), None
-        return out[:, :depth, :width], None
+        value = out[:, :depth, :width]
+        return (value if banks == 1 else tuple(jnp.split(value, banks, axis=-1))), None
