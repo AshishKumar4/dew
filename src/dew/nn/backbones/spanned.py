@@ -28,7 +28,6 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 from jax.ad_checkpoint import checkpoint_name
-from jax.custom_derivatives import zero_from_primal
 from jax.dtypes import float0
 
 from dew import _cache
@@ -46,7 +45,7 @@ from ..attention_residuals import (
     split_finished,
     split_period_rows,
 )
-from ..derivatives import Realization, Statement, bind, with_cotangent_arrived
+from ..derivatives import Realization, Statement, bind, differentiable, with_cotangent_arrived, zero_cotangent
 from ..programs import holes
 from ..protocols import fixed_remat
 from ..scoped import applied_in_scope
@@ -151,7 +150,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     rows = None if reading is None else rows
     arrays, metadata_of = holes(attention_metadata, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
     # The metadata a sub-block reads that a derivative moves (a cross-attention's context).
-    moving = tuple(place for place, leaf in enumerate(arrays) if _differentiable(leaf))
+    moving = tuple(place for place, leaf in enumerate(arrays) if differentiable(leaf))
     # Outside a recomputed pass, each sub-block saves its own pullback (`saveable_args=False` suppresses
     # verbatim primal arguments such as `fixed` and the pre-split `finished` slots, which `_pulled` restores
     # from `endpoints` before invoking the pullback; row 16804, 17070).
@@ -391,10 +390,10 @@ def _pulled(replayed, count: int, moving: tuple[int, ...], has_pulls: bool,
     slot = None if final is None else jnp.arange(count).reshape(-1, *(1,) * (final.ndim - 1))
     # What its sub-blocks sow each its own cotangent: an integer's a zero of its row's shape, which no scan
     # carries (a placeholder in its place).
-    inert = jax.tree.map(lambda leaf: None if _differentiable(leaf) else np.zeros(leaf.shape[1:], float0),
+    inert = jax.tree.map(lambda leaf: None if differentiable(leaf) else np.zeros(leaf.shape[1:], float0),
                          d_sown)
     d_sown = jax.tree.map(
-        lambda leaf: leaf if _differentiable(leaf) else jnp.zeros((count,), jnp.float32), d_sown)
+        lambda leaf: leaf if differentiable(leaf) else jnp.zeros((count,), jnp.float32), d_sown)
 
     def back(carried, xs):
         d_out, d_finished, d_initial, d_fixed, d_row_weights, d_moving, d_hoisted = carried
@@ -437,7 +436,7 @@ def _pulled(replayed, count: int, moving: tuple[int, ...], has_pulls: bool,
                    jax.tree.map(jnp.add, d_fixed, d_fixed_i),
                    jax.tree.map(jnp.add, d_row_weights, d_row_weights_i),
                    jax.tree.map(jnp.add, d_moving, d_moving_i),
-                   jax.tree.map(lambda held, each, leaf: held + (each if _differentiable(leaf) else 0),
+                   jax.tree.map(lambda held, each, leaf: held + (each if differentiable(leaf) else 0),
                                 d_hoisted, d_hoisted_i, hoisted))
         return carried, (d_weights_i, d_row_i)
 
@@ -445,18 +444,18 @@ def _pulled(replayed, count: int, moving: tuple[int, ...], has_pulls: bool,
     zeros = [jax.tree.map(jnp.zeros_like, each) for each in (stream, final, initial, fixed, row_weights)]
     # What the program closes over, each its own cotangent: an integer's a placeholder (no float0 carried).
     start = (*zeros, [jnp.zeros_like(metadata[place]) for place in moving],
-             jax.tree.map(lambda leaf: jnp.zeros_like(leaf) if _differentiable(leaf)
+             jax.tree.map(lambda leaf: jnp.zeros_like(leaf) if differentiable(leaf)
                           else jnp.zeros((), jnp.float32), hoisted))
     steps = (jnp.arange(count, dtype=jnp.int32), weights, others, rngs, rows, opened_all, d_endpoints, d_sown,
              saved_steps)
     (d_stream, _, d_initial, d_fixed, d_row_weights, d_moving, d_hoisted), (d_weights, d_rows) = jax.lax.scan(
         back, start, steps, reverse=True)
     # The metadata's cotangents, the moving leaves' summed over the sub-blocks, every other's zero.
-    d_metadata = [zero_from_primal(leaf) for leaf in metadata]
+    d_metadata = [zero_cotangent(leaf) for leaf in metadata]
     for place, summed in zip(moving, d_moving, strict=True):
         d_metadata[place] = summed
     # Each operand's cotangent, its leaves in the operands' order, those of the `live` leaves returned.
-    d_hoisted = jax.tree.map(lambda each, leaf: each if _differentiable(leaf) else zero_from_primal(leaf),
+    d_hoisted = jax.tree.map(lambda each, leaf: each if differentiable(leaf) else zero_cotangent(leaf),
                              d_hoisted, hoisted)
     formed = (d_weights, _zeros(others), _zeros(rngs), d_rows, d_stream, d_initial, d_fixed,
               d_row_weights, d_metadata, d_hoisted)
@@ -464,14 +463,9 @@ def _pulled(replayed, count: int, moving: tuple[int, ...], has_pulls: bool,
     return tuple(leaves[index] for index in live)
 
 
-def _differentiable(leaf) -> bool:
-    """Whether a derivative moves `leaf`: a float's, an integer's or a boolean's not."""
-    return jnp.issubdtype(leaf.dtype, jnp.inexact)
-
-
 def _zeros[T](operand: T) -> T:
-    """An operand's zero cotangent, its leaves' (`zero_from_primal`)."""
-    return jax.tree.map(zero_from_primal, operand)
+    """An operand's zero cotangent, its leaves' (`zero_cotangent`)."""
+    return jax.tree.map(zero_cotangent, operand)
 
 
 @runtime_checkable
@@ -563,7 +557,7 @@ def _chunked_step(apply, slices: tuple[tuple[int, int], ...], path: tuple[str, .
     replayed = tuple(programs)
     has_reads = reading is not None
     sown_inert = tuple(
-        jax.tree.map(lambda leaf: None if _differentiable(leaf) else np.zeros(leaf.shape, float0), tmpl)
+        jax.tree.map(lambda leaf: None if differentiable(leaf) else np.zeros(leaf.shape, float0), tmpl)
         for tmpl in sown_templates)
 
     def step_fwd(index, o_i, rng_i, metadata, w_i, r_i, opened, finished, fixed_in, rw_in, read, hoisted_in):
@@ -582,7 +576,7 @@ def _chunked_step(apply, slices: tuple[tuple[int, int], ...], path: tuple[str, .
                   mids_i, cotangent_pair):
         d_x, d_sown_i = cotangent_pair
         sown_primals = tuple(
-            jax.tree.map(lambda leaf: zero_like(leaf) if _differentiable(leaf)
+            jax.tree.map(lambda leaf: zero_like(leaf) if differentiable(leaf)
                          else jnp.zeros((), jnp.float32), tmpl)
             for tmpl in sown_templates)
         _, pull_sown = jax.vjp(_merge_sown, sown_primals)

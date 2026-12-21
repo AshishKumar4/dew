@@ -5,6 +5,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from contract_support import assert_contract, normal_draw
 from flax import linen as nn
@@ -487,8 +488,10 @@ def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids
 def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     """With `Loop.remat=False` and a saving `RematPolicy`, later residual-read passes retain their sub-block
     pullbacks via `jax.vjp(..., saveable_args=False)` without duplicating `finished`/`fixed` across
-    sub-blocks, matching an independent unrolled (`layer_scan='plain'`) reference on both VJP and JVP."""
-    from reference_error import as_given, assert_as_exact, dew_path
+    sub-blocks, computing what an independent unrolled (`layer_scan='plain'`) reference computes on both VJP
+    and JVP: in float64, where the two programs' sums differ by their order alone (in float32 their errors
+    against float64 are of no one ratio over draws: paired, K=6's scalars and two gradients resolve in no
+    512 seeds, K=2's in 512)."""
     from test_loop import VOCAB, tiny
     from test_residual_reads import moved_reads
 
@@ -508,7 +511,6 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
                "mlp_features": 64, "loop": loop_cfg}
     m_saved = tiny(**wide_kw, dtype="float32", remat=pol)
     m_ref = tiny(**wide_kw, dtype="float32", remat=None)
-    m_f64 = tiny(**wide_kw, dtype="float64", remat=None)
 
     init_saved = jax.jit(lambda k, tok: m_ref.init(k, tok, train=True))
 
@@ -539,19 +541,13 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
 
         return jax.jit(_run)
 
-    run_saved = _eval(m_saved, scan_mode="scanned", forward_jvp=True)
-    run_ref = dew_path(_eval(m_ref, scan_mode="plain", forward_jvp=False))
-    run_f64 = as_given(_eval(m_f64, scan_mode="plain", wide=True, forward_jvp=False))
-    for k_passes in (2, 6):
-        k_arr = jnp.int32(k_passes)
-        assert_as_exact(
-            run_saved,
-            run_ref,
-            lambda seed, _k=k_arr: (*_draw(seed), _k),
-            f"saved later-pass pullbacks K={k_passes}",
-            seeds=8,
-            truth_fn=run_f64,
-        )
+    run_saved = _eval(m_saved.clone(dtype=jnp.float64), scan_mode="scanned", wide=True, forward_jvp=True)
+    run_ref = _eval(m_ref.clone(dtype=jnp.float64), scan_mode="plain", wide=True, forward_jvp=False)
+    with jax.enable_x64(new_val=True):
+        for k_passes, seed in ((2, 0), (2, 1), (6, 0), (6, 1)):
+            given = (*_draw(seed), jnp.int32(k_passes))
+            _assert_programs_alike(run_saved(*given), run_ref(*given),
+                                   f"saved later-pass pullbacks K={k_passes}")
 
     # Confirm no sub-block scan duplicates the `[blocks, B, S, D]` finished bank across sub-blocks.
     v0, t0, c0, _ = _draw(0)
@@ -564,6 +560,42 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     bad = [eqn for eqn in equations(vg_jaxpr) if eqn.primitive is jax.lax.scan_p
            and any(getattr(v.aval, "shape", None) == quad_shape for v in eqn.outvars)]
     assert not bad, bad
+
+
+def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apart():
+    """A training step's residual-read passes over six layers read by sub-blocks of three, scanned, under an
+    Explicit mesh on which one layer's leaves lie on none (placed on a device alone): its layers stack as no
+    one run there (`decoder_stages.span_stackable`, row 17118), so each pass reads its sub-blocks apart,
+    decided before a span's bank is made (row 19275: the bank made, the stack refused, its layers ran a layer
+    at a time handed a bank none of them reads), and the step computes what it computes a layer at a time,
+    in float64 where the two programs' sums differ by their order alone."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+    from model_support import scanning, with_logit_cotangent
+    from test_loop import VOCAB, _logits_and_gradients, drawn, tiny
+    from test_residual_reads import moved_reads
+
+    loop = Loop(3, step_norm=False, rule=ResidualReads(3, TimeReads(3)), sampler="spread")
+    model = tiny(num_layers=6, loop=loop, dtype="float64")
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:1])
+    with jax.enable_x64(new_val=True):
+        variables, ids, cotangent = with_logit_cotangent(drawn(model), VOCAB, 0x19275)(0)
+        variables, cotangent = moved_reads(variables, 0), cotangent.astype(np.float64)
+        placed = jax.device_put(variables, NamedSharding(mesh, PartitionSpec()))
+        apart = jax.device_put(variables["params"]["layers_4"], jax.devices()[0])
+        params = {**placed["params"], "layers_4": apart}
+        with jax.set_mesh(mesh):
+            stepped = scanning(_logits_and_gradients(model))({**placed, "params": params}, ids, cotangent)
+        unrolled = _logits_and_gradients(model, train=False)(variables, ids, cotangent)
+    _assert_programs_alike(stepped, unrolled, "an off-mesh span's step")
+
+
+def _assert_programs_alike(ours, theirs, label: str) -> None:
+    """Two float64 programs of one function, each leaf's rows within their sums' reordering of each other
+    (`reference_error.assert_rows_near`), where check 1 resolves no ratio of their float32 errors."""
+    from reference_error import assert_rows_near
+
+    jax.tree.map(lambda one, other: assert_rows_near(np.reshape(one, (1, -1)), np.reshape(other, (1, -1)),
+                                                     label, scaled=1e-9), ours, theirs)
 
 
 @pytest.mark.mesh(devices=2)
