@@ -3,6 +3,8 @@
 import sys
 
 import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 from process_support import REPO_ROOT, relayed, worker_env
 from tool_support import load
