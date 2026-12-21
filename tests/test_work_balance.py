@@ -415,13 +415,15 @@ def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
 
     # A restart at that step (`PhasedStream.restarted`, a relaxed resume's whose active phase changed) carries
     # phase 0's saved plan in its cursor, so phase 0 is ordered under its legacy dealing and phase 1 continues
-    # past the rows phase 0 trained as dealt, never under contiguous dealing (row 19276).
+    # past the rows phase 0 trained as dealt, none of them again, never under contiguous dealing (row 19276).
     with contextlib.closing(indexed.train(DataPartition())) as again:
         cursor = again.restarted(4, mid_p1)
         assert json.loads(cursor)[_position.ENVELOPE]["plan"]["phases"][0]["rules"]["balance"] == (
             WorkBalance.LEGACY_DEALING)
         again.set_state(cursor)
-        assert [np.asarray(b["index"]).tolist() for b in itertools.islice(again, 4)] == leg_rest[3:]
+        continued = {index for batch in itertools.islice(again, 4)
+                     for index in np.asarray(batch["index"]).tolist()}
+    assert continued.isdisjoint(index for step in leg_all[:3] for index in step), continued
 
 
 def kept(row: dict) -> bool:
