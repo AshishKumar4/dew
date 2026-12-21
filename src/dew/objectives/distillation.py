@@ -811,7 +811,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         main, by_depth, depths = student_lm._map_val_passes(score_depth)
         return main, PassReports(tuple((by_depth[d], None) for d in depths), depths=depths)
 
-    def validation_loss(self, variables: Variables, batch: Batch, step: Step) -> Ratio | RoutedStatistics:
+    def validation_loss(self, variables: Variables, batch: Batch, step: Step):
         if self.student_validation:
             return self.student.validation_loss(self.student_variables(variables), batch,
                                                 self._student_step(step))
@@ -838,12 +838,12 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             if isinstance(evaluated, tuple):
                 merged_items = tuple(
                     PassReports(tuple((l_stat, e_art) for (l_stat, _), (_, e_art)
-                                      in zip(loss_passes.passes, item.passes, strict=True)),
+                                      in zip(loss_passes.passes, artifact.passes, strict=True)),
                                 depths=loss_passes.depths)
-                    if isinstance(item, PassReports) else item
-                    for item in evaluated
+                    if isinstance(artifact, PassReports) else artifact
+                    for artifact in evaluated
                 )
-                if any(isinstance(item, PassReports) for item in evaluated):
+                if any(isinstance(artifact, PassReports) for artifact in evaluated):
                     return main, merged_items
                 return main, (*evaluated, loss_passes)
             if isinstance(evaluated, PassReports):
