@@ -437,13 +437,16 @@ def _check_fsdp_sequence_dpo_and_cross_axis_moments(seq_mesh, moe, assert_vg_nea
     assert w_sh.sharding.spec == P("fsdp", None)
     assert_vg_near(got_p2v, got_p2g, ref_p2v, ref_p2g, "packed 2-pair FSDP x sequence DPO row-local")
 
-    halved_batch = windows(held4, 5, segments=1, count=4)
-    sh_hb = shard_batch(fsdp_seq, halved_batch)
-    dpo_h = DPOObjective(moe, 4, beta=0.5, segments=1)
-    ref_hv, ref_hg = dpo_loss_vg(dpo_h, halved_batch)(dpo_p, dpo_r)
-    with jax.set_mesh(fsdp_seq):
-        got_hv, got_hg = dpo_loss_vg(dpo_h, sh_hb)(sh_p, sh_r)
-    assert_vg_near(got_hv, got_hg, ref_hv, ref_hg, "halved segments=1 FSDP x sequence DPO row-local")
+    for width in (5, 6):
+        halved_batch = {**windows(held4, width, segments=1, count=4),
+                        VALID_ROWS: np.asarray([1, 1, 1, 0], np.int32)}
+        sh_hb = shard_batch(fsdp_seq, halved_batch)
+        dpo_h = DPOObjective(moe, width - 1, beta=0.5, segments=1)
+        ref_hv, ref_hg = dpo_loss_vg(dpo_h, halved_batch)(dpo_p, dpo_r)
+        with jax.set_mesh(fsdp_seq):
+            got_hv, got_hg = dpo_loss_vg(dpo_h, sh_hb)(sh_p, sh_r)
+        assert_vg_near(got_hv, got_hg, ref_hv, ref_hg,
+                       f"halved segments=1 W={width} FSDP x sequence DPO row-local")
 
     rm_rng = np.random.default_rng(188063)
     rm_scores = jnp.asarray(rm_rng.normal(size=(4, 8, 2)) * 0.3, jnp.float32)

@@ -190,13 +190,14 @@ def _halves(values: jax.Array, batch, scored: jax.Array, halved: bool,
     if halved:
         values = reductions_dropped(sums_taken(values))
         values, chosen_marks, rejected_marks = placed_alike((values, chosen_marks, rejected_marks))
-        chosen_row = jnp.sum(jnp.where(chosen_marks, values, 0), axis=1)
-        rejected_row = jnp.sum(jnp.where(rejected_marks, values, 0), axis=1)
+        chosen_row = reductions_dropped(sums_taken(jnp.sum(jnp.where(chosen_marks, values, 0), axis=1)))
+        rejected_row = reductions_dropped(sums_taken(jnp.sum(jnp.where(rejected_marks, values, 0), axis=1)))
         chosen = chosen_row.reshape(-1, 2).sum(axis=1, keepdims=True)
         rejected = rejected_row.reshape(-1, 2).sum(axis=1, keepdims=True)
-        row_has_pair = jnp.sum((pair_ids > 0).astype(jnp.int32), axis=1) > 0
+        row_has_pair = reductions_dropped(sums_taken(jnp.sum((pair_ids > 0).astype(jnp.int32), axis=1))) > 0
         taken = jnp.any(row_has_pair.reshape(-1, 2), axis=1, keepdims=True)
         row_w = Objective.row_weights(batch, pair_ids.shape[0]).astype(values.dtype).reshape(-1, 2)[:, :1]
+        taken, row_w = placed_alike((taken, row_w))
         return chosen, rejected, jnp.where(taken, row_w, 0)
     per_row = max(pair_ids.shape[1] // 2, 1) if pairs is None else max(pairs, 1)
     targets = slice_sequence(pair_ids, 1)
@@ -293,9 +294,11 @@ class DPOObjective(TokenScorer):
             return batch
         rows = ids.shape[0]
         real = jnp.asarray(batch[REAL_KEY]) > 0
+        real, halves = placed_alike((real, jnp.arange(1, 3, dtype=jnp.int32)[None, :, None]), broadcast=True)
+        real, positions = placed_alike((real, jnp.arange(ids.shape[-1], dtype=jnp.int32)), broadcast=True)
         axes = {PAIRS_KEY: real.astype(jnp.int32),
-                HALVES_KEY: jnp.where(real, jnp.arange(1, 3, dtype=jnp.int32)[None, :, None], 0),
-                POSITIONS_KEY: jnp.where(real, jnp.arange(ids.shape[-1], dtype=jnp.int32), 0)}
+                HALVES_KEY: jnp.where(real, halves, 0),
+                POSITIONS_KEY: jnp.where(real, positions, 0)}
         laid = {key: jnp.reshape(value, shape)
                 for key, value in {**{key: jnp.asarray(batch[key]) for key in held}, **axes}.items()}
         if VALID_ROWS in batch:
