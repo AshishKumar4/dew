@@ -274,6 +274,54 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
     np.testing.assert_allclose(np.asarray(rec_outs[2], np.float32), np.asarray(rec_outs[4], np.float32),
                                rtol=0, atol=0)
 
+    # Extended v0.1.5 composite contracts: dual-orientation 3D MXFP8 + live + rounded_to + tiled,
+    # dynamic NVFP4 scale, radix top_k_mask (keep + u8 mask), head-major paged decode, OOB LSE merge.
+    xb = jnp.asarray(rng.standard_normal((2, 128, 128)), jnp.float32)
+    live = jnp.asarray([97], jnp.int32)
+    tscale = jnp.asarray([0.2], jnp.float32)
+    sc_tk = jnp.asarray(rng.standard_normal((2, 64)), jnp.float32)
+    kp_tk = jnp.asarray(rng.integers(0, 2, (2, 64)), jnp.uint8)
+    q_p = jnp.asarray(rng.standard_normal((2, 1, 8, 64)), jnp.bfloat16)
+    k_pm = jnp.asarray(rng.standard_normal((6, 8, 2, 64)), jnp.bfloat16)
+    v_pm = jnp.asarray(rng.standard_normal((6, 8, 2, 64)), jnp.bfloat16)
+    k_hm = jnp.moveaxis(k_pm, 2, 0)
+    v_hm = jnp.moveaxis(v_pm, 2, 0)
+    pt = jnp.asarray([[2, 0, 5], [4, 1, 3]], jnp.int32)
+    lens = jnp.asarray([19, 13], jnp.int32)
+    m_in = jnp.asarray([[2.0, 3.0]], jnp.float32)
+    l_in = jnp.asarray([[2.0, 4.0]], jnp.float32)
+    t_in = jnp.asarray([[1.5, 0.0]], jnp.float32)
+    r_in = jnp.asarray([[1.0, 4.0]], jnp.float32)
+    tgts = jnp.asarray([5, -1], jnp.int32)
+
+    def run_ext(xbi, lvi, tsi, sct, kpt, qp, kpm, vpm, khm, vhm, pti, lni, mi, li, ti, ri, tgi):
+        cr, sr, cc, sc = composites.block_quantize(
+            xbi, format="mxfp8", dual_orientation=True, tiled_scales=True, tiled_scales_col=True,
+            live=lvi, rounded_to=jnp.bfloat16)
+        cr1, sr1 = composites.block_quantize(
+            xbi, format="mxfp8", transpose=False, tiled_scales=True, live=lvi, rounded_to=jnp.bfloat16)
+        cc1, sc1 = composites.block_quantize(
+            xbi, format="mxfp8", transpose=True, tiled_scales=True, live=lvi, rounded_to=jnp.bfloat16)
+        c4, s4 = composites.block_quantize(
+            xbi.astype(jnp.bfloat16), format="nvfp4", tiled_scales=True, live=lvi, tensor_scale_buf=tsi)
+        m_u8 = composites.top_k_mask(sct, kpt, top_k=12, mask_output=True)
+        opm, lpm = composites.attention_decode_direct(qp, kpm, vpm, lni, page_table=pti, scale=0.125, page_size=8)
+        ohm, lhm = composites.attention_decode_direct(
+            qp, khm, vhm, lni, page_table=pti, scale=0.125, page_size=8, kv_head_major_pages=True)
+        l_oob, *_ = composites.linear_ce_merge(mi, li, ti, ri, tgi, vocab_size=64, keep_oob_logsumexp=True)
+        return cr, sr, cc, sc, cr1, sr1, cc1, sc1, c4, s4, m_u8, opm, lpm, ohm, lhm, l_oob
+
+    ext_outs = _assert_emits_rime(
+        run_ext, xb, live, tscale, sc_tk, kp_tk, q_p, k_pm, v_pm, k_hm, v_hm, pt, lens, m_in, l_in, t_in, r_in, tgts,
+        expected_names={"block_quantize", "top_k_mask", "attention_decode_direct", "linear_ce_merge"},
+    )
+    for i in range(4):
+        np.testing.assert_array_equal(np.asarray(ext_outs[i]), np.asarray(ext_outs[i + 4]))
+    assert ext_outs[10].dtype == jnp.uint8
+    np.testing.assert_allclose(np.asarray(ext_outs[11], np.float32), np.asarray(ext_outs[13], np.float32), atol=0)
+    np.testing.assert_allclose(np.asarray(ext_outs[12], np.float32), np.asarray(ext_outs[14], np.float32), atol=0)
+    np.testing.assert_allclose(np.asarray(ext_outs[15])[1], 3.0 + math.log(4.0), rtol=1e-5)
+
 
 def test_dew_public_kernel_seams_emit_rime_composites():
     """Dew's public kernel entry points emit `rime.*` StableHLO composites directly (not Pallas/Triton)."""
