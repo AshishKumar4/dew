@@ -430,8 +430,8 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
                         (1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0,
                         raw_log_probs=(-1.0, -1.0), support=((4, 5, 6), (5, 6, 7)),
                     )
-                    out.append(Session(task=task.id, group=task.id, sample=idx, calls=(call,),
-                                       reward=float(idx), status=Status.COMPLETED))
+                    out.append(Session(task=str(task.id), group=str(task.id), sample=idx, attempt=0,
+                                       calls=(call,), reward=float(idx), status=Status.COMPLETED))
             return out
 
     actor_unit = GRPOObjective(fork_actor, 11, sampling_temperature=1.0)

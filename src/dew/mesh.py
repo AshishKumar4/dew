@@ -310,7 +310,13 @@ def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None
     if width % shards == 0 and not placed.spec.unreduced:
         if not placed.spec.reduced:
             return values.at[:, lo:hi].get(out_sharding=placed)
-        return inferred_like(lambda t: t[:, lo:hi], values)(values)
+        red_axes = frozenset(placed.spec.reduced)
+        red_spec = placed.spec.update(partitions=())
+        return jax.shard_map(
+            lambda x: x.at[:, lo:hi].get(out_sharding=jax.typeof(x).sharding),
+            mesh=placed.mesh, in_specs=red_spec, out_specs=red_spec,
+            axis_names=red_axes, check_vma=False,
+        )(values)
     sliced = whole_along(values, 1)[:, lo:hi]
     return jax.sharding.reshard(sliced, placed) if width % shards == 0 else sliced
 
