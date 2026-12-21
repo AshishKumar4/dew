@@ -2419,16 +2419,33 @@ class OptimConfig:
         return {group.name: (self._rated(group), group.learning_rate_multiplier)
                 for group in self.param_groups}
 
+    @staticmethod
+    def _schedule_horizons(rate: float | ScheduleBase, steps: int | None, clocked: bool
+                           ) -> dict[str, int | float]:
+        if not isinstance(rate, ScheduleBase) or (clocked and rate.run_relative()):
+            return {}
+        return rate.horizons(steps)
+
     def horizons(self, steps: int | None, clocked: bool = False) -> dict[str | None, dict[str, int | float]]:
         """The step horizons each of `build`'s solvers holds in its state (`RateState.horizons`), over a
         run of `steps` updates, by param group as `rates`: a `stated` build's, which a run sets on every
         state it steps (`with_rates`); none of a constant or of a schedule over a `clocked` run's
         progress."""
-        def of(rate: float | ScheduleBase) -> dict[str, int | float]:
-            if not isinstance(rate, ScheduleBase) or (clocked and rate.run_relative()):
-                return {}
-            return rate.horizons(steps)
-        return {group: of(rate) for group, (rate, _) in self.grouped_rates().items()}
+        return {group: self._schedule_horizons(rate, steps, clocked)
+                for group, (rate, _) in self.grouped_rates().items()}
+
+    def grouped_b1(self) -> dict[str, ScheduleBase]:
+        """Each param group's `b1` schedule by group name (`ParamGroup.b1`)."""
+        return {group.name: group.b1 for group in self.param_groups if group.b1 is not None}
+
+    def b1_rates(self) -> dict[str, dict[str, float]]:
+        """The rate fields each param group's `b1` schedule holds in its `RateState`."""
+        return {name: rates_of(schedule, 1.0) for name, schedule in self.grouped_b1().items()}
+
+    def b1_horizons(self, steps: int | None, clocked: bool = False) -> dict[str, dict[str, int | float]]:
+        """The step horizons each param group's `b1` schedule holds in its `RateState.horizons`."""
+        return {name: self._schedule_horizons(schedule, steps, clocked)
+                for name, schedule in self.grouped_b1().items()}
 
     def bounds(self) -> dict[str, tuple[float, float]]:
         """Each bounded param group's `[lower, upper]`, by name, which its clamp holds in its state

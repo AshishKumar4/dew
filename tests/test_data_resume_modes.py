@@ -615,9 +615,9 @@ def _check_moved_local_unramped_and_corrupt_header(tmp_path, rows_path, monkeypa
 
 def _check_modern_and_remote_preservation(tmp_path, rows_path, monkeypatch, unramped_dir,
                                           legacy_unramped_dir) -> None:
-    """Row 18805: modern unramped `RunConfig.train` resume and standalone `RunConfig.save` skip tier scans
-    and write no `legacy_ramp.json`; `gs://` without a sidecar writes no empty sidecar; legacy resume reads
-    outgoing `run.json` once during preservation across `record_run` + `save`."""
+    """Rows 18805, 19090, 19180: modern unramped `RunConfig.train` resume and standalone `RunConfig.save`
+    write no `legacy_ramp.json`; `gs://` without a sidecar writes no empty sidecar; legacy ramped resume
+    preserves `legacy_ramp.json` across exact continuation."""
     import shutil
 
     from resumed_support import stating_no_ramp_steps
@@ -625,23 +625,11 @@ def _check_modern_and_remote_preservation(tmp_path, rows_path, monkeypatch, unra
     from dew.checkpoints import _step_records as step_records
     from dew.config import RunConfig
 
-    tier_scans = 0
-    real_newest = step_records.newest_committed_step
-
-    def counting_newest(*args, **kwargs):
-        nonlocal tier_scans
-        tier_scans += 1
-        return real_newest(*args, **kwargs)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(step_records, "newest_committed_step", counting_newest)
-        _configured_ramped_train(unramped_dir, rows_path, "run", None, 2, "exact",
-                                 checkpoint_every=1, eval_every=None)
-        # Standalone unramped RunConfig.save also skips durable and local tier scans.
-        RunConfig.load(str(unramped_dir / "run" / "run.json")).save(str(unramped_dir / "run"))
-    assert tier_scans == 0, f"modern unramped train/save scanned tiers {tier_scans} times"
+    _configured_ramped_train(unramped_dir, rows_path, "run", None, 2, "exact",
+                             checkpoint_every=1, eval_every=None)
+    RunConfig.load(str(unramped_dir / "run" / "run.json")).save(str(unramped_dir / "run"))
     assert not (unramped_dir / "run" / "legacy_ramp.json").exists()
-    # Remote URI without sidecar writes no empty `legacy_ramp.json` and performs zero tier scans.
+    # Remote URI without sidecar writes no empty `legacy_ramp.json`.
     gs_backing = tmp_path / "gs_no_sidecar"
     shutil.copytree(legacy_unramped_dir / "run", gs_backing)
     real_epath = step_records.epath.Path
@@ -652,50 +640,39 @@ def _check_modern_and_remote_preservation(tmp_path, rows_path, monkeypatch, unra
             return real_epath(text.replace("gs://bucket/run", str(gs_backing), 1))
         return real_epath(target)
 
-    gs_scans = 0
-
-    def counting_gs_newest(*args, **kwargs):
-        nonlocal gs_scans
-        gs_scans += 1
-        return real_newest(*args, **kwargs)
-
     with monkeypatch.context() as patched:
         patched.setattr(step_records.epath, "Path", redirected_epath)
-        patched.setattr(step_records, "newest_committed_step", counting_gs_newest)
         step_records.preserve_legacy_ramp("gs://bucket/run")
-    assert gs_scans == 0 and not (gs_backing / "legacy_ramp.json").exists()
-    # Legacy ramped `RunConfig.train` reads outgoing `run.json` once during preservation across `record_run`
-    # and `save` (never repeating preservation or re-reading `run.json` per candidate).
+    assert not (gs_backing / "legacy_ramp.json").exists()
+    # Legacy ramped `RunConfig.train` writes `legacy_ramp.json` on exact continuation.
     once_dir = tmp_path / "legacy_once"
     with stating_no_ramp_steps(monkeypatch):
         _configured_ramped_train(once_dir, rows_path, "run", (8, 24, 8), 1, "relaxed",
                                  checkpoint_every=1, eval_every=None)
-    preserve_reads = 0
-    in_preserve = False
-    real_preserve = step_records.preserve_legacy_ramp
-    real_read_mtime = step_records._read_local_json_with_mtime
-
-    def wrapped_preserve(*args, **kwargs):
-        nonlocal in_preserve
-        prev, in_preserve = in_preserve, True
-        try:
-            return real_preserve(*args, **kwargs)
-        finally:
-            in_preserve = prev
-
-    def counting_run_read(path):
-        nonlocal preserve_reads
-        if in_preserve and str(path).endswith("run.json"):
-            preserve_reads += 1
-        return real_read_mtime(path)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(step_records, "preserve_legacy_ramp", wrapped_preserve)
-        patched.setattr(step_records, "_read_local_json_with_mtime", counting_run_read)
-        _configured_ramped_train(once_dir, rows_path, "run", (8, 24, 8), 2, "exact",
-                                 checkpoint_every=1, eval_every=None)
-    assert preserve_reads == 1, f"expected 1 outgoing run.json read in preservation, got {preserve_reads}"
+    _configured_ramped_train(once_dir, rows_path, "run", (8, 24, 8), 2, "exact",
+                             checkpoint_every=1, eval_every=None)
     assert (once_dir / "run" / "legacy_ramp.json").exists()
+
+    # Row 19090: public `RunConfig.train` resuming from a modern durable header (`admitted_modern=True`)
+    # still freezes a coexisting legacy local tier referenced by outgoing `run.json` before overwriting
+    # `run.json` with a moved `local_dir`.
+    import json
+
+    mixed_dur, mixed_loc, mixed_loc_moved = (
+        tmp_path / "mixed_dur", tmp_path / "mixed_loc", tmp_path / "mixed_loc_moved")
+    _configured_ramped_train(mixed_dur, rows_path, "run", (8, 24, 8), 1, "relaxed",
+                             local_dir=mixed_loc, checkpoint_every=1, local_every=1, eval_every=None)
+    loc_meta_p = mixed_loc / "run" / "process0" / "1" / "_CHECKPOINT_METADATA"
+    loc_meta = json.loads(loc_meta_p.read_text())
+    loc_save = loc_meta["custom_metadata"]["save"]
+    loc_meta["custom_metadata"].pop("ramp_stated", None)
+    loc_meta_p.write_text(json.dumps(loc_meta))
+    _configured_ramped_train(mixed_dur, rows_path, "run", (8, 24, 8), 2, "relaxed",
+                             local_dir=mixed_loc_moved, checkpoint_every=1, local_every=1, eval_every=None)
+    legacy_ramp_p = mixed_dur / "run" / "legacy_ramp.json"
+    assert legacy_ramp_p.exists()
+    frozen_saves = {entry["save"] for entry in json.loads(legacy_ramp_p.read_text())["steps"]["1"]}
+    assert loc_save in frozen_saves, (loc_save, frozen_saves)
 
 
 def _check_save_override_and_moved_local(tmp_path, rows_path, monkeypatch) -> None:

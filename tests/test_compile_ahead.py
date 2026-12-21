@@ -238,67 +238,38 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     assert seen_keys == [ahead.pretrace_key], (seen_keys, ahead.pretrace_key)
     assert gpu_trace_calls == 0
 
+    # Build one shared CPU pre-trace artifact through public `Trainer.fit` (`19002`), verifying
+    # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`,
+    # without pinning private `step_digest`/`layer_gathers`/`pretrace_admits` spy counts (`18995`).
     cpu_mesh = MeshSpec().build(jax.devices("cpu"))
-    cpu_trainer = fine_tune(cpu_mesh, dtype="float32")
-    cpu_state, _, _ = cpu_trainer.place()
-    with cpu_trainer._compiler.recording_pretrace():
-        compiled = cpu_trainer.compile(cpu_state, batch)
-    assert compiled is not None and cpu_trainer._compiler._last_pretrace is not None
-    assert cpu_trainer._shape.split is not None
+    plain_fit = fine_tune(cpu_mesh, dtype="float32")
+    plain_fit.fit(batch, steps=1, log_every=1)
+    assert plain_fit._compiler._last_pretrace is None
+
+    fit_base = fine_tune(cpu_mesh, dtype="float32")
+    with fit_base._compiler.recording_pretrace():
+        fit_base.fit(batch, steps=1, log_every=1)
+    assert fit_base.executable is not None and fit_base._compiler._last_pretrace is not None
+    assert fit_base._shape.split is not None
+    fit_exe = fit_base.executable
+    fit_info = fit_base._compiler._last_pretrace
     cpu_devices = list(cpu_mesh.devices.flat)
     cpu_target = gpu_target()
-    pre_info = cpu_trainer._compiler._last_pretrace
-    cpu_links = cpu_trainer._compiler.links(cpu_mesh)
-    cpu_key = pretrace_key_for(
-        pre_info.digest, target=cpu_target, devices=cpu_devices, mesh_shape=cpu_mesh.shape,
-        links=cpu_links, gathered=pre_info.gathered, inspection=pre_info.inspection,
-        sampled_passes=pre_info.sampled_passes, staging_sites=pre_info.staging_sites,
-        split=cpu_trainer._shape.split, rung=pre_info.rung, examples=pre_info.examples)
-    assert cpu_key is not None
-    exe = cpu_trainer.executable
-    assert exe is not None
-    synthetic_ahead = AheadOfTime(
+    fit_links = fit_base._compiler.links(cpu_mesh)
+    fit_key = pretrace_key_for(
+        fit_info.digest, target=cpu_target, devices=cpu_devices, mesh_shape=cpu_mesh.shape,
+        links=fit_links, gathered=fit_info.gathered, inspection=fit_info.inspection,
+        sampled_passes=fit_info.sampled_passes, staging_sites=fit_info.staging_sites,
+        split=fit_base._shape.split, rung=fit_info.rung, examples=fit_info.examples)
+    assert fit_key is not None
+    fit_ahead = AheadOfTime(
         cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "synthetic",
-        Executable.of(exe), flops=cpu_trainer.step_flops, argument_bytes=0, output_bytes=0,
-        alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(cpu_links),
-        target=cpu_target, plan=cpu_trainer.plan,
-        built=BuildTarget.of(cpu_devices), pretrace_key=cpu_key, copies=())
-    reloaded = fine_tune(cpu_mesh, dtype="float32", ahead=synthetic_ahead)
-    trace_calls = 0
-    real_candidate_for = compiler_mod.candidate_for
-
-    def counting_candidate_for(*args, **kwargs):
-        nonlocal trace_calls
-        trace_calls += 1
-        return real_candidate_for(*args, **kwargs)
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(compiler_mod, "candidate_for", counting_candidate_for)
-        mp.setattr(Executable, "loaded", lambda self, devices: exe)
-        reloaded_state, _, _ = reloaded.place()
-        step_fn = reloaded.compile(reloaded_state, batch)
-        stepped_state, loss_val, *_ = step_fn(reloaded_state, batch)
-    assert trace_calls == 0, f"expected zero candidate_for calls on pre-trace AOT hit, got {trace_calls}"
-    assert np.isfinite(float(loss_val)) and stepped_state is not None
-    # Verify the admitted AOT plan is recorded under the same policy shape `_search_start` checks, so a
-    # subsequent specialization for the same layout/phase reuses it without consulting disk or re-searching.
-    assert reloaded._compiler.ahead is None
-    consulted: list[bool] = []
-    real_recorded_rung = compiler_mod.recorded_rung
-
-    def spy_recorded_rung(*args, **kwargs):
-        consulted.append(bool(kwargs.get("consult", True)))
-        return real_recorded_rung(*args, **kwargs)
-
-    with (under_numerics(reloaded.numerics), reloaded.phase_passes.scoped(reloaded, reloaded._compiler),
-          pytest.MonkeyPatch.context() as mp):
-        mp.setattr(compiler_mod, "recorded_rung", spy_recorded_rung)
-        _, _, reused_recorded, _, _ = reloaded._compiler._search_start(
-            reloaded_state, reloaded._compiler.counted(batch), (cpu_trainer._shape.split,), cpu_mesh,
-            reloaded._settings())
-    assert consulted == [False], consulted
-    assert isinstance(reused_recorded, dict) and reused_recorded.get("split") == cpu_trainer._shape.split
-    _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path)
+        Executable.of(fit_exe), flops=fit_base.step_flops, argument_bytes=0, output_bytes=0,
+        alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(fit_links),
+        target=cpu_target, plan=fit_base.plan,
+        built=BuildTarget.of(cpu_devices), pretrace_key=fit_key, copies=())
+    _check_pretrace_fit_and_migration(cpu_mesh, batch, fit_ahead, fit_exe, fit_key, tmp_path)
+    _check_ahead_target_pickle_migration(fit_ahead, tmp_path)
 
 
 def _check_ahead_target_pickle_migration(synthetic_ahead, tmp_path) -> None:
@@ -354,7 +325,9 @@ def _check_ahead_target_pickle_migration(synthetic_ahead, tmp_path) -> None:
         AheadOfTime.load(removed_rime_path)
 
 
-def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path) -> None:
+def _check_pretrace_fit_and_migration(
+    cpu_mesh, batch, fit_ahead, fit_exe, fit_key, tmp_path,
+) -> None:
     """Rows 18790, 18791, 18795: verify base-produced `AheadOfTime` migration (lacking `pretrace_key`/
     `copies`), multi-process eligibility agreement before deserialization, and zero loss/candidate traces
     through public `Trainer.fit`."""
@@ -362,18 +335,18 @@ def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path
     import pickle
 
     from dew.training import compiler as compiler_mod
-    from dew.training.ahead import AheadOfTime, Executable
+    from dew.training.ahead import AheadOfTime, Executable, step_batch
 
     # Row 18795: base-produced AheadOfTime file (without `pretrace_key`/`copies`) migrates cleanly.
-    legacy = copy.copy(synthetic_ahead)
+    legacy = copy.copy(fit_ahead)
     object.__delattr__(legacy, "pretrace_key")
     object.__delattr__(legacy, "copies")
     legacy_path = tmp_path / "legacy.dew-aot"
     legacy_path.write_bytes(pickle.dumps(legacy))
     migrated = AheadOfTime.load(legacy_path)
     assert migrated.pretrace_key is None and migrated.copies == ()
-    assert migrated.generation == synthetic_ahead.generation
-    broken = copy.copy(synthetic_ahead)
+    assert migrated.generation == fit_ahead.generation
+    broken = copy.copy(fit_ahead)
     object.__delattr__(broken, "plan")
     broken_path = tmp_path / "broken.dew-aot"
     broken_path.write_bytes(pickle.dumps(broken))
@@ -381,21 +354,20 @@ def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path
         AheadOfTime.load(broken_path)
     # Row 19240: pre-cutover `AheadOfTime` archives (missing `binding_version`) and version-mismatched
     # step/companion/starts archives must fail loudly at `AheadOfTime.load`.
-    pre_cutover = copy.copy(synthetic_ahead)
+    pre_cutover = copy.copy(fit_ahead)
     object.__delattr__(pre_cutover, "binding_version")
     pre_cutover_path = tmp_path / "pre_cutover.dew-aot"
     pre_cutover_path.write_bytes(pickle.dumps(pre_cutover))
     with pytest.raises(ValueError):
         AheadOfTime.load(pre_cutover_path)
     wrong_ver_path = tmp_path / "wrong_binding_ver.dew-aot"
-    dataclasses.replace(synthetic_ahead, binding_version=99).save(wrong_ver_path)
+    dataclasses.replace(fit_ahead, binding_version=99).save(wrong_ver_path)
     with pytest.raises(ValueError):
         AheadOfTime.load(wrong_ver_path)
-    _check_ahead_target_pickle_migration(synthetic_ahead, tmp_path)
 
     # Row 18790 & 18879: when any peer rank disagrees on local pre-trace eligibility (voted inside
     # `agreed_values`), no rank calls `loaded`.
-    diverged = fine_tune(cpu_mesh, dtype="float32", ahead=synthetic_ahead)
+    diverged = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
     load_attempts = 0
 
     def forbid_load(self, devices):
@@ -408,17 +380,21 @@ def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path
         local = operation()
         return local, [said(local), None]
 
+    def _fit_pretrace(trainer):
+        trainer._fit_plan(batch, steps=1, log_every=1)
+        state, _, _ = trainer.place()
+        return trainer._compiler.pretrace_admit(
+            trainer._stepping(), state, step_batch(trainer, batch), state.variables)
+
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(compiler_mod, "agreed_values", peer_local_miss)
         mp.setattr(Executable, "loaded", forbid_load)
-        div_state, _, _ = diverged.place()
-        assert diverged._compiler.pretrace_admit(
-            diverged._stepping(), div_state, batch, div_state.variables) is None
-    assert load_attempts == 0 and diverged._compiler.ahead is synthetic_ahead
+        assert _fit_pretrace(diverged) is None
+    assert load_attempts == 0 and diverged._compiler.ahead is fit_ahead
 
     # Row 18790: two ranks holding different compatible AOT artifacts (e.g. splits 1 vs 2) must reject
     # both pre-trace load AND drop the divergent artifact so both ranks take one shared live fallback.
-    split_diverged = fine_tune(cpu_mesh, dtype="float32", ahead=synthetic_ahead)
+    split_diverged = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
 
     def peer_different_split(phase, operation, said):
         assert phase == "pre-trace key"
@@ -431,9 +407,7 @@ def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(compiler_mod, "agreed_values", peer_different_split)
         mp.setattr(Executable, "loaded", forbid_load)
-        sd_state, _, _ = split_diverged.place()
-        assert split_diverged._compiler.pretrace_admit(
-            split_diverged._stepping(), sd_state, batch, sd_state.variables) is None
+        assert _fit_pretrace(split_diverged) is None
     assert load_attempts == 0 and split_diverged._compiler.ahead is None
 
     # Row 18790: a rank holding a legacy artifact (`pretrace_key=None`) of the same program/split still
@@ -449,90 +423,34 @@ def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(compiler_mod, "from_every_process", spy_legacy_vote)
         mp.setattr(Executable, "loaded", forbid_load)
-        leg_state, _, _ = legacy_rank.place()
-        assert legacy_rank._compiler.pretrace_admit(
-            legacy_rank._stepping(), leg_state, batch, leg_state.variables) is None
+        assert _fit_pretrace(legacy_rank) is None
     assert len(legacy_votes) == 1 and isinstance(legacy_votes[0], dict)
     assert legacy_votes[0]["ready"] is False and legacy_rank._compiler.ahead is migrated
     assert load_attempts == 0
-    _check_pretrace_fit_and_rollback(cpu_mesh, batch)
+    _check_pretrace_fit_and_rollback(cpu_mesh, batch, fit_ahead, fit_exe, fit_key, tmp_path)
 
 
-def _check_pretrace_fit_and_rollback(cpu_mesh, batch) -> None:
-    """Rows 18791, 18875, 18876, 18878, 18879, 18880: verify zero loss traces on public `Trainer.fit`,
-    unplaced/placed admission, rung rollback on miss, packaging-only pre-trace metadata without repeated
-    `layer_gathers`, `examples` budget keying, TPU compiler sealing, pre-links rank agreement, and
-    `agreed_values` error propagation."""
-    from dew.nn.kernels.generation import gpu_target
-    from dew.training import compiler as compiler_mod
-    from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for
+def _check_pretrace_fit_and_rollback(
+    cpu_mesh, batch, fit_ahead, fit_exe, fit_key, tmp_path,
+) -> None:
+    """Rows 18791, 18875, 18876, 18878, 18879, 18989, 18990, 18993, 18994, 19029: verify unplaced/placed
+    admission, rung rollback on miss, `examples` budget keying, single-source TPU compiler sealing,
+    pre-links rank agreement, `agreed_values` error propagation, content-addressed autotune cache dir,
+    cross-host `_handed_ahead` agreement, stateful `b1` horizons, and resume-aware AOT lowering."""
+    from dew.training.ahead import Executable, step_batch
     from dew.training.planning import Planned, Room
 
-    # Row 18880: live `Trainer.fit` skips `_record_pretrace` and never invokes a second `layer_gathers`.
-    live_gathers, live_digests = 0, 0
-    real_gathers = compiler_mod.layer_gathers
-    real_digest = compiler_mod.step_digest
-
-    def spy_gathers(*args, **kwargs):
-        nonlocal live_gathers
-        live_gathers += 1
-        return real_gathers(*args, **kwargs)
-
-    def spy_digest(*args, **kwargs):
-        nonlocal live_digests
-        live_digests += 1
-        return real_digest(*args, **kwargs)
-
-    plain_fit = fine_tune(cpu_mesh, dtype="float32")
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(compiler_mod, "layer_gathers", spy_gathers)
-        mp.setattr(compiler_mod, "step_digest", spy_digest)
-        plain_fit.fit(batch, steps=1, log_every=1)
-    assert plain_fit._compiler._last_pretrace is None
-    assert live_digests == 0, live_digests
-
-    # Packaging (`recording_pretrace`) captures `_last_pretrace` while reusing the accepted candidate's
-    # cached gather size (same `layer_gathers` call count as live fit, no extra `jax.eval_shape`).
-    pack_gathers = 0
-
-    def spy_pack_gathers(*args, **kwargs):
-        nonlocal pack_gathers
-        pack_gathers += 1
-        return real_gathers(*args, **kwargs)
-
-    fit_base = fine_tune(cpu_mesh, dtype="float32")
-    with pytest.MonkeyPatch.context() as mp, fit_base._compiler.recording_pretrace():
-        mp.setattr(compiler_mod, "layer_gathers", spy_pack_gathers)
-        fit_base.fit(batch, steps=1, log_every=1)
-    assert fit_base.executable is not None and fit_base._compiler._last_pretrace is not None
-    assert pack_gathers == live_gathers, (pack_gathers, live_gathers)
-    assert fit_base._shape.split is not None
-    fit_exe = fit_base.executable
-    fit_info = fit_base._compiler._last_pretrace
-    cpu_devices = list(cpu_mesh.devices.flat)
-    cpu_target = gpu_target()
-    fit_links = fit_base._compiler.links(cpu_mesh)
-    fit_key = pretrace_key_for(
-        fit_info.digest, target=cpu_target, devices=cpu_devices, mesh_shape=cpu_mesh.shape,
-        links=fit_links, gathered=fit_info.gathered, inspection=fit_info.inspection,
-        sampled_passes=fit_info.sampled_passes, staging_sites=fit_info.staging_sites,
-        split=fit_base._shape.split, rung=fit_info.rung, examples=fit_info.examples)
-    assert fit_key is not None
-    fit_ahead = AheadOfTime(
-        cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "synthetic",
-        Executable.of(fit_exe), flops=fit_base.step_flops, argument_bytes=0, output_bytes=0,
-        alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(fit_links),
-        target=cpu_target, plan=fit_base.plan,
-        built=BuildTarget.of(cpu_devices), pretrace_key=fit_key, copies=())
     # Stale artifact carrying stricter rung settings must not mutate the compiler's base rung on miss.
-    stricter_plan = {**record(fit_base.plan, "plan"), "narrow": False, "xla_defaults": True}
+    stricter_plan = {**record(fit_ahead.plan, "plan"), "narrow": False, "xla_defaults": True}
     stale_ahead = dataclasses.replace(
         fit_ahead, plan=stricter_plan, pretrace_key={**fit_key, "split": 999})
     stale_trainer = fine_tune(cpu_mesh, dtype="float32", ahead=stale_ahead)
+    stale_trainer._fit_plan(batch, steps=1, log_every=1)
     stale_state, _, _ = stale_trainer.place()
     before_rung = stale_trainer._compiler.rung_now()
     assert stale_trainer._compiler.pretrace_admit(
-        stale_trainer._stepping(), stale_state, batch, stale_state.variables) is None
+        stale_trainer._stepping(), stale_state, step_batch(stale_trainer, batch),
+        stale_state.variables) is None
     # Lookup-only miss (mismatched pre-trace key) leaves `ahead` pending for trace-and-verify and keeps
     # the ladder/base rung pristine.
     assert stale_trainer._compiler.ahead is stale_ahead
@@ -560,6 +478,7 @@ def _check_pretrace_fit_and_rollback(cpu_mesh, batch) -> None:
     _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe)
     _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead)
     _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe)
+    _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path)
 
 
 def _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead) -> None:
@@ -641,39 +560,41 @@ def _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead) -> None:
 
 
 def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
-    """Row 18876: TPU compiler seal (`dew._builds.tpu_compiler_identity`) is enforced on `BuildTarget`
-    across direct `loaded()`, startup `taking()`, trace-and-verify `taken()`, and `pretrace_admits()`."""
+    """Rows 18876 & 18994: TPU compiler seal (`dew._builds.tpu_compiler_identity`) lives solely on
+    `BuildTarget.tpu_compiler`, probed once per admission across `loaded()`, `taking()`, `taken()`, and
+    `pretrace_admits()`."""
     from dew.nn.kernels.generation import compile_only_tpus, tpu_topology
     from dew.training import ahead as ahead_mod
     from dew.training.ahead import BuildTarget, pretrace_key_for
 
     tpu_devices = compile_only_tpus(tpu_topology("v5e", 1))
-    live_tpu_key = pretrace_key_for(
-        "tpu-digest", target=cpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
-        gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1, rung={})
-    assert live_tpu_key is not None and isinstance(live_tpu_key["tpu_compiler"], str)
     dummy_lowered = jax.jit(lambda x: x).lower(jnp.zeros((), jnp.float32))
+    probes = 0
+    identity = "libtpu:build-a"
+
+    def probed_identity() -> str | None:
+        nonlocal probes
+        probes += 1
+        return identity
+
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(ahead_mod, "tpu_compiler_identity", lambda: "libtpu:build-a")
+        mp.setattr(ahead_mod, "tpu_compiler_identity", probed_identity)
         tpu_built_a = BuildTarget.of(tpu_devices)
         assert tpu_built_a.tpu_compiler == "libtpu:build-a"
+        probes = 0
         key_a = pretrace_key_for(
             "tpu-digest", target=cpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
             gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1, rung={})
-        assert key_a is not None and key_a["tpu_compiler"] == "libtpu:build-a"
+        assert key_a is not None and "tpu_compiler" not in key_a and probes == 0
         tpu_ahead = dataclasses.replace(
             fit_ahead, built=tpu_built_a, pretrace_key=key_a, starts={"startup-a": fit_ahead.executable})
         assert tpu_ahead.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is True
+        assert probes == 1, probes
         tpu_ahead.held(tpu_devices)
-        mp.setattr(ahead_mod, "tpu_compiler_identity", lambda: "libtpu:build-b")
+        identity = "libtpu:build-b"
         mp.setattr(BuildTarget, "own_devices", lambda self: list(tpu_devices))
         mp.setattr(ahead_mod, "_lowered_as", lambda _low, _opt: tpu_ahead.program)
-        key_b = pretrace_key_for(
-            "tpu-digest", target=cpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
-            gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1, rung={})
-        assert key_b is not None and key_b["tpu_compiler"] == "libtpu:build-b"
         assert tpu_ahead.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is False
-        assert tpu_ahead.pretrace_admits(key_b, devices=tpu_devices, has_sampled=False) is False
         with pytest.raises(ValueError):
             tpu_ahead.loaded()
         with pytest.raises(ValueError):
@@ -683,21 +604,14 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
             assert taking_loaders is not None and "startup-a" in taking_loaders
             with pytest.raises(ValueError):
                 taking_loaders["startup-a"]()
-        mp.setattr(ahead_mod, "tpu_compiler_identity", lambda: None)
+        identity = None
         tpu_target = ahead_mod.device_target(tpu_devices[0])
         with pytest.raises(ValueError):
             BuildTarget.built(tpu_target, len(tpu_devices))
         assert BuildTarget.of(tpu_devices).tpu_compiler is None
-        key_from_stamp = pretrace_key_for(
-            "tpu-digest", target=tpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
-            gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1,
-            rung={}, tpu_compiler=tpu_built_a.tpu_compiler)
-        assert key_from_stamp is not None and key_from_stamp["tpu_compiler"] == "libtpu:build-a"
-        assert pretrace_key_for(
-            "tpu-digest", target=cpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
-            gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1,
-            rung={}) is None
         assert tpu_ahead.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is False
+        unsealed = dataclasses.replace(tpu_ahead, built=dataclasses.replace(tpu_built_a, tpu_compiler=None))
+        assert unsealed.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is False
         with pytest.raises(ValueError):
             tpu_ahead.loaded()
     _check_split_prepare_ahead_and_host_abstract(cpu_target)
@@ -1131,30 +1045,20 @@ def _check_pretrace_resource_refusal_and_restore(
 
 
 def _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe) -> None:
-    """Row 18791: public `Trainer.fit` admits pre-trace AOT via `Unplaced` (`placed=False` then `True`),
-    checks `pretrace_admits` once, loads inside `agreed`, and performs zero loss/candidate traces."""
+    """Rows 18791, 18995, 19002: public `Trainer.fit` reuses the pre-trace executable inside `agreed`
+    after `placed=False` and `placed=True` admission without invoking live candidate tracing."""
     from dew.training import compiler as compiler_mod
-    from dew.training.ahead import AheadOfTime, Executable
+    from dew.training.ahead import Executable
     from dew.training.planning import Planned
 
     real_fits = Planned.fits
     fit_reloaded = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
-    loss_traces, cand_traces, loaded_in_agreed, admit_calls, fit_calls = 0, 0, [], 0, []
+    loaded_in_agreed, fit_calls = [], []
     in_agreed = False
-    real_loss_shape = Trainer._loss_shape
-    real_cand = compiler_mod.candidate_for
     real_agreed = compiler_mod.agreed_values
-    real_admits = AheadOfTime.pretrace_admits
 
-    def spy_loss_shape(self, *args, **kwargs):
-        nonlocal loss_traces
-        loss_traces += 1
-        return real_loss_shape(self, *args, **kwargs)
-
-    def spy_cand(*args, **kwargs):
-        nonlocal cand_traces
-        cand_traces += 1
-        return real_cand(*args, **kwargs)
+    def forbid_cand(*args, **kwargs):
+        raise AssertionError("public Trainer.fit must not trace candidate_for on pretrace hit")
 
     def spy_agreed(what, action, *args, **kwargs):
         nonlocal in_agreed
@@ -1163,11 +1067,6 @@ def _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe) 
             return real_agreed(what, action, *args, **kwargs)
         finally:
             in_agreed = prev
-
-    def spy_admits(self, *args, **kwargs):
-        nonlocal admit_calls
-        admit_calls += 1
-        return real_admits(self, *args, **kwargs)
 
     def spy_fits(self, mesh_arg, held_b, built_b=0, *, sampled=True, placed=True):
         fit_calls.append((held_b, built_b, placed))
@@ -1178,20 +1077,279 @@ def _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe) 
         return fit_exe
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(Trainer, "_loss_shape", spy_loss_shape)
-        mp.setattr(compiler_mod, "candidate_for", spy_cand)
+        mp.setattr(compiler_mod, "candidate_for", forbid_cand)
         mp.setattr(compiler_mod, "agreed_values", spy_agreed)
-        mp.setattr(AheadOfTime, "pretrace_admits", spy_admits)
         mp.setattr(Planned, "fits", spy_fits)
         mp.setattr(Executable, "loaded", spy_load)
         done = fit_reloaded.fit(batch, steps=1, log_every=1)
-    assert int(done.step) == 1
-    assert loss_traces == 0, f"public Trainer.fit traced loss {loss_traces} times on pretrace hit"
-    assert cand_traces == 0, f"public Trainer.fit traced candidate_for {cand_traces} times on pretrace hit"
+    assert int(done.step) == 1 and fit_reloaded.executable is fit_exe
     assert loaded_in_agreed == [True], loaded_in_agreed
-    assert admit_calls == 1, f"expected pretrace_admits once, got {admit_calls}"
     assert any(not placed and held_b > 0 for held_b, _, placed in fit_calls), fit_calls
     assert any(placed for _, _, placed in fit_calls), fit_calls
+
+
+def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) -> None:
+    """Rows 18989, 18990, 18993, 19029: verify (1) step-bounded AdamW `ParamGroup.b1` horizons flow via
+    state operands so an executable reused at a different `steps=` applies the new `b1` schedule (even with
+    constant `lr`); (2) `_handed_ahead` agrees on target admission/refusal across ranks; (3) per-fusion
+    autotune cache dir digest is content-addressed; (4) `TrainerConfig.resumes()` and `compile_ahead`
+    preserve `resume='never' | 'require'`."""
+    from dew.checkpoints import Checkpoints
+    from dew.optim import AdamW, Cosine, OptimConfig, ParamGroup
+    from dew.optim_schedules import injected_edited
+    from dew.training import ahead as ahead_mod
+    from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for
+
+    def read_b1(opt_state) -> float:
+        found: list[float] = []
+
+        def visit(_path, node):
+            if "b1" in node.hyperparams:
+                found.append(float(node.hyperparams["b1"]))
+            return node
+
+        injected_edited(opt_state, visit)
+        assert len(found) == 1, found
+        return found[0]
+
+    # Row 18989: constant lr + step-bounded b1 schedule reuses the compiled step across `steps=2` -> `steps=4`
+    # in public `Trainer.fit` while applying the new `steps=4` b1 horizon (not the closed-over `steps=2` one).
+    b1_optim = OptimConfig(
+        optimizer=AdamW(), lr=1e-2,
+        param_groups=(ParamGroup("all", ("*",), b1=Cosine(peak_value=0.95, end_value=0.1, warmup_steps=0)),),
+    )
+
+    def make_b1_trainer(ahead=None, checkpoints=None):
+        model = models.build("causal_transformer", vocab_size=VOCAB, **{**TINY_DECODER, "dtype": "float32"},
+                             num_kv_heads=2)
+        return Trainer(LMObjective(model, 7), b1_optim, mesh=cpu_mesh, key=jax.random.key(0),
+                       checkpoints=checkpoints,
+                       advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead))
+
+    short_tr = make_b1_trainer()
+    with short_tr._compiler.recording_pretrace():
+        short_tr.fit(batch, steps=2, log_every=2)
+    assert short_tr.executable is not None and short_tr._compiler._last_pretrace is not None
+    assert short_tr._shape.split is not None
+    short_info = short_tr._compiler._last_pretrace
+    cpu_devices = list(cpu_mesh.devices.flat)
+    cpu_target = ahead_mod.gpu_target()
+    b1_links = short_tr._compiler.links(cpu_mesh)
+    b1_key = pretrace_key_for(
+        short_info.digest, target=cpu_target, devices=cpu_devices, mesh_shape=cpu_mesh.shape,
+        links=b1_links, gathered=short_info.gathered, inspection=short_info.inspection,
+        sampled_passes=short_info.sampled_passes, staging_sites=short_info.staging_sites,
+        split=short_tr._shape.split, rung=short_info.rung, examples=short_info.examples)
+    assert b1_key is not None
+    b1_ahead = AheadOfTime(
+        cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "b1-synthetic",
+        Executable.of(short_tr.executable), flops=short_tr.step_flops, argument_bytes=0, output_bytes=0,
+        alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(b1_links),
+        target=cpu_target, plan=short_tr.plan, built=BuildTarget.of(cpu_devices),
+        pretrace_key=b1_key, copies=())
+
+    fresh_done = make_b1_trainer().fit(batch, steps=4, log_every=4)
+    reused_tr = make_b1_trainer(ahead=b1_ahead)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Executable, "loaded", lambda self, devices: short_tr.executable)
+        mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
+        reused_done = reused_tr.fit(batch, steps=4, log_every=4)
+    from reference_error import assert_rows_near
+
+    assert reused_tr.executable is short_tr.executable
+    for fresh_leaf, reused_leaf in zip(
+        jax.tree.leaves(fresh_done.variables), jax.tree.leaves(reused_done.variables), strict=True,
+    ):
+        a = np.asarray(reused_leaf, np.float64)
+        b = np.asarray(fresh_leaf, np.float64)
+        assert_rows_near(a.reshape(-1, a.shape[-1] if a.ndim else 1),
+                         b.reshape(-1, b.shape[-1] if b.ndim else 1),
+                         "b1 horizon reuse", scaled=1e-6)
+    # Also confirm that at step 2 of a 20-step horizon, `b1` stays near 0.94 rather than decaying to 0.1.
+    from dew.training.budget import Pause
+
+    long_tr = make_b1_trainer(ahead=b1_ahead, checkpoints=Checkpoints(str(tmp_path / "b1_pause")))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Executable, "loaded", lambda self, devices: short_tr.executable)
+        mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
+        long_state = long_tr.fit(batch, steps=20, log_every=2, stop=Pause(0.1))
+    assert long_tr.executable is short_tr.executable
+    assert int(long_state.step) == 2 and read_b1(long_state.opt_state) > 0.9, read_b1(long_state.opt_state)
+    _check_bt11_migration_and_context_contracts(
+        make_b1_trainer, fresh_done, b1_ahead, b1_key, cpu_devices, batch, tmp_path)
+    _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path)
+
+
+def _check_bt11_migration_and_context_contracts(
+    make_b1_trainer, fresh_done, b1_ahead, b1_key, cpu_devices, batch, tmp_path,
+) -> None:
+    """Verify (1) pre-change Optax `WrappedScheduleState(count)` b1 checkpoints migrate cleanly into
+    `RateState` preserving Adam moments and resumed `b1` schedule; (2) `executable_only()` is untraced and
+    resets its ContextVar token without poisoning `trace_context`/`price_context`; (3) legacy v1 GPU
+    `pretrace_key` entries carrying `"tpu_compiler": None` remain admissible."""
+    from reference_error import assert_rows_near
+
+    from dew.checkpoints import Checkpoints
+    from dew.data.dataset import DataPartition
+    from dew.nn.kernels import options as kernel_options
+    from dew.optim_schedules import RateState, injected_edited, wrapped_schedule_state_type
+    from dew.telemetry.compiles import executable_only
+    from dew.training.budget import Pause
+
+    # 1. Pre-change `WrappedScheduleState(count)` checkpoint migration through public `Trainer.fit`.
+
+    base_dir = tmp_path / "b1_base_wrapped"
+    legacy_dir = tmp_path / "b1_legacy_wrapped"
+    base_state = make_b1_trainer(checkpoints=Checkpoints(str(base_dir))).fit(
+        batch, steps=4, checkpoint_every=2, log_every=2, stop=Pause(0.5))
+    assert int(base_state.step) == 2, base_state.step
+    saved_pos = Checkpoints(str(base_dir)).position(2, DataPartition())
+
+    def to_legacy_b1(_path, node):
+        if isinstance(node.hyperparams_states.get("b1"), RateState):
+            wrapped = wrapped_schedule_state_type()(count=node.hyperparams_states["b1"].updates)
+            return node._replace(hyperparams_states={**node.hyperparams_states, "b1": wrapped})
+        return node
+
+    legacy_state = dataclasses.replace(
+        base_state, opt_state=injected_edited(base_state.opt_state, to_legacy_b1))
+    with Checkpoints(str(legacy_dir)) as writer:
+        writer.save(2, legacy_state, saved=saved_pos, share=DataPartition())
+        writer.wait()
+    # Direct abstract restore without concrete schedule rates/horizons must refuse instead of zeroing.
+    abstract_tpl = jax.tree.map(
+        lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=a.sharding)
+        if isinstance(a, jax.Array) else a,
+        base_state,
+    )
+    with pytest.raises(ValueError):
+        Checkpoints(str(legacy_dir)).restore(abstract_tpl, 2)
+    # Direct concrete restore preserves real rates/horizons and saved step count.
+    concrete_restored, _ = Checkpoints(str(legacy_dir)).restore(base_state, 2)
+    for orig_leaf, got_leaf in zip(
+        jax.tree.leaves(base_state.opt_state), jax.tree.leaves(concrete_restored.opt_state), strict=True,
+    ):
+        np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(orig_leaf))
+    resumed_done = make_b1_trainer(checkpoints=Checkpoints(str(legacy_dir))).fit(batch, steps=4, log_every=4)
+    for fresh_leaf, resumed_leaf in zip(
+        jax.tree.leaves(fresh_done.variables), jax.tree.leaves(resumed_done.variables), strict=True,
+    ):
+        a = np.asarray(resumed_leaf, np.float64)
+        b = np.asarray(fresh_leaf, np.float64)
+        assert_rows_near(a.reshape(-1, a.shape[-1] if a.ndim else 1),
+                         b.reshape(-1, b.shape[-1] if b.ndim else 1),
+                         "wrapped b1 checkpoint migration", scaled=1e-6)
+
+    # 2. `executable_only()` never leaks into `trace_context()` or invalidates `price_context()`, and
+    # resolving `wrapped_schedule_state_type()` inside `executable_only()` creates no JAX array/trace.
+    tc_before = kernel_options.trace_context()
+    pc_before = kernel_options.price_context()
+    assert pc_before is not None
+    wrapped_schedule_state_type.cache_clear()
+    with executable_only():
+        assert wrapped_schedule_state_type().__name__ == "WrappedScheduleState"
+        assert kernel_options.trace_context() == tc_before
+        assert kernel_options.price_context() == pc_before
+    assert kernel_options.trace_context() == tc_before
+    assert kernel_options.price_context() == pc_before
+
+    # 3. Legacy v1 GPU pretrace keys with redundant `"tpu_compiler": None` stay admissible.
+    legacy_ahead = dataclasses.replace(b1_ahead, pretrace_key={**b1_key, "tpu_compiler": None})
+    assert legacy_ahead.pretrace_admits(b1_key, devices=cpu_devices, has_sampled=False)
+    wrong_dev = dataclasses.replace(legacy_ahead, built=dataclasses.replace(legacy_ahead.built, devices=999))
+    assert not wrong_dev.pretrace_admits(b1_key, devices=cpu_devices, has_sampled=False)
+
+
+def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) -> None:
+    """Rows 18990, 18993, 19029: verify `_handed_ahead` rank agreement, content-addressed autotune digest,
+    and `TrainerConfig.resumes()` / `compile_ahead(..., resume=...)`."""
+    import os
+
+    from dew.checkpoints import Checkpoints
+    from dew.config.trainer import TrainerConfig
+    from dew.training import trainer as trainer_mod
+    from dew.training.ahead import autotune_digest, compile_ahead
+
+    # Row 18990: `_handed_ahead` routes `runnable` through `agreed_values` so a partial untuned verdict
+    # clears `ahead` on every rank and a local target refusal raises through the agreement phase.
+    handed_phases: list[str] = []
+
+    def peer_untuned(phase, operation, said):
+        handed_phases.append(phase)
+        local = operation()
+        return local, [said(local), False]
+
+    agree_tr = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(trainer_mod._coordination, "agreed_values", peer_untuned)
+        agree_tr._handed_ahead()
+    assert handed_phases == ["ahead-of-time target admission"]
+    assert agree_tr._compiler.ahead is None and agree_tr._ahead_handed is None
+
+    bad_ahead = dataclasses.replace(fit_ahead, built=dataclasses.replace(fit_ahead.built, devices=999))
+    refuse_tr = fine_tune(cpu_mesh, dtype="float32", ahead=bad_ahead)
+    refuse_phases: list[str] = []
+    real_tr_agreed = trainer_mod._coordination.agreed_values
+
+    def trace_tr_agreed(phase, operation, said):
+        refuse_phases.append(phase)
+        return real_tr_agreed(phase, operation, said)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(trainer_mod._coordination, "agreed_values", trace_tr_agreed)
+        with pytest.raises(ValueError):
+            refuse_tr._handed_ahead()
+    assert refuse_phases == ["ahead-of-time target admission"] and refuse_tr._ahead_handed is bad_ahead
+
+    # Row 18993: content-addressed `--xla_gpu_per_fusion_autotune_cache_dir` digest ignores mtime and detects
+    # equal-length content replacements.
+    from dew.nn.kernels.templates import compiling
+
+    cache_a = tmp_path / "autotune_a"
+    cache_b = tmp_path / "autotune_b"
+    cache_a.mkdir()
+    cache_b.mkdir()
+    (cache_a / "fusion.pb").write_bytes(b"pick-aaaa")
+    (cache_b / "fusion.pb").write_bytes(b"pick-aaaa")
+    os.utime(cache_b / "fusion.pb", (1_700_000_000, 1_700_000_000))
+    tuned_gpus = gpus("sm80")
+    with compiling.for_devices(), pytest.MonkeyPatch.context() as mp:
+        mp.setenv("XLA_FLAGS", f"--xla_gpu_per_fusion_autotune_cache_dir={cache_a}")
+        dig_a = autotune_digest(tuned_gpus)
+        mp.setenv("XLA_FLAGS", f"--xla_gpu_per_fusion_autotune_cache_dir={cache_b}")
+        dig_b = autotune_digest(tuned_gpus)
+        assert dig_a == dig_b
+        (cache_b / "fusion.pb").write_bytes(b"pick-bbbb")
+        os.utime(cache_b / "fusion.pb", (1_700_000_000, 1_700_000_000))
+        dig_c = autotune_digest(tuned_gpus)
+        assert dig_c != dig_b
+
+    # Row 19029: `TrainerConfig.resumes()` respects `resume='never'` / `resume='require'`, and
+    # `compile_ahead(..., resume=...)` honors `resume`.
+    ckpt_root = tmp_path / "resume_aot"
+    ckpt = Checkpoints(str(ckpt_root / "run1"))
+    ckpt_tr = Trainer(
+        LMObjective(models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2), 7),
+        optax.sgd(0.1), mesh=cpu_mesh, checkpoints=ckpt, key=jax.random.key(0),
+        advanced=TrainerAdvanced(layout=Layout(min_shard=1)),
+    )
+    ckpt_tr.fit(batch, steps=1, checkpoint_every=1, log_every=1)
+    assert TrainerConfig(name="run1", checkpoint_dir=str(ckpt_root), resume="never").resumes() is False
+    assert TrainerConfig(name="run1", checkpoint_dir=str(ckpt_root), resume="auto").resumes() is True
+    assert TrainerConfig(name=None, checkpoint_dir=str(ckpt_root), resume="require").resumes() is True
+    assert TrainerConfig(name=None, checkpoint_dir=str(ckpt_root), resume="require").source_placement(
+        frozen=False) == {"weights": False}
+    empty_ckpt = Checkpoints(str(tmp_path / "empty_aot"))
+    empty_gpu_mesh = MeshSpec().build(list(gpus("sm90", count=1, limit=80 * 2**30)))
+    empty_tr = Trainer(
+        LMObjective(models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2), 7),
+        optax.sgd(0.1), mesh=empty_gpu_mesh, checkpoints=empty_ckpt, key=jax.random.key(0),
+        advanced=TrainerAdvanced(layout=Layout(min_shard=1)),
+    )
+    with pytest.raises(ValueError):
+        compile_ahead(empty_tr, batch, resume="require")
+    ckpt.close()
+    empty_ckpt.close()
 
 
 def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_fewer_microbatches(

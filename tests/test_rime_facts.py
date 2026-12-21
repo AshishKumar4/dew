@@ -655,52 +655,53 @@ def _assert_selector_layer2_calibration() -> None:
     _assert_sm80_reduction_exact_smem()
 
     fwd_bound = selective.SELECTIVE.bind(*mamba_ops(512), training=False, interpret=True)
-    # Row 19025: verify active forward calibration through `SELECTIVE.derived` -> `_forward_seconds`
-    # -> `emission.price_launches` -> `facts.calibrated_seconds` on forward-eligible `sm90` (`h100`).
+    # Rows 19025, 19093: verify active forward calibration through `SELECTIVE.derived` -> `_forward_seconds`
+    # -> `emission.price_launches` -> `facts.calibrated_seconds` on `h100`, proving reversing calibrated
+    # forward costs reverses the selected schedule.
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     fwd_cal_calls: list[tuple[float, float]] = []
 
-    def _spy_fwd_cal(target, family, launches, physics_seconds, **kwargs):
-        calibrated = real_cal(target, family, launches, physics_seconds, **kwargs)
-        if family == "recurrence":
-            fwd_cal_calls.append((physics_seconds, calibrated))
-        return calibrated
-
     # Shipped `h100/recurrence` is natively active (zero calibrator mocks).
     assert facts.calibration_active(h100, "recurrence")
-    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
-        mp.setattr(facts, "calibrated_seconds", _spy_fwd_cal)
-        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
-        base._DERIVED.clear()
-        active_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
-    assert active_fwd_tiles is not None and len(fwd_cal_calls) == 2, (active_fwd_tiles, fwd_cal_calls)
-    assert all(cal != raw and cal > 0.0 for raw, cal in fwd_cal_calls), fwd_cal_calls
+
+    def _run_fwd_selection(prefer_first: bool):
+        seen_idx = 0
+
+        def _spy_fwd_cal(target, family, launches, physics_seconds, **kwargs):
+            nonlocal seen_idx
+            calibrated = real_cal(target, family, launches, physics_seconds, **kwargs)
+            if family == "recurrence":
+                fwd_cal_calls.append((physics_seconds, calibrated))
+                scale = (0.01 if seen_idx == 0 else 100.0) if prefer_first else (
+                    100.0 if seen_idx == 0 else 0.01)
+                seen_idx += 1
+                return physics_seconds * scale
+            return calibrated
+
+        with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+            mp.setattr(facts, "calibrated_seconds", _spy_fwd_cal)
+            mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
+            base._DERIVED.clear()
+            return selective.SELECTIVE.derived(fwd_bound, h100)
+
+    fwd_first = _run_fwd_selection(prefer_first=True)
+    fwd_second = _run_fwd_selection(prefer_first=False)
+    assert fwd_first is not None and fwd_second is not None and fwd_first != fwd_second, (
+        fwd_first, fwd_second, fwd_cal_calls)
+    assert len(fwd_cal_calls) == 4 and all(cal != raw and cal > 0.0 for raw, cal in fwd_cal_calls), (
+        fwd_cal_calls)
 
     # Row 18948: an uncalibrated sm90 target routes through shared `facts.price_emitted` and skips
     # residual feature/quote construction (`quote_emitted` / `calibrated_seconds` never called).
     uncal_sm90 = generation.gpu_target("NVIDIA H100 NVL")
     assert not facts.calibration_active(uncal_sm90, "recurrence")
-    inactive_quotes, inactive_cals = 0, 0
-    real_quote_emitted = facts.quote_emitted
-
-    def _forbid_sel_quote(launches, target):
-        nonlocal inactive_quotes
-        inactive_quotes += 1
-        return real_quote_emitted(launches, target)
-
-    def _forbid_sel_cal(target, family, launches, physics_seconds, **kwargs):
-        nonlocal inactive_cals
-        inactive_cals += 1
-        return real_cal(target, family, launches, physics_seconds, **kwargs)
-
     with pytest.MonkeyPatch.context() as mp, generation.assumed(uncal_sm90):
-        mp.setattr(facts, "quote_emitted", _forbid_sel_quote)
-        mp.setattr(facts, "calibrated_seconds", _forbid_sel_cal)
+        mp.setattr(facts, "quote_emitted", lambda *_a, **_kw: pytest.fail("must skip quote"))
+        mp.setattr(facts, "calibrated_seconds", lambda *_a, **_kw: pytest.fail("must skip cal"))
         mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
         base._DERIVED.clear()
         inactive_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, uncal_sm90)
-    assert inactive_fwd_tiles is not None and inactive_quotes == 0 and inactive_cals == 0, (
-        inactive_fwd_tiles, inactive_quotes, inactive_cals)
+    assert inactive_fwd_tiles is not None
     _assert_selector_fwd_flip(fwd_bound, h100)
     _assert_merged_layer2_calibration(b200)
 

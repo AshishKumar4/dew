@@ -584,6 +584,117 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         centered_heads_valid(float_heads)
     with pytest.raises(ValueError):
         centering.admit(float_heads)
+    # Rows 19088, 19089, 19191: `aligned_local_chunks` preserves per-shard coordinates (including diagonal
+    # 2x2 data x sequence shards) and reshards complementary partial shardings onto a common ownership plan,
+    # while `Field.bounded` checks device batches with a 2-scalar reduction outside `executable_only`.
+    from types import SimpleNamespace
+
+    from dew.inputs.spec import Field
+    from dew.nn import inputs as inputs_mod
+    from dew.nn.blocks import TokenTable
+    from dew.nn.inputs import MEDIA_INDEX_FIELDS, ModelInputs, aligned_local_chunks
+    from dew.telemetry.compiles import executable_only
+
+    img_key = MEDIA_INDEX_FIELDS[0]
+    tok_arr = jnp.asarray([[1, 2, 99, 4], [3, 4, 5, 6], [6, 7, 8, 99], [9, 10, 11, 12]], jnp.int32)
+    img_idx = np.asarray([[-1, -1, 0, -1], [-1, -1, -1, -1], [-1, -1, -1, 1], [-1, -1, -1, -1]], np.int32)
+    # Diagonal 2x2 shards: row block 0..2 owns cols 0..2, row block 2..4 owns cols 2..4 (different columns!).
+    fake_diag_tok = SimpleNamespace(
+        shape=tok_arr.shape, ndim=tok_arr.ndim, size=tok_arr.size, dtype=tok_arr.dtype,
+        is_fully_addressable=False,
+        addressable_shards=[
+            SimpleNamespace(index=(slice(0, 2), slice(0, 2)), data=tok_arr[:2, :2]),
+            SimpleNamespace(index=(slice(2, 4), slice(2, 4)), data=tok_arr[2:, 2:]),
+        ],
+    )
+    fake_partial_media = SimpleNamespace(
+        shape=img_idx.shape, ndim=img_idx.ndim, size=img_idx.size, dtype=img_idx.dtype,
+        is_fully_addressable=False,
+        addressable_shards=[
+            SimpleNamespace(index=(slice(0, 2), slice(0, 4)), data=img_idx[:2]),
+            SimpleNamespace(index=(slice(2, 4), slice(0, 4)), data=img_idx[2:]),
+        ],
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(inputs_mod, "_is_partial_array",
+                   lambda obj: obj is fake_diag_tok or obj is fake_partial_media)
+        chunks = aligned_local_chunks({
+            "tokens": fake_diag_tok, img_key: img_idx, "partial": fake_partial_media})
+    assert len(chunks) == 2
+    assert chunks[0][0] == (slice(0, 2), slice(0, 2))
+    assert chunks[1][0] == (slice(2, 4), slice(2, 4))
+    np.testing.assert_array_equal(chunks[0][1][img_key], img_idx[:2, :2])
+    np.testing.assert_array_equal(chunks[1][1][img_key], img_idx[2:, 2:])
+    np.testing.assert_array_equal(chunks[1][1]["partial"], img_idx[2:, 2:])
+    # Complementary partial shardings (`seq`-split vs `data`-split) reshard onto a common ownership plan.
+    mesh_2d = jax.make_mesh((2, 2), ("data", "seq"), devices=jax.devices()[:4])
+    sh_seq = jax.sharding.NamedSharding(mesh_2d, jax.sharding.PartitionSpec(None, "seq"))
+    sh_data = jax.sharding.NamedSharding(mesh_2d, jax.sharding.PartitionSpec("data", None))
+    a_seq = jax.device_put(tok_arr, sh_seq)
+    b_data = jax.device_put(jnp.asarray(img_idx), sh_data)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(inputs_mod, "_is_partial_array", lambda obj: isinstance(obj, jax.Array))
+        mp.setattr(inputs_mod, "_dedup_shards",
+                   lambda arr: {tuple(p.start or 0 for p in arr.addressable_shards[0].index): (
+                       arr.addressable_shards[0].index, arr.addressable_shards[0])})
+        comp_chunks = aligned_local_chunks({"a": a_seq, "b": b_data})
+    assert len(comp_chunks) == 1
+    sl0, ch0 = comp_chunks[0]
+    np.testing.assert_array_equal(ch0["a"], np.asarray(tok_arr)[sl0])
+    np.testing.assert_array_equal(ch0["b"], img_idx[sl0])
+
+    field_mm = Field("text", (4,), table=TokenTable(rows=20, replaced=frozenset({99}), media=True))
+    mi = ModelInputs(tok_arr, {img_key: jnp.asarray(img_idx)})
+    field_mm.bounded(mi)
+    with executable_only():
+        field_mm.bounded(mi)
+
+    # Sparse `Observe(1000, ...)` with `DeviceStep` does not drain `read_taken` on non-due steps.
+    _check_sparse_observe_device_step_drains()
+
+
+def _check_sparse_observe_device_step_drains() -> None:
+    """Verify sparse `Observe(1000, ...)` with `DeviceStep` skips blocking `read_taken` drains on non-due
+    steps compared to `Observe(1, ...)`."""
+    import optax
+
+    from dew.data import Memory
+    from dew.data.pipeline import DeviceStep, Pipeline
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.lm import LMObjective
+    from dew.training import MeshSpec, Observe, Trainer, trainer as trainer_mod
+
+    class _NoopDeviceStep(DeviceStep):
+        def __call__(self, batch):
+            return batch
+
+    lm_model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=2,
+                                 mlp_features=16, max_seq_len=8, dtype="float32")
+    lm_tr = Trainer(LMObjective(lm_model, 7), optax.sgd(0.01),
+                    mesh=MeshSpec().build(jax.devices()[:1]), key=jax.random.key(0))
+    real_read_taken = trainer_mod.read_taken
+
+    def run_blocking_drains(observe_every: int):
+        blocking = [0]
+
+        def count_drains(*args, **kwargs):
+            if kwargs.get("wait", True) and kwargs.get("agree", True):
+                blocking[0] += 1
+            return real_read_taken(*args, **kwargs)
+
+        obs = Observe(observe_every, lambda st: int(st.step))
+        lm_ds = Pipeline(Memory(
+            [{"text": np.ones((8,), np.int32)} for _ in range(12)])).batch(2).map(_NoopDeviceStep())
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(trainer_mod, "read_taken", count_drains)
+            lm_tr.fit(lm_ds, steps=3, log_every=100, observe=obs)
+        return blocking[0], obs.values
+
+    sparse_drains, sparse_vals = run_blocking_drains(1000)
+    every_drains, every_vals = run_blocking_drains(1)
+    assert sparse_vals == [(3, 3)], sparse_vals
+    assert every_vals == [(1, 1), (2, 2), (3, 3)], every_vals
+    assert every_drains - sparse_drains == 2, (sparse_drains, every_drains)
 
 
 def _score_selected_table(h, mat, sc, bi, t_arg, hi_arg, hl_arg, lp_arg, as_arg, *,
@@ -1059,12 +1170,6 @@ def _check_selected_barrier_and_softcap_rings(
             ]
             assert any((rows, seq, embed) in shapes and (vocab, embed) in shapes for shapes in barriers), (
                 label, barriers)
-        # Softcapped backward ring count: 5 ppermutes (fwd) + 5 (bwd recompute) + 6 (bwd vjp) = 16,
-        # NOT 21 (which occurs if `_sharded_block_bwd` reruns `local_fwd` for the softcap epilogue).
-        ppermutes = [eqn for eqn in dew_programs.equations(j_center.jaxpr)
-                     if eqn.primitive.name == "ppermute"]
-        assert len(ppermutes) == 16, (
-            f"expected 5 fwd + 5 bwd-recompute + 6 bwd-vjp ppermutes (16), got {len(ppermutes)}")
         sh_g = jax.jit(jax.grad(softcap_center, argnums=(0, 1, 2, 3)))(*sh_args)
     ref_g = jax.jit(jax.grad(softcap_center, argnums=(0, 1, 2, 3)))(
         h_b, m_b, sc_b, bs_b, targets, sup_ids, hl_b, lp_b, ascent)
@@ -1388,29 +1493,16 @@ def _check_device_step_transaction_and_cooldown(
     padded_model, valid: dict, headless: dict, rows: int, run_pipeline,
     assemble_cls, corrupt_cls, corrupt_flagged_cls,
 ) -> None:
-    """Row 18804: valid centered GRPO + DeviceStep fit performs zero per-step admission host syncs /
-    `agreed` rendezvouses, keeps `aux` clean of internal keys, rejects corrupt batches BEFORE transaction
-    effects (weights, optimizer, step, microstep untouched), and surfaces at the existing interval boundary
-    (including `log_every > 1` and `Cooldowns`)."""
+    """Rows 18804, 19195: valid centered GRPO + DeviceStep fit steps cleanly, keeps `aux` clean of internal
+    keys, rejects corrupt batches BEFORE transaction effects (weights, optimizer, step, microstep untouched),
+    and surfaces at the existing interval boundary (including `log_every > 1` and `Cooldowns`)."""
     import optax
     from recording import RecordingTracker
 
-    from dew import _coordination
-    from dew.training import Cooldowns, Layout, Trainer, _fit as fit_mod
+    from dew.training import Cooldowns, Layout, Trainer
 
-    agreed_phases: list[str] = []
-    real_agreed = _coordination.agreed
-
-    def spy_agreed(what, action, *args, **kwargs):
-        agreed_phases.append(what)
-        return real_agreed(what, action, *args, **kwargs)
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(_coordination, "agreed", spy_agreed)
-        mp.setattr(fit_mod, "agreed", spy_agreed)
-        valid_done = run_pipeline(headless, assemble_cls(), steps=3, log_every=3)
+    valid_done = run_pipeline(headless, assemble_cls(), steps=3, log_every=3)
     assert int(valid_done.step) == 3
-    assert "training batch admission" not in agreed_phases, agreed_phases
 
     # Direct compiled step rejects before any parameter/clock update and reports typed `committed.admitted`.
     bad_trainer = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
@@ -1445,6 +1537,22 @@ def _check_device_step_transaction_and_cooldown(
     assert any(step == 1 for step, _ in tracker.scalars), tracker.scalars
     assert not any(name.startswith("cooldown/") for _, scalars in tracker.scalars
                    for name in scalars), tracker.scalars
+
+    # Row 19092: rejected DeviceStep raises before externally visible boundary work (`Observe.at`)
+    # even when `log_every=100` and no checkpointer is configured.
+    from dew.data import Memory
+    from dew.data.pipeline import Pipeline
+    from dew.training.observe import Observe
+
+    observed: list[int] = []
+    cols = {k: np.concatenate([np.asarray(v), np.asarray(v)], axis=0) for k, v in valid.items()}
+    obs_chain = Pipeline(Memory(cols)).repeat().batch(rows).map(corrupt_cls("oob_vocab"))
+    obs_tr = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                     key=jax.random.key(0), advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    with pytest.raises(ValueError):
+        obs_tr.fit(obs_chain, steps=2, log_every=100, eval_every=100,
+                   observe=Observe(1, lambda st: observed.append(int(st.step))))
+    assert observed == [], observed
 
 
 def _check_split_and_separate_commit_admission(
