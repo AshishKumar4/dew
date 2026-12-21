@@ -1811,7 +1811,15 @@ def test_expert_axis_distillation_gathers_sharded_tables_in_bf16():
     with generation.assumed("sm103"), jax.set_mesh(sm103_mesh):
         compiled = jax.jit(functools.partial(student_gradient, objective)).lower(abs_p, abs_b).compile()
     instrs = hlo_instructions(compiled)
-    ag_dtypes = {inst.dtype for inst in instrs.values() if inst.op == "all-gather"}
-    assert "bf16" in ag_dtypes, ag_dtypes
+    ag_elements = {inst.element for inst in instrs.values() if inst.op == "all-gather"}
+    assert "bf16" in ag_elements, ag_elements
+    assert not any(
+        inst.op == "all-gather" and inst.element == "f32" and tuple(inst.dims) in {(64, 32), (64, 48)}
+        for inst in instrs.values()
+    ), [(n, i.op, i.element, i.dims) for n, i in instrs.items() if i.op == "all-gather"]
+    assert not any(
+        inst.dims and len(inst.dims) >= 2 and tuple(inst.dims[-2:]) in {(64, 64), (128, 64)}
+        for inst in instrs.values()
+    )
     analysis = compiled.memory_analysis()
     assert analysis is not None and analysis.temp_size_in_bytes > 0, analysis
