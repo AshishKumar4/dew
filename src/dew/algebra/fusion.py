@@ -2297,11 +2297,6 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     and preserve residency. Measured XLA cells use the whole-step comparison in `step_ab`."""
     from dew.nn.kernels import fused_gemm
 
-    backend = generation.Choice.GROUPED_MATMUL
-    if generation.kernel_named(backend) == "xla":
-        launch = generation.routed(backend, kernel="xla", forced="xla")
-        return RegionDecision(taken=False, launchable=False, launched=False,
-                              analysis=fused_gemm.Analysis(None, None, launch))
     if region.narrowed is not None:
         return _narrowed_takes(index, region)
     if region.laid is not None and not region.laid.placed and shards.of(index, region) is None:

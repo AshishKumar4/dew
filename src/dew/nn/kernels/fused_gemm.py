@@ -232,6 +232,11 @@ class Analysis:
 def analysis(region, *inputs) -> Analysis:
     """`fused(region, *inputs)` traced for its shapes alone, nothing run: what its selectors decide, and
     its two prices (`priced`), so a pass fuses where the fused one is the less and no stage refused."""
+    # A named portable product has no tiled stages to admit. Keep that
+    # decision in the same cache as the kernel alternatives.
+    if generation.kernel_named(Choice.GROUPED_MATMUL) == "xla":
+        launch = generation.routed(Choice.GROUPED_MATMUL, kernel="xla", forced="xla")
+        return Analysis(None, None, launch)
     priced_calls: list = []
     token = _PRICED.set(priced_calls)
     try:
