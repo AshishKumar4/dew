@@ -974,9 +974,10 @@ def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rn
         got_c = jax.jit(lambda x, k, v, d: causal_conv1d(x, k, valid=v, segments=d))(sh_x, sh_k, sh_v, sh_d)
         got_e = jax.jit(entered_conv1d)(sh_x, sh_k, sh_v, sh_d, sh_h, sh_e)
         # Divisible `slice_sequence` on `P(None, 'sequence', None, reduced={'fsdp'})` stays gather-free.
-        red_in = jax.sharding.reshard(
-            jax.device_put(jnp.asarray(x_np), NamedSharding(seq_mesh, P(None, "sequence", None))),
-            NamedSharding(seq_mesh, P(None, "sequence", None, reduced={"fsdp"})))
+        plain_seq = jax.device_put(jnp.asarray(x_np), NamedSharding(seq_mesh, P(None, "sequence", None)))
+        red_in = jax.shard_map(
+            lambda x: x, mesh=seq_mesh, axis_names=frozenset({"fsdp"}),
+            in_specs=P(), out_specs=P(reduced={"fsdp"}), check_vma=False)(plain_seq)
         red_sliced = jax.jit(lambda t: slice_sequence(t, 0, 4))(red_in)
         red_exe = jax.jit(lambda t: slice_sequence(t, 0, 4)).lower(red_in).compile()
     assert got_c.sharding.spec == P("fsdp", "sequence", None)

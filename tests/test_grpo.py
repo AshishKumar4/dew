@@ -399,6 +399,7 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
         Session,
         Status,
     )
+    from dew.training import Layout, Trainer
 
     class _NoForkCritic(nn.Module):
         @nn.compact

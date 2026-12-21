@@ -95,7 +95,7 @@ def pair_numbers(batch, halved: bool = False) -> tuple[jax.Array, int]:
     return jnp.where(real, (jnp.cumsum(opened) - opened)[:, None] + local, 0), count
 
 
-def _row_sequence_reduce(anchor: jax.Array, operands: tuple[jax.Array, ...], local_fn):
+def _row_sequence_reduce(anchor: jax.Array, operands: tuple[jax.Array, ...], local_fn, out_tree):
     """Run `local_fn(*operands)` per Explicit row/sequence shard and sum every output leaf across Explicit
     sequence axes without gathering `[R, W]` token arrays (row 18992)."""
     placed = explicit_placement(jax.typeof(anchor))
@@ -118,8 +118,7 @@ def _row_sequence_reduce(anchor: jax.Array, operands: tuple[jax.Array, ...], loc
         result = local_fn(*args)
         return jax.tree.map(lambda leaf: jax.lax.psum(leaf, seq_axis), result) if seq_exp else result
 
-    sample = jax.eval_shape(local_fn, *operands)
-    out_specs = jax.tree.map(lambda _: out_spec, sample)
+    out_specs = jax.tree.map(lambda _: out_spec, out_tree)
     with anchor_mesh_scope(anchor)[0]:
         return jax.shard_map(
             mapped, mesh=placed.mesh, axis_names=axes,
@@ -143,7 +142,7 @@ def _row_pair_sums(values: jax.Array, chosen: jax.Array, rejected: jax.Array,
 
         return jax.vmap(one_row)(v, cm, rm, t)
 
-    return _row_sequence_reduce(values, (values, chosen, rejected, targets), local_rows)
+    return _row_sequence_reduce(values, (values, chosen, rejected, targets), local_rows, (0, 0))
 
 
 def _row_pair_present(pair_ids: jax.Array, pairs: int) -> jax.Array:
@@ -154,7 +153,7 @@ def _row_pair_present(pair_ids: jax.Array, pairs: int) -> jax.Array:
             lambda pr: jax.ops.segment_sum((pr > 0).astype(jnp.int32), pr, num_segments=pairs + 1)[1:]
         )(ids)
 
-    return _row_sequence_reduce(pair_ids, (pair_ids,), local_counts) > 0
+    return _row_sequence_reduce(pair_ids, (pair_ids,), local_counts, 0) > 0
 
 
 def _halves(values: jax.Array, batch, scored: jax.Array, halved: bool,
