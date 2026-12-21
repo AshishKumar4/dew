@@ -694,13 +694,14 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
 
 
 def _mx_step(blocks, *, interpret: bool = False):
-    """An MX projection's reverse step over groups of `blocks` 128-row blocks: the input's and the matrices'
-    cotangents of a cotangent, its launches interpreted on a CPU where `interpret`."""
+    """An MX projection's step over groups of `blocks` 128-row blocks: its output, and the input's and the
+    matrices' cotangents of a cotangent, its launches interpreted on a CPU where `interpret`."""
     def step(x, w, cotangent):
         def project(x, w):
             return projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype, interpret_on_cpu=interpret)
 
-        return jax.vjp(project, x, w)[1](cotangent)
+        out, pull = jax.vjp(project, x, w)
+        return out, pull(cotangent)
 
     return step
 
