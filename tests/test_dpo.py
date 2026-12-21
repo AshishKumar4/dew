@@ -239,7 +239,7 @@ def test_packed_shared_prefix_dpo_and_ppo_critic_run_on_explicit_sequence_mesh()
     assert_as_exact(
         as_given(dpo_sharded), run_dpo_ref,
         lambda seed: (init_dpo(jax.random.key(seed)), init_dpo(jax.random.key(seed + 100))),
-        "packed shared-prefix DPO on explicit sequence=2", seeds=8, truth_fn=run_dpo_truth)
+        "packed shared-prefix DPO on explicit sequence=2", seeds=DPO_SEEDS, truth_fn=run_dpo_truth)
 
     # Packed shared-prompt PPO critic on Explicit `sequence=2`: `W=9`, critic inputs `W - 1 = 8` (multiple
     # of 4 -> sequence-parallel `values` gathered by `_predicted` and aligned by `onto_ids`).
