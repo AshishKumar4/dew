@@ -310,7 +310,7 @@ def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], boo
     nested = params
     for key in reversed(scope):
         nested = {key: nested}
-    declared = (boxed(ruled_boxes({**current_boxes(), **boxed_axes(nested)}, layout.axis_rules))
+    declared = (boxed(ruled_boxes({**current_boxes(), **boxed_axes(nested)}, axis_rules()))
                 if layout is not None else contextlib.nullcontext())
     with declared:
         for path, leaf in _named_leaves(unboxed(params)):
