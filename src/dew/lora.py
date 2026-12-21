@@ -2114,10 +2114,10 @@ def _restored(store: Variables, shapes: Variables, trained: Mapping[str, WeightL
     held, shaped = traverse_util.flatten_dict(thaw(store)), traverse_util.flatten_dict(dict(shapes))
     restored: dict = {}
     for name, layout in trained.items():
-        leaves = [shaped[path] for path in layout.paths]
+        # Each leaf's type (`jax.typeof`): its shape and dtype, a shape tree's or a store's alike.
+        leaves = [jax.typeof(shaped[path]) for path in layout.paths]
         expert = layout.expert_index
-        values = layout.restored(tensors[name],
-                                 [tuple(np.shape(leaf))[expert is not None:] for leaf in leaves])
+        values = layout.restored(tensors[name], [tuple(leaf.shape)[expert is not None:] for leaf in leaves])
         for path, leaf, value in zip(layout.paths, leaves, values, strict=True):
             value = np.asarray(value, leaf.dtype)
             if expert is None:
