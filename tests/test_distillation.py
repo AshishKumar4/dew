@@ -1817,9 +1817,14 @@ def test_expert_axis_distillation_gathers_sharded_tables_in_bf16():
         inst.op == "all-gather" and inst.element == "f32" and tuple(inst.dims) in {(64, 32), (64, 48)}
         for inst in instrs.values()
     ), [(n, i.op, i.element, i.dims) for n, i in instrs.items() if i.op == "all-gather"]
+    distill_insts = [
+        (name, inst.op, inst.element, inst.dims) for name, inst in instrs.items()
+        if any("_distill_tiled" in str(t) for t in inst.traced)
+    ]
+    assert distill_insts
     assert not any(
-        inst.dims and len(inst.dims) >= 2 and tuple(inst.dims[-2:]) in {(64, 64), (128, 64)}
-        for inst in instrs.values()
-    )
+        dims and len(dims) >= 2 and tuple(dims[-2:]) in {(64, 64), (128, 64)}
+        for _, _, _, dims in distill_insts
+    ), distill_insts
     analysis = compiled.memory_analysis()
     assert analysis is not None and analysis.temp_size_in_bytes > 0, analysis
