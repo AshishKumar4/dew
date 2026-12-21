@@ -126,7 +126,7 @@ def process(ci, python: str, file: str, group: str, verdict: Path, left: float, 
         left = min(left, ends - time.monotonic())
     if (mine := left - ci.session.GRACE - ci.SETTLE - 10.0) <= 0:
         why = "not prepared: its lane's prepare had no time left for it"
-        verdict.write_text(json.dumps({"rows": [ci.stale_row(python, file, ci.varied(group, variant), why)]}))
+        ci.running.write_verdict(verdict, [ci.stale_row(python, file, ci.varied(group, variant), why)])
         return 0
     wire = ci.tier_wire()
     # Past its cap a dry prepare starts no further test or cell (tests/tier_wire.py's `past_cap`), so what it
@@ -611,12 +611,14 @@ def entries(ci, python: str, timings: dict, target: float, cache: str, stamped: 
     found = ci.reusable(python, rows_, ci.prepare_shared(python), missed) if cache != "off" else {}
     print(f"plan: {python}: dry prepares kept {len(found)} of {len(rows_)}; not kept: {missed}",
           file=sys.stderr)
+    # Kept dry prepares are lookup-only: `afforded` always marks missed `@prepare-*` rows stale rather than
+    # compiling inside the bundle, so pack under lookup-count and byte budgets alone (row 19258).
     entries = [{"name": f"{python}-prepare-kept-{index}", "python": python, "split": "",
                 "tests": " ".join(TOKEN + ci.kept_token(name, group, found[(name, group)])
                                   for name, group in held),
                 "rows": [ci.row(python, name, group) for name, group in held], "weight": float(len(held)),
                 **stamped}
-               for index, held in enumerate(ci.kept_tasks(python, found, target), start=1)]
+               for index, (held, _) in enumerate(ci.kept_tasks(python, found, target), start=1)]
     return broken + entries + [
         {"name": f"{python}-prepare-{index}", "python": python, "tests": TOKEN + name, "split": group,
          "rows": [ci.row(python, name, group)], **stamped, "cache": "off",
@@ -887,6 +889,6 @@ def run(ci, python: str, tests: list[str], split: str, out: Path, deadline: floa
             rows_ += [nothing_timed(found) for found in json.loads(verdict.read_text())["rows"]]
             if index < len(units) - 1:
                 ci.restored(written[-1] if written else set(), untouched, out)
-    out.write_text(json.dumps({"rows": rows_}))
+    ci.running.write_verdict(out, rows_)
     # Its rows its verdict: a red one the suite's red exit, as every task's (.armada.json's task.redExit).
     return ci.told(out, 0)

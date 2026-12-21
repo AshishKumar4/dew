@@ -489,16 +489,24 @@ def _record_and_flush(
     common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
     reads: tuple[set[str] | None, set[str], list[set[str]] | None], publish_by: float | None,
     held_class: str | None, on_local_verdict: Callable[[], None] | None,
+    seal_progress: tuple[Path, int] | None = None,
 ) -> None:
-    """Persist unit verdict and notify the lane BEFORE `kept_records`, ensuring a failure in either
-    local write never skips mandatory red revocation while refreshing `out` only on record updates."""
+    """Seal recall progress, persist unit verdict, and notify the lane BEFORE `kept_records`,
+    ensuring a failure in any local write never skips later writes or mandatory red revocation."""
     flush_error: BaseException | None = None
+    if seal_progress is not None:
+        pid_path, exit_code = seal_progress
+        try:
+            ci.progress.ended(ci.read_text(pid_path), exit_code)
+        except BaseException as error:
+            flush_error = error
     try:
         ci.running.write_verdict(out, rows + ran)
         if on_local_verdict is not None:
             on_local_verdict()
     except BaseException as error:
-        flush_error = error
+        if flush_error is None:
+            flush_error = error
     updated = ci.kept_records(
         python, rows, ran, out, files, common, network, began_in, recording,
         reads, publish_by, held_class=held_class,
@@ -781,12 +789,11 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                         ci.prepares.PREPARE) else ""), seconds), **cause, **ci.asked(site),
                     **ci.stopped(site)})
     ran = judged(ran) if judged else ran
-    if resumes:  # Sealed once graded: a recall sets a whole file's passes aside where it graded green alone.
-        ci.progress.ended(ci.read_text(pid), int(any(found["exitCode"] for found in ran)))
+    seal = (pid, int(any(found["exitCode"] for found in ran))) if resumes else None
     _record_and_flush(
         python, rows, ran, out, (log, unrecorded), common, network, began_in, recording,
         (opened if processes.segments == 1 else None, set(wrote), written), publish_by,
-        held_class, on_local_verdict,
+        held_class, on_local_verdict, seal_progress=seal,
     )
     return 0
 
