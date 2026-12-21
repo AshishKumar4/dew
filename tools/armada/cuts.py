@@ -449,25 +449,30 @@ def deadline_observation(
     *,
     heavier_than: float,
     exclude_cut: int | None = None,
+    limit: float | None = None,
 ) -> DeadlineObservation | None:
-    """From one parsed `CutHistory`, return the heaviest multi-shard cut (other than `exclude_cut`) whose
-    heaviest observed shard exceeds `heavier_than` and either comes from a finer cut than `exclude_cut` or
-    exceeds the wall budget (`WALL_CAP * WALL_FILL`), so older baselines never mask a newer shard deadline."""
-    wall_budget = session.WALL_CAP * session.WALL_FILL
-    candidates = [
-        (peak, count, held)
-        for table in (hist.complete, hist.partial)
-        for count, held in table.items()
-        if count != exclude_cut
-        and (peak := max(sample.seconds for sample in held.values())) >= heavier_than
-        and (
-            (peak > heavier_than and (exclude_cut is None or count > exclude_cut or peak > wall_budget))
-            or (exclude_cut is not None and count > exclude_cut and peak > wall_budget)
-        )
-    ]
+    """From one parsed `CutHistory`, return the heaviest qualifying alternate multi-shard cut (other than
+    `exclude_cut`) using the effective target `limit`: preserves any finer (or heavier) tagged deadline
+    even when its seconds sit below an older completed cut's peak, as well as heavier/over-limit cuts."""
+    eff_limit = session.WALL_CAP * session.WALL_FILL if limit is None else limit
+    candidates: list[tuple[float, bool, int, dict[int, ShardSample]]] = []
+    for table in (hist.complete, hist.partial):
+        for count, held in table.items():
+            if count == exclude_cut:
+                continue
+            peak = max(sample.seconds for sample in held.values())
+            has_deadline = any(sample.deadline for sample in held.values())
+            has_risk = any(sample.risk_seconds(eff_limit) is not None for sample in held.values())
+            finer = exclude_cut is None or count > exclude_cut
+            if (
+                (has_deadline and (finer or peak > heavier_than))
+                or (peak > heavier_than and (finer or has_risk))
+                or (finer and has_risk and peak >= heavier_than)
+            ):
+                candidates.append((peak, has_deadline, count, held))
     if not candidates:
         return None
-    heaviest, count, held = max(candidates, key=lambda item: (item[0], item[1]))
+    heaviest, _, count, held = max(candidates, key=lambda item: (item[0], item[1], item[2]))
     return DeadlineObservation(count, dict(held), heaviest)
 
 

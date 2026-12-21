@@ -718,6 +718,12 @@ def _assert_all_over_budget_setup(ci, tmp_path) -> None:
         "deadline_rows": [f"3.12:{f}#2/3"],
     })
     assert len(sub_dl) == 3 and all(e.get("unresolved_deadline") == 400.0 for e in sub_dl)
+    # Finer partial tagged 400 s deadline is preserved even beside an older 500 s completed 2-way cut.
+    finer_sub_dl = _planned_file(ci, 480.0, {
+        "rows": {f"3.12:{f}#1/2": 500.0, f"3.12:{f}#2/2": 500.0, f"3.12:{f}#2/3": 400.0},
+        "deadline_rows": [f"3.12:{f}#2/3"],
+    })
+    assert len(finer_sub_dl) == 3 and all(e.get("unresolved_deadline") == 400.0 for e in finer_sub_dl)
 
 
 def _assert_nonempty_shifted_members(ci, tmp_path) -> None:
@@ -848,6 +854,14 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
         )
         assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_whole_dl] == [
             ("", 480.0, 900.0),
+        ]
+        # Two below-limit unproven split fragments without standing durations also take unmeasured path.
+        unrec_split_unp = _planned_file(ci, 480.0, {
+            "rows": {f"3.12:{uf}#1/2": 45.0, f"3.12:{uf}#2/2": 45.0},
+            "unproven_rows": [f"3.12:{uf}#1/2", f"3.12:{uf}#2/2"],
+        }, file=uf)
+        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_split_unp] == [
+            ("", 480.0, None),
         ]
     finally:
         (tmp_path / uf).unlink(missing_ok=True)
