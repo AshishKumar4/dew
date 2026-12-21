@@ -723,7 +723,7 @@ def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alo
     matrix the looped region gathers moves its copy's bf16 shards alone (`gathered_over`'s `copy`), never
     its fp32 master beside them, which no forward of the region reads and XLA kept as a collective all the
     same (row 19288: a 12-layer block's attention and feed-forward masters gathered whole in fp32 beside
-    their copies)."""
+    their copies). The token table apart, whose lookup reads its fp32 rows as stored."""
     from sharded import between_devices
     from token_support import token_rows
 
@@ -736,15 +736,17 @@ def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alo
     from dew.training import Layout, MeshSpec, Trainer
     from dew.training.ahead import compile_ahead
 
-    model = CausalTransformer(vocab_size=256, emb_features=128, num_layers=4, num_heads=2, head_dim=64,
+    vocabulary = 256
+    model = CausalTransformer(vocab_size=vocabulary, emb_features=128, num_layers=4, num_heads=2, head_dim=64,
                               mlp_features=512, max_seq_len=64, dtype="bfloat16",
                               loop=Loop(2, layers=(1, 3), gathered=True))
     trainer = Trainer(LMObjective(model, 64), OptimConfig(optimizer=AdamW(), lr=1e-3).build(4), key=0,
                       mesh=MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8, 2**36)),
                       advanced=TrainerAdvanced(layout=Layout(min_shard=1)), split=1)
-    compile_ahead(trainer, token_rows(256, 8, 65))
+    compile_ahead(trainer, token_rows(vocabulary, 8, 65))
     gathered = [(shape, element) for op in between_devices(trainer.executable)
                 if collective(op.op) == "all-gather" and not op.op.endswith("-start")
                 and any("looped" in traced.op_name for traced in op.traced)
-                for shape, element in zip(op.shapes, op.arrays, strict=True) if len(shape) == 2]
+                for shape, element in zip(op.shapes, op.arrays, strict=True)
+                if len(shape) == 2 and vocabulary not in shape]
     assert gathered and {element for _, element in gathered} == {"bf16"}, gathered
