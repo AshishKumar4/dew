@@ -381,28 +381,33 @@ def _with_ema_deltas(state_tree: Mapping[str, object]
     weights and chained post-hoc profile averages (`averages[1:]`) delta-encoded against `averages[k - 1]`
     (keeping `averages[0]` standalone so the `PROFILES` payload stays independent of `MODEL`), plus their
     recorded delta path maps."""
+    encoded: dict[str, object] = dict(state_tree)
     recorded: dict[str, list[str]] = {}
-    for path in _averages_held(state_tree):
-        encoded_tree, names = _encode_tree_deltas(_at(state_tree, path), _at(state_tree, _averaged(path)))
+    for path in _averages_held(encoded):
+        encoded_tree, names = _encode_tree_deltas(_at(encoded, path), _at(encoded, _averaged(path)))
         if names:
-            state_tree = _with(state_tree, path, encoded_tree)
+            updated = _with(encoded, path, encoded_tree)
+            assert isinstance(updated, Mapping)
+            encoded = dict(updated)
             recorded[_named(path)] = names
     profile_recorded: dict[str, list[str]] = {}
-    found = _profiles_at(state_tree)
+    found = _profiles_at(encoded)
     if found is not None:
         profiles_path, profiles = found
         raw_avgs = tuple(_averages_of(profiles))
         if len(raw_avgs) > 1:
             out_avgs = [raw_avgs[0]]
-            for idx in range(1, len(raw_avgs)):
-                enc_avg, names = _encode_tree_deltas(raw_avgs[idx], raw_avgs[idx - 1])
+            for slot in range(1, len(raw_avgs)):
+                enc_avg, names = _encode_tree_deltas(raw_avgs[slot], raw_avgs[slot - 1])
                 out_avgs.append(enc_avg)
                 if names:
-                    profile_recorded[str(idx)] = names
+                    profile_recorded[str(slot)] = names
             if profile_recorded:
-                opt = _at(state_tree, profiles_path)
-                state_tree = _with(state_tree, profiles_path, _with_averages(opt, tuple(out_avgs)))
-    return state_tree, recorded, profile_recorded
+                opt = _at(encoded, profiles_path)
+                updated = _with(encoded, profiles_path, _with_averages(opt, tuple(out_avgs)))
+                assert isinstance(updated, Mapping)
+                encoded = dict(updated)
+    return encoded, recorded, profile_recorded
 
 
 def _delta_encoding(metadata: _StepFacts) -> str:
@@ -432,34 +437,34 @@ def _profile_deltas(
     if len(avgs) < 2:
         return None, {}
     base = _by_path(avgs[0])
-    result: dict[int, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]] = {}
-    for idx_key, paths in record(recorded, "profile_deltas").items():
-        idx = int(idx_key)
+    by_slot: dict[int, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]] = {}
+    for slot_key, paths in record(recorded, "profile_deltas").items():
+        slot = int(slot_key)
         wanted = set(_records.strings(paths, "profile delta paths"))
-        if not wanted or idx < 1 or idx >= len(avgs):
+        if not wanted or slot < 1 or slot >= len(avgs):
             continue
-        result[idx] = {keys: jax.ShapeDtypeStruct(tuple(base[keys].shape), base[keys].dtype)
-                       for keys, _ in jax.tree_util.tree_flatten_with_path(dict(avgs[idx]))[0]
-                       if jax.tree_util.keystr(keys) in wanted}
-    return path, result
+        by_slot[slot] = {keys: jax.ShapeDtypeStruct(tuple(base[keys].shape), base[keys].dtype)
+                         for keys, _ in jax.tree_util.tree_flatten_with_path(dict(avgs[slot]))[0]
+                         if jax.tree_util.keystr(keys) in wanted}
+    return path, by_slot
 
 
 def _decode_profile_averages_host(averages: Sequence, custom: Mapping[str, object]) -> tuple:
     """Decode chained delta-encoded host profile averages (`averages[1:]`) sequentially."""
     out = list(averages)
     recorded = custom.get("profile_deltas")
-    if not recorded or len(out) < 2:
+    if not isinstance(recorded, Mapping) or not recorded or len(out) < 2:
         return tuple(out)
     encoding = str(custom.get("delta_encoding") or "xor")
-    for idx in range(1, len(out)):
-        wanted = set(_records.strings(recorded.get(str(idx), ()), "profile delta paths"))
+    for slot in range(1, len(out)):
+        wanted = set(_records.strings(recorded.get(str(slot), ()), "profile delta paths"))
         if not wanted:
             continue
-        prev = _by_path(out[idx - 1])
-        out[idx] = jax.tree_util.tree_map_with_path(
+        prev = _by_path(out[slot - 1])
+        out[slot] = jax.tree_util.tree_map_with_path(
             lambda keys, leaf, wanted=wanted, prev=prev: _from_delta_planes(leaf, prev[keys], encoding)
             if jax.tree_util.keystr(keys) in wanted else leaf,
-            out[idx],
+            out[slot],
         )
     return tuple(out)
 
@@ -484,6 +489,19 @@ def _decode_host_deltas(restored: Mapping[str, object], snapshot: _StepFacts) ->
     return out
 
 
+def _decode_delta_tree(tree, targets: Mapping, reference: Mapping, encoding: str):
+    """Decode delta-encoded plane leaves in `tree` against `reference` onto each `targets` sharding."""
+    def decoded(keys, planes):
+        if keys not in targets:
+            return planes
+        target = targets[keys]
+        value = _decode_delta(planes, reference[keys], np.dtype(target.dtype), encoding)
+        sharding = getattr(target, "sharding", None)
+        return value if sharding is None else jax.device_put(value, sharding)
+
+    return jax.tree_util.tree_map_with_path(decoded, tree)
+
+
 def _decode_profile_averages_device(restored: Mapping[str, object], profiles_path: TreePath | None,
                                     profile_targets: Mapping[int, Mapping], encoding: str) -> dict:
     """Decode chained delta-encoded device profile averages (`averages[1:]`) sequentially."""
@@ -495,19 +513,8 @@ def _decode_profile_averages_device(restored: Mapping[str, object], profiles_pat
     if found is None:
         return out
     avgs = list(_averages_of(found))
-    for idx in sorted(profile_targets):
-        prev = _by_path(avgs[idx - 1])
-        targets = profile_targets[idx]
-
-        def decoded(keys, planes, prev=prev, targets=targets):
-            if keys not in targets:
-                return planes
-            target = targets[keys]
-            value = _decode_delta(planes, prev[keys], np.dtype(target.dtype), encoding)
-            sharding = getattr(target, "sharding", None)
-            return value if sharding is None else jax.device_put(value, sharding)
-
-        avgs[idx] = jax.tree_util.tree_map_with_path(decoded, avgs[idx])
+    for slot in sorted(profile_targets):
+        avgs[slot] = _decode_delta_tree(avgs[slot], profile_targets[slot], _by_path(avgs[slot - 1]), encoding)
     return _with(out, profiles_path, _with_averages(opt, tuple(avgs)))
 
 
@@ -551,10 +558,10 @@ def _logical_averages(
         found = None if opt is None else _power_profiles(opt)
         if found is not None:
             avgs = list(_averages_of(found))
-            for idx, held in profile_deltas.items():
-                if idx < len(avgs):
-                    avgs[idx] = jax.tree_util.tree_map_with_path(
-                        lambda keys, leaf, held=held: held.get(keys, leaf), avgs[idx])
+            for slot, held in profile_deltas.items():
+                if slot < len(avgs):
+                    avgs[slot] = jax.tree_util.tree_map_with_path(
+                        lambda keys, leaf, held=held: held.get(keys, leaf), avgs[slot])
             tree = _with(tree, profiles_path, _with_averages(opt, tuple(avgs)))
     return tree
 
@@ -574,9 +581,9 @@ def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
         found = None if opt is None else _power_profiles(opt)
         if found is not None:
             avgs = list(_averages_of(found))
-            for idx, planes in profile_deltas.items():
-                if idx < len(avgs):
-                    avgs[idx], profile_targets[idx] = _plane_template(avgs[idx], planes)
+            for slot, planes in profile_deltas.items():
+                if slot < len(avgs):
+                    avgs[slot], profile_targets[slot] = _plane_template(avgs[slot], planes)
             state_tree = _with(state_tree, profiles_path, _with_averages(opt, tuple(avgs)))
     return state_tree, targets, profile_targets
 

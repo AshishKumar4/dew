@@ -8,7 +8,7 @@ import jax
 import numpy as np
 import orbax.checkpoint as ocp
 from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import DEFAULT_CONCURRENT_GB
-from orbax.checkpoint._src.serialization.types import BloscCompression, BloscShuffle, CompressionSpec
+from orbax.checkpoint._src.serialization.types import CompressionSpec
 from orbax.checkpoint.checkpoint_manager import AsyncOptions
 
 from dew.checkpoints._planes import PlaneCodec

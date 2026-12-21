@@ -132,6 +132,7 @@ from dew.checkpoints._state_trees import (
     _by_path,
     _clip_states_unpooled,
     _decode_delta,
+    _decode_delta_tree,
     _decode_host_deltas,
     _decode_profile_averages_device,
     _decode_profile_averages_host,
@@ -2227,67 +2228,9 @@ class Checkpoints:
         if template is None:
             restored = self._host_restored(step, snapshot, metadata, local=from_local)
         else:
-            state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
-            p_path, p_deltas = _profile_deltas(snapshot)
-            encoding = _delta_encoding(snapshot)
-            legacy = migration(state_tree, _logical_averages(checked_meta, deltas, p_path, p_deltas))
-            state_tree = asked_fields(state_tree, legacy,
-                                      metadata if from_local and jax.process_count() > 1 else None)
-            held = _held_apart(state_tree, frozen)
-            if frozen_top:
-                state_tree = {k: v for k, v in state_tree.items() if k not in frozen_top or v}
-            recovery = self._recovering(step) if from_local else None
-            placement = (snapshot.custom_metadata or {}).get("placement", {})
-            if from_local:
-                self._check_placement(step, state_tree, snapshot, recovery)
-            state_tree, targets, p_targets = _plane_templates(state_tree, deltas, p_path, p_deltas)
-            _refuse_reshaped(state_tree, metadata, where)
-            positioned = 'position' in stored and not mapping and share is not None
-            if recovery is not None and recovery.lost:
-                written = _written(state_tree, placement)
-                zeros = _placed(jax.tree.map(_zeros, written), written, _keys(snapshot))
-                restored = _merged(zeros, state_tree)
-            else:
-                restore_args = jax.tree.map(lambda want: _read(want, want.dtype), state_tree)
-                if positioned:
-                    state_tree['position'], restore_args['position'] = _host_fields(
-                        dict(metadata["position"]), local=from_local)
-                try:
-                    # partial_restore: a key the checkpoint holds and the template
-                    # does not is skipped instead of refused. A template asking for
-                    # stored collections alone asks the step for nothing.
-                    restored = {} if not state_tree else self._restored(step, state_tree, restore_args,
-                                                                         local=from_local)
-                except (TypeError, ValueError) as mismatch:
-                    if mapping:
-                        raise ValueError(
-                            f"The checkpoint at {where} holds a mapping that does not fit this "
-                            f"template ({mismatch}); restore it with the structure, shapes and "
-                            f"dtypes it was saved with.") from mismatch
-                    # Model, optimizer and retained record shapes are a resume contract.
-                    raise ValueError(
-                        f"The checkpoint at {where} does not fit this run's "
-                        f"train state ({mismatch}). A checkpoint carries the optimizer "
-                        f"state (opt_state), so a resume needs the model, the optimizer "
-                        f"and the gradient accumulation it was written with. Resume it "
-                        f"with those, or start a fresh run in a directory of its own."
-                    ) from mismatch
-                _refuse_lacking({jax.tree_util.keystr(path, simple=True, separator="/") for path, leaf
-                                 in jax.tree_util.tree_flatten_with_path(dict(restored))[0]
-                                 if isinstance(leaf, jax.ShapeDtypeStruct)}, where,
-                                _paths(dict(metadata)) - _paths(state_tree))
-                keys = _keys(snapshot)
-                restored = {name: value if name == 'position' else _placed(value, state_tree[name], keys)
-                            for name, value in restored.items()}
-            if recovery is not None:
-                # Exchange the stored representation, including EMA byte planes, before any rank
-                # compiles a decoder. Every process must request these collectives in the same order.
-                restored = self._recovered(dict(restored), placement, recovery, positioned)
-            for path, wanted in targets.items():
-                restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
-                                                                deltas[path], local=from_local,
-                                                                encoding=encoding))
-            restored = _decode_profile_averages_device(restored, p_path, p_targets, encoding)
+            restored, held, legacy = self._restore_device_tree(
+                step, template, snapshot, metadata, checked_meta, stored, frozen, frozen_top,
+                where, share, from_local=from_local, mapping=mapping)
         # Each compacted leaf where the run's template places it, derived on the rows it holds (row 17320).
         restored = migrated_fields(self._with_frozen(dict(restored), frozen, held), legacy,
                                    _fields_of(placed, restored))
@@ -2299,6 +2242,65 @@ class Checkpoints:
             restored = _unstored(restored, {name: named[name] for name in restored})
         restored = _filled(placed, restored, step)
         return restored, saved
+
+    def _restore_device_tree(self, step: int, template, snapshot, metadata, checked_meta, stored, frozen,
+                             frozen_top, where: Path, share: DataPartition | None, *,
+                             from_local: bool, mapping: bool) -> tuple[dict, dict[str, dict], Migration]:
+        state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
+        p_path, p_deltas = _profile_deltas(snapshot)
+        encoding = _delta_encoding(snapshot)
+        legacy = migration(state_tree, _logical_averages(checked_meta, deltas, p_path, p_deltas))
+        state_tree = asked_fields(state_tree, legacy,
+                                  metadata if from_local and jax.process_count() > 1 else None)
+        held = _held_apart(state_tree, frozen)
+        if frozen_top:
+            state_tree = {k: v for k, v in state_tree.items() if k not in frozen_top or v}
+        recovery = self._recovering(step) if from_local else None
+        placement = (snapshot.custom_metadata or {}).get("placement", {})
+        if from_local:
+            self._check_placement(step, state_tree, snapshot, recovery)
+        state_tree, targets, p_targets = _plane_templates(state_tree, deltas, p_path, p_deltas)
+        _refuse_reshaped(state_tree, metadata, where)
+        positioned = 'position' in stored and not mapping and share is not None
+        if recovery is not None and recovery.lost:
+            written = _written(state_tree, placement)
+            zeros = _placed(jax.tree.map(_zeros, written), written, _keys(snapshot))
+            restored = _merged(zeros, state_tree)
+        else:
+            restore_args = jax.tree.map(lambda want: _read(want, want.dtype), state_tree)
+            if positioned:
+                state_tree['position'], restore_args['position'] = _host_fields(
+                    dict(metadata["position"]), local=from_local)
+            try:
+                restored = {} if not state_tree else self._restored(step, state_tree, restore_args,
+                                                                     local=from_local)
+            except (TypeError, ValueError) as mismatch:
+                if mapping:
+                    raise ValueError(
+                        f"The checkpoint at {where} holds a mapping that does not fit this "
+                        f"template ({mismatch}); restore it with the structure, shapes and "
+                        f"dtypes it was saved with.") from mismatch
+                raise ValueError(
+                    f"The checkpoint at {where} does not fit this run's "
+                    f"train state ({mismatch}). A checkpoint carries the optimizer "
+                    f"state (opt_state), so a resume needs the model, the optimizer "
+                    f"and the gradient accumulation it was written with. Resume it "
+                    f"with those, or start a fresh run in a directory of its own."
+                ) from mismatch
+            _refuse_lacking({jax.tree_util.keystr(path, simple=True, separator="/") for path, leaf
+                             in jax.tree_util.tree_flatten_with_path(dict(restored))[0]
+                             if isinstance(leaf, jax.ShapeDtypeStruct)}, where,
+                            _paths(dict(metadata)) - _paths(state_tree))
+            keys = _keys(snapshot)
+            restored = {name: value if name == 'position' else _placed(value, state_tree[name], keys)
+                        for name, value in restored.items()}
+        if recovery is not None:
+            restored = self._recovered(dict(restored), placement, recovery, positioned)
+        for path, wanted in targets.items():
+            restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
+                                                            deltas[path], local=from_local,
+                                                            encoding=encoding))
+        return _decode_profile_averages_device(restored, p_path, p_targets, encoding), held, legacy
 
     def _host_restored(self, step: int, snapshot, metadata, *, local: bool, asked=None) -> dict:
         """Restore every leaf (or `asked`) as host arrays, decoding EMA and chained profile deltas."""
@@ -2341,14 +2343,7 @@ class Checkpoints:
                 values = _from_replicas(values, recovery.grids, recovery.holders)
             lives.update(zip(unread, values, strict=True))
 
-        def average(keys, planes):
-            if keys not in targets:
-                return planes
-            target = targets[keys]
-            value = _decode_delta(planes, lives[keys], np.dtype(target.dtype), encoding)
-            sharding = getattr(target, "sharding", None)
-            return value if sharding is None else jax.device_put(value, sharding)
-        return jax.tree_util.tree_map_with_path(average, _at(restored, path))
+        return _decode_delta_tree(_at(restored, path), targets, lives, encoding)
 
     def _restored(self, step: int, asked, restore_args, *, local: bool, partial: bool = True,
                   by_payload: bool = False) -> dict:

@@ -15,6 +15,7 @@ import base64
 import dataclasses
 import json
 from collections.abc import Mapping, Sequence
+from typing import Protocol
 
 import jax
 import jax.numpy as jnp
@@ -149,15 +150,15 @@ def _manifest_kvstore(param: ocp.type_handlers.ParamInfo, filename: str) -> dict
         param.replace(name=filename), use_ocdbt=False)["kvstore"]
 
 
-async def read_json_manifest(param: ocp.type_handlers.ParamInfo, filename: str) -> dict[str, object]:
+async def read_json_manifest(param: ocp.type_handlers.ParamInfo, filename: str) -> Mapping[str, object]:
     """Read a step-level JSON object (`_planes` or `_sharding`), returning `{}` when absent."""
     try:
         store = await ts.open(
             {"driver": "json", "kvstore": _manifest_kvstore(param, filename)},
             open=True, context=param.ts_context)
         raw = await store.read()
-        val = raw.item() if isinstance(raw, np.ndarray) else raw
-        parsed = json.loads(val) if isinstance(val, str) else val
+        unwrapped = raw.item() if isinstance(raw, np.ndarray) else raw
+        parsed = json.loads(unwrapped) if isinstance(unwrapped, str) else unwrapped
         return dict(parsed) if isinstance(parsed, Mapping) else {}
     except (ValueError, FileNotFoundError, OSError):
         return {}
@@ -173,7 +174,7 @@ async def write_planes_manifest(entries: Sequence[tuple[ocp.type_handlers.ParamI
         spec = {"driver": "json", "json_pointer": "/" + manifest_key(param.name),
                 "kvstore": _manifest_kvstore(param, PLANES_MANIFEST)}
         store = await ts.open(spec, open=True, context=param.ts_context)
-        await store.with_transaction(transaction).write(desc)
+        await store.with_transaction(transaction).write(np.array(desc, dtype=object))
     await transaction.commit_async()
 
 
@@ -193,8 +194,15 @@ def _split_slices(slices: Sequence[tuple[tuple[slice, ...], np.ndarray]]
     return [(index, dict(split_planes(piece))) for index, piece in slices]
 
 
+class _HostedArray(Protocol):
+    dtype: np.dtype
+    shape: tuple[int, ...]
+    shard_shape: tuple[int, ...]
+    slices: Sequence[tuple[tuple[slice, ...], np.ndarray]]
+
+
 async def write_plane_arrays(
-    entries: Sequence[tuple[object, ocp.type_handlers.ParamInfo, ocp.SaveArgs, Mapping[str, bool], bool]],
+    entries: Sequence[tuple[_HostedArray, ocp.type_handlers.ParamInfo, ocp.SaveArgs, Mapping[str, bool], bool]],
     codec: PlaneCodec,
 ) -> None:
     """Write every plane-encoded array's Zarr planes atomically using background threads for `rotl1`."""
@@ -241,7 +249,9 @@ async def read_plane_slice(param: ocp.type_handlers.ParamInfo, desc: Mapping[str
                            slices: Sequence[tuple[slice, ...]] | None = None) -> list[np.ndarray]:
     """Read index slices (or the full array when `slices is None`) from a plane-encoded array."""
     ocdbt = bool(param.is_ocdbt_checkpoint)
-    pnames = tuple(str(p) for p in desc["planes"])  # type: ignore[union-attr]
+    planes_field = desc["planes"]
+    assert isinstance(planes_field, Sequence) and not isinstance(planes_field, str)
+    pnames = tuple(str(p) for p in planes_field)
     dtype = dtype_from_name(str(desc["dtype"]))
 
     async def open_plane(pname: str):

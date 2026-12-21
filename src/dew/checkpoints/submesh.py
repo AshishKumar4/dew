@@ -27,6 +27,7 @@ import asyncio
 import base64
 import dataclasses
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from typing import TypeGuard
 
@@ -191,15 +192,27 @@ def _placement(arg: ocp.ArrayRestoreArgs) -> jax.sharding.Sharding | None:
     return arg.sharding if isinstance(arg.sharding, jax.sharding.Sharding) else None
 
 
-def _parse_sharding_metadata(raw: object) -> ocp.metadata.ShardingMetadata | None:
+_log = logging.getLogger(__name__)
+
+
+def _parse_sharding_metadata(raw: str | Mapping[str, object]) -> ocp.metadata.ShardingMetadata | None:
     """Deserialize an entry of Orbax's `_sharding` JSON file back into its `ShardingMetadata`."""
     from orbax.checkpoint._src.metadata import sharding as ocp_sharding
 
     text = raw if isinstance(raw, str) else json.dumps(raw)
     try:
         return ocp_sharding.from_serialized_string(text)
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError) as err:
+        _log.warning("ignoring unreadable sharding metadata: %s", err)
         return None
+
+
+def _split_manifest_indices(params: Sequence[ocp.type_handlers.ParamInfo],
+                            manifest: Mapping[str, object]) -> tuple[list[int], list[int]]:
+    """Partition `params` indices into standard Orbax arrays and `PlaneCodec` manifest entries."""
+    std_slots = [i for i, param in enumerate(params) if manifest_key(param.name) not in manifest]
+    plane_slots = [i for i, param in enumerate(params) if manifest_key(param.name) in manifest]
+    return std_slots, plane_slots
 
 
 class SubmeshArrays(ocp.type_handlers.ArrayHandler):
@@ -330,22 +343,24 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
         manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
         if not manifest:
             return await super().metadata(infos)
-        std_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) not in manifest]
-        plane_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) in manifest]
+        std_slots, plane_slots = _split_manifest_indices(infos, manifest)
         out: list = [None] * len(infos)
-        if std_idx:
-            for i, meta in zip(std_idx, await super().metadata([infos[i] for i in std_idx]), strict=True):
+        if std_slots:
+            for i, meta in zip(std_slots, await super().metadata([infos[i] for i in std_slots]),
+                               strict=True):
                 out[i] = meta
-        if plane_idx:
-            exp_infos = [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_idx]
+        if plane_slots:
+            exp_params = [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_slots]
             exp_metas, sharding_map = await asyncio.gather(
-                ocp.type_handlers.NumpyHandler().metadata(exp_infos),
+                ocp.type_handlers.NumpyHandler().metadata(exp_params),
                 read_json_manifest(infos[0], SHARDINGS))
-            for i, exp_meta in zip(plane_idx, exp_metas, strict=True):
+            for i, exp_meta in zip(plane_slots, exp_metas, strict=True):
                 key = manifest_key(infos[i].name)
                 desc = manifest[key]
                 assert isinstance(desc, Mapping)
-                sharding = _parse_sharding_metadata(sharding_map[key]) if key in sharding_map else None
+                raw_sharding = sharding_map.get(key)
+                sharding = (_parse_sharding_metadata(raw_sharding)
+                            if isinstance(raw_sharding, str | Mapping) else None)
                 out[i] = dataclasses.replace(
                     exp_meta, name=infos[i].name, dtype=dtype_from_name(str(desc["dtype"])),
                     sharding=sharding)
@@ -394,60 +409,64 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
         manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
         if not manifest:
             return await self._deserialize_standard(infos, args)
-        std_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) not in manifest]
-        plane_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) in manifest]
+        std_slots, plane_slots = _split_manifest_indices(infos, manifest)
         restored: list = [None] * len(infos)
-        if std_idx:
-            std_args = None if args is None else [args[i] for i in std_idx]
-            for i, value in zip(std_idx, await self._deserialize_standard(
-                    [infos[i] for i in std_idx], std_args), strict=True):
+        if std_slots:
+            std_args = None if args is None else [args[i] for i in std_slots]
+            for i, value in zip(std_slots, await self._deserialize_standard(
+                    [infos[i] for i in std_slots], std_args), strict=True):
                 restored[i] = value
-        if plane_idx:
+        if plane_slots:
             sharding_map = await read_json_manifest(infos[0], SHARDINGS)
 
             async def restore_one(index: int):
-                info = infos[index]
-                key = manifest_key(info.name)
+                param = infos[index]
+                key = manifest_key(param.name)
                 desc = manifest[key]
                 assert isinstance(desc, Mapping)
-                global_shape = tuple(int(d) for d in desc["shape"])  # type: ignore[union-attr]
+                shape_field = desc["shape"]
+                assert isinstance(shape_field, Sequence) and not isinstance(shape_field, str)
+                global_shape = tuple(int(dim) for dim in shape_field)
                 stored_dtype = dtype_from_name(str(desc["dtype"]))
                 arg = None if args is None else args[index]
-                want_dtype = getattr(arg, "dtype", None) if arg is not None else None
+                want_dtype = arg.dtype if isinstance(arg, ocp.RestoreArgs) else None
                 target_dtype = np.dtype(want_dtype) if want_dtype is not None else stored_dtype
-                if arg is not None and getattr(arg, "restore_type", None) is np.ndarray:
-                    [full] = await read_plane_slice(info, desc, None)
+                if isinstance(arg, ocp.ArrayRestoreArgs) and arg.restore_type is np.ndarray:
+                    [full] = await read_plane_slice(param, desc, None)
                     return full.astype(target_dtype) if target_dtype != stored_dtype else full
                 target_format = (arg.sharding if isinstance(arg, ocp.ArrayRestoreArgs)
                                  and isinstance(arg.sharding, Format) else None)
                 placed = (target_format.sharding if target_format is not None
                           else _placement(arg) if _placed(arg) else None)
-                if placed is None and key in sharding_map:
-                    meta_sh = _parse_sharding_metadata(sharding_map[key])
+                if placed is None and isinstance(raw_sh := sharding_map.get(key), str | Mapping):
+                    meta_sh = _parse_sharding_metadata(raw_sh)
                     placed = None if meta_sh is None else meta_sh.to_jax_sharding()
                 if not isinstance(placed, jax.sharding.Sharding):
-                    [full] = await read_plane_slice(info, desc, None)
+                    [full] = await read_plane_slice(param, desc, None)
                     if target_dtype != stored_dtype:
                         full = full.astype(target_dtype)
-                    return jax.asarray(full)
+                    return jnp.asarray(full)
                 if not placed.addressable_devices:
                     return jax.make_array_from_single_device_arrays(
                         global_shape, placed, [], dtype=target_dtype)
                 dev_map = placed.addressable_devices_indices_map(global_shape)
                 unique_map: dict[tuple, tuple[slice, ...]] = {}
-                for idx in dev_map.values():
-                    unique_map.setdefault(_unique(idx), idx)
+                for shard_slices in dev_map.values():
+                    if shard_slices is not None:
+                        unique_map.setdefault(_unique(shard_slices), shard_slices)
                 keys = list(unique_map.keys())
-                pieces = await read_plane_slice(info, desc, list(unique_map.values()))
+                pieces = await read_plane_slice(param, desc, list(unique_map.values()))
                 if target_dtype != stored_dtype:
                     pieces = [piece.astype(target_dtype) for piece in pieces]
                 by_key = dict(zip(keys, pieces, strict=True))
-                shards = [jax.device_put(by_key[_unique(idx)], dev) for dev, idx in dev_map.items()]
-                arr = jax.make_array_from_single_device_arrays(
+                shards = [jax.device_put(by_key[_unique(shard_slices)], dev)
+                          for dev, shard_slices in dev_map.items() if shard_slices is not None]
+                restored_array = jax.make_array_from_single_device_arrays(
                     global_shape, placed, shards, dtype=target_dtype)
-                return arr if target_format is None else jax.device_put(arr, target_format)
+                return restored_array if target_format is None else jax.device_put(
+                    restored_array, target_format)
 
-            for i, value in zip(plane_idx, await asyncio.gather(*(restore_one(i) for i in plane_idx)),
+            for i, value in zip(plane_slots, await asyncio.gather(*(restore_one(i) for i in plane_slots)),
                                 strict=True):
                 restored[i] = value
         return restored
@@ -463,16 +482,16 @@ class PlaneNumpyArrays(ocp.type_handlers.NumpyHandler):
         manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
         if not manifest:
             return await super().metadata(infos)
-        std_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) not in manifest]
-        plane_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) in manifest]
+        std_slots, plane_slots = _split_manifest_indices(infos, manifest)
         out: list = [None] * len(infos)
-        if std_idx:
-            for i, meta in zip(std_idx, await super().metadata([infos[i] for i in std_idx]), strict=True):
+        if std_slots:
+            for i, meta in zip(std_slots, await super().metadata([infos[i] for i in std_slots]),
+                               strict=True):
                 out[i] = meta
-        if plane_idx:
+        if plane_slots:
             exp_metas = await super().metadata(
-                [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_idx])
-            for i, exp_meta in zip(plane_idx, exp_metas, strict=True):
+                [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_slots])
+            for i, exp_meta in zip(plane_slots, exp_metas, strict=True):
                 desc = manifest[manifest_key(infos[i].name)]
                 assert isinstance(desc, Mapping)
                 out[i] = dataclasses.replace(exp_meta, name=infos[i].name,
@@ -485,27 +504,26 @@ class PlaneNumpyArrays(ocp.type_handlers.NumpyHandler):
         manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
         if not manifest:
             return await super().deserialize(infos, args)
-        std_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) not in manifest]
-        plane_idx = [i for i, info in enumerate(infos) if manifest_key(info.name) in manifest]
+        std_slots, plane_slots = _split_manifest_indices(infos, manifest)
         restored: list = [None] * len(infos)
-        if std_idx:
-            std_args = None if args is None else [args[i] for i in std_idx]
-            for i, value in zip(std_idx, await super().deserialize(
-                    [infos[i] for i in std_idx], std_args), strict=True):
+        if std_slots:
+            std_args = None if args is None else [args[i] for i in std_slots]
+            for i, value in zip(std_slots, await super().deserialize(
+                    [infos[i] for i in std_slots], std_args), strict=True):
                 restored[i] = value
-        if plane_idx:
+        if plane_slots:
             async def read_one(index: int) -> np.ndarray:
-                info = infos[index]
-                desc = manifest[manifest_key(info.name)]
+                param = infos[index]
+                desc = manifest[manifest_key(param.name)]
                 assert isinstance(desc, Mapping)
                 stored_dtype = dtype_from_name(str(desc["dtype"]))
                 arg = None if args is None else args[index]
-                want_dtype = getattr(arg, "dtype", None) if arg is not None else None
+                want_dtype = arg.dtype if isinstance(arg, ocp.RestoreArgs) else None
                 target_dtype = np.dtype(want_dtype) if want_dtype is not None else stored_dtype
-                [full] = await read_plane_slice(info, desc, None)
+                [full] = await read_plane_slice(param, desc, None)
                 return full.astype(target_dtype) if target_dtype != stored_dtype else full
 
-            for i, value in zip(plane_idx, await asyncio.gather(*(read_one(i) for i in plane_idx)),
+            for i, value in zip(plane_slots, await asyncio.gather(*(read_one(i) for i in plane_slots)),
                                 strict=True):
                 restored[i] = value
         return restored

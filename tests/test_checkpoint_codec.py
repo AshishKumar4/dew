@@ -141,7 +141,7 @@ def test_zigzag_deltas_rl_frozen_reference_and_chained_profiles_roundtrip_bit_ex
     from dew.nn.backbones import CausalTransformer
     from dew.objectives.lm import LMObjective
     from dew.objectives.rl.preference import DPOObjective
-    from dew.optim import AdamW, OptimConfig
+    from dew.optim import AdamW, OptimConfig, PowerProfilesState
     from dew.training import MeshSpec
 
     mesh1 = MeshSpec().build(jax.devices()[:1])
@@ -203,6 +203,7 @@ def test_zigzag_deltas_rl_frozen_reference_and_chained_profiles_roundtrip_bit_ex
     assert p_open._payloads(1) == ("profiles",)
     profs1 = p_open.restore_profiles(1)
     assert len(profs1) == 3
+    assert isinstance(prof_state.opt_state, PowerProfilesState)
     same(p_open.restore(None, 3)[0]["opt_state"]["averages"], prof_state.opt_state.averages)
     same(p_open.restore(prof_state, 3)[0].opt_state, prof_state.opt_state)
     same(p_open.restore(None, 3)[0]["ema"], prof_state.ema)
