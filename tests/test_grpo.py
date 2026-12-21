@@ -608,7 +608,7 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         addressable_shards=[SimpleNamespace(index=(slice(0, 2), slice(0, 3)), data=img_idx[:2])],
     )
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(inputs_mod, "_is_partial_array", lambda obj: obj in (fake_tok, fake_partial_media))
+        mp.setattr(inputs_mod, "_is_partial_array", lambda obj: obj is fake_tok or obj is fake_partial_media)
         local_tok, local_comp = aligned_local_rows(
             fake_tok, {img_key: img_idx, "partial": fake_partial_media})
     assert local_tok.shape == (2, 2)
