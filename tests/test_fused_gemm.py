@@ -160,6 +160,10 @@ def test_a_widened_read_keeps_the_matrix_low_bits_and_finishes_the_consumer_once
     def project(x, w, prior):
         return x.astype(jnp.float32) @ w + prior
 
+    def reduced(x, w):
+        product = fused_gemm.product(x.astype(jnp.float32), w, out_dtype=jnp.float32, interpret_on_cpu=True)
+        return product.sum(axis=-1)
+
     rng = np.random.default_rng(19233)
     x = jnp.asarray(rng.integers(-4, 5, (128, 128)), jnp.bfloat16)
     w = jnp.asarray(rng.integers(-2048, 2049, (128, 128)), jnp.float32) / 1024
@@ -167,7 +171,9 @@ def test_a_widened_read_keeps_the_matrix_low_bits_and_finishes_the_consumer_once
     with (generation.assumed("sm90", interpreted=True), jax.default_matmul_precision("default"),
           generation.chosen(gemm_prologue="fused", gemm_epilogue="fused")):
         result = jax.jit(algebra.rewritten(project, kernels=True))(x, w, prior)
+        sums = jax.jit(functools.partial(fused_gemm.fused, reduced))(x, w)
     np.testing.assert_array_equal(result, project(x, w, prior))
+    np.testing.assert_array_equal(sums, (result - prior).sum(axis=-1))
 
 
 def test_a_bound_projection_cannot_hide_a_refused_named_stage():
