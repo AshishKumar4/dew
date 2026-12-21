@@ -2124,7 +2124,14 @@ class ExpertProjection:
         banks = tuple(w.stack if stacked else w for w in kernels)
         if any(isinstance(w, formats.NvFp4) or _recipe_takes_experts(w) for w in banks):
             return None
-        activation = relu2 if self.activation == "relu2" else gated_hook(self.activation, self.swiglu_limit)
+        if self.activation == "relu2":
+            activation = relu2
+        else:
+            product = gated_product(self.activation, implementation="xla")
+
+            def activation(gate, up):
+                return product(*swiglu_clamped(gate, up, self.swiglu_limit))
+
         return routed_vectors.projected(tokens, banks, ids, weights, initial, layer,
                                         activation=activation, dropped=dropped, precision=self.precision,
                                         dtype=jnp.dtype(self.dtype), grouped=grouped)

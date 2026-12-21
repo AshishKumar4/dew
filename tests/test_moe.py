@@ -347,7 +347,11 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     names = ('expert_vectors_in', 'expert_vectors_out')
     calls = [c for c, _ in kernel_launches(lowered)]
     assert {c.name for c in calls} == set(names)
-    assert sorted(c.signature[1] for c in calls) == [(((1, 2048), 'bf16'),), (((8, 512), 'bf16'),)]
+    # The paired gate and up and the down projection each distribute
+    # depth across independent programs for every active route.
+    banks = [entry for c in calls for entry in c.signature[1]]
+    assert sorted((rows, width) for (rows, _, width), _ in banks) == [(8, 512), (8, 512), (8, 2048)]
+    assert all(parts > 1 and dtype == "f32" for (_, parts, _), dtype in banks)
     assert not any(c.name in names for program in (apart, grad) for c, _ in kernel_launches(program))
     assert any(c.name == 'dew_tgmm' for c, _ in kernel_launches(grad))
     binaries = assembled.binaries(compiled, named=names, spills=True)
@@ -419,7 +423,9 @@ def test_decode_only_yields_to_the_expert_projections_own_pin():
     def pin(fn, *args):
         with tuning.seen() as seen:
             jax.eval_shape(fn, *args)
-        call = next(c for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm))
+        call = next(c for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)
+                    and c.arguments.arguments.get("paired") is None
+                    and c.op.pinnable(c.arguments, c.config))
         return {(call.op, call.keyed.autotuning_cache_key): call.config}
 
     def launches():

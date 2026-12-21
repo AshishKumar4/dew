@@ -1,10 +1,7 @@
-"""Matrix-vector products on the expert rows a decoding step actually visits.
-
-Each program holds a strip of output columns. The first projection reads a
-single token against every input bank of its route and applies their shared
-activation. The last projection owns the same columns across all the token's
-routes, so it rounds each expert output and combines it without a slot buffer.
-A tensor split sums partial products before that rounding.
+"""Vector decode over dense projections and active expert banks.
+Each route and column strip can split into independent depth ranges.
+Bank outputs round after the depth and tensor sums, before activation
+or combination with the other routes of the same token.
 """
 
 from __future__ import annotations
@@ -13,19 +10,17 @@ import math
 
 import jax
 import jax.numpy as jnp
-from jax.core import eval_jaxpr
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache
 from dew.mesh import TENSOR_AXIS, kept_axes, logical_spec
-from dew.nn import programs
 from dew.nn.kernels import combined, generation, launches, routed, tuning
 from dew.nn.kernels.templates import copies, outputs, scan
 from dew.nn.kernels.templates.mosaic_sm80 import MmaIssuer
 from dew.nn.kernels.templates.product import declared
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, rounded_to
 from dew.nn.sharding import manual_map, shard_shapes
 
 
@@ -47,147 +42,129 @@ def direct(target, tokens: int, slots: int, banks: tuple, shards: int) -> bool:
     return repeated <= 2 * max(dependency, target.launch_seconds or 0.0) * target.memory_rate
 
 
-def _tile(target, rows: int, depth: int, width: int, dtype, *, height: int) -> tuple[int, int, int]:
-    """One vector load per lane per matrix, covering at least one sector
-    across a row and splitting the columns to fill the machine."""
+def _schedule(target, strips, depth, width, dtype, height, count, products):
+    """Cover one coalesced warp transaction of columns across each matrix.
+    Independent depth ranges fill the resident warp groups, bounded by
+    complete input steps and the space for both passes over the partials.
+    Several rows sharing a matrix already occupy an MMA fragment.
+    """
     warp = target.multiprocessor.warp_threads
-    # One warp owns an MMA fragment. A vector reduction instead
-    # distributes the reduction axis across the whole warpgroup.
-    threads = warp if height > 1 else scan.THREADS
     elements = copies.ROW_BYTES // dtype.itemsize
-    share = pl.cdiv(rows * width, target.multiprocessors)
-    columns = min(pl.next_power_of_2(width), warp, max(2 * elements, pl.next_power_of_2(share)))
-    columns = max(columns, height)
+    if height > 1:
+        share = pl.cdiv(strips * width, target.multiprocessors)
+        columns = min(pl.next_power_of_2(width), warp, pl.next_power_of_2(share))
+        columns = max(columns, height)
+        step = max(height, min(pl.next_power_of_2(depth), warp * elements // columns))
+        return step, columns, 1, 1
+    words = warp * jnp.dtype(jnp.float32).itemsize // dtype.itemsize
+    columns = min(pl.next_power_of_2(width), words)
+    threads = scan.THREADS
+    warps = threads // warp
     step = min(pl.next_power_of_2(depth), threads * elements // columns)
-    return max(step, height), columns, threads // warp
+    blocks = strips * pl.cdiv(width, columns)
+    wanted = pl.cdiv(target.multiprocessors * warps, blocks)
+    splits = min(pl.cdiv(depth, step), wanted)
+    if target.l2_bytes:
+        partial = count * width * products * jnp.dtype(jnp.float32).itemsize
+        splits = min(splits, max(1, target.l2_bytes // (2 * partial)))
+    return step, columns, warps, splits
 
 
-def _estimate(x, matrices, ids, weights, initial, dtype, *, count, strips, tiles):
-    """A vector reread by every strip, a matrix shared by the rows of a dense tile."""
-    depth, width = x.shape[-1], matrices[0].shape[-1]
-    routes = x.shape[0] if ids is None else ids.size
-    elements = routes * depth * width * len(matrices)
-    read = routes * depth * tiles * x.dtype.itemsize
-    loads = strips if ids is None else routes
-    read += loads * depth * width * sum(bank.dtype.itemsize for bank in matrices)
-    read += sum(a.size * a.dtype.itemsize * tiles for a in (ids, weights) if a is not None)
-    if initial is not None:
-        read += initial.size * initial.dtype.itemsize
-    # Both gated products use one sigmoid per emitted element. The
-    # single-bank projections (including squared ReLU) use none.
-    gates = routes * width if len(matrices) == 2 else 0
-    return pl.CostEstimate(flops=2 * elements, transcendentals=gates,
-                           bytes_accessed=read + count * width * dtype.itemsize)
-
-
-def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None, initial=None, dtype,
-            dropped=False):
-    """Each route's projections or one dense tile. A single row uses
-    vector reductions. Several rows sharing a matrix share an MMA."""
+def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False):
+    """One strip of every bank per program. A vector splits over depth,
+    with every step visited once, even for non-divisible split counts.
+    A dense vmap can fold onto multiple uniform groups of several strips.
+    """
     from dew.algebra.error import triton_dot
 
-    tokens, slots = (x.shape[0], 1) if ids is None else ids.shape
     depth, width = x.shape[-1], matrices[0].shape[-1]
     experts = matrices[0].shape[-3]
-    count = tokens if weights is not None else tokens * slots
+    count = x.shape[0] if ids is None else ids.size
     groups = experts if ids is None else 1
     per_group = count // groups
     batch = ids is None and per_group > 1
     height = MmaIssuer.rows if batch else 1
     per_strip = pl.cdiv(per_group, height)
     strips = groups * per_strip
-    step, columns, warps = _tile(generation.gpu_target(), strips, depth, width, matrices[0].dtype,
-                                 height=height)
-    dtype = jnp.dtype(dtype)
-    n = pl.cdiv(width, columns)
+    copies_per_row = count // x.shape[0]
+    step, columns, warps, splits = _schedule(
+        generation.gpu_target(), strips, depth, width, matrices[0].dtype, height, count, len(matrices))
+    tiles, steps = pl.cdiv(width, columns), pl.cdiv(depth, step)
+    partial = splits > 1
+    stored = jnp.dtype(jnp.float32 if partial else dtype)
 
-    # Trace the layer's actual hook, including the activation's clamp, form
-    # and rounding. Only its arithmetic enters the Pallas program.
-    def finish(totals):
-        if activation is None:
-            return totals[0].astype(dtype)
-        value = jax.ShapeDtypeStruct((columns,), x.dtype)
-        traced = jax.make_jaxpr(activation)(*(value for _ in matrices))
-        body, _, _ = programs.flattened(traced.jaxpr)
-        rounded = tuple(v.astype(x.dtype) for v in totals)
-        projected, = eval_jaxpr(body, traced.consts, *rounded)
-        return projected
-
-    def kernel(rows, banks, routes, index, scales, prior, out):
+    def kernel(rows, banks, routes, index, outputs_):
         group = pl.program_id(0) // per_strip
         start_row = pl.program_id(0) % per_strip * height
         row, column = group * per_group + start_row, pl.program_id(1) * columns
+        split = pl.program_id(2)
         tile = pl.ds(column, columns)
         live = column + jnp.arange(columns) < width
         present = start_row + jnp.arange(height) < per_group
         stack = () if index is None else (index[()],)
+        expert = group if routes is None else routes[row]
+        active = expert < experts
+        bank = jnp.where(active, expert, 0) if dropped else expert
+        source = row // copies_per_row
 
-        def product(token, slot):
-            expert = group if routes is None else routes[token, slot]
-            active = expert < experts
-            bank = jnp.where(active, expert, 0) if dropped else expert
-            source = token if activation is not None else token * slots + slot
+        def accumulate(i, totals):
+            start = i * step
+            k = pl.ds(start, step)
+            valid = start + jnp.arange(step) < depth
+            if batch:
+                span = pl.ds(source, height)
+                left = (rows[span, k] if depth % step == per_group % height == 0 else
+                        triton.load(rows.at[span, k], mask=present[:, None] & valid[None, :], other=0))
+            else:
+                left = (rows[source, k] if depth % step == 0 else
+                        triton.load(rows.at[source, k], mask=valid, other=0)).astype(jnp.float32)
 
-            def accumulate(i, totals):
-                start = i * step
-                k = pl.ds(start, step)
-                valid = start + jnp.arange(step) < depth
+            def update(total, matrix):
+                position = (*stack, bank, k, tile)
+                block = (matrix[position] if depth % step == width % columns == 0 else
+                         triton.load(matrix.at[position], mask=valid[:, None] & live[None, :], other=0))
                 if batch:
-                    span = pl.ds(source, height)
-                    left = (rows[span, k] if depth % step == per_group % height == 0 else
-                            triton.load(rows.at[span, k], mask=present[:, None] & valid[None, :], other=0))
-                else:
-                    left = (rows[source, k] if depth % step == 0 else
-                            triton.load(rows.at[source, k], mask=valid, other=0)).astype(jnp.float32)
+                    return total + triton_dot(left, block)
+                return total + jnp.sum(left[:, None] * block.astype(jnp.float32), axis=0)
 
-                def update(total, matrix):
-                    position = (*stack, bank, k, tile)
-                    block = (matrix[position] if depth % step == width % columns == 0 else
-                             triton.load(matrix.at[position], mask=valid[:, None] & live[None, :], other=0))
-                    if batch:
-                        return total + triton_dot(left, block)
-                    return total + jnp.sum(left[:, None] * block.astype(jnp.float32), axis=0)
+            return tuple(update(total, matrix) for total, matrix in zip(totals, banks, strict=True))
 
-                return tuple(update(total, matrix) for total, matrix in zip(totals, banks, strict=True))
-
-            zero = jnp.zeros((height, columns) if batch else (columns,), jnp.float32)
-            totals = jax.lax.fori_loop(0, pl.cdiv(depth, step), accumulate, (zero,) * len(banks))
-            projected = finish(totals)
-            return jnp.where(active, projected, 0) if dropped else projected
-
-        if scales is None:
-            stored = product(row // slots, row % slots)
-        else:
-            if prior is None:
-                base = jnp.zeros((columns,), jnp.float32)
-            else:
-                base = (prior[row, tile] if width % columns == 0 else
-                        triton.load(prior.at[row, tile], mask=live, other=0)).astype(jnp.float32)
-
-            def combine(slot, total):
-                term = product(row, slot).astype(jnp.float32)
-                return total + term * scales[row, slot].astype(jnp.float32)
-
-            stored = jax.lax.fori_loop(0, slots, combine, base).astype(dtype)
-        if batch:
-            span = pl.ds(row, height)
+        zero = jnp.zeros((height, columns) if batch else (columns,), jnp.float32)
+        start = split * steps // splits
+        end = (split + 1) * steps // splits
+        totals = jax.lax.fori_loop(start, end, accumulate, (zero,) * len(banks))
+        at = pl.ds(row, height) if batch else row
+        position = (at, split, tile) if partial else (at, tile)
+        for out, total in zip(outputs_, totals, strict=True):
+            value = (jnp.where(active, total, 0) if dropped else total).astype(stored)
             if width % columns or per_group % height:
-                triton.store(out.at[span, tile], stored, mask=present[:, None] & live[None, :])
+                mask = present[:, None] & live[None, :] if batch else live
+                triton.store(out.at[position], value, mask=mask)
             else:
-                out[span, tile] = stored
-        elif width % columns:
-            triton.store(out.at[row, tile], stored, mask=live)
-        else:
-            out[row, tile] = stored
+                out[position] = value
 
-    estimate = _estimate(x, matrices, ids, weights, initial, dtype, count=count, strips=strips, tiles=n)
-    name = ('dense_vector' if ids is None else
-            'expert_vectors_in' if activation is not None else 'expert_vectors_out')
-    return launches.pallas_call(
-        kernel, name=name, grid=(strips, n), interpret=routed.interpreted(),
-        out_shape=outputs.output(dtype, count, width), compiler_params=triton.CompilerParams(num_warps=warps),
+    shape = outputs.output(stored, count, *((splits,) if partial else ()), width)
+    read = count * depth * tiles * x.dtype.itemsize
+    read += strips * depth * width * sum(bank.dtype.itemsize for bank in matrices)
+    if ids is not None:
+        read += ids.size * tiles * splits * ids.dtype.itemsize
+    writes = count * width * len(matrices)
+    estimate = pl.CostEstimate(flops=2 * writes * depth, transcendentals=0,
+                               bytes_accessed=read + writes * stored.itemsize * splits)
+    products = launches.pallas_call(
+        kernel, name=name, grid=(strips, tiles, splits), interpret=routed.interpreted(),
+        out_shape=(shape,) * len(matrices), compiler_params=triton.CompilerParams(num_warps=warps),
         cost_estimate=estimate,
-    )(x, matrices, ids, layer, weights, initial)
+    )(x, matrices, None if ids is None else ids.ravel(), layer)
+    if partial:
+        return tuple(jnp.sum(value, axis=1).astype(dtype) for value in products)
+    return products
+
+
+def dense(x, matrix, *, dtype):
+    """One dense matrix or a uniform vmap batch in its existing rank-three view."""
+    out, = _contract(x, (matrix,), None, None, name='dense_vector', dtype=dtype)
+    return out
 
 
 def _selected(grouped):
@@ -239,18 +216,16 @@ def projected(tokens, banks, indices, weights, initial, layer, *, activation, dr
     def local(x, matrices, ids, scales, prior, index):
         *inputs, down = matrices
         flat = x.reshape(-1, x.shape[-1])
-        ids, scales = ids.reshape(-1, slots), scales.reshape(-1, slots)
-        if prior is not None:
-            prior = prior.reshape(-1, prior.shape[-1])
-        mid = project(flat, tuple(inputs), ids, index, activation=activation, dropped=dropped, dtype=x.dtype)
-        if parts is None:
-            out = project(mid, (down,), ids, index, weights=scales, initial=prior, dropped=dropped,
-                          dtype=x.dtype)
-        else:
-            products = project(mid, (down,), ids, index, dtype=jnp.float32, dropped=dropped)
-            summed = jax.lax.psum(products, parts).astype(x.dtype)
-            out = combined.weighted_slots(summed.reshape(*ids.shape, down.shape[-1]), scales, prior)
-        return out.reshape(*x.shape[:-1], down.shape[-1])
+        flat_ids = ids.reshape(-1, slots)
+        pair = _contract(flat, tuple(inputs), flat_ids, index, name='expert_vectors_in', dtype=jnp.float32,
+                         dropped=dropped)
+        mid = activation(*(rounded_to(v, x.dtype).astype(x.dtype) for v in pair))
+        products, = _contract(mid, (down,), flat_ids, index, name='expert_vectors_out', dtype=jnp.float32,
+                              dropped=dropped)
+        if parts is not None:
+            products = jax.lax.psum(products, parts)
+        ordered = rounded_to(products, x.dtype).astype(x.dtype).reshape(*ids.shape, down.shape[-1])
+        return combined.weighted_slots(ordered, scales, prior)
 
     prefix = (None,) if layer is not None else ()
     specs = (*(P(*prefix, None, None, parts) for _ in banks[:-1]), P(*prefix, None, parts, None))

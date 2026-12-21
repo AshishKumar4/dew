@@ -853,7 +853,7 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
         from .templates.gemm import routed_vectors
 
         args, options = case.stated
-        return functools.partial(routed_vectors.project, args[0], (args[1],), dtype=options['out_dtype'])
+        return functools.partial(routed_vectors.dense, args[0], args[1], dtype=options['out_dtype'])
     if route.kernel == 'xla':
         # A hook no tiled launch takes runs on the complete call, its original row tables kept (row 13734).
         untiled = MosaicGmm.name in case.call.bound and not case.tiled_hooks(MosaicGmm.name)
