@@ -925,21 +925,20 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     mesh = jax.sharding.get_abstract_mesh()
     explicit = set(mesh.explicit_axes)
     dropped = {axes} if isinstance(axes, str) else set(axes)
-    placed = jax.sharding.reshard(x, kept_axes(spec, explicit.__contains__))
-    kept = kept_axes(spec, (explicit - dropped).__contains__)
+    aligned = handed_aligned_spec(spec, dropped & explicit)
+    assert aligned is not None
+    placed = jax.sharding.reshard(x, kept_axes(aligned, explicit.__contains__))
+    kept = kept_axes(aligned, (explicit - dropped).__contains__)
     if x.ndim < 2 or not reduced:
         return jax.sharding.reshard(placed, kept)
     stacked = stacked_axes(mesh, dropped & explicit)
-    whole = kept.update(reduced=kept.reduced | frozenset(stacked))
-    split = {dim: tuple(mesh_axes(entry))
+    if not stacked:
+        return jax.sharding.reshard(placed, kept)
+    # Reorder mixed `(fsdp, tensor)` -> `(tensor, fsdp)` via `aligned` so `shard_map` over `stacked`
+    # keeps retained shards contiguous and preserves narrow `dtype` all-gather and FP32 reduce-scatter.
+    split = {dim: tuple(axis for axis in mesh_axes(entry) if axis in stacked)
              for dim, entry in enumerate(spec_partitions(jax.typeof(placed).sharding.spec))
              if set(mesh_axes(entry)) & set(stacked)}
-    if not stacked or any(not set(names) <= set(stacked) for names in split.values()):
-        # A dimension the gathered axes split beside another axis: the partitioner's reduction of it.
-        return jax.sharding.reshard(placed, whole)
-    # Each device's shard gathered over the axes, whose transpose is each device's partial sum
-    # reduce-scattered back to its shard (`psum_scatter`), the sum over an axis no dimension splits taken
-    # beside it: one reduce-scatter a matrix after the passes, never an all-reduce of the whole.
     own = jax.sharding.PartitionSpec(*(split.get(dim) for dim in range(x.ndim)))
     out = jax.sharding.PartitionSpec(*(None,) * x.ndim, reduced=frozenset(stacked))
 
@@ -965,6 +964,31 @@ def splits_beside(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Col
     is stacked over (`stacked_axes`)."""
     stacked = stacked_axes(mesh, axes)
     return tuple(name for name in mesh.axis_names if name not in stacked and mesh.shape[name] > 1)
+
+
+class HandedLayout(NamedTuple):
+    """Canonical normalized placement for a matrix shared across `stacked` axes and any retained axes
+    (such as `(fsdp, tensor)` -> `(tensor, fsdp)`), shared by `handed_copy`, `handed_over`,
+    `with_partials`, and `folded_partials` (row 17651)."""
+
+    aligned: jax.sharding.PartitionSpec
+    stack: jax.sharding.PartitionSpec
+    splits: tuple[tuple[int, tuple[str, ...]], ...]
+    handed_splits: tuple[tuple[int, tuple[str, ...]], ...]
+    replicas: tuple[str, ...]
+
+
+def handed_layout(spec: jax.sharding.PartitionSpec, ndim: int,
+                  stacked: tuple[str, ...]) -> HandedLayout:
+    """Derive the canonical aligned placement, stacked copy spec, split axes, and replica axes once."""
+    aligned = handed_aligned_spec(spec, stacked)
+    assert aligned is not None
+    splits = tuple((dim, tuple(mesh_axes(entry)))
+                   for dim, entry in enumerate(spec_partitions(aligned, ndim)) if entry is not None)
+    handed_splits = tuple((dim, tuple(axis for axis in axes if axis in stacked)) for dim, axes in splits)
+    used = {axis for _, axes in splits for axis in axes}
+    replicas = tuple(axis for axis in stacked if axis not in used)
+    return HandedLayout(aligned, handed_spec(spec, ndim, stacked), splits, handed_splits, replicas)
 
 
 def handed_spec(spec: jax.sharding.PartitionSpec | None, ndim: int,

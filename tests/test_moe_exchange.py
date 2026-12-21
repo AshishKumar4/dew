@@ -693,6 +693,8 @@ def _check_warmed_jit_mxfp8_raw_only_gain(pipe_mesh, idx_raw, rng) -> None:
     """Row 18808: an MXFP8-aware custom `expert_dispatch` projection (`accepts_mxfp8=True`) whose typed
     `MxFp8` arm reads no `gain` while its raw-row arm multiplies by closed-over trainable `gain`
     differentiates cleanly through warmed `jax.grad(jax.jit(loss))` on `MeshSpec(stage=2, expert=2)`."""
+    import contextvars
+
     from flax import linen as nn
     from jax.sharding import NamedSharding, PartitionSpec as P
     from reference_error import assert_rows_near
@@ -701,19 +703,21 @@ def _check_warmed_jit_mxfp8_raw_only_gain(pipe_mesh, idx_raw, rng) -> None:
     from dew.nn.kernels import formats
     from dew.nn.moe import expert_dispatch
 
+    ambient_gain: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("mx_gain", default=None)
     x_mx = jnp.asarray(rng.normal(size=(8, 32)) * 0.25, jnp.bfloat16)
     bank_mx = jnp.asarray(rng.normal(size=(4, 32, 32)) * 0.25, jnp.bfloat16)
     gain_mx = jnp.asarray(rng.uniform(0.5, 1.5, size=(32,)), jnp.float32)
     def_mx = jnp.asarray(rng.uniform(0.6, 1.4, size=(32,)), jnp.float32)
+    ctx_mx = jnp.asarray(rng.uniform(0.7, 1.3, size=(32,)), jnp.float32)
     cot_mx = jnp.asarray(rng.normal(size=(8, 2, 32)) * 0.2, jnp.bfloat16)
 
-    def ref_loss(x_in, bank_in, gain_in, def_in):
+    def ref_loss(x_in, bank_in, gain_in, def_in, ctx_in):
         out = (jnp.einsum("td,tkde->tke", x_in, bank_in[idx_raw]).astype(jnp.float32)
-               * gain_in * def_in).astype(jnp.bfloat16)
+               * gain_in * def_in * ctx_in).astype(jnp.bfloat16)
         return jnp.sum(out.astype(jnp.float32) * cot_mx.astype(jnp.float32))
 
     def make_piped_loss(*, capacity_factor: float | None):
-        def piped_mxfp8_loss(x_in, bank_in, gain_in, def_in, idx_in, cot_in):
+        def piped_mxfp8_loss(x_in, bank_in, gain_in, def_in, ctx_in, idx_in, cot_in):
             class _MetaDict(dict):
                 pass
 
@@ -721,8 +725,8 @@ def _check_warmed_jit_mxfp8_raw_only_gain(pipe_mesh, idx_raw, rng) -> None:
                 pass
 
             # Row 18922: callable with uninitialized `__slots__`, container subclasses, self-referential
-            # closure, method closure over `gain_in`, and function default over `def_in` (covers both
-            # single-round `wired_round` and multi-round `overflow_rounds`).
+            # closure, method closure over `gain_in`, function default over `def_in`, and a `ContextVar`
+            # binding over `ctx_in` (unreachable from `gc.get_referents` on the callable).
             class MxAwareProject:
                 __slots__ = ("helper", "items", "meta", "uninitialized_opt")
                 accepts_mxfp8 = True
@@ -744,17 +748,23 @@ def _check_warmed_jit_mxfp8_raw_only_gain(pipe_mesh, idx_raw, rng) -> None:
                         return jnp.einsum("nd,nde->ne", rows.decoded(jnp.bfloat16),
                                           cur_bank[local_ids]).astype(jnp.bfloat16), ()
                     raw = jnp.einsum("nd,nde->ne", rows, cur_bank[local_ids]).astype(jnp.float32)
-                    return (self.helper(raw) * gain_in).astype(jnp.bfloat16), ()
+                    bound = ambient_gain.get()
+                    assert bound is not None
+                    return (self.helper(raw) * gain_in * bound).astype(jnp.bfloat16), ()
 
-            out, _ = expert_dispatch(
-                MxAwareProject(), x_in, idx_in, (bank_in,), (("exp", "embed", "mlp"),),
-                num_experts=4, dispatch="exchange", output_dtype=jnp.bfloat16, wire="mxfp8",
-                capacity_factor=capacity_factor)
+            tok = ambient_gain.set(ctx_in)
+            try:
+                out, _ = expert_dispatch(
+                    MxAwareProject(), x_in, idx_in, (bank_in,), (("exp", "embed", "mlp"),),
+                    num_experts=4, dispatch="exchange", output_dtype=jnp.bfloat16, wire="mxfp8",
+                    capacity_factor=capacity_factor)
+            finally:
+                ambient_gain.reset(tok)
             return jnp.sum(out.astype(jnp.float32) * cot_in.astype(jnp.float32))
 
         return piped_mxfp8_loss
 
-    ref_grads = jax.jit(jax.grad(ref_loss, argnums=(0, 1, 2, 3)))(x_mx, bank_mx, gain_mx, def_mx)
+    ref_grads = jax.jit(jax.grad(ref_loss, argnums=(0, 1, 2, 3, 4)))(x_mx, bank_mx, gain_mx, def_mx, ctx_mx)
     with jax.set_mesh(pipe_mesh), nn.logical_axis_rules(DEFAULT_RULES):
         x_sh = jax.device_put(x_mx, NamedSharding(pipe_mesh, P("expert", None)))
         idx_sh = jax.device_put(idx_raw, NamedSharding(pipe_mesh, P("expert", None)))
@@ -762,12 +772,14 @@ def _check_warmed_jit_mxfp8_raw_only_gain(pipe_mesh, idx_raw, rng) -> None:
         bank_sh = jax.device_put(bank_mx, NamedSharding(pipe_mesh, P("expert", None, None)))
         gain_sh = jax.device_put(gain_mx, NamedSharding(pipe_mesh, P()))
         def_sh = jax.device_put(def_mx, NamedSharding(pipe_mesh, P()))
+        ctx_sh = jax.device_put(ctx_mx, NamedSharding(pipe_mesh, P()))
         for cap, label in ((None, "overflow"), (4.0, "single-round")):
             warmed = jax.jit(make_piped_loss(capacity_factor=cap))
-            _ = warmed(x_sh, bank_sh, gain_sh, def_sh, idx_sh, cot_sh)
-            got_grads = jax.grad(warmed, argnums=(0, 1, 2, 3))(
-                x_sh, bank_sh, gain_sh, def_sh, idx_sh, cot_sh)
-            for idx_g, name in ((2, "method-closure gain"), (3, "default-arg gain")):
+            _ = warmed(x_sh, bank_sh, gain_sh, def_sh, ctx_sh, idx_sh, cot_sh)
+            got_grads = jax.grad(warmed, argnums=(0, 1, 2, 3, 4))(
+                x_sh, bank_sh, gain_sh, def_sh, ctx_sh, idx_sh, cot_sh)
+            for idx_g, name in ((2, "method-closure gain"), (3, "default-arg gain"),
+                                (4, "contextvar gain")):
                 g_arr = np.asarray(got_grads[idx_g], np.float64).reshape(1, -1)
                 with pytest.raises(AssertionError):
                     assert_rows_near(np.zeros_like(g_arr), g_arr, f"nonzero {label} {name}", scaled=1e-3)

@@ -112,7 +112,7 @@ def _check_tp_and_mixed_dim_handed_copies() -> None:
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew.nn.backbones.loop_gathering import handed_copy
-    from dew.nn.sharding import explicit_over, handed_over
+    from dew.nn.sharding import explicit_over, gathered_over, handed_over
     from dew.training import MeshSpec
     from dew.training.narrow import HandedCopies
     from dew.training.transaction import folded_partials, with_partials
@@ -153,6 +153,35 @@ def _check_tp_and_mixed_dim_handed_copies() -> None:
                 total = jax.jit(lambda o, sh, h=handed, ld=laid: folded_partials(
                     with_partials({"w": o}, {"w": sh}, h, ld), h, ld))(own, shares)["w"]
                 np.testing.assert_array_equal(np.asarray(total), own_grad + np.asarray(shares).sum(0))
+                # Sibling unhanded `gathered_over` also aligns mixed `(fsdp, tensor)` dims and preserves TP.
+                g_out, g_grad = jax.jit(jax.value_and_grad(
+                    lambda w, r, s=spec: jnp.sum(explicit_over(
+                        lambda x: x @ gathered_over(w, s, {"fsdp"}, reduced=True).T, r))))(held, rows)
+                np.testing.assert_array_equal(np.asarray(g_out), np.sum(columns @ weight.T))
+                np.testing.assert_array_equal(np.asarray(g_grad), np.broadcast_to(columns.sum(0), (8, 8)))
+
+    # Native `sm103` HLO witness for unhanded `gathered_over(..., dtype=bf16)` on mixed `(fsdp, tensor)`:
+    # confirms BF16 all-gather + FP32 reduce-scatter (zero FP32 full-matrix gather, zero full all-reduce).
+    from dew.nn.kernels import generation
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    sm103_mesh = MeshSpec(fsdp=2, tensor=2, explicit=("fsdp", "tensor")).build(
+        generation.compile_only_gpus("sm103", 4))
+    abs_w = jax.ShapeDtypeStruct((16, 16), jnp.float32,
+                                 sharding=NamedSharding(sm103_mesh, P(("fsdp", "tensor"), None)))
+    abs_r = jax.ShapeDtypeStruct((4, 16), jnp.bfloat16,
+                                 sharding=NamedSharding(sm103_mesh, P("fsdp", None)))
+    with generation.assumed("sm103"), jax.set_mesh(sm103_mesh):
+        comp_g = jax.jit(jax.value_and_grad(
+            lambda w, r: jnp.sum(explicit_over(
+                lambda x: (x @ gathered_over(w, P(("fsdp", "tensor"), None), {"fsdp"},
+                                             reduced=True, dtype=jnp.bfloat16).T).astype(jnp.float32),
+                r)))).lower(abs_w, abs_r).compile()
+    g_insts = list(hlo_instructions(comp_g).values())
+    assert any(i.op == "all-gather" and i.element == "bf16" for i in g_insts), g_insts
+    assert any(i.op == "reduce-scatter" and i.element == "f32" for i in g_insts), g_insts
+    assert not any(i.op == "all-gather" and i.element == "f32" and tuple(i.dims) == (16, 16)
+                   for i in g_insts), g_insts
 
 
 def test_a_layouts_step_read_back_from_the_compilation_cache_runs_as_compiled(tmp_path):

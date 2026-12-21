@@ -266,6 +266,7 @@ class Ranking:
     mode: Literal['min', 'max'] = 'min'
     top: int = 1
     weights_only: bool = False
+    implicit: bool = False
 
     @property
     def score(self) -> float | None:
@@ -800,14 +801,21 @@ class _RankedSteps(preservation.PreservationPolicy):
                 chosen(held_by, preservation.LatestN(n=keep.latest), role)
         if keep.every:
             chosen(ordered, preservation.EveryNSteps(interval_steps=keep.every), kept_whole)
-        ranks = ({key for checkpoint in checkpoints for key in checkpoint.metrics or {}
-                  if key.startswith('checkpoint/rank/')} if keep.ranked else set())
+        ranks = {key for checkpoint in checkpoints for key in checkpoint.metrics or {}
+                 if key.startswith('checkpoint/rank/')}
         for rank in ranks:
             name = rank.removeprefix('checkpoint/rank/')
-            # Orbax's BestN over the steps a ranking scored, its scores lower-is-better (`reverse`) and the
-            # newest first, so that of two tied steps its stable sort keeps the older.
-            scored = sorted((checkpoint for checkpoint in checkpoints if rank in (checkpoint.metrics or {})),
-                            key=lambda checkpoint: -checkpoint.step)
+            # `Keep(ranked=False)` disables implicit fallback ranking retention while keeping explicit
+            # `Best` / `Ranking` winners submitted by the caller (row 18907).
+            scored = sorted(
+                (checkpoint for checkpoint in checkpoints
+                 if rank in (checkpoint.metrics or {})
+                 and (keep.ranked or not ((custom(checkpoint.step).get('rankings') or {}).get(name) or {}).get(
+                     'implicit', False))),
+                key=lambda checkpoint: -checkpoint.step,
+            )
+            if not scored:
+                continue
             best = preservation.BestN(get_metric_fn=lambda metrics, rank=rank: metrics[rank], reverse=True,
                                       n=owner._rank_limits.get(name, 1))
             for checkpoint, kept in zip(scored, best.should_preserve(scored, context=context), strict=True):

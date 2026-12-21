@@ -346,21 +346,41 @@ def _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path) -> None:
         Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0)).fit(
             dataset(train=Training), steps=3, checkpoint_every=None, eval_every="checkpoint",
             log_every=1, validation=two_suites())
-    # Timed `eval_every="checkpoint"` without `Checkpoints`, and `Keep(ranked=False)` with `best` or
-    # `restore_best`, are rejected up front before stepping.
+    # Timed `eval_every="checkpoint"` without `Checkpoints` consumes each timed tick once (advancing the
+    # virtual checkpoint clock instead of re-evaluating on every subsequent log step), and `Keep(ranked=False)`
+    # keeps explicit `Best` winners while still rejecting `restore_best=True` with no explicit ranking.
     import datetime
+    import time
+
+    clock_val = [100.0]
+
+    def fake_clock() -> float:
+        clock_val[0] += 0.6
+        return clock_val[0]
+
+    timed_tracker = MemoryTracker()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(time, "perf_counter", fake_clock)
+        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=timed_tracker).fit(
+            dataset(train=Training), steps=5, checkpoint_every=datetime.timedelta(seconds=1.0),
+            eval_every="checkpoint", log_every=1, validation=two_suites())
+    timed_evals = sorted({at for at, scalars in timed_tracker.scalars if "near/loss" in scalars})
+    assert 1 <= len(timed_evals) < 5, timed_evals
+
+    explicit_dir = tmp_path / "explicit_unranked"
+    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+            checkpoints=Checkpoints(str(explicit_dir), keep=Keep(latest=1, ranked=False))).fit(
+        dataset(train=Training), steps=3, checkpoint_every=1, eval_every=1, log_every=1,
+        validation=two_suites(), best=Best("near/loss", mode="min"), restore_best=True)
+    explicit_kept = Checkpoints(str(explicit_dir)).kept()
+    assert any(entry.ranked_by == "near/loss" for entry in explicit_kept), explicit_kept
 
     with pytest.raises(ValueError):
-        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0)).fit(
-            dataset(train=Training), steps=3, checkpoint_every=datetime.timedelta(seconds=1),
-            eval_every="checkpoint", log_every=1, validation=two_suites())
-    for bad_kw in ({"best": Best("near/loss", mode="min")}, {"restore_best": True}):
-        with pytest.raises(ValueError):
-            Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
-                    checkpoints=Checkpoints(str(tmp_path / "bad_unranked"),
-                                            keep=Keep(latest=1, ranked=False))).fit(
-                dataset(train=Training), steps=3, checkpoint_every=1, eval_every=1, log_every=1,
-                validation=two_suites(), **bad_kw)
+        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+                checkpoints=Checkpoints(str(tmp_path / "bad_unranked"),
+                                        keep=Keep(latest=1, ranked=False))).fit(
+            dataset(train=Training), steps=3, checkpoint_every=1, eval_every=1, log_every=1,
+            validation=two_suites(), restore_best=True)
 
 
 def test_a_step_a_stream_ends_past_is_kept_as_its_published_ranking_keeps_it(tmp_path):

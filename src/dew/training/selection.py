@@ -130,7 +130,7 @@ def rankings(best: Sequence[Best], scores: Mapping[str, float], *, validation: s
         if not implicit:
             return ()
         name = f"{validation}/loss" if validation is not None else "train/loss"
-        return (Ranking(name, scores[name], weights_only=True),) if name in scores else ()
+        return (Ranking(name, scores[name], weights_only=True, implicit=True),) if name in scores else ()
     ranks = []
     for index, selection in enumerate(best):
         if selection.score is None:

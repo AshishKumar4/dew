@@ -314,8 +314,8 @@ class FitPlan:
 
         def eval_cadence(value, name: str, saved_cadence) -> Cadence | str:
             if value == EVAL_AT_CHECKPOINT:
-                if checkpoints is None or not saved_cadence:
-                    raise ValueError(f"{name}='checkpoint' requires Checkpoints and checkpoint_every")
+                if not saved_cadence:
+                    raise ValueError(f"{name}='checkpoint' requires checkpoint_every")
                 return EVAL_AT_CHECKPOINT
             return cadence(value, name)
 
@@ -1257,8 +1257,8 @@ def fit_policies[LossT, EffectsT](objective: Objective[LossT, EffectsT], best, s
               if choice.score is None and choice.split != Summary.SPLIT]
     if len(labels) != len(set(labels)):
         raise ValueError("select each metric once; one Best.top already keeps all its winners")
-    if checkpointed and not ranked and (selection or restore_best):
-        raise ValueError("best and restore_best with Checkpoints require Keep(ranked=True)")
+    if checkpointed and not ranked and restore_best and not selection:
+        raise ValueError("restore_best with Keep(ranked=False) requires an explicit best ranking")
     if plateau is not None:
         # A name binds as a Best of it does, to the metric fit scores under it, its split and direction.
         metric = plateau.metric if isinstance(plateau.metric, str) else owned(plateau.metric)

@@ -57,8 +57,7 @@ from dew.nn.programs import called, computed
 from dew.nn.protocols import COPIES, GATHERED_COPY, UPDATE_SCOPE
 from dew.nn.sharding import (
     constrained,
-    handed_aligned_spec,
-    handed_spec,
+    handed_layout,
     manual_map,
     reordered_placement,
     rows_spec,
@@ -311,18 +310,6 @@ def outcome_of(step: jax.Array, clock: jax.Array | None, microstep: jax.Array, a
             dataclasses.replace(committed, finite=None) if committed is not None else None)
 
 
-def _splits(spec: jax.sharding.PartitionSpec) -> list[tuple[int, tuple[str, ...]]]:
-    """Each dimension a placement's `spec` splits, by the axes it splits it over, in their order."""
-    return [(dim, (entry,) if isinstance(entry, str) else tuple(entry or ()))
-            for dim, entry in enumerate(spec)]
-
-
-def _replicas(handed: HandedCopies, splits: list[tuple[int, tuple[str, ...]]]) -> tuple[str, ...]:
-    """The axes a handed copy's stack lies over that split none of its parameter's dimensions (`_splits`)."""
-    split = {axis for _, axes in splits for axis in axes}
-    return tuple(axis for axis in handed.axes if axis not in split)
-
-
 def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies, placed: Variables
                   ) -> Variables:
     """Pool a copy's partials at the matrix's full path under the objective's parameters.
@@ -336,27 +323,22 @@ def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies
         stack = stacked.get(dict_keys(path))
         if stack is None:
             return own
-        aligned = handed_aligned_spec(sharding.spec, handed.axes)
-        assert aligned is not None
-        splits = _splits(aligned)
-        handed_splits = [(dim, tuple(axis for axis in axes if axis in handed.axes)) for dim, axes in splits]
-        replicas = _replicas(handed, splits)
+        layout = handed_layout(sharding.spec, own.ndim, handed.axes)
 
         def added(local: jax.Array, shard: jax.Array) -> jax.Array:
             # The shard's window of the device's copy (`local`, the stack's one place): each dimension
             # split by `handed.axes` at the device's index along those axes; non-handed shards match in place.
             starts = [jax.lax.axis_index(axes) * size if axes else 0
-                      for (_, axes), size in zip(handed_splits, shard.shape, strict=False)]
+                      for (_, axes), size in zip(layout.handed_splits, shard.shape, strict=False)]
             starts = [0, *starts, *[0] * (shard.ndim - len(starts))]
             share = shard.astype(local.dtype)[None]
-            if replicas:
+            if layout.replicas:
                 # The first replica of the shard adds it; every other adds nothing.
-                share = jnp.where(jax.lax.axis_index(replicas) == 0, share, jnp.zeros_like(share))
+                share = jnp.where(jax.lax.axis_index(layout.replicas) == 0, share, jnp.zeros_like(share))
             window = jax.lax.dynamic_slice(local, starts, share.shape)
             return jax.lax.dynamic_update_slice(local, window + share, starts)
-        spec = handed_spec(sharding.spec, own.ndim, handed.axes)
-        return manual_map(added, in_specs=(spec, aligned), out_specs=spec)(
-            stack, reordered_placement(own, sharding.spec, aligned))
+        return manual_map(added, in_specs=(layout.stack, layout.aligned), out_specs=layout.stack)(
+            stack, reordered_placement(own, sharding.spec, layout.aligned))
     return jax.tree_util.tree_map_with_path(joined, gradient, placed)
 
 
@@ -371,21 +353,17 @@ def folded_partials(gradient: Variables, handed: HandedCopies, placed: Variables
     def folded(path, grad: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
         if dict_keys(path) not in paths:
             return grad
-        aligned = handed_aligned_spec(sharding.spec, handed.axes)
-        assert aligned is not None
-        splits = _splits(aligned)
-        replicas = _replicas(handed, splits)
+        layout = handed_layout(sharding.spec, grad.ndim - 1, handed.axes)
 
         def reduced(local: jax.Array) -> jax.Array:
             whole = local[0]
-            for dim, axes in splits:
+            for dim, axes in layout.splits:
                 for axis in axes:
                     if axis in handed.axes:
                         whole = jax.lax.psum_scatter(whole, axis, scatter_dimension=dim, tiled=True)
-            return jax.lax.psum(whole, replicas) if replicas else whole
-        folded_out = manual_map(reduced, in_specs=handed_spec(sharding.spec, grad.ndim - 1, handed.axes),
-                                out_specs=aligned)(grad)
-        return reordered_placement(folded_out, aligned, sharding.spec)
+            return jax.lax.psum(whole, layout.replicas) if layout.replicas else whole
+        folded_out = manual_map(reduced, in_specs=layout.stack, out_specs=layout.aligned)(grad)
+        return reordered_placement(folded_out, layout.aligned, sharding.spec)
     return jax.tree_util.tree_map_with_path(folded, gradient, placed)
 
 

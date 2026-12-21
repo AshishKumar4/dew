@@ -7,9 +7,7 @@ takes no derivative of moved as their codes and scales (`Wired`); `dew.nn.moe`'s
 them."""
 
 import functools
-import gc
 import math
-import types
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -379,36 +377,10 @@ def round_exchange(projected: Callable, send: jax.Array, leaves: list, wide: lis
     return returned, observed
 
 
-def _closes_over_tracer(projected: Callable) -> bool:
-    """Whether `projected` holds any live JAX `Tracer` anywhere in its Python reference graph
-    (`gc.get_referents`: closures, function defaults/kwdefaults, callable-class methods, initialized
-    `__slots__`, container subclasses, partials, and cycles) without cloning or touching descriptors
-    (rows 18808, 18922)."""
-    from jax._src import core as jax_core
-
-    stack: list = [projected]
-    seen: set[int] = set()
-    while stack:
-        node = stack.pop()
-        if isinstance(node, jax_core.Tracer):
-            return True
-        if (node is None
-                or isinstance(node, bool | int | float | str | bytes | jax.Array | np.ndarray
-                              | types.ModuleType | types.CodeType)
-                or (isinstance(node, type) and node.__module__ == "builtins")):
-            continue
-        node_id = id(node)
-        if node_id in seen:
-            continue
-        seen.add(node_id)
-        excluded = node.__globals__ if isinstance(node, types.FunctionType) else None
-        stack.extend(ref for ref in gc.get_referents(node) if ref is not excluded)
-    return False
-
-
 def _stage_projected(projected: Callable, arrived_aval, leaves, wide, runs_aval):
     """Stage `projected` via JAX's `make_jaxpr` so every closed-over array or tracer read by this arm
-    is lifted into explicit `consts` without inspecting or cloning Python objects (row 18922)."""
+    (closures, defaults, callable objects, or `ContextVar` bindings) is lifted into explicit `consts`
+    without inspecting or cloning Python objects (row 18922)."""
     def _aval(leaf):
         return jax.typeof(leaf) if isinstance(leaf, jax.Array) else leaf
 
@@ -422,13 +394,12 @@ def wired_round(projected: Callable, send: jax.Array,
                 wire: str, wire_dtype: Dtype | None = None, wire_mxfp8: bool = False
                 ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """Single-round wired exchange and projection (`moe._rounds`, rows 17821, 17855, 18808, 18922): stages
-    only the active arm via JAX `make_jaxpr`, pre-lifting plain captures only when `projected` closes over
-    a live tracer so warmed `jax.grad(jax.jit(...))` differentiates raw-only gains cleanly."""
+    `projected`'s actual JAX captures once at the derivative boundary via `make_jaxpr` so warmed
+    `jax.grad(jax.jit(...))` differentiates every closed-over or context-bound gain cleanly."""
     send_aval = jax.typeof(send)
     plain_aval = send_aval.update(shape=(landing_rows, send.shape[-1]))
-    staged_plain = (_stage_projected(projected, plain_aval, leaves, wide, held_runs)
-                    if (not wire_mxfp8 or _closes_over_tracer(projected)) else None)
-    plain_consts = [] if staged_plain is None else staged_plain[1]
+    staged_plain = _stage_projected(projected, plain_aval, leaves, wide, held_runs)
+    plain_consts = staged_plain[1]
 
     def value(send, leaves, wide, sent, received, held_runs, cur_plain):
         del cur_plain
@@ -439,7 +410,7 @@ def wired_round(projected: Callable, send: jax.Array,
             wired_send=wired_send, wire_mxfp8=wire_mxfp8)
 
     def meaning(send, leaves, wide, sent, received, held_runs, cur_plain):
-        cur_proj = projected if staged_plain is None else functools.partial(staged_plain[0], cur_plain)
+        cur_proj = functools.partial(staged_plain[0], cur_plain)
         return round_exchange(
             cur_proj, send, leaves, wide, sent, received, held_runs,
             landing_rows=landing_rows, updates=updates, slots=slots)
@@ -456,10 +427,10 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
                     wire_mxfp8: bool = False
                     ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """An exchange's rounds (`moe._rounds`) folded into one total and largest magnitudes, as one bound loop
-    over every round the routing takes (`0 .. rounds - 1`, of `most_rounds` it may take): stages only the
-    active arm via JAX `make_jaxpr`, pre-lifting plain captures only when `projected` closes over a live
-    tracer so warmed `jax.grad(jax.jit(...))` differentiates raw-only gains without cloning callbacks
-    (rows 17855, 17915, 18801, 18808, 18922)."""
+    over every round the routing takes (`0 .. rounds - 1`, of `most_rounds` it may take): stages
+    `projected`'s actual JAX captures once at the derivative boundary via `make_jaxpr` so warmed
+    `jax.grad(jax.jit(...))` differentiates every closed-over or context-bound gain without inspecting
+    Python object graphs (rows 17855, 17915, 18801, 18808, 18922)."""
     rebuilt, rebuilt_held, send_avals, _ = _staged(routed)
     runs, runs_held, runs_avals, runs_tree = _staged(runs_of, jax.ShapeDtypeStruct((), jnp.int32))
     runs_out = jax.tree.unflatten(runs_tree, runs_avals)
@@ -476,8 +447,8 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
             plain_box.append((call, consts, *jax.tree.unflatten(out_tree, out_avals)))
         return plain_box[0]
 
-    pre_plain = get_plain() if (not use_mxfp8 or _closes_over_tracer(projected)) else None
-    plain_consts = [] if pre_plain is None else pre_plain[1]
+    pre_plain = get_plain()
+    plain_consts = pre_plain[1]
 
     def initial_carry(send: jax.Array, rows_aval, observed_avals):
         total = varying_like(jnp.zeros((slots, rows_aval.shape[-1]), rows_aval.dtype), send)
