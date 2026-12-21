@@ -752,12 +752,16 @@ def _assert_whole_and_alternate_deadlines(ci, tmp_path) -> None:
         "rows": {f"3.12:{f}#1/4": 50.0, f"3.12:{f}#2/4": 950.0, f"3.12:{f}#3/4": 50.0, f"3.12:{f}#4/4": 50.0},
         "row_members": {f"3.12:{f}#2/4": [f"{f}::test_2", f"{f}::test_3"]},
         "active_deadlines": {
-            f"3.12:{f}#2/4": {"seconds": 900.0, "members": [f"{f}::test_3", f"{f}::test_4"]},
+            f"3.12:{f}#2/4": {
+                "seconds": 900.0, "members": [f"{f}::test_3", f"{f}::test_4"],
+                "graded": {"seconds": 850.0, "members": [f"{f}::test_6", f"{f}::test_7"]},
+            },
             f"3.12:{f}#@prepare-sm90": {"seconds": 900.0},
             f"3.12:{f}#1/2@prepare-sm90": {"seconds": 900.0},
         },
     })
     assert [e.get("unresolved_deadline") for e in active_dl] == [None, 900.0, 900.0, None]
+    assert active_dl[3]["weight"] >= 850.0 and active_dl[0]["weight"] < 100.0
 
 
 def _assert_nonempty_shifted_members(ci, tmp_path) -> None:
