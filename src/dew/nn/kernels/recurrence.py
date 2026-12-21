@@ -894,7 +894,9 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     from dew._rime import composites
 
     given = read(hooks, local_operands)
-    io_dtype = local_operands.value.dtype
+    val_leaf = local_operands.value
+    assert val_leaf is not None
+    io_dtype = val_leaf.dtype
     work = jnp.float32
     query, key, value, _ = _prologue(hooks, given, work)
     log_g, beta = log_gates(hooks, given, work)

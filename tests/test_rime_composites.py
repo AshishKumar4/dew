@@ -121,7 +121,10 @@ def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
         rc_sum = composites.row_chain(xi, reduce="sum", post_ops="pre_sub_red")
         rd = composites.reduction(xi, kind="rmsnorm", weight=wi, eps=1e-6)
         rd_fp8, rd_sc = composites.reduction(xi, kind="rmsnorm", weight=wi, epilogue="fp8_e4m3", eps=1e-6)
-        return mc, ms, fc, fs, r_w, r_i, r_s, r_c, gs, gd, tm, ti, tv, oa, ob, ta, tb, rc, raux, rc_sum, rd, rd_fp8, rd_sc
+        return (
+            mc, ms, fc, fs, r_w, r_i, r_s, r_c, gs, gd, tm, ti, tv,
+            oa, ob, ta, tb, rc, raux, rc_sum, rd, rd_fp8, rd_sc,
+        )
 
     misc_outs = _assert_emits_rime(
         run_misc, x_q, logits_r, tbl, rw, scan_a, scan_b, x, w, branch,
@@ -132,6 +135,23 @@ def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
     )
     assert misc_outs[0].dtype == jnp.float8_e4m3fn and misc_outs[2].dtype == jnp.uint8
     assert misc_outs[7].shape == (16,) and int(jnp.sum(misc_outs[7])) == 4
+    # Signed zero / negative-subnormal MXFP8 block must preserve 0x80 (-0.0).
+    neg_sub = jnp.full((1, 32), jnp.float32(-1e-45), dtype=jnp.float32)
+    neg_codes, neg_scales = jax.jit(lambda a: composites.block_quantize(a, format="mxfp8"))(neg_sub)
+    assert np.all(np.asarray(neg_codes).view(np.uint8) == 0x80)
+    assert np.all(np.asarray(neg_scales) == 0)
+    # Block-scaled MXFP8 and NVFP4 GEMM decompositions must consume a_scales/b_scales and match f32 dot.
+    qa, sa = composites.block_quantize(x_q, format="mxfp8")
+    qb, sb = composites.block_quantize(x_q, format="mxfp8")
+    y_mx = jax.jit(lambda a, b, s0, s1: composites.gemm(
+        a, b, s0, s1, scale_mode="mxfp8", output_dtype=jnp.float32))(qa, qb, sa, sb)
+    ref_mx = np.asarray(x_q, np.float32) @ np.asarray(x_q, np.float32).T
+    np.testing.assert_allclose(np.asarray(y_mx), ref_mx, rtol=0.15, atol=1.5)
+    fa, sfa = composites.block_quantize(x_q, format="nvfp4", tensor_scale=0.5)
+    fb, sfb = composites.block_quantize(x_q, format="nvfp4", tensor_scale=0.5)
+    y_fp4 = jax.jit(lambda a, b, s0, s1: composites.gemm(
+        a, b, s0, s1, scale_mode="nvfp4", output_dtype=jnp.float32))(fa, fb, sfa, sfb) * (0.5 * 0.5)
+    np.testing.assert_allclose(np.asarray(y_fp4), ref_mx, rtol=0.35, atol=4.0)
 
 
 def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
@@ -260,7 +280,10 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
             requested_chunk_size=8)
         yc = composites.depthwise_conv1d_fwd(xci, wci, bias=bci, has_silu=True)
         dxc, dwc, dbc = composites.depthwise_conv1d_bwd(xci, wci, yc, bias=bci, has_silu=True)
-        return hc, co, ys, hs_out, yp, pl_out, dq_r, dk_r, dv_r, dg_r, db_r, dhc, dh0, dq_w, dk_w, dw_w, dg_w, yc, dxc, dwc, dbc
+        return (
+            hc, co, ys, hs_out, yp, pl_out, dq_r, dk_r, dv_r, dg_r, db_r,
+            dhc, dh0, dq_w, dk_w, dw_w, dg_w, yc, dxc, dwc, dbc,
+        )
 
     rec_outs = _assert_emits_rime(
         run_rec, qr, kr, vr, gr, br, gr_chunk, br_chunk, qs, ks, vs, hs, pool, slots, gs, bs, h_tape, xc, wc, bc,
@@ -346,8 +369,8 @@ def test_dew_public_kernel_seams_emit_rime_composites():
 
     def run_seams(xi, wi, gi, ui, ski, lgi, tbi, kpi, lni, mxi, rti, xci, tci, bci):
         y_norm = norm_swiglu.rms_norm(
-            xi, wi, 1e-6, jnp.bfloat16, False, False,
-            lambda a, s: a * jax.lax.rsqrt(jnp.mean(a * a, axis=-1, keepdims=True) + 1e-6) * s)
+            xi, wi, 1e-6, jnp.bfloat16, offset=False, after_cast=False,
+            portable=lambda a, s: a * jax.lax.rsqrt(jnp.mean(a * a, axis=-1, keepdims=True) + 1e-6) * s)
         y_sw = norm_swiglu.swiglu(gi, ui, lambda a, b: jax.nn.silu(a) * b)
         y_sk = norm_swiglu.softmax_sinkhorn(ski, 4, 1e-6, lambda a: jax.nn.softmax(a, axis=-1))
         y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda l, m, r, t: l)
