@@ -360,13 +360,11 @@ def squared_dense(projection: nn.Module, x: jax.Array, name):
     return _mapped(local, inputs, (matrix,), shards)
 
 
-def mapped_with(projection: Dense, x: jax.Array, after: Callable[..., jax.Array], *rows: jax.Array
-                ) -> jax.Array | None:
-    """`after(projection(x), *rows)` where a launch takes each device's rows' product of `projection`
-    (`projections.mapped_shards`: a mesh's automatic axes split the rows alone): the product and `after`,
-    which reads `rows` laid as `x`'s rows are, one map over each device's rows (`on_shards`), the kernel
-    gathered whole there, so the algebra pass reads what follows the product beside it on each device
-    (`fusion._narrowed`'s epilogue); its operands cast as the projection's own call casts them (`prepared`).
+def mapped_with(projection: Dense, x: jax.Array, before: Callable[[jax.Array], jax.Array],
+                after: Callable[..., jax.Array], *rows: jax.Array) -> jax.Array | None:
+    """`after(projection(before(x)), *rows)` on each device's complete rows.
+    The shape- and dtype-preserving producer stays inside the map so both
+    the forward and its VJP see it beside the product and its consumer.
     None elsewhere (no such split, a projection with a bias, or one no join takes as its own plain product,
     `concatenates`): the caller's own call then."""
     if (plan := _projection(projection, x)) is None:
@@ -376,10 +374,12 @@ def mapped_with(projection: Dense, x: jax.Array, after: Callable[..., jax.Array]
         return None
     dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
 
+    dtype = inputs.dtype
+
     def taken(product):
-        def each(inputs, kernel, *rows):
-            return after(product(inputs, kernel), *rows)
-        return _mapped(each, inputs, (kernel, *rows), shards)
+        def each(source, kernel, *rows):
+            return after(product(before(source).astype(dtype), kernel), *rows)
+        return _mapped(each, x, (kernel, *rows), shards)
 
     return _biased(projection, inputs, kernel, dimensions, None, lambda bias: bias, taken=taken)
 

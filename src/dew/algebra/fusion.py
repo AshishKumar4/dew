@@ -155,7 +155,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     replaced = set(held)
     products = []
     for found in eligible_products:
-        if (replaced.isdisjoint(found.places) and (selection := _taken(index, found, base, report=True))
+        if (replaced.isdisjoint(found.places) and (selection := _taken(index, found, base).committed())
                 and replaced.isdisjoint(selection[0].replayed)):
             region, decision = selection
             replaced.update(region.places)
@@ -251,7 +251,7 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
         # A question, on a trial program the final regions are formed apart from: its launches certify
         # nothing (`_cache.trial`), the final splice tracing its own (`_spliced`).
         with _cache.trial():
-            selection = _taken(index, product, base)
+            selection = _taken(index, product, base).selected
             if selection is None or opened.isdisjoint(selection[0].replayed):
                 continue
             if _writes(region := _written_product(index, *selection), _held_trace(region, base)):
@@ -761,29 +761,46 @@ def _outside(index: Index, held: set[int]) -> Iterator[Region]:
     return (found for found in regions(index) if held.isdisjoint(found.places))
 
 
-def _taken(index: Index, found: Region, base: tuple[Hashable, Hashable], *,
-           report: bool = False) -> tuple[Region, RegionDecision] | None:
+class _Search(NamedTuple):
+    """A speculative walk can report a refusal without committing the program to it."""
+
+    selected: tuple[Region, RegionDecision] | None
+    denied: fused_gemm.Analysis | None = None
+    candidate: step_ab.Candidate | None = None
+
+    def committed(self):
+        if self.denied is not None:
+            self.denied.raise_refusal()
+        if self.candidate is not None:
+            step_ab.listed(self.candidate)
+        return self.selected
+
+
+def _taken(index: Index, found: Region, base: tuple[Hashable, Hashable]) -> _Search:
     """A smaller variant can recover a refused named stage only by running it."""
-    denied = {}
+    denied, candidate = None, None
+    required = set()
     for region, decision in _walked(index, found, lambda r: decided(index, r, _base=base)):
         analysis = decision.analysis
         if analysis is not None and analysis.denied is not None:
-            choice, kernel, reasons = analysis.denied
-            denied.setdefault(choice, (kernel, reasons))
+            denied = denied or analysis
+            required.add(analysis.denied[0])
+            # A rejected combination cannot be recovered by dropping
+            # another explicitly requested stage.
+            if region.prologue and generation.kernel_named(generation.Choice.GEMM_PROLOGUE) == "fused":
+                required.add(generation.Choice.GEMM_PROLOGUE)
+            if (region.places[-1] > region.product
+                    and generation.kernel_named(generation.Choice.GEMM_EPILOGUE) == "fused"):
+                required.add(generation.Choice.GEMM_EPILOGUE)
         if decision.taken:
-            if denied and (analysis is None or not denied.keys() <= {
+            if required and (analysis is None or not required <= {
                     stage.choice for stage in (analysis.prologue, analysis.epilogue)
                     if stage is not None and stage.kernel == 'fused'}):
                 continue
-            return region, decision
-        if report and region is found and decision.candidate is not None:
-            step_ab.listed(decision.candidate)
-    if denied:
-        from dew.nn.kernels.selection import KernelRefused
-
-        choice, (kernel, (first, *rest)) = next(iter(denied.items()))
-        raise KernelRefused(choice, kernel, first, iter(rest))
-    return None
+            return _Search((region, decision), candidate=candidate)
+        if region is found:
+            candidate = decision.candidate
+    return _Search(None, denied, candidate)
 
 
 def _walked(index: Index, found: Region, decided: Callable[[Region], RegionDecision]
@@ -1489,13 +1506,8 @@ def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | 
 
 
 def taken(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None) -> Region | None:
-    """The region of `region`'s product `fused_program` selects to fuse, as it selects it (`_taken`):
-    `region`, or the region of most stages of fewer that the pass's decisions reach (`decided`, each in one
-    context, `_base`, computed once where the caller gives none), None where none is taken. A selection, not
-    a written region: `fused_program` sets aside first a region an attention or recurrence region
-    `recognize` writes holds an equation of (`regions`), and writes no selected region whose call's traced
-    types differ from the program's (`_traced`, `_unwritten`)."""
-    selection = _taken(index, region, choice_context(_base))
+    """The region selected by the pass, or None for a declined plan. Only emission raises a refusal."""
+    selection = _taken(index, region, choice_context(_base)).selected
     return None if selection is None else selection[0]
 
 
@@ -1505,11 +1517,11 @@ def _regions(index: Index) -> list[Region]:
     (`_elementwise`), up to the first equation outside them that reads one of their values, with the layout
     equations of its captured operands that no other equation reads (`CAPTURED`); a product of rows held in
     several axes the same, each stage one its replay over its rows flattened binds (`_lays`), the product
-    alone where its stages read one value both laid flat and as written (`_laid_plan`), its kernel gradient
-    alone. A prologue's equation nothing outside the region reads is replaced with it
+    alone where its stages read one value both laid flat and as written (`_laid_plan`). Weight gradients
+    bind their output chains after contracting the rows. A private prologue equation is replaced with it
     (`Region.places`); one something else reads stays in the program too. No stage reads bits from outside
     the region or makes bits read past it (`is_bits`)."""
-    jaxpr, escaping = index.jaxpr, index.escaping
+    jaxpr = index.jaxpr
     found: list[Region] = []
     claimed: set[int] = set()
     for start, equation in enumerate(jaxpr.eqns):
@@ -1517,22 +1529,16 @@ def _regions(index: Index) -> list[Region]:
             continue
         rows, alone, mapped = None, None, False
         if not form.grouped and len(shape_of(equation.invars[0])) > 2:
-            # A product of rows held in several axes (a model's `[batch, sequence, features]`) is the
-            # template's over its rows flattened, its region replayed so (`LaidRows`); its kernel gradient,
-            # whose rows it contracts, alone, its consumers XLA's after it (`gemm.gemm_t`'s). Rows a map
-            # holds (`shards.row_split`) lie flat in it whatever their placement (`_placeable`).
+            # A weight gradient flattens both operands before contracting.
+            # Its consumers see the same matrix as a rank-two contraction.
             mapped = not form.transpose_lhs and shards.row_split(equation) is not None
             if not _flattens(equation, form, mapped=mapped):
                 continue
-            (out,) = equation.outvars
-            alone = _planned(jaxpr, Region((start,), region_inputs(jaxpr, (start,)), (out,), start + 1, start,
-                                           form))
-            if form.transpose_lhs:
-                if index.readers.get(out) or out in escaping:
-                    found.append(alone)
-                    claimed.add(start)
-                continue
-            rows = shape_of(equation.invars[0])[:-1]
+            if not form.transpose_lhs:
+                (out,) = equation.outvars
+                alone = _planned(jaxpr, Region((start,), region_inputs(jaxpr, (start,)), (out,), start + 1,
+                                               start, form))
+                rows = shape_of(equation.invars[0])[:-1]
         prologue = () if form.transpose_lhs else _prologue(index, equation.invars[0], claimed, rows,
                                                            mapped=mapped)
         shape = shape_of(equation.outvars[0])

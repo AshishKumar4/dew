@@ -223,6 +223,11 @@ class Analysis:
         denied = (error.choice, error.kernel, tuple(error.refusals)) if stage else None
         return cls(None, None, None, refused=str(error), denied=denied)
 
+    def raise_refusal(self) -> None:
+        if self.denied is not None:
+            choice, kernel, (first, *rest) = self.denied
+            raise KernelRefused(choice, kernel, first, iter(rest))
+
     @property
     def template(self) -> bool:
         """Whether the product has an accepted native launch for this region."""
