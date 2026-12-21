@@ -343,7 +343,7 @@ def _check_plane_codec_limits_and_public_api(tmp_path, model, mesh1, lm_batch, s
     stock_ckpt = Checkpoints(str(stock_dir), codec=BloscCompression(cname="zstd", clevel=1))
     stock_ckpt.save(1, {"a": big})
     stock_ckpt.wait()
-    assert not (stock_dir / "1" / "state" / _planes.PLANES_MANIFEST).exists()
+    assert not (stock_dir / "1" / "default" / _planes.PLANES_MANIFEST).exists()
     with ocp.Checkpointer(ocp.PyTreeCheckpointHandler()) as stock:
-        read_stock = stock.restore(str(stock_dir / "1" / "state"))
+        read_stock = stock.restore(str(stock_dir / "1" / "default"))
     np.testing.assert_array_equal(np.asarray(read_stock["a"]), np.asarray(big))
