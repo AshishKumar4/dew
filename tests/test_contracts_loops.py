@@ -398,7 +398,7 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids, bui
     g_ref, _ = run_grad(dedup=False)
     coda_keys = [k for k in g_dedup if (run_r := group_layers(k)) is not None and 7 in run_r]
     assert coda_keys, list(g_dedup)
-    assert seen_static and any(k in seen_static[0] for k in coda_keys), (seen_static, coda_keys)
+    assert seen_static and any("layers_0" in keys for keys in seen_static), seen_static
     assert any(float(np.max(np.abs(np.asarray(leaf)))) > 0.0
                for k in coda_keys for leaf in jax.tree.leaves(g_dedup[k])), coda_keys
     for a, b in zip(jax.tree.leaves(g_dedup), jax.tree.leaves(g_ref), strict=True):

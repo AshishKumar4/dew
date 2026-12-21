@@ -18,6 +18,7 @@ from collections.abc import Callable, Sequence
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax._src import core as jax_core
 from jax.core import ShapedArray
 from jax.custom_derivatives import zero_from_primal
 from jax.dtypes import float0
@@ -26,6 +27,10 @@ from numpy.lib.array_utils import normalize_axis_tuple
 from dew.mesh import explicit_placement
 
 from .derivatives import Realization, Statement, bind
+
+_Structure = tuple[jax.tree_util.PyTreeDef]
+"""A tree's structure in a one-element tuple: JAX declares `PyTreeDef` as a value, which a type admits only
+inside another (`dew.nn.kernels.options._Structure`)."""
 
 
 def on_host(tree) -> bool:
@@ -186,30 +191,41 @@ def _pool_residuals(branch_res_avals: Sequence[Sequence[ShapedArray]]
 
 @dataclasses.dataclass(frozen=True)
 class _StagedSwitch:
-    """Immutable staged contract for `host_switch`: closure-converted branches, shared residual pool, and
-    joined backward cotangent target avals."""
+    """Immutable staged contract for `host_switch`: Jaxpr-staged branches with all closed-over constants
+    hoisted (including non-differentiable integer tracers), shared residual pool, and joined backward
+    cotangent target avals."""
 
-    progs: tuple[Callable, ...]
+    jaxprs: tuple[jax_core.Jaxpr, ...]
+    out_treedefs: tuple[_Structure, ...]
     hoist_maps: tuple[tuple[int, ...], ...]
-    op_treedef: jax.tree_util.PyTreeDef
+    op_treedef: _Structure
     op_flags: tuple[bool, ...]
-    branch_treedefs: tuple[jax.tree_util.PyTreeDef, ...]
+    branch_treedefs: tuple[_Structure, ...]
     pool_avals: tuple[ShapedArray, ...]
     slot_maps: tuple[tuple[int, ...], ...]
-    cot_treedef: jax.tree_util.PyTreeDef
+    cot_treedef: _Structure
     cot_flags: tuple[bool, ...]
     cot_inert: tuple[object, ...]
     bwd_targets: tuple[ShapedArray, ...]
+
+
+def _eval_branch(jaxpr: jax_core.Jaxpr, out_td: _Structure, ops_i, hoisted_i,
+                 hoist_map: tuple[int, ...]):
+    (treedef,) = out_td
+    consts = [hoisted_i[slot] for slot in hoist_map]
+    flat_out = jax_core.eval_jaxpr(jaxpr, consts, *jax.tree.leaves(ops_i))
+    return treedef.unflatten(flat_out)
 
 
 def _host_switch_forward(staged: _StagedSwitch, branch_selector, ops, hoisted):
     all_leaves = jax.tree.leaves((ops, hoisted))
     diff_init = [leaf for leaf, is_float in zip(all_leaves, staged.op_flags, strict=True) if is_float]
     inert_init = [leaf for leaf, is_float in zip(all_leaves, staged.op_flags, strict=True) if not is_float]
+    (op_treedef,) = staged.op_treedef
 
     def call_both(diff_in, inert_in):
         it_d, it_i = iter(diff_in), iter(inert_in)
-        ops_i, hoisted_i = staged.op_treedef.unflatten(
+        ops_i, hoisted_i = op_treedef.unflatten(
             [next(it_d) if is_float else next(it_i) for is_float in staged.op_flags])
         return ops_i, hoisted_i
 
@@ -217,8 +233,9 @@ def _host_switch_forward(staged: _StagedSwitch, branch_selector, ops, hoisted):
         def branch(diff_in, inert_in):
             def _run(d_in, i_in):
                 ops_i, hoisted_i = call_both(d_in, i_in)
-                return staged.progs[branch_index](
-                    *ops_i, *(hoisted_i[slot] for slot in staged.hoist_maps[branch_index]))
+                return _eval_branch(
+                    staged.jaxprs[branch_index], staged.out_treedefs[branch_index],
+                    ops_i, hoisted_i, staged.hoist_maps[branch_index])
 
             out_i, pull_i = jax.vjp(_run, diff_in, inert_in)
             placed: list[jax.Array | None] = [None] * len(staged.pool_avals)
@@ -231,88 +248,100 @@ def _host_switch_forward(staged: _StagedSwitch, branch_selector, ops, hoisted):
         return branch
 
     return jax.lax.switch(
-        branch_selector, [make_fwd(i) for i in range(len(staged.progs))], diff_init, inert_init)
+        branch_selector, [make_fwd(pos) for pos in range(len(staged.jaxprs))], diff_init, inert_init)
 
 
 def _host_switch_pulled(staged: _StagedSwitch, saved, operands, cotangent, live):
     branch_selector, ops, hoisted = operands
     cot_diff = [leaf for leaf, is_float in zip(jax.tree.leaves(cotangent), staged.cot_flags, strict=True)
                 if is_float]
+    (cot_treedef,) = staged.cot_treedef
 
     def make_bwd(branch_index: int):
+        (branch_td,) = staged.branch_treedefs[branch_index]
+
         def branch(pool, cot_d):
             it_d, it_i = iter(cot_d), iter(staged.cot_inert)
-            full_cot = staged.cot_treedef.unflatten(
+            full_cot = cot_treedef.unflatten(
                 [next(it_d) if is_float else next(it_i) for is_float in staged.cot_flags])
-            pull_i = staged.branch_treedefs[branch_index].unflatten(
-                [pool[slot] for slot in staged.slot_maps[branch_index]])
+            pull_i = branch_td.unflatten([pool[slot] for slot in staged.slot_maps[branch_index]])
             d_diff, _ = pull_i(full_cot)
             return [_align_cotangent(grad, target)
                     for grad, target in zip(d_diff, staged.bwd_targets, strict=True)]
         return branch
 
-    d_diff = jax.lax.switch(branch_selector, [make_bwd(i) for i in range(len(staged.progs))], saved, cot_diff)
+    d_diff = jax.lax.switch(
+        branch_selector, [make_bwd(pos) for pos in range(len(staged.jaxprs))], saved, cot_diff)
     it_d = iter(d_diff)
     raw_leaves = jax.tree.leaves((ops, hoisted))
     selector_leaves = jax.tree.leaves(branch_selector)
     slots: list[tuple] = [(None, leaf) for leaf in selector_leaves]
     for leaf, is_float in zip(raw_leaves, staged.op_flags, strict=True):
         slots.append((next(it_d), None) if is_float else (None, leaf))
-    return tuple(_zero_for(leaf) if grad is None else grad for grad, leaf in (slots[i] for i in live))
+    return tuple(_zero_for(leaf) if grad is None else grad for grad, leaf in (slots[pos] for pos in live))
 
 
 def _stage_switch_branches(branches: Sequence[Callable], operands: tuple
-                           ) -> tuple[tuple[Callable, ...], list, tuple[tuple[int, ...], ...]]:
-    """Closure-convert every switch branch over `operands` and unify closed-over leaves by identity."""
-    converted = [jax.closure_convert(branch, *operands) for branch in branches]
+                           ) -> tuple[tuple[jax_core.Jaxpr, ...], tuple[_Structure, ...],
+                                      list, tuple[tuple[int, ...], ...]]:
+    """Stage every switch branch via `make_jaxpr` and unify ALL closed-over constants (including
+    non-differentiable integer tracers, which `jax.closure_convert` leaves captured inside branch closures)
+    by identity."""
+    jaxprs: list[jax_core.Jaxpr] = []
+    out_tds: list[_Structure] = []
     unified: list = []
     seen_hoist: dict[int, int] = {}
     hoist_maps: list[tuple[int, ...]] = []
-    for _, hoist in converted:
+    for branch in branches:
+        closed, out_shape = jax.make_jaxpr(branch, return_shape=True)(*operands)
+        jaxprs.append(closed.jaxpr)
+        out_tds.append((jax.tree.structure(out_shape),))
         indices = []
-        for leaf in hoist:
+        for leaf in closed.consts:
             key = id(leaf)
             if key not in seen_hoist:
                 seen_hoist[key] = len(unified)
                 unified.append(leaf)
             indices.append(seen_hoist[key])
         hoist_maps.append(tuple(indices))
-    return tuple(prog for prog, _ in converted), unified, tuple(hoist_maps)
+    return tuple(jaxprs), tuple(out_tds), unified, tuple(hoist_maps)
 
 
-def _probe_switch_branches(progs: tuple[Callable, ...], hoist_maps: tuple[tuple[int, ...], ...],
-                           op_treedef: jax.tree_util.PyTreeDef, op_flags: tuple[bool, ...],
-                           diff_init: list, inert_init: list) -> _StagedSwitch | None:
+def _probe_switch_branches(jaxprs: tuple[jax_core.Jaxpr, ...], out_tds: tuple[_Structure, ...],
+                           hoist_maps: tuple[tuple[int, ...], ...], op_treedef: _Structure,
+                           op_flags: tuple[bool, ...], diff_init: list, inert_init: list
+                           ) -> _StagedSwitch | None:
     """Probe each branch's VJP and backward cotangents; return None when no branch offloads to host."""
-    branch_treedefs: list[jax.tree_util.PyTreeDef] = []
+    branch_treedefs: list[_Structure] = []
     branch_res_avals: list[list[ShapedArray]] = []
     out_avals: list[ShapedArray] | None = None
-    out_treedef: jax.tree_util.PyTreeDef | None = None
-    for branch_index in range(len(progs)):
-        holder: list[jax.tree_util.PyTreeDef] = []
+    out_treedef: _Structure | None = None
+    (unflat_op,) = op_treedef
+    for branch_index in range(len(jaxprs)):
+        holder: list[_Structure] = []
 
         def _probe(diff_in, inert_in, _pos=branch_index, _holder=holder):
             def _call(d_in, i_in):
                 it_d, it_i = iter(d_in), iter(i_in)
-                ops_i, hoisted_i = op_treedef.unflatten(
+                ops_i, hoisted_i = unflat_op.unflatten(
                     [next(it_d) if is_float else next(it_i) for is_float in op_flags])
-                return progs[_pos](*ops_i, *(hoisted_i[k] for k in hoist_maps[_pos]))
+                return _eval_branch(jaxprs[_pos], out_tds[_pos], ops_i, hoisted_i, hoist_maps[_pos])
 
             out_i, pull_i = jax.vjp(_call, diff_in, inert_in)
             res_leaves, td_i = jax.tree.flatten(pull_i)
-            _holder.append(td_i)
+            _holder.append((td_i,))
             return out_i, res_leaves
 
         closed, (out_shape, _) = jax.make_jaxpr(_probe, return_shape=True)(diff_init, inert_init)
-        td_i = holder[0]
+        (td_i,) = holder[0]
         n_res = td_i.num_leaves
         n_out = len(closed.out_avals) - n_res
         if out_avals is None:
             out_avals = [aval for aval in closed.out_avals[:n_out] if isinstance(aval, ShapedArray)]
-            out_treedef = jax.tree.structure(out_shape)
+            out_treedef = (jax.tree.structure(out_shape),)
         res_avals = [aval for aval in closed.out_avals[n_out:] if isinstance(aval, ShapedArray)]
         assert len(res_avals) == n_res, res_avals
-        branch_treedefs.append(td_i)
+        branch_treedefs.append((td_i,))
         branch_res_avals.append(res_avals)
 
     if not any(aval.memory_space is jax.memory.Space.Host
@@ -329,14 +358,17 @@ def _probe_switch_branches(progs: tuple[Callable, ...], hoist_maps: tuple[tuple[
         for aval, is_float in zip(out_avals, cot_flags, strict=True)
         if is_float for ct in (aval.to_ct_aval(),)
     ]
+    (unflat_out,) = out_treedef
     bwd_avals: list[list[ShapedArray]] = []
-    for branch_index in range(len(progs)):
-        def _probe_bwd(cot_d, _pos=branch_index):
+    for branch_index in range(len(jaxprs)):
+        (branch_td,) = branch_treedefs[branch_index]
+
+        def _probe_bwd(cot_d, _pos=branch_index, _td=branch_td):
             pool = tuple(_empty_for_aval(aval) for aval in pool_avals)
             it_d, it_i = iter(cot_d), iter(cot_inert)
-            full_cot = out_treedef.unflatten(
+            full_cot = unflat_out.unflatten(
                 [next(it_d) if is_float else next(it_i) for is_float in cot_flags])
-            pull_i = branch_treedefs[_pos].unflatten([pool[slot] for slot in slot_maps[_pos]])
+            pull_i = _td.unflatten([pool[slot] for slot in slot_maps[_pos]])
             d_diff, _ = pull_i(full_cot)
             return d_diff
 
@@ -348,7 +380,7 @@ def _probe_switch_branches(progs: tuple[Callable, ...], hoist_maps: tuple[tuple[
             varying=frozenset().union(*(avs[slot_pos].mat.varying for avs in bwd_avals))))
         for slot_pos in range(len(diff_init)))
     return _StagedSwitch(
-        progs, hoist_maps, op_treedef, op_flags, tuple(branch_treedefs), pool_avals, slot_maps,
+        jaxprs, out_tds, hoist_maps, op_treedef, op_flags, tuple(branch_treedefs), pool_avals, slot_maps,
         out_treedef, cot_flags, cot_inert, bwd_targets)
 
 
@@ -357,22 +389,24 @@ def host_switch(index: jax.Array, branches: Sequence[Callable], *operands):
     `device_put(lax.empty(...), Space.Host)` on inactive branches whenever any branch offloads residuals to
     pinned host memory, so XLA's `HostOffloader` accepts conditional host offloading under both public
     `jax.jit(jax.grad(...))` and `options.jit` without a compiler-entry peephole."""
-    progs, unified, hoist_maps_t = _stage_switch_branches(branches, operands)
+    jaxprs, out_tds, unified, hoist_maps_t = _stage_switch_branches(branches, operands)
 
     def meaning(branch_selector, ops, hoisted):
         return jax.lax.switch(
             branch_selector,
-            [lambda o, h, _p=p, _m=m: _p(*o, *(h[k] for k in _m))
-             for p, m in zip(progs, hoist_maps_t, strict=True)],
+            [lambda o, h, _j=j, _td=td, _m=m: _eval_branch(_j, _td, o, h, _m)
+             for j, td, m in zip(jaxprs, out_tds, hoist_maps_t, strict=True)],
             ops, hoisted)
 
-    raw_leaves, op_treedef = jax.tree.flatten((operands, unified))
+    raw_leaves, op_td = jax.tree.flatten((operands, unified))
+    op_treedef: _Structure = (op_td,)
     op_flags = tuple(_is_float_leaf(leaf) for leaf in raw_leaves)
     diff_init = [leaf for leaf, is_float in zip(raw_leaves, op_flags, strict=True) if is_float]
     inert_init = [leaf for leaf, is_float in zip(raw_leaves, op_flags, strict=True) if not is_float]
     if not diff_init:
         return meaning(index, operands, unified)
-    staged = _probe_switch_branches(progs, hoist_maps_t, op_treedef, op_flags, diff_init, inert_init)
+    staged = _probe_switch_branches(
+        jaxprs, out_tds, hoist_maps_t, op_treedef, op_flags, diff_init, inert_init)
     if staged is None:
         return meaning(index, operands, unified)
     bound = bind(
