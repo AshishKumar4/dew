@@ -35,7 +35,10 @@ from ..sharding import (
     RESIDUAL,
     _all_gathered,
     auto_part,
+    boxed,
+    boxed_axes,
     constrained,
+    current_boxes,
     explicit_over,
     gathered_over,
     handed_aligned_spec,
@@ -45,6 +48,7 @@ from ..sharding import (
     parameter_path,
     placed_layout,
     reordered_placement,
+    ruled_boxes,
     stacked_axes,
     stored_at,
     stored_on,
@@ -303,11 +307,17 @@ def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], boo
     """Stack the selected matrices at their paths beneath params."""
     layout, copies = placed_layout() if scope else None, {}
     stored = None if layout is None else stored_on(mesh)
-    for path, leaf in _named_leaves(unboxed(params)):
-        if keep(path, leaf.ndim):
-            keys = tuple(map(jax.tree_util.DictKey, (*scope, *path)))
-            spec = None if layout is None else layout.leaf_spec(stored, keys, leaf)
-            copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
+    nested = params
+    for key in reversed(scope):
+        nested = {key: nested}
+    declared = (boxed(ruled_boxes({**current_boxes(), **boxed_axes(nested)}, layout.axis_rules))
+                if layout is not None else contextlib.nullcontext())
+    with declared:
+        for path, leaf in _named_leaves(unboxed(params)):
+            if keep(path, leaf.ndim):
+                keys = tuple(map(jax.tree_util.DictKey, (*scope, *path)))
+                spec = None if layout is None else layout.leaf_spec(stored, keys, leaf)
+                copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
     return unflatten_dict(copies)
 
 
