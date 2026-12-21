@@ -126,6 +126,18 @@ def _cast(leaf: jax.Array, *, dtype: np.dtype) -> jax.Array:
     return leaf.astype(dtype)
 
 
+def laid_formats(variables: Variables, formats: Variables | None) -> Variables | None:
+    """The format each leaf of `variables` lies in where `formats` names one, as placed (its layout's tiling
+    stated, which a format asked for leaves to the compiler): what a reload reads its destinations from, so a
+    borrowed leaf already lying so stays where it lies."""
+    if formats is None:
+        return None
+    structure = jax.tree.structure(variables)
+    forms = structure.flatten_up_to(formats)
+    return structure.unflatten([None if form is None else leaf.format
+                                for leaf, form in zip(jax.tree.leaves(variables), forms, strict=True)])
+
+
 def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
              formats: Variables | None = None) -> Variables:
     """Place a packed tree after its original layers were checked and cast by `normalized`, each leaf

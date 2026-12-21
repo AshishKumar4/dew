@@ -95,7 +95,7 @@ from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
-from dew.inference.engine import Timed, Waiting, checked, normalized, reloaded, settled
+from dew.inference.engine import Timed, Waiting, checked, laid_formats, normalized, reloaded, settled
 from dew.inference.pages import Pages, States, prefix_hashes
 from dew.inference.serving_kernel import (
     Admission,
@@ -878,6 +878,7 @@ class Server:
         if self._weight_formats is not None:
             self.variables = reloaded(self.variables, self.variables, borrowed=True,
                                       formats=self._weight_formats)
+            self._weight_formats = laid_formats(self.variables, self._weight_formats)
         self._contiguous = contiguous_paths(self._weight_formats)
         self._bindings: Bindings = {}
 

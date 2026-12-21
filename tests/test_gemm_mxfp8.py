@@ -152,10 +152,9 @@ def test_a_cotangent_both_gradients_read_is_coded_by_one_launch_reading_it_once(
             for got, want in zip(jax.tree.leaves(both), jax.tree.leaves(apart), strict=True):
                 np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
 
-    shapes = ((384, 256), (1, 256, 128), (384, 128))
+    shapes, step = ((384, 256), (1, 256, 128), (384, 128)), _mx_step(jnp.asarray([3], jnp.int32))
     with generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]):
-        lowered = jax.jit(_mx_step(jnp.asarray([3], jnp.int32))).lower(
-            *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+        lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
     readers = [call for call in lowered_ops.custom_calls(lowered)
                if any(shape == shapes[2] and kind == "bf16"
                       for shape, kind in zip(call.operands, call.operand_types, strict=True))]
@@ -571,7 +570,8 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     shapes = ((384, 256), (2, 256, 256), (384, 256))
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
           generation.routes() as routes):
-        lowered = jax.jit(_mx_step(blocks)).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+        lowered = jax.jit(_mx_step(blocks)).lower(
+            *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
     assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
     # The step as a B200 runs it (its launches' branch alone): no scale laid out by a pass of its own.
     swizzles = _scale_swizzles(lowered)
