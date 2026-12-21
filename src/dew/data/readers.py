@@ -100,6 +100,11 @@ class _Host(_CheckpointableMapping):
             raise TypeError("host-stage parent has no global order")
         return self._global.order
 
+    def reads_alike(self, plan: Mapping[str, object]) -> bool:
+        if self._global is None:
+            raise TypeError("host-stage parent has no global plan")
+        return self._global.reads_alike(plan)
+
 
 class _CanonicalPass(Iterator[Batch]):
     def __init__(self, reader: Reader, partition: DataPartition, batch: int):
