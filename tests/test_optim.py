@@ -269,14 +269,14 @@ def test_a_one_cycle_state_resumed_unchanged_steps_its_first_update_on_its_own_f
         return injected[0].hyperparams["learning_rate"]
 
     held = jax.tree.map(resumed, solver.init(params), is_leaf=_scheduled)
-    configured = with_config_rates(held, config, 101, clocked=True)
+    configured = with_config_rates(held, config, 101, clocked=False)
     rates = {name: jnp.float32(value) for name, value in schedule.rates().items()}
     horizons = {name: jnp.float32(value) for name, value in host.items()}
     own = stepped_rate(schedule, 101, RateState(jnp.int32(95), rates, {**horizons, "fall": stepped}))
     assert rate(configured) == own != stepped_rate(schedule, 101, RateState(jnp.int32(95), rates, horizons))
     update, _ = solver.update({"w": jnp.ones(())}, configured, params)
     assert update["w"] == -own, (update, own)
-    reclocked = with_config_rates(held, config, 120, clocked=True)
+    reclocked = with_config_rates(held, config, 120, clocked=False)
     assert rate(reclocked) != own
 
 
