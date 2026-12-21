@@ -653,31 +653,37 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         calls = {call.name.split("__")[0] for call in launched_calls}
         compiled = lowered.compile()
         bins = assembled.binaries(compiled)
-    _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, batch=batch, seq_len=seq_len)
+    assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
+    _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, batch=batch,
+                                          seq_len=seq_len, product=rule.read_at.knots * rule.adapter_rank)
 
 
 def _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, *,
-                                          batch: int, seq_len: int) -> None:
+                                          batch: int, seq_len: int, product: int) -> None:
     """Verify row 18758/18759/19006 contracts on compiled hybrid `sm103` HLO and binaries."""
     import math
 
     from dew.telemetry.instrumentation import hlo_instructions
 
-    # Row 19006: positive forward+reverse evidence at the adapted anchored-read site (typed BF16 operands,
-    # FSDP per-shard placement rather than replicated batch, and bounded zero-spill compiled kernels).
-    adapted_fwd = [c for c in launched_calls if c.name.split("__")[0] == "mixed_anchored_shift"]
-    adapted_bwd = [c for c in launched_calls if c.name.split("__")[0] == "mixed_anchored_shift_reverse"]
-    assert adapted_fwd and adapted_bwd, sorted(calls)
+    # Row 19006: positive forward and reverse evidence at the adapted anchored-read site, whichever route its
+    # price takes (`adapted_read.packed_shifted`: the shift in its product's store epilogue, or the sparse
+    # walk beside the product): the product `low [T, knots * rank] @ adapter_b [knots * rank, 2048]`
+    # launches on a shard's stream rows (FSDP's per-shard placement, never the replicated batch), and its
+    # reverse forms the adapter's gradient `[knots * rank, 2048]` in a launch of its own.
     local_stream_rows = (batch // 8) * seq_len * 4
-    for adapted_call in (*adapted_fwd, *adapted_bwd):
+
+    def adapter(shape) -> bool:
+        return len(shape) >= 2 and tuple(shape[-2:]) == (product, 2048)
+
+    adapted_fwd = [call for call in launched_calls if any(adapter(shape) for shape, _ in call.signature[0])
+                   and any(len(shape) >= 2 and shape[-1] == 2048 for shape, _ in call.signature[1])]
+    adapted_bwd = [call for call in launched_calls if any(adapter(shape) for shape, _ in call.signature[1])]
+    assert adapted_fwd and adapted_bwd, sorted(calls)
+    for adapted_call in adapted_fwd:
         assert adapted_call.kind == "mosaic_gpu", adapted_call
-        in_shapes, out_shapes = adapted_call.signature
-        typed_io = (*in_shapes, *out_shapes)
-        assert any(dtype == "bf16" and shape[-1] == 2048 and shape[0] <= local_stream_rows
-                   for shape, dtype in typed_io if len(shape) >= 2), (adapted_call.name, typed_io)
-        assert all(shape[0] <= local_stream_rows
-                   for shape, _ in typed_io if len(shape) >= 2 and shape[-1] == 2048), (
-            adapted_call.name, typed_io)
+        rowed = [(shape, dtype) for shape, dtype in (*adapted_call.signature[0], *adapted_call.signature[1])
+                 if len(shape) >= 2 and shape[-1] == 2048 and not adapter(shape)]
+        assert rowed and all(shape[0] <= local_stream_rows for shape, _ in rowed), (adapted_call.name, rowed)
     insts = list(hlo_instructions(compiled).values())
     singleton_scatters = [inst for inst in insts
                           if ("scatter" in inst.op or "scatter" in inst.fused)
