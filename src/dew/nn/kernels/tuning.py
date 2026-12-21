@@ -428,19 +428,15 @@ read (`_PICKS`), which a settlement replaces with the one its calls take, and fr
 subset already agreed across ranks in a multi-process pool (row 19118)."""
 _LOADED: set[str] = set()
 _LOADING = threading.Lock()
-_SETTLED_ONLY: contextvars.ContextVar[bool] = _cache.untraced(
-    contextvars.ContextVar("dew_settled_picks_only", default=False))
 
 
 @contextlib.contextmanager
 def settled_only() -> Iterator[None]:
     """Within this scope, `get_autotuning_cache` serves only picks settled across the pool (`_SETTLED_PICKS`)
-    so multi-process pooled lowering never diverges on unshared rank-local disk caches (row 19118)."""
-    token = _SETTLED_ONLY.set(True)
-    try:
+    by keying `_cache.TUNING_READS` at `2` (distinct from rank-local `1`), so JAX/OuterProgram trace caches
+    from prior rank-local lowerings never bypass pooled discovery (row 19118)."""
+    with _cache.TUNING_READS(2):
         yield
-    finally:
-        _SETTLED_ONLY.reset(token)
 
 
 def reads_picks() -> bool:
@@ -869,7 +865,7 @@ class KernelOp(tokamax.Op):
         from dew.nn.kernels.pick_store import _stored_picks
 
         kind = device_kind or Placement.current().device_kind()
-        if _SETTLED_ONLY.get():
+        if _cache.TUNING_READS.value == 2:
             return _SETTLED_PICKS.setdefault((_identity(self), kind), _Picks())
         with _LOADING:
             if kind not in _LOADED:
