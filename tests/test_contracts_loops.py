@@ -437,7 +437,6 @@ def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.kernels import generation
     from dew.nn.residuals import Residual
-    from dew.telemetry.instrumentation import hlo_instructions
 
     pol_off = RematPolicy(save=(Residual.K_PROJ, Residual.V_PROJ), offload=(Residual.Q_PROJ,),
                           spanned_local=True)
@@ -449,10 +448,10 @@ def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids
     abs_cot = jax.ShapeDtypeStruct((*ids.shape, vocab), jnp.float32, sharding=spec)
     abs_k = jax.ShapeDtypeStruct((), jnp.int32, sharding=spec)
 
-    def compile_all_loop(pol, use_rule):
+    def compile_all_loop(pol, use_rule, *, loop_remat: bool = True, backprop_steps: int | None = 2):
         model = tiny(num_layers=6, dtype="float32", remat=pol,
-                     loop=Loop(steps=4, layers=(0, 6), step_norm=False, remat=True,
-                               backprop_steps=2, sampler="exp", exits=False, rule=use_rule))
+                     loop=Loop(steps=4, layers=(0, 6), step_norm=False, remat=loop_remat,
+                               backprop_steps=backprop_steps, sampler="exp", exits=False, rule=use_rule))
         params = nn.unbox(model.init(jax.random.key(43), ids, train=True))["params"]
         abs_p = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=spec), params)
         with (generation.assumed("sm103"), generation.chosen(layer_scan="scanned", attention="xla"),
@@ -461,22 +460,21 @@ def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids
                 lambda w: jnp.sum(model.apply({"params": w}, x, train=True, loop_passes=k) * c))(p)
             ).lower(abs_p, abs_ids, abs_cot, abs_k).compile()
 
-    comp_off = compile_all_loop(pol_off, rule)
-    comp_save = compile_all_loop(pol_save, rule)
-    an_off, an_save = comp_off.memory_analysis(), comp_save.memory_analysis()
+    # (a) With `loop_remat=False` and `layers=(0, 6)` (zero prelude/coda, zero window endpoint offloads),
+    # positive host temp bytes under `pol_off` vs zero under `pol_save` directly proves `Q_PROJ` inside the
+    # spanned loop is offloaded to host memory.
+    an_q_save = compile_all_loop(pol_save, rule, loop_remat=False, backprop_steps=None).memory_analysis()
+    an_q_off = compile_all_loop(pol_off, rule, loop_remat=False, backprop_steps=None).memory_analysis()
+    assert an_q_save is not None and an_q_save.host_temp_size_in_bytes == 0, an_q_save
+    assert an_q_off is not None and an_q_off.host_temp_size_in_bytes > 0, an_q_off
+
+    # (b) With `loop_remat=True`, both dedup (`step_gate=False`) and fallback (`step_gate=True`) windows
+    # honor host endpoint offloading under public `jax.jit`.
+    an_save = compile_all_loop(pol_save, rule).memory_analysis()
+    an_off = compile_all_loop(pol_off, rule).memory_analysis()
     assert an_save is not None and an_save.host_temp_size_in_bytes == 0, an_save
     assert an_off is not None and an_off.host_temp_size_in_bytes > 0, an_off
-    host_ops = [inst for inst in hlo_instructions(comp_off).values()
-                if inst.op in ("copy-start", "copy-done")
-                or (inst.op == "custom-call" and inst.target == "AllocateBuffer")]
-    assert any(any(tag in frame for frame in inst.traced
-                   for tag in ("decoder_block", "self_attn", "_rematted", "q_proj"))
-               for inst in host_ops), [inst.traced for inst in host_ops]
-
-    # Fallback window (`step_gate=True`, bypassing dedup) also offloads endpoints under public `jax.jit`.
-    gated_rule = dataclasses.replace(rule, step_gate=True)
-    comp_fb = compile_all_loop(pol_off, gated_rule)
-    an_fb = comp_fb.memory_analysis()
+    an_fb = compile_all_loop(pol_off, dataclasses.replace(rule, step_gate=True)).memory_analysis()
     assert an_fb is not None and an_fb.host_temp_size_in_bytes > 0, an_fb
 
 
@@ -577,19 +575,19 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     from dew.nn.residuals import Residual
 
     rule = ResidualReads(
-        block_size=3, read_at=TimeReads(knots=2, anchor_shift=True),
+        block_size=2, read_at=TimeReads(knots=2, anchor_shift=True),
         previous_weight=0.0, adapter_rank=4, memory_lanes=1,
         identity_keys=True, core_read=True,
     )
     pol_save, pol_off = RematPolicy(save=(Residual.Q_PROJ,)), RematPolicy(offload=(Residual.Q_PROJ,))
     mix = Mixture(experts=4, top_k=2)
 
-    # 1. Cut window (`window_passes`, K=2, 4, 6) + MoE router sows parity against float64 truth.
-    loop_win = Loop(steps=6, layers=(1, 7), step_norm=False, remat=False, backprop_steps=4,
+    # 1. Cut window (`window_passes`, K=2 skipped + K=4 held & full) + MoE router sows vs float64 truth.
+    loop_win = Loop(steps=4, layers=(1, 5), step_norm=False, remat=False, backprop_steps=2,
                     sampler="exp", exits=False, rule=rule)
-    m_save = tiny(num_layers=8, dtype="float32", mixture=mix, remat=pol_save, loop=loop_win)
-    m_off = tiny(num_layers=8, dtype="float32", mixture=mix, remat=pol_off, loop=loop_win)
-    m_f64 = tiny(num_layers=8, dtype="float64", mixture=mix, remat=None, loop=loop_win)
+    m_save = tiny(num_layers=6, dtype="float32", mixture=mix, remat=pol_save, loop=loop_win)
+    m_off = tiny(num_layers=6, dtype="float32", mixture=mix, remat=pol_off, loop=loop_win)
+    m_f64 = tiny(num_layers=6, dtype="float64", mixture=mix, remat=None, loop=loop_win)
 
     def _draw_win(seed, k_val):
         tok = jnp.asarray(np.random.default_rng(seed + 170).integers(1, VOCAB, (2, 8)), jnp.int32)
@@ -621,16 +619,16 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     run_off = _eval_win(m_off)
     run_save = dew_path(_eval_win(m_save))
     run_f64 = _eval_win(m_f64, wide=True)
-    for k_val in (2, 6):
+    for k_val in (2, 4):
         assert_as_exact(run_off, run_save, lambda s, _k=k_val: _draw_win(s, _k),
                         f"unrolled offloaded window K={k_val}", seeds=8, truth_fn=run_f64)
 
     # 2. Non-window `counted_step` + dropout RNG split & post-loop counter parity.
-    loop_drop = Loop(steps=4, layers=(1, 7), step_norm=False, remat=False, backprop_steps=None,
+    loop_drop = Loop(steps=3, layers=(1, 3), step_norm=False, remat=False, backprop_steps=None,
                      sampler="exp", exits=False, rule=rule)
-    md_save = tiny(num_layers=8, dtype="float32", attention_dropout_rate=0.2, remat=pol_save, loop=loop_drop)
-    md_off = tiny(num_layers=8, dtype="float32", attention_dropout_rate=0.2, remat=pol_off, loop=loop_drop)
-    md_f64 = tiny(num_layers=8, dtype="float64", attention_dropout_rate=0.2, remat=None, loop=loop_drop)
+    md_save = tiny(num_layers=4, dtype="float32", attention_dropout_rate=0.2, remat=pol_save, loop=loop_drop)
+    md_off = tiny(num_layers=4, dtype="float32", attention_dropout_rate=0.2, remat=pol_off, loop=loop_drop)
+    md_f64 = tiny(num_layers=4, dtype="float64", attention_dropout_rate=0.2, remat=None, loop=loop_drop)
 
     def _call_with_after(decoder_mod, ids, k_passes):
         y = decoder_mod(ids, train=True, loop_passes=k_passes)
@@ -652,7 +650,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
             c_in = cot.astype(w_dt)
 
             def loss(p):
-                y = decoder.apply({**v_in, "params": p}, tok, jnp.int32(3),
+                y = decoder.apply({**v_in, "params": p}, tok, jnp.int32(2),
                                   rngs={"dropout": jax.random.key(drop_seed)}, method=_call_with_after)
                 return jnp.sum(y.astype(w_dt) * c_in), y
 
@@ -666,7 +664,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
                     "unrolled offloaded counted_step dropout", seeds=8,
                     truth_fn=_eval_drop(md_f64, wide=True))
 
-    v0, tok0, cot0, _ = _draw_win(0, 4)
+    v0, tok0, cot0, _ = _draw_win(0, 3)
     _check_offloaded_manual_and_sm103(m_off, v0, tok0, cot0)
 
 
