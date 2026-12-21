@@ -350,7 +350,7 @@ def cpu_class() -> str:
     return digests.host().cpu_class()
 
 
-def device_class(network: bool = False) -> str:
+def device_class(network: bool = False, *, timeout: float | None = None) -> str:
     """The class a task's results belong to: on a CUDA lane (`JAX_PLATFORMS`, as tests/lane_environment.py
     reads it) the models of the GPUs it sees as the driver names them, before the CPU's class, whose float32
     the lane's CPU devices compute (`cpu_class`); else the CPU's class alone. A network lane's (`gpu_lane`) is
@@ -359,17 +359,18 @@ def device_class(network: bool = False) -> str:
     if "cuda" not in os.environ.get("JAX_PLATFORMS", "").split(","):
         held = cpu_class()
     else:
-        held = "-".join([*(re.sub(r"[^A-Za-z0-9.]+", "-", model) for model in sorted(set(gpu_query("name")))),
+        models = gpu_query("name", timeout=timeout)
+        held = "-".join([*(re.sub(r"[^A-Za-z0-9.]+", "-", model) for model in sorted(set(models))),
                          cpu_class()])
     return f"{held}-network" if network else held
 
 
-def gpu_query(field: str) -> list[str]:
+def gpu_query(field: str, *, timeout: float | None = None) -> list[str]:
     """`nvidia-smi`'s `field` of each GPU this process sees (`CUDA_VISIBLE_DEVICES`, when set)."""
     given = os.environ.get("CUDA_VISIBLE_DEVICES")
     return subprocess.run(["nvidia-smi", f"--query-gpu={field}", "--format=csv,noheader,nounits",
                            *(["-i", given] if given else [])], capture_output=True, text=True,
-                          check=True).stdout.split("\n")[:-1]
+                          check=True, timeout=timeout).stdout.split("\n")[:-1]
 
 
 @functools.cache

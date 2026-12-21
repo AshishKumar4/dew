@@ -223,6 +223,11 @@ class Analysis:
         denied = (error.choice, error.kernel, tuple(error.refusals)) if stage else None
         return cls(None, None, None, refused=str(error), denied=denied)
 
+    def raise_refusal(self) -> None:
+        if self.denied is not None:
+            choice, kernel, (first, *rest) = self.denied
+            raise KernelRefused(choice, kernel, first, iter(rest))
+
     @property
     def template(self) -> bool:
         """Whether the product has an accepted native launch for this region."""
@@ -232,11 +237,6 @@ class Analysis:
 def analysis(region, *inputs) -> Analysis:
     """`fused(region, *inputs)` traced for its shapes alone, nothing run: what its selectors decide, and
     its two prices (`priced`), so a pass fuses where the fused one is the less and no stage refused."""
-    # A named portable product has no tiled stages to admit. Keep that
-    # decision in the same cache as the kernel alternatives.
-    if generation.kernel_named(Choice.GROUPED_MATMUL) == "xla":
-        launch = generation.routed(Choice.GROUPED_MATMUL, kernel="xla", forced="xla")
-        return Analysis(None, None, launch)
     priced_calls: list = []
     token = _PRICED.set(priced_calls)
     try:
@@ -1036,12 +1036,12 @@ def _stage[S: tuple](op: Op[Tiling], found: S | Refusal) -> S | None:
     """The stage its analysis `found`, where `op`'s selector runs it in the kernel; None where it runs in
     XLA's program. The selector decides and reports either way: a refusal is a requirement the fused kernel
     fails, so it selects XLA, or raises where the call names the fused kernel."""
-    match found:
-        case Refusal():
-            select(op, Tiling(found))
-            return None
-        case _:
-            return found if select(op, Tiling(found)).kernel == 'fused' else None
+    # A portable product overrides an explicit fusion request. Still
+    # analyze automatic stages so the caller can inspect their refusals.
+    portable = (generation.kernel_named(op.choice) == 'fused'
+                and generation.kernel_named(Choice.GROUPED_MATMUL) == 'xla')
+    stage = select(op, Tiling(found), named='xla' if portable else None)
+    return found if not isinstance(found, Refusal) and stage.kernel == 'fused' else None
 
 
 EPILOGUE: Op[Tiling] = Op(Choice.GEMM_EPILOGUE, (
