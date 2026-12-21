@@ -1221,6 +1221,7 @@ def _check_b200_serving_tuned_and_local_dispatch(
             assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
                                          for r, p in planned_calls), planned_calls
             decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options())
+            _cache.KERNEL_TUNES.set_global(prev_tunes + 2)
             planned_calls.clear()
             untuned_exe = serving_kernel.settled_executable(decode_program.executable, arguments)
             assert planned_calls and all((not r) and p.config == walk.config
@@ -1231,8 +1232,12 @@ def _check_b200_serving_tuned_and_local_dispatch(
             assert tuned_cached[0] is not untuned_exe[0]
             assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
                                          for r, p in planned_calls), planned_calls
+            planned_calls.clear()
+            with tuning.reading():
+                tuned_hit = serving_kernel.settled_executable(decode_program.executable, arguments)
+            assert tuned_hit[0] is tuned_cached[0] and not planned_calls
             decode_program.released()
-            _cache.KERNEL_TUNES.set_global(prev_tunes + 2)
+            _cache.KERNEL_TUNES.set_global(prev_tunes + 3)
             planned_calls.clear()
             disp = serving_kernel.dispatched(decode_program, read_picks=True, pooled=False)
             mp.setattr(decode_program, "invoked", lambda exe, *_a, **_kw: exe)
