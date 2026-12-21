@@ -96,11 +96,12 @@ def accumulated_layouts():
                              tp_layout.shardings(tp_mesh, jax.eval_shape(
                                  model.init, jax.random.key(0), lm_rows["text"][:, :-1])))
     with jax.set_mesh(tp_mesh), bound_rules(tp_layout.axis_rules), placing(tp_layout):
-        queried = jax.eval_shape(
-            lambda v: loop_gathering.query_weights(model, v, (8, 15)), tp_vars)
+        queried = jax.jit(
+            lambda v: loop_gathering.query_weights(model, v, (8, 15)))(tp_vars)
     assert GATHERED_COPY in queried, queried.keys()
     q_leaves = jax.tree.leaves(queried[GATHERED_COPY])
-    assert any("tensor" in str(leaf.sharding.spec) for leaf in q_leaves), q_leaves
+    assert any(leaf.sharding is not None and "tensor" in str(leaf.sharding.spec) for leaf in q_leaves), (
+        q_leaves)
     _check_tp_and_mixed_dim_handed_copies()
 
 
