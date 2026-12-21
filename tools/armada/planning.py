@@ -911,12 +911,12 @@ class ResolvedCut(NamedTuple):
 
 class PlannedFile(NamedTuple):
     """Single resolved planning record: whole-file projection, optional resolved cut, typed whole-file
-    observation (`ShardSample`), and any tagged deadline from an alternate cut."""
+    observation (`ShardSample`), and any tagged deadline samples from alternate cuts."""
 
     seconds: float | None
     cut: ResolvedCut | None
     whole: Any = None
-    extra_deadline: float | None = None
+    extra_deadlines: tuple[Any, ...] = ()
 
 
 def _with_basis(
@@ -988,7 +988,7 @@ def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
 def _needs_groups(item: PlannedFile, held: float) -> bool:
     """Whether `item` enters `file_groups`: additive projection exceeds `held`, OR an untrusted whole-file,
     selected-cut shard, or alternate-cut tagged deadline carries risk under `cuts.keep_limit`."""
-    if (item.seconds is not None and item.seconds > held) or item.extra_deadline is not None:
+    if (item.seconds is not None and item.seconds > held) or item.extra_deadlines:
         return True
     limit = ci.cuts.keep_limit(ci.session, held)
     if (
@@ -1119,8 +1119,8 @@ def file_weights(files: list[str], timings: dict, python: str, recorded, *,
                 shard_basis=obs_shard_basis, fallback_setup=trusted_setup,
             )
         chosen_cut = cut_rec.shards if cut_rec is not None else None
-        extra_deadline = histories[name].alternate_deadline(chosen_cut)
-        resolved[name] = PlannedFile(whole, cut_rec, whole_sample, extra_deadline)
+        extra_deadlines = histories[name].alternate_deadlines(chosen_cut)
+        resolved[name] = PlannedFile(whole, cut_rec, whole_sample, extra_deadlines)
     return resolved
 
 
@@ -1134,16 +1134,16 @@ def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
             basis = None if item.cut is None else item.cut.basis
             samples = None if item.cut is None else item.cut.samples
             fallback_setup = None if item.cut is None else item.cut.fallback_setup
-            unit_nodes = (
-                recorded.unit_nodes_for(name)
-                if samples and any(sample.members for sample in samples.values())
-                else None
+            needs_nodes = any(
+                sample.members
+                for sample in (*(samples.values() if samples else ()), *item.extra_deadlines)
             )
+            unit_nodes = recorded.unit_nodes_for(name) if needs_nodes else None
             cut = ci.cuts.weighed_groups(
                 ci.session, recorded.units.get(name, []), item.seconds or 0.0, held, measured,
                 measured_tests=basis, samples=samples, unit_nodes=unit_nodes,
                 fallback_setup=fallback_setup, whole_sample=item.whole,
-                extra_deadline=item.extra_deadline,
+                extra_deadlines=item.extra_deadlines,
             )
             if len(cut) == 1:
                 weight = (

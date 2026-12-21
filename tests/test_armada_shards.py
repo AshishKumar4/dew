@@ -718,8 +718,8 @@ def _assert_all_over_budget_setup(ci, tmp_path) -> None:
         "deadline_rows": [f"3.12:{f}#2/3"],
     })
     assert len(sub_dl) == 3 and all(e.get("unresolved_deadline") == 400.0 for e in sub_dl)
-    # Finer partial tagged 400 s deadline is preserved both beside an older 500 s completed 2-way cut
-    # AND when a third partial cut carries a heavier 550 s completed shard.
+    # Finer partial tagged 400 s deadline survives both beside an older 500 s completed 2-way cut AND
+    # beside a third 550 s partial cut: unverified members stay file-wide, verified members localize.
     for extra_rows, want_len in (({}, 3), ({f"3.12:{f}#1/4": 550.0}, 4)):
         finer_sub_dl = _planned_file(ci, 480.0, {
             "rows": {f"3.12:{f}#1/2": 500.0, f"3.12:{f}#2/2": 500.0, f"3.12:{f}#2/3": 400.0, **extra_rows},
@@ -727,6 +727,19 @@ def _assert_all_over_budget_setup(ci, tmp_path) -> None:
         })
         assert len(finer_sub_dl) == want_len
         assert all(e.get("unresolved_deadline") == 400.0 for e in finer_sub_dl)
+    localized_alt = _planned_file(ci, 480.0, {
+        "rows": {
+            f"3.12:{f}#1/2": 500.0, f"3.12:{f}#2/2": 500.0,
+            f"3.12:{f}#2/3": 900.0, f"3.12:{f}#1/4": 950.0,
+        },
+        "deadline_rows": [f"3.12:{f}#2/3"],
+        "row_members": {
+            f"3.12:{f}#2/3": [f"{f}::test_3", f"{f}::test_4"],
+            f"3.12:{f}#1/4": [f"{f}::test_0", f"{f}::test_1"],
+        },
+    })
+    assert [e.get("unresolved_deadline") for e in localized_alt] == [None, 900.0, 900.0, None]
+    assert localized_alt[0]["weight"] >= 950.0 and localized_alt[3]["weight"] < 500.0
 
 
 def _assert_nonempty_shifted_members(ci, tmp_path) -> None:
@@ -773,35 +786,16 @@ def _assert_shifted_member_deadlines(ci, tmp_path) -> None:
         "tests/test_three_units.py::test_2": [50.0, None, 0],
         **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
     }))
-    three_rows = {
-        "3.12:tests/test_three_units.py#1/3": 50.0,
-        "3.12:tests/test_three_units.py#2/3": 900.0,
-        "3.12:tests/test_three_units.py#3/3": 50.0,
-    }
-    shifted_unverified = [
-        e for e in ci.plan(
-            480.0, {"rows": three_rows}, selected=("3.12", ["tests/test_three_units.py"]),
-        )
-        if e["python"] == "3.12" and e["tests"] == "tests/test_three_units.py"
-    ]
+    f3 = "tests/test_three_units.py"
+    three_rows = {f"3.12:{f3}#1/3": 50.0, f"3.12:{f3}#2/3": 900.0, f"3.12:{f3}#3/3": 50.0}
+    shifted_unverified = _planned_file(ci, 480.0, {"rows": three_rows}, file=f3)
     assert len(shifted_unverified) == 2
     assert all(e.get("unresolved_deadline") == 900.0 for e in shifted_unverified)
-    shifted_matched = [
-        (e["split"], e["weight"], e.get("unresolved_deadline"))
-        for e in ci.plan(
-            480.0,
-            {
-                "rows": three_rows,
-                "row_members": {
-                    "3.12:tests/test_three_units.py#2/3": ["tests/test_three_units.py::test_1"],
-                },
-            },
-            selected=("3.12", ["tests/test_three_units.py"]),
-        )
-        if e["python"] == "3.12" and e["tests"] == "tests/test_three_units.py"
-    ]
-    assert shifted_matched[0][1] >= 900.0 and shifted_matched[1][1] < 100.0
-    assert shifted_matched[1][2] is None
+    shifted_matched = _planned_file(ci, 480.0, {
+        "rows": three_rows, "row_members": {f"3.12:{f3}#2/3": [f"{f3}::test_1"]},
+    }, file=f3)
+    assert shifted_matched[0]["weight"] >= 900.0 and shifted_matched[1]["weight"] < 100.0
+    assert shifted_matched[1].get("unresolved_deadline") is None
     _assert_nonempty_shifted_members(ci, tmp_path)
 
 

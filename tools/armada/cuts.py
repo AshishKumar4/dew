@@ -56,6 +56,27 @@ class ShardSample(NamedTuple):
         return self.seconds if (self.deadline or self.seconds > limit) else None
 
 
+def _resolve_risk_samples(
+    samples: Sequence[ShardSample],
+    limit: float,
+    unit_nodes: list[frozenset[str]] | None,
+) -> tuple[float | None, list[tuple[frozenset[str], float]]]:
+    """Resolve every sample carrying `risk_seconds(limit)` via surviving `unit_nodes`: samples whose
+    verified `members` are all timed localize to `(members, seconds)`; all others become file-scope
+    `orphaned` risk."""
+    orphaned: list[float] = []
+    member_deadlines: list[tuple[frozenset[str], float]] = []
+    timed_nodes = frozenset().union(*unit_nodes) if unit_nodes else frozenset()
+    for sample in samples:
+        if sample.risk_seconds(limit) is None:
+            continue
+        if sample.members and unit_nodes and sample.members <= timed_nodes:
+            member_deadlines.append((sample.members, sample.seconds))
+        else:
+            orphaned.append(sample.seconds)
+    return max(orphaned, default=None), member_deadlines
+
+
 def _observed_prior(
     tests: list[float],
     raw_prior: list[range],
@@ -63,31 +84,19 @@ def _observed_prior(
     keep_limit: float,
     samples: Mapping[int, ShardSample] | None,
     unit_nodes: list[frozenset[str]] | None = None,
+    extra_deadlines: Sequence[ShardSample] = (),
 ) -> tuple[list[range], list[float], list[float], list[tuple[range, float]],
            float | None, list[tuple[frozenset[str], float]]]:
-    """Map prior `samples` onto current `raw_prior` ranges without guessing shifted deadline ownership
-    from numeric shard indices or dropping untimed newly collected tests (rows 19072, 19081, 19097):
-    - Every shard with `risk_seconds(keep_limit)` whose verified `members` are all accounted for in
-      `unit_nodes` resolves by actual surviving member IDs (`member_deadlines`).
-    - Every such shard lacking verified `members` or containing an untimed member absent from
-      `unit_nodes` (e.g. a newly added test that timed out before earning a standing duration) becomes
-      file-scope `orphaned_deadline`.
-    - Only `is_trusted_complete(keep_limit)` shards bind positionally as additive normal work."""
+    """Map prior `samples` and alternate-cut `extra_deadlines` onto current `raw_prior` ranges without
+    guessing shifted deadline ownership or dropping untimed newly collected tests (rows 19072, 19081,
+    19097): verified timed members localize via `_resolve_risk_samples`, unresolvable ones become
+    file-scope `orphaned_deadline`, and only `is_trusted_complete(keep_limit)` shards bind positionally."""
     runs: list[range] = []
     est_weights: list[float] = []
     obs_weights: list[float] = []
     observed: list[tuple[range, float]] = []
-    orphaned: list[float] = []
-    member_deadlines: list[tuple[frozenset[str], float]] = []
-    timed_nodes = frozenset().union(*unit_nodes) if unit_nodes else frozenset()
-    if samples:
-        for sample in samples.values():
-            if sample.risk_seconds(keep_limit) is None:
-                continue
-            if sample.members and unit_nodes and sample.members <= timed_nodes:
-                member_deadlines.append((sample.members, sample.seconds))
-            else:
-                orphaned.append(sample.seconds)
+    risk_pool = [*(samples.values() if samples else ()), *extra_deadlines]
+    orphaned, member_deadlines = _resolve_risk_samples(risk_pool, keep_limit, unit_nodes)
     for index, run in enumerate(raw_prior, start=1):
         if not run:
             continue
@@ -100,7 +109,7 @@ def _observed_prior(
             obs_weights.append(max(est, sample.seconds))
         else:
             obs_weights.append(est)
-    return runs, est_weights, obs_weights, observed, max(orphaned, default=None), member_deadlines
+    return runs, est_weights, obs_weights, observed, orphaned, member_deadlines
 
 
 def _coarse_floor(run: range, observed: list[tuple[range, float]]) -> float:
@@ -133,19 +142,16 @@ class CutHistory(NamedTuple):
         """The finest complete multi-shard cut present in `complete`, or None (row 19100)."""
         return self.complete[max(self.complete)] if self.complete else None
 
-    def alternate_deadline(self, exclude_cut: int | None) -> float | None:
-        """Heaviest tagged deadline across all alternate multi-shard cuts (`count != exclude_cut`),
-        carried independently of which cut is chosen to price additive work."""
-        return max(
-            (
-                sample.seconds
-                for table in (self.complete, self.partial)
-                for count, held in table.items()
-                if count != exclude_cut
-                for sample in held.values()
-                if sample.deadline
-            ),
-            default=None,
+    def alternate_deadlines(self, exclude_cut: int | None) -> tuple[ShardSample, ...]:
+        """Tagged deadline `ShardSample`s (preserving verified `members`) across all alternate multi-shard
+        cuts (`count != exclude_cut`), carried independently of additive cut selection."""
+        return tuple(
+            sample
+            for table in (self.complete, self.partial)
+            for count, held in table.items()
+            if count != exclude_cut
+            for sample in held.values()
+            if sample.deadline
         )
 
 
@@ -318,13 +324,16 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
                samples: Mapping[int, ShardSample] | None = None,
                unit_nodes: list[frozenset[str]] | None = None,
                fallback_setup: float | None = None,
-               trusted_total: float | None = None) -> list[CutGroup]:
+               trusted_total: float | None = None,
+               extra_deadlines: Sequence[ShardSample] = ()) -> list[CutGroup]:
     """The planned groups (`CutGroup`: additive weight plus optional non-additive `unresolved_deadline`
     provenance) for a file that took `seconds` as `cut` groups."""
     limit = keep_limit(session, target)
     test_total = sum(tests)
     if test_total <= 0:
-        return _split_unrecorded(seconds, target, cut, limit, samples, trusted_total=trusted_total)
+        groups = _split_unrecorded(seconds, target, cut, limit, samples, trusted_total=trusted_total)
+        extra_orphan = max((s.seconds for s in extra_deadlines), default=None)
+        return _with_orphan(groups, extra_orphan)
     basis = test_total if measured_tests is None else measured_tests
     raw_prior = session.groups(tests, cut) if cut > 1 else []
     setup = baseline_setup(
@@ -347,7 +356,7 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
         total = test_total + cut * setup
     prior_runs, est_prior, obs_prior, observed, orphaned, member_deadlines = _observed_prior(
         tests, raw_prior, setup, limit, samples if cut > 1 else None,
-        unit_nodes=unit_nodes,
+        unit_nodes=unit_nodes, extra_deadlines=extra_deadlines,
     )
     needed = math.ceil(session.KEPT * total / target)
     if cut > 2 * needed:
@@ -497,18 +506,16 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
                    unit_nodes: list[frozenset[str]] | None = None,
                    fallback_setup: float | None = None,
                    whole_sample: ShardSample | None = None,
-                   extra_deadline: float | None = None) -> list[CutGroup]:
+                   extra_deadlines: Sequence[ShardSample] = ()) -> list[CutGroup]:
     """The planned groups (`CutGroup`) the plan runs a file as, from its recorded `tests`. Any untrusted
-    whole-file risk (`whole_sample`) or alternate-cut tagged deadline (`extra_deadline`) applies even when
-    another cut prices additive work, and an untrusted whole-file run cuts on honest recorded test
-    durations rather than scaling tests up to the untrusted wall time."""
+    whole-file risk (`whole_sample`) applies across emitted groups, while alternate-cut tagged deadlines
+    (`extra_deadlines`) resolve through `_resolve_risk_samples` so verified members stay localized."""
     limit = keep_limit(session, target)
     whole_risk = (
         whole_sample.risk_seconds(limit)
         if whole_sample is not None and not whole_sample.is_proven_complete()
         else None
     )
-    overlay = max((val for val in (whole_risk, extra_deadline) if val is not None), default=None)
     trusted_whole = (
         whole_sample.seconds
         if whole_sample is not None and whole_sample.is_proven_complete()
@@ -519,26 +526,28 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
             session, tests, measured[0], target, measured[1],
             measured_tests=measured_tests, samples=samples,
             unit_nodes=unit_nodes, fallback_setup=fallback_setup,
-            trusted_total=trusted_whole,
+            trusted_total=trusted_whole, extra_deadlines=extra_deadlines,
         )
-        return _with_orphan(groups, overlay)
+        return _with_orphan(groups, whole_risk)
     seconds = seconds if measured is None else measured[0]
     total = sum(tests)
     if whole_sample is not None and not whole_sample.is_proven_complete():
+        extra_orphan, extra_members = _resolve_risk_samples(extra_deadlines, limit, unit_nodes)
+        overlay = max((val for val in (whole_risk, extra_orphan) if val is not None), default=None)
         if total <= 0:
             return [CutGroup(target if overlay is not None else seconds, overlay)]
         if len(tests) <= 1:
             return [CutGroup(total if overlay is not None else max(total, seconds), overlay)]
         count = max(len(session.starts(session.milliseconds(tests), round(target * 1000))), 2)
-        return [
-            CutGroup(sum(tests[run.start:run.stop]), overlay)
-            for run in session.groups(tests, count)
-            if run
-        ]
+        runs = [run for run in session.groups(tests, count) if run]
+        groups = [CutGroup(sum(tests[run.start:run.stop])) for run in runs]
+        groups = _apply_member_deadlines(runs, groups, unit_nodes, extra_members)
+        return _with_orphan(groups, overlay)
     groups = split_plan(
         session, [each * seconds / total for each in tests] if total > 0 else tests, seconds, target,
+        unit_nodes=unit_nodes, extra_deadlines=extra_deadlines,
     )
-    return _with_orphan(groups, overlay)
+    return _with_orphan(groups, whole_risk)
 
 
 def weighed(session, tests: list[float], seconds: float, target: float,
