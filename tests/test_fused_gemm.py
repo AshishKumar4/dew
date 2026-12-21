@@ -241,6 +241,7 @@ def test_mixed_widening_preserves_both_operand_significands(precision):
 @pytest.mark.parametrize("depth", [128, 4096])
 def test_the_final_term_is_priced_with_the_depth_and_sides_it_launches(depth):
     from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.hooks import Hook
 
     dtype = jnp.dtype(jnp.float32)
     lhs = jax.ShapeDtypeStruct((256, depth), dtype)
