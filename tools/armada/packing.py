@@ -147,8 +147,7 @@ def measured_weights(
         else:
             measured[name] = (
                 None if rows is None else MeasuredWeight(
-                    sum(rows), "rows", len(rows), max(rows), row_shards,
-                    hist.whole if len(rows) == 1 else None,
+                    sum(rows), "rows", len(rows), max(rows), row_shards, hist.whole,
                 )
             )
     return measured

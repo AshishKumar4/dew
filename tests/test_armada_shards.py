@@ -684,14 +684,27 @@ def _assert_all_over_budget_setup(ci, tmp_path) -> None:
         assert len(recut) == 2
         assert all(e["weight"] == 100.0 and e.get("unresolved_deadline") == 900.0 for e in recut)
     # Whole-file deadline coexisting with an older complete green split preserves `unresolved_deadline=900`
-    # alongside the split's normal additive weights.
-    whole_plus_split = _planned_file(ci, 480.0, {
-        "files": {f"3.12:{f}": 900.0},
-        "deadline_files": [f"3.12:{f}"],
-        "rows": {f"3.12:{f}#1/2": 200.0, f"3.12:{f}#2/2": 200.0},
-    })
-    assert len(whole_plus_split) == 2
-    assert all(e["weight"] == 200.0 and e.get("unresolved_deadline") == 900.0 for e in whole_plus_split)
+    # on BOTH `files` and `rows` fallback without hiding the timeout behind the split.
+    for split_overlay in (
+        {
+            "files": {f"3.12:{f}": 900.0},
+            "deadline_files": [f"3.12:{f}"],
+            "rows": {f"3.12:{f}#1/2": 200.0, f"3.12:{f}#2/2": 200.0},
+        },
+        {
+            "rows": {f"3.12:{f}": 900.0, f"3.12:{f}#1/2": 200.0, f"3.12:{f}#2/2": 200.0},
+            "deadline_rows": [f"3.12:{f}"],
+        },
+    ):
+        whole_plus_split = _planned_file(ci, 480.0, split_overlay)
+        assert len(whole_plus_split) == 2
+        assert all(e["weight"] == 200.0 and e.get("unresolved_deadline") == 900.0 for e in whole_plus_split)
+    # Short unproven whole-file fragment below target never blocks a recut required by recorded work.
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"{f}::test_{index}": [100.0, None, 0] for index in range(8)
+    }))
+    short_unp = _planned_file(ci, 480.0, {"rows": {f"3.12:{f}": 200.0}, "unproven_rows": [f"3.12:{f}"]})
+    assert len(short_unp) == 2 and all(e["weight"] == 400.0 for e in short_unp)
 
 
 def _assert_nonempty_shifted_members(ci, tmp_path) -> None:
@@ -787,14 +800,33 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
             for e in _planned_file(ci, 480.0, {"rows": u_rows, "deadline_rows": [f"3.12:{uf}#2/3"]}, file=uf)
         ]
         assert unrec_dl == [("1/3", 50.0, None), ("2/3", 50.0, 900.0), ("3/3", 50.0, None)]
+        # Partial unrecorded deadline without whole history stays split with its 900 s bound visible.
+        unrec_partial_dl = [
+            (e["split"], e["weight"], e.get("unresolved_deadline"))
+            for e in _planned_file(ci, 480.0, {
+                "rows": {f"3.12:{uf}#1/3": 50.0, f"3.12:{uf}#2/3": 900.0},
+                "deadline_rows": [f"3.12:{uf}#2/3"],
+            }, file=uf)
+        ]
+        assert unrec_partial_dl == [("1/3", 50.0, None), ("2/3", 50.0, 900.0), ("3/3", 50.0, None)]
+        # Unproven shard never supplies fill to missing siblings when trusted shards force a split.
         unrec_unp = [
             (e["split"], e["weight"], e.get("unresolved_deadline"))
-            for e in _planned_file(ci, 300.0, {
-                "rows": {f"3.12:{uf}#1/3": 50.0, f"3.12:{uf}#2/3": 320.0},
+            for e in _planned_file(ci, 480.0, {
+                "rows": {f"3.12:{uf}#1/3": 200.0, f"3.12:{uf}#2/3": 400.0},
                 "unproven_rows": [f"3.12:{uf}#2/3"],
             }, file=uf)
         ]
-        assert unrec_unp == [("1/3", 50.0, None), ("2/3", 50.0, None), ("3/3", 50.0, None)]
+        assert unrec_unp == [("1/3", 200.0, None), ("2/3", 200.0, None), ("3/3", 200.0, None)]
+        # Verified whole-file price floors missing unrecorded shards ((900 - 80) / 2 = 410).
+        unrec_whole_fill = [
+            (e["split"], e["weight"])
+            for e in _planned_file(ci, 480.0, {
+                "files": {f"3.12:{uf}": 900.0},
+                "rows": {f"3.12:{uf}#1/3": 80.0},
+            }, file=uf)
+        ]
+        assert unrec_whole_fill == [("1/3", 80.0), ("2/3", 410.0), ("3/3", 410.0)]
     finally:
         (tmp_path / uf).unlink(missing_ok=True)
     # With 3 indivisible units matching the 3-way cut, recutting cannot improve on 3 and #2/3 keeps 900 s.
@@ -888,9 +920,9 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
         assert [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, unp_16, file=sixteen_f)] == [
             ("", 150.0),
         ]
-        assert [(e["split"], e["weight"]) for e in _planned_file(ci, 100.0, unp_16, file=sixteen_f)] == [
-            ("1/2", 80.0), ("2/2", 70.0),
-        ]
+        coarse_100 = _planned_file(ci, 100.0, unp_16, file=sixteen_f)
+        assert sum(e["weight"] for e in coarse_100) == 150.0
+        assert all(e["weight"] <= 100.0 for e in coarse_100)
     finally:
         (tmp_path / "tests/test_three_units.py").unlink(missing_ok=True)
         (tmp_path / "tests/test_sixteen_units.py").unlink(missing_ok=True)

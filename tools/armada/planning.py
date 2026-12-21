@@ -909,12 +909,13 @@ class ResolvedCut(NamedTuple):
 
 
 class PlannedFile(NamedTuple):
-    """Single resolved planning record: whole-file projection, optional resolved cut, and typed
-    whole-file observation (`ShardSample`)."""
+    """Single resolved planning record: whole-file projection, optional resolved cut, typed whole-file
+    observation (`ShardSample`), and heaviest untrusted/over-budget risk bound."""
 
     seconds: float | None
     cut: ResolvedCut | None
     whole: Any = None
+    risk: float | None = None
 
 
 def _with_basis(
@@ -962,15 +963,27 @@ def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
         if cold_floor is not None:
             return max(whole, cold_floor + (setup if basis is not None else 0.0))
         return whole
+    if cut <= 1 and whole_sample is not None and not whole_sample.is_proven_complete():
+        return sum(units) if units else seconds
     if cold_floor is not None:
-        whole_trusted = whole_sample is None or whole_sample.is_proven_complete()
-        extra = (
-            ci.cuts.cut_setup(units, seconds, 1, measured_tests=basis)
-            if whole_trusted and basis is not None and units
-            else 0.0
-        )
+        extra = ci.cuts.cut_setup(units, seconds, 1, measured_tests=basis) if basis is not None and units else 0.0
         return max(seconds, cold_floor + extra)
     return seconds
+
+
+def _risk_seconds(whole_sample: Any, samples: Mapping[int, Any] | None, budget: float) -> float | None:
+    """Heaviest deadline or over-budget bound across `whole_sample` and `samples` that must enter
+    `file_groups` without inflating additive whole-file weight."""
+    bounds: list[float] = []
+    if whole_sample is not None and (
+        whole_sample.deadline or (whole_sample.unproven and whole_sample.seconds > budget)
+    ):
+        bounds.append(whole_sample.seconds)
+    if samples:
+        for sample in samples.values():
+            if sample.deadline or sample.seconds > budget:
+                bounds.append(sample.seconds)
+    return max(bounds) if bounds else None
 
 
 class PlannedGroup(NamedTuple):
@@ -1082,16 +1095,22 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                 proj_seconds, obs.cut, obs_basis, cold_floor, obs.samples,
                 shard_basis=obs_shard_basis, fallback_setup=trusted_setup,
             )
-        resolved[name] = PlannedFile(whole, cut_rec, whole_sample)
+        resolved[name] = PlannedFile(
+            whole,
+            cut_rec,
+            whole_sample,
+            _risk_seconds(whole_sample, cut_rec.samples if cut_rec is not None else None, budget),
+        )
     return resolved
 
 
 def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
                 ) -> dict[str, list[PlannedGroup]]:
-    """Cut each file of `planned` heavier than `held` seconds using its pre-resolved `ResolvedCut`."""
+    """Cut each file of `planned` heavier than `held` seconds (or carrying a risk bound past `held`)
+    using its pre-resolved `ResolvedCut`."""
     groups: dict[str, list[PlannedGroup]] = {}
     for name, item in planned.items():
-        if item.seconds is not None and item.seconds > held:
+        if item.seconds is not None and max(item.seconds, item.risk or 0.0) > held:
             measured = None if item.cut is None else (item.cut.seconds, item.cut.shards)
             basis = None if item.cut is None else item.cut.basis
             samples = None if item.cut is None else item.cut.samples

@@ -169,15 +169,23 @@ def history(
 
 
 def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float,
-                      samples: Mapping[int, ShardSample] | None) -> list[CutGroup]:
+                      samples: Mapping[int, ShardSample] | None, *,
+                      trusted_total: float | None = None) -> list[CutGroup]:
     """Cut weights when no standing per-node durations exist, using the same `is_trusted_complete`
-    classification so unproven/deadline shards never supply sibling fill and untrusted over-cap or
-    deadline shards carry separate `unresolved_deadline` provenance."""
+    classification so unproven/deadline shards never supply sibling fill, independently verified
+    `trusted_total` floors missing work, and untrusted over-cap/deadline shards carry separate
+    `unresolved_deadline` provenance."""
     if cut > 1 and samples:
         known = {idx: sample for idx, sample in samples.items() if 1 <= idx <= cut}
         if known:
             trusted = [s.seconds for s in known.values() if s.is_trusted_complete(keep_limit)]
-            fill = statistics.median(trusted) if trusted else target
+            missing = cut - len(trusted)
+            if trusted_total is not None and missing > 0 and trusted_total > sum(trusted):
+                fill = (trusted_total - sum(trusted)) / missing
+            elif trusted:
+                fill = statistics.median(trusted)
+            else:
+                fill = target
             groups: list[CutGroup] = []
             for idx in range(1, cut + 1):
                 sample = known.get(idx)
@@ -288,13 +296,14 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
                measured_tests: float | None = None,
                samples: Mapping[int, ShardSample] | None = None,
                unit_nodes: list[frozenset[str]] | None = None,
-               fallback_setup: float | None = None) -> list[CutGroup]:
+               fallback_setup: float | None = None,
+               trusted_total: float | None = None) -> list[CutGroup]:
     """The planned groups (`CutGroup`: additive weight plus optional non-additive `unresolved_deadline`
     provenance) for a file that took `seconds` as `cut` groups."""
     keep_limit = _keep_limit(session, target)
     test_total = sum(tests)
     if test_total <= 0:
-        return _split_unrecorded(seconds, target, cut, keep_limit, samples)
+        return _split_unrecorded(seconds, target, cut, keep_limit, samples, trusted_total=trusted_total)
     basis = test_total if measured_tests is None else measured_tests
     raw_prior = session.groups(tests, cut) if cut > 1 else []
     setup = baseline_setup(
@@ -473,11 +482,17 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
         and (whole_sample.deadline or (whole_sample.unproven and whole_sample.seconds > keep_limit))
         else None
     )
+    trusted_whole = (
+        whole_sample.seconds
+        if whole_sample is not None and whole_sample.is_proven_complete()
+        else None
+    )
     if measured is not None and measured[1] > 1:
         groups = split_plan(
             session, tests, measured[0], target, measured[1],
             measured_tests=measured_tests, samples=samples,
             unit_nodes=unit_nodes, fallback_setup=fallback_setup,
+            trusted_total=trusted_whole,
         )
         return _with_orphan(groups, whole_risk)
     seconds = seconds if measured is None else measured[0]
