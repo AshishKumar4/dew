@@ -249,16 +249,6 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             raise ValueError(f"divergence is full or selected, not {divergence!r}")
         if ce_gate not in ("none", "entropy_top20", "entropy_full", "probability"):
             raise ValueError(f"ce_gate is none, entropy_top20, entropy_full or probability, not {ce_gate!r}")
-        if ce_gate != "none":
-            from dew.objectives.lm.objective import LMObjective
-
-            candidate: object = student
-            if isinstance(candidate, LMObjective) and (
-                candidate.pass_weights is not None or candidate.exit_entropy is not None
-            ):
-                raise ValueError(
-                    "ce_gate cannot be combined with student pass_weights or exit_entropy"
-                )
         if divergence == "selected" and ce_gate in ("entropy_top20", "entropy_full"):
             raise ValueError(f"ce_gate={ce_gate!r} requires full vocabulary logits (divergence='full')")
         if divergence == "selected" and (callable(temperature) or temperature != 1):
@@ -591,9 +581,14 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         student_step, teacher_step = self._student_step(step), replace(step, ema=None, training=False)
         student_layers = tuple(student_layer for _, student_layer in self.features)
         if tables is None:
-            statistics, aux, student = self.student.predict(
-                student_variables, batch, student_step, train=step.training, layers=student_layers,
-                logits=whole)
+            if self.ce_gate == "none":
+                statistics, aux, student = self.student.predict(
+                    student_variables, batch, student_step, train=step.training, layers=student_layers,
+                    logits=whole)
+            else:
+                statistics, aux, student = self.student.predict(
+                    student_variables, batch, student_step, train=step.training, layers=student_layers,
+                    logits=whole, ce_gate=self.ce_gate)
             with _teacher_numerics(in_recipe=self._teacher_in_recipe):
                 _, _, teacher = self.teacher.predict(params[TEACHER], taught, teacher_step, train=False,
                                                      layers=layers, logits=whole)
@@ -624,9 +619,14 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             return head_distillation(hidden, tables[0], targets, weights, final, tables[1], kept, temperature,
                                      tile=tile, predict=predict, gate=self.ce_gate)
 
-        statistics, aux, student = self.student.predict(
-            student_variables, batch, student_step, train=step.training, layers=student_layers, logits=False,
-            terms=terms)
+        if self.ce_gate == "none":
+            statistics, aux, student = self.student.predict(
+                student_variables, batch, student_step, train=step.training, layers=student_layers,
+                logits=False, terms=terms)
+        else:
+            statistics, aux, student = self.student.predict(
+                student_variables, batch, student_step, train=step.training, layers=student_layers,
+                logits=False, terms=terms, ce_gate=self.ce_gate)
         assert student.distilled is not None
         teacher = Prediction(None, student.distilled.reference_losses, student.weights, states, final=final)
         return statistics, aux, student, teacher
@@ -639,49 +639,6 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         if self.feature_loss == "cosine":
             return optax.cosine_distance(student, teacher, epsilon=1e-6)
         return jnp.mean(jnp.square(student - teacher), axis=-1)
-
-    def _gated_student_terms(
-        self, student: Prediction, statistics: Ratio, aux: Aux[Effects], batch: Batch,
-        weights: jax.Array, counted: jax.Array, dtype: jnp.dtype,
-    ) -> tuple[jax.Array, jax.Array, tuple[Ratio, ...], dict[str, jax.Array | Pooled]]:
-        """Apply detached `ce_gate` to student CE while keeping non-CE terms (`z_loss`, MTP) on their
-        original ungated mass."""
-        if self.ce_gate == "none":
-            return statistics.total, statistics.mass, (), {}
-        if student.distilled is not None and student.distilled.gate is not None:
-            gate = student.distilled.gate.astype(dtype)
-        elif self.ce_gate == "probability":
-            gate = categorical.token_gate(student.losses[..., None], student.losses, self.ce_gate)
-        else:
-            assert student.logits is not None
-            gate = categorical.token_gate(student.logits, student.losses, self.ce_gate)
-        gated_weights = weights * gate
-        student_lm = self._student_lm()
-        student_mass = statistics.mass
-        retained_non_ce: tuple[Ratio, ...] = ()
-        if student_lm is not None and student_lm.token_weights is not None:
-            orig_held, _, _, normalized_tw = student_lm._targets_weighed(weights, batch, dtype)
-            orig_ce_total = self.row_mean(orig_held(student.losses), batch, weights=weights).total
-            gated_held, _, gated_mass_of, _ = student_lm._targets_weighed(gated_weights, batch, dtype)
-            gated_ce = self.row_mean(gated_held(student.losses), batch, weights=gated_weights).total
-            non_ce_total = statistics.total - orig_ce_total
-            if normalized_tw:
-                _, student_mass = gated_mass_of(lambda weigh: weigh(student.losses))
-                student_total = gated_ce
-                retained_non_ce = (Ratio(non_ce_total, statistics.mass),)
-            else:
-                student_total = gated_ce + non_ce_total
-        else:
-            raw_ce = aux.pooled.get("ce")
-            orig_ce_total = (raw_ce.total if isinstance(raw_ce, Ratio)
-                             else self.row_mean(student.losses, batch, weights=weights).total)
-            gated_ce = self.row_mean(student.losses, batch, weights=gated_weights).total
-            student_total = gated_ce + (statistics.total - orig_ce_total)
-        gate_metrics: dict[str, jax.Array | Pooled] = {
-            "distill/gate_mean": Ratio(self.row_mean(gate, batch, weights=weights).total, counted),
-            "distill/gated_ce": Ratio(gated_ce, student_mass),
-        }
-        return student_total, student_mass, retained_non_ce, gate_metrics
 
     def loss(self, variables: Variables, batch: Batch, step: Step
              ) -> tuple[Ratio | RoutedStatistics, Aux[Effects]]:
@@ -731,12 +688,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                                  weights=scored).total
             estimate = self.row_mean(jax.lax.stop_gradient(ratio), batch, weights=scored).total
         anchored = alpha * temperature ** 2 * soft
-        student_total, student_mass, retained_non_ce, gate_metrics = self._gated_student_terms(
-            student, statistics, aux, batch, weights, counted, dtype)
         # The student's own metrics with their statistics, and each term the ratio its mean is over the
         # student's targets, which a split step pools.
         reported: dict[str, jax.Array | Pooled] = {
-            **aux.metrics, **aux.pooled, **gate_metrics, "distill/alpha": alpha,
+            **aux.metrics, **aux.pooled, "distill/alpha": alpha,
             "distill/temperature": temperature,
             "distill/kl": Ratio(estimate, counted),
             "distill/soft_loss": Ratio(temperature ** 2 * soft, counted),
@@ -757,19 +712,17 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             anchored = anchored + beta * feature
             reported.update({"distill/beta": beta, "distill/feature": Ratio(feature, counted)})
         student_scale = 1 if self.additive else (1 - alpha)
-        scaled_non_ce = tuple(replace(term, total=student_scale * term.total) for term in retained_non_ce)
         if isinstance(routed, RoutedStatistics):
             # The teacher's terms a term of their own over the student's targets' count, beside its loss of
             # its own mass, whatever that is (its targets' probability weights: `ProbabilityWeights`).
-            own = replace(statistics, total=student_scale * student_total, mass=student_mass)
-            mixed = replace(routed, prediction=own,
-                            auxiliary=(*routed.auxiliary, *scaled_non_ce, Ratio(anchored, counted)))
-        elif scaled_non_ce:
-            own = replace(routed, total=student_scale * student_total, mass=student_mass)
-            mixed = RoutedStatistics(own, auxiliary=(*scaled_non_ce, Ratio(anchored, counted)))
+            own = replace(statistics, total=student_scale * statistics.total)
+            scaled_extra = tuple(replace(term, total=student_scale * term.total)
+                                 for term in routed.prediction_terms)
+            mixed = replace(routed, prediction=own, prediction_terms=scaled_extra,
+                            auxiliary=(*routed.auxiliary, Ratio(anchored, counted)))
         else:
             # One mass, the student's targets' count, for its own loss and the teacher's terms.
-            mixed = replace(routed, total=student_scale * student_total + anchored, mass=student_mass)
+            mixed = replace(routed, total=student_scale * statistics.total + anchored)
         return mixed, replace(aux, metrics=reported)
 
     def reduce_loss(self, stats: Ratio | RoutedStatistics) -> tuple[jax.Array, jax.Array]:

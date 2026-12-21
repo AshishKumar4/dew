@@ -696,6 +696,90 @@ def _bounded_head_fwd(chunks, tile, precision, predict, temperature, picked, gro
     return outputs, (normalizer if gather is None else (normalizer, active))
 
 
+def _accumulate_vocab_tile_bwd(
+    v_first, gradients, *, stored: jax.Array, stored_dtype, table_live: bool,
+    flat: jax.Array, labels: jax.Array, peaks: jax.Array, masses: jax.Array, rests: jax.Array,
+    d_loss: jax.Array, d_partition: jax.Array, columns_tile: _Columns, columns_template: _Columns,
+    softcap, precision: jax.lax.PrecisionLike, temperature: float, excluded, work, operands,
+    count: int, token_tile: int, first_col: int | jax.Array = 0, picked: bool = False,
+    fused: bool = False, weights: jax.Array | None = None,
+    map_labels: Callable[[jax.Array], jax.Array] | None = None,
+    extra_cotangent: Callable[
+        [int | jax.Array, int, jax.Array, jax.Array, jax.Array], jax.Array] | None = None,
+    scatter_table: Callable[[jax.Array], jax.Array] | None = None,
+    scatter_columns: Callable[[_Columns], _Columns] | None = None,
+    write_table: Callable[[jax.Array, jax.Array, int | jax.Array], jax.Array] | None = None,
+    write_columns: Callable[[_Columns, _Columns, int | jax.Array], _Columns] | None = None,
+):
+    """Shared vocabulary-tile backward accumulator for `_bounded_head_bwd` and `_distill_bwd`."""
+    d_states, d_table, d_cap, d_columns = gradients
+    tile_vocab, features = stored.shape
+    matrix = rounded_operand(stored.astype(work), operands)
+    # Cast once per vocabulary tile rather than once per token tile.
+    product_matrix = stored.astype(jnp.bfloat16) if precision is BF16 else matrix
+
+    def tokens(start, carry, size):
+        def active(inner):
+            d_st, d_mat, d_c, d_tile = inner
+            token_peak = jax.lax.dynamic_slice_in_dim(peaks, start, size)
+            token_mass = jax.lax.dynamic_slice_in_dim(masses, start, size)
+            token_rest = jax.lax.dynamic_slice_in_dim(rests, start, size)
+            token_loss = jax.lax.dynamic_slice_in_dim(d_loss, start, size)
+            token_partition = jax.lax.dynamic_slice_in_dim(d_partition, start, size)
+            raw_labels = jax.lax.dynamic_slice_in_dim(labels, start, size)
+            tile_labels = raw_labels if map_labels is None else map_labels(raw_labels)
+            h_slice = jax.lax.dynamic_slice_in_dim(flat, start, size)
+            if fused:
+                from dew.nn.kernels.templates.gemm import linear_ce
+
+                states_tile, matrix_tile = linear_ce.head_tile_gradients(
+                    h_slice.astype(operands), product_matrix, tile_labels - first_col,
+                    token_peak, token_mass, token_rest, token_loss, token_partition)
+                cap_tile, terms_tile = None, _Columns(None, None)
+            else:
+                states = rounded_operand(h_slice.astype(work), operands)
+                logits, pullback = _capped(_tile_logits(states, matrix, precision), softcap, columns_tile,
+                                           temperature)
+                cotangent = _softmax_cotangent(logits, first_col, excluded, token_peak, token_mass,
+                                               token_rest, tile_labels, token_loss, token_partition, picked)
+                if extra_cotangent is not None:
+                    cotangent = cotangent + extra_cotangent(start, size, logits, token_peak, token_mass)
+                states_tile, matrix_tile, cap_tile, terms_tile = _head_backward(
+                    pullback, cotangent, product_matrix, h_slice.astype(operands), precision, work)
+            d_tile = jax.tree.map(added_to, d_tile, terms_tile)
+            prior = tuple(jax.lax.dynamic_slice_in_dim(form, start, size) for form in d_st)
+            d_st = tuple(jax.lax.dynamic_update_slice_in_dim(form, added, start, axis=0)
+                         for form, added in zip(d_st, added_to(prior, states_tile), strict=True))
+            if d_c is not None and cap_tile is not None:
+                d_c = added_to(d_c, cap_tile)
+            return d_st, (None if d_mat is None else added_to(d_mat, matrix_tile)), d_c, d_tile
+
+        if weights is None:
+            return active(carry)
+        weighed = jnp.any(jax.lax.dynamic_slice_in_dim(weights, start, size, axis=0) != 0)
+        return jax.lax.cond(weighed, active, lambda inner: inner, carry)
+
+    d_states, d_matrix, d_cap, d_tile = _over_tiles(
+        (d_states,
+         tuple(_token_sum((tile_vocab, features), work, count, token_tile)) if table_live else None,
+         d_cap, jax.tree.map(lambda terms: _token_sum((tile_vocab,), work, count, token_tile),
+                             columns_template)),
+        count, token_tile, tokens)
+    if d_table is not None and d_matrix is not None:
+        table_part = running_total(d_matrix).astype(stored_dtype)
+        if scatter_table is not None:
+            table_part = scatter_table(table_part)
+        d_table = (jax.lax.dynamic_update_slice_in_dim(d_table, table_part, v_first, axis=0)
+                   if write_table is None else write_table(d_table, table_part, v_first))
+    col_part = jax.tree.map(running_total, d_tile)
+    if scatter_columns is not None:
+        col_part = scatter_columns(col_part)
+    d_columns = (jax.tree.map(
+        lambda whole, part: jax.lax.dynamic_update_slice_in_dim(whole, part, v_first, 0),
+        d_columns, col_part) if write_columns is None else write_columns(d_columns, col_part, v_first))
+    return d_states, d_table, d_cap, d_columns
+
+
 def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, group,
                       gather: _NarrowGather | None, saved, operands, cotangents, live):
     """Pull the cotangents back through logits recomputed one tile at a time.
@@ -733,67 +817,14 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
                              temperature, picked, group)
 
     def vocabulary(first, gradients, width):
-        d_states, d_table, d_cap, d_columns = gradients
-        stored = jax.lax.dynamic_slice_in_dim(active, first, width, axis=0)
-        matrix = rounded_operand(stored.astype(work), operands)
-        # The state gradient's operand, cast to bf16 once per vocabulary tile
-        # rather than once per token tile: the same values, as `matrix` is
-        # exact in bf16 under the bf16 algorithm.
-        product_matrix = stored.astype(jnp.bfloat16) if precision is BF16 else matrix
-        columns_tile = columns.sliced(first, width)
-
-        def tokens(start, carry, size):
-            d_states, d_matrix, d_cap, d_tile = carry
-            token_peak = jax.lax.dynamic_slice_in_dim(peaks, start, size)
-            token_mass = jax.lax.dynamic_slice_in_dim(masses, start, size)
-            token_rest = jax.lax.dynamic_slice_in_dim(rests, start, size)
-            token_loss = jax.lax.dynamic_slice_in_dim(d_loss, start, size)
-            token_partition = jax.lax.dynamic_slice_in_dim(d_partition, start, size)
-            if fused:
-                from dew.nn.kernels.templates.gemm import linear_ce
-
-                # The tile's product with its logits' cotangent formed in its epilogue, then its two backward
-                # products, on the template (`linear_ce.head_tile_gradients`): no fp32 logits held.
-                states_tile, matrix_tile = linear_ce.head_tile_gradients(
-                    jax.lax.dynamic_slice_in_dim(flat, start, size).astype(operands), product_matrix,
-                    jax.lax.dynamic_slice_in_dim(labels, start, size) - first, token_peak, token_mass,
-                    token_rest, token_loss, token_partition)
-                cap_tile, terms_tile = None, _Columns(None, None)
-            else:
-                states = rounded_operand(jax.lax.dynamic_slice_in_dim(
-                    flat, start, size).astype(work), operands)
-                logits, pullback = _capped(_tile_logits(states, matrix, precision), softcap, columns_tile,
-                                           temperature)
-                # The scale and the bias act after the bf16 product rounds. Their
-                # cotangents stay fp32; only the product's two backward operands round.
-                cotangent = _softmax_cotangent(logits, first, excluded, token_peak, token_mass, token_rest,
-                                               jax.lax.dynamic_slice_in_dim(labels, start, size), token_loss,
-                                               token_partition, picked)
-                states_tile, matrix_tile, cap_tile, terms_tile = _head_backward(
-                    pullback, cotangent, product_matrix,
-                    jax.lax.dynamic_slice_in_dim(flat, start, size).astype(operands), precision, work)
-            d_tile = jax.tree.map(added_to, d_tile, terms_tile)
-            # The state and head gradients run over the vocabulary and token tiles as the whole
-            # head's products sum them (`running_sum`), the state gradient's forms each updated apart.
-            prior = tuple(jax.lax.dynamic_slice_in_dim(form, start, size) for form in d_states)
-            d_states = tuple(jax.lax.dynamic_update_slice_in_dim(form, added, start, axis=0)
-                             for form, added in zip(d_states, added_to(prior, states_tile), strict=True))
-            if d_cap is not None and cap_tile is not None:
-                d_cap = added_to(d_cap, cap_tile)
-            return d_states, added_to(d_matrix, matrix_tile), d_cap, d_tile
-
-        d_states, d_matrix, d_cap, d_tile = _over_tiles(
-            (d_states, tuple(_token_sum((width, features), work, count, token_tile)), d_cap,
-             jax.tree.map(lambda terms: _token_sum((width,), work, count, token_tile), columns)),
-            count, token_tile, tokens)
-        # fp32 until every token tile is in, so a bf16 head does not round
-        # once per tile.
-        d_table = jax.lax.dynamic_update_slice_in_dim(
-            d_table, running_total(d_matrix).astype(stored_dtype), first, axis=0)
-        d_columns = jax.tree.map(
-            lambda whole, part: jax.lax.dynamic_update_slice_in_dim(whole, running_total(part), first, 0),
-            d_columns, d_tile)
-        return d_states, d_table, d_cap, d_columns
+        return _accumulate_vocab_tile_bwd(
+            first, gradients, stored=jax.lax.dynamic_slice_in_dim(active, first, width, axis=0),
+            stored_dtype=stored_dtype, table_live=True, flat=flat, labels=labels,
+            peaks=peaks, masses=masses, rests=rests, d_loss=d_loss, d_partition=d_partition,
+            columns_tile=columns.sliced(first, width), columns_template=columns,
+            softcap=softcap, precision=precision, temperature=temperature, excluded=excluded,
+            work=work, operands=operands, count=count, token_tile=token_tile, first_col=first,
+            picked=picked, fused=fused)
 
     d_states, d_table, d_cap, d_columns = _over_tiles(
         # The state gradient over the vocabulary tiles, as few additions as each product sums columns
@@ -1589,7 +1620,8 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     temperature = temperature.astype(at_least_fp32(temperature.dtype))
 
     def scored(hidden, table, read, excluded, cap, columns, reference_table, *,
-               table_axes=((), ()), ref_axes=((), ()), vocab_group=(), vocab_group_size: int = 1):
+               table_axes=((), ()), ref_axes=((), ()), vocab_group=(), vocab_group_size: int = 1,
+               table_group_size: int = 1, ref_group_size: int = 1):
         from ._distill_tiled import _tiled_distillation
 
         targets, weights, kept, temperatures, reference = read
@@ -1599,7 +1631,8 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
             columns, reference_table[0], reference_table[1], tile=tile, products=products,
             ref_cap=reference_head.softcap, predict=predict, gate=gate, unit_temp=unit_temp,
             table_axes=table_axes, ref_axes=ref_axes, vocab_group=vocab_group,
-            vocab_group_size=vocab_group_size)
+            vocab_group_size=vocab_group_size, table_group_size=table_group_size,
+            ref_group_size=ref_group_size)
         losses, top, log_z, *rest = mapped
         return (losses, top if predict else None, log_z, *rest)
 
@@ -1719,9 +1752,11 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
                             (reference_table, reference_columns),
                             table_axes=((), widths), ref_axes=((), other[1]),
                             vocab_group=group, vocab_group_size=size)
-            return head(hidden, table, targets, excluded, cap, _gather_columns(columns, group),
-                        (reference_table, _gather_columns(reference_columns, other[0])),
-                        table_axes=(group, widths), ref_axes=other)
+            ref_size = math.prod(mesh.shape[axis] for axis in other[0])
+            return head(hidden, table, targets, excluded, cap, columns,
+                        (reference_table, reference_columns),
+                        table_axes=(group, widths), ref_axes=other,
+                        table_group_size=size, ref_group_size=ref_size)
         if split:
             return _vocabulary_split(hidden, whole(table, None, ((), widths), narrow)[0], targets, excluded,
                                      cap, columns, group, head, column_logits)

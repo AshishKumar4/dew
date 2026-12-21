@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     from dew.interop.releases import ReleasePlan
     from dew.nn.autoencoders import AutoEncoder
     from dew.nn.backbones.decoder_stack import DecoderBank
+    from dew.nn.categorical import TokenGate
     from dew.nn.protocols import LoopGathering
     from dew.objectives.lm.chunked import Distilled, HeadRead
     from dew.sampling.guidance import Guidance
@@ -1940,20 +1941,12 @@ class Objective(ABC, Generic[Loss, Effects]):
         raise TypeError("deferred effects require Objective.apply_effects")
 
     def predict(self, params: Variables, batch: Batch, step: Step, *, train: bool,
-                layers: Sequence[int] = (), logits: bool = True, terms: HeadRead | None = None
-                ) -> tuple[Loss, Aux[Effects], Prediction]:
-        """Return the loss over `batch` as `loss` computes it, together with the prediction behind it.
-
-        The result holds the statistics, the `Aux` reports and a `Prediction`
-        with the token logits (none unless `logits`), the weight of every position and the hidden
-        states of `layers`. The statistics are the loss's own: a `Ratio` over the positions the weights
-        count, which a distillation mixes its terms into over the same mass (`prediction_of`), or that
-        `Ratio` beside terms of their own mass (a mixture's router terms, `RoutedStatistics`), which a
-        distillation keeps as they are and its `reduce_loss` adds as the loss's does. `train` turns
-        dropout on, as `loss` has it; a frozen teacher scores with it off. `terms` scores its head in its
-        own: a distillation's pass over both heads (`chunked.HeadRead`), whose reading `Prediction.distilled`
-        holds. Objectives that score no token logits raise `TypeError`.
-        """
+                layers: Sequence[int] = (), logits: bool = True, terms: HeadRead | None = None,
+                ce_gate: TokenGate = "none") -> tuple[Loss, Aux[Effects], Prediction]:
+        """Return `(statistics, aux, Prediction)` for `batch`, matching `loss` (with `train` toggling
+        dropout). `logits` requests whole `[B, S, vocab]` scores; `terms` delegates head scoring
+        (`chunked.HeadRead`); `ce_gate` applies a detached `TokenGate` to cross entropy before combining
+        per-pass or auxiliary terms. Raises `TypeError` when the objective scores no token logits."""
         raise TypeError(f"{type(self).__name__} scores no token logits")
 
     def final_states(self, params: Variables, batch: Batch, step: Step, *, layers: Sequence[int] = ()
