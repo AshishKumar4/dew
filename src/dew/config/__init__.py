@@ -1768,7 +1768,11 @@ class RunConfig:
                             is_latest=True,
                             attestation_ns=read.selected.attestation_ns,
                         ),)
-                    preserve_legacy_ramp(checkpoints.directory, extra=admitted_extra)
+                    from dew.data.ramp import recorded_ramp_record
+
+                    preserve_legacy_ramp(
+                        checkpoints.directory, extra=admitted_extra,
+                        incoming_ramped=recorded_ramp_record(self.to_dict()) is not None)
                     with preserved_run_directory(checkpoints.directory):
                         self.save(checkpoints.directory)
                     tracker.artifact(RunRecord(name, tracker_json(self.to_dict()),
