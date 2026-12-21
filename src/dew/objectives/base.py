@@ -63,9 +63,9 @@ from dew.batch import (
     unboxed,
 )
 from dew.distributed.placement import Layout, RefinesLayout
-from dew.nn.backbones.layer_names import materialized, read_shapes, stored_layers
 from dew.nn.dense import NVFP4_AMAX, QUANTIZATION
 from dew.nn.derivatives import contracted, surrogate
+from dew.nn.backbones.layer_names import materialized, read_shapes, stored_layers
 from dew.nn.inspection import INSPECTED, QK, Watched, watching
 from dew.nn.kernels.options import Option, compiler_options, merged, owned_program
 from dew.nn.numerics import Numerics
