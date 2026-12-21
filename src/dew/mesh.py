@@ -323,7 +323,7 @@ def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None
 
         with jax.sharding.use_abstract_mesh(placed.mesh.abstract_mesh):
             return jax.shard_map(
-                slice_local, mesh=placed.mesh, in_specs=red_spec, out_specs=red_spec,
+                slice_local, mesh=placed.mesh, in_specs=(red_spec,), out_specs=red_spec,
                 axis_names=red_axes, check_vma=False,
             )(values)
     sliced = whole_along(values, 1)[:, lo:hi]
