@@ -823,7 +823,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                  else [name for name in every if name in ci.NEWEST_FILES])
         timings = ci.borrowed(timings, python)
         held = min(target, budget)
-        row_obs = ci.packing.row_observations(timings, python)
+        row_obs = ci.packing.row_observations(timings, python, files)
         file_samples = ci.packing.whole_file_samples(files, timings, python)
         planned_files = file_weights(files, timings, python, recorded, target=held,
                                      file_samples=file_samples, observations=row_obs)
@@ -888,8 +888,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                         for entry in ci.prepares.entries(ci, python, timings, target, cache,
                                                          stamped, preparing.result())]
         if python == ci.PYTHONS[0] and not census and on_emulated:
-            entries += emulated_entries(python, on_emulated, timings, stamped,
-                                        target=held, observations=row_obs)
+            entries += emulated_entries(python, on_emulated, timings, stamped, target=held)
     # What the newest Python runs no test of, it imports (`COLLECT`): on a pushed run, every file but its own.
     rest = [] if census or selected is not None else [name for name in every if name not in ci.NEWEST_FILES]
     collecting = ci.collect_entries(rest, timings, target)
@@ -1281,8 +1280,8 @@ def _emulated_row_price(
     file_sample: Any,
     hist: Any,
     limit: float,
-) -> tuple[float, float | None]:
-    """Resolve one emulated-GPU component `(file_name, group)` into `(additive_seconds, unresolved_deadline)`
+) -> tuple[float | None, float | None]:
+    """Resolve one emulated-GPU component `(file_name, group)` into `(proven_seconds, risk_seconds)`
     using shared `packing.row_observations` and `ShardSample` completion/risk rules."""
     risk: float | None = None
 
@@ -1302,10 +1301,10 @@ def _emulated_row_price(
             if sample.is_proven_complete():
                 return sample.seconds, risk
             note(sample)
-        return EMULATED_SECONDS, risk
+        return None, risk
 
-    # Base whole-file component: record risk from every unproven/deadline sample across `files`, `rows`,
-    # active deadlines, and split cuts, then resolve additive work from the first proven completed source.
+    # Base whole-file component: record risk from every unproven/deadline sample across emulated `files`,
+    # `rows`, active deadlines, and split cuts, then resolve proven completed work without mixing modes.
     note(file_sample)
     if hist is not None:
         note(hist.whole)
@@ -1324,24 +1323,26 @@ def _emulated_row_price(
             shards = hist.complete[count]
             if all(s.is_proven_complete() for s in shards.values()):
                 return sum(s.seconds for s in shards.values()), risk
-    return EMULATED_SECONDS, risk
+    return None, risk
 
 
 def emulated_entries(python: str, rows: Mapping[str, list[tuple[str, str]]], timings: dict,
-                     stamped: dict, *, target: float | None = None,
-                     observations: Any = None) -> list[dict]:
+                     stamped: dict, *, target: float | None = None) -> list[dict]:
     """Each file of `rows` (`emulated_rows`) a task of its own on emulated GPUs (`EMULATED_GPU`), which its
     CPU tasks do not run (`plan`): CI's GPU lane over the file (`gpu-lane`), its rows recorded and reused on
     the emulated GPU's class and the emulator's inputs (`lane_inputs`), run inside the pinned bundle
     (tools/nvgpu_lean_run.sh), its kernels lifted onto the node's own GPU, on a node with a GPU to give it
     (`gpu`), one such task a GPU. Its rows are the lane's of the file, which no other task of the plan
-    names."""
+    names. Reads exclusively execution-mode-scoped `timings['emulated']` observations and composes serial
+    component wall risk across the task's sequential components."""
     if not rows:
         return []
     files = list(rows)
-    obs = ci.packing.row_observations(timings, python) if observations is None else observations
-    histories = ci.cut_histories(files, timings, python, observations=obs)
-    file_samples = ci.packing.whole_file_samples(files, timings, python)
+    raw_emu = timings.get("emulated")
+    emu_timings = raw_emu if isinstance(raw_emu, Mapping) else {}
+    obs = ci.packing.row_observations(emu_timings, python, files)
+    histories = ci.cut_histories(files, emu_timings, python, observations=obs)
+    file_samples = ci.packing.whole_file_samples(files, emu_timings, python)
     limit = ci.cuts.keep_limit(ci.session, wall_budget() if target is None else target)
     command = ["env", f"NVGPU_LEAN_GPU={EMULATED_GPU}", "bash", "tools/nvgpu_lean_run.sh",
                "python3", "tools/armada/ci.py", "gpu-lane", "--tests={tests}", "--out={out}",
@@ -1351,15 +1352,20 @@ def emulated_entries(python: str, rows: Mapping[str, list[tuple[str, str]]], tim
         component_rows = [ci.row(python, *row) for row in rows[name]]
         file_sample = file_samples.get(name)
         hist = histories.get(name)
-        weight = 0.0
-        unresolved: float | None = None
-        for row_file, row_group in rows[name]:
-            row_w, row_dl = _emulated_row_price(
-                python, row_file, row_group, obs, file_sample, hist, limit,
+        parts = [
+            _emulated_row_price(python, row_file, row_group, obs, file_sample, hist, limit)
+            for row_file, row_group in rows[name]
+        ]
+        weight = sum(EMULATED_SECONDS if proven is None else proven for proven, _ in parts)
+        unresolved = (
+            sum(
+                max(proven or 0.0, dl) if dl is not None
+                else (EMULATED_SECONDS if proven is None else proven)
+                for proven, dl in parts
             )
-            weight += row_w
-            if row_dl is not None:
-                unresolved = row_dl if unresolved is None else max(unresolved, row_dl)
+            if any(dl is not None for _, dl in parts)
+            else None
+        )
         entries.append({"name": f"{python}-emulated-{index}", "python": python, "tests": name, "split": "",
                         "rows": component_rows, "weight": weight or EMULATED_SECONDS,
                         **({"unresolved_deadline": unresolved} if unresolved is not None else {}),

@@ -166,6 +166,30 @@ class DeadlineObservation(NamedTuple):
     heaviest: float
 
 
+def multi_shard(group: str) -> tuple[int, int] | None:
+    """Return `(index, total)` when `group` is a multi-shard cut (`G/N`, `N >= 2`), else None."""
+    if (found := CUT.fullmatch(group)) and (total := int(found[2])) > 1:
+        return int(found[1]), total
+    return None
+
+
+def history_from_samples(
+    samples: Mapping[str, ShardSample],
+    active_deadlines: Sequence[ShardSample] = (),
+) -> CutHistory:
+    """Index pre-decoded per-group `ShardSample` records into one `CutHistory` (ignoring collection,
+    site-judge, and process-variant groups)."""
+    whole = samples.get("")
+    counts: dict[int, dict[int, ShardSample]] = {}
+    for group, sample in samples.items():
+        if parsed := multi_shard(group):
+            idx, total = parsed
+            counts.setdefault(total, {})[idx] = sample
+    complete = {count: held for count, held in counts.items() if len(held) == count}
+    partial = {count: held for count, held in counts.items() if len(held) < count}
+    return CutHistory(whole, complete, partial, tuple(active_deadlines))
+
+
 def history(
     groups: Mapping[str, float],
     members: Mapping[str, Collection[str]] | None = None,
@@ -175,27 +199,16 @@ def history(
 ) -> CutHistory:
     """Parse `groups`, optional per-group `members`, `deadlines`, `unproven`, and `active_deadlines`
     once into `CutHistory` (ignoring collection, site-judge, and variant rows)."""
-    whole_sec = groups.get("")
     deadline_set = set(deadlines)
     unproven_set = set(unproven)
-    whole = (
-        ShardSample(whole_sec, None, None, "" in deadline_set, "" in unproven_set)
-        if whole_sec is not None
-        else None
-    )
-    counts: dict[int, dict[int, ShardSample]] = {}
+    decoded: dict[str, ShardSample] = {}
     for group, seconds in groups.items():
-        if found := CUT.fullmatch(group):
-            total = int(found[2])
-            if total > 1:
-                raw_members = members.get(group) if members else None
-                kept_members = frozenset(str(m) for m in raw_members) if raw_members else None
-                counts.setdefault(total, {})[int(found[1])] = ShardSample(
-                    seconds, None, kept_members, group in deadline_set, group in unproven_set,
-                )
-    complete = {count: held for count, held in counts.items() if len(held) == count}
-    partial = {count: held for count, held in counts.items() if len(held) < count}
-    return CutHistory(whole, complete, partial, tuple(active_deadlines))
+        raw_members = members.get(group) if members and multi_shard(group) else None
+        kept_members = frozenset(str(m) for m in raw_members) if raw_members else None
+        decoded[group] = ShardSample(
+            seconds, None, kept_members, group in deadline_set, group in unproven_set,
+        )
+    return history_from_samples(decoded, active_deadlines)
 
 
 def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float,

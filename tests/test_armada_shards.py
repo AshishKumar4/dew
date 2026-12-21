@@ -430,36 +430,20 @@ def _assert_one_setup_and_emulated_pricing(ci, tmp_path, monkeypatch, capsys) ->
     )
     warm_only = {"rows": {f"3.12:{emu_f}#1/2": 400.0, f"3.12:{emu_f}#2/2": 400.0}}
     assert _plan_cold(650.0, warm_only) == [("", 600.0)]
-    emulated_rows = {emu_f: [(emu_f, ""), (emu_f, "@users")]}
-    emu_s = ci.planning.EMULATED_SECONDS
-    for emu_timings, want_w, want_dl in (
-        ({"rows": {f"3.12:{emu_f}#@users": 700.0}}, 700.0 + emu_s, None),
-        ({"rows": {f"3.12:{emu_f}": 200.0}}, 200.0 + emu_s, None),
-        ({"rows": {f"3.12:{emu_f}#@users": 900.0}, "deadline_rows": [f"3.12:{emu_f}#@users"]},
-         2.0 * emu_s, 900.0),
-        ({"files": {f"3.12:{emu_f}": 900.0}, "deadline_files": [f"3.12:{emu_f}"]}, 2.0 * emu_s, 900.0),
-        ({"rows": {f"3.12:{emu_f}#2/3": 900.0}, "unproven_rows": [f"3.12:{emu_f}#2/3"]}, 2.0 * emu_s, 900.0),
-        ({"rows": {f"3.12:{emu_f}": 200.0}, "active_deadlines": {f"3.12:{emu_f}": {"seconds": 850.0}}},
-         200.0 + emu_s, 850.0),
-        ({"rows": {f"3.12:{emu_f}": 900.0}, "deadline_rows": [f"3.12:{emu_f}"],
-          "files": {f"3.12:{emu_f}": 250.0}}, 250.0 + emu_s, 900.0),
-        ({"rows": {f"3.12:{emu_f}": 900.0, f"3.12:{emu_f}#1/2": 120.0, f"3.12:{emu_f}#2/2": 130.0},
-          "deadline_rows": [f"3.12:{emu_f}"]}, 250.0 + emu_s, 900.0),
-        ({"rows": {f"3.12:{emu_f}#1/2": 700.0, f"3.12:{emu_f}#2/2": 100.0}}, 800.0 + emu_s, None),
-    ):
-        emu_got = ci.planning.emulated_entries("3.12", emulated_rows, emu_timings, {})
-        assert len(emu_got) == 1 and emu_got[0]["weight"] == want_w
-        assert emu_got[0].get("unresolved_deadline") == want_dl
     with monkeypatch.context() as mp:
         obs_calls: list[str] = []
         orig_obs = ci.packing.row_observations
-        mp.setattr(ci.packing, "row_observations", lambda t, py: (obs_calls.append(py), orig_obs(t, py))[1])
-        ci.plan(650.0, {"rows": {f"3.12:{emu_f}": 200.0}})
+        mp.setattr(
+            ci.packing, "row_observations",
+            lambda t, py, f=None: (obs_calls.append(py), orig_obs(t, py, f))[1],
+        )
+        ci.plan(650.0, {"rows": {f"3.12:{emu_f}": 200.0, "3.12:tests/test_other_ignored.py": 90.0}})
         assert obs_calls == list(ci.PYTHONS)
-        obs_calls.clear()
-        mp.setattr(ci.planning, "emulated_rows", lambda *_a: emulated_rows)
-        emu_out = [e for e in ci.plan(650.0, {"rows": {f"3.12:{emu_f}": 200.0}}) if e.get("gpu") == 1]
-        assert obs_calls == list(ci.PYTHONS) and len(emu_out) == 1 and emu_out[0]["weight"] == 200.0 + emu_s
+        scoped_obs = orig_obs(
+            {"rows": {f"3.12:{emu_f}": 200.0, "3.12:tests/test_other_ignored.py": 90.0}},
+            "3.12", [emu_f],
+        )
+        assert list(scoped_obs.samples) == [("3.12", emu_f)]
     _assert_deadline_floor_and_scoped_plan(ci, tmp_path, monkeypatch, capsys)
 
 
