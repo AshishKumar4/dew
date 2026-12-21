@@ -355,6 +355,17 @@ def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> Nati
     return NativeQuote(total, tuple(launch_inputs), tuple(per_kernel))
 
 
+def price_emitted(launches: Sequence[EmittedLaunch], target: TargetLike, family: str | None) -> float:
+    """Price `launches` on `target` through one analytical/residual path, constructing residual feature
+    quotes only when `(target, family)` has an active Layer 2 model (row 18948)."""
+    if family is not None and calibration_active(target, family):
+        return quote_emitted(launches, target).calibrated(target, family)
+    return sum(
+        launch_seconds(emitted.work, emitted.programs, target, warps=emitted.warps, resident=emitted.resident)
+        for emitted in launches
+    )
+
+
 @functools.cache
 def rates(target: TargetLike, *, device: bool) -> Rates:
     """Cached per-second unit rates for `target` (per-SM or whole-device), computed in Rust."""

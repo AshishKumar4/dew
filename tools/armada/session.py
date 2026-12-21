@@ -36,14 +36,17 @@ plan reads here (`DURATIONS`, `SHARDS`)."""
 DURATIONS, SHARDS = invocation.DURATIONS, invocation.SHARDS
 
 
-type Entry = float | list[float | None]
+type Entry = float | list[float | str | None]
 """A durations record's entry (`DURATIONS`)."""
 
 
-def entry(warm: float, cold: float | None, peak: int | None = None) -> Entry:
+def entry(warm: float, cold: float | None, peak: int | None = None, *,
+          peak_scope: str | None = None) -> Entry:
     """A durations record's entry of a test timed `warm` warm and `cold` cold (None: never timed cold), its
-    newest task's resident peak `peak` bytes (None: none measured)."""
+    newest task's resident peak `peak` bytes (None: none measured) with optional `peak_scope='task'`."""
     if peak is not None:
+        if peak_scope == "task":
+            return [round(warm, 3), None if cold is None else round(cold, 3), int(peak), "task"]
         return [round(warm, 3), None if cold is None else round(cold, 3), int(peak)]
     return round(warm, 3) if cold is None else [round(warm, 3), round(cold, 3)]
 
@@ -53,15 +56,22 @@ def warm_cold(held: Entry) -> tuple[float, float | None]:
     if not isinstance(held, list):
         return float(held), None
     warm, cold = held[0], held[1]
-    if warm is None:
+    if not isinstance(warm, int | float):
         raise ValueError(f"a durations entry with no warm time: {held}")
-    return float(warm), None if cold is None else float(cold)
+    return float(warm), float(cold) if isinstance(cold, int | float) else None
 
 
 def peak(held: Entry) -> int | None:
     """An entry's resident peak in bytes, the newest task's that ran its test; None where none was
     measured."""
-    return int(held[2]) if isinstance(held, list) and len(held) > 2 and held[2] is not None else None
+    if isinstance(held, list) and len(held) > 2 and isinstance(held[2], int | float):
+        return int(held[2])
+    return None
+
+
+def peak_scoped(held: Entry) -> bool:
+    """Whether `held` carries a confirmed task-scoped cgroup peak (`peak_scope='task'`)."""
+    return isinstance(held, list) and len(held) > 3 and held[3] == "task"
 
 
 def cost(held: Entry) -> float:

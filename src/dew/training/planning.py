@@ -20,7 +20,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 import jax
 import numpy as np
@@ -37,7 +37,7 @@ from dew.data.dataset import rows_of
 from dew.distributed.placement import Layout, MeshSpec, device_bytes, explicit_axes, parameter_axes
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
-from dew.nn.kernels.options import compiler_options, program_key
+from dew.nn.kernels.options import compiler_options
 from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS, Looped
 from dew.nn.sharding import stored_at
@@ -48,7 +48,14 @@ from dew.telemetry.compiles import Costs, called_name, owning
 from dew.telemetry.instrumentation import compiled_memory, roofline, weight_gathers
 from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
-from dew.training.candidate import Candidate
+from dew.training.candidate import (
+    Candidate,
+    ExecutableKey,
+    ProgramRole,
+    compiled_key,
+    is_simulated_pool,
+    role_memory,
+)
 from dew.training.distributed import batch_divisor
 from dew.training.guided import guided_compile
 from dew.training.live_buffers import STATED_ROWS, Fused
@@ -487,13 +494,17 @@ class Ladder[LossT, EffectsT]:
 
 def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float | None:
     """The seconds an update of `candidate`'s step at `split` microbatches takes a device at most (`roofline`
-    at its rows' `Candidate.share`): its microbatch's program each, its commit apart once (`Candidate.commit`;
-    one in each program priced in each); None where `target` prices neither, or its program is let go."""
+    at its rows' `Candidate.share`): its microbatch's program each, plus `Candidate.prepare` and
+    `Candidate.commit` once per logical step; None where `target` prices none, or its program is let go
+    (row 19026)."""
     program = None if candidate.program is None else roofline(candidate.program, target, candidate.share)
+    prepare = None if candidate.prepare is None else roofline(candidate.prepare(), target, candidate.share)
     commit = None if candidate.commit is None else roofline(candidate.commit(), target, candidate.share)
-    if program is None or (candidate.commit is not None and commit is None):
+    if (program is None
+            or (candidate.prepare is not None and prepare is None)
+            or (candidate.commit is not None and commit is None)):
         return None
-    return split * program + (commit or 0.0)
+    return split * program + (prepare or 0.0) + (commit or 0.0)
 
 
 class Priced(NamedTuple):
@@ -628,11 +639,8 @@ def _changed(rung: Rung, undone: Callable[[Rung], Rung]) -> tuple[tuple[str, JSO
 
 @dataclasses.dataclass(frozen=True)
 class Planned:
-    """A plan `FitSearch` found: the step reading its batch in `split` microbatches, its executable and the
-    options it compiled under, and the rung it compiled at, as a record (`rung`) and as the place on the
-    ladder the objective and its compiler stand at (`at`: its modules, head tile and fusion, XLA's default
-    options or not, narrow copies or not). `profiled` is the runs and the bytes of the profile that guided its
-    executable (`guided`), None where none did."""
+    """A plan `FitSearch` found: `split`, `candidate`, `executable`, `options`, `rung`, `at`, optional
+    AutoPGLE `profiled`, and companion executables (`sampled`, `commit`, `prepare`)."""
     split: int
     candidate: Candidate
     executable: jax.stages.Compiled
@@ -641,30 +649,37 @@ class Planned:
     at: Rung
     profiled: tuple[int, int] | None = None
     sampled: Companion | None = None
-    """The step that also summarizes what the run inspects (`Candidate.sampled`), compiled under the plan's
-    options and admitted with it (`FitSearch.measured`); None in a run that inspects nothing."""
     commit: Companion | None = None
-    """The commit of the window the step's microbatches pool apart (`Candidate.commit`), compiled under the
-    plan's options and admitted with it (`FitSearch.measured`); None where the step commits in its own
-    program."""
+    prepare: Companion | None = None
 
     @property
     def judged(self) -> jax.stages.Compiled:
         """The executable its fit is read by: its sampled step's where it samples, else its own."""
         return self.executable if self.sampled is None else self.sampled.executable
 
+    def inventory(self, *, sampled: bool = True) -> tuple[tuple[ProgramRole, jax.stages.Compiled], ...]:
+        """The plan's compiled executables paired with their lifecycle roles."""
+        companions: tuple[tuple[ProgramRole, Companion | None], ...] = (
+            ("prepare", self.prepare), ("sampled", self.sampled if sampled else None),
+            ("commit", self.commit))
+        return (("step", self.executable), *((r, c.executable) for r, c in companions if c is not None))
+
     def fits(self, mesh: Mesh, held: int, built: int = 0, *, sampled: bool = True,
              placed: bool = True) -> Room:
-        """`step_fits` of every program the plan runs, `held` bytes beside each, `built` of them among its
-        arguments, each checked where those before it fit: its step, its sampled step where `sampled` and it
-        samples, and its commit (rows 15985, 15740), each's headroom read apart (`Room`)."""
-        fit, headroom = step_fits(self.executable, mesh, held, built, placed=placed)
-        if fit and sampled and self.sampled is not None:
-            fit, headroom = step_fits(self.sampled.executable, mesh, held, built, placed=placed)
-        if not fit or self.commit is None:
-            return Room(fit, headroom)
-        committed, commit = step_fits(self.commit.executable, mesh, held, built, placed=placed)
-        return Room(committed, headroom, commit)
+        """`step_fits` over the shared role inventory (`inventory`/`role_memory`, 18939/18942/19021)."""
+        headroom, simulated = None, is_simulated_pool(mesh)
+        for role, executable in self.inventory(sampled=sampled):
+            role_held, role_built = role_memory(
+                role, held, built, self.candidate.prepared_live, state_resident=self.candidate.state_resident,
+                prepared_arg=self.candidate.prepared_arg, simulated=simulated, placed=placed)
+            fit, room = step_fits(executable, mesh, role_held, role_built, placed=placed)
+            if role == "commit":
+                return Room(fit, headroom, room)
+            if not fit:
+                return Room(fit=False, headroom=room)
+            headroom = room if role == "sampled" or headroom is None else (
+                room if room is None else min(headroom, room))
+        return Room(fit=True, headroom=headroom, commit=None)
 
     def record(self) -> dict[str, JSON]:
         record: dict[str, JSON] = {"split": self.split, "rows": rows_of(self.candidate.micro), **self.rung}
@@ -681,43 +696,56 @@ class Planned:
                  count: WindowCount | None, *, sampled: bool = False,
                  outputs: list[tuple] | None = None) -> TrainState:
         """Run a step's microbatches. AutoPGLE records these same calls without the metrics reduction."""
+        from dew.training.transaction import Committed
+
         executable = self.judged if sampled else self.executable
-        if count is not None:
+        prepared_slots: list[Batch | None] | None = None
+        step_admitted = None
+        if self.prepare is not None:
+            prepared_tuple, step_admitted = communicators.called(
+                self.prepare.executable, functools.partial(self.prepare.executable, batch))
+            prepared_slots = list(prepared_tuple)
+            del prepared_tuple
+        out_last = self.executable.output_shardings[5]
+        device_gated = self.commit is not None and (
+            step_admitted is not None or (isinstance(out_last, Committed) and out_last.admitted is not None))
+        if count is not None and not device_gated:
             count.read(moving.accumulation)
-        for part in parts:
+        for index, part in enumerate(parts):
+            pre_micro = None
+            if prepared_slots is not None:
+                pre_micro, prepared_slots[index] = prepared_slots[index], None
+                args = (moving, frozen, batch, pre_micro, part, step_admitted)
+            else:
+                args = (moving, frozen, batch, part)
             moving, loss, metrics, finite, accepted, last = communicators.called(
-                executable, functools.partial(executable, moving, frozen, batch, part))
-            # A sampled step commits internally. Still count its parts so the next regular step starts
-            # at the right offset, including when a resumed window filled partway through this step.
-            if (count is not None and count.filled() and executable is self.executable
-                    and self.commit is not None):
+                executable, functools.partial(executable, *args))
+            del args, pre_micro
+            admitted = None if last is None else last.admitted
+            filled = count is not None and not device_gated and count.filled()
+            if self.commit is not None and executable is self.executable and (device_gated or filled):
                 commit = self.commit.executable
                 moving, loss, finite, committed = communicators.called(
-                    commit, functools.partial(commit, moving, frozen, loss, finite))
+                    commit, functools.partial(commit, moving, frozen, loss, finite, admitted))
                 if outputs is not None:
-                    last = dataclasses.replace(committed, own=last.own, unfinite_layer=last.unfinite_layer)
+                    last = committed if last is None else dataclasses.replace(
+                        committed, own=last.own, unfinite_layer=last.unfinite_layer, admitted=admitted)
             if outputs is not None:
                 outputs.append((loss, metrics, finite, accepted, last))
-        if count is not None:
-            count.returned(moving.accumulation)
+        if count is not None and not device_gated:
+            if executable is self.executable:
+                count.returned(moving.accumulation)
+            else:
+                count.fence = None
         return moving
 
     def guided(self, profile: bytes, runs: int, mesh: Mesh, relower: Callable[[], Candidate]) -> Planned:
-        """This plan with its program compiled again under the options its executable compiled under, guided
-        by `profile` of `runs` runs (`Trials.profiled`) as JAX's jit guides AutoPGLE's (XLA's
-        feedback-directed `fdo_profile`, which JAX shares across a pool's processes under AutoPGLE), and held
-        to the fit check the plan passed: a schedule the profile guides may keep more alive at once, and one
-        that no longer fits is refused. It compiles through the kernel templates' reports
-        (`compiling.compiled`), the plan's step lowered afresh where a kernel spills (`relower`, `Relowered`).
-        An empty profile (a backend XLA profiles none of) leaves the executable as it is."""
+        """Recompile under `profile` (`fdo_profile`), keeping the same fit check and spill relowering."""
         if not profile:
             return dataclasses.replace(self, profiled=(runs, 0))
         from dew.training._candidates import keeping_last
 
         relowered = Relowered(relower)
-        # Whole, never stopped at the limit the plan's compile read before its profile ran (`unlimited`): the
-        # fit check below judges it, its runnable binary alone handed on; each step a spill relowered let go,
-        # the plan holding its last to its admission (`keeping_last`).
         executable = keeping_last(lambda: guided_compile(self.candidate.lowered, unlimited(self.options),
                                                          profile, relowered), lambda _: None)
         candidate = relowered.candidate(self.candidate)
@@ -731,32 +759,12 @@ class Planned:
                                    profiled=(runs, len(profile)))
 
     def released(self) -> Planned:
-        """This plan as the run keeps it once admitted: its executables without the programs they were lowered
-        from. JAX keeps each executable compiled from a lowering while the lowering lives (its in-memory
-        compilation cache), so releasing them lets go every executable but those the run steps; the
-        candidate's commit too, which a priced candidate holds lowered (`FitSearch.cheaper`)."""
+        """Drop lowered programs so JAX releases unchosen cached executables."""
         sampled = None if self.sampled is None else self.sampled._replace(lowered=None)
         commit = None if self.commit is None else self.commit._replace(lowered=None)
-        candidate = dataclasses.replace(self.candidate, program=None, commit=None)
-        return dataclasses.replace(self, candidate=candidate, sampled=sampled, commit=commit)
-
-
-class ExecutableKey(NamedTuple):
-    """An executable's key among those a run's searches hold (`compiled_key`): its program within this process
-    (`program_key`), its options as text and the devices it loads on."""
-
-    program: Hashable
-    options: str
-    devices: tuple
-
-
-def compiled_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
-                 devices: Sequence) -> ExecutableKey:
-    """The key of the executable a plan compiles from `lowered` under `options` for `devices`, which a run's
-    searches hold for each other (`FitSearch.executables`): the program within this process (`program_key`),
-    one for a lowering over a state's shapes before it is placed and over the placed state, the options as
-    text, and the devices it loads on."""
-    return ExecutableKey(program_key(lowered), compiling.option_key(lowered, options), tuple(devices))
+        prepare = None if self.prepare is None else self.prepare._replace(lowered=None)
+        candidate = dataclasses.replace(self.candidate, program=None, commit=None, prepare=None)
+        return dataclasses.replace(self, candidate=candidate, sampled=sampled, commit=commit, prepare=prepare)
 
 
 HeldExecutables = CodeBounded[ExecutableKey, jax.stages.Compiled]
@@ -931,15 +939,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     start fit. Its plan records it (`settled`)."""
     chosen: jax.stages.CompilerOptions | None = None
     fits_at: dict[str, tuple[int, tuple[Candidate, jax.stages.Compiled, jax.stages.CompilerOptions | None],
-                             Companion | None, Companion | None]] = dataclasses.field(default_factory=dict)
-    """Each rung a split fitted at, by its record (`rung`, as `misses` holds a rung: a rung's modules are Flax
-    modules, which need not hash), the last that fitted there (a walk's descent ends at its fewest): the
-    split, its candidate, executable and the options it compiled under, its sampled step and its commit. The
-    plan is the one at the rung `searched` settles on (`found`)."""
+                             Companion | None, Companion | None,
+                             Companion | None]] = dataclasses.field(default_factory=dict)
     sampled: Companion | None = None
-    """The last measured candidate's sampled step (`measured`), which summarizes what the run inspects."""
     commit: Companion | None = None
-    """The last measured candidate's commit, where its microbatches pool its window apart (`measured`)."""
+    prepare: Companion | None = None
     whole: set[tuple[int, str]] = dataclasses.field(default_factory=set)
     """The splits, each at its rung (`rung`), whose commit apart did not fit (`measured`), each lowered since
     with its commit in its step's program (`stepping_whole`), a relowering's past a spill among them; another
@@ -1037,7 +1041,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if planned is not None:
             if planned.candidate.program is not None:
                 stepped.add(self.compiled_key(planned.candidate.program, planned.options))
-            for companion in (planned.sampled, planned.commit):
+            for companion in (planned.sampled, planned.commit, planned.prepare):
                 if companion is not None and companion.lowered is not None:
                     stepped.add(self.compiled_key(companion.lowered, planned.options))
         for key in self.holding - stepped:
@@ -1112,17 +1116,19 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return tuple(found)
 
     def fitting(self, executable: jax.stages.Compiled | None, candidate: Candidate,
-                options: jax.stages.CompilerOptions | None = None
+                options: jax.stages.CompilerOptions | None = None, *,
+                role: ProgramRole = "step",
                 ) -> tuple[bool, int | None, tuple[int, int, int] | None]:
-        """`step_fits` of `executable`, `candidate`'s compiled step or its sampled twin, with the state's
-        `unplaced` bytes beside it where the devices hold none of it yet, and the terms it admitted by
-        (`admission`), None where its executable states no memory: one XLA stopped past its limit in the
-        `options` it compiled under fits nowhere (`step_fits_admitted`)."""
+        """`step_fits_admitted` of `executable` through shared `role_memory` (rows 18939, 18942, 19021)."""
         if self.restoring is not None:
             self.restoring()
             self.restoring = None
-        return step_fits_admitted(executable, self.mesh, self.held(candidate),
-                                  candidate.built + (self.unplaced or 0), placed=self.unplaced is None,
+        placed = self.unplaced is None
+        held, built = role_memory(
+            role, candidate.held, candidate.built, candidate.prepared_live,
+            unplaced=self.unplaced or 0, state_resident=candidate.state_resident,
+            prepared_arg=candidate.prepared_arg, simulated=is_simulated_pool(self.mesh), placed=placed)
+        return step_fits_admitted(executable, self.mesh, held, built, placed=placed,
                                   options=options, refusals=self.refusals)
 
     def held(self, candidate: Candidate) -> int:
@@ -1269,15 +1275,29 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             judged = None if self.sampled is None else self.sampled.executable
             if not fit:
                 self.sampled = None
+        self.prepare = None
+        if fit and candidate.prepare is not None:
+            if ahead is not None and ahead.prepare is not None:
+                with handed(ahead):
+                    prep_lowered = candidate.prepare()
+                prep_ahead = ahead.prepare
+                loaded_prep = admitted_or_missed(
+                    lambda: prep_ahead.taken(prep_lowered, jax.devices(), options), self.refusals)
+                self.prepare = None if loaded_prep is None else Companion(prep_lowered, loaded_prep)
+                prep_fit, prep_room, _ = self.fitting(loaded_prep, candidate, options, role="prepare")
+            else:
+                self.prepare, (prep_fit, prep_room, _) = self._companion(
+                    split, candidate, candidate.prepare(), options, kind="prepare")
+            if not prep_fit:
+                fit, self.prepare = False, None
+                headroom = prep_room if headroom is None else (
+                    headroom if prep_room is None else min(headroom, prep_room))
         self.commit, commit_room = None, None
         if fit and candidate.commit is not None:
             self.commit, (committed, commit_room, _) = self._companion(
-                split, candidate, candidate.commit(), options)
+                split, candidate, candidate.commit(), options, kind="commit")
             if not committed:
-                # Where its commit apart does not fit beside the state as the devices hold it now, the
-                # step commits in its own program, measured as any other (`stepping_whole`): its fit, its
-                # forecast and a later placement's or rung's search read that program's need, never the
-                # commit's alone (row 15740).
+                # Commit apart does not fit: fall back to committing inside the step (`stepping_whole`).
                 self.whole.add((split, self.rung()))
                 self.commit = None
                 forget_unplanned([candidate.lowered])  # Its step whole another program, this let go.
@@ -1305,8 +1325,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def _companion(self, split: int, candidate: Candidate, lowered: jax.stages.Lowered,
                    options: jax.stages.CompilerOptions | None, *, sampled: bool = False,
+                   kind: Literal["sampled", "commit", "prepare"] | None = None,
                    first: compiling.Attempt | None = None):
-        """Load or compile a window program and admit it under the same policy as the step."""
+        """Load or compile a companion program and admit it under the same policy as the step."""
+        role = "sampled" if sampled else (kind or "commit")
         key = self.compiled_key(lowered, options)
         kept = None if first is not None else self.executables.get(key)
         kept = kept if all(self.gather(kept is not None)) else None
@@ -1316,7 +1338,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             from dew.training._candidates import keeping_last
 
             step = keeping_last(lambda: self.relowering(split), lambda _: None)  # For its companion alone.
-            lower = step.sampled if sampled else step.commit
+            lower = step.sampled if role == "sampled" else step.prepare if role == "prepare" else step.commit
             assert lower is not None
             lowered = lower()
             key = self.compiled_key(lowered, options)
@@ -1324,7 +1346,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
         compiled = kept if kept is not None else compiled_if_it_fits(
             lowered, options, self.refusals, relower=again, first=first)
-        admission = self.fitting(compiled, candidate, options)
+        admission = self.fitting(compiled, candidate, options, role=role)
         self._retain(key, compiled, fit=admission[0], cached=kept is not None)
         return (None if compiled is None else Companion(lowered, compiled)), admission
 
@@ -1400,7 +1422,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 work["schedule"] = "no_assignment"
         if fit:
             assert executable is not None
-            self.fits_at[key[1]] = (split, (candidate, executable, self.chosen), self.sampled, self.commit)
+            self.fits_at[key[1]] = (
+                split, (candidate, executable, self.chosen), self.sampled, self.commit, self.prepare)
             return True
         from dew.training._candidates import forget_unplanned
 
@@ -1675,9 +1698,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if not heavier and not lighter:
             return split
         target = device_target(device)
-        _, (candidate, executable, _), _, commit = self.fits_at[self.rung()]
+        _, (candidate, executable, _), _, commit, prepare = self.fits_at[self.rung()]
         if commit is not None and (kept := commit.lowered) is not None:  # Its commit's lowering, not again.
             candidate = dataclasses.replace(candidate, commit=lambda: kept)
+        if prepare is not None and (kept_p := prepare.lowered) is not None:
+            candidate = dataclasses.replace(candidate, prepare=lambda: kept_p)
         fitted = update_seconds(candidate, split, target)
         weights = parameter_axes(self.mesh.axis_names)
         mixed = self.gather_rate and any(self.mesh.shape[axis] > 1 for axis in weights if axis != FSDP_AXIS)
@@ -1705,6 +1730,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 if lowered.commit is not None:  # Its commit lowered once, priced and compiled alike.
                     commit = lowered.commit()
                     lowered = dataclasses.replace(lowered, commit=lambda: commit)
+                if lowered.prepare is not None:  # Its prepare lowered once, priced and compiled alike.
+                    prepared = lowered.prepare()
+                    lowered = dataclasses.replace(lowered, prepare=lambda: prepared)
                 self.lowered[key] = lowered
         seconds = update_seconds(self.lowered[key], split, priced.target)
         cost = None if seconds is None else seconds + split * priced.gathered
@@ -2464,7 +2492,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def found(self, split: int) -> Planned:
         """The plan at `split` on the rung the search stands at, as it fitted there (`fits_at`)."""
         at = self.rung_now()
-        fitted, (candidate, executable, options), sampled, commit = self.fits_at[self.rung()]
+        fitted, (candidate, executable, options), sampled, commit, prepare = self.fits_at[self.rung()]
         assert fitted == split, (fitted, split)
         return Planned(split, candidate, executable, options, self.current(), at, sampled=sampled,
-                       commit=commit)
+                       commit=commit, prepare=prepare)

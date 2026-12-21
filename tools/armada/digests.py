@@ -51,14 +51,23 @@ def code_of(name: str) -> bytes:
     return CODES[text]
 
 
-def code_digest(data: bytes, name: str) -> bytes:
-    """The hash of Python text `data` (file `name`'s, at any commit) as code: its syntax tree, with no
-    comment, no docstring and no line number, so a change of what the harness says of itself re-keys no row
-    (row 2730: a docstring edit to a SHARED module ran the suite cold); its bytes' where it does not
-    compile."""
+_SHARED_EXCLUDED: dict[str, frozenset[str]] = {
+    "tools/armada/invocation.py": frozenset({"MIRRORED"}),
+    "tools/armada/progress.py": frozenset({
+        "_peaks", "PROGRESS", "SEALED", "ENDED", "_set_up", "_called", "_session",
+        "pytest_configure", "pytest_runtest_logreport", "task_scoped", "task_peak",
+        "ended", "finished", "resumed",
+    }),
+}
+"""Top-level telemetry and mirror-list definitions excluded from shared pass/fail keys (`shared_part`,
+row 19082): edits to these do not alter which tests run or their pass/fail outcome."""
+
+
+def _stripped_tree(data: bytes, name: str) -> ast.Module | None:
+    """Parsed AST of `data` with docstrings and standalone string expressions removed, or None."""
     built = compiled(data, name)
     if isinstance(built, str):
-        return hashlib.sha256(b"uncompiled\0" + data).digest()
+        return None
     tree = built[0]
     # Standalone strings also document constants and branches, not only definitions. A string
     # assigned, passed, or returned remains a real input. Keep a placeholder in required suites.
@@ -74,6 +83,60 @@ def code_digest(data: bytes, name: str) -> bytes:
                     del block[index]
             if not block and field == "body" and not isinstance(node, ast.Module):
                 block.append(ast.Pass())
+    return tree
+
+
+def code_digest(data: bytes, name: str) -> bytes:
+    """The hash of Python text `data` (file `name`'s, at any commit) as code: its syntax tree, with no
+    comment, no docstring and no line number, so a change of what the harness says of itself re-keys no row
+    (row 2730: a docstring edit to a SHARED module ran the suite cold); its bytes' where it does not
+    compile."""
+    tree = _stripped_tree(data, name)
+    if tree is None:
+        return hashlib.sha256(b"uncompiled\0" + data).digest()
+    return hashlib.sha256(ast.dump(tree).encode()).digest()
+
+
+def _filtered_code_digest(data: bytes, name: str, excluded: frozenset[str]) -> bytes:
+    """Hash `name`'s execution-affecting top-level AST after dropping `excluded` definitions and top-level
+    imports referenced only by dropped definitions (row 19082)."""
+    tree = _stripped_tree(data, name)
+    if tree is None:
+        return hashlib.sha256(b"uncompiled\0" + data).digest()
+    kept: list[ast.stmt] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and stmt.name in excluded:
+            continue
+        if isinstance(stmt, ast.Assign) and stmt.targets and all(
+            isinstance(t, ast.Name) and t.id in excluded for t in stmt.targets
+        ):
+            continue
+        if (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id in excluded
+        ):
+            continue
+        kept.append(stmt)
+    used = {
+        node.id
+        for stmt in kept
+        if not isinstance(stmt, (ast.Import, ast.ImportFrom))
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+    }
+    pruned: list[ast.stmt] = []
+    for stmt in kept:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            aliases = [
+                alias for alias in stmt.names
+                if alias.name == "*" or (alias.asname or alias.name.split(".", 1)[0]) in used
+            ]
+            if not aliases:
+                continue
+            stmt.names = aliases
+        pruned.append(stmt)
+    tree.body = pruned
     return hashlib.sha256(ast.dump(tree).encode()).digest()
 
 
@@ -121,6 +184,8 @@ def shared_part(name: str, data: bytes) -> bytes:
     bump of one package or a lint setting runs only what reached it (2026-12-13: every lock or pyproject.toml
     change ran the whole suite cold)."""
     if name.endswith(".py"):
+        if excluded := _SHARED_EXCLUDED.get(name):
+            return _filtered_code_digest(data, name, excluded)
         return code_digest(data, name)
     if name.startswith("locks/") and name.endswith(".txt"):
         held = pins(data.decode())

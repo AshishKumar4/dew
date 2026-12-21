@@ -387,10 +387,10 @@ class TrainerConfig:
                              "offline W&B run cannot reach; track online to publish")
         if isinstance(self.log_every, str) and not is_share(self.log_every):
             raise ValueError(f"--trainer.log-every is steps or a share such as 1%, not {self.log_every!r}")
-        if (isinstance(self.eval_every, str) and self.eval_every not in ('epoch', PASSES)
+        if (isinstance(self.eval_every, str) and self.eval_every not in ('epoch', PASSES, 'checkpoint')
                 and not is_share(self.eval_every)):
-            raise ValueError(f"--trainer.eval-every is steps, epoch, passes or a share such as 5%, not "
-                             f"{self.eval_every!r}")
+            raise ValueError(f"--trainer.eval-every is steps, epoch, passes, checkpoint or a share such as "
+                             f"5%, not {self.eval_every!r}")
         if (isinstance(self.checkpoint_every, str) and self.checkpoint_every not in ('epoch', PASSES)
                 and not is_share(self.checkpoint_every)):
             object.__setattr__(self, 'checkpoint_every', duration(self.checkpoint_every))
@@ -547,7 +547,7 @@ class TrainerConfig:
         (`Loader.epochs`, `Loader.pass_examples`); for `passes`, the same where the run counts its data's
         passes, and the run's end (`_AT_END`) where it counts none, which it logs; steps, a share of the
         run (which `fit` resolves) or None as given."""
-        if value is None or isinstance(value, int) or is_share(value):
+        if value is None or isinstance(value, int) or value == "checkpoint" or is_share(value):
             return value
         # A pass of a read with no record count, as a run of its epochs or one counting its passes reads it
         # (`dew.data.compile`'s `count_passes`).

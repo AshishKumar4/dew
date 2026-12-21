@@ -17,6 +17,7 @@ law's work on the row's states (its factors, total and maximum, which no channel
 block's outputs, the row's statistics stored by the first block alone. A call with an initial state merges it
 beside the slices on the law's path (`merged_padded`)."""
 import collections
+import contextlib
 import dataclasses
 import functools
 import math
@@ -43,7 +44,14 @@ from dew.nn.decode_geometry import ungrouped_rows
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, launches, selection, targets, tuning
-from dew.nn.kernels.templates import attention_algebra as algebra, emission, emitted, merged_mosaic, refusals
+from dew.nn.kernels.templates import (
+    attention_algebra as algebra,
+    emission,
+    emitted,
+    merged_mosaic,
+    refusals,
+    report,
+)
 from dew.nn.kernels.templates.attention import Initial, Kind, kept_dtype, kinds_of, output_hooked_rows
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
@@ -333,14 +341,10 @@ class _BlockCandidate(NamedTuple):
     seconds: float
 
 
-def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
-                         epilogue: str | None, *, calibrated: bool, warps: float) -> _BlockCandidate:
-    """Expand emitted roles over the grid, returning valid loads/stores and launch seconds.
-    When Layer 2 calibration is active for `(target, "rows")`, quotes via `emission.quote_emitted` with
-    emitted per-role live registers and warp count; otherwise preserves the uncalibrated analytical baseline
-    with zero grid/block drift (rows 18914, 18917).
-    Mosaic masks at the logical width. Triton reads to the physical extent of its BlockSpec.
-    """
+def _block_work(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
+                epilogue: str | None) -> tuple[cost.Work, int, tuple[emitted.Role, ...]]:
+    """Expand emitted roles over the grid without ranking/pricing (row 18986), returning `(work, programs,
+    roles)`. Mosaic masks at the logical width; Triton reads to the physical extent of its BlockSpec."""
     call, padded, stacked, extra_s, output_specs = launch
     queries, width = call.queries, call.width
     out_dtype, output_kinds = call.out_dtype, call.output_kinds
@@ -353,7 +357,7 @@ def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTar
     rows = batch * queries * heads
     launched = rows * blocks
     if launched == 0:
-        return _BlockCandidate(block, cost.Work(), 0, 0.0)
+        return cost.Work(), 0, ()
     block_roles = _merge_block_roles(launch, block, target, family, epilogue)
 
     pass_count = 2 if chunks > 1 else 1
@@ -407,6 +411,16 @@ def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTar
             total_device_bytes = values + stats + initial_bytes + side_bytes + written
     total = emitted_total.replace(device_bytes=total_device_bytes, l2_bytes=rereads, kernels=1.0,
                                   span=float(passes), chains=(*emitted_total.chains, waited, *slots))
+    return total, launched, block_roles
+
+
+def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
+                         epilogue: str | None, *, calibrated: bool, warps: float) -> _BlockCandidate:
+    """Price `_block_work` for `block` on `target`, quoting via `emission.quote_emitted` when Layer 2
+    calibration is active for `(target, "rows")` and preserving the analytical baseline otherwise."""
+    total, launched, block_roles = _block_work(launch, block, target, family, epilogue)
+    if launched == 0:
+        return _BlockCandidate(block, total, 0, 0.0)
     if calibrated:
         emitted_launch = cost.EmittedLaunch(
             "merge", total, launched, 1, warps, tuple(role.live for role in block_roles)
@@ -415,13 +429,6 @@ def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTar
     else:
         seconds = cost.launch_seconds(total, launched, target)
     return _BlockCandidate(block, total, launched, seconds)
-
-
-def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
-                      epilogue: str | None) -> tuple[cost.Work, int]:
-    """Expand the emitted roles over the grid, returning `(work, programs)`."""
-    candidate = _candidate_for_block(launch, block, target, family, epilogue, calibrated=False, warps=0.0)
-    return candidate.work, candidate.programs
 
 
 TRITON_THREADS = emission.TRITON_WARPS * mgpu_utils.WARP_SIZE
@@ -440,11 +447,42 @@ def _triton_slot_span(block: int, total_slices: int, *, passes: int = 3) -> floa
 
 
 def priced_launch(launch: MergeLaunch, target: targets.GpuTarget) -> float | None:
-    """Price a native merge with the lowering the call selected."""
+    """Price a native merge with the lowering and channel block the call selects, or None when exhausted."""
     if not launch.native:
         return None
     merge = selection.forced(generation.Choice.MERGE)
-    return _planned_candidate(launch, target, merge=merge).seconds
+    selected = _selected_candidate(launch, target, merge=merge)
+    return None if selected is None else selected.seconds
+
+
+def _mosaic_op(launch: MergeLaunch, target: targets.GpuTarget) -> "MergedPadded":
+    """Construct the Mosaic `MergedPadded` op matching `_on_cuda` for `launch` on `target`."""
+    return MergedPadded(
+        **launch.call._asdict(), family=targets.family(target.generation) or "mma.sync",
+        output_dtypes=tuple(kept_dtype(side.dtype) for side in launch.sides),
+    )
+
+
+def _selected_candidate(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str | None
+                        ) -> _BlockCandidate | None:
+    """Resolve the channel block `_on_cuda` selects (honoring Mosaic pins, stored tuning picks, in-process
+    refusals, and persisted assembler verdicts without compiling candidates), returning None if exhausted."""
+    if not _uses_mosaic(target, merge):
+        return _planned_candidate(launch, target, merge=merge)
+    with generation.as_target(target):
+        op = _mosaic_op(launch, target)
+        ba = op.bind(launch.padded, launch.stacked, (*launch.initial, *launch.sides))
+        selected = op.selected_config(ba)
+    if selected is None:
+        return None
+    family = targets.family(target.generation)
+    calibrated = cost.calibration_active(target, "rows")
+    warps = float(merged_mosaic.THREADS // mgpu_utils.WARP_SIZE)
+    tile = max(selected.block, 64)
+    with generation.as_target(target):
+        epilogue = _hook_program(launch.call.output_mod, launch.call.output_kinds, launch.sides, 2, tile)
+    return _candidate_for_block(launch, selected.block, target, family, epilogue,
+                                calibrated=calibrated, warps=warps)
 
 
 def _candidate_blocks(width: int, total_slices: int, *, mosaic: bool) -> tuple[int, ...]:
@@ -489,13 +527,6 @@ def _planned_candidate(launch: MergeLaunch, target: targets.GpuTarget, *, merge:
     return _cache.holding(_PLANNED, key, compute, PLANNED_HELD)
 
 
-def _planned_block(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str | None
-                   ) -> tuple[int, cost.Work, int]:
-    """Choose the fastest channel block, returning `(block, work, programs)`."""
-    chosen = _planned_candidate(launch, target, merge=merge)
-    return chosen.block, chosen.work, chosen.programs
-
-
 def _hook_program(hook, kinds: tuple[Kind, ...], sides: tuple, rows: int, width: int) -> str | None:
     """A merge hook at the backend's actual fragment, with floating sides read as fp32."""
     if hook is None or isinstance(hook, str):
@@ -509,15 +540,18 @@ def _hook_program(hook, kinds: tuple[Kind, ...], sides: tuple, rows: int, width:
 _PLANNED: collections.OrderedDict = collections.OrderedDict()
 _MERGE_ROLES: collections.OrderedDict = collections.OrderedDict()
 PLANNED_HELD = 256
-"""The merge blocks `_planned_block` and emitted role tuples `_launch_for_block` hold, LRU-evicted."""
+"""The merge blocks `_planned_candidate` and emitted role tuples `_block_work` hold, LRU-evicted."""
 
 
 def launch_work(equation, target: targets.GpuTarget) -> cost.Work | None:
-    """Read a traced merge's actual operand shapes and lowering, including its state and gate."""
+    """Read a traced merge's actual operand shapes and selected lowering, including pins and fallbacks."""
     params = dict(equation.params)
     backend = params.pop("merge")
     launch = _Merge(**params).typed(*(arg.aval for arg in equation.invars))
-    return _planned_block(launch, target, merge=backend)[1] if launch.native else None
+    if not launch.native:
+        return None
+    selected = _selected_candidate(launch, target, merge=backend)
+    return None if selected is None else selected.work
 
 
 MOSAIC_SLOWER = frozenset({"sm80", "sm90", "sm120"})
@@ -581,10 +615,25 @@ class MergedPadded(tuning.KernelOp):
     def _planned(self, ba, target) -> tuple[MergeLaunch, MergeConfig]:
         launch = self._call().typed(ba.arguments["padded"], ba.arguments["stacked"],
                                     *ba.arguments.get("extra", ()))
-        return launch, MergeConfig(_planned_block(launch, target, merge="mosaic")[0])
+        return launch, MergeConfig(_planned_candidate(launch, target, merge="mosaic").block)
 
     def _get_heuristics_config(self, ba) -> MergeConfig:
         return self._planned(ba, generation.gpu_target())[1]
+
+    def selected_config(self, ba) -> MergeConfig | None:
+        """Select the Mosaic channel block matching `taken` without compiling: explicit pin or admitted
+        tuning pick, else the first `remaining` block not refused in-process or in persisted verdicts."""
+        if (selected := self.chosen(ba)) is not None:
+            return selected if isinstance(selected, MergeConfig) else None
+        passed: list = []
+        while True:
+            with report.read_past(self, ba, passed) if passed else contextlib.nullcontext():
+                candidate = self.remaining(ba)
+            if candidate is None:
+                return None
+            if not (refused := report.refused_before(self, ba, candidate)):
+                return candidate
+            passed.append((candidate, refused))
 
     def remaining(self, ba) -> MergeConfig | None:
         target = generation.gpu_target()
@@ -730,10 +779,8 @@ def _on_cuda(padded, stacked, *extra, merge=None, **params):
         return _value(padded, stacked, *extra, **params)
     target = generation.gpu_target()
     if _uses_mosaic(target, merge):
-        return MergedPadded(**params, family=targets.family(target.generation) or "mma.sync",
-                            output_dtypes=tuple(kept_dtype(side.dtype) for side in launch.sides))(
-                                padded, stacked, tuple(extra))
-    block = _planned_block(launch, target, merge=merge)[0]
+        return _mosaic_op(launch, target)(padded, stacked, tuple(extra))
+    block = _planned_candidate(launch, target, merge=merge).block
     return _launch(padded, stacked, *extra, **params, block=block)
 
 

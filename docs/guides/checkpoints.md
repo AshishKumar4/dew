@@ -374,13 +374,14 @@ A committed step can still be removed by the run's retention (`keep`) before the
 
 ## Reading a checkpoint with Orbax alone
 
-A step directory is an ordinary Orbax checkpoint of PyTree items, so Orbax opens it without Dew. `model` holds the counters, the variables and the EMA; `profiles` holds the post-hoc EMA averages, where the run keeps them; and `resume` holds every other field a resume reads. A step kept for some readers alone holds their items (`projected.json` beside them lists them), and a step an earlier Dew wrote, or a mapping saved in a train state's place, is one item, `default`:
+A step directory is an Orbax checkpoint of PyTree items (`model` holds the counters, variables, and EMA; `profiles` holds post-hoc EMA averages; `resume` holds every other field a resume reads; a step kept for some readers alone lists its items in `projected.json`; an older or mapping checkpoint is one item, `default`). Under the default `PlaneCodec` (`dew.checkpoints.CODEC`), floating-point tensors of at least 64 KiB are split into standard Zarr planes (`<leaf>/exp`, `<leaf>/mant`, or `<leaf>/hi` + `<leaf>/lo`) indexed by a `_planes` manifest beside `_sharding`, so opening default checkpoints through Orbax uses `dew.checkpoints._handler()` (or pass `codec=BloscCompression(...)` when saving if plain `ocp.PyTreeCheckpointHandler()` without Dew must open every large tensor at a single array path):
 
 ```python
 import orbax.checkpoint as ocp
+from dew.checkpoints._handlers import _handler  # or ocp.PyTreeCheckpointHandler() when saved with BloscCompression
 
 items = ("model", "resume")
-manager = ocp.CheckpointManager(directory, item_handlers={name: ocp.PyTreeCheckpointHandler() for name in items})
+manager = ocp.CheckpointManager(directory, item_handlers={name: _handler() for name in items})
 step = manager.latest_step()
 read = manager.restore(step, args=ocp.args.Composite(**{name: ocp.args.PyTreeRestore() for name in items}))
 tree = {name: value for item in items for name, value in dict(read[item]).items()}
@@ -389,8 +390,9 @@ custom = manager.metadata(step).custom_metadata
 
 `tree` holds, by name, the train-state fields a checkpoint persists (`dew.state.CHECKPOINTED`) and, when the data iterator reported one, `position`. Orbax returns `key` as its key data: Dew saves with a handler that writes no array metadata store, which Orbax types keys by, and records each key's implementation in `custom["keys"]` by its dtype's name instead, so `jax.random.wrap_key_data(tree["key"], impl=impl)`, with the one `impl` of `custom["keys"]` a run's state holds, gives back the run's key. Where the run keeps post-hoc EMA profiles, their averages are the `profiles` item's `averages`, and the optimizer state at `custom["profiles"]["at"]` holds none in their place. Two things in it are Dew's encodings, each named in `custom`:
 
-- An EMA leaf whose path `custom["deltas"]["ema"]` lists holds byte planes (above): the average's bits are its weight's bits XOR the planes' bytes, plane `k` shifted left by `8 * k`, read as unsigned integers of the weight's width. A DiLoCo run's groups keep their own EMA beside their own weights, under `inner`, listed as `custom["deltas"]["inner/ema"]`. A step an earlier Dew wrote lists the EMA's alone, as `custom["ema_deltas"]`.
-- A collection of the variables or the EMA other than `params` lives in the run's `frozen/` store, one Orbax PyTree checkpoint per content digest; `custom["frozen"]` maps each tree's collection names to their digests, a DiLoCo group's trees named `inner/variables` and `inner/ema`, and `ocp.PyTreeCheckpointer().restore(directory / "frozen" / digest)` reads one.
+- An EMA leaf whose path `custom["deltas"]["ema"]` lists holds byte planes (above): under `custom["delta_encoding"] == "zigzag"` (current default), each float is mapped to an order-preserving unsigned integer before taking the ZigZag-encoded difference from its weight (older checkpoints omit `delta_encoding` or set `"xor"`, where the average's bits are its weight's bits XOR the planes' bytes, plane `k` shifted left by `8 * k`). A DiLoCo run's groups keep their own EMA beside their own weights, under `inner`, listed as `custom["deltas"]["inner/ema"]`. A step an earlier Dew wrote lists the EMA's alone, as `custom["ema_deltas"]`. Post-hoc EMA profiles (`profiles` item) similarly chain ZigZag deltas across `averages[1:]` (`custom["profile_deltas"]`) while keeping `averages[0]` standalone so profile-only snapshots restore without `model`.
+- A collection of the variables or the EMA other than `params` (and `ema["params"]` for RL objectives whose EMA is a frozen reference, such as DPO/GRPO/PPO) lives in the run's `frozen/` store, one Orbax PyTree checkpoint per content digest; `custom["frozen"]` maps each tree's collection names to their digests, a DiLoCo group's trees named `inner/variables` and `inner/ema`.
+- Large floating-point tensors (`>= 64 KiB` in `bfloat16`, `float16`, or `float32`) saved under the default `PlaneCodec` (`dew.checkpoints.CODEC`) rotate their IEEE-754 bits left by 1 (`rotl1`) and store standard Zarr planes (`exp`/`mant` for 16-bit, `exp`/`hi`/`lo` for 32-bit, compressing compressible planes with Zstd-1 and storing incompressible mantissa planes raw) indexed by a `_planes` JSON manifest beside `_sharding`. `Checkpoints.restore`, `Checkpoints.stored`, and `dew.checkpoints._handler()` read both plane-encoded and legacy Zstd/Blosc checkpoints transparently; set `codec=BloscCompression(...)` when every large tensor must be a single stock-Orbax Zarr array.
 
 `Checkpoints.restore` reads all of this into a template's dtypes and placements, so a Dew run resumes through it; Orbax alone suits inspecting a run or carrying its weights elsewhere.
 

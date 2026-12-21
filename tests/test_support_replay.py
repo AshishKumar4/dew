@@ -139,5 +139,64 @@ def test_an_adapted_head_rescores_its_support_and_trains_its_factors_alone():
     for before, after in zip(*leaves[FROZEN], strict=True):
         np.testing.assert_array_equal(before, after)
     assert all(np.any(before != after) for before, after in zip(*leaves["params"], strict=True))
+    _check_logits_support_paired_gather_sharded()
+
+
+def _check_logits_support_paired_gather_sharded() -> None:
+    """Row 18925: `logits_support_log_probs` gathers only `[B, C]` scalar `(column, vocab)` entries on
+    Explicit sequence/vocab meshes without materializing `[B, C, V]` or all-gathering vocabulary."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.nn.programs import equations
+    from dew.objectives.lm.chunked import logits_support_log_probs
+
+    rng = np.random.default_rng(18925)
+    b, seq, vocab, cap = 4, 8, 32, 12
+    logits = jnp.asarray(rng.normal(size=(b, seq, vocab)) * 0.5, jnp.float32)
+    targets = jnp.asarray(rng.integers(0, vocab, size=(b, seq)), jnp.int32)
+    # Pair every present column with its target id (plus distractors and -1 pad slots) for finite log_probs.
+    base_cols = jnp.asarray([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, -1, -1], jnp.int32)
+    cols = jnp.broadcast_to(base_cols, (b, cap))
+    ids = jnp.asarray(rng.integers(0, vocab, size=(b, cap)), jnp.int32)
+    for slot in range(5):
+        ids = ids.at[:, 2 * slot].set(targets[:, slot])
+    cot = jnp.asarray(rng.normal(size=(b, seq)) * 0.2, jnp.float32)
+
+    def loss_fn(lg, tg, s_ids, s_cols):
+        lps, present = logits_support_log_probs(lg, tg, s_ids, s_cols, temperature=0.8)
+        return jnp.sum(jnp.where(present, lps * cot, 0.0)), (lps, present)
+
+    (ref_val, (ref_lps, ref_pres)), ref_grad = jax.jit(jax.value_and_grad(loss_fn, has_aux=True))(
+        logits, targets, ids, cols)
+    ax = AxisType.Explicit
+    for names, l_spec, t_spec in (
+        (("data", "tensor"), P("data", None, "tensor"), P("data", None)),
+        (("sequence", "tensor"), P(None, "sequence", "tensor"), P(None, "sequence")),
+    ):
+        mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), names, axis_types=(ax, ax))
+        with jax.set_mesh(mesh):
+            lg_sh = jax.device_put(logits, NamedSharding(mesh, l_spec))
+            tg_sh = jax.device_put(targets, NamedSharding(mesh, t_spec))
+            ids_sh = jax.device_put(ids, NamedSharding(mesh, P(t_spec[0], None)))
+            cols_sh = jax.device_put(cols, NamedSharding(mesh, P(t_spec[0], None)))
+            traced = jax.make_jaxpr(jax.value_and_grad(loss_fn, has_aux=True))(
+                lg_sh, tg_sh, ids_sh, cols_sh)
+            for eqn in equations(traced.jaxpr):
+                for outvar in eqn.outvars:
+                    shape = getattr(outvar.aval, "shape", ())
+                    assert shape != (b, cap, vocab) and shape != (b // 2, cap, vocab), (
+                        names, eqn.primitive.name, shape)
+                assert eqn.primitive.name != "all_gather" or eqn.params.get("axis_name") != "tensor", eqn
+            (got_val, (got_lps, got_pres)), got_grad = jax.jit(
+                jax.value_and_grad(loss_fn, has_aux=True))(lg_sh, tg_sh, ids_sh, cols_sh)
+        np.testing.assert_array_equal(np.asarray(got_pres), np.asarray(ref_pres))
+        assert_rows_near(np.asarray([[got_val]], np.float64), np.asarray([[ref_val]], np.float64),
+                         f"paired gather value {names}", scaled=1e-5)
+        assert_rows_near(np.asarray(got_lps, np.float64), np.asarray(ref_lps, np.float64),
+                         f"paired gather lps {names}", scaled=1e-5)
+        assert_rows_near(np.asarray(got_grad, np.float64).reshape(-1, vocab),
+                         np.asarray(ref_grad, np.float64).reshape(-1, vocab),
+                         f"paired gather grad {names}", scaled=1e-5)
 
 

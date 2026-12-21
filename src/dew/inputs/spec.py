@@ -30,7 +30,7 @@ import numpy as np
 from dew import _records, registry
 from dew.batch import Batch, Variables
 from dew.inputs.condition import BackboneCall, BackboneEncoder, ConditionEncoder
-from dew.nn.inputs import ModelInputs, media_slots
+from dew.nn.inputs import MEDIA_INDEX_FIELDS, ModelInputs, local_rows, media_slots
 from dew.nn.precision import at_least_fp32
 from dew.nn.text_checkpoints import DEFAULT_MODEL
 from dew.registry import DtypeName
@@ -103,33 +103,21 @@ class Field:
         nor at a slot a `ModelInputs`'s media fill where its model replaces those (`TokenTable.media`,
         `dew.nn.inputs.media_slots`). Such an id reads no row of the table, whose gather fills it with NaN
         (`jnp.take`'s out-of-bounds fill), a run's loss and a served token NaN with finite logits beside
-        it. Names the id, its token where `spelling` knows it, and the table's rows. Rows a caller gave
-        already placed (a batch of device arrays) are bounded where they lie, their least and greatest id
-        read back alone (two scalars, outside any step), and read back whole only to name a refused id;
-        host rows are bounded on the host."""
+        it. Names the id, its token where `spelling` knows it, and the table's rows. Placed device arrays are
+        checked from their process-local host shards (`dew.nn.inputs.local_rows`) without tracing JAX ops."""
         table = self.table
         if table is None:
             return
         held = value.tokens if isinstance(value, ModelInputs) else value
-        placed = isinstance(held, jax.Array)
-        xp = jnp if placed else np
-        slots = (media_slots(value.token_fields, value.tokens.shape, xp=xp)
-                 if table.media and isinstance(value, ModelInputs) else None)
-        if placed:
-            if held.size == 0 or not jnp.issubdtype(held.dtype, jnp.integer):
-                return
-            # The ids its model replaces counted as a row's, so a valid batch reads back two scalars alone.
-            kept = (held if not table.replaced
-                    else jnp.where(jnp.isin(held, jnp.asarray(sorted(table.replaced), held.dtype)), 0, held))
-            kept = kept if slots is None else jnp.where(slots, 0, kept)
-            low, high = (int(bound) for bound in jax.device_get((jnp.min(kept), jnp.max(kept))))
-            if low >= 0 and high < table.rows:
-                return
-        ids = np.asarray(held)
+        if isinstance(held, jax.Array) and (held.size == 0 or not np.issubdtype(held.dtype, np.integer)):
+            return
+        ids = np.asarray(local_rows(held) if isinstance(held, jax.Array) else held)
         if ids.size == 0 or ids.dtype.kind not in "iu":
             return
-        if slots is not None:
-            ids = np.where(np.asarray(slots), 0, ids)
+        if table.media and isinstance(value, ModelInputs):
+            fields = {name: local_rows(v) if isinstance(v, jax.Array) else v
+                      for name in MEDIA_INDEX_FIELDS if (v := value.token_fields.get(name)) is not None}
+            ids = np.where(media_slots(fields, ids.shape, xp=np), 0, ids)
         low, high = int(ids.min()), int(ids.max())
         if low >= 0 and high < table.rows:
             return

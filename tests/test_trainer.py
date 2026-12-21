@@ -650,14 +650,27 @@ def assert_orbax_read(directory, state):
                for path, leaf in jax.tree_util.tree_flatten_with_path(tree["variables"])[0]}
     averages = dict(jax.tree_util.tree_flatten_with_path(state.ema)[0])
     decoded = 0
+    encoding = custom.get("delta_encoding", "xor")
     for path, stored in jax.tree_util.tree_flatten_with_path(tree["ema"])[0]:
         name, want = jax.tree_util.keystr(path), np.asarray(averages[path])
         if name in deltas:
             live = weights[name]
-            unsigned = np.dtype(f"uint{8 * live.dtype.itemsize}")
+            width = live.dtype.itemsize
+            unsigned = np.dtype(f"uint{8 * width}")
             planes = np.asarray(stored)
             bits = sum(planes[k].astype(unsigned) << unsigned.type(8 * k) for k in range(len(planes)))
-            stored, decoded = (live.view(unsigned) ^ bits).view(live.dtype), decoded + 1
+            if encoding == "zigzag":
+                sign = unsigned.type(1 << (8 * width - 1))
+                ones = unsigned.type((1 << (8 * width)) - 1)
+                lu = live.view(unsigned)
+                ord_l = lu ^ np.where((lu & sign) != 0, ones, sign)
+                diff = (bits >> unsigned.type(1)) ^ np.where((bits & unsigned.type(1)) != 0, ones,
+                                                             unsigned.type(0))
+                ord_a = ord_l + diff
+                raw = ord_a ^ np.where((ord_a & sign) != 0, sign, ones)
+            else:
+                raw = live.view(unsigned) ^ bits
+            stored, decoded = raw.view(live.dtype), decoded + 1
         np.testing.assert_array_equal(np.asarray(stored), want)
     assert decoded == len(deltas) > 0
 

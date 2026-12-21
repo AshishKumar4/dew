@@ -4,11 +4,26 @@ ends, so the task's next attempt, recalled while it ran, sets them aside and goe
 (tools/armada/ci.py `resumed`, armada's ARMADA_RESUME). Loaded by a CI task's pytest beside executed.py;
 writes nothing outside a task."""
 
+import importlib.util
 import json
 import os
+import sys
 import types
 from collections.abc import Callable
 from pathlib import Path
+
+
+def _peaks() -> types.ModuleType:
+    """Load `peaks.py` beside this module without relying on `sys.path` or pulling it into `WHOLE_HARNESS`."""
+    loaded = sys.modules.get("armada_peaks")
+    if loaded is not None:
+        return loaded
+    spec = importlib.util.spec_from_file_location("armada_peaks", Path(__file__).with_name("peaks.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["armada_peaks"] = module
+    spec.loader.exec_module(module)
+    return module
 
 PROGRESS = "progress.jsonl"
 """The file of the tests a task passed, a JSON line each: its node id, its seconds (its setup's, call's and
@@ -66,24 +81,34 @@ def pytest_runtest_logreport(report) -> None:
             cold = missed(report.user_properties)
             Path(artifacts).mkdir(parents=True, exist_ok=True)
             with (Path(artifacts) / PROGRESS).open("a") as progress:
-                # The attempt's peak by then, which bounds this test (`task_peak`).
-                import host
+                # Attribute automatic teardown peak telemetry to `lifetime.SHARED` so `run_keys.MIRRORED`
+                # excludes `peaks.py` from ordinary per-test cache keys while keeping explicit test calls
+                # keyed under the test file (row 19085).
+                lifetime = sys.modules.get("lifetime")
+                active = lifetime if lifetime is not None and getattr(lifetime, "log", None) is not None else None
+                if active is not None:
+                    active.push(active.SHARED)
+                try:
+                    import host
 
-                peak = task_peak(host)
+                    peak = task_peak(host)
+                finally:
+                    if active is not None:
+                        active.pop()
                 progress.write(json.dumps({"node": report.nodeid, "seconds": seconds, "pid": str(os.getpid()),
                                            **({"cold": True} if cold else {}),
-                                           **({"peak": peak} if peak is not None else {})}) + "\n")
+                                           **({"peak": peak, "peak_scope": "task"}
+                                              if peak is not None else {})}) + "\n")
+
+
+def task_scoped() -> bool:
+    """Delegate peak isolation check to `peaks.py` (outside `WHOLE_HARNESS`)."""
+    return _peaks().task_scoped()
 
 
 def task_peak(host: types.ModuleType) -> int | None:
-    """This task's resident peak in bytes so far: its cgroup's (cgroup v2's memory.peak, which every process
-    the task started counts in, a test's ranks with it), each of its tests' bound above (row 6003: a test's
-    four ranks peaked at 7.17 GiB, packed beside another on a medium), read by Dew's one cgroup reader
-    through `host` (tools/armada/host.py: src/dew/_cgroups.py, its root DEW_CGROUP_ROOT's where set),
-    which a task's pytest imports (tools/armada on its path) and ci.py loads. None where the task's cgroup
-    states no peak."""
-    reader = host.cgroups()
-    return reader.memory_peak(reader.own(host.cgroup_root()))
+    """Delegate isolated cgroup peak reading to `peaks.py` (outside `WHOLE_HARNESS`)."""
+    return _peaks().task_peak(host)
 
 
 
@@ -142,14 +167,14 @@ def resumed(tests: list[str], owning: Callable[[str], str],
             passed[found["node"]] = float(found["seconds"])
             if found.get("cold"):
                 cold.add(found["node"])
-            if found.get("peak") is not None:
+            if found.get("peak") is not None and found.get("peak_scope") == "task":
                 peaks.append(int(found["peak"]))
-    peak = max(peaks, default=None)
+    peak = max(peaks, default=None) if task_scoped() else None
     artifacts = os.environ.get("ARMADA_ARTIFACTS")
     if artifacts and passed:
         Path(artifacts).mkdir(parents=True, exist_ok=True)
         lines = ({"node": node, "seconds": seconds, SEALED: True, **({"cold": True} if node in cold else {}),
-                  **({"peak": peak} if peak is not None else {})}
+                  **({"peak": peak, "peak_scope": "task"} if peak is not None else {})}
                  for node, seconds in passed.items())
         with (Path(artifacts) / PROGRESS).open("a") as carried:
             carried.writelines(json.dumps(line) + "\n" for line in lines)

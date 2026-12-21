@@ -214,6 +214,14 @@ class Analysis:
     widened: bool = False
     """Whether its launch took its rows' producer as their base widened (`Widened`, `_prologue`): the base
     read at its own dtype, the product computing in the wider one, no prologue stage of its own."""
+    denied: tuple[str, str, tuple[Refusal, ...]] | None = None
+    """A forced stage refused during discovery. Keep the causes without caching the trace or exception."""
+
+    @classmethod
+    def rejected(cls, error: KernelRefused) -> "Analysis":
+        stage = error.choice in (Choice.GEMM_PROLOGUE, Choice.GEMM_EPILOGUE)
+        denied = (error.choice, error.kernel, tuple(error.refusals)) if stage else None
+        return cls(None, None, None, refused=str(error), denied=denied)
 
 
 def analysis(region, *inputs) -> Analysis:
@@ -229,7 +237,7 @@ def analysis(region, *inputs) -> Analysis:
             with generation.probing() as found, gemm.unbuilt():
                 jax.eval_shape(functools.partial(_fuse, region), inputs)
     except KernelRefused as refusal:
-        return Analysis(None, None, None, refused=str(refusal))
+        return Analysis.rejected(refusal)
     finally:
         _PRICED.reset(token)
 
