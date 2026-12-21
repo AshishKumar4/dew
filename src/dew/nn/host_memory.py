@@ -23,6 +23,7 @@ from jax._src import core as jax_core
 from jax.core import ShapedArray
 from jax.dtypes import float0
 from numpy.lib.array_utils import normalize_axis_tuple
+from typing_extensions import TypeIs
 
 from dew.mesh import explicit_placement
 
@@ -109,7 +110,7 @@ class BankRow(struct.PyTreeNode):
         return np.dtype(self.bank.dtype)
 
 
-def bank_row(value) -> bool:
+def bank_row(value) -> TypeIs[BankRow]:
     """Whether `value` is a bank's row read where it lies (`BankRow`): a tree map's leaf (`is_leaf`)."""
     return isinstance(value, BankRow)
 

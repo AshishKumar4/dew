@@ -3,6 +3,8 @@ stacks, each run of layers a bank, its student sharing frozen rows with its teac
 fetched stack reading a leaf a row an iteration where each row lies (`decoder_stack.LAYER_ROWS`), a row of
 another bank among them (`host_memory.BankRow`)."""
 
+from typing import cast
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -136,7 +138,7 @@ def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
     (run,) = [name for name in on_host["params"] if len(group_layers(name) or ()) > 1]
     held = flatten_dict(on_host["params"][run])
     inner = sorted(held)[0]
-    bank = held.pop(inner)
+    bank = cast(jax.Array, held.pop(inner))
     another = jax.device_put(np.asarray(bank), bank.sharding)
     rows = [BankRow(another, (row,)) if row % 2 == 0
             else jax.device_put(jnp.asarray(np.asarray(bank)[row]), jax.memory.Space.Device)

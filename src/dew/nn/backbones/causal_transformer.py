@@ -1819,13 +1819,16 @@ class CausalTransformer(LinearProducts):
         def shapes(index: int) -> dict:
             variables, rowed = {}, []
             for collection, tree in collections.items():
-                places = banks.locations(tree, f'layers_{index}', *views, banked=True)
                 if collection == LAYER_ROWS:
                     # A run's rows read where they lie (`decoder_stack._rows_read`), each its row's leaves
                     # in the collection it joins, a bank's row (`BankRow`) by the row's shape.
-                    rowed += [(joined, held[rows[-1]]) for _, rows, subtree in places
-                              for (joined,), held in row_containers(subtree)]
+                    held = banks.run_at(tree, f'layers_{index}', top_only=True)
+                    if held is not None:
+                        keys, (row,) = held
+                        rowed += [(joined, rows[row]) for (joined,), rows in
+                                  row_containers(functools.reduce(lambda node, key: node[key], keys, tree))]
                     continue
+                places = banks.locations(tree, f'layers_{index}', *views, banked=True)
                 found = [jax.tree.map(lambda leaf, rows=rows: jax.ShapeDtypeStruct(
                     leaf.shape[len(rows):], leaf.dtype), subtree) for _, rows, subtree in places]
                 if found:
@@ -1835,9 +1838,9 @@ class CausalTransformer(LinearProducts):
                 read = flatten_dict(jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
                                                  row, is_leaf=bank_row))
                 for keys, leaf in read.items():
-                    if keys in laid and laid[keys].shape != leaf.shape:
+                    if keys in laid and np.shape(laid[keys]) != np.shape(leaf):
                         raise ValueError(f"layer {index} holds {'/'.join((joined, *keys))} in a bank and in "
-                                         f"its row at the shapes {laid[keys].shape} and {leaf.shape}")
+                                         f"its row at the shapes {np.shape(laid[keys])} and {np.shape(leaf)}")
                 variables[joined] = unflatten_dict({**read, **laid})
             return variables
 

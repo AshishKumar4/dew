@@ -44,12 +44,11 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from flax import linen as nn
+from flax.traverse_util import flatten_dict, unflatten_dict
 from typing_extensions import TypeVar
 
 from dew._records import JSON, UNREAD, checkpoint_training_envelope
 from dew.artifacts import Artifacts
-from flax.traverse_util import flatten_dict, unflatten_dict
-
 from dew.batch import FROZEN, LOOP_PASSES, Batch, Variables, at_path, merge, placed_at, thaw, without
 from dew.nn import categorical
 from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, StackView, rowed
@@ -213,9 +212,9 @@ def _joined_run(teacher: Variables, namespace: tuple[str, ...], keys: tuple[str,
     bank = flatten_dict(dict(at_path(params, at) or {}))
     for inner in dict.fromkeys(inner for row in shared.values() for inner in row):
         given = [shared.get(row, {}).get(inner) for row in range(len(layers))]
-        whole = given[0].bank if bank_row(given[0]) else None
+        whole = given[0].bank if isinstance(given[0], BankRow) else None
         if whole is not None and whole.shape[0] == len(layers) and all(
-                bank_row(row) and row.bank is whole and row.index == (offset,)
+                isinstance(row, BankRow) and row.bank is whole and row.index == (offset,)
                 for offset, row in enumerate(given)):
             bank[inner] = whole
             continue

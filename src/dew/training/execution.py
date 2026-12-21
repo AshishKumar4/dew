@@ -34,7 +34,7 @@ import numpy as np
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
-from dew.batch import FROZEN, PROBES, at_path, merge, placed_at, select, thaw
+from dew.batch import FROZEN, PROBES, Variables, at_path, merge, placed_at, select, thaw
 from dew.distributed.batches import batch_shardings
 from dew.distributed.host import transfer
 from dew.distributed.placement import placed_shapes

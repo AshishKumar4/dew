@@ -437,10 +437,10 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
             return jax.device_put(leaf, target)
         # An array the tree holds at several places copied once: a bank whose rows a placed run left its
         # objective (`dew.objectives.drawn.held_traced`), each row the bank whole beside its index.
-        held_copy = copies.get((id(leaf), target))
-        if held_copy is None:
-            held_copy = copies[id(leaf), target] = transferred_copy(leaf, target)
-        return held_copy
+        copied = copies.get((id(leaf), target))
+        if copied is None:
+            copied = copies[id(leaf), target] = transferred_copy(leaf, target)
+        return copied
 
     return _split(takes, jax.tree.map(placed, held, where))
 
