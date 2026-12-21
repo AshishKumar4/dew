@@ -516,7 +516,7 @@ def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict, 
     parts = None if before[0] is not None or len(dtypes) > 1 else functools.partial(
         in_bf16, lhs, rhs, group_sizes, *before, *hooks, several=False, **called)
     formed, plan = parts_route(own, product_parts(lhs, rhs, options['precision']), whole, parts)
-    call, product = own(formed=formed) if plan is None or parts is None else parts()
+    call, product = own(formed=formed) if plan is None or parts is None else parts(plan=plan)
     return grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages)
 
 
