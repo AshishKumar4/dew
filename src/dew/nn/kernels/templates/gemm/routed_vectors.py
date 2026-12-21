@@ -93,7 +93,7 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False):
     partial = splits > 1
     stored = jnp.dtype(jnp.float32 if partial else dtype)
 
-    def kernel(rows, banks, routes, index, outputs_):
+    def kernel(rows, banks, routes, index, *outputs_):
         group = pl.program_id(0) // per_strip
         start_row = pl.program_id(0) % per_strip * height
         row, column = group * per_group + start_row, pl.program_id(1) * columns

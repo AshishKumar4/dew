@@ -350,8 +350,8 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     # The paired gate and up and the down projection each distribute
     # depth across independent programs for every active route.
     banks = [entry for c in calls for entry in c.signature[1]]
-    assert sorted((rows, width) for (rows, _, width), _ in banks) == [(8, 512), (8, 512), (8, 2048)]
-    assert all(parts > 1 and dtype == "f32" for (_, parts, _), dtype in banks)
+    assert sorted((shape[0], shape[-1]) for shape, _ in banks) == [(8, 512), (8, 512), (8, 2048)]
+    assert all(len(shape) == 3 and shape[1] > 1 and dtype == "f32" for shape, dtype in banks)
     assert not any(c.name in names for program in (apart, grad) for c, _ in kernel_launches(program))
     assert any(c.name == 'dew_tgmm' for c, _ in kernel_launches(grad))
     binaries = assembled.binaries(compiled, named=names, spills=True)
