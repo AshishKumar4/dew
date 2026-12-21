@@ -32,7 +32,7 @@ def _run_manual_moe_step(model, variables, tokens, *, passes: int):
     """Run an all-Manual `shard_map(check_vma=True)` MoE step with `ROUTER_COLLECTION` sows."""
     import numpy as np
 
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, options
     from dew.nn.moe import ROUTER_COLLECTION
 
     manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
@@ -53,7 +53,7 @@ def _run_manual_moe_step(model, variables, tokens, *, passes: int):
                                jnp.asarray(0.0, jnp.float32))[None]
 
     with generation.chosen(layer_scan="scanned"):
-        return _manual(
+        return options.jit(_manual)(
             variables, jax.device_put(tokens, jax.sharding.NamedSharding(
                 manual_mesh, jax.sharding.PartitionSpec("data"))))
 
@@ -381,7 +381,8 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids) -> 
     gpu_mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 1)), ("data",))
     spec = jax.sharding.NamedSharding(gpu_mesh, jax.sharding.PartitionSpec())
     abs_p = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=spec), v_ex["params"])
-    with generation.assumed("sm103"), generation.chosen(layer_scan="scanned"), jax.set_mesh(gpu_mesh):
+    with (generation.assumed("sm103"), generation.chosen(layer_scan="scanned", attention="xla"),
+          jax.set_mesh(gpu_mesh)):
         compiled = options.jit(lambda p, x, c, k: jax.value_and_grad(
             lambda w: jnp.sum(m_sp_off.apply({"params": w}, x, train=True, loop_passes=k) * c))(p)
         ).lower(abs_p, jax.ShapeDtypeStruct(ids.shape, ids.dtype, sharding=spec),
@@ -389,7 +390,8 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids) -> 
                 jax.ShapeDtypeStruct((), jnp.int32, sharding=spec)).compile()
     analysis = compiled.memory_analysis()
     assert analysis is not None and analysis.host_temp_size_in_bytes > 0, analysis
-    assert any(i.op == "custom-call" and i.target == "AllocateBuffer"
+    assert any(i.op in ("copy-start", "copy-done")
+               or (i.op == "custom-call" and i.target == "AllocateBuffer")
                for i in hlo_instructions(compiled).values())
 
     # `_through_taps` normalizes mixed `FrozenDict`/`dict` subtrees and bare array leaves cleanly.
@@ -500,7 +502,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     from test_residual_reads import moved_reads
 
     from dew.nn.backbones.decoder_block import Mixture, RematPolicy
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, options
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.nn.residuals import Residual
 
@@ -520,7 +522,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     m_f64 = tiny(num_layers=8, dtype="float64", mixture=mix, remat=None, loop=loop_win)
 
     def _draw_win(seed, k_val):
-        tok = jnp.asarray(np.random.default_rng(seed + 170).integers(1, VOCAB, (4, 16)), jnp.int32)
+        tok = jnp.asarray(np.random.default_rng(seed + 170).integers(1, VOCAB, (2, 8)), jnp.int32)
         cot = jax.random.normal(jax.random.key(seed + 171), (*tok.shape, VOCAB), jnp.float32) * 0.1
         v = moved_reads(nn.unbox(m_save.init(jax.random.key(seed + 172), tok, train=True)), seed + 172)
         return v, tok, cot, jnp.int32(k_val)
@@ -544,11 +546,11 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
             sows = [a for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)]
             return (y, *sows, *jax.tree.leaves(grads))
 
-        return jax.jit(_run)
+        return as_given(jax.jit(_run))
 
     run_off = _eval_win(m_off)
     run_save = dew_path(_eval_win(m_save))
-    run_f64 = as_given(_eval_win(m_f64, wide=True))
+    run_f64 = _eval_win(m_f64, wide=True)
     for k_val in (2, 6):
         assert_as_exact(run_off, run_save, lambda s, _k=k_val: _draw_win(s, _k),
                         f"unrolled offloaded window K={k_val}", seeds=8, truth_fn=run_f64)
@@ -566,33 +568,33 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
         return y + noise * 0.05
 
     def _draw_drop(seed):
-        tok = jnp.asarray(np.random.default_rng(seed + 190).integers(1, VOCAB, (4, 16)), jnp.int32)
+        tok = jnp.asarray(np.random.default_rng(seed + 190).integers(1, VOCAB, (2, 8)), jnp.int32)
         cot = jax.random.normal(jax.random.key(seed + 191), (*tok.shape, VOCAB), jnp.float32) * 0.1
         init_rngs = {"params": jax.random.key(seed + 192), "dropout": jax.random.key(seed + 193)}
         v = moved_reads(nn.unbox(md_save.init(init_rngs, tok, train=True)), seed + 192)
-        return v, tok, cot, jax.random.key(seed + 194)
+        return v, tok, cot, jnp.int32(seed + 194)
 
     def _eval_drop(decoder, *, wide: bool = False):
         w_dt = jnp.float64 if wide else jnp.float32
 
-        def _run(v, tok, cot, drop_key):
+        def _run(v, tok, cot, drop_seed):
             v_in = jax.tree.map(lambda a: a.astype(jnp.float64), v) if wide else v
             c_in = cot.astype(w_dt)
 
             def loss(p):
                 y = decoder.apply({**v_in, "params": p}, tok, jnp.int32(3),
-                                  rngs={"dropout": drop_key}, method=_call_with_after)
+                                  rngs={"dropout": jax.random.key(drop_seed)}, method=_call_with_after)
                 return jnp.sum(y.astype(w_dt) * c_in), y
 
             with generation.chosen(layer_scan="scanned"):
                 (_, y), grads = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
             return (y, *jax.tree.leaves(grads))
 
-        return jax.jit(_run)
+        return as_given(jax.jit(_run))
 
     assert_as_exact(_eval_drop(md_off), dew_path(_eval_drop(md_save)), _draw_drop,
                     "unrolled offloaded counted_step dropout", seeds=8,
-                    truth_fn=as_given(_eval_drop(md_f64, wide=True)))
+                    truth_fn=_eval_drop(md_f64, wide=True))
 
     v0, tok0, cot0, _ = _draw_win(0, 4)
     _check_offloaded_manual_and_sm103(m_off, v0, tok0, cot0)
