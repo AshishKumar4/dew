@@ -45,6 +45,7 @@ from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides, w
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, hook_lowers
 from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
 from dew.nn.kernels.templates.product import declared
+from dew.nn.norms import RmsRead
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual
 from dew.nn.sharding import on_shards
 
@@ -923,7 +924,8 @@ def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
 
 
 def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, *,
-              limit: float | None = None, names: tuple[str, str, str] | None = None, squares: bool = False):
+              limit: float | None = None, names: tuple[str, str, str] | None = None,
+              squares: RmsRead | None = None):
     """Select and run the gated MLP once. None leaves the projections to their own calls; a fused route
     uses the kernels, dtype and placement already read for its admission. Empty contractions belong
     to the projections themselves; the templates don't flatten or launch them."""
@@ -978,7 +980,7 @@ class _WideSpec:
     precision: PrecisionLike
     interpret_on_cpu: bool
     backend: str | None
-    squares: bool = False
+    squares: RmsRead | None = None
 
     def projections(self, rows, kernel, bias: Hook):
         """The wide product's rounded gate and up, the gate's and up's biases added by `bias`'s sides
@@ -1065,7 +1067,7 @@ SwiGLU at the rounded product the kernel wrote, never formed again."""
 def _down_product(rows, matrix, bias, precision, interpret, squares, **options):
     """The same rounded down projection, whether the gate was paired, packed or interleaved."""
     if squares:
-        stored = projections.squared_product(rows, matrix, None, precision=precision,
+        stored = projections.squared_product(rows, matrix, None, squares, precision=precision,
                                              interpret_on_cpu=interpret, epilogue=bias, **options)
         if stored is not None:
             return stored
@@ -1075,7 +1077,7 @@ def _down_product(rows, matrix, bias, precision, interpret, squares, **options):
 
 def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
                   limit: float | None = None, precision=None, names: tuple[str, str, str] | None = None,
-                  interpret_on_cpu: bool = False, squares: bool = False,
+                  interpret_on_cpu: bool = False, squares: RmsRead | None = None,
                   biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None)):
     """`rows`' output through a gated MLP's kernels (gate, up, down; `[in, hidden]`, `[in, hidden]`,
     `[hidden, out]`), using one wide interleaved gate+up product with a narrowed split-epilogue
@@ -1119,7 +1121,7 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
 
 def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
                    limit: float | None = None, precision=None, names: tuple[str, str, str] | None = None,
-                   interpret_on_cpu: bool = False, squares: bool = False,
+                   interpret_on_cpu: bool = False, squares: RmsRead | None = None,
                    biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None)):
     """`rows`' output through a gated MLP's kernels (gate, up, down; `[in, hidden]`, `[in, hidden]`,
     `[hidden, out]`), via a paired producer (the module's docstring). `names` are the projection outputs'

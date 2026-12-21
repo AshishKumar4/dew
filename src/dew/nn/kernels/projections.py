@@ -1584,7 +1584,7 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
 _SQUARES: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
 
 
-def squared_product(rows, matrix, name, *, precision, interpret_on_cpu=False,
+def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=False,
                     prologue=NO_HOOK, epilogue=NO_HOOK, applied=None, applied_name=None):
     """The checkpointed rows and their sum of squares where that store wins.
     Else None leaves the caller its ordinary product and norm."""
@@ -1606,10 +1606,10 @@ def squared_product(rows, matrix, name, *, precision, interpret_on_cpu=False,
     outputs = (dtype, jnp.dtype(jnp.float32))
     inputs, weight, original, before, held = jax.tree.map(
         lambda v: jax.ShapeDtypeStruct(v.shape, v.dtype), (rows, matrix, epilogue, prologue, applied))
-    key = inputs, weight, original, before, held, precision, interpret_on_cpu, choice_context()
+    key = inputs, weight, original, before, held, norm, precision, interpret_on_cpu, choice_context()
 
     def priced():
-        return gemm_route.stores_consumer(inputs, weight, original, after, outputs, gemm_route.Consumer.RMS,
+        return gemm_route.stores_consumer(inputs, weight, original, after, outputs, norm,
                                           prologue=before, applied=held, precision=precision,
                                           interpret_on_cpu=interpret_on_cpu)
 
@@ -1726,13 +1726,19 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     placement = shard_placement(lhs, matrices, paths)
     if placement is None:
         return None
+    from dew.nn.programs import within_map
+
     split, gathered, rows = placement
-    matrix = jax.ShapeDtypeStruct((lhs.shape[-1], sum(each.shape[1] for each in matrices)), matrices[0].dtype)
-    product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
-    decision, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
+    # Preview all three products inside the map that gathers the weights.
+    # choice_context keys this same manual mesh when the layer runs there.
+    mesh = jax.sharding.get_abstract_mesh()
+    with within_map(mesh, (*mesh.auto_axes, *mesh.explicit_axes), check_vma=False):
+        width = sum(each.shape[1] for each in matrices)
+        matrix = jax.ShapeDtypeStruct((lhs.shape[-1], width), matrices[0].dtype)
+        product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
+        decision, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
     # In a tied layer, a matrix the layout places apart, whose gather's transpose the boundary defers; a
     # replicated one has none to defer and stays the partitioner's (row 15908).
-    mesh = jax.sharding.get_abstract_mesh()
     apart = _cache.TIED_AT_LAYER.value and any(spread_apart(spec, mesh, matrices[index - 1])
                                                for index, spec in gathered.items())
     return (split, gathered) if decision is not _Placement.PARTITIONED or apart else None

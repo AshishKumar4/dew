@@ -45,13 +45,13 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.gemm.locality import RowProgram
 from dew.nn.kernels.templates.product import bf16_part_count, declared
+from dew.nn.norms import RmsRead
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision, dtype_lossless_in
 
 
 class Consumer(enum.Enum):
     PRIOR_ADD = enum.auto()
-    RMS = enum.auto()
 
 
 class RoutePull(NamedTuple):
@@ -64,7 +64,7 @@ class RoutePull(NamedTuple):
     in_kernel: bool
 
 
-type ConsumerPlan = Consumer | Callable[[], RoutePull]
+type ConsumerPlan = Consumer | RmsRead | Callable[[], RoutePull]
 
 
 def _one_launch(reached: list, group_sizes, dtype, options: dict, *, whole: bool) -> tuple | None:
@@ -703,7 +703,7 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
             region = fused_gemm.consumer_region(hooked, h_tile, plain, p_tile, consumer)
             if all(each is not None for each in region.launches):
                 return fused_gemm.priced(region, plain.call.target)[2]
-            if consumer is Consumer.RMS:
+            if isinstance(consumer, RmsRead):
                 return False
     if h_tile.splits < p_tile.splits:
         return False

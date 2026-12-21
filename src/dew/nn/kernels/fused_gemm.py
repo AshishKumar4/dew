@@ -436,30 +436,29 @@ def _sum_finish(rows: int, width: int, block: int, dtype):
     return jax.make_jaxpr(lambda x: x.sum(axis=0).astype(dtype))(partials).jaxpr
 
 
-def _rms_passes(source, target):
-    """The original row kernel against the inverse and apply kernels after
-    a partial reduction. Count the same normalization on both paths."""
+def _rms_passes(source, target, norm):
+    """Compare the row kernel with the bound consumer of the projection's total.
+    The inverse feeds the weighted row directly, with no global inverse array."""
+    from dew.nn.kernels.norm_swiglu import projected_rms
     from dew.nn.kernels.templates import rows
-    from dew.nn.precision import rms_of_total
+    from dew.nn.precision import rms_statistics
 
-    count, width = source.shape
-    scalar = jax.ShapeDtypeStruct((count,), jnp.float32)
+    def projected(x, total, weight):
+        return projected_rms(x, total, weight, norm.epsilon, norm.apply)
 
-    def statistic(total):
-        mean, inverse = rms_of_total(total, width, 1e-6)
-        return mean + 1e-6, inverse
-
-    def apply(x, inverse):
-        return (x.astype(jnp.float32) * inverse[:, None]).astype(source.dtype)
-
-    def ordinary(x, *replayed):
+    def ordinary(x, weight, *replayed):
         read = replayed[0] if replayed else x
-        mean, inverse = statistic(jnp.square(read.astype(jnp.float32)).sum(axis=-1))
-        return apply(x, inverse), mean
+        mean, inverse = rms_statistics(read, norm.epsilon)
+        return norm.apply(x, weight, inverse=inverse), (mean + norm.epsilon).reshape(-1)
 
-    extra = (source,) if rows.rereads_row(target, source, weighted=True) else ()
-    baseline = jax.make_jaxpr(ordinary)(source, *extra).jaxpr
-    return baseline, (jax.make_jaxpr(statistic)(scalar).jaxpr, jax.make_jaxpr(apply)(source, scalar).jaxpr)
+    scale = norm.scale
+    if scale is not None and norm.placement is not None:
+        # Each row shard reads the entire weight inside its map.
+        scale = jax.ShapeDtypeStruct(scale.shape, scale.dtype)
+    extra = (source,) if rows.rereads_row(target, source, weighted=scale is not None) else ()
+    total = jax.ShapeDtypeStruct((source.shape[0], 1), jnp.float32)
+    return (jax.make_jaxpr(ordinary)(source, scale, *extra).jaxpr,
+            jax.make_jaxpr(projected)(source, total, scale).jaxpr)
 
 
 def consumer_region(hooked, h_tile, plain, p_tile, consumer: gemm_route.ConsumerPlan) -> Region:
@@ -500,9 +499,9 @@ def consumer_region(hooked, h_tile, plain, p_tile, consumer: gemm_route.Consumer
     if consumer is gemm_route.Consumer.PRIOR_ADD:
         return region
     finish = _sum_finish(rows, width, hook.out_forms[-1].divisor, jnp.float32)
-    if consumer is gemm_route.Consumer.RMS:
-        baseline, apply = _rms_passes(acc.update(dtype=summed), target)
-        return dataclasses.replace(region, finish=finish, after_finish=apply, native_rows=baseline)
+    if isinstance(consumer, gemm_route.RmsRead):
+        baseline, apply = _rms_passes(acc.update(dtype=summed), target, consumer)
+        return dataclasses.replace(region, finish=finish, after_finish=(apply,), native_rows=baseline)
     reverse, generic, weights_dtype, retained, matrix_live, in_kernel = consumer()
     grouped = not options['dense']
     *tiles, scales = sides[:-1] if grouped else sides

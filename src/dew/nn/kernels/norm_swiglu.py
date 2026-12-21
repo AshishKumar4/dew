@@ -1756,6 +1756,14 @@ def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, porta
     return _normed(norm, portable, axes, x, gate, scale)
 
 
+def projected_rms(x, total, weight, epsilon, portable):
+    """Apply the norm to projected rows and save its mean square for the reverse pass."""
+    from dew.nn.precision import rms_of_total
+
+    mean, inverse = rms_of_total(total, x.shape[-1], epsilon)
+    return portable(x, weight, inverse=inverse), (mean + epsilon).reshape(-1)
+
+
 def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None):
     """`norm`'s launch over `x` (gated by `gate`, None for none) and the weight `scale`, bound by its
     meaning, `portable` over the same operands (`x, scale` or `x, gate, scale`), each map's shard its own
@@ -1769,11 +1777,8 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None):
     def forward(*operands):
         x, *side, scale = operands
         if projected:
-            from dew.nn.precision import rms_of_total
-
-            mean, inverse = rms_of_total(side[0], x.shape[-1], norm.epsilon)
             stored = None if scale is None else scale.astype(norm.stored)
-            return portable(x, stored, inverse=inverse), (mean + norm.epsilon).reshape(-1)
+            return projected_rms(x, side[0], stored, norm.epsilon, portable)
         (_, y), mean_square = _rms_with_mean_square(x, None, scale, side[0] if side else None, norm)
         return y, mean_square
 

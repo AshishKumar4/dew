@@ -192,7 +192,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     programs = launched(family, multiprocessors, walk.slots * tiles.cluster, tail)
     # Scale tiles determine the physical loads and the walk. A gradient needs
     # only the logical rows rounded to the store's smallest whole row group.
-    stored = m if output_rows is None else axes.whole(output_rows, TMA_ROWS)
+    stored = m if output_rows is None else output_rows
     return _tgmm_streamed(
         (lhs, rhs, *tables), walk_tables, (k, stored, n, g), tiles=tiles, out_dtype=out_dtype,
         stated=tgmm_stated(walk, tiles, k, runs, dense=dense, whole_steps=whole_steps,

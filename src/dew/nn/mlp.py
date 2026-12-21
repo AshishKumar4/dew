@@ -40,6 +40,7 @@ from .joined import plain_denses, projections_of, side_by_side, squared_dense
 from .kernels.generation import Choice, kernel_named
 from .kernels.projections import recipe_chain
 from .ngpt import NGPT, normed_hidden
+from .norms import RmsRead
 from .precision import at_least_fp32, float32_dot_general, fp32_sum, scaled, sqrt_or_zero
 from .protocols import ProjectionGroup
 from .sharding import MLP_HIDDEN, LogicalAxes, constrain
@@ -244,13 +245,13 @@ class GatedMLP(nn.Module):
         return (self.down_multiplier == 1.0 and not self.activation_after
                 and type(self).__call__ is GatedMLP.__call__ and type(self)._down is GatedMLP._down)
 
-    def __call__(self, x, train: bool = False, *, _squares: bool = False):
+    def __call__(self, x, train: bool = False, *, _squares: RmsRead | None = None):
         # Column-parallel under a tensor axis: the hidden width splits and
         # down_proj's sum returns to the residual placement in the block.
         activation = self._activation()
         axes = self._axes(x)
-        squares = _squares and self.writes_squares
-        project = functools.partial(self._down, squares=True) if squares else self._down
+        squares = _squares if self.writes_squares else None
+        project = functools.partial(self._down, squares=squares) if squares else self._down
         if not isinstance(activation, (str, Situ)):
             out = self._chained(x, (self.up_proj, self.down_proj), activation, train)
             if out is None:
@@ -379,11 +380,11 @@ class GatedMLP(nn.Module):
             return None
         return checkpoint_name(out.reshape(*x.shape[:-1], out.shape[-1]), Residual.DOWN_PROJ)
 
-    def _down(self, hidden, train: bool, *, gated: bool = True, squares: bool = False):
+    def _down(self, hidden, train: bool, *, gated: bool = True, squares: RmsRead | None = None):
         if self.dropout_rate:
             hidden = self.dropout(hidden, deterministic=not train)
         rows = named_gated_product(hidden) if gated else hidden
-        if squares and (out := squared_dense(self.down_proj, rows, Residual.DOWN_PROJ)) is not None:
+        if squares and (out := squared_dense(self.down_proj, rows, Residual.DOWN_PROJ, squares)) is not None:
             return out
         return scaled(checkpoint_name(self.down_proj(rows), Residual.DOWN_PROJ), self.down_multiplier)
 

@@ -353,7 +353,7 @@ def _projection(projection: nn.Module, x: jax.Array):
     return inputs, matrix, shards, recipe, layer.precision, side, once
 
 
-def squared_dense(projection: nn.Module, x: jax.Array, name):
+def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
     """Project rows with their squared block sums when that regional price wins."""
     if (plan := _projection(projection, x)) is None:
         return None
@@ -367,7 +367,7 @@ def squared_dense(projection: nn.Module, x: jax.Array, name):
                  bias_epilogue(bias, weight.shape[-1], rows.dtype, rounded_once=once))
         if after is None:
             return None
-        out = squared_product(rows, weight, name, precision=precision, epilogue=after)
+        out = squared_product(rows, weight, name, norm, precision=precision, epilogue=after)
         return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
 
     # Widen before entering the map so each shard's bias sum leaves it in fp32.

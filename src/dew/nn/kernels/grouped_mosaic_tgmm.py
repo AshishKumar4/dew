@@ -63,7 +63,7 @@ class MosaicTgmm(_Mosaic):
             step_scaled=self.K_MAJOR and not self.BLOCK_SCALED, block_scaled=self.BLOCK_SCALED,
             unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
-            whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
+            whole=allocations.stores_whole(self._stored_rows(ba), config.block_m),
             parts=self._parts(ba, config, family), formed=self._formed(ba),
             ranges=ba.arguments['hooks'].ranges, epilogue_axes=ba.arguments['hooks'].epilogue_axes,
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
@@ -167,6 +167,10 @@ class MosaicTgmm(_Mosaic):
         cotangents = (ba.arguments['cotangent'], *(ba.arguments.get('beside') or ()))
         rows = ba.arguments['tokens'].shape[1] // ba.arguments['hooks'].ranges
         return rows, None, sum(each.shape[1] for each in cotangents)
+
+    def _stored_rows(self, ba) -> int:
+        """Rows of the gradient allocation, before slicing back to the caller's shape."""
+        return self._generated_extents(ba)[0]
 
     def _depth_unit(self, ba, family: mosaic.Family, dtype) -> int:
         # A tile's rows take whole roles of the depth, but where its last row tile may be partial
@@ -382,7 +386,7 @@ class MosaicTgmm(_Mosaic):
                             for n, read in zip(counts, direct, strict=True))
             operands = sum(counts) * tile.block_k * sum(row_bytes) - sum(clipped)
         return self._finished_walk(ba, tile, walk, target, operands=operands, sizes=itemsizes,
-                                   step=step, held=groups * depth, width=width, tail=tail,
+                                   step=step, held=groups * self._stored_rows(ba), width=width, tail=tail,
                                    clipped=clipped, transpose=transpose_seconds)
 
     def _partials(self, ba):
@@ -524,7 +528,8 @@ class MosaicTgmm(_Mosaic):
                           out_dtype=out_dtype, interpret=interpret, hooks=hooks, exact_sums=exact_sums,
                           dense=dense, whole_steps=whole_steps, step_scales=step_scales, mx_scales=mx_scales,
                           banks=banks)
-        call = self._aligned_operands(bound, target, config=config).arguments
+        aligned = self._aligned_operands(bound, target, config=config)
+        call = aligned.arguments
         # Bind every product in logical row order. A scale block contracts contiguous rows, so
         # its two physical code arrays enter the walk transposed.
         lhs, rhs = call['tokens'], call['cotangent']
@@ -549,7 +554,7 @@ class MosaicTgmm(_Mosaic):
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
             whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), outputs=outputs,
-            output_rows=depth if self.BLOCK_SCALED else None,
+            output_rows=self._stored_rows(aligned),
             ranges=hooks.ranges,
             epilogue=None if hooks.epilogue is None else hooks.after(),
             epilogue_operands=tuple(call.get('epilogue_operands') or ()), epilogue_axes=hooks.epilogue_axes,

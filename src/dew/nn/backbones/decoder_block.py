@@ -240,11 +240,10 @@ class WritesSquares(Protocol):
 class ReadsSquares(Protocol):
     """A norm accepting `Squared` in place of its rows."""
 
-    @property
-    def reads_squares(self) -> bool: ...
+    def square_read(self, rows): ...
 
 
-def _output_statistics(producer: nn.Module, norm: nn.Module) -> dict:
+def _output_statistics(producer: nn.Module, norm: nn.Module, rows) -> dict:
     """Request a sum of squares only across an unobserved, direct edge.
     Capturing or modifying either module must see its original array."""
     from ..dense import intercepting, observed
@@ -254,8 +253,8 @@ def _output_statistics(producer: nn.Module, norm: nn.Module) -> dict:
             and 'tcgen05' in generation.gpu_target().architecture.issuers
             and not any(intercepting(module) or observed(module) for module in (producer, norm))
             and isinstance(producer, WritesSquares) and isinstance(norm, ReadsSquares)
-            and producer.writes_squares and norm.reads_squares):
-        return {"_squares": True}
+            and producer.writes_squares and (read := norm.square_read(rows)) is not None):
+        return {"_squares": read}
     return {}
 
 
@@ -1916,7 +1915,7 @@ class DecoderBlock(nn.Module):
             return self.self_attn(
                 x,
                 call,
-                **(_output_statistics(self.self_attn, self.attention_output_norm)
+                **(_output_statistics(self.self_attn, self.attention_output_norm, x)
                    if self.wiring.output_norms and self.mixer_conv is None else {}),
                 **routes,
                 **(
@@ -1933,7 +1932,7 @@ class DecoderBlock(nn.Module):
         with projection_role("mlp"):
             direct = self.wiring.output_norms and self.parallel is None and self.feedforward_conv is None
             hidden = self.mlp(rows, **self._feedforward_inputs(attention_metadata, rows.shape),
-                              **(_output_statistics(self.mlp, self.mlp_output_norm) if direct else {}),
+                              **(_output_statistics(self.mlp, self.mlp_output_norm, rows) if direct else {}),
                               **({} if self.parallel is not None else routes),
                               **({"train": train} if isinstance(self.mlp, ReadsTrain)
                                  and self.mlp.reads_train else {}))
