@@ -19,13 +19,13 @@ from jax.experimental.pallas import triton
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache
-from dew.mesh import TENSOR_AXIS
+from dew.mesh import TENSOR_AXIS, kept_axes, logical_spec
 from dew.nn import programs
 from dew.nn.kernels import combined, generation, launches, routed, tuning
 from dew.nn.kernels.templates import copies, outputs, scan
 from dew.nn.kernels.templates.product import declared
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import manual_map
+from dew.nn.sharding import manual_map, shard_shapes
 
 
 def direct(target, tokens: int, slots: int, banks: tuple, shards: int) -> bool:
@@ -35,14 +35,15 @@ def direct(target, tokens: int, slots: int, banks: tuple, shards: int) -> bool:
     a given expert is absent is the product of the token probabilities.
     Give the grouped walk full reuse of every matrix it reads.
     """
-    if not target.tmem_columns or not target.memory_rate or not target.launch_seconds:
+    if not target.tmem_columns or not target.memory_rate:
         return False
     experts = banks[0].shape[-3]
     distinct = experts * (1 - (1 - slots / experts) ** tokens)
     bytes_per_expert = sum(math.prod(w.shape[-2:]) * w.dtype.itemsize for w in banks) / shards
     repeated = (tokens * slots - distinct) * bytes_per_expert
     # The sorted path needs the order and its inverse even with supplied counts.
-    return repeated < 2 * target.launch_seconds * target.memory_rate
+    dependency = target.copy_latency[0] if target.copy_latency else 0.0
+    return repeated <= 2 * max(dependency, target.launch_seconds or 0.0) * target.memory_rate
 
 
 def _tile(target, rows: int, depth: int, width: int, dtype) -> tuple[int, int, int]:
@@ -57,22 +58,27 @@ def _tile(target, rows: int, depth: int, width: int, dtype) -> tuple[int, int, i
     return step, columns, warps
 
 
-def _project(x, matrices, ids, layer, *, activation=None, weights=None, initial=None, partial=False,
-             dropped=False):
+def project(x, matrices, ids=None, layer=None, *, activation=None, weights=None, initial=None, dtype,
+            dropped=False):
     """An expert product with a common left operand, each bank read at the same route."""
-    tokens, slots = ids.shape
+    tokens, slots = (x.shape[0], 1) if ids is None else ids.shape
     depth, width = x.shape[-1], matrices[0].shape[-1]
     experts = matrices[0].shape[-3]
     count = tokens if weights is not None else tokens * slots
     step, columns, warps = _tile(generation.gpu_target(), count, depth, width, matrices[0].dtype)
-    dtype = jnp.float32 if partial else x.dtype
+    dtype = jnp.dtype(dtype)
     n = pl.cdiv(width, columns)
     # Trace the layer's actual hook, including the activation's clamp, form
     # and rounding. Only its arithmetic enters the Pallas program.
-    if activation is not None:
+    def finish(totals):
+        if activation is None:
+            return totals[0].astype(dtype)
         value = jax.ShapeDtypeStruct((columns,), x.dtype)
         traced = jax.make_jaxpr(activation)(*(value for _ in matrices))
         body, _, _ = programs.flattened(traced.jaxpr)
+        rounded = tuple(v.astype(x.dtype) for v in totals)
+        projected, = eval_jaxpr(body, traced.consts, *rounded)
+        return projected
 
     def kernel(rows, banks, routes, index, scales, prior, out):
         row, column = pl.program_id(0), pl.program_id(1) * columns
@@ -81,7 +87,7 @@ def _project(x, matrices, ids, layer, *, activation=None, weights=None, initial=
         stack = () if index is None else (index[()],)
 
         def product(token, slot):
-            expert = routes[token, slot]
+            expert = 0 if routes is None else routes[token, slot]
             active = expert < experts
             bank = jnp.where(active, expert, 0) if dropped else expert
             source = token if activation is not None else token * slots + slot
@@ -104,11 +110,7 @@ def _project(x, matrices, ids, layer, *, activation=None, weights=None, initial=
 
             zero = jnp.zeros((columns,), jnp.float32)
             totals = jax.lax.fori_loop(0, pl.cdiv(depth, step), accumulate, (zero,) * len(banks))
-            if activation is None:
-                projected = totals[0].astype(dtype)
-            else:
-                rounded = tuple(v.astype(x.dtype) for v in totals)
-                projected, = eval_jaxpr(body, traced.consts, *rounded)
+            projected = finish(totals)
             return jnp.where(active, projected, 0) if dropped else projected
 
         if scales is None:
@@ -133,7 +135,14 @@ def _project(x, matrices, ids, layer, *, activation=None, weights=None, initial=
     elements = tokens * slots * depth * width * len(matrices)
     read = tokens * slots * (depth * n * x.dtype.itemsize + depth * width * sum(
         bank.dtype.itemsize for bank in matrices))
-    name = 'expert_vectors_in' if activation is not None else 'expert_vectors_out'
+    name = ('dense_vector' if ids is None else
+            'expert_vectors_in' if activation is not None else 'expert_vectors_out')
+    if ids is not None:
+        read += ids.size * n * ids.dtype.itemsize
+    if weights is not None:
+        read += weights.size * n * weights.dtype.itemsize
+    if initial is not None:
+        read += initial.size * initial.dtype.itemsize
     return launches.pallas_call(
         kernel, name=name, grid=(count, n), interpret=routed.interpreted(),
         out_shape=outputs.output(dtype, count, width), compiler_params=triton.CompilerParams(num_warps=warps),
@@ -169,19 +178,32 @@ def projected(tokens, banks, indices, weights, initial, layer, *, activation, dr
     tensor = mesh.shape.get(TENSOR_AXIS, 1) if TENSOR_AXIS not in mesh.manual_axes else 1
     shards = tensor if hidden % tensor == 0 else 1
     parts = TENSOR_AXIS if shards > 1 else None
-    if not direct(generation.gpu_target(), *indices.shape, banks, shards):
+    axes = ('activation_batch', 'activation_length')[:tokens.ndim - 1]
+    batch = logical_spec(axes, tokens.shape[:-1])
+    layout = kept_axes(batch, lambda name: name != parts and name not in mesh.manual_axes)
+    local_ids, = shard_shapes((indices,), (layout,))
+    slots = indices.shape[-1]
+    if not direct(generation.gpu_target(), local_ids.size // slots, slots, banks, shards):
         return None
 
     def local(x, matrices, ids, scales, prior, index):
         *inputs, down = matrices
-        mid = _project(x, tuple(inputs), ids, index, activation=activation, dropped=dropped)
+        flat = x.reshape(-1, x.shape[-1])
+        ids, scales = ids.reshape(-1, slots), scales.reshape(-1, slots)
+        if prior is not None:
+            prior = prior.reshape(-1, prior.shape[-1])
+        mid = project(flat, tuple(inputs), ids, index, activation=activation, dropped=dropped, dtype=x.dtype)
         if parts is None:
-            return _project(mid, (down,), ids, index, weights=scales, initial=prior, dropped=dropped)
-        slots = _project(mid, (down,), ids, index, partial=True, dropped=dropped)
-        summed = jax.lax.psum(slots, parts).astype(x.dtype)
-        return combined.weighted_slots(summed.reshape(*ids.shape, down.shape[-1]), scales, prior)
+            out = project(mid, (down,), ids, index, weights=scales, initial=prior, dropped=dropped,
+                          dtype=x.dtype)
+        else:
+            products = project(mid, (down,), ids, index, dtype=jnp.float32, dropped=dropped)
+            summed = jax.lax.psum(products, parts).astype(x.dtype)
+            out = combined.weighted_slots(summed.reshape(*ids.shape, down.shape[-1]), scales, prior)
+        return out.reshape(*x.shape[:-1], down.shape[-1])
 
     prefix = (None,) if layer is not None else ()
     specs = (*(P(*prefix, None, None, parts) for _ in banks[:-1]), P(*prefix, None, parts, None))
-    layout = (P(), specs, P(), P(), None if initial is None else P(), None if layer is None else P())
-    return manual_map(local, layout, P())(tokens.astype(dtype), banks, indices, weights, initial, layer)
+    placed = (layout, specs, layout, layout, None if initial is None else layout,
+              None if layer is None else P())
+    return manual_map(local, placed, layout)(tokens.astype(dtype), banks, indices, weights, initial, layer)

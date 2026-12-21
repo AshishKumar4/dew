@@ -267,7 +267,7 @@ def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_comb
     from dew.nn import activations, moe
     from dew.nn.kernels import combined, generation
 
-    width, hidden, output = 95, 73, 81
+    width, hidden, output = 95, 73, 95
     experts, tokens, slots = 8, 2, 3
     gated = activation != 'relu2'
     names = ('gate_proj', 'up_proj', 'down_proj') if gated else ('up_proj', 'down_proj')
@@ -285,10 +285,11 @@ def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_comb
                 jnp.asarray(rng.normal(size=(tokens, output)), jnp.bfloat16))
 
     def decode(x, banks, weights, prior):
-        params = {name: {'kernel': moe.Layered(bank, jnp.int32(1))}
+        params = {name: {'kernel': bank}
                   for name, bank in zip(names, banks, strict=True)}
+        variables = moe.at_iteration({moe.BANKED_EXPERTS: params}, jnp.int32(1))
         with moe.inference_exchanges():
-            return layer.apply({'params': params}, x, weights, ids, initial=prior)
+            return layer.apply(variables, x, weights, ids, initial=prior)
 
     def reference(x, banks, weights, prior):
         def dot(rows, bank):
@@ -354,14 +355,14 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
 
 
 def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pins():
-    from dew.nn.kernels import generation, grouped_matmul, selection, tuning
+    from dew.nn.kernels import gemm, generation, grouped_matmul, selection, tuning
     from dew.nn.kernels.templates.product import declared
     from dew.nn.moe import inference_exchanges
 
     shape, dtype = jax.ShapeDtypeStruct, jnp.bfloat16
     weight = shape((1, 2048, 256), dtype)
     with generation.assumed('sm103'), inference_exchanges():
-        for rows, route in ((1, 'xla'), (16, 'xla'), (64, 'mosaic')):
+        for rows, route in ((1, 'vector'), (16, 'xla'), (64, 'mosaic')):
             binding = grouped_matmul.gmm_call(shape((rows, 2048), dtype), weight, shape((1,), jnp.int32),
                                                out_dtype=dtype, trans_rhs=False, interpret=False, dense=True)
             case = grouped_matmul.grouped_case(*binding, product=declared(dtype, None), whole=True)
@@ -371,3 +372,9 @@ def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pin
             assert pin is not None
             with tuning.pinned({type(op): pin}):
                 assert selection.decided(grouped_matmul.GROUPED, case).kernel == 'mosaic'
+
+    rng = np.random.default_rng(310)
+    x, w = (jnp.asarray(rng.integers(-2, 3, dims), dtype) for dims in ((1, 173), (173, 113)))
+    with generation.assumed("sm103", interpreted=True), generation.chosen(grouped_matmul="vector"):
+        found = gemm.gemm(x, w, None, out_dtype=dtype, interpret_on_cpu=True)
+    np.testing.assert_array_equal(found, x @ w)

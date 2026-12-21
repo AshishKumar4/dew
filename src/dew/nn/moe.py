@@ -1587,14 +1587,19 @@ def _dispatched[Parameters](
         capacity: int | None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
         combined: bool = False, wire: str | None = None, wire_dtype: Dtype | None = None) -> Projected:
-    """`expert_dispatch` past its checks, over the parameters it is given, `indices` the slots or the slots
-    and their counts (`expert_dispatch`'s `sizes`), which a dispatch sorting them where they are reads
-    alone; `combined`, its `input_weights` the slots' output weights and `initial` its sums' first term;
-    `wire`, the recipe an exchange moves the rows as (`expert_dispatch`'s)."""
+    """Dispatch the checked routes, their counts where supplied, and the selected local or exchange map."""
     indices, sizes = indices if isinstance(indices, tuple) else (indices, None)
     mesh = jax.sharding.get_abstract_mesh()
     shards = mesh.shape.get(EXPERT_AXIS, 1)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
+    if (not exchanging and not initializing and combined and input_weights is not None
+            and _cache.EXPERT_WIRE.value and isinstance(gathered_project, ExpertProjection)):
+        # Plan on the global banks, before the grouped dispatch gathers
+        # any partition of a bank that the active routes can use in place.
+        vector = gathered_project.decode(x, indices, parameters, input_weights, initial,
+                                         dropped=capacity is not None)
+        if vector is not None:
+            return vector, ()
     all_manual = set(mesh.axis_names) <= set(mesh.manual_axes)
     if not exchanging and (initializing or mesh.empty or all_manual):
         placed = None if mesh.empty or not mesh.explicit_axes else explicit_placement(jax.typeof(x))
@@ -1632,14 +1637,8 @@ def _dispatched[Parameters](
     tokens = logical_spec((*positions_axes, 'activation_embed'), x.shape)
     routing = logical_spec((*positions_axes, None), indices.shape)
     manual = spec_axes(tokens)
-    # A pipeline vmaps its stages with spmd_axis_name=stage, and a vmapped
-    # shard_map can split the new dimension only over an axis it holds
-    # manual; the operands, which name no stage, are replicated over it.
-    # A stage axis of one runs no pipeline (`pipeline_stages`) and stays
-    # automatic: held manual, it would have the map's transpose psum the
-    # tokens' cotangents over it in their own dtype, and XLA's CPU compiler
-    # aborts on such a bf16 all-reduce (its AllReducePromotion clones only a
-    # binary reducer, and JAX wraps this one's add in a sharding constraint).
+    # A pipeline's vmapped stage dimension must be manual. With one stage
+    # there is no pipeline or corresponding cotangent reduction.
     if mesh.shape.get(STAGE_AXIS, 1) > 1 and STAGE_AXIS not in mesh.manual_axes:
         manual.add(STAGE_AXIS)
     # Where every axis the map holds is Explicit, a parameter's spec is its type's (`_parameter_specs`).
@@ -1691,8 +1690,6 @@ def _dispatched[Parameters](
     x, indices, parameters, input_weights, initial, counted = placed_for_map(
         (tokens, routing, held, weighted, started, counts),
         (x, indices, parameters, input_weights, initial, counted), manual)
-    # The kernels carry no manual-axis type, so this map does not check them;
-    # MaxText hosts its gmm the same way.
     projected, observed = jax.shard_map(
         body, mesh=mesh, axis_names=manual, in_specs=(tokens, routing, held, weighted, started, counts),
         out_specs=(tokens if combined else P(*routing, None), P()), check_vma=False)(
@@ -1773,12 +1770,6 @@ def _sorted_locally[Parameters](
     own store could not write whole)."""
     top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
-    if (combined and input_weights is not None and isinstance(gathered_project, ExpertProjection)
-            and _cache.EXPERT_WIRE.value):
-        vector = gathered_project.decode(tokens, indices.reshape(-1, top_k), parameters,
-                                          input_weights.reshape(-1, top_k), initial, dropped=dropped)
-        if vector is not None:
-            return vector.reshape(*x.shape[:-1], vector.shape[-1]), ()
     experts = indices.ravel()
     order = expert_order(experts, num_experts)
 
@@ -2123,7 +2114,8 @@ class ExpertProjection:
         """Local active routes, before forming a sort or any group tables."""
         from dew.nn.kernels.templates.gemm import routed_vectors
 
-        if (self.implementation != 'auto' or any(self.delayed) or separate_activation(self.activation)
+        if (self.implementation != 'auto' or any(self.delayed) or isinstance(self.activation, Situ)
+                or separate_activation(self.activation)
                 or self.activation not in ('swiglu', 'geglu', 'relu2')):
             return None
         kernels = _one_layer(parameters)
@@ -2135,8 +2127,6 @@ class ExpertProjection:
         if any(isinstance(w, formats.NvFp4) or _recipe_takes_experts(w) for w in banks):
             return None
         activation = relu2 if self.activation == "relu2" else gated_hook(self.activation, self.swiglu_limit)
-        if initial is not None:
-            initial = initial.reshape(tokens.shape[0], -1)
         return routed_vectors.projected(tokens, banks, ids, weights, initial, layer,
                                         activation=activation, dropped=dropped, precision=self.precision,
                                         dtype=jnp.dtype(self.dtype))
