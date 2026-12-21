@@ -92,6 +92,8 @@ class GroupedCase:
     side by side (`beside`) or products chained (`chained`), which Mosaic GPU's launch alone takes."""
     groups: int = 1
     """Its group sizes' count (`gmm_call`'s and `tgmm_call`'s third argument), a dense call's one."""
+    stages: tuple[generation.Choice, ...] = ()
+    """Stages admitted by the fusion planner, including a cast with no tile callback."""
     stated: tuple = dataclasses.field(kw_only=True, compare=False, repr=False)
     """The arguments and options its call was bound from (`gmm_call`'s, `tgmm_call`'s), which its launch
     takes as stated where the route hands its epilogue off (`_output_launch`): the one statement of the call
@@ -599,7 +601,8 @@ own arguments, `_GMMS`' for a product, `_TGMMS`' for a kernel gradient."""
 
 
 @tuning.one_call
-def grouped_case(launches, arguments, options, *, product: Product, whole: bool) -> GroupedCase:
+def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
+                 stages: tuple[generation.Choice, ...] = ()) -> GroupedCase:
     """The `GroupedCase` of `launches` called with `arguments` and `options` (`gmm_call`, `tgmm_call`),
     its kind of call as they state it: a kernel gradient (exactly summed or not) from `tgmm_call`'s
     launches, an input gradient or a forward from `gmm_call`'s, dense or grouped; and whether the kernels
@@ -681,7 +684,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None,
-                       groups=groups, stated=(arguments, options))
+                       groups=groups, stated=(arguments, options), stages=stages)
 
 
 def _compound(call) -> tuple[str, tuple] | None:
@@ -809,11 +812,12 @@ def _hands_off(call) -> bool:
 
 
 def launched(launches, arguments, options, *, product: Product, whole: bool,
-             selected: generation.Route | None = None, visible_epilogue: bool = False):
+             selected: generation.Route | None = None, visible_epilogue: bool = False,
+             stages: tuple[generation.Choice, ...] = ()):
     """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it
     (`case_launch`, its case bound here)."""
-    return case_launch(grouped_case(launches, arguments, options, product=product, whole=whole),
-                       selected=selected, visible_epilogue=visible_epilogue)
+    case = grouped_case(launches, arguments, options, product=product, whole=whole, stages=stages)
+    return case_launch(case, selected=selected, visible_epilogue=visible_epilogue)
 
 
 def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
@@ -861,25 +865,11 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
     return _bound_launch(*case.call.bound[route.kernel])
 
 
-def _requested_stage(case: GroupedCase) -> generation.Choice | None:
-    """A stage the caller requires the product launch itself to execute."""
-    from .templates.gemm.wide import Narrowed
-
-    hooks = case.stated[1]['hooks']
-    if (isinstance(given_hook(hooks.epilogue), (StatedEpilogue, Narrowed))
-            and selection.forced(generation.Choice.GEMM_EPILOGUE) == 'fused'):
-        return generation.Choice.GEMM_EPILOGUE
-    if (isinstance(given_hook(hooks.prologue), StatedPrologue)
-            and selection.forced(generation.Choice.GEMM_PROLOGUE) == 'fused'):
-        return generation.Choice.GEMM_PROLOGUE
-    return None
-
-
 def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generation.Route:
     """`case_launch`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it
     found it unless it names a launch its operands' placement refuses (`GroupedCase.whole`; a preview of
     their shapes alone, row 13724) or whose hooks no tile runs, the call then selected again as it lies."""
-    stage = _requested_stage(case)
+    stage = next((choice for choice in case.stages if selection.forced(choice) == 'fused'), None)
     if selected is None or (not case.whole and selected.kernel not in ('xla', APART.name)) or (
             selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
         if stage is None:
@@ -890,14 +880,14 @@ def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generati
             # A smaller region can still honor the stage. Preserve the
             # backend's causes while the planner considers those variants.
             raise selection.KernelRefused(stage, 'fused', error.first, iter(error.refusals[1:])) from error
-    if stage is not None and selected.forced != XLA.name and not generation.draws():
-        # CUTLASS forms its inputs before the FFI call. A handed-off
-        # Mosaic epilogue likewise runs after the product.
-        if selected.kernel != MOSAIC.name or (stage == generation.Choice.GEMM_EPILOGUE
-                                               and _hands_off(case.call)):
-            reason = selected.refusal or selection.Refusal(
-                'stage', f"{selected.kernel} cannot run {stage} inside this product", row=INHERENT)
-            raise selection.KernelRefused(stage, 'fused', reason, iter(()))
+    if stage is None or selected.forced == XLA.name or generation.draws():
+        return selected
+    # CUTLASS forms its inputs before the FFI call. A handed-off
+    # Mosaic epilogue likewise runs after the product.
+    if selected.kernel != MOSAIC.name or (stage == generation.Choice.GEMM_EPILOGUE and _hands_off(case.call)):
+        reason = selected.refusal or selection.Refusal(
+            'stage', f"{selected.kernel} cannot run {stage} inside this product", row=INHERENT)
+        raise selection.KernelRefused(stage, 'fused', reason, iter(()))
     return selected
 
 
