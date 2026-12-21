@@ -416,7 +416,8 @@ def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pin
             np.testing.assert_array_equal(found, rows @ w)
         with inference_exchanges(), generation.routes() as routes:
             found = gemm.gemm(x[:1], w.T, None, transpose_rhs=True, out_dtype=dtype, interpret_on_cpu=True)
-    assert {route.kernel for route in routes if route.choice is generation.Choice.GROUPED_MATMUL} == {'vector'}
+    grouped = {route.kernel for route in routes if route.choice is generation.Choice.GROUPED_MATMUL}
+    assert grouped == {'vector'}
     np.testing.assert_array_equal(found, x[:1] @ w)
 
 
