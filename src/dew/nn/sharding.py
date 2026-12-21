@@ -1234,7 +1234,7 @@ def leading_row(stacked, index: tuple[int, ...]):
         contrib = jnp.where(owns, row, jnp.zeros((), row.dtype))
         return jax.lax.psum(contrib, lead_axes)
 
-    with anchor_mesh_scope(stacked)[0]:
+    with typed_mesh(stacked):
         return jax.jit(jax.shard_map(
             take_one, mesh=raw.mesh, axis_names=frozenset(lead_axes),
             in_specs=(lead_spec,), out_specs=jax.sharding.PartitionSpec(), check_vma=False,
