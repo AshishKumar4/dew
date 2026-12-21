@@ -746,12 +746,15 @@ def _assert_whole_and_alternate_deadlines(ci, tmp_path) -> None:
     })
     assert [e.get("unresolved_deadline") for e in localized_alt] == [None, 900.0, 900.0, None]
     assert localized_alt[0]["weight"] >= 950.0 and localized_alt[3]["weight"] < 500.0
-    # Active newer 900 s deadline with changed members beside older 950 s completed p90 localizes (19110).
+    # Active newer 900 s deadline with changed members beside older 950 s completed p90 localizes (19110),
+    # while process-variant deadlines (`#@prepare-sm90`, `#1/2@prepare-sm90`) never taint ordinary planning.
     active_dl = _planned_file(ci, 480.0, {
         "rows": {f"3.12:{f}#1/4": 50.0, f"3.12:{f}#2/4": 950.0, f"3.12:{f}#3/4": 50.0, f"3.12:{f}#4/4": 50.0},
         "row_members": {f"3.12:{f}#2/4": [f"{f}::test_2", f"{f}::test_3"]},
         "active_deadlines": {
             f"3.12:{f}#2/4": {"seconds": 900.0, "members": [f"{f}::test_3", f"{f}::test_4"]},
+            f"3.12:{f}#@prepare-sm90": {"seconds": 900.0},
+            f"3.12:{f}#1/2@prepare-sm90": {"seconds": 900.0},
         },
     })
     assert [e.get("unresolved_deadline") for e in active_dl] == [None, 900.0, 900.0, None]

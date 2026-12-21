@@ -918,31 +918,23 @@ class PlannedFile(NamedTuple):
     whole: Any = None
     extra_deadlines: tuple[Any, ...] = ()
 
-    def risk_samples(self, limit: float) -> tuple[Any, ...]:
-        """All untrusted or over-limit risk observations under `limit`, separate from additive work."""
-        found: list[Any] = []
+    def needs_groups(self, held: float) -> bool:
+        """Whether this file enters `file_groups`: additive `seconds > held`, or any untrusted/over-limit
+        risk observation under `cuts.keep_limit(session, held)` (short-circuiting)."""
+        if self.seconds is not None and self.seconds > held:
+            return True
+        limit = ci.cuts.keep_limit(ci.session, held)
         if (
             self.whole is not None
             and not self.whole.is_proven_complete()
             and self.whole.risk_seconds(limit) is not None
         ):
-            found.append(self.whole)
-        if self.cut is not None and self.cut.samples:
-            found.extend(
-                sample for sample in self.cut.samples.values()
-                if sample.risk_seconds(limit) is not None
-            )
-        found.extend(
-            sample for sample in self.extra_deadlines
-            if sample.risk_seconds(limit) is not None
-        )
-        return tuple(found)
-
-    def needs_groups(self, held: float) -> bool:
-        """Whether this file enters `file_groups`: additive `seconds > held` or any risk sample."""
-        if self.seconds is not None and self.seconds > held:
             return True
-        return bool(self.risk_samples(ci.cuts.keep_limit(ci.session, held)))
+        if self.cut is not None and self.cut.samples and any(
+            sample.risk_seconds(limit) is not None for sample in self.cut.samples.values()
+        ):
+            return True
+        return any(sample.risk_seconds(limit) is not None for sample in self.extra_deadlines)
 
 
 def _with_basis(

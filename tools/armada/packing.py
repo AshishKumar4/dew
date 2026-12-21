@@ -114,8 +114,8 @@ def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "Cu
     if isinstance(raw_active := timings.get("active_deadlines"), Mapping):
         for row_name, entry in raw_active.items():
             if ":" in row_name and isinstance(entry, Mapping) and "seconds" in entry:
-                row_py, row_file, _ = ci.parsed_row(row_name)
-                if row_py == python:
+                row_py, row_file, row_group = ci.parsed_row(row_name)
+                if row_py == python and (row_group == "" or ci.cuts.CUT.fullmatch(row_group)):
                     raw_m = entry.get("members")
                     mems = frozenset(str(m) for m in raw_m) if isinstance(raw_m, list) and raw_m else None
                     grouped_active.setdefault((row_py, row_file), []).append(
