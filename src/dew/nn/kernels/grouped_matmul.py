@@ -861,24 +861,43 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
     return _bound_launch(*case.call.bound[route.kernel])
 
 
+def _requested_stage(case: GroupedCase) -> generation.Choice | None:
+    """A stage the caller requires the product launch itself to execute."""
+    from .templates.gemm.wide import Narrowed
+
+    hooks = case.stated[1]['hooks']
+    if (isinstance(given_hook(hooks.epilogue), (StatedEpilogue, Narrowed))
+            and selection.forced(generation.Choice.GEMM_EPILOGUE) == 'fused'):
+        return generation.Choice.GEMM_EPILOGUE
+    if (isinstance(given_hook(hooks.prologue), StatedPrologue)
+            and selection.forced(generation.Choice.GEMM_PROLOGUE) == 'fused'):
+        return generation.Choice.GEMM_PROLOGUE
+    return None
+
+
 def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generation.Route:
     """`case_launch`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it
     found it unless it names a launch its operands' placement refuses (`GroupedCase.whole`; a preview of
     their shapes alone, row 13724) or whose hooks no tile runs, the call then selected again as it lies."""
+    stage = _requested_stage(case)
     if selected is None or (not case.whole and selected.kernel not in ('xla', APART.name)) or (
             selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
-        from .templates.gemm.wide import Narrowed
-
-        # The caller can name a fused stage without naming the backend.
-        # Prefer the launch that can carry that stage over a measured bare
-        # dot. Selection still honors explicit backends and hard constraints.
-        hooks = case.stated[1]['hooks']
-        producer = (isinstance(given_hook(hooks.prologue), StatedPrologue)
-                    and selection.forced(generation.Choice.GEMM_PROLOGUE) == 'fused')
-        consumer = (isinstance(given_hook(hooks.epilogue), (StatedEpilogue, Narrowed))
-                    and selection.forced(generation.Choice.GEMM_EPILOGUE) == 'fused')
-        preference = (MOSAIC.name, XLA.name) if producer or consumer else ()
-        return selection.decided(GROUPED, case, preference=preference)
+        if stage is None:
+            return selection.decided(GROUPED, case)
+        try:
+            selected = selection.decided(GROUPED, case, preference=(MOSAIC.name, XLA.name))
+        except selection.KernelRefused as error:
+            # A smaller region can still honor the stage. Preserve the
+            # backend's causes while the planner considers those variants.
+            raise selection.KernelRefused(stage, 'fused', error.first, iter(error.refusals[1:])) from error
+    if stage is not None and selected.forced != XLA.name and not generation.draws():
+        # CUTLASS forms its inputs before the FFI call. A handed-off
+        # Mosaic epilogue likewise runs after the product.
+        if selected.kernel != MOSAIC.name or (stage == generation.Choice.GEMM_EPILOGUE
+                                               and _hands_off(case.call)):
+            reason = selected.refusal or selection.Refusal(
+                'stage', f"{selected.kernel} cannot run {stage} inside this product", row=INHERENT)
+            raise selection.KernelRefused(stage, 'fused', reason, iter(()))
     return selected
 
 

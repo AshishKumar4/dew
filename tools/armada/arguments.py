@@ -103,6 +103,10 @@ def parser(pythons: Sequence[str], deadline: float) -> argparse.ArgumentParser:
     lane.add_argument("--cache", help="the test cache's policy (`policy`): every lane's but a prepare's")
     lane.add_argument("--processes", type=int, required=True, help="the most test files running at once")
     lane.add_argument("--deadline", type=float, default=3600.0, help="seconds a file may run")
+    lane.add_argument("--task-deadline", type=float, default=None,
+                      help="whole-lane deadline in seconds; each unit receives only remaining time")
+    lane.add_argument("--expected-rows", default=None,
+                      help="space-separated planned row names emitted stale if deadline expires pre-run")
     operations.add_parser("gangs")
     versions = operations.add_parser("pythons")
     versions.add_argument("--check", action="store_true",

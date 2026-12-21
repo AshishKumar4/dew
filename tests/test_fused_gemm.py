@@ -88,6 +88,7 @@ def test_a_named_stage_can_select_its_launch_without_overriding_a_named_product(
 def test_a_forced_prologue_cannot_disappear_when_the_bare_product_is_legal():
     from dew import algebra
     from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.templates import layers
 
     def project(rows, matrix):
         return rows.astype(jnp.bfloat16) @ matrix
@@ -100,12 +101,41 @@ def test_a_forced_prologue_cannot_disappear_when_the_bare_product_is_legal():
             jax.eval_shape(run, *args)
         assert error.value.choice == generation.Choice.GEMM_PROLOGUE
         assert error.value.first.code == "dtype_changes"
+        with generation.chosen(gemm_prologue="fused"):
+            plan = layers.plan(jax.make_jaxpr(project)(*args).jaxpr)
+        for planned in (plan.today, plan.search):
+            region, = planned
+            assert region.passed is None and any(segment.refused for segment in region.variants)
         with generation.chosen(grouped_matmul="xla", gemm_prologue="fused"):
             assert jax.eval_shape(run, *args).dtype == jnp.bfloat16
 
 
+@pytest.mark.parametrize("stage", ["gemm_prologue", "gemm_epilogue"])
+def test_a_named_stage_must_run_inside_the_selected_backend(monkeypatch, stage):
+    from test_dense import _stand_in_cutlass
+
+    from dew import algebra
+    from dew.nn.kernels.selection import KernelRefused
+
+    _stand_in_cutlass(monkeypatch)
+    x = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((512, 256), x.dtype)
+    bias = jax.ShapeDtypeStruct((256,), x.dtype)
+
+    def projection(x, w, bias):
+        return (x * jnp.bfloat16(0.5)) @ w if stage == "gemm_prologue" else x @ w + bias
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="cutlass"):
+        run = algebra.rewritten(projection, kernels=True)
+        assert jax.eval_shape(run, x, w, bias).shape == (256, 256)
+        with generation.chosen(**{stage: "fused"}), pytest.raises(KernelRefused) as error:
+            jax.eval_shape(run, x, w, bias)
+        assert error.value.choice == stage
+
+
 def _weight_gradient(x, dy):
-    return jax.lax.dot_general(x, dy, (((0,), (0,)), ((), ()))).astype(jnp.float32)
+    rows = tuple(range(x.ndim - 1))
+    return jax.lax.dot_general(x, dy, ((rows, rows), ((), ()))).astype(jnp.float32)
 
 
 def test_a_weight_gradient_can_request_its_store_on_a_measured_xla_cell():
@@ -133,10 +163,11 @@ def test_weight_gradient_casts_follow_the_epilogue_choice():
 
     operand = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        for fn in (dense, grouped_kernel_gradient):
+        batched = operand.update(shape=(2, 128, 256))
+        for fn, given in ((dense, operand), (dense, batched), (grouped_kernel_gradient, operand)):
             for stage in ("xla", "fused"):
                 with generation.chosen(gemm_epilogue=stage), tuning.seen() as seen:
-                    out = jax.eval_shape(algebra.rewritten(fn, kernels=True), *(operand,) * 4)
+                    out = jax.eval_shape(algebra.rewritten(fn, kernels=True), *(given,) * 4)
                 gradient, = [c.arguments.arguments for c in seen
                              if isinstance(c.op, grouped_matmul.MosaicTgmm)]
                 assert (gradient["hooks"].epilogue is not None) == (stage == "fused")
