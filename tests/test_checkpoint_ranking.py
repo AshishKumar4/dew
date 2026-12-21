@@ -352,11 +352,16 @@ def _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path) -> None:
     import datetime
     import time
 
+    from dew.training import Observe
+
     clock_val = [100.0]
 
     def fake_clock() -> float:
-        clock_val[0] += 0.6
         return clock_val[0]
+
+    def tick_step(_st) -> int:
+        clock_val[0] += 0.6
+        return int(_st.step)
 
     timed_tracker = RecordingTracker()
     timed_ckpt = Checkpoints(str(tmp_path / "timed_eval"))
@@ -365,7 +370,8 @@ def _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path) -> None:
         Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=timed_tracker,
                 checkpoints=timed_ckpt).fit(
             dataset(train=Training), steps=5, checkpoint_every=datetime.timedelta(seconds=1.0),
-            eval_every="checkpoint", log_every=1, validation=two_suites())
+            eval_every="checkpoint", log_every=1, validation=two_suites(),
+            observe=Observe(1, tick_step))
     timed_evals = sorted({at for at, scalars in timed_tracker.scalars if "near/loss" in scalars})
     assert 1 <= len(timed_evals) < 5, timed_evals
     with pytest.raises(ValueError):
