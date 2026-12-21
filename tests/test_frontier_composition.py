@@ -594,9 +594,10 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         "linear_attention": {"mixer": {"class": "gated_delta_net", "fields": gdn}},
         "full_attention": {"mixer": {"class": "qsa_attention", "fields": qsa}},
     }
+    read_at = TimeReads(knots=2, anchor_shift=True, shortcut=False)
     rule = ResidualReads(
         block_size=2,
-        read_at=TimeReads(knots=2, anchor_shift=True, shortcut=False),
+        read_at=read_at,
         previous_weight=0.0,
         adapter_rank=32,
         step_gate=False,
@@ -655,7 +656,7 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         bins = assembled.binaries(compiled)
     assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
     _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, batch=batch,
-                                          seq_len=seq_len, product=rule.read_at.knots * rule.adapter_rank)
+                                          seq_len=seq_len, product=read_at.knots * rule.adapter_rank)
 
 
 def _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, *,
