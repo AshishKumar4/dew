@@ -1024,6 +1024,24 @@ def test_a_pool_of_one_page_serves_a_request_whose_footprint_fills_it():
     assert_same_draws(ticket.result(), lone("1234", 1, key=0))
 
 
+def test_a_prompt_seated_behind_an_unadmitted_writer_of_its_page_computes_its_own_keys():
+    """Three slots over a prefix cache of pages of four, one prompt a step (`admission=1`): of three requests
+    seated in one step, the first prefills; the second, whose full first page the third shares, waits for a
+    later step, so the third names no page of the second's as written this step (`Pages.reserve`'s `whole`),
+    and withdrawn before its step, the second leaves the third to compute those keys itself: it draws what
+    it draws alone (row: the third read keys the withdrawn second never wrote)."""
+    lone = task(Sampling(temperature=0.0))
+    server = Server.from_task(lone, slots=3, capacity=128, admission=1,
+                              cache=PagedKV(page_size=4, pages=24, prefix_cache=True))
+    first, second, third = (server.submit(prompt, 6, key=key)
+                            for key, prompt in enumerate(("98765", "1234567", "1234568")))
+    server.step()
+    server.cancel(second)
+    server.run()
+    assert_same_draws(first.result(), lone("98765", 6, key=0))
+    assert_same_draws(third.result(), lone("1234568", 6, key=2))
+
+
 def test_speculative_rows_over_a_tight_pool_write_their_own_pages_alone_and_replay_their_unfed_draw():
     """Sampled speculative blocks (`Speculative(block=3)`) over pages of four. A row whose budget's last token
     would land past its footprint's pages (a prompt of three and a budget of six: eight slots, two pages)

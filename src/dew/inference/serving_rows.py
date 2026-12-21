@@ -16,18 +16,11 @@ from dew.batch import Variables
 from dew.inference.pages import Pages, States, prefix_hashes
 from dew.inference.serving_kernel import Dense, Paged, Placement, row_state
 from dew.nn.kv_cache import POOLED, is_paged, leaf_name, row_axis
+from dew.sampling.strategies import written_slots
 
 if TYPE_CHECKING:
     from dew.inference.serving import Ticket
     from dew.sampling.strategies import Speculative
-
-
-def written_slots(prompt: int, budget: int) -> int:
-    """The slots a row's cache ever holds, its write footprint: its `prompt` and every one of its `budget`
-    draws but its last, which no step feeds, sampled a token a step or drawn a speculative block a step,
-    whose verify feeds no token past its budget's last (`block_step`). What a pool admits a request by
-    (`PagedRows.refuse`), seats and grows its row to (`Row.most`)."""
-    return prompt + budget - 1
 
 
 def call_writes(decode_steps: int, plan: Speculative | None, *, admitting: bool = False) -> int:
@@ -116,7 +109,8 @@ class Row:
 
     @property
     def most(self) -> int:
-        """The slots the row's cache ever holds (`written_slots`) of its request's prompt and budget."""
+        """The slots the row's cache ever holds (`written_slots`) of its request's prompt and budget, a token
+        a step or a speculative block a step, as a server draws them."""
         return written_slots(len(self.asked), self.budget)
 
 
@@ -151,15 +145,16 @@ class DenseRows:
     def refuse(self, length: int, budget: int) -> None:
         """The capacity check `check_inputs` makes covers a dense row."""
 
-    def seat(self, queue: deque[Row], free: list[list[int]], admission: int,
+    def seat(self, queue: deque[Row], free: list[list[int]], room: list[int],
              claimed: Callable[[Row], bool]) -> list[tuple[int, Row]]:
-        """Seat queued requests in order; `free` is each group's free slots. A request whose ticket is no
-        longer `claimed` (cancelled while it waited) leaves the queue unseated."""
+        """Seat queued requests in order, as many in each group as its prompt pieces this step leave `room`
+        for (`Server._seated`); `free` is each group's free slots. A request whose ticket is no longer
+        `claimed` (cancelled while it waited) leaves the queue unseated."""
         seated: list[tuple[int, Row]] = []
         taken = [0] * len(free)
         while queue:
             open_groups = [group for group, slots in enumerate(free)
-                           if taken[group] < min(admission, len(slots))]
+                           if taken[group] < min(room[group], len(slots))]
             if not open_groups:
                 break
             group = max(open_groups, key=lambda group: len(free[group]) - taken[group])
@@ -279,11 +274,13 @@ class PagedRows:
         it holds as many as it did where not."""
         return self.pages[row.group].grow(row.pages, self.needed(row.due))
 
-    def seat(self, queue: deque[Row], free: list[list[int]], admission: int,
+    def seat(self, queue: deque[Row], free: list[list[int]], room: list[int],
              claimed: Callable[[Row], bool]) -> list[tuple[int, Row]]:
         """Seat queued requests in order while some group's part of the pool covers the next one. A row
-        prefilling the rest of its prompt in the step it is seated in writes its full prompt pages in it,
-        which a prompt seated after it in the step names at once (`Pages.reserve`'s `whole`); so a request
+        prefilling the rest of its prompt in the step it is seated in, one of the first its group's `room`
+        for this step's prompt pieces takes (`Server._seated`), writes its full prompt pages in it, which a
+        prompt seated after it in the step names at once (`Pages.reserve`'s `whole`); a row seated past that
+        room writes them in a later step, which no prompt names before it publishes them; so a request
         whose ticket is no longer `claimed` (cancelled while it waited) gives its reservation back before
         any later prompt names its pages, and leaves the queue unseated. `short` is the pages a part lacked
         for the request that stopped the seating while a slot was free, 0 where none did: the pages a pool
@@ -304,7 +301,8 @@ class PagedRows:
             for group in open_groups:
                 part = self.pages[group]
                 held = len(part.shared(row.prompt, row.salt)) * part.size
-                whole = self.chunk is None or len(row.prompt) - held <= self.chunk
+                whole = (taken[group] < room[group]
+                         and (self.chunk is None or len(row.prompt) - held <= self.chunk))
                 reserved = part.reserve(row.prompt, total, row.salt, whole=whole)
                 if reserved is not None:
                     row.pages, row.prefilled, entry, row.writing = reserved

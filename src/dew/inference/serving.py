@@ -1580,7 +1580,11 @@ class Server:
         free = [[slot for slot in range(group * size, (group + 1) * size)
                  if slot not in self._rows and slot not in self._holding and slot not in self._retiring]
                 if group in self._local else [] for group in range(self.groups)]
-        seated = [] if part else self.rows.seat(self._waiting.queue, free, share, self._claimed)
+        # Each group's prompt pieces left this step: its share, less its rows still prefilling, which take
+        # theirs first (`pending` below).
+        room = [share - sum(slot // size == group and row.prefilled < len(row.prompt)
+                            for slot, row in self._rows.items()) for group in range(self.groups)]
+        seated = [] if part else self.rows.seat(self._waiting.queue, free, room, self._claimed)
         if (not part and isinstance(self.rows, PagedRows) and self.rows.short
                 and self.rows.pages[0].count < self.rows.most):
             part = self._wanted(self.rows.short)
@@ -1851,32 +1855,20 @@ class Server:
                 context_lengths[index] = len(row.context)
             if final[index]:
                 self.rows.prefilled(row)
-        placed = self._placed([
-            tokens,
-            valid,
-            slots,
-            budgets,
-            _row_keys(tuple(keys), seeds, seeded, folds, continuations, self.prng),
-            tables,
-            cursors,
-            final,
-            history,
-            history_valid,
-            adapters,
-            passes,
-            steps,
-            automatons,
-            unfed,
-            *([] if cross is None else [contexts, context_lengths]),
-            *pieces.values(),
-        ])
-        conditioning = {} if cross is None else {CONTEXT: placed[15], CONTEXT_LENGTHS: placed[16]}
-        fields = {VALIDITY_FIELD: placed[1], **dict(zip(pieces, placed[len(placed) - len(pieces):],
-                                                          strict=True))}
-        names = ("slots", "budgets", "keys", "tables", "cursors", "final", "history", "history_valid",
-                 "adapters", "passes", "steps", "automatons", "pending")
-        return Admission(ModelInputs(placed[0], fields, conditioning), **dict(zip(names, placed[2:15],
-                                                                                   strict=True)))
+        # One named tree of the admission's arrays, placed whole: its inputs, their fields and conditioning,
+        # and each row's own.
+        placed = self._placed({
+            "tokens": tokens,
+            "fields": {VALIDITY_FIELD: valid, **pieces},
+            "conditioning": {} if cross is None else {CONTEXT: contexts, CONTEXT_LENGTHS: context_lengths},
+            "rows": {"slots": slots, "budgets": budgets,
+                     "keys": _row_keys(tuple(keys), seeds, seeded, folds, continuations, self.prng),
+                     "tables": tables, "cursors": cursors, "final": final, "history": history,
+                     "history_valid": history_valid, "adapters": adapters, "passes": passes, "steps": steps,
+                     "automatons": automatons, "pending": unfed},
+        })
+        return Admission(ModelInputs(placed["tokens"], placed["fields"], placed["conditioning"]),
+                         **placed["rows"])
 
     @functools.cached_property
     def _grammar_tables(self) -> tuple[np.ndarray, np.ndarray]:
@@ -1895,14 +1887,16 @@ class Server:
             state = int(transitions[state, classes[token]])
         return state
 
-    def _placed(self, local: list) -> list[jax.Array]:
+    def _placed[T](self, local: T) -> T:
         """This process's rows of an admission's arrays placed as the admission is (`_admitted`): every row
         where one process holds the mesh, and on a mesh over several, the admission's global arrays made
         of each process's rows."""
         if not self.pooled:
             return jax.device_put(local, self._admitted)
         assert self._admitted is not None, "a server over several processes is on a mesh"
-        return [jax.make_array_from_process_local_data(self._admitted, np.asarray(leaf)) for leaf in local]
+        admitted = self._admitted
+        return jax.tree.map(lambda leaf: jax.make_array_from_process_local_data(admitted, np.asarray(leaf)),
+                            local)
 
     def _settle(self) -> None:
         """Read the previous call's draws into their rows, iteration by
@@ -2322,6 +2316,9 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
         part = min(most, rows * -(-min(capacity, SHARED_PAGES_FROM) // layout.page_size))
     else:
         most = part = layout.pages // groups
+        if part * groups != layout.pages or not part:
+            raise ValueError(f"pages ({layout.pages}) split over the {groups} groups the mesh splits rows "
+                             "into, each holding one at least")
     pages = [Pages(part, layout.page_size, prefix_cache=prefix_cache, host=host // groups)
              for _ in range(groups)]
     # Only a model that declares its layout has a paged one; the default pages nothing. Each part lays its
