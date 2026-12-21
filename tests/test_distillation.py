@@ -2391,7 +2391,7 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
     for p_u, p_s in zip(jax.tree.leaves(g_un), jax.tree.leaves(g_sh), strict=True):
         np.testing.assert_array_equal(np.asarray(p_s), np.asarray(p_u))
 
-    _check_shared_frozen_hosted_and_featured(student_obj, teacher_obj, shared_paths, batch)
+    _check_shared_frozen_hosted_and_featured(model, base_vars, student_obj, teacher_obj, shared_paths, batch)
     # Deterministic identical pytree across AOT (`ShapeDtypeStruct`), live host-backed, and resumed runs.
     def _to_abstract(tree):
         return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), tree)
@@ -2455,18 +2455,21 @@ def _check_shared_frozen_refused(model, student_obj, teacher_obj, base_vars, sha
             draw()
 
 
-def _check_shared_frozen_hosted_and_featured(student_obj, teacher_obj, shared_paths, batch) -> None:
+def _check_shared_frozen_hosted_and_featured(model, base_vars, student_obj, teacher_obj, shared_paths, batch
+                                              ) -> None:
     """A run whose CPU owns its variables (`Layout(host=...)`) steps on a snapshot holding the frozen leaves
-    among its parameters (`dew.batch.thaw`), which its teacher reads the ones outside its banked layer stack
-    from; paired features discover their axes and projections over a fresh draw, its frozen leaves among its
-    parameters, the teacher's drawn alike and held once."""
+    among its parameters (`dew.batch.thaw`), which its teacher reads them from, a student freezing the leaves
+    outside its banked layer stack; paired features discover their axes and projections over a fresh draw,
+    its frozen leaves among its parameters, the teacher's drawn alike and held once."""
+    from dew.batch import FROZEN, freeze, leaves_by_path
     from dew.nn.kernels import generation
 
-    unstacked = tuple(path for path in shared_paths if not path[0].startswith("layers_"))
-    assert unstacked
+    outside = freeze(base_vars, lambda path: path[1].startswith("layers_"))
+    unstacked = tuple(sorted(leaves_by_path(outside[FROZEN])))
     with generation.chosen(layer_scan="scanned"):
         hosted = Trainer(
-            DistillationObjective(student_obj, teacher_obj, alpha=0.25, shared_frozen=unstacked),
+            DistillationObjective(LMObjective(model, 8, ema_decay=None, variables=outside), teacher_obj,
+                                  alpha=0.25, shared_frozen=unstacked),
             optax.sgd(0.01), key=jax.random.key(7), mesh=MeshSpec().build(jax.devices()[:1]),
             advanced=TrainerAdvanced(layout=Layout(host=("variables",), min_shard=1, tolerance=1.)))
         assert int(hosted.fit(batch, steps=1, log_every=100).step) == 1
