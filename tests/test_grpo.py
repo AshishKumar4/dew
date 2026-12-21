@@ -637,21 +637,29 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
                                  mlp_features=16, max_seq_len=8, dtype="float32")
     lm_tr = Trainer(LMObjective(lm_model, 7), optax.sgd(0.01),
                     mesh=MeshSpec().build(jax.devices()[:1]), key=jax.random.key(0))
-    drains = [0]
     real_read_taken = trainer_mod.read_taken
 
-    def count_drains(*args, **kwargs):
-        drains[0] += 1
-        return real_read_taken(*args, **kwargs)
+    def run_blocking_drains(observe_every: int):
+        blocking = [0]
 
-    obs = Observe(1000, lambda st: int(st.step))
-    lm_ds = Pipeline(Memory(
-        [{"text": np.ones((8,), np.int32)} for _ in range(12)])).batch(2).map(_NoopDeviceStep())
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(trainer_mod, "read_taken", count_drains)
-        lm_tr.fit(lm_ds, steps=3, log_every=100, observe=obs)
-    assert drains[0] == 1, drains
-    assert obs.values == [(3, 3)], obs.values
+        def count_drains(*args, **kwargs):
+            if kwargs.get("wait", True) and kwargs.get("agree", True):
+                blocking[0] += 1
+            return real_read_taken(*args, **kwargs)
+
+        obs = Observe(observe_every, lambda st: int(st.step))
+        lm_ds = Pipeline(Memory(
+            [{"text": np.ones((8,), np.int32)} for _ in range(12)])).batch(2).map(_NoopDeviceStep())
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(trainer_mod, "read_taken", count_drains)
+            lm_tr.fit(lm_ds, steps=3, log_every=100, observe=obs)
+        return blocking[0], obs.values
+
+    sparse_drains, sparse_vals = run_blocking_drains(1000)
+    every_drains, every_vals = run_blocking_drains(1)
+    assert sparse_vals == [(3, 3)], sparse_vals
+    assert every_vals == [(1, 1), (2, 2), (3, 3)], every_vals
+    assert every_drains - sparse_drains == 2, (sparse_drains, every_drains)
 
 
 def _score_selected_table(h, mat, sc, bi, t_arg, hi_arg, hl_arg, lp_arg, as_arg, *,
