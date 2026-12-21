@@ -207,7 +207,7 @@ def _heard(event: str, duration_secs: float, **metadata: str | int) -> None:
     with _open_lock:
         for compiles in _open:
             compiles.heard(kind, duration_secs, metadata, cache)
-    if _held.depth:
+    if _cache.in_executable_only():
         raise ExecutableOnly(f"{event} in a process held to loaded programs alone (executable_only): a "
                              "program compiled ahead was missing, or code traced around it")
 
@@ -226,6 +226,11 @@ def _listening() -> None:
             _listener.append(True)
 
 
+def in_executable_only() -> bool:
+    """Whether the current thread is inside an `executable_only` block forbidding new JAX traces."""
+    return _cache.in_executable_only()
+
+
 @contextlib.contextmanager
 def executable_only() -> Iterator[None]:
     """Within the block, on this thread, a trace, a lowering or a backend compile raises `ExecutableOnly` as
@@ -234,11 +239,8 @@ def executable_only() -> Iterator[None]:
     its step ends, so this stops a run, not the step itself; that no compile ran anywhere in a run, children
     included, is its compilers' own dumps left empty (`dew.training.ahead.dumps`, `compiled_in`)."""
     _listening()
-    _held.depth += 1
-    try:
+    with _cache.enter_executable_only():
         yield
-    finally:
-        _held.depth -= 1
 
 
 class Compiles:

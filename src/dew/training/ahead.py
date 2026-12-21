@@ -611,19 +611,24 @@ class AheadOfTime:
         """Whether this artifact's local pre-trace key, target, and build facts match `live_key` and
         `devices` without deserializing executables (checked across ranks before loading, rows 18790,
         18876, 18939)."""
-        if (self.pretrace_key is None or live_key is None or live_key != self.pretrace_key
+        if self.pretrace_key is None or live_key is None:
+            return False
+        # Normalize legacy version-1 keys that recorded redundant `"tpu_compiler"` (BuildTarget owns it).
+        stored_key = {k: v for k, v in self.pretrace_key.items() if k != "tpu_compiler"}
+        current_key = {k: v for k, v in live_key.items() if k != "tpu_compiler"}
+        if (current_key != stored_key
                 or self.built is None or (has_sampled and self.sampled is None)
                 or (has_prepare != (self.prepare is not None))):
             return False
         found = list(devices)
         if not compiling.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
             return False
-        if self.built.differences(BuildTarget.of(found)):
+        live = BuildTarget.of(found)
+        if self.built.differences(live):
             return False
-        if found and found[0].platform == "tpu":
-            tpu_compiler = tpu_compiler_identity()
-            if tpu_compiler is None or self.pretrace_key.get("tpu_compiler") != tpu_compiler:
-                return False
+        if found and found[0].platform == "tpu" and (
+                self.built.tpu_compiler is None or live.tpu_compiler is None):
+            return False
         return not (found and found[0].platform == "gpu" and not self._supports_device(gpu_target()))
 
     def load_pretraced(
@@ -665,10 +670,14 @@ class AheadOfTime:
 
 
 def autotune_digest(devices: Sequence) -> str:
-    """Digest of autotune state affecting compiled executables: `compiling.autotuned(devices)` plus any
+    """Digest of autotune state affecting compiled executables: GPU `compiling.autotuned(devices)` plus any
     loaded autotune results file or per-fusion autotune cache directory from `XLA_FLAGS` (row 18761)."""
+    found = list(devices)
+    tuned = bool(found) and found[0].platform == "gpu" and compiling.autotuned(found)
+    parts: list[object] = [tuned]
+    if not tuned:
+        return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
     flags = os.environ.get("XLA_FLAGS", "")
-    parts: list[object] = [compiling.autotuned(devices)]
     for name, span in _xla_flags.spans(flags):
         if name == "--xla_gpu_load_autotune_results" and "=" in span:
             path = Path(span.split("=", 1)[1].strip("'\""))
@@ -679,8 +688,10 @@ def autotune_digest(devices: Sequence) -> str:
         elif name == "--xla_gpu_per_fusion_autotune_cache_dir" and "=" in span:
             path = Path(span.split("=", 1)[1].strip("'\""))
             if path.is_dir():
-                entries = sorted((entry.name, entry.stat().st_size, entry.stat().st_mtime_ns)
-                                 for entry in path.iterdir() if entry.is_file())
+                entries = sorted(
+                    (entry.relative_to(path).as_posix(), hashlib.sha256(entry.read_bytes()).hexdigest())
+                    for entry in path.rglob("*") if entry.is_file()
+                )
                 parts.append((name, entries))
             else:
                 parts.append((name, str(path)))
@@ -691,22 +702,12 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
                      mesh_shape: Mapping[str, int], links: Mapping[str, Link],
                      gathered: int | None, inspection: bool, sampled_passes: bool,
                      staging_sites: Sequence[str], split: int,
-                     rung: Mapping[str, JSON], examples: int | None = None,
-                     tpu_compiler: str | None = None) -> dict[str, JSON] | None:
+                     rung: Mapping[str, JSON], examples: int | None = None) -> dict[str, JSON] | None:
     """Build the validated pre-trace cache key stored on `AheadOfTime` and compared before tracing
-    (rows 18761, 18875, 18876). Returns None when `digest` is unestablished or TPU compiler identity is
-    unsealable."""
+    (rows 18761, 18875). TPU compiler sealing lives solely on `BuildTarget.tpu_compiler` (row 18994)."""
     if digest is None:
         return None
     found = list(devices)
-    is_tpu = (bool(found) and found[0].platform == "tpu") or tpu(target)
-    if is_tpu:
-        if tpu_compiler is None:
-            tpu_compiler = tpu_compiler_identity()
-        if tpu_compiler is None:
-            return None
-    else:
-        tpu_compiler = None
     mesh_record: dict[str, JSON] = {axis: int(size) for axis, size in mesh_shape.items()}
     topology_record: dict[str, JSON] = {
         "generation": target.generation,
@@ -724,7 +725,6 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
         "program": digest,
         "xla_flags": " ".join(computation_flags()),
         "topology": topology_record,
-        "tpu_compiler": tpu_compiler,
         "autotune": autotune_digest(found),
         "links": link_records,
         "gathered": gathered,
@@ -1666,7 +1666,7 @@ def _first_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Load
                          "step to take")
     reset_objective(trainer)
     if resumed is not None:
-        admit_checkpoint(trainer, resumed)
+        trainer.phase_passes.resumed(admit_checkpoint(trainer, resumed))
     trainer._reading(loader, examples=examples, steps=steps)
     with bound_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition(loader)
@@ -1995,8 +1995,8 @@ def step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch,
 
 
 def compile_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *, frontier: bool = False,
-                                   fit: FitArguments | None = None, topology: bytes | None = None
-                                   ) -> AheadOfTime:
+                                   fit: FitArguments | None = None, topology: bytes | None = None,
+                                   resume: Resume = "auto") -> AheadOfTime:
     """`trainer`'s first step over a batch of `batch`'s shapes, compiled for the compile-only devices its
     mesh is built over, GPUs of one CUDA generation (`compile_only_gpus`) or a TPU topology's
     (`compile_only_tpus`), and never run. The planner `Trainer.compile` uses
@@ -2017,7 +2017,8 @@ def compile_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Bat
     (`host_gpus`), which the saved build names (`BuildTarget.topology`); None for a generation's canonical
     GPUs. Profiling, tuning and rollout require execution and are refused."""
     return _compiled_ahead(trainer, batch, frontier=frontier,
-                           plan=None if fit is None else fit_plan(trainer, batch, fit), topology=topology)
+                           plan=None if fit is None else fit_plan(trainer, batch, fit), topology=topology,
+                           resume=resume)
 
 
 def fit_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], dataset: Dataset | Loader | Handed,
@@ -2031,14 +2032,15 @@ def fit_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], dataset: Datase
 
 def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *, frontier: bool,
                                      plan: FitPlan | None, topology: bytes | None = None,
-                                     known: Resumed | None = None) -> AheadOfTime:
+                                     known: Resumed | None = None, resume: Resume = "auto") -> AheadOfTime:
     """`compile_ahead`'s step and programs, the evaluations' with `plan`, what the run's `fit` is asked for
     (`Trainer._fit_plan`), over its own data or a configured run's loader (`AheadTarget.compiled`), with its
     planning's seconds by their parts (`AheadOfTime.planned_parts`)."""
     from dew.training.distributed import START_PROGRAM
 
     with refusals.recording() as recorded, Ledger(None) as work, stepping_whole():
-        ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology, known=known)
+        ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology, known=known,
+                               resume=resume)
     parts = {"start": 0., "algebra": sum(recorded.passes)}
     for event in work.programs:
         key = "start" if event.called == START_PROGRAM else event.kind
@@ -2062,7 +2064,7 @@ class _Targeted(NamedTuple):
 @contextlib.contextmanager
 def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *, what: str,
                                platforms: tuple[frozenset[str], ...],
-                               known: Resumed | None = None) -> Iterator[_Targeted]:
+                               known: Resumed | None = None, resume: Resume = "auto") -> Iterator[_Targeted]:
     """Select a compile-only target for a step or host companion. Hold the same numerics, phase,
     saved rung, device generation and shardings that a live run uses for verification: the resume `known`
     where its caller chose and admitted it (`_first_step`), its rung installed, else chosen here."""
@@ -2116,9 +2118,9 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
 
     if known is None:
         reset_objective(trainer)
-        step = resumed_step(trainer, "auto")
+        step = resumed_step(trainer, resume)
         if step is not None and trainer.checkpoints is not None:
-            admit_checkpoint(trainer, step)
+            trainer.phase_passes.resumed(admit_checkpoint(trainer, step))
         known = Resumed(step)
     with under_numerics(trainer.numerics):
         start = trainer._started(known=known) if trainer.host_master else None
@@ -2134,13 +2136,13 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
 
 def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *, frontier: bool,
                                     plan: FitPlan | None, topology: bytes | None,
-                                    known: Resumed | None = None) -> AheadOfTime:
+                                    known: Resumed | None = None, resume: Resume = "auto") -> AheadOfTime:
     """`_compiled_ahead`'s planning and compile: the step's plan, its programs and their record."""
     if trainer.host_master or trainer.rollout is not None or trainer.lower_for is not None:
         raise ValueError("compile-ahead needs a device-resident step over its loader, with no lower_for")
     began = time.perf_counter()
     try:
-        with _targeted(trainer, batch, what="compile_ahead", known=known,
+        with _targeted(trainer, batch, what="compile_ahead", known=known, resume=resume,
                        platforms=(frozenset({"gpu"}), frozenset({"tpu"}))) as targeted:
             devices, start = targeted.devices, targeted.start
             target = gpu_target()
@@ -2181,9 +2183,6 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     programs = _step_programs(planned, starts, placed_shapes(start.abstract, start.shardings))
     need = programs_need(devices[0], [(compiled_memory(executable), held, built)
                                       for executable, held, built in programs])
-    if tpu(target) and built.tpu_compiler is None:
-        raise ValueError(f"cannot publish a {target.generation} TPU ahead-of-time build without "
-                         "a verifiable libtpu library on disk")
     pretrace_info = trainer._compiler._last_pretrace
     pretrace_key = None
     if pretrace_info is not None:
@@ -2192,8 +2191,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
             mesh_shape=trainer.device_mesh.shape, links=trainer._compiler.links(trainer.device_mesh),
             gathered=pretrace_info.gathered, inspection=pretrace_info.inspection,
             sampled_passes=pretrace_info.sampled_passes, staging_sites=pretrace_info.staging_sites,
-            split=planned.split, rung=pretrace_info.rung, examples=pretrace_info.examples,
-            tpu_compiler=built.tpu_compiler)
+            split=planned.split, rung=pretrace_info.rung, examples=pretrace_info.examples)
     copies = tuple((tuple(path), jax.numpy.dtype(dtype).name)
                    for path, dtype in sorted(planned.candidate.copies.items()))
     return AheadOfTime(
@@ -2265,7 +2263,8 @@ def _companion_ahead(companion: Companion | None, options: jax.stages.CompilerOp
 
 
 def prepare_host_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *,
-                                       known: Resumed | None = None) -> HostStartup:
+                                       known: Resumed | None = None,
+                                       resume: Resume = "auto") -> HostStartup:
     """Compile the programs `trainer`'s host step calls (`Layout(host=("variables",))`) for the GPUs its mesh
     is built over (compile-only GPUs of a generation, or a host's own topology's, `host_gpus`), over its
     fresh state's and `batch`'s shapes as its run's startup does (`StepCompiler._compile_host`), its CPU
@@ -2282,7 +2281,7 @@ def prepare_host_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch:
     # compile takes, so each program keys the persistent cache alike (rows 8372, 8446: compiled as read
     # offline, its programs took no CUB sort mode, which the run's took, and the run missed them).
     with compiling.for_devices(), _targeted(trainer, batch, what="prepare_host_step", known=known,
-                                         platforms=(frozenset({"gpu"}),)) as targeted:
+                                         resume=resume, platforms=(frozenset({"gpu"}),)) as targeted:
         return trainer._compiler.prepared_host(trainer._stepping(), targeted.start.abstract,
                                                step_batch(trainer, batch))
 

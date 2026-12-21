@@ -27,10 +27,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew import _records, registry
+from dew import _cache, _records, registry
 from dew.batch import Batch, Variables
 from dew.inputs.condition import BackboneCall, BackboneEncoder, ConditionEncoder
-from dew.nn.inputs import MEDIA_INDEX_FIELDS, ModelInputs, local_rows, media_slots
+from dew.nn.inputs import MEDIA_INDEX_FIELDS, Coordinates, ModelInputs, aligned_local_chunks, media_slots
 from dew.nn.precision import at_least_fp32
 from dew.nn.text_checkpoints import DEFAULT_MODEL
 from dew.registry import DtypeName
@@ -111,23 +111,45 @@ class Field:
         held = value.tokens if isinstance(value, ModelInputs) else value
         if isinstance(held, jax.Array) and (held.size == 0 or not np.issubdtype(held.dtype, np.integer)):
             return
-        ids = np.asarray(local_rows(held) if isinstance(held, jax.Array) else held)
-        if ids.size == 0 or ids.dtype.kind not in "iu":
-            return
-        if table.media and isinstance(value, ModelInputs):
-            fields = {name: local_rows(v) if isinstance(v, jax.Array) else v
-                      for name in MEDIA_INDEX_FIELDS if (v := value.token_fields.get(name)) is not None}
-            ids = np.where(media_slots(fields, ids.shape, xp=np), 0, ids)
-        low, high = int(ids.min()), int(ids.max())
-        if low >= 0 and high < table.rows:
-            return
-        outside = np.unique(ids[(ids < 0) | (ids >= table.rows)])
-        outside = outside[~np.isin(outside, list(table.replaced))] if table.replaced else outside
-        if outside.size == 0:
-            return
-        token = int(outside[0] if outside[0] < 0 else outside[-1])
-        raise OutsideTable(f"field {self.key!r}", token, table.rows,
-                           None if spelling is None or token < 0 else spelling(token))
+        raw_media = ({name: v for name in MEDIA_INDEX_FIELDS
+                      if (v := value.token_fields.get(name)) is not None and not isinstance(v, Coordinates)}
+                     if table.media and isinstance(value, ModelInputs) else {})
+        # On normal device batches (outside `executable_only`), check bounds via a 2-scalar device
+        # reduction so valid batches transfer 8 bytes instead of full token arrays (rows 19088, 19191).
+        if isinstance(held, jax.Array) and not _cache.in_executable_only():
+            checked = held
+            if raw_media:
+                from dew.nn.sharding import placed_alike
+
+                placed_media = {name: placed_alike((held, jnp.asarray(v)), broadcast=True)[1]
+                                for name, v in raw_media.items()}
+                mask = media_slots(placed_media, held.shape, xp=jnp)
+                checked, mask = placed_alike((held, mask))
+                checked = jnp.where(mask, 0, checked)
+            if table.replaced:
+                replaced_arr = jnp.asarray(tuple(table.replaced), checked.dtype)
+                checked = jnp.where(jnp.isin(checked, replaced_arr), 0, checked)
+            low_d, high_d = jax.device_get((jnp.min(checked), jnp.max(checked)))
+            if int(low_d) >= 0 and int(high_d) < table.rows:
+                return
+        ref_array = held if isinstance(held, jax.Array | np.ndarray) else np.asarray(held)
+        for _, chunk in aligned_local_chunks({"tokens": ref_array, **raw_media}):
+            ids = chunk["tokens"]
+            if ids.size == 0 or ids.dtype.kind not in "iu":
+                continue
+            media_host = {name: chunk[name] for name in raw_media}
+            if media_host:
+                ids = np.where(media_slots(media_host, ids.shape, xp=np), 0, ids)
+            low, high = int(ids.min()), int(ids.max())
+            if low >= 0 and high < table.rows:
+                continue
+            outside = np.unique(ids[(ids < 0) | (ids >= table.rows)])
+            outside = outside[~np.isin(outside, list(table.replaced))] if table.replaced else outside
+            if outside.size == 0:
+                continue
+            token = int(outside[0] if outside[0] < 0 else outside[-1])
+            raise OutsideTable(f"field {self.key!r}", token, table.rows,
+                               None if spelling is None or token < 0 else spelling(token))
 
     def admits(self, token: int) -> bool:
         """Whether `token` reads a row of the table this field indexes, or is an id its model replaces
