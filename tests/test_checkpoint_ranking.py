@@ -359,13 +359,19 @@ def _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path) -> None:
         return clock_val[0]
 
     timed_tracker = RecordingTracker()
+    timed_ckpt = Checkpoints(str(tmp_path / "timed_eval"))
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(time, "perf_counter", fake_clock)
-        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=timed_tracker).fit(
+        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=timed_tracker,
+                checkpoints=timed_ckpt).fit(
             dataset(train=Training), steps=5, checkpoint_every=datetime.timedelta(seconds=1.0),
             eval_every="checkpoint", log_every=1, validation=two_suites())
     timed_evals = sorted({at for at, scalars in timed_tracker.scalars if "near/loss" in scalars})
     assert 1 <= len(timed_evals) < 5, timed_evals
+    with pytest.raises(ValueError):
+        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0)).fit(
+            dataset(train=Training), steps=3, checkpoint_every=datetime.timedelta(seconds=1.0),
+            eval_every="checkpoint", log_every=1, validation=two_suites())
 
     explicit_dir = tmp_path / "explicit_unranked"
     Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
