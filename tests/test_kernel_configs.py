@@ -1500,10 +1500,10 @@ def _block_scaled(format_: str, blocks: tuple[int, ...]):
 
 
 def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
-    """Expose a scale fetch on a shallow ring, then hide it by spanning or adding slots."""
+    """A wider scale box reduces copy count but cannot issue ahead of the operand rings."""
     target = targets.TARGETS["sm103"]
     fixed = 1e-6
-    clocks = dataclasses.replace(target.clocks, copy=(fixed, 0.0))
+    clocks = dataclasses.replace(target.clocks, copy=(fixed, fixed / 65536))
     slower = target.replace(clocked={**target.clocked, target.device_kind: clocks})
     product, args = _block_scaled("nvfp4", (4,))
     with generation.assumed("sm103"), tuning.seen() as seen:
@@ -1524,8 +1524,9 @@ def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
             walk = op._priced(ba, tile, slower)
             assert walk is not None
             steps.append(walk.step_seconds)
-        assert steps[0] > steps[1] > steps[2]
-        assert op._walk_seconds(ba, spanned, slower) < op._walk_seconds(ba, narrow, slower)
+        # With the same width of box, a third operand slot doubles the lead.
+        assert steps[2] > steps[0] == 2 * steps[1]
+        assert op._walk_seconds(ba, deeper, slower) < op._walk_seconds(ba, spanned, slower)
 
 
 def _projection(name, call, operands, *launches, weights=None):
