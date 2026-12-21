@@ -140,10 +140,9 @@ def _gaps(stored: _Store) -> list[Gap]:
 
 
 def _mesh_kind(placed: Placement) -> str:
-    """The GPU model a launch traced at `placed` keys its picks by, as tokamax reads a launch's cache: its
-    abstract mesh's abstract device's, else the default device's; its concrete mesh states the GPU's facts
-    alone (`Placement`)."""
-    return (placed.abstract.abstract_device or get_default_device()).device_kind
+    """The GPU model a launch traced at `placed` keys its picks by, matching tokamax's cache lookup
+    (`Placement.device_kind`)."""
+    return placed.device_kind()
 
 
 @contextlib.contextmanager
@@ -1047,9 +1046,10 @@ def _on_its_tpu() -> bool:
 
 
 def tune(lower: Callable[[], jax.stages.Lowered], *,
-         measure: bool = False) -> jax.stages.Lowered:
-    """`tuned`'s program: what `lower()` lowers with every launch's config settled across the pool."""
-    return tuned(lower, measure=measure).lowered
+         measure: bool = False, collective: bool = True) -> jax.stages.Lowered:
+    """`tuned`'s program: what `lower()` lowers with every launch's config settled across the pool (or
+    locally when `collective=False` for a single-process server)."""
+    return tuned(lower, measure=measure, collective=collective).lowered
 
 
 class Tuned(NamedTuple):
@@ -1060,33 +1060,42 @@ class Tuned(NamedTuple):
     """The program's reach (`reach`), its last lowering's; None where it is lowered as it is, untuned."""
 
 
-def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False) -> Tuned:
+def tuned_compiled(program, *args, measure: bool = False, collective: bool = True, **kwargs
+                   ) -> jax.stages.Compiled:
+    """Compile `program` after settling its tuned lowering through `tune`, compiling the settled lowering
+    directly without discarding it or pulling `tuning_run` into `options.py`'s store digest (row 18968)."""
+    return program.compiled_with(
+        args, kwargs,
+        lower_with=functools.partial(tune, measure=measure, collective=collective),
+        relower_context=reading,
+    )
+
+
+def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
+          collective: bool = True) -> Tuned:
     """An opt-in tuning run's program and what it may launch (`reach`, its last lowering's): what `lower()`
-    lowers with every launch's config settled across the pool. Process 0 takes its stored pick for each
-    launch the lowering records (`seen`), `measure` measuring and storing one for a launch without where it
-    has its device to itself; every process takes exactly process 0's configs (`_settle`), lowering again
-    where that changes a traced config; a launch without a pick takes its heuristic. Measuring a step
-    reaching no launch of Dew's (`_reached`) whose Triton kernels are another library's is refused
-    (`Untunable`). A GPU running Dew's Pallas kernels (`generation.triton_runs`) and a TPU core the trace
-    targets and the process runs on (`_on_its_tpu`) are tuned alike, each timed as its device reads it
-    (`dew.telemetry.benchmark.device_time`); anywhere else the program is lowered as it is."""
+    lowers with every launch's config settled across the pool (or locally when `collective=False`). In a
+    multi-process pool, lowering reads only previously settled picks (`settled_only`) before `_settle`
+    broadcasts rank 0's picks and loops to fixed point so divergent local disk caches never break
+    `_agreed_reach` (row 19118)."""
     if not (generation.triton_runs() or _on_its_tpu()):
         return Tuned(lower(), None)
-    measurer = _measurer(measure) if jax.process_index() == 0 else None
+    from dew.nn.kernels.tuning import settled_only
+
+    measurer = _measurer(measure) if (not collective or jax.process_index() == 0) else None
+    use_settled = collective and _coordination.pool_size() > 1
     with reading(), tuning_evidence.measuring(None if measurer is None else measurer.target):
-        tunes = _cache.KERNEL_TUNES.get_global()
-        with seen() as found:
-            lowered = lower()
-        reached = reach(found, lowered)
-        # Every process the same reach before any returns or raises: one settles only beside its peers.
-        _settle(reached, measurer=measurer)
-        if measure and not reached.observed and reached.foreign:
-            raise Untunable(reached.foreign)
-        if _cache.KERNEL_TUNES.get_global() != tunes:
-            # A config changed: the program lowered again, its reach its own.
-            with seen() as found:
+        while True:
+            tunes = _cache.KERNEL_TUNES.get_global()
+            with (settled_only() if use_settled else contextlib.nullcontext()), seen() as found:
                 lowered = lower()
             reached = reach(found, lowered)
+            # Every process the same reach before any returns or raises: one settles only beside its peers.
+            _settle(reached, measurer=measurer, collective=collective, record_settled=use_settled)
+            if measure and not reached.observed and reached.foreign:
+                raise Untunable(reached.foreign)
+            if _cache.KERNEL_TUNES.get_global() == tunes:
+                break
     return Tuned(lowered, reached)
 
 
@@ -1147,7 +1156,7 @@ def _distinct_key(observed: Observed) -> tuple[str, tokamax.Op, Hashable]:
     return _mesh_kind(observed.placed), _identity(observed.keyed.op), observed.keyed.autotuning_cache_key
 
 
-def _agreed_reach(reached: Reach) -> tuple[str | None, list[list[Observed]]]:
+def _agreed_reach(reached: Reach, *, collective: bool = True) -> tuple[str | None, list[list[Observed]]]:
     """Agree on the launch order and every call a pick must satisfy before any rank settles or leaves.
     Construct the groups inside the agreement so that a failure to name a launch reaches all ranks."""
     calls: dict[tuple[str, tokamax.Op, Hashable], dict[tuple[Placement, str], Observed]] = {}
@@ -1163,7 +1172,7 @@ def _agreed_reach(reached: Reach) -> tuple[str | None, list[list[Observed]]]:
             launches.append([_launch_json(first.keyed), sorted(signatures)])
         return [launches, sorted({kind for kind, _, _ in calls}), list(reached.foreign)]
 
-    _, kinds, _ = _coordination.agreed_same("a tuning run's reach", stated)
+    _, kinds, _ = (_coordination.agreed_same("a tuning run's reach", stated) if collective else stated())
     if len(kinds) > 1:
         raise ValueError(f"a lowering's reached launches were chosen for GPUs of several models: {kinds}")
     return (kinds[0] if kinds else None), [list(group.values()) for group in calls.values()]
@@ -1292,15 +1301,18 @@ def _chosen_for(placed: Placement, target: targets.GpuTarget) -> bool:
     return (placed.assumption is None or not placed.assumption.interpreted) and chosen == target
 
 
-def _settle(reached: Reach, *, measurer: Measurer | None) -> int:
+def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = True,
+            record_settled: bool = False) -> int:
     """Install rank zero's choices for the agreed launches and count those with a pickless call.
     Every call must accept the chosen config at its own placement. A change on any rank relowers all."""
-    kind, calls = _agreed_reach(reached)
+    from dew.nn.kernels.tuning import _SETTLED_PICKS, settled_only
+
+    kind, calls = _agreed_reach(reached, collective=collective)
     if kind is None:
         return 0
 
     def decided() -> list[JSON] | None:
-        if jax.process_index() != 0:
+        if collective and jax.process_index() != 0:
             return None
         decisions: list[JSON] = [None] * len(calls)
         timed = {}
@@ -1337,22 +1349,33 @@ def _settle(reached: Reach, *, measurer: Measurer | None) -> int:
         return decisions
 
     # All ranks already agreed on the ordered launch identities. Only the chosen timings cross the wire.
-    _, votes = _coordination.agreed_values("settling kernel configs", decided, lambda choices: choices)
-    settled = _records.listed(votes[0], "decisions", what="one decision per launch",
+    if collective:
+        _, votes = _coordination.agreed_values("settling kernel configs", decided, lambda choices: choices)
+        chosen_decisions = votes[0]
+    else:
+        chosen_decisions = decided()
+    settled = _records.listed(chosen_decisions, "decisions", what="one decision per launch",
                               read=lambda choice, _: None if choice is None else _timings(choice))
 
     def launched() -> list[list[Hashable | None]]:
-        return [[_effective(call) for call in group] for group in calls]
+        with settled_only() if record_settled else contextlib.nullcontext():
+            return [[_effective(call) for call in group] for group in calls]
 
     traced = launched()
     for group, fastest in zip(calls, settled, strict=True):
         op, ba = group[0].launch
         picks, key = op.get_autotuning_cache(kind), ba.autotuning_cache_key
+        agreed_picks = _SETTLED_PICKS.setdefault((_identity(op), kind), _Picks())
         if fastest is None:
             picks.pop(key, None)
+            if record_settled:
+                agreed_picks.pop(key, None)
         else:
             picks[key] = fastest
+            if record_settled:
+                agreed_picks[key] = fastest
     installed = launched()
-    if any(_coordination.from_every_process(installed != traced)):
+    if (any(_coordination.from_every_process(installed != traced))
+            if collective else (installed != traced)):
         _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
     return sum(any(config is None for config in group) for group in installed)
