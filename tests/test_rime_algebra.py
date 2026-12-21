@@ -1,8 +1,9 @@
 """Behavioral and formal-certificate tests for Rime Stage 2b (`rime-algebra`).
 
 Verifies the native Rust e-graph engine, proof analyzer, binary `RIMEDER1` derivation store,
-SMT-LIB2 rule audit & mandatory Z3 proofs, panic-free PyO3 ingress, typed PRNG/`float0`
-boundaries, GELU `±FLT_MAX` finite tails, and complete elimination of Python `egglog`.
+panic-free PyO3 ingress, typed PRNG/`float0` boundaries, GELU `±FLT_MAX` finite tails, and
+complete elimination of Python `egglog`. (Compiler-only Z3 SMT-LIB2 rewrite proofs live in
+`AshishKumar4/rime/tests/test_smt_audit.py`.)
 """
 
 from __future__ import annotations
@@ -14,22 +15,19 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import z3
+import rime as _rime
 from jax.core import ShapedArray
 from jax.extend.core import Primitive
 from reference_error import assert_as_exact
 
-import _rime
 from dew import algebra
 from dew._rime.algebra import (
     Affine,
     Chunk,
-    FactCall,
     Term,
     Token,
     TypedJobBuilder,
     decode_checked_dag,
-    eq,
     func_id,
     rel_id,
     rewrite,
@@ -283,7 +281,8 @@ import pickle
 import sys
 import threading
 
-import _rime
+import rime as _rime
+
 from dew._rime.algebra import decode_checked_dag
 from dew.nn.kernels import targets
 
@@ -388,112 +387,6 @@ def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
     assert proc.returncode == 0, (
         f"GIL-detach child failed (rc={proc.returncode}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
     )
-
-
-def _z3_answer(script: str) -> z3.CheckSatResult:
-    """Z3's answer to an SMT-LIB2 refutation script."""
-    solver = z3.Solver()
-    solver.from_string(script)
-    return solver.check()
-
-
-def _divisors(rule: dict) -> dict[str, bool]:
-    """Each divisor a rule's facts bind through `log2_floor` (its existence means `|y| >= 2^floor`,
-    so `y != 0`), and whether a fact `0 <= floor` also bounds it to `|y| >= 1`."""
-    facts = rule.get("facts", rule.get("when", []))
-    floors = {}
-    for fact in facts:
-        if fact["kind"] == "eq":
-            for floor, call in ((fact["lhs"], fact["rhs"]), (fact["rhs"], fact["lhs"])):
-                if (floor["kind"] == "var" and call["kind"] == "call" and call["op"] == "log2_floor"
-                        and call["args"][0]["kind"] == "var"):
-                    floors[floor["name"]] = call["args"][0]["name"]
-    zero_le = {
-        args[1]["name"]
-        for fact in facts
-        if fact["kind"] == "expr" and fact["expr"]["kind"] == "call" and fact["expr"]["op"] == "<="
-        and len(args := fact["expr"]["args"]) == 2
-        and args[0] == {"kind": "int", "value": 0}
-        and args[1]["kind"] == "var"
-    }
-    return {divisor: floor in zero_le for floor, divisor in floors.items()}
-
-
-def _consts(expr: z3.ExprRef, out: dict[str, z3.ExprRef]) -> dict[str, z3.ExprRef]:
-    """The free constants of a Z3 expression, by name."""
-    if z3.is_const(expr) and expr.decl().kind() == z3.Z3_OP_UNINTERPRETED:
-        out[str(expr)] = expr
-    for child in expr.children():
-        _consts(child, out)
-    return out
-
-
-def _check_divisors(ob: dict, rule: dict) -> set[bool]:
-    """Checks with Z3 that an obligation's discharged facts about each divisor its rule's facts
-    bind are equivalent to what those facts state, `y != 0` or `|y| >= 1`; returns the kinds of
-    statement it checked."""
-    names: dict[str, z3.ExprRef] = {}
-    for assertion in z3.parse_smt2_string(ob["smtlib2"]):
-        _consts(assertion, names)
-    guards = [z3.parse_smt2_string(f"(assert {fact})", decls=names)[0] for fact in ob["discharged_facts"]]
-    checked = set()
-    for divisor, at_least_one in _divisors(rule).items():
-        if divisor not in names:
-            continue
-        y = names[divisor]
-        own = [guard for guard in guards if set(_consts(guard, {})) == {divisor}]
-        stated = z3.Or(y >= 1, y <= -1) if at_least_one else y != 0
-        solver = z3.Solver()
-        solver.add(z3.Xor(z3.And(*own), stated))
-        assert solver.check() == z3.unsat, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}] on {divisor}"
-        checked.add(at_least_one)
-    return checked
-
-
-def test_z3_proves_every_audited_rewrite_and_admits_each_divisor_its_rule_states():
-    """Z3 proves every real-arithmetic obligation the audit draws from the compiler's rulesets and
-    from runtime rules, and finds a model for a wrong rewrite through the same pipeline. A division
-    becomes an obligation only under its rule's own divisor facts, whose guards admit exactly the
-    divisors those facts state, in the compiler's reciprocal rules as in runtime ones."""
-    audit = _rime.algebra_smt_audit()
-    x, y, z, p, floor = var("x"), var("y"), var("z"), var("p", int), var("floor", int)
-    quotient = x.binary("mul", y, p).binary("div", z, p)
-    regrouped = x.binary("mul", y.binary("div", z, p), p)
-    divisor = eq(floor).to(FactCall("log2_floor", (z,)))
-    rules = [
-        rewrite(x.unary("neg", p).unary("neg", p)).to(x),
-        rewrite(x.unary("neg", p)).to(x),
-        rewrite(x.binary("fmul", y, p).binary("fadd", z, p)).to(x.binary("mul", y, p).binary("add", z, p)),
-        rewrite(quotient).to(regrouped),
-        rewrite(quotient).to(regrouped, divisor),
-        rewrite(quotient).to(regrouped, divisor, FactCall("<=", (0, floor))),
-    ]
-    asts = [rule.to_ast_dict() for rule in rules]
-    runtime = _rime.algebra_smt_audit_runtime("runtime", [{"name": "witnesses", "rules": asts}])
-    held = {ob["rule_index"]: ob for ob in runtime["obligations"]}
-    classified = {entry["rule_index"]: entry["reason"] for entry in runtime["classified_non_smt"]}
-    assert set(held) == {0, 1, 4, 5}
-    assert classified == {2: "marker_erasure_identity", 3: "unproven_divisor_domain"}
-    assert _z3_answer(held[1]["smtlib2"]) == z3.sat
-
-    for ob in [*audit["obligations"], held[0], held[4], held[5]]:
-        assert ob["lhs_smt"] != ob["rhs_smt"], f"vacuous reflexivity in {ob}"
-        assert _z3_answer(ob["smtlib2"]) == z3.unsat, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]"
-
-    compiled = {
-        (rs["name"], family["name"], index): rule
-        for rs in _rime.algebra_rulesets_ast()
-        for family in rs["families"]
-        for index, rule in enumerate(family["rules"])
-    }
-    stated = {at_least_one for rule in compiled.values() for at_least_one in _divisors(rule).values()}
-    proven = set()
-    for ob in audit["obligations"]:
-        if (rule := compiled.get((ob["ruleset"], ob["family"], ob["rule_index"]))) is not None:
-            proven |= _check_divisors(ob, rule)
-    assert proven == stated
-    assert _check_divisors(held[4], asts[4]) == {False}
-    assert _check_divisors(held[5], asts[5]) == {True}
 
 
 def test_proofs_nan_guard_norm_track_and_primitive_identity():
@@ -1165,10 +1058,12 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
     tb_eq.emit_root("rhs", r1)
     tb_eq.emit_root("other", r2)
     eq_nodes, eq_seeds, eq_roots = tb_eq.build()
+    eq_leaves, eq_params = cost.region_payload(reg_eq)
+    eq_lits, _ = cost.region_contract(reg_eq)
     assert _rime.native_algebra_check_equivalences(
         eq_nodes, eq_seeds, eq_roots, reg_eq.equations, reg_eq.depth, admitted,
-        [("lhs", "rhs"), ("lhs", "other")],
-    ) == [True, False]
+        [("lhs", "rhs"), ("lhs", "other")], eq_leaves, eq_params, literals=eq_lits,
+    ) == ["reorders", "not_equal"]
 
     _assert_native_scan_and_session(target)
     if sys.platform == "linux":

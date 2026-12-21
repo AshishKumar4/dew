@@ -15,11 +15,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import rime as _rime
 from jax.extend import core as jcore
 from reference_error import assert_as_exact, assert_computes_the_oracle
 from test_algebra import cheaper_spliced, rows, two_sums
 
-import _rime
 from dew import algebra
 from dew._rime import facts as kernel_cost
 from dew._rime.algebra import TypedJobBuilder, func_id

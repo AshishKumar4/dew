@@ -329,61 +329,6 @@ def test_a_commits_table_is_kept_with_what_its_task_digested_before_it_read_one(
     assert kept == {"units": {"3" * 64: None}, "codes": {text.hex(): ci.digests.CODES[text].hex()}}
 
 
-def test_rusts_built_extension_keys_no_row_apart_and_what_it_is_built_from_keys_its_importers(ci, tmp_path):
-    """rust/'s extension (src/_rime.abi3.so), which a task builds before its tests (tools/build_rust.sh) and a
-    planner never does, is no name of src/'s that every row's shared key lists, so a planner's key is its
-    tasks' and a warm train reuses its rows; a run that read it is keyed by what it is built from (rust/,
-    rust-toolchain.toml, tools/build_rust.sh), the same built or not, so a change to rust/ reruns its
-    importers."""
-    (tmp_path / "src").mkdir()
-    (tmp_path / "tests/test_native.py").write_text("def test_native():\n    pass\n")
-    (tmp_path / "rust/src").mkdir(parents=True)
-    (tmp_path / "rust/src/lib.rs").write_text("pub fn a() {}\n")
-    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.90"\n')
-
-    def keyed() -> str:
-        """The key of a row whose run read the extension, as a planner or a task reads its inputs."""
-        parts = ci.run_keys.key_parts("tests/test_native.py", "", ["src/_rime.abi3.so"])
-        return ci.run_keys.hashed(ci.shared("3.12"), parts)
-
-    planned = keyed()
-    (tmp_path / "src/_rime.abi3.so").write_bytes(b"\x7fELF built here")
-    assert keyed() == planned
-    (tmp_path / "rust/src/lib.rs").write_text("pub fn b() {}\n")
-    assert keyed() != planned
-
-
-@pytest.mark.parametrize("name", ["rust/src/lib.rs", "rust-toolchain.toml", "licenses/highs-LICENSE"])
-def test_a_change_to_what_rusts_extension_is_built_from_keeps_the_cache_on(ci, tmp_path, name):
-    """Cargo extension inputs (`digests.NATIVE_BUILD`, including `licenses/highs-LICENSE` and excluding
-    `rust/lean/`) are placed: a change to them re-keys rows that read `_rime.abi3.so` (`native_build`) while
-    keeping the cache on; a Lean-only change under `rust/lean/` keeps the cache on without re-keying
-    `native_build` (rows 17586, 17704)."""
-    (tmp_path / "rust/src").mkdir(parents=True)
-    (tmp_path / "rust/lean").mkdir(parents=True)
-    (tmp_path / "licenses").mkdir(parents=True)
-    (tmp_path / "rust/src/lib.rs").write_text("pub fn a() {}\n")
-    (tmp_path / "rust/lean/Proof.lean").write_text("theorem t : True := trivial\n")
-    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.90"\n')
-    (tmp_path / "licenses/highs-LICENSE").write_text("MIT\n")
-    (tmp_path / ".armada.json").write_text(json.dumps({"environment": {"key": []}}))
-    git(tmp_path, "init", "-q")
-    git(tmp_path, "add", ".")
-    git(tmp_path, "commit", "-qm", "base")
-    base = git(tmp_path, "rev-parse", "HEAD").strip()
-    before_digest = ci.digests.native_build()
-    # A Lean-only edit keeps cache policy 'on' and leaves the Cargo extension digest unchanged.
-    (tmp_path / "rust/lean/Proof.lean").write_text("theorem t : True := trivial\n-- proof\n")
-    git(tmp_path, "commit", "-qam", "lean-only")
-    assert ci.policy(base) == "on"
-    assert ci.digests.native_build() == before_digest
-    # A Cargo build-input edit keeps cache policy 'on' and changes `native_build()`.
-    (tmp_path / name).write_text((tmp_path / name).read_text() + "# changed\n")
-    git(tmp_path, "commit", "-qam", "change")
-    assert ci.policy(base) == "on"
-    assert ci.digests.native_build() != before_digest
-
-
 def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_keys(
         ci, tmp_path, monkeypatch, cache_worker):
     """Moving `MIRRORED` out of `invocation.py`, splitting `peaks.py` out of `progress.py`, and running

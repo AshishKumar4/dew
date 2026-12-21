@@ -524,7 +524,6 @@ def main() -> int:
                 )
             print(f"fetched_fixtures: {error}", file=sys.stderr)
             return 75
-        args.deadline -= session.rust_built(args.deadline)
     if args.operation == "pythons":
         return pythons(check=args.check)
     if args.operation == "gangs":

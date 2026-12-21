@@ -8,7 +8,8 @@ entry-point group in `dew.training.ahead`).
 
 from __future__ import annotations
 
-import _rime
+import rime as _rime
+
 from dew._rime.artifacts import (
     BUNDLE_SCHEMA_VERSION,
     CPU_ABI_TARGET_NAME,
@@ -78,6 +79,12 @@ from dew._rime.capture import (
     _RegionEncoder,
     blake3_array_fingerprint,
     capture_closed_jaxpr,
+    derive_ahead_artifact_key,
+    derive_config_key,
+    derive_placed_program_key,
+    derive_program_binding_key,
+    derive_rung_program_key,
+    derive_rung_record_key,
     fresh_local_exec_key,
 )
 
@@ -143,6 +150,12 @@ __all__ = [
     "cuda_record_stage_registered",
     "custom_call_digest",
     "decode_launch_descriptor",
+    "derive_ahead_artifact_key",
+    "derive_config_key",
+    "derive_placed_program_key",
+    "derive_program_binding_key",
+    "derive_rung_program_key",
+    "derive_rung_record_key",
     "derive_target_artifact_key",
     "emit_gemm_bf16_leaf",
     "encode_launch_descriptor",

@@ -8,19 +8,22 @@ import dataclasses
 import math
 import time
 from collections.abc import Hashable, Mapping, Sequence
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 from jax._src import ad_util
 
-import _rime
 from dew._rime import algebra_proofs as _rime_proofs
 from dew._rime.algebra import ArenaValue, TypedJobBuilder, TypedNodeEntry, TypedSeedEntry
 from dew.algebra import cost, rules, terms
 from dew.nn import programs
 from dew.nn.kernels import targets
+
+if TYPE_CHECKING:
+    from rime._rime import NativeExtractedRegionDict, SaturationReportDict
 
 
 @dataclasses.dataclass(frozen=True)
@@ -97,7 +100,7 @@ def split_native_rulesets(
 
 
 def report_from_rust(
-    raw: _rime.SaturationReportDict,
+    raw: SaturationReportDict,
     began: float,
     *,
     before: float | None = None,
@@ -273,7 +276,7 @@ def saturate_and_extract_native(
     oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
     verdict_writable_dir: str | None = None,
     verdict_fallback_dirs: Sequence[str] = (),
-) -> _rime.NativeExtractedRegionDict:
+) -> NativeExtractedRegionDict:
     """Runs native Rust saturation and extraction for one typed region."""
     builtin, extra = split_native_rulesets(admitted)
     return _rime.native_algebra_saturate_and_extract(

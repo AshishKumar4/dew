@@ -26,9 +26,9 @@ from typing import ClassVar, NamedTuple, Protocol, Self, SupportsIndex, TypedDic
 
 import jax
 import numpy as np
+import rime as _rime
 from jax.extend import core as jcore
 
-import _rime
 from dew._rime import algebra_proofs as _rime_proofs, op_work as _rime_op_work
 from dew._rime.facts import Work
 from dew.nn.kernels.targets import GpuTarget
@@ -1185,7 +1185,7 @@ def _pack_param_payload(
 
 def build_region_price_payload(
     region: _PriceableRegion,
-    target: GpuTarget,
+    target: GpuTarget | None = None,
     *,
     made_by: Mapping[int, _OutsideEq],
     entrywise_fn: Callable[[jcore.Primitive], bool],
@@ -1212,7 +1212,7 @@ def build_region_price_payload(
         dtype_name, itemsize = _rime_proofs.dtype_name_and_bytes(raw_dtype)
         outside_work: Work | None = None
         outside = made_by.get(leaf_index)
-        if outside is not None and entrywise_fn(outside.equation.primitive):
+        if target is not None and outside is not None and entrywise_fn(outside.equation.primitive):
             eq = outside.equation
             outside_work = operation_work_fn(
                 eq.primitive,

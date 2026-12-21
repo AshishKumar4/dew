@@ -7,16 +7,20 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Mapping
-from typing import Protocol, Self
+from typing import TYPE_CHECKING, Protocol, Self
 
-import _rime
+import rime as _rime
+
 from dew._cache import ALGEBRA
 from dew._rime import algebra as _rime_algebra
 from dew._rime.algebra import ArenaValue, Chunk
 from dew._rime.facts import Work
 from dew.algebra import records, stored
 
-type CostLevelPayload = _rime.CostLevelDict
+if TYPE_CHECKING:
+    from rime._rime import CostLevelDict, NativeExtractedRegionDict, NativeScanChunkDict, VerdictTelemetryDict
+
+type CostLevelPayload = CostLevelDict
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,7 +92,7 @@ def verdict_cache_dirs() -> tuple[str | None, list[str]]:
     return cache_root, [shipped_root]
 
 
-def record_verdict_telemetry(telemetry: _rime.VerdictTelemetryDict | Mapping[str, int] | None) -> None:
+def record_verdict_telemetry(telemetry: VerdictTelemetryDict | Mapping[str, int] | None) -> None:
     """Replays Rust's per-outcome MILP verdict counters into `records.record_verdict`."""
     if not telemetry:
         return
@@ -99,7 +103,7 @@ def record_verdict_telemetry(telemetry: _rime.VerdictTelemetryDict | Mapping[str
 
 
 def resolve_native_outcome(
-    outcome: _rime.NativeExtractedRegionDict,
+    outcome: NativeExtractedRegionDict,
 ) -> tuple[ArenaValue, list[CostLevelPayload], Work, Work, float]:
     """Resolves a `NativeExtractedRegionDict` into `(node, levels, main_work, seq_work, extra)`."""
     record_verdict_telemetry(outcome["verdict_telemetry"])
@@ -113,7 +117,7 @@ def resolve_native_outcome(
 
 
 def resolve_native_chunk_outcome(
-    outcome: _rime.NativeScanChunkDict,
+    outcome: NativeScanChunkDict,
 ) -> tuple[Chunk, Work]:
     """Resolves a native Rust `NativeScanChunkDict` into `(chunk_node, critical_work)`."""
     record_verdict_telemetry(outcome["verdict_telemetry"])

@@ -14,8 +14,8 @@ from typing import Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 
-import _rime
 from dew._rime import (
     algebra as _rime_algebra,
     algebra_proofs as _rime_proofs,
@@ -91,7 +91,7 @@ def product_work(
 
 
 def region_payload(
-    region: Region, target: GpuTarget
+    region: Region, target: GpuTarget | None = None
 ) -> tuple[dict[int, LeafPricePayload], list[ParamPricePayload]]:
     """Serializes `region`'s leaf and parameter pricing tables once for Rust `rime-algebra`."""
     return _rime_algebra.build_region_price_payload(

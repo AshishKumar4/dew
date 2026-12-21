@@ -1087,7 +1087,7 @@ def _trace_native_gemm(m: int, k: int, n: int):
     return timed, specs, ba
 
 
-def _distinct_cluster_rows(gpu: str, center, count: int) -> list:
+def _distinct_cluster_rows(gpu: str, center, count: int, *, family: str = "gemm") -> list:
     """Build `count` distinct feature-bearing rows spanning a local neighborhood around `center`
     (containing `center.features` inside its coordinate bounding box) with two residual regimes so
     local GBDT learns real splits without covering distant shapes."""
@@ -1097,7 +1097,7 @@ def _distinct_cluster_rows(gpu: str, center, count: int) -> list:
         scale = 1.35 if idx < half else 0.85
         feats = list(center.features)
         feats[0] = feats[0] + (idx - half) * 1.0e-3
-        rows.append((gpu, "gemm", center.seconds, center.seconds * scale, tuple(feats)))
+        rows.append((gpu, family, center.seconds, center.seconds * scale, tuple(feats)))
     return rows
 
 
@@ -1143,7 +1143,8 @@ def _assert_stored_rows_provenance(tmp_path, monkeypatch, ba, p_native, p_padded
             [read_timings] = next(iter(stored.values())).values()
             assert len(read_timings) == 4
             rows = tuning_run._stored_rows("NVIDIA B200")
-            assert len(rows) == 1 and len(rows[0]) == 5 and rows[0][0] == "b200"
+            assert len(rows) == 1 and len(rows[0]) == 7 and rows[0][0] == "b200"
+            assert rows[0][6] == tuning_run._sweep_group_id(ba)
 
             # Switching compiler installation or GPU assembler build keeps picks readable while excluding
             # prior binary timings from calibration (`18864`).
@@ -1413,15 +1414,19 @@ def _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native) -> None
 
 
 def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
-    """Verify native splitless-GBDT rejection, per-candidate local support vs shipped fallback on B200,
-    and distinct-feature gating on unshipped B300 (preventing 2-shape tree takeover)."""
-    # 1. Native splitless-GBDT rejection on both fit (`b300/gemm` 8 identical rows) and legacy restore.
+    """Verify shipped B300 GEMM and B200 rows coverage, native splitless-GBDT rejection, per-candidate
+    local support vs shipped fallback on B200, and distinct-feature gating on unshipped B300 recurrence."""
+    assert shipped.gbdt_active_for(sku="b300", family="gemm")
+    assert shipped.gbdt_active_for(sku="b200", family="rows")
+    assert not shipped.gbdt_active_for(sku="b300", family="recurrence")
+
+    # 1. Native splitless-GBDT rejection on both fit (`b300/recurrence` 8 identical rows) and legacy restore.
     b300_splitless = tuning_run._Calibration(
-        [("NVIDIA B300 SXM6 AC", "gemm", p_native.seconds, p_native.seconds * 1.2, p_native.features)]
+        [("NVIDIA B300 SXM6 AC", "recurrence", p_native.seconds, p_native.seconds * 1.2, p_native.features)]
         * tuning_run.CALIBRATED,
         baseline=shipped,
     )
-    res_splitless = b300_splitless.calibrator_for("b300", "gemm", features=p_native.features)
+    res_splitless = b300_splitless.calibrator_for("b300", "recurrence", features=p_native.features)
     assert res_splitless is not None and res_splitless[1] is False and not res_splitless[0].has_gbdt
 
     splitless_dict = shipped.to_dict()
@@ -1433,17 +1438,17 @@ def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
     assert not restored_splitless.has_gbdt
     assert not restored_splitless.gbdt_active_for(sku="b200", family="gemm")
 
-    # 2. Unshipped B300 with 2 repeated shapes learns a real split, yet stays on Layer 1.
+    # 2. Unshipped B300 recurrence with 2 repeated shapes learns a real split, yet stays on Layer 1.
     b300_kind = "NVIDIA B300 SXM6 AC"
     b300_rep = tuning_run._Calibration(
         [
-            *[(b300_kind, "gemm", p_native.seconds, p_native.seconds * 1.8, p_native.features)] * 12,
-            *[(b300_kind, "gemm", p_large.seconds, p_large.seconds * 0.5, p_large.features)] * 12,
+            *[(b300_kind, "recurrence", p_native.seconds, p_native.seconds * 1.8, p_native.features)] * 12,
+            *[(b300_kind, "recurrence", p_large.seconds, p_large.seconds * 0.5, p_large.features)] * 12,
         ],
         baseline=shipped,
     )
-    assert b300_rep.fitted().gbdt_active_for(sku="b300", family="gemm")
-    res_b300_rep = b300_rep.calibrator_for("b300", "gemm", features=p_native.features)
+    assert b300_rep.fitted().gbdt_active_for(sku="b300", family="recurrence")
+    res_b300_rep = b300_rep.calibrator_for("b300", "recurrence", features=p_native.features)
     assert res_b300_rep is not None and res_b300_rep[1] is False
     probe_s = 1.0e-4
     ranked_b300_rep, _ = tuning_run._ranked(
@@ -1452,16 +1457,16 @@ def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
             "a": tuning_run._Priced(probe_s, probe_s, 0.0, p_native.features),
             "b": tuning_run._Priced(probe_s * 1.05, probe_s * 1.05, 0.0, p_large.features),
         },
-        "a", b300_rep, "NVIDIA B300 SXM6 AC", "gemm",
+        "a", b300_rep, "NVIDIA B300 SXM6 AC", "recurrence",
     )
     assert ranked_b300_rep[0] == "a", ranked_b300_rep
 
-    # 3. Unshipped B300 with 24 distinct rows around `p_native` uses L2 in-support and L1 out-of-support.
+    # 3. Unshipped B300 recurrence with 24 distinct rows around `p_native`: L2 in-support, L1 outside.
     b300_cal = tuning_run._Calibration(
-        _distinct_cluster_rows("NVIDIA B300 SXM6 AC", p_native, 24), baseline=shipped,
+        _distinct_cluster_rows("NVIDIA B300 SXM6 AC", p_native, 24, family="recurrence"), baseline=shipped,
     )
-    b300_in = b300_cal.calibrator_for("b300", "gemm", features=p_native.features)
-    b300_out = b300_cal.calibrator_for("b300", "gemm", features=p_large.features)
+    b300_in = b300_cal.calibrator_for("b300", "recurrence", features=p_native.features)
+    b300_out = b300_cal.calibrator_for("b300", "recurrence", features=p_large.features)
     assert b300_in is not None and b300_in[0] is not shipped and b300_in[1] is True
     assert b300_out is not None and b300_out[0] is b300_in[0] and b300_out[1] is False
 
@@ -1521,8 +1526,8 @@ def _assert_recurrence_selector_uses_layer2(monkeypatch, shipped) -> None:
     from dew.nn.kernels.templates import base
     from dew.nn.kernels.templates.recurrence import template as recurrence
 
-    def _l1_only_calibrated(target, family, launches, physics_seconds, *, sm_clock_mhz=None):
-        del launches, sm_clock_mhz
+    def _l1_only_calibrated(target, family, launches, physics_seconds, *, sm_clock_mhz=None, profile=None):
+        del launches, sm_clock_mhz, profile
         sku = facts.sku_for_device(facts._device_kind_of(target), pinned_only=True)
         if sku is None or not shipped.gbdt_active_for(sku=sku, family=family):
             return physics_seconds
@@ -1543,6 +1548,635 @@ def _assert_recurrence_selector_uses_layer2(monkeypatch, shipped) -> None:
         tiles_l1 = recurrence.MOSAIC.derived(bound, target)
         base._DERIVED.clear()
     assert tiles_l2 is not None and tiles_l1 is not None and tiles_l2 != tiles_l1, (tiles_l2, tiles_l1)
+
+
+def _assert_silicon_probe_lifecycle(shipped, b300_kind: str, tmp_path, monkeypatch) -> None:
+    """Verify host-cached CUPTI micro-probe (`probe_node_silicon`), idle-clock validation (300 MHz on
+    B300), clock-drift scale preservation, PCI-bus isolation, and zero global leakage into derivations."""
+    import types
+
+    from test_recurrence_mosaic import resource_operands
+
+    from dew import _cache
+    from dew._rime import facts
+    from dew.nn.kernels import silicon_cal
+    from dew.nn.kernels.templates import base as tpl_base
+    from dew.nn.kernels.templates.recurrence import template as recurrence
+
+    probe_calls: list[bool] = []
+
+    class _FakeProbeTimer:
+        def kernels(self, fn, *args, evicted=False):
+            del fn, args
+            probe_calls.append(evicted)
+            count = len(probe_calls)
+            ms = 0.035 if count <= 3 else (0.008 if count <= 6 else 0.140)
+            return (types.SimpleNamespace(name="probe", milliseconds=ms),)
+
+    @contextlib.contextmanager
+    def _fake_device_time():
+        yield _FakeProbeTimer()
+
+    fake_gpu = types.SimpleNamespace(device_kind=b300_kind, platform="gpu", local_hardware_id=0)
+    cache_file = tmp_path / "silicon" / "b300_node.json"
+    b200 = generation.gpu_target("NVIDIA B200")
+    launch = facts.launch_feature_input(facts.Work(flops=1e9), 1, 1, 4.0)
+    before_cal_s = facts.calibrated_seconds(b300_kind, "gemm", [launch], 1.0e-4)
+    with generation.assumed(b200):
+        rec_args = resource_operands("kimi-linear-kda", jnp.bfloat16, 1, 512)
+        rec_ba = recurrence.MOSAIC.bind(*rec_args, bound=1.0, delta=True, rounded=True, decayed=True)
+        tpl_base._DERIVED.clear()
+        before_kda = recurrence.MOSAIC.derived(rec_ba, b200)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_cache, "silicon_profile_path", lambda *_a, **_kw: cache_file)
+        orig_ones = jnp.ones
+        mp.setattr(jnp, "ones", lambda shape, dtype=jnp.float32: orig_ones((1,), dtype))
+        probed = silicon_cal.probe_node_silicon(
+            fake_gpu, read_clock=lambda: 1016, bus_id="0000:01:00.0", timing=_fake_device_time,
+        )
+        assert probed is not None and cache_file.is_file()
+        assert probed.clock_scale == 0.5 and probed.dram_scale < 0.7 and probed.tensor_scale < 0.7
+        assert len(probe_calls) == 9
+        cached = silicon_cal.probe_node_silicon(
+            fake_gpu, read_clock=lambda: 2032, bus_id="0000:01:00.0", timing=_fake_device_time,
+        )
+        assert cached == probed and len(probe_calls) == 9
+        # Explicit `profile=` scales `calibrated_seconds`, while `profile=None` stays pure and global-free.
+        assert facts.calibrated_seconds(b300_kind, "gemm", [launch], 1.0e-4) == before_cal_s
+        assert facts.calibrated_seconds(b300_kind, "gemm", [launch], 1.0e-4, profile=probed) > before_cal_s
+        with generation.assumed(b200):
+            tpl_base._DERIVED.clear()
+            assert recurrence.MOSAIC.derived(rec_ba, b200) == before_kda
+        # Distinct PCI devices keep independent `_Calibration` and `NodeSiliconProfile` state.
+        cal_a = tuning_run._calibration(b300_kind, bus_id="0000:01:00.0")
+        cal_b = tuning_run._calibration(b300_kind, bus_id="0000:02:00.0")
+        assert cal_a is not cal_b
+        # Invalid idle 300 MHz clock (<0.25x B300 catalog) is discarded cleanly on both drift and CuptiHeld.
+        cal_drift = tuning_run._Calibration([], baseline=shipped, profile=probed)
+        kept = cal_drift.observe_clock(b300_kind, 300.0)
+        assert kept == probed
+        drifted = cal_drift.observe_clock(b300_kind, 1524.0)
+        assert drifted is not None and drifted.clock_scale == 0.75
+        assert drifted.dram_scale == probed.dram_scale
+        assert round(drifted.tensor_scale / probed.tensor_scale, 6) == 1.5
+        assert round(drifted.l2_scale / probed.l2_scale, 6) == 1.5
+
+        @contextlib.contextmanager
+        def _held_cupti():
+            raise CuptiHeld("busy")
+            yield
+
+        fb_ok = silicon_cal.probe_node_silicon(
+            fake_gpu, force=True, read_clock=lambda: 1016, bus_id="0000:01:00.0",
+            timing=_held_cupti, use_cache=False,
+        )
+        fb_idle = silicon_cal.probe_node_silicon(
+            fake_gpu, force=True, read_clock=lambda: 300, bus_id="0000:01:00.0",
+            timing=_held_cupti, use_cache=False,
+        )
+        assert fb_ok is not None and fb_ok.clock_scale == 0.5
+        assert fb_idle is not None and fb_idle.clock_scale == 1.0
+
+
+def _assert_catalog_basis_no_double_scale(shipped, small_ba, b300_kind: str) -> None:
+    """Verify local CUPTI measurements normalize onto catalog basis so a 0.5x device predicts ~200 us
+    (never double-scaled toward 400 us) and reloaded timings predict ~100 us on a 1.0x device."""
+    import math
+    import types
+
+    from dew._rime import facts
+
+    comp_f = tuple(1.0 if i == 3 else (1.0 if i == 21 else 0.0) for i in range(23))
+    half_b300 = facts.silicon_profile(b300_kind, sm_clock_mhz=1016.0)
+    full_b300 = facts.silicon_profile(b300_kind)
+    assert half_b300 is not None and full_b300 is not None
+    priced_entry = tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, comp_f, 1)
+    # Pre-sweep cached profile is 2032 MHz, while NVML measures 1016 MHz on this config: persisted
+    # metadata and reload normalization must reflect the per-config 1016 MHz clock, not stale 2032 MHz.
+    measured_bench = tuning_run._benchmarks(
+        {"cfg": ([(types.SimpleNamespace(name="k", milliseconds=0.200),)], 0.0, 0.0)},
+        {},
+        {"cfg": priced_entry},
+        {"cfg": 1016.0},
+        calibration_code="seal",
+        profile=full_b300,
+        kind=b300_kind,
+    )["cfg"]
+    assert measured_bench.metadata["launch_count"] == 1
+    saved_prof = measured_bench.metadata["silicon_profile"]
+    assert isinstance(saved_prof, dict) and saved_prof["measured_clock_mhz"] == 1016.0, saved_prof
+    row = tuning_run._native_calibration_row(b300_kind, "gemm", measured_bench, group_id="g0")
+    assert row is not None and round(row[3] / 1.0e-4, 1) == 1.0, row
+    # Pure CUPTI duration (DeviceTime.behind excludes gaps): 1 us at half clock -> 0.5 us work + 0.768 us gap.
+    norm_1us = facts.normalize_measured_to_catalog(1.0e-6, half_b300, features=comp_f, launch_count=1)
+    assert round(norm_1us * 1e6, 3) == round(0.5 + half_b300.spec_launch_gap_seconds * 1e6, 3), norm_1us
+    # Stale persisted 2032 MHz profile is refined by valid 1016 MHz clock, while idle 300 MHz is rejected.
+    stale_prof = tuning_run._profile_from_metadata(
+        b300_kind, {"silicon_profile": full_b300.to_dict(), "sm_clock_after_mhz": 1016.0},
+    )
+    idle_prof = tuning_run._profile_from_metadata(
+        b300_kind, {"silicon_profile": full_b300.to_dict(), "sm_clock_after_mhz": 300.0},
+    )
+    assert stale_prof is not None and stale_prof.clock_scale == 0.5
+    assert idle_prof is not None and idle_prof.clock_scale == 1.0
+    # Reclocking when one projected SM-clocked rate falls below Rime's floor preserves independent HBM
+    # DRAM, launch gap, and sibling L2 scales instead of collapsing to a clock-only profile.
+    dram_f = tuple(1.0 if i == 0 else (1.0 if i == 21 else 0.0) for i in range(23))
+    custom_2032 = facts.NodeSiliconProfile.from_dict({
+        **full_b300.to_dict(),
+        "dram_scale": 0.5,
+        "l2_scale": 0.8,
+        "tensor_scale": 0.4,
+        "launch_gap_seconds": 1.5e-6,
+    })
+    reclocked = facts.validated_silicon_profile(b300_kind, sm_clock_mhz=1016.0, base=custom_2032)
+    assert reclocked is not None and reclocked.dram_scale == 0.5 and reclocked.l2_scale == 0.4
+    assert reclocked.launch_gap_seconds == 1.5e-6 and reclocked.tensor_scale == 0.5
+    dram_norm = facts.normalize_measured_to_catalog(2.0e-4, reclocked, features=dram_f, launch_count=1)
+    assert round(dram_norm * 1e6, 3) == round(100.0 + reclocked.spec_launch_gap_seconds * 1e6, 3), dram_norm
+    # Mixed idle (300 MHz) + active (2032 MHz) clocks filter idle spikes BEFORE median aggregation.
+    cal_mixed = tuning_run._Calibration([], baseline=shipped, profile=full_b300)
+    with generation.assumed("sm103"):
+        tuning_run._record_measured_calibration(
+            cal_mixed, b300_kind, "gemm", (), small_ba.op, small_ba, {}, {"c0": 300.0, "c1": 2032.0},
+        )
+    assert cal_mixed.profile is not None and cal_mixed.profile.measured_clock_mhz == 2032.0
+    # Fit 12 normalized rows on the 0.5x device; predicting on 0.5x yields ~200 us, on 1.0x yields ~100 us.
+    local_rows = [
+        (b300_kind, "gemm", row[2], row[3], comp_f, None, f"g_{i}") for i in range(12)
+    ]
+    local_cal = tuning_run._Calibration(local_rows, baseline=shipped).fitted()
+    pred_half = tuning_run._estimate_priced(
+        local_cal, priced_entry, "b300", "gemm", use_features=False, profile=half_b300,
+    )
+    pred_full = tuning_run._estimate_priced(
+        local_cal, priced_entry, "b300", "gemm", use_features=False, profile=full_b300,
+    )
+    med_half = math.exp(pred_half.log_mu)
+    med_full = math.exp(pred_full.log_mu)
+    assert round(med_half / med_full, 1) == 2.0 and round(med_half / 2.0e-4, 1) == 1.0, (
+        med_half, med_full,
+    )
+
+
+def _assert_measured_silicon_and_grouped_lambda(shipped, small_ba, b300_kind: str, monkeypatch) -> None:
+    """Verify `_sweep_group_id` pulled separation, sweep-1 `_measured` silicon probing, catalog-basis
+    normalization without double scaling, and grouped LambdaMART local refitting."""
+    import types
+
+    from test_recurrence_mosaic import resource_operands
+
+    from dew._rime import facts
+    from dew.nn.kernels import silicon_cal
+    from dew.nn.kernels.templates.recurrence import template as recurrence
+    from dew.telemetry import benchmark as benchmark_mod
+
+    _assert_catalog_basis_no_double_scale(shipped, small_ba, b300_kind)
+    dram_f = tuple(1.0 if i == 0 else (1.0 if i == 21 else 0.0) for i in range(23))
+    comp_f = tuple(1.0 if i == 3 else (1.0 if i == 21 else 0.0) for i in range(23))
+    with generation.assumed("sm100"):
+        rec_starts = jax.ShapeDtypeStruct((1, 32768), jnp.bool_)
+        rec_args = resource_operands("kimi-linear-kda", jnp.bfloat16, 1, 32768)
+        rec_fwd = recurrence.MOSAIC.keyed(recurrence.MOSAIC.bind(
+            *rec_args, starts=rec_starts, max_segments=64, bound=1.0, delta=True, rounded=True, decayed=True,
+        ))
+        rec_pulled_op = dataclasses.replace(recurrence.MOSAIC, pulled=True)
+        rec_bwd = rec_pulled_op.keyed(rec_pulled_op.bind(
+            *rec_args, starts=rec_starts, max_segments=64, bound=1.0, delta=True, rounded=True, decayed=True,
+        ))
+    assert tuning_run._sweep_group_id(rec_fwd) != tuning_run._sweep_group_id(rec_bwd)
+
+    events: list[str] = []
+    seen_ranked: list[tuple[list[object], facts.NodeSiliconProfile | None]] = []
+    half_b300 = facts.silicon_profile(b300_kind, sm_clock_mhz=1016.0)
+    assert half_b300 is not None and half_b300.clock_scale == 0.5
+    probe_cal = tuning_run._Calibration([], baseline=shipped)
+    fake_gpu = types.SimpleNamespace(device_kind=b300_kind, platform="gpu", local_hardware_id=0)
+
+    def _spy_probe(_dev, **_kw):
+        events.append("probe")
+        return half_b300
+
+    def _spy_swept(op, ba, calls, compiled, ranked, wanted, measure):
+        del op, ba, calls, compiled, wanted, measure
+        events.append("swept")
+        seen_ranked.append((list(ranked), probe_cal.profile))
+
+    price_by_cfg = {
+        "comp": tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, comp_f, 1),
+        "dram": tuning_run._Priced(1.2e-4, 1.2e-4, 0.0, dram_f, 1),
+    }
+    with generation.assumed("sm103"), monkeypatch.context() as mp:
+        mp.delenv("NVGPU_LEAN_HOME", raising=False)
+        mp.setattr(benchmark_mod, "eviction", lambda: jnp.zeros(0, jnp.float32))
+        mp.setattr(
+            tuning_run, "materialized",
+            lambda _op, _ba: ([jnp.ones((2,), jnp.float32)], lambda x: (x, {})),
+        )
+        mp.setattr(tuning_run, "get_default_device", lambda: fake_gpu)
+        mp.setattr(silicon_cal, "probe_node_silicon", _spy_probe)
+        mp.setattr(tuning_run, "_clock_reader", lambda _dev: None)
+        mp.setattr(tuning_run, "_calibration", lambda _kind, **_kw: probe_cal)
+        mp.setattr(tuning_run, "_space", lambda *_args: ["comp", "dram"])
+        mp.setattr(tuning_run, "_timed", lambda _op, _fill, cfg, _replays: cfg)
+        mp.setattr(tuning_run, "_priced", lambda cfg, _specs: price_by_cfg[cfg])
+        mp.setattr(
+            tuning_run, "_live_bucket",
+            lambda _op, _ba: types.SimpleNamespace(heuristics_config="comp"),
+        )
+        mp.setattr(tuning_run, "_swept", _spy_swept)
+        tuning_run._measured(small_ba.op, small_ba)
+    assert events == ["probe", "swept"] and len(seen_ranked) == 1
+    assert seen_ranked[0][1] is not None and seen_ranked[0][1].clock_scale == 0.5
+    assert seen_ranked[0][0][0] == "dram", seen_ranked
+
+    grouped_rows = [
+        (
+            b300_kind, "gemm", 1.0e-4 * (1.0 + 0.02 * (i % 4)),
+            1.0e-4 * (1.6 if i % 2 else 0.8),
+            tuple(0.9 if (i % 2 and j == 13) else (0.1 if j == 13 else (1.0 if j == 21 else 0.0))
+                  for j in range(23)),
+            None, f"grp_{i // 4}",
+        )
+        for i in range(24)
+    ]
+    cal_grouped = tuning_run._Calibration(grouped_rows, baseline=shipped)
+    assert cal_grouped.fitted().has_learned_splits and cal_grouped.fitted().gbdt_active_for("b300", "gemm")
+
+
+def _assert_hooked_oracle_export_and_worker(
+    b300_kind: str, tmp_path, monkeypatch,
+) -> None:
+    """Verify real hooked `MosaicForward(output_mod=...)` exports cleanly for `sm103` (`cuda`)
+    without parent allocations or `pick_store` loss, and `_run_oracle_worker` compiles + warms a
+    hooked candidate before reading `nvgpuLeanDeviceNs` and stripping `spec_launch_gap_seconds`."""
+    import json
+
+    import jax.export
+
+    from dew._rime import facts
+    from dew.nn.kernels import silicon_cal
+    from dew.nn.kernels.templates import attention as attn_tpl, attention_mosaic
+
+    def scale_out(o, gate):
+        return o * (gate + jnp.float32(1.0))
+
+    q = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+    gate = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+    spans = attn_tpl.spans(128, 128, 1, causal=True)
+    hooks = attn_tpl.Hooks(output=attn_tpl.Hook(scale_out, (attn_tpl.Side(gate, attn_tpl.Kind.OUTPUT),)))
+    with generation.assumed("sm103"):
+        f_op, f_ba = attention_mosaic.bind_forward(
+            q, q, q, spans, hooks, residuals=attn_tpl.Kept.NONE, in_key=False,
+            scale=None, natural=False,
+        )
+        f_specs, f_fill = tuning_run._abstract_specs_and_fill(f_ba)
+        f_cfg = f_op.derived(f_ba, generation.gpu_target())
+        assert f_cfg is not None
+        hooked_timed = tuning_run._timed(f_op, f_fill, f_cfg, None)
+        assert hooked_timed is not None
+        exported_gpu = silicon_cal._export_candidate(
+            hooked_timed, f_specs, export_platforms=("cuda",), kind=b300_kind,
+        )
+    deserialized_gpu = jax.export.deserialize(bytearray(exported_gpu))
+    assert len(deserialized_gpu.in_avals) == len(f_specs)
+    assert deserialized_gpu.out_avals[0].shape == q.shape
+
+    # Row 19103: worker uses `op.operands` via `_write_operand_recipe` (stripping unpicklable hooks)
+    # so attention dynamic spans are filled across `[0, keys)` rather than zeroed to empty intervals.
+    def attn_span_probe(q_a, k_a, v_a, start_a, end_a, q_id_a, kv_id_a):
+        del q_a, k_a, v_a
+        return jnp.sum(end_a - start_a) + jnp.sum(q_id_a) + jnp.sum(kv_id_a)
+
+    span_specs = (
+        jax.ShapeDtypeStruct((1, 8, 2, 16), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 12, 2, 16), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 12, 2, 16), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 8), jnp.int32),
+        jax.ShapeDtypeStruct((1, 8), jnp.int32),
+        jax.ShapeDtypeStruct((1, 8), jnp.int32),
+        jax.ShapeDtypeStruct((1, 12), jnp.int32),
+    )
+    exported_cpu = silicon_cal._export_candidate(attn_span_probe, span_specs, export_platforms=("cpu",))
+    prog_file = tmp_path / "hooked_cand.bin"
+    prog_file.write_bytes(exported_cpu)
+    recipe_path = silicon_cal._write_operand_recipe(f_op, tmp_path)
+    assert recipe_path is not None
+    spec_file = tmp_path / "hooked_spec.json"
+    spec_file.write_text(json.dumps({
+        "sku": "b300",
+        "programs": [str(prog_file)],
+        "launch_counts": [1],
+        "op_pickle": str(recipe_path),
+    }))
+    cat_b300 = facts.NodeSiliconProfile.catalog("b300")
+    step_ns = round((1.0e-4 + cat_b300.spec_launch_gap_seconds) * 1e9)
+    ns_reads = iter((1_000_000, 1_000_000 + step_ns))
+    worker_events: list[str] = []
+    worker_outputs: list[int] = []
+    orig_block = jax.block_until_ready
+
+    def _spy_block(val):
+        worker_events.append("exec")
+        worker_outputs.append(int(val))
+        return orig_block(val)
+
+    def _read_ns() -> int:
+        worker_events.append("ns")
+        return next(ns_reads)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(jax, "block_until_ready", _spy_block)
+        worker_timings = silicon_cal._run_oracle_worker(spec_file, read_device_ns=_read_ns)
+    assert worker_events == ["exec", "ns", "exec", "ns"], worker_events
+    # 8 queries * (12 - 0) span length + 8 q_ids (1) + 12 kv_ids (1) = 116 (0 if spans were zeroed).
+    assert worker_outputs == [116, 116], worker_outputs
+    assert len(worker_timings) == 1
+    assert worker_timings[0][1] == round(1.0e-4 * cat_b300.spec_clock_mhz * 1e6)
+
+
+def _assert_distributed_oracle_agreement(monkeypatch) -> None:
+    """Verify `tuning_run.oracle_enabled` agrees rank 0's eligibility across peers so multi-host runs
+    never split across `_settle`'s collective."""
+    from dew import _coordination
+    from dew.nn.kernels import silicon_cal
+
+    with generation.assumed("sm103"), monkeypatch.context() as mp:
+        mp.setattr(jax, "process_index", lambda: 1)
+        mp.setattr(silicon_cal, "oracle_enabled_for", lambda _kind: False)
+        mp.setattr(
+            _coordination, "agreed_values",
+            lambda _phase, op, said: (op(), [True, said(op())]),
+        )
+        assert tuning_run.oracle_enabled() is True
+        mp.setattr(silicon_cal, "oracle_enabled_for", lambda _kind: True)
+        mp.setattr(
+            _coordination, "agreed_values",
+            lambda _phase, op, said: (op(), [False, said(op())]),
+        )
+        assert tuning_run.oracle_enabled() is False
+
+
+def _assert_oracle_timings_replaced_by_silicon(
+    mp, reached, obs, admission, oracle_pick, target, target_kind: str
+) -> None:
+    """Row 19104: simulator timings in `_TIMINGS`/cache must never satisfy a native `measure=True`
+    sweep on an attached GPU; physical silicon measurement runs and replaces them."""
+    silicon_calls: list[object] = []
+    stored_batches: list[dict] = []
+    phys_cfg = next(c for c in admission.programs if c != oracle_pick)
+
+    def _silicon_measure(_op, _ba, _calls):
+        silicon_calls.append(phys_cfg)
+        return tuning_run.Timings({
+            phys_cfg: tokamax.BenchmarkData(
+                compile_time_ms=0.0,
+                lower_time_ms=0.0,
+                metadata={"program": admission.programs[phys_cfg]},
+                evaluation_times_ms=(0.05,),
+            ),
+        })
+
+    mp.setattr(tuning_run, "_chosen_for", lambda _p, _t: True)
+    live_measurer = tuning_run.Measurer(
+        target_kind, target, _silicon_measure, lambda _k, batch: stored_batches.append(dict(batch)),
+    )
+    tuning_run._settle(reached, measurer=live_measurer)
+    assert silicon_calls == [phys_cfg] and len(stored_batches) == 1
+    ident, lkey = tuning_run._launch_key(obs.keyed)
+    held = tuning_run._TIMINGS[(ident, target_kind)][lkey]
+    assert phys_cfg in held and oracle_pick not in held
+    assert "oracle" not in held[phys_cfg].metadata
+
+
+def _assert_ahead_oracle_gating(nvgpu_home, monkeypatch) -> None:
+    """Row 19166: public `ahead._targeted` agrees with `tuning_mode` for compile-only targets."""
+    import optax
+    from model_support import TINY_DECODER
+    from token_support import token_rows
+
+    from dew.objectives.lm import LMObjective
+    from dew.registry import models
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training.ahead import _targeted
+
+    tiny_model = models.build("causal_transformer", vocab_size=96, **TINY_DECODER, num_kv_heads=2)
+    rows = token_rows(96, 2, 16)
+    b300_mesh = MeshSpec().build(generation.compile_only_gpus("sm103", 1, 288 * 2**30))
+    b300_trainer = Trainer(
+        LMObjective(tiny_model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=b300_mesh,
+        advanced=TrainerAdvanced(layout=Layout(min_shard=256), tune_kernels=True),
+    )
+    sm90_custom_mesh = MeshSpec().build(
+        generation.compile_only_gpus("sm90", 1, 80 * 2**30, multiprocessors=114)
+    )
+    sm90_custom_trainer = Trainer(
+        LMObjective(tiny_model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=sm90_custom_mesh,
+        advanced=TrainerAdvanced(layout=Layout(min_shard=256), tune_kernels=True),
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("NVGPU_LEAN_HOME", str(nvgpu_home))
+        mp.delenv("DEW_NVGPU_ORACLE", raising=False)
+        with _targeted(
+            b300_trainer, rows, what="compile_ahead", platforms=(frozenset({"gpu"}),)
+        ) as targeted:
+            assert targeted.generation == "sm103"
+        mp.setenv("DEW_NVGPU_ORACLE", "off")
+        with (
+            pytest.raises(ValueError),
+            _targeted(b300_trainer, rows, what="compile_ahead", platforms=(frozenset({"gpu"}),)),
+        ):
+            pass
+        mp.delenv("DEW_NVGPU_ORACLE", raising=False)
+        with (
+            pytest.raises(ValueError),
+            _targeted(sm90_custom_trainer, rows, what="compile_ahead", platforms=(frozenset({"gpu"}),)),
+        ):
+            pass
+
+
+def _assert_oracle_env_and_target_gates(nvgpu_home, target, monkeypatch) -> None:
+    """Rows 19164/19167: verify explicit `DEW_NVGPU_ORACLE` modes and custom-SM catalog mismatch."""
+    from dew.nn.kernels import silicon_cal
+
+    with generation.assumed(target), monkeypatch.context() as mp:
+        mp.setenv("NVGPU_LEAN_HOME", str(nvgpu_home))
+        for off_val in ("0", "off", "false"):
+            mp.setenv("DEW_NVGPU_ORACLE", off_val)
+            assert not silicon_cal.oracle_enabled_for(target)
+            assert tuning_run.tuning_mode(tune_kernels=True, physical=False, target=target) == "off"
+        mp.setenv("DEW_NVGPU_ORACLE", "bogus")
+        with pytest.raises(ValueError):
+            silicon_cal.oracle_enabled_for(target)
+        mp.delenv("DEW_NVGPU_ORACLE", raising=False)
+        assert silicon_cal.oracle_enabled_for(target)
+        assert tuning_run.tuning_mode(tune_kernels=True, physical=False, target=target) == "oracle"
+
+        custom_sm90 = generation.built_target("sm90", 114)
+        assert silicon_cal.oracle_target_mismatch(custom_sm90) is not None
+        assert not silicon_cal.oracle_enabled_for(custom_sm90)
+        assert tuning_run.tuning_mode(tune_kernels=True, physical=False, target=custom_sm90) == "off"
+
+
+def _assert_off_gpu_oracle_dispatch(tmp_path, monkeypatch) -> None:
+    """Verify target-driven off-GPU `tuning_run.tuned(lower, measure=False)` under `assumed('sm103')`
+    on a 2-device abstract mesh captures admitted hooked `MosaicForward(output_mod=...)` replay graphs
+    without concrete parent allocation, exports a finalist cleanly through `programs.meshless()`, and
+    re-lowers with the oracle winner."""
+    import jax.export
+    from jax.experimental.mosaic.gpu import core as mgpu_core
+
+    from dew.nn.kernels import silicon_cal
+    from dew.nn.kernels.templates import attention as attn_tpl, attention_mosaic
+    from dew.nn.sharding import manual_map
+
+    _assert_distributed_oracle_agreement(monkeypatch)
+    nvgpu_home = tmp_path / "nvgpu-lean"
+    nvgpu_home.mkdir()
+    (nvgpu_home / "env.sh").write_text("#!/bin/bash\nreturn 0\n")
+    target = generation.gpu_target("sm103")
+    target_kind = target.device_kind
+    assert target.shared_limit is not None
+    _assert_ahead_oracle_gating(nvgpu_home, monkeypatch)
+    _assert_oracle_env_and_target_gates(nvgpu_home, target, monkeypatch)
+    mesh2 = generation.gpu_mesh(jax.sharding.AbstractMesh((2,), ("data",)), target)
+    data_spec = jax.sharding.PartitionSpec("data")
+    sharding = jax.sharding.NamedSharding(mesh2, data_spec)
+    q_s = jax.ShapeDtypeStruct((2, 256, 4, 64), jnp.bfloat16, sharding=sharding)
+    g_s = jax.ShapeDtypeStruct((2, 256, 4, 64), jnp.bfloat16, sharding=sharding)
+    spans = attn_tpl.spans(256, 256, 1, causal=True)
+    comp_f = tuple(1.0 if i == 3 else (1.0 if i == 21 else 0.0) for i in range(23))
+
+    def scale_out(o, gate):
+        return o * (gate + jnp.float32(1.0))
+
+    def forward_fn(q, gate):
+        def local(q_shard, g_shard):
+            hooks = attn_tpl.Hooks(
+                output=attn_tpl.Hook(scale_out, (attn_tpl.Side(g_shard, attn_tpl.Kind.OUTPUT),)),
+            )
+            return attention_mosaic.forward(
+                q_shard, q_shard, q_shard, spans, hooks, residuals=attn_tpl.Kept.NONE,
+            )
+
+        return manual_map(local, (data_spec, data_spec), data_spec)(q, gate)
+
+    lower_calls = 0
+    oracle_winner: list[object] = []
+    exported_bytes: list[bytes] = []
+
+    def _forbid_alloc(*_a, **_kw):
+        raise AssertionError("off-GPU oracle tuning must not materialize concrete parent arrays")
+
+    def _real_lower():
+        nonlocal lower_calls
+        lower_calls += 1
+        with mgpu_core.artificial_shared_memory_limit(target.shared_limit):
+            return jax.jit(forward_fn).trace(q_s, g_s).lower(lowering_platforms=("cuda",))
+
+    def _fake_oracle_time(
+        timed_by_cfg, specs, finalists, *, kind=None, target=None, placed=None, op=None, **_kw
+    ):
+        assert target is not None and target.device_kind == target_kind
+        assert placed is not None and len(finalists) >= 2 and specs and op is not None
+        assert all(timed_by_cfg.get(c) is not None for c in finalists)
+        # Exercise real StableHLO export from inside the active 2-device abstract mesh.
+        raw = silicon_cal._export_candidate(
+            timed_by_cfg[finalists[0]], specs, export_platforms=("cuda",), target=target, placed=placed,
+        )
+        deser = jax.export.deserialize(bytearray(raw))
+        assert deser.out_avals[0].shape == (1, 256, 4, 64)
+        exported_bytes.append(raw)
+        base_cfg = dataclasses.replace(finalists[0], mode=None)
+        winner = next(c for c in finalists if dataclasses.replace(c, mode=None) != base_cfg)
+        oracle_winner.append(winner)
+        # Row 19165: return observed timings for only the first two finalists when >2 exist so we prove
+        # untimed finalists are NOT fabricated into BenchmarkData.
+        observed = finalists[:2] if winner in finalists[:2] else [finalists[0], winner]
+        return {cfg: (160_000 if cfg == winner else 406_400, 2032.0, 0.05) for cfg in observed}
+
+    with (
+        generation.assumed(target),
+        jax.sharding.use_abstract_mesh(mesh2),
+        monkeypatch.context() as mp,
+    ):
+        mp.setenv("NVGPU_LEAN_HOME", str(nvgpu_home))
+        mp.delenv("DEW_NVGPU_ORACLE", raising=False)
+        mp.setattr(tuning_run, "materialized", _forbid_alloc)
+        mp.setattr(silicon_cal, "oracle_time_finalists", _fake_oracle_time)
+        mp.setattr(tuning_run, "_TIMINGS", {})
+        mp.setattr(
+            tuning_run, "_priced",
+            lambda _fn, _specs: tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, comp_f, 1),
+        )
+        res = tuning_run.tuned(_real_lower, measure=False)
+        assert res.reached is not None and len(res.reached.observed) == 1
+        obs = res.reached.observed[0]
+        try:
+            admission = obs.admission
+            assert admission is not None and len(admission.programs) >= 2
+            assert len(exported_bytes) == 1 and len(oracle_winner) == 1
+            assert lower_calls == 2 and obs.op.tuning_config(obs.config) == obs.op.tuning_config(
+                oracle_winner[0]
+            ), (lower_calls, obs.config, oracle_winner)
+            # Row 19165: `_TIMINGS` contains ONLY the 2 observed oracle finalists (never fabricated priors).
+            ident, lkey = tuning_run._launch_key(obs.keyed)
+            held_oracle = tuning_run._TIMINGS[(ident, target_kind)][lkey]
+            assert len(held_oracle) == 2 and oracle_winner[0] in held_oracle
+            _assert_oracle_timings_replaced_by_silicon(
+                mp, res.reached, obs, admission, oracle_winner[0], target, target_kind
+            )
+        finally:
+            obs.op.get_autotuning_cache(target_kind).pop(obs.keyed.autotuning_cache_key, None)
+
+
+def _assert_oracle_ranker_and_measured_probe(shipped, small_ba, tmp_path, monkeypatch) -> None:
+    """Verify silicon probing, hooked off-GPU oracle dispatch, hybrid `GraphScheduleRanker`, and
+    `_measured` probing."""
+    from dew._rime import facts
+
+    comp_f = tuple(1.0 if i == 3 else (1.0 if i == 21 else 0.0) for i in range(23))
+    b300_kind = "NVIDIA B300 SXM6 AC"
+    _assert_silicon_probe_lifecycle(shipped, b300_kind, tmp_path, monkeypatch)
+    _assert_hooked_oracle_export_and_worker(b300_kind, tmp_path, monkeypatch)
+    _assert_off_gpu_oracle_dispatch(tmp_path, monkeypatch)
+
+    g_fast = facts.schedule_graph_of(
+        b300_kind,
+        [
+            facts.launch_feature_input(facts.Work(device_bytes=1e7), 128, 2, 4.0),
+            facts.launch_feature_input(facts.Work(flops=1e11), 128, 2, 8.0),
+        ],
+        1.0e-4,
+    )
+    g_slow = facts.schedule_graph_of(
+        b300_kind,
+        [
+            facts.launch_feature_input(facts.Work(device_bytes=8e7), 32, 1, 2.0),
+            facts.launch_feature_input(facts.Work(flops=1e11, shared_bytes=2e7), 32, 1, 2.0),
+        ],
+        1.0e-4,
+    )
+    assert g_fast is not None and g_slow is not None and g_fast["edges"] == [(0, 1)]
+    ranker = facts.GraphScheduleRanker.fit_listwise(
+        [(g_fast, -9.2, -0.3, "g0"), (g_slow, -9.2, 0.3, "g0")] * 4,
+        hidden_dim=16, num_mp_layers=1, epochs=25, seed=0,
+    )
+    assert ranker.predict_log_residual(g_fast) < ranker.predict_log_residual(g_slow)
+    assert facts.GraphScheduleRanker.from_dict(ranker.to_dict()) == ranker
+    assert facts.default_schedule_ranker().param_count > 0
+    hybrid_cal = tuning_run._Calibration([], baseline=shipped, ranker=ranker)
+    ranked_hybrid, _ = tuning_run._ranked(
+        ["slow", "fast"],
+        {
+            "slow": tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, comp_f, 2, g_slow),
+            "fast": tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, comp_f, 2, g_fast),
+        },
+        "slow", hybrid_cal, b300_kind, "gemm",
+    )
+    assert ranked_hybrid[0] == "fast", ranked_hybrid
+    _assert_measured_silicon_and_grouped_lambda(shipped, small_ba, b300_kind, monkeypatch)
 
 
 @lowers("sm100")
@@ -1615,6 +2249,7 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     )
     assert wanted_mix == 2 and set(ranked_mix[:wanted_mix]) == {"fast", "unpriced"}
     assert ranked_mix[-1] == "slow"
+    _assert_oracle_ranker_and_measured_probe(shipped, small_ba, tmp_path, monkeypatch)
     _assert_stored_rows_provenance(tmp_path, monkeypatch, small_ba, p_native, p_padded)
     _assert_local_takeover_and_support(cal, shipped, p_native, p_large)
     _assert_recurrence_selector_uses_layer2(monkeypatch, shipped)

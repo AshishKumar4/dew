@@ -526,6 +526,22 @@ def kernel_picks_path(device_kind: str) -> str:
     return os.path.join(records_root(), 'kernels', f"jax-{jax.__version__}", f"{name}.json")
 
 
+def silicon_profile_path(device_kind: str, *, host: str | None = None,
+                         bus_id: str | None = None) -> Path:
+    """Host-local cache file for a live GPU's probed `NodeSiliconProfile` (`dew.nn.kernels.silicon_cal`),
+    always kept under this host's local sidecar cache (`_sidecar_place`) because silicon clocks, bandwidth,
+    and launch latency belong to a physical device rather than a shared bucket."""
+    import socket
+
+    def safe(text: str) -> str:
+        return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in text.lower())
+
+    node = safe(socket.gethostname() if host is None else host)
+    sku = safe(device_kind)
+    place = f"_{safe(bus_id)}" if bus_id else ""
+    return Path(_sidecar_place(default_compilation_cache_dir())) / "silicon" / f"{node}_{sku}{place}.json"
+
+
 _CONTEXTS: list = []
 
 

@@ -169,7 +169,7 @@ class _Identity:
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     text: str | None = None
     program: Hashable | None = None
-    constants: str | None = None
+    constants: tuple[str, ...] | None = None
 
 
 _IDENTITIES: weakref.WeakKeyDictionary[jax.stages.Lowered, _Identity] = weakref.WeakKeyDictionary()
@@ -284,25 +284,38 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
         raise Unestablished(f"the program calls {len(called)} host callbacks (`jax.pure_callback`, "
                             "`jax.debug.callback`), which no executable serializes, as JAX's persistent "
                             "cache keeps no program that calls one")
-    types = jax.tree.map(_argument_type, lowered.in_avals)
-    in_tree_digest = _stated.stated(lowered.in_tree, "a program's arguments' tree")
-    out_tree_digest = _stated.stated(lowered.out_tree, "a program's results' tree")
+    kept, global_out_avals = _untold(lowered)
+    arg_types = [
+        f"{shape}|{dtype}|{int(weak)}"
+        for shape, dtype, weak in (_argument_type(aval) for aval in jax.tree.leaves(lowered.in_avals))
+    ]
+    in_tree_digest = str(_stated.stated(lowered.in_tree, "a program's arguments' tree"))
+    out_tree_digest = str(_stated.stated(lowered.out_tree, "a program's results' tree"))
+    untold_attrs = [
+        ("kept_var_idx", ",".join(map(str, kept))),
+        *((f"global_out_aval.{idx}", str(aval)) for idx, aval in enumerate(global_out_avals)),
+    ]
     stated_opts = compiling.option_key(lowered, options)
-    held = "" if not constants(lowered) else f"\n{_constants_digest(lowered)}"
-    payload = (f"{text_digest(lowered)}\n{in_tree_digest}\n{out_tree_digest}\n{types}\n{_untold(lowered)}"
-               f"{stated_opts}{held}")
-    return _rime.blake3_domain_bytes("dew.program.digest.v3", payload.encode())
+    compiler_opts = [("option_key", stated_opts)] if stated_opts else []
+    const_digests = _constant_fingerprints(lowered) if constants(lowered) else ()
+    return _rime.derive_program_binding_key(
+        text_digest(lowered),
+        in_tree_digest,
+        out_tree_digest,
+        arg_types,
+        untold_attrs,
+        compiler_opts,
+        const_digests,
+    )
 
 
-def _constants_digest(lowered: jax.stages.Lowered) -> str:
-    """The digest of the constants JAX hoisted out of `lowered` (`constants`) by content: each its dtype,
-    shape and values (a key's, its data), read once a lowering. Refused (`dew._stated.Unestablished`)
-    where one spans devices of other hosts, whose values this process cannot read."""
+def _constant_fingerprints(lowered: jax.stages.Lowered) -> tuple[str, ...]:
+    """Per-constant BLAKE3 fingerprints of constants JAX hoisted out of `lowered` by content
+    (dtype, shape, and values; PRNG keys by key data), cached once per lowering. Refused
+    (`dew._stated.Unestablished`) where a constant spans other hosts' devices."""
     held = _identity(lowered)
     if held.constants is not None:
         return held.constants
-    from dew import _rime
-
     parts: list[str] = []
     for constant in constants(lowered):
         if isinstance(constant, jax.Array) and not constant.is_fully_addressable:
@@ -311,7 +324,7 @@ def _constants_digest(lowered: jax.stages.Lowered) -> str:
         keyed = jax.numpy.issubdtype(constant.dtype, jax.dtypes.prng_key)
         parts.append(_fingerprint(constant.dtype, np.asarray(jax.random.key_data(constant) if keyed
                                                              else constant)))
-    held.constants = _rime.blake3_domain_bytes("dew.program.consts.v2", "\0".join(parts).encode())
+    held.constants = tuple(parts)
     return held.constants
 
 
@@ -350,11 +363,16 @@ def taken(lowered: jax.stages.Lowered,
 
 
 def placed(digest: str, devices: Sequence[int] | None) -> str:
-    """A program's fingerprint (`program_digest`) beside the ids of the devices an executable of it runs on,
-    in their order: what a kept executable is handed by (`dew.training.ahead.kept`), as it is loaded onto
-    those devices alone. The fingerprint holds no device, so one program lowered over another device of one
-    target is another executable."""
-    return digest if devices is None else f"{digest}@{','.join(map(str, devices))}"
+    """A program's fingerprint (`program_digest`) bound to the ordered ids of the devices an executable
+    of it runs on (`rime-canon::PlacedProgramKey`): what a kept executable is handed by
+    (`dew.training.ahead.kept`), as it is loaded onto those devices alone. The fingerprint holds no
+    device, so one program lowered over another device or device order of one target is another
+    executable."""
+    if devices is None:
+        return digest
+    from dew import _rime
+
+    return _rime.derive_placed_program_key(digest, [int(device) for device in devices])
 
 
 def lowered_devices(lowered: jax.stages.Lowered) -> tuple[int, ...] | None:

@@ -49,6 +49,10 @@ dependencies = [
     # on-demand overflow workers instead of starving the intra-op Eigen pool (rows 17840, 17844;
     # docs/installation.md).
     "jaxlib==0.12.2.post31",
+    # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as
+    # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64, macOS arm64 and Windows amd64 by
+    # Dew's package index (pypi.dewml.dev).
+    "rime>=0.1.3,<0.2",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -244,8 +248,6 @@ test = [
     # same weights, and its tolerances were measured against this release;
     # HFLM imports accelerate, which the hf extra brings.
     "lm_eval[hf]==0.4.13",
-    # tests/test_rime_algebra.py discharges rime-algebra's QF_NRA SMT-LIB2 rule obligations with Z3.
-    "z3-solver>=4.13",
 ]
 # The video specs: moviepy reads the clips and brings ffmpeg (lazy imports in dew.data)
 av = ["moviepy"]
@@ -385,7 +387,7 @@ max-statements = 75
 
 
 [tool.ruff.lint.isort]
-known-first-party = ["dew", "_dew_torch", "_rime", "_rime_store"]
+known-first-party = ["dew", "_dew_torch", "_rime_store"]
 # conftest sets the lane's environment (lane_environment.configured) before JAX reads it.
 force-to-top = ["lane_environment"]
 # `from x import A as B, C` is one line in this tree; splitting it per alias
@@ -512,7 +514,7 @@ version = {attr = "dew._version.__version__"}
 
 [tool.setuptools.package-data]
 # algebra/derived: the derivations a built package ships (tools/derived_catalogue.py), none in the tree.
-dew = ["py.typed", "telemetry/xla_protos.binpb", "algebra/derived/*.json", "_rime/residual_calibrator.json.gz", "lineage.json"]
+dew = ["py.typed", "telemetry/xla_protos.binpb", "algebra/derived/*.json", "_rime/residual_calibrator.json.gz", "_rime/schedule_ranker.json.gz", "lineage.json"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
