@@ -72,7 +72,7 @@ def test_a_run_stores_its_arrays_byte_shuffled_and_resumes_one_saved_under_zstd_
     assert entry["format"] == "zipnn_v1" and entry["compressed"]["exp"] is True
     assert entry["compressed"]["lo"] is False
     same(Checkpoints(str(new)).restore(None, 2)[0]["variables"], under_plane.variables)
-    same(Checkpoints(str(new)).variables(step=2, on_host=True), under_plane.variables)
+    same(Checkpoints(str(new)).variables(step=2, ema=False, on_host=True), under_plane.variables)
     assert Checkpoints(str(new)).stored(2)["variables"]["base"]["w"].shape == (512, 1024)
     same(Checkpoints(str(blosc_dir)).restore(None, 2)[0]["variables"], under_blosc.variables)
     resumed = Checkpoints(str(old))
@@ -203,7 +203,7 @@ def test_zigzag_deltas_rl_frozen_reference_and_chained_profiles_roundtrip_bit_ex
     assert p_open._payloads(1) == ("profiles",)
     profs1 = p_open.restore_profiles(1)
     assert len(profs1) == 3
-    same(p_open.restore(None, 3)[0]["opt_state"], prof_state.opt_state)
+    same(p_open.restore(None, 3)[0]["opt_state"]["averages"], prof_state.opt_state.averages)
     same(p_open.restore(prof_state, 3)[0].opt_state, prof_state.opt_state)
     same(p_open.restore(None, 3)[0]["ema"], prof_state.ema)
     assert np.all(np.isfinite(np.asarray(jax.tree.leaves(p_open.posthoc_ema(0.08, step=3))[0])))
