@@ -37,7 +37,17 @@ import copy
 import functools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, NamedTuple, Protocol, Self, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Generic,
+    Literal,
+    NamedTuple,
+    Protocol,
+    Self,
+    runtime_checkable,
+)
 
 import jax
 import jax.numpy as jnp
@@ -49,8 +59,8 @@ from typing_extensions import TypeVar
 from dew._records import JSON, UNREAD, checkpoint_training_envelope
 from dew.artifacts import Artifacts
 from dew.batch import FROZEN, LOOP_PASSES, Batch, Variables, at_path, merge, placed_at, without
-from dew.nn.backbones.layer_names import group_layers, layer_index
 from dew.nn import categorical
+from dew.nn.backbones.layer_names import group_layers, layer_index
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import LoopGathering, OutputTable, StatesVocabulary, logits_width
 from dew.objectives.base import (
@@ -183,7 +193,7 @@ class _Held(NamedTuple):
     """A leaf a tree holds at a layer's path (`_layer_leaf`): where it lies, the layer's leading row of it
     (None for the layer's own entry), and the layers' paths it holds."""
 
-    leaf: object
+    leaf: Any
     row: int | None
     at: tuple[str, ...]
     holds: tuple[tuple[str, ...], ...]
@@ -197,15 +207,18 @@ def _layer_leaf(tree: Variables, path: Sequence[str]) -> _Held | None:
     path = tuple(path)
     if (leaf := at_path(tree, path)) is not None:
         return _Held(leaf, None, path, (path,))
-    at = next((at for at, part in enumerate(path) if layer_index(part) is not None), None)
-    node = None if at is None else at_path(tree, path[:at])
-    layer = None if at is None else layer_index(path[at])
+    found = next(((at, index) for at, part in enumerate(path)
+                  if (index := layer_index(part)) is not None), None)
+    if found is None:
+        return None
+    at, layer = found
+    node = at_path(tree, path[:at])
     for name, bank in node.items() if isinstance(node, Mapping) else ():
         layers = group_layers(name)
         if layers is None or len(layers) < 2 or layer not in layers or not isinstance(bank, Mapping):
             continue
-        positions = [layer_index(position) for position in bank]
-        period = max(positions) + 1 if positions and None not in positions else 1
+        positions = [index for index in map(layer_index, bank) if index is not None]
+        period = max(positions) + 1 if positions and len(positions) == len(bank) else 1
         offset = layer - layers.start
         inside = (f"layers_{offset % period}",) if period > 1 else ()
         if (held := at_path(bank, (*inside, *path[at + 1:]))) is not None:
@@ -577,7 +590,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         frozen = params.get(FROZEN)
         student = frozen if isinstance(frozen, Mapping) else params.get("params", {})
         own, wanted = teacher.get("params", {}), set(self.shared_frozen)
-        shared: dict[str, object] = {}
+        shared: Variables = {}
         for path in self.shared_frozen:
             if _layer_leaf(own, path) is not None or _layer_leaf(shared, path) is not None:
                 continue
