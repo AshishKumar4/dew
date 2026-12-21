@@ -836,7 +836,7 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
 def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,
              relower: Callable[[], jax.stages.Lowered], first: Attempt | None = None,
              kept_from: list[jax.stages.Lowered] | None = None,
-             pool_gather: Callable[[bool | list[list[str]]], list] | None = None) -> jax.stages.Compiled:
+             pool_gather: Callable[[_records.JSON], list] | None = None) -> jax.stages.Compiled:
     """`lowered` compiled and kept, its communicators admitted against the room the process's pool left
     them before it runs (`dew.communicators.admit`): every program Dew compiles passes here. One running a
     template's kernels (`reads_binaries`) is kept as certification keeps it (`report.kept`: a launch whose

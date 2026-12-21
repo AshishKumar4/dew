@@ -1321,13 +1321,13 @@ def _check_pooled_spill_retry_agreement() -> None:
     """Row 19211: a pooled compile's certification spill refusals are the pool's union before any rank
     relowers (`report._agreed_refusals`): a rank that already keeps a refusal, its own list empty, still
     retries the launch its peer reports spilling, resolved against the program both lowered at the config the
-    peer names, one launch signature's two tiles told apart, so no rank relowers alone or another tile; a
-    refusal some process's program makes at no such launch is refused on every rank, the one resolving it
-    too; a compile of one process keeps its own list."""
+    peer names, one launch signature's two tiles told apart, its spill's roles as the peer's JSON held them,
+    so no rank relowers alone or another tile; a refusal some process's program makes at no such launch is
+    refused on every rank, the one resolving it too; a compile of one process keeps its own list."""
     from dew.nn.kernels.templates import report
 
     spilled, kept = ("pooled-launch-id", "cfg-b"), ("pooled-launch-id", "cfg-a")
-    peer = [["pooled-launch-id", "cfg-b", "spill_kernel", "consumer"]]
+    peer = [["pooled-launch-id", "cfg-b", "spill_kernel", ["consumer"]]]
 
     def pooled(peer_items, peer_unresolved=False):
         # The pool of this process and a peer: their refusals, then whether each resolved every one.
@@ -1339,10 +1339,10 @@ def _check_pooled_spill_retry_agreement() -> None:
         agreed = report._agreed_refusals([], None, pooled(peer))
         alone = report._agreed_refusals([], None, None)
         with pytest.raises(RuntimeError):
-            report._agreed_refusals([], None, pooled([["other-id", "cfg-b", "k", "c"]]))
+            report._agreed_refusals([], None, pooled([["other-id", "cfg-b", "k", None]]))
         with pytest.raises(RuntimeError):
             report._agreed_refusals([], None, pooled(peer, peer_unresolved=True))
-    assert agreed == [(spilled, ("spill_kernel", "consumer"))] and alone == [], (agreed, alone)
+    assert agreed == [(spilled, ("spill_kernel", ("consumer",)))] and alone == [], (agreed, alone)
 
 
 @pytest.mark.usefixtures("scanned_stacks")

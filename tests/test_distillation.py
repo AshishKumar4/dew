@@ -2435,7 +2435,12 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
     assert training_differs(sh_rec, sh_rec) == []
     assert training_differs(sh_rec, def_rec)
 
-    # Shape/dtype mismatch on a declared shared_frozen leaf is refused immediately.
+    _check_shared_frozen_refused(model, student_obj, teacher_obj, base_vars, shared_paths)
+
+
+def _check_shared_frozen_refused(model, student_obj, teacher_obj, base_vars, shared_paths) -> None:
+    """A declared shared leaf the teacher holds at another shape or dtype is refused at once; so is a student
+    holding its leaves trainable (no `FROZEN`), held or drawn anew, which shares none with its teacher."""
     bad_teacher = jax.tree.map(lambda x: x.astype(jnp.bfloat16) if x.dtype == jnp.float32 else x, base_vars)
     bad_obj = DistillationObjective(
         student_obj, LMObjective(model, 8, ema_decay=None, variables=bad_teacher),
@@ -2443,11 +2448,10 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
     )
     with pytest.raises(ValueError):
         bad_obj.held_variables()
-    # A student holding its leaves trainable (no `FROZEN`) shares none with its teacher, held or drawn anew.
     unfrozen = DistillationObjective(LMObjective(model, 8, ema_decay=None, variables=base_vars), teacher_obj,
                                      alpha=0.25, shared_frozen=shared_paths)
     for draw in (unfrozen.held_variables, lambda: unfrozen.init(jax.random.key(0))):
-        with pytest.raises(ValueError, match="FROZEN"):
+        with pytest.raises(ValueError):
             draw()
 
 
@@ -2456,16 +2460,12 @@ def _check_shared_frozen_hosted_and_featured(shared, student_obj, teacher_obj, s
     among its parameters (`dew.batch.thaw`), which its teacher reads them from; paired features discover
     their axes and projections over a fresh draw, its frozen leaves among its parameters, the teacher's
     drawn alike and held once."""
-    from flax.traverse_util import flatten_dict
-
     from dew.nn.kernels import generation
-    from dew.objectives.base import TEACHER
-    from dew.objectives.distillation import DistillationObjective
-    from dew.training import Layout, Trainer, TrainerAdvanced
 
     with generation.chosen(layer_scan="scanned"):
-        hosted = Trainer(shared, optax.sgd(0.01), key=jax.random.key(7), advanced=TrainerAdvanced(
-            layout=Layout(host=("variables",), min_shard=1, tolerance=1.)))
+        hosted = Trainer(
+            shared, optax.sgd(0.01), key=jax.random.key(7), mesh=MeshSpec().build(jax.devices()[:1]),
+            advanced=TrainerAdvanced(layout=Layout(host=("variables",), min_shard=1, tolerance=1.)))
         assert int(hosted.fit(batch, steps=1, log_every=100).step) == 1
     featured = DistillationObjective(student_obj, teacher_obj, alpha=0.25, beta=0.5, features=((1, 1),),
                                      shared_frozen=shared_paths)

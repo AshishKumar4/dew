@@ -899,8 +899,8 @@ def _agreed_refusals(
     pool_gather: Callable[[_records.JSON], list] | None,
 ) -> list[tuple[tuple[str, Hashable], Refused]]:
     """Agree certification spill refusals across a pooled compile before any rank enters collective retuning
-    (row 19211): exchanges `(identity, config, kernel, spilled_in)` quadruples, each config as Dew's JSON
-    for it (`tuning.encoded`, which a stored verdict keys it by), and resolves each to the launch the
+    (row 19211): exchanges `(identity, config, kernel, spilled_in)` quadruples as JSON, each config as Dew's
+    JSON for it (`tuning.encoded`, which a stored verdict keys it by), and resolves each to the launch the
     pool-identical lowered `program` makes at it, in the pool's order, so asymmetric local `_kept()` state
     never splits the pool and one launch signature's tiles stay apart; where any rank resolves one to no
     launch of its program, the pool agrees so and every rank refuses the vote before any retunes."""
@@ -912,17 +912,19 @@ def _agreed_refusals(
                 for identity, config in _launches(program)}
     merged: dict[tuple[tuple[str, Hashable], Refused], None] = {}
     unresolved: list[_records.JSON] = []
-    for rank_items in pool_gather([[identity, encoded(config), kernel, spilled_in]
-                                   for (identity, config), (kernel, spilled_in) in refusals]):
-        for identity, config, kernel, spilled_in in rank_items:
+    wire: list[_records.JSON] = [[identity, encoded(config), kernel, None if roles is None else [*roles]]
+                                 for (identity, config), (kernel, roles) in refusals]
+    for rank_items in pool_gather(wire):
+        for identity, config, kernel, roles in rank_items:
             if (launch := launches.get(json.dumps([identity, config], sort_keys=True))) is None:
                 unresolved.append([identity, config])
             else:
-                merged.setdefault((launch, (kernel, spilled_in)), None)
+                merged.setdefault((launch, (kernel, None if roles is None else tuple(roles))), None)
     if any(pool_gather(bool(unresolved))):
         raise RuntimeError(f"a pooled spill vote names launches some process's program makes at no such "
                            f"config ({unresolved[:3]} here): the pool compiled apart, and none retunes")
     return list(merged)
+
 
 def kept(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,
          relower: Callable[[], jax.stages.Lowered], first: compiling.Attempt | None = None,
