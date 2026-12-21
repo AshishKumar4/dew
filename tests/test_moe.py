@@ -383,17 +383,20 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
 def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pins():
     """A draw's rows through a dense matrix: a decode row's vector, a prompt's rows the template's tile,
     a pin taken as named. A matrix laid depth-contiguous (`trans_rhs`, a one-row server's) reduces a decode
-    row along that depth where it lies (XLA), while a prompt's rows keep the template's tile, and a named
-    vector reads it where it lies."""
+    row along that depth where it lies (XLA), as does any decode row of a program whose weights lie so (a
+    fusion pass's replay names them unpresented), while a prompt's rows keep the template's tile, and a
+    named vector reads a laid matrix where it lies."""
+    from dew import _cache
     from dew.nn.kernels import gemm, generation, grouped_matmul, selection, tuning
     from dew.nn.kernels.templates.product import declared
     from dew.nn.moe import inference_exchanges
 
     shape, dtype = jax.ShapeDtypeStruct, jnp.bfloat16
-    with generation.assumed('sm103'), inference_exchanges():
-        cases = ((1, False, 'vector'), (16, False, 'vector'), (64, False, 'mosaic'), (1, True, 'xla'),
-                 (64, True, 'mosaic'))
-        for rows, transposed, route in cases:
+    cases = ((1, False, (), 'vector'), (16, False, (), 'vector'), (64, False, (), 'mosaic'),
+             (1, True, (), 'xla'), (64, True, (), 'mosaic'), (1, False, (('params', 'kernel'),), 'xla'))
+    for rows, transposed, laid, route in cases:
+        held = _cache.DEPTH_CONTIGUOUS(new_value=frozenset(laid))
+        with generation.assumed('sm103'), inference_exchanges(), held:
             weight = shape((1, 256, 2048) if transposed else (1, 2048, 256), dtype)
             binding = grouped_matmul.gmm_call(shape((rows, 2048), dtype), weight, shape((1,), jnp.int32),
                                                out_dtype=dtype, trans_rhs=transposed, interpret=False,
@@ -412,8 +415,8 @@ def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pin
         for rows in (x[:1], x):
             found = gemm.gemm(rows, w, None, out_dtype=dtype, interpret_on_cpu=True)
             np.testing.assert_array_equal(found, rows @ w)
-        laid = gemm.gemm(x[:1], w.T, None, transpose_rhs=True, out_dtype=dtype, interpret_on_cpu=True)
-        np.testing.assert_array_equal(laid, x[:1] @ w)
+        found = gemm.gemm(x[:1], w.T, None, transpose_rhs=True, out_dtype=dtype, interpret_on_cpu=True)
+        np.testing.assert_array_equal(found, x[:1] @ w)
 
 
 @pytest.mark.parametrize("mode", ["shared", "banked", "pullback"])

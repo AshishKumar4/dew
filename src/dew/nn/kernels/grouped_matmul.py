@@ -452,6 +452,15 @@ def _drawn(case: GroupedCase) -> bool:
         bool(_cache.EXPERT_WIRE.value) and case.kind.made is Made.INPUT_GRADIENT)
 
 
+def _laid_draw(ba) -> bool:
+    """Whether a draw's decode row reads its matrix as XLA's reduction along a contiguous depth: a matrix
+    presented so (`trans_rhs`, `projections.presented`), or any matrix of a program whose weights lie so
+    (`_cache.DEPTH_CONTIGUOUS`): a fusion pass replays a draw's products over the matrices as its program
+    names them, the presentation folded into the product, and only XLA's reduction reads a weight in
+    either order where it lies."""
+    return bool(ba.arguments['trans_rhs'] or _cache.DEPTH_CONTIGUOUS.value)
+
+
 def _decode_dot(case: GroupedCase) -> bool:
     """A draw's rows that fit one warp's matrix tile: its local rows as the executed product holds them, a
     prompt's or a verified block's past them keeping their own tiles and epilogues."""
@@ -468,7 +477,7 @@ def _decode_dot(case: GroupedCase) -> bool:
     op, ba = binding
     if not isinstance(op, MosaicGmm) or op._scaled or op.chosen(ba) is not None:
         return False
-    if ba.arguments['trans_rhs']:
+    if _laid_draw(ba):
         return not case.required
     if not target.tmem_columns:
         return False
@@ -485,7 +494,7 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     if _decode_dot(case):
         # A matrix read with its depth contiguous is reduced along that depth where it lies, its
         # consumers' hooks in XLA's program.
-        if case.call.bound[MosaicGmm.name][1].arguments['trans_rhs']:
+        if _laid_draw(case.call.bound[MosaicGmm.name][1]):
             return XLA.name
         if case.paired:
             return APART.name
