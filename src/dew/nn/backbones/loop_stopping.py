@@ -33,6 +33,7 @@ from dew.layout import Coordinates, coordinates as built_coordinates, real_slots
 from dew.mesh import explicit_placement, kept_axes, mesh_axes
 
 from ..attention_kernels import FLASH, FLASH_INFERENCE, FLASH_PACKED_SEGMENTS
+from ..derivatives import zero_like
 from ..inputs import AttentionMetadata
 from ..kernels import generation
 from ..nested import nested
@@ -1155,20 +1156,6 @@ def eval_avals(fn: Callable, *args):
         for aval in closed.out_avals
     ]
     return jax.tree.unflatten(jax.tree.structure(out_shape), structs)
-
-
-def zero_like(shape) -> jax.Array:
-    """A zero typed as the pass's own entry `shape` (`ShapeDtypeStruct` or `ShapedArray`) is, which a zero
-    of its shape alone would differ from: varying over the manual axes it varies over (a batch-split
-    forward's statistic under `shard_map`, its rows' maxima), placed as it is on a mesh whose types carry the
-    split."""
-    placed = explicit_placement(shape) if isinstance(shape.sharding, NamedSharding) else None
-    zero = jnp.zeros(shape.shape, shape.dtype, out_sharding=placed)
-    manual = shape.manual_axis_type if isinstance(shape, jax.ShapeDtypeStruct) else shape.mat
-    if manual is not None and manual.varying:
-        # Both at once on a mesh of manual and explicit axes (a `shard_map` over one of its axes).
-        return jax.lax.pcast(zero, tuple(sorted(manual.varying)), to="varying")
-    return zero
 
 
 def traced_once(stepped: Callable, *, exit_stop: bool, enter_stop: bool, exits: bool) -> Callable:

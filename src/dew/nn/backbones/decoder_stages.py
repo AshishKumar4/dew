@@ -125,11 +125,11 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
                end: int, span: tuple[int, int] | None, decode: bool, *,
                reading: bool = False, period: int | None = None) -> tuple[StackView, StageSplit] | None:
     """Select a resident, banked or periodic run, or leave the span unrolled. A residual-read pass's span of
-    alike sub-blocks (`SpanReads`) is one run of their `period`, a sub-block an iteration."""
+    alike sub-blocks (`SpanReads`) is one run of their `period`, a sub-block an iteration: its pass made its
+    bank for one only where it stacks (`span_stackable`, `looping._spans`)."""
     whole = StageSplit(0, decoder.num_layers, 0)
     if period is not None:
-        view = StackView(((first, end - first),), periods=(period,))
-        return (view, whole) if _explicit_stackable(decoder, view) else None
+        return StackView(((first, end - first),), periods=(period,)), whole
     if reading:
         view = StackView.planned(decoder.scan_keys, ((first, end),), periodic=True)
         return (view, whole) if view.repeats and _explicit_stackable(decoder, view) else None
