@@ -260,11 +260,11 @@ def test_an_expert_layers_dispatch_traced_again_is_the_program_its_first_trace_m
     assert first and len(calls) == first, (first, len(calls))
 
 
-@pytest.mark.parametrize(("activation", "width", "hidden"), [
-    ("swiglu", 95, 73), ("geglu", 95, 73), ("relu2", 95, 73),
-    ("swiglu", 31, 59), ("geglu", 31, 59)])
+@pytest.mark.parametrize(("activation", "width", "hidden", "k_minor"), [
+    ("swiglu", 95, 73, False), ("geglu", 95, 73, False), ("relu2", 95, 73, False),
+    ("swiglu", 31, 59, True), ("geglu", 31, 59, True), ("swiglu", 129, 131, True)])
 def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_combine(
-        activation, width, hidden):
+        activation, width, hidden, k_minor):
     from reference_error import FEWEST_SEEDS, assert_as_exact
 
     from dew.nn import activations, moe
@@ -292,7 +292,7 @@ def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_comb
         params = {name: {'kernel': bank}
                   for name, bank in zip(names, banks, strict=True)}
         variables = moe.at_iteration({moe.BANKED_EXPERTS: params}, jnp.int32(1))
-        with moe.inference_exchanges():
+        with moe.inference_exchanges(k_minor=k_minor):
             return layer.apply(variables, x, weights, ids, initial=prior)
 
     def reference(x, banks, weights, prior):
@@ -460,3 +460,6 @@ def test_decode_only_yields_to_the_expert_projections_own_pin():
             assert "expert_vectors_in" in launches()
         with tuning.pinned(own):
             assert "dew_gmm" in launches()
+        with generation.chosen(gated_mlp="fused"):
+            selected = launches()
+            assert "dew_gmm" in selected and "expert_vectors_in" not in selected

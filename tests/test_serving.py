@@ -300,7 +300,8 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
             server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head,
             weights=weights)
         decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options(), weights=weights)
-        compiled, settled = serving_kernel.settled_executable(decode_program.executable, arguments)
+        compiled, settled = serving_kernel.settled_executable(decode_program.executable, arguments,
+                                                            k_minor=weights is not None)
         if slots == 1:
             inputs = unboxed(compiled.input_formats[0][0])
             kernels = [fmt for path, fmt in jax.tree_util.tree_leaves_with_path(inputs)
@@ -862,6 +863,47 @@ def test_an_offloaded_cache_serves_what_a_resident_one_serves(paged):
         assert_same_generation(mine, theirs)
 
 
+def test_a_decode_executable_binds_a_snapshot_including_unused_leaves():
+    """A different parameter prefix reuses the physical program with the same dynamic inputs."""
+    from dew.inference.serving_kernel import _bound_weights
+    from dew.nn.kernels.options import program
+
+    def project(parameters, x):
+        return x @ parameters["weight"]
+
+    inputs = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
+    first = {"unused": inputs, "weight": jnp.eye(4)}
+    second = {**first, "weight": -first["weight"]}
+    ready = program(project, keep_unused=True).executable(first, inputs)
+    captured = _bound_weights(ready, first)
+    np.testing.assert_array_equal(captured(inputs), inputs)
+    np.testing.assert_array_equal(_bound_weights(ready, second)(inputs), -inputs)
+    np.testing.assert_array_equal(ready(first, inputs), inputs)
+
+
+def test_served_snapshots_release_bound_arguments_and_reuse_their_programs():
+    """No bound weight survives release. Identically shaped replacements change the draws."""
+    from dew.batch import unboxed
+
+    model = decoder()
+    params = unboxed(initialized(model))
+    policy = task().sampling
+    first = TextGeneration(model, params, RunProcessor(Digits()), sampling=policy)
+    server = Server.from_task(first, slots=1, capacity=model.max_seq_len)
+    prompt = PROMPTS[0]
+    previous = server([prompt], 3, key=7)[0]
+    programs = set(server._bindings)
+    assert programs
+    server.release()
+    assert not server._bindings
+    changed = jax.tree.map(lambda w: -w if jnp.issubdtype(w.dtype, jnp.floating) else w, params)
+    server.reload(changed)
+    loaded = server([prompt], 3, key=7)[0]
+    assert set(server._bindings) == programs
+    assert_same_draws(loaded, first.bind(changed)(prompt, 3, key=7))
+    assert not np.array_equal(previous.host().raw_log_probs, loaded.host().raw_log_probs)
+
+
 def test_a_server_draws_at_its_tasks_progress_and_at_each_version_it_loads():
     """A server built from a task that draws at a run's progress (a DEX decoder half way through its
     anneal, `TextGeneration.progress`) draws as the task does, and reloaded at another version's
@@ -1312,9 +1354,9 @@ def _check_pooled_tuning_dispatch(
     seen_counted_args: list[tuple[bool, bool]] = []
     real_dispatched = serving_kernel.dispatched
 
-    def spy_dispatched(prog, *, read_picks: bool = False, pooled: bool = False):
+    def spy_dispatched(prog, *, read_picks: bool = False, pooled: bool = False, bindings=None):
         seen_counted_args.append((read_picks, pooled))
-        return real_dispatched(prog, read_picks=read_picks, pooled=pooled)
+        return real_dispatched(prog, read_picks=read_picks, pooled=pooled, bindings=bindings)
 
     mp.setattr(serving_mod, "dispatched", spy_dispatched)
     mp.setattr(small_server, "pooled", True)

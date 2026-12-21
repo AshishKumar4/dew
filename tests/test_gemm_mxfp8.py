@@ -36,6 +36,17 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
     assert any(isinstance(each.op, grouped_quantized.MosaicMxGmm)
                and each.arguments.arguments["hooks"].out_forms for each in seen)
 
+    # A named MLP has the same quantizing store as a direct recipe chain.
+    # Its gate has already rounded before it becomes the up product's side.
+    gated = mlp.clone(activation="swiglu")
+    params = jax.eval_shape(gated.init, jax.random.key(1), inputs)
+    with (generation.assumed("sm103"), generation.run_precision(MXFP8), projection_role("mlp"),
+          tuning.seen() as seen):
+        result = jax.eval_shape(gated.apply, params, inputs)
+    stores = [c.arguments.arguments["hooks"] for c in seen
+              if isinstance(c.op, grouped_quantized.MosaicMxGmm)]
+    assert result.shape == inputs.shape and any(h.out_forms and h.epilogue_axes for h in stores)
+
     def train(x, w, g):
         y, pull = jax.vjp(lambda x, w: projections.recipe_projection(x, w, out_dtype=x.dtype), x, w)
         return y, pull(g)
