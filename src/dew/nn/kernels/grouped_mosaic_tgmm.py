@@ -321,7 +321,8 @@ class MosaicTgmm(_Mosaic):
         """Whether the call runs unsplit, its tile derived and taken so: a rows-contiguous one's, cotangents
         side by side (`beside.refusal`), rows in column ranges (`Hooks.ranges`, `mosaic_gpu.ranged_refused`:
         a range's split runs would read another's)."""
-        return self.K_MAJOR or bool(ba.arguments.get('beside')) or ba.arguments['hooks'].ranges > 1
+        hooks = ba.arguments['hooks']
+        return self.K_MAJOR or bool(ba.arguments.get('beside')) or hooks.ranges > 1 or hooks.store_required
 
     def _splits(self, ba, tile: tiling.Tiles, target) -> int:
         from .templates.gemm import pricing

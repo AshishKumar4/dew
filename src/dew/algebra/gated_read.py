@@ -810,9 +810,6 @@ def _admitted(index: Index, prod: _Producer, *, mapped: shards.Shards | None = N
     """Unified capability and selector admission across flat, remat, and shard-map rewrites."""
     from dew.nn.kernels import fused_gemm
 
-    if generation.kernel_named(generation.Choice.GROUPED_MATMUL) == "xla":
-        return None
-
     def producer():
         gates = prod.up_fwd.gates
         rows = shape_of(gates)[:-1] if len(shape_of(gates)) > 2 else None
