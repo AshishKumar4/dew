@@ -807,7 +807,18 @@ def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generati
     their shapes alone, row 13724) or whose hooks no tile runs, the call then selected again as it lies."""
     if selected is None or (not case.whole and selected.kernel not in ('xla', APART.name)) or (
             selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
-        return selection.decided(GROUPED, case)
+        from .templates.gemm.wide import Narrowed
+
+        # The caller can name a fused stage without naming the backend.
+        # Prefer the launch that can carry that stage over a measured bare
+        # dot. Selection still honors explicit backends and hard constraints.
+        hooks = case.stated[1]['hooks']
+        requested = (
+            isinstance(given_hook(hooks.prologue), StatedPrologue)
+            and selection.forced(generation.Choice.GEMM_PROLOGUE) == 'fused'
+            or isinstance(given_hook(hooks.epilogue), (StatedEpilogue, Narrowed))
+            and selection.forced(generation.Choice.GEMM_EPILOGUE) == 'fused')
+        return selection.decided(GROUPED, case, preference=(MOSAIC.name, XLA.name) if requested else ())
     return selected
 
 
