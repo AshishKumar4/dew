@@ -226,6 +226,35 @@ class _LoopProjection(nn.Module):
         return out
 
 
+def test_a_manual_gather_keeps_the_weight_gradient_narrow_until_reduce_scatter():
+    from kernel_compile import _device, compiling_for
+
+    import dew
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.sharding import on_shards
+
+    mesh = _device("sm103", (("fsdp", 2),))
+    split = PartitionSpec("fsdp")
+    layout = jax.sharding.NamedSharding(mesh, split)
+    rows = jax.ShapeDtypeStruct((512, 128), jnp.bfloat16, sharding=layout)
+    weight = jax.ShapeDtypeStruct((128, 128), jnp.float32, sharding=layout)
+
+    def local(x, w):
+        return gemm.gemm(x, w.astype(x.dtype), out_dtype=x.dtype)
+
+    def project(x, w):
+        return on_shards(local, split, (x, w), gathered={1: split})
+
+    with compiling_for("sm103", mesh), generation.chosen(grouped_matmul="mosaic"):
+        lowered = dew.jit(with_gradients(project)).trace(rows, weight, rows).lower()
+        compiled = lowered.compile()
+    stores = [entry for c in kernel_calls(lowered) if c.name.startswith("dew_tgmm")
+              for entry in c.signature[1] if entry[0] == (1, *weight.shape)]
+    assert stores == [((1, *weight.shape), "bf16")]
+    assert {kind for kind, _ in _transfers(compiled)} == {"all-gather", "reduce-scatter"}
+
+
 def _transfers(compiled):
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective

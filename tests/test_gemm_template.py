@@ -1197,8 +1197,8 @@ def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile
     (`gemm_xla.transposed_mainloop`): bitwise the update of the gradient XLA sums, every sum and product
     exact. A depth row's value a row on every route (row 17735), and the launch's tuning key its sides at
     their own extents, their 'rows' the gradient's depth, never the tokens' bucket (row 17737). An A100's
-    fp32 gradient at the highest precision its bf16 parts' launches, none handed the epilogue's sides, the
-    epilogue once on their sum (row 17764). A B300's tile staged 32 columns wide reads its tensor memory out
+    fp32 gradient at the highest precision carries a prior between BF16 products and reads the update's
+    sides once, on their sum. A B300's tile staged 32 columns wide reads its tensor memory out
     a narrowed chunk at a time through the column-local update, each side tile's same columns beside it,
     the read-out its pricing plans (row 17765)."""
     sizes, groups = (None, 1) if dense else (SIZES, len(SIZES))
@@ -1230,12 +1230,16 @@ def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile
     with tuning.seen() as launched:
         jax.eval_shape(updated, *draw(0))
     gradients = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)]
-    templated = [each for each in gradients if each.arguments.arguments.get("epilogue_operands")]
-    assert (len(templated), bool(gradients)) == (kernel == "mosaic" and not wide, kernel == "mosaic"), (
-        launched)
-    for each in templated:
-        keyed = each.op.keyed(each.arguments).arguments["epilogue_operands"]
-        assert [side.shape for side in keyed] == [(groups, DEPTH, WIDTH), (WIDTH,), (WIDTH,), (DEPTH,)], keyed
+    bank = (groups, DEPTH, WIDTH)
+    update_sides = (bank, (WIDTH,), (WIDTH,), (DEPTH,))
+    keys = (each.op.keyed(each.arguments).arguments for each in gradients)
+    layouts = [tuple(side.shape for side in key.get("epilogue_operands", ())) for key in keys]
+    if wide:
+        assert len(layouts) > 2
+        assert layouts.count(()) == layouts.count((bank, *update_sides)) == 1
+        assert layouts.count((bank,)) == len(layouts) - 2
+    else:
+        assert layouts == ([update_sides] if kernel == "mosaic" else [])
     for seed in range(2):
         np.testing.assert_array_equal(np.asarray(jax.jit(updated)(*draw(seed))),
                                       np.asarray(jax.jit(truth)(*draw(seed))))
