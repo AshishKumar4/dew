@@ -315,16 +315,18 @@ def combine_ce_terms(
         over = pass_over(len(passes[0]), passes[3])
         term = weighed(over, tuple(map(held, passes[0])))
 
-        def combined(weigh):
+        def over_passes(weigh):
             return weighed(over, tuple(map(weigh, passes[0])))
+        combined = over_passes
         ce_total = row_mean(term, batch, weights=ce_weights).total
         units = shares(term, ce_weights)
     elif passes is not None and exit_entropy is not None:
         pass_losses, gates, _, _ = passes
         term, expected, entropy = exit_objective(tuple(map(held, pass_losses)), gates, exit_entropy, width)
 
-        def combined(weigh):
+        def expected_over_exits(weigh):
             return exit_objective(tuple(map(weigh, pass_losses)), gates, 0.0, width)[1]
+        combined = expected_over_exits
         if gate is None:
             ce_total = row_mean(term, batch, weights=weights).total
             units = shares(term, weights)
@@ -336,8 +338,9 @@ def combine_ce_terms(
         extra_reported["exit_ce"] = Ratio(row_mean(expected, batch, weights=weights).total, counted)
         extra_reported["exit_entropy"] = Ratio(row_mean(entropy, batch, weights=weights).total, counted)
     else:
-        def combined(weigh):
+        def one_pass(weigh):
             return weigh(losses)
+        combined = one_pass
         ce_total = row_mean(held(losses), batch, weights=ce_weights).total
         units = shares(held(losses), ce_weights)
     # The pass aggregation once, each mass of it: the ungated, and a gated normalized loss's own.

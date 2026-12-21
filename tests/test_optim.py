@@ -256,10 +256,11 @@ def test_a_one_cycle_state_resumed_unchanged_steps_its_first_update_on_its_own_f
     stepped = jnp.float32(host["last"]) - jnp.float32(host["rise"])
 
     def resumed(node):
+        # As a run of that Dew left it at update 95: its horizons the run's, its fall as it stepped.
         if not isinstance(node, RateState):
             return node
-        return node._replace(updates=jnp.full_like(node.updates, 95),
-                             horizons={**node.horizons, "fall": stepped})
+        return node._replace(updates=jnp.full_like(node.updates, 95), horizons={
+            **{name: jnp.float32(value) for name, value in host.items()}, "fall": stepped})
 
     def rate(state) -> jax.Array:
         injected = [node for node in jax.tree.leaves(

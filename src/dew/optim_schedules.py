@@ -456,15 +456,13 @@ def _stated_schedule(node: optax.InjectStatefulHyperparamsState, param: str, sch
     # on one device: it is placed beside the update count instead.
     placed = state.updates.sharding if isinstance(state.updates, jax.Array) else None
     stated = {name: placed_like(horizons[name], like, placed) for name, like in state.horizons.items()}
-    held = state.horizons
-    if all(isinstance(like, jax.Array) for like in held.values()):
+    held, derived = state.horizons, [name for name in stated if name in STEPPED_HORIZONS]
+    if derived and all(isinstance(like, jax.Array) for like in held.values()):
         # A horizon its step derives (`STEPPED_HORIZONS`) kept as the state holds it where those it derives
         # from are unchanged: an exact resume steps on as its state stepped, a reclocked run on its own (row
         # 19310). An abstract state holds none to keep.
-        unchanged = functools.reduce(jnp.logical_and, [stated[name] == held[name] for name in stated
-                                                       if name not in STEPPED_HORIZONS], jnp.bool_(True))
-        stated.update({name: jnp.where(unchanged, held[name], stated[name])
-                       for name in stated if name in STEPPED_HORIZONS})
+        unchanged = jnp.all(jnp.stack([stated[name] == held[name] for name in stated if name not in derived]))
+        stated.update({name: jnp.where(unchanged, held[name], stated[name]) for name in derived})
     state = state._replace(horizons=stated)
     states = {**node.hyperparams_states, param: state}
     reported = node.hyperparams[param]
