@@ -484,7 +484,7 @@ def _check_tight_four_shard_and_local_planes(tmp_path, big) -> None:
     local_base, local_tier = tmp_path / "local_pers", tmp_path / "local_tier"
     local_ckpt = Checkpoints(str(local_base), local_directory=str(local_tier),
                              local_every=1, codec=PlaneCodec(min_bytes=16384))
-    local_ckpt.save(1, {"a": big}, local=True)
+    local_ckpt.save_local(1, {"a": big}, None)
     local_ckpt.wait()
     reopen_local = Checkpoints(str(local_base), local_directory=str(local_tier),
                                local_every=1, codec=PlaneCodec(min_bytes=16384))

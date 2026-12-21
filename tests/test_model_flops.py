@@ -343,6 +343,7 @@ def _check_node_perturbation_flops(model, width: int) -> None:
     from flax import linen as nn
 
     from dew.batch import TEXT_KEY
+    from dew.inputs import Field, InputSpec
     from dew.objectives.lm import LMObjective
     from dew.objectives.perturbation import NodePerturbation
     from dew.objectives.supervised import Supervised
@@ -374,10 +375,10 @@ def _check_node_perturbation_flops(model, width: int) -> None:
 
     sup_in = {"x": np.ones((2, 4), np.float32), "y": np.ones((2, 4), np.float32)}
     dense_obj = _CountedSupervised(
-        _DenseOnly(), lambda o, b: jnp.sum((o - b["y"]) ** 2, -1), inputs="x",
+        _DenseOnly(), lambda o, b: jnp.sum((o - b["y"]) ** 2, -1), inputs=InputSpec(Field("x", (4,))),
         work=lambda _b: 100.0, draws=3, weight_draws=5)
     normed_obj = _CountedSupervised(
-        _NormedDense(), lambda o, b: jnp.sum((o - b["y"]) ** 2, -1), inputs="x",
+        _NormedDense(), lambda o, b: jnp.sum((o - b["y"]) ** 2, -1), inputs=InputSpec(Field("x", (4,))),
         work=lambda _b: 100.0, draws=3, weight_draws=5)
     # `work` declares a training step's forward and backward: one forward is a third of it.
     assert dense_obj.training_flops(None, sup_in) == (2 + 2 * 3) * (100.0 / 3)

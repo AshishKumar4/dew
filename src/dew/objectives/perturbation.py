@@ -287,7 +287,7 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
         def probe() -> None:
             nonlocal active
             rng = jax.random.key(0)
-            variables = estimating.fresh_variables(rng, abs_batch)
+            variables = estimating.fresh_variables(rng, None)
             flat = leaves_by_path(variables["params"])
             sites: list[Site] = []
             tables: list[TableUse] = []
