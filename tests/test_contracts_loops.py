@@ -614,14 +614,15 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
             sows = [a for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)]
             return (y, *sows, *jax.tree.leaves(grads))
 
-        return as_given(jax.jit(_run))
+        return as_given(jax.jit(_run)) if wide else jax.jit(_run)
 
     run_off = _eval_win(m_off)
     run_save = dew_path(_eval_win(m_save))
     run_f64 = _eval_win(m_f64, wide=True)
     for k_val in (2, 4):
         assert_as_exact(run_off, run_save, lambda s, _k=k_val: _draw_win(s, _k),
-                        f"unrolled offloaded window K={k_val}", seeds=8, truth_fn=run_f64)
+                        f"unrolled offloaded window K={k_val}", seeds=8, truth_fn=run_f64,
+                        conditioning=8)
 
     # 2. Non-window `counted_step` + dropout RNG split & post-loop counter parity.
     loop_drop = Loop(steps=3, layers=(1, 3), step_norm=False, remat=False, backprop_steps=None,
@@ -658,11 +659,11 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
                 (_, y), grads = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
             return (y, *jax.tree.leaves(grads))
 
-        return as_given(jax.jit(_run))
+        return as_given(jax.jit(_run)) if wide else jax.jit(_run)
 
     assert_as_exact(_eval_drop(md_off), dew_path(_eval_drop(md_save)), _draw_drop,
                     "unrolled offloaded counted_step dropout", seeds=8,
-                    truth_fn=_eval_drop(md_f64, wide=True))
+                    truth_fn=_eval_drop(md_f64, wide=True), conditioning=8)
 
     v0, tok0, cot0, _ = _draw_win(0, 3)
     _check_offloaded_manual_and_sm103(m_off, v0, tok0, cot0)
