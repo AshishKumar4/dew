@@ -210,16 +210,9 @@ def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | No
 
 
 def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> jcore.Jaxpr:
-    """`jaxpr` with each bound launch read as its statement states it (`_launched_meaning`: a projection's
-    product, a norm's arithmetic, a launch's reverse mode), each call of an epilogue's value laid out to its
-    shape (`_laid_call`) and each Algebra span (`program.opening`) opened in place where a product region
-    the pass takes and its splice writes (`_writes`, of the trace the splice then takes, reporting nothing:
-    the splice reports what it writes) reaches across it (`_joined`), and as written elsewhere: a launch's
-    elementwise part then a product's prologue and its row statistic outside it, as a plain norm's
-    (`_prologue`), or its product's epilogue the equations after it, its derivatives JAX's of the meaning it
-    ran, which the launch's were. Opened, a launch's products read their rows as the program holds them and
-    the barriers of its reverse mode keep their consumers' values (`_canonical`). A launch no written region
-    reaches across keeps its own rule, its kernels, its recomputation and its weight gradient's order."""
+    """Open a bound launch or algebra span when the selected region crosses it.
+    Keep refused named edges visible for the live program to resolve. An
+    unrelated launch retains its derivative, checkpoints and reduction order."""
     from dew.algebra.program import opening
 
     epilogued = _epilogued(jaxpr)
@@ -272,12 +265,7 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
 
 def _joined(program: jcore.Jaxpr, laid: frozenset[int], written: Sequence[frozenset[int]], *,
             launch: bool) -> bool:
-    """Whether a call opened at the places `laid` of `program` stays open (`_opened_where_fused`): a call
-    (a laid one's, an Algebra span's) where a written region replays any of it; a launch where its every
-    product is written in a region, at least one region reaches past it into the program around it (a
-    neighbour joins the launch: written alone, its products would only be launched again), and, holding a
-    product, it holds nothing else but what a region takes or XLA fuses for free (`_free`: no gather,
-    scatter or reduction its launch read in place, which opened would run apart)."""
+    """Opening a launch must cover every product, cross its boundary and leave no paid work behind."""
     replays = [region for region in written if not region.isdisjoint(laid)]
     if not launch:
         return bool(replays)
@@ -848,10 +836,23 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
         first = min(place for var in made for place in index.readers[var])
         fewer.append(_planned(jaxpr, Region(places, region_inputs(jaxpr, sorted(computed)), made, first,
                                             product, region.form, region.prologue)))
-    # If the pair loses, keep the requested producer ahead of an optional consumer.
-    if len(fewer) == 2 and generation.kernel_named(generation.Choice.GEMM_PROLOGUE) == "fused":
-        fewer.reverse()
+        if region.prologue and generation.kernel_named(generation.Choice.GEMM_PROLOGUE) == "fused":
+            # Before dropping the consumer entirely, keep the projection's
+            # own output cast. A wide intermediate would prevent opening
+            # the bound launch and lose the requested producer.
+            if first < region.places[-1] and _store_cast(index, region, first):
+                outputs = tuple(jaxpr.eqns[first].outvars)
+                fewer.append(_planned(jaxpr, fewer[-1]._replace(places=(*places, first), outputs=outputs,
+                                                                 at=first + 1)))
+            fewer.reverse()
     return fewer
+
+
+def _store_cast(index: Index, region: Region, place: int) -> bool:
+    """A single conversion of the product's otherwise private accumulator."""
+    value, = index.jaxpr.eqns[region.product].outvars
+    return (place in region.places and index.readers[value] == {place} and value not in index.escaping
+            and index.jaxpr.eqns[place].primitive is jax.lax.convert_element_type_p)
 
 
 def region_inputs(jaxpr: jcore.Jaxpr, places: Sequence[int]) -> tuple[jcore.Var, ...]:
@@ -2333,6 +2334,8 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     # still needs a legal launch and may not force an unnamed neighbour in
     # with it. When those disagree, _fewer tries each stage on its own.
     named = all(stage is not None and stage.forced == "fused" for stage in stages[1:])
+    if found.prologue is not None and found.prologue.forced == "fused" and found.epilogue is not None:
+        named = named or _store_cast(index, region, region.places[-1])
     taken = all(map(kernel, stages)) and (named or (found.cheaper and found.resident))
     if taken or not all(map(kernel, stages[1:])) or not kernel(found.epilogue):
         return RegionDecision(taken, launchable, launched, found)
