@@ -86,6 +86,7 @@ from dew.nn.backbones.layer_names import (
 from dew.nn.dense import _contractions, _linear_site, _plain_dense
 from dew.nn.dropout import Dropout, adapter_dropping
 from dew.nn.expert_low_rank import LowRank, LowRankSite
+from dew.nn.expert_parameters import Layered
 from dew.nn.flops import (
     MissingFlopsCount,
     counted_flops,
@@ -97,7 +98,6 @@ from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.projections import recipe_takes
 from dew.nn.kernels.templates.gemm import launched_whole
-from dew.nn.expert_parameters import Layered
 from dew.nn.moe import expert_kernel
 from dew.nn.precision import accumulated, at_least_fp32, biased, exact_float32, float32_dot_general
 from dew.nn.projections import model_tree, split_held_groups, targeted_groups, unpacked
@@ -930,11 +930,13 @@ class _Bound:
         experts alone (`WeightLayout.expert_index`), with those experts in order: trained as their own leaf
         (`KEPT_EXPERTS`), the bank frozen, so no other expert moves (row 19306: the bank trained whole);
         none of a bank a tensor `trained` names trains whole."""
-        whole = {path for layout in self.trained.values() if not _one_expert(layout) for path in layout.paths}
+        whole = {path for layout in self.trained.values() if _one_expert(layout) is None
+                 for path in layout.paths}
         experts: dict[Path, set[int]] = {}
         for layout in self.trained.values():
-            if _one_expert(layout) and layout.paths[0] not in whole:
-                experts.setdefault(layout.paths[0], set()).add(layout.expert_index)
+            expert = _one_expert(layout)
+            if expert is not None and layout.paths[0] not in whole:
+                experts.setdefault(layout.paths[0], set()).add(expert)
         return {path: tuple(sorted(held)) for path, held in experts.items()}
 
     @functools.cached_property
@@ -959,12 +961,13 @@ class _Bound:
         """The tensor `trained`'s `layout` writes out of `variables` (the model's own tree): an expert a bank
         trains alone (`slices`) off its own leaf (`KEPT_EXPERTS`), no bank built around it (row 19323: a save
         composed every layer's bank anew, a second bank resident beside the first, to write one row)."""
-        experts = self.slices.get(layout.paths[0]) if _one_expert(layout) else None
-        if experts is None:
+        expert = _one_expert(layout)
+        experts = None if expert is None else self.slices.get(layout.paths[0])
+        if expert is None or experts is None:
             return layout.export(variables)
         held: dict = {}
         _insert(held, layout.paths[0], _node(variables, (*layout.paths[0][:-1], KEPT_EXPERTS)))
-        return dataclasses.replace(layout, expert_index=experts.index(layout.expert_index)).export(held)
+        return dataclasses.replace(layout, expert_index=experts.index(expert)).export(held)
 
     def composed(self, variables: Variables) -> Variables:
         """`variables` (one `params` collection, the model's own tree) with each bank's trained experts
@@ -1176,11 +1179,11 @@ def _expert_factors(module: nn.Module, shape: tuple[int, int, int], axes: Logica
                      FACTOR_DTYPE)
 
 
-def _one_expert(layout: WeightLayout) -> bool:
-    """Whether `layout` is one expert of one bank (`WeightLayout.expert_index` over a single leaf), which a
-    bank trains as its own rows (`_Bound.slices`); an expert's tensor built of several banks' leaves trains
-    them whole."""
-    return layout.expert_index is not None and len(layout.paths) == 1
+def _one_expert(layout: WeightLayout) -> int | None:
+    """The expert `layout` is of one bank (`WeightLayout.expert_index` over a single leaf), which the bank
+    trains as its own row (`_Bound.slices`), None for any other tensor: an expert's tensor built of several
+    banks' leaves trains them whole."""
+    return layout.expert_index if len(layout.paths) == 1 else None
 
 
 def _trained_experts(module: nn.Module, bank: ExpertBank, experts: tuple[int, ...]) -> None:
