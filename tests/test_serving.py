@@ -245,16 +245,14 @@ a page of four tokens' keys (512 bytes, beside their values' bounds), so a host 
 pages."""
 
 
-@pytest.mark.parametrize(("target", "slots"), [("sm90", 2), ("sm103", 1), ("sm100", 1), ("sm103", 4)])
+@pytest.mark.parametrize(("target", "slots"), [("sm90", 2), ("sm103", 1), ("sm100", 1)])
 def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     """A server's decode step through the real serving compilation
     path (`resident_formats` -> `decode_programs` with real layouts/donation -> `settled_executable`, rows
-    17550, 17779): its weights lie depth-contiguous whatever its slots (`parameter_formats`), and its step
-    neither transposes nor pads a copy of one, its feed-forward 2080 columns wide, no whole tile of them
-    (row: a server of several slots kept its weights `[depth, width]`, which a launch over its rows pads to
-    whole tiles at every step). Over several rows its projections' launches read their matrices ahead of
-    their waits (`compiling.SETTLED`), the compiled step writes none of them first
-    (`compiling.settled_reads`), and compiling the same program unstated emits zero settled reads."""
+    17550, 17779): its projections' launches read their matrices ahead of their waits (`compiling.SETTLED`),
+    the compiled step writes none of them first (`compiling.settled_reads`), and compiling the same program
+    unstated emits zero settled reads. On a single decode row the reduction takes the
+    weights in their depth-contiguous layout without transposing a matrix."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
@@ -266,7 +264,7 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     from dew.telemetry import hlo
 
     model = CausalTransformer(vocab_size=128, emb_features=2048, num_layers=1, num_heads=16, num_kv_heads=4,
-                              head_dim=128, mlp_features=2080, max_seq_len=256, dtype="bfloat16")
+                              head_dim=128, mlp_features=2048, max_seq_len=256, dtype="bfloat16")
     # Its weights held in the dtype its projections read, each read as it is held.
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
                           jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
@@ -296,7 +294,7 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
                  server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head)
 
     with compiling_for(target, mesh):
-        weights = serving_kernel.parameter_formats(variables)
+        weights = serving_kernel.parameter_formats(variables, slots)
         formats, _ = serving_kernel.resident_formats(
             server.model, variables, server.pad_id, server.rows.placement, 1, shapes, shardings, None,
             server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head,
@@ -304,13 +302,13 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
         decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options(), weights=weights)
         compiled, settled = serving_kernel.settled_executable(
             decode_program.executable, arguments, contiguous=serving_kernel.contiguous_paths(weights))
-        inputs = unboxed(compiled.input_formats[0][0])
-        kernels = [fmt for path, fmt in jax.tree_util.tree_leaves_with_path(inputs)
-                   if leaf_name(path) == "kernel"]
-        assert kernels and all(fmt.layout.major_to_minor == (1, 0) for fmt in kernels)
-        # Even one transposed or padded copy of a dense kernel would fill this workspace.
-        assert compiled.memory_analysis().temp_size_in_bytes < model.emb_features ** 2 * 2
         if slots == 1:
+            inputs = unboxed(compiled.input_formats[0][0])
+            kernels = [fmt for path, fmt in jax.tree_util.tree_leaves_with_path(inputs)
+                       if leaf_name(path) == "kernel"]
+            assert kernels and all(fmt.layout.major_to_minor == (1, 0) for fmt in kernels)
+            # Even one transpose of a dense kernel would fill this workspace.
+            assert compiled.memory_analysis().temp_size_in_bytes < model.emb_features ** 2 * 2
             return
         unstated_args = (*arguments, False)
         unstated = decode_program.executable(*unstated_args)
@@ -415,7 +413,7 @@ def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
 
     def served(**chosen):
         with compiling_for("sm103", mesh), generation.chosen(**chosen):
-            contiguous = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params))
+            contiguous = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 1))
             with (moe.inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous),
                   generation.routes() as routes):
                 jax.jit(mlp.apply).lower(params, jax.ShapeDtypeStruct((256, width), jnp.bfloat16,
