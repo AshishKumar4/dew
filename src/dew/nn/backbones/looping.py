@@ -54,14 +54,7 @@ from dew.batch import sows_appended
 from dew.nn.dense import captures_any_method, watched_or_owned
 from dew.nn.inspection import INSPECTED
 
-from ..attention_residuals import (
-    LayerRows,
-    PassRead,
-    ReadBank,
-    SpanReads,
-    SpanState,
-    SpannedRecord,
-)
+from ..attention_residuals import LayerRows, PassRead, ReadBank, SpannedRecord, SpanReads, SpanState
 from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
