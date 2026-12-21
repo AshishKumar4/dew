@@ -202,7 +202,7 @@ def pipelines(devices: int) -> bool:
     return collects(devices) and _stated(EFFORT) is None
 
 
-def at_effort(options: jax.stages.CompilerOptions | None, pipelined: bool
+def at_effort(options: jax.stages.CompilerOptions | None, *, pipelined: bool
               ) -> jax.stages.CompilerOptions | None:
     """`options`, a step's own (`step_compiler_options`), as a place of its plan compiles them: at XLA's
     effort (`EFFORT`) where the place is `pipelined`, else at XLA's default effort, which holds less."""
@@ -211,7 +211,7 @@ def at_effort(options: jax.stages.CompilerOptions | None, pipelined: bool
     return {name: value for name, value in options.items() if name != EFFORT} or None
 
 
-def _stated(name: str) -> object | None:
+def _stated(name: str) -> str | None:
     """What the run itself states for the collective option `name` (`COLLECTIVES`): JAX's compile effort
     where it sets one (`jax_optimization_level` past its default), else XLA_FLAGS' (`xla_flag`)."""
     if name == EFFORT:

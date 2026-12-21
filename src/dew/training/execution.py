@@ -411,7 +411,7 @@ class HostExecution:
         accelerator's mesh, at XLA's default effort (`memory.at_effort`), since a host step's plan holds no
         place to read it again without XLA's effort, which holds more."""
         own = step_options(self.objective, batch, variables, self.accelerator, self.gathered)
-        return dict(at_effort(own, False) or {})
+        return dict(at_effort(own, pipelined=False) or {})
 
     def snapshot(self, variables, *, moved=None):
         """The declared stacks as banks, everything else as it is stored, each moved by `moved` (this
