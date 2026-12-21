@@ -1146,11 +1146,7 @@ def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
                 extra_deadlines=item.extra_deadlines,
             )
             if len(cut) == 1:
-                weight = (
-                    cut[0].weight
-                    if cut[0].unresolved_deadline is not None or item.seconds is None
-                    else max(cut[0].weight, item.seconds)
-                )
+                weight = cut[0].weight if item.seconds is None else max(cut[0].weight, item.seconds)
                 groups[name] = [PlannedGroup("", weight, cut[0].unresolved_deadline)]
             else:
                 groups[name] = [
