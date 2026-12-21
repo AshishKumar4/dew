@@ -221,17 +221,18 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
             slices, tile = priced
             if slices == 1:
                 return single()
-            # Complete and certify the priced tile at the call's bound arguments; fall back to `streamed`.
+            # Complete and certify the priced tile unless the live split already has a pin or stored pick.
             sliced_op, sliced_ba = bound(splits=slices)
-            launched = sliced_op._launchable(sliced_ba, tile, target)
-            if launched is not None:
-                if require_decides and not sliced_op.deciding(sliced_ba, launched, target=target):
-                    return None
-                certified = sliced_op._certified(sliced_ba, launched)
-                if (isinstance(certified, attention_mosaic.Tiles)
-                        and sliced_op.takes(sliced_ba, certified, target)
-                        and sliced_op.pinnable(sliced_ba, certified)):
-                    return planned(certified, sliced_op, sliced_ba, slices)
+            if sliced_op.chosen(sliced_ba) is None:
+                launched = sliced_op._launchable(sliced_ba, tile, target)
+                if launched is not None:
+                    if require_decides and not sliced_op.deciding(sliced_ba, launched, target=target):
+                        return None
+                    certified = sliced_op._certified(sliced_ba, launched)
+                    if (isinstance(certified, attention_mosaic.Tiles)
+                            and sliced_op.takes(sliced_ba, certified, target)
+                            and sliced_op.pinnable(sliced_ba, certified)):
+                        return planned(certified, sliced_op, sliced_ba, slices)
         else:
             # Unpriced fallback: size slices by `MosaicForward.streamed` at the stateless walk's tile.
             sizing_op, sizing_ba = bound(splits=1)
