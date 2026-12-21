@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 import jax
 import jax.numpy as jnp
@@ -492,9 +492,9 @@ class _StagedWindow:
     """Single typed staged contract for `_dedup_window_passes` (plain meaning, forward capture, and reverse
     replay programs, unified hoisted index maps, and saved output avals)."""
 
-    plain: object
-    forward: object
-    replay: object
+    plain: Callable
+    forward: Callable
+    replay: Callable
     idx_plain: tuple[int, ...]
     idx_fwd: tuple[int, ...]
     idx_rep: tuple[int, ...]

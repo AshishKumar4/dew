@@ -1434,7 +1434,8 @@ class _Passes:
         self.draws = _draws(module) > before
         coda_draws = (not self.draws and self.exiting and self.span[1] < module.num_layers
                       and not module.is_initializing()
-                      and bool(drawn_streams(module, lambda lifted: self.exit_of(lifted, x, None, stop=True))))
+                      and bool(drawn_streams(
+                          module, lambda lifted: self.exit_of(lifted, x, None, stop=True))))
         if coda_draws:
             self.draws = True
         if (coda_draws and loop.steps > 1 and not module.is_initializing()
