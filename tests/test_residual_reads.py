@@ -2249,7 +2249,8 @@ def test_a_bf16_loops_tied_head_takes_its_products_operands_as_its_output_table_
     # At the default precision a bf16 run's products take (`operand_precision`), as a GPU run's do.
     with jax.default_matmul_precision("default"):
         logits = jax.jit(functools.partial(model.apply, method="logits_from_hidden"))(variables, hidden)
-        table = model.apply(variables, method="output_table")
+        table = model.bind(variables).output_table()
+        assert table is not None
         tabled = jax.jit(table.logits)(hidden)
     np.testing.assert_array_equal(logits, tabled.astype(logits.dtype))
 
