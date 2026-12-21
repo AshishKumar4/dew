@@ -577,22 +577,38 @@ def _replay_chain(index: Index, first: jcore.Var, chain: Sequence[_Step], place_
     return _PlannedChain(tuple(hooked), kept, stored, laying, tie, viewed, fenced, made)
 
 
-def _result_store(index: Index, var: jcore.Var) -> bool:
-    """A returned buffer, including a return through unchanged placements.
-    A different placement can require its own allocation or collective."""
-    while var not in index.escaping:
-        readers = index.readers.get(var, ())
-        if len(readers) != 1:
-            return False
-        at, = readers
-        reader = index.jaxpr.eqns[at]
-        if reader.primitive not in PLACEMENTS:
-            return False
-        out = reader.outvars[reader.invars.index(var)]
-        if var.aval != out.aval:
-            return False
-        var = out
-    return True
+def _partial_gradient(index: Index, var: jcore.Var) -> bool:
+    """Keep contributions to a later gradient sum or reduce-scatter compact.
+    An all-reduce retains the full output shape. Its local cast can run in
+    the store, as can the shared prefix of independent optimizer updates."""
+    from jax._src import ad_util, shard_map
+
+    from dew.mesh import spec_axes
+    from dew.nn.programs import read_by
+
+    pending = [var]
+    while pending:
+        value = pending.pop()
+        if value in index.escaping:
+            continue
+        for at in index.readers.get(value, ()):
+            reader = index.jaxpr.eqns[at]
+            if reader.primitive is ad_util.add_jaxvals_p:
+                return True
+            if reader.primitive in PLACEMENTS or reader.primitive is jax.lax.optimization_barrier_p:
+                pending.extend(out for source, out in zip(reader.invars, reader.outvars, strict=True)
+                               if source is value)
+            elif reader.primitive is shard_map.shard_map_p:
+                axes = forms.aval(value).sharding.spec.unreduced
+                body = reader.params["jaxpr"]
+                scattered = [out for out, spec in zip(body.outvars, reader.params["out_specs"], strict=True)
+                             if axes & spec_axes(spec)]
+                if scattered:
+                    used = read_by(body, scattered)
+                    if any(outer is value and inner in used
+                           for outer, inner in zip(reader.invars, body.invars, strict=True)):
+                        return True
+    return False
 
 
 def _finish_region(index: Index, place: int, pullback: _Reached, places: tuple[int, ...],
@@ -603,12 +619,8 @@ def _finish_region(index: Index, place: int, pullback: _Reached, places: tuple[i
                    formed_key: tuple) -> Written | None:
     """Shared fence splice, acyclicity scheduling, barrier wrapping, and `Written` construction."""
     place_set = set(places)
-    # A final bank gradient already owns its wider result buffer. A
-    # temporary lives across the other bank stores and any further
-    # passes until its sum or reduce-scatter. Let that reader widen
-    # the tile instead of doubling every live partial.
     if pullback.matrix and any(narrower(forms.aval(pullback.first).dtype, forms.aval(var).dtype)
-                               and not _result_store(index, var) for var in kept):
+                               and _partial_gradient(index, var) for var in kept):
         return None
     tied = (() if tie is None else tuple(
         var for var in tie.equation.outvars

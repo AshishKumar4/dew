@@ -501,6 +501,19 @@ def test_a_split_fp32_weight_gradient_finishes_in_the_last_product():
         assert previous.shape == (1, *result.shape) and previous.dtype == jnp.float32
     np.testing.assert_array_equal(result, step(x, dy))
 
+    # A deep reduction can profitably split its bare first product. A
+    # requested fused addition cannot be handed to a later reduction.
+    from dew.nn.kernels.templates.gemm.tiling import Tiles
+
+    deep = [jax.ShapeDtypeStruct((8192, n), jnp.float32) for n in (128, 256)]
+    with (generation.assumed("sm103"), generation.chosen(gemm_epilogue="fused"),
+          tuning.seen() as seen):
+        jax.eval_shape(algebra.rewritten(step, kernels=True), *deep)
+    issued = [c for c in seen if isinstance(c.op, grouped_matmul.MosaicTgmm)]
+    additions = [c.config for c in issued if c.arguments.arguments["epilogue_operands"]]
+    assert len(additions) == len(issued) - 1 > 0
+    assert all(isinstance(tile, Tiles) and tile.splits == 1 for tile in additions)
+
 
 @pytest.mark.parametrize("gradient", [False, True])
 def test_a_refused_gradient_store_does_not_issue_partial_products(gradient):

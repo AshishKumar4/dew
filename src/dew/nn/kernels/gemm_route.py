@@ -968,10 +968,13 @@ class Term(NamedTuple):
 
 def _term(priors, prior_axes, hook, arrays, axes, dtypes, stages, *, final):
     """The consumer and operands of one term, shared by admission and emission."""
-    if not final:
-        stages = tuple(stage for stage in stages if stage == generation.Choice.GEMM_PROLOGUE)
-        hook, arrays, axes, dtypes = None, (), (), _FP32 * len(priors)
     previous = tuple(value for value in priors if value is not None)
+    if not final:
+        # The first term has no store computation. Later additions belong
+        # to the requested epilogue even before the user's final consumer.
+        if not previous:
+            stages = tuple(stage for stage in stages if stage == generation.Choice.GEMM_PROLOGUE)
+        hook, arrays, axes, dtypes = None, (), (), _FP32 * len(priors)
     if not previous:
         return Term(hook, arrays, axes, dtypes, stages, len(priors), final)
     source = given_hook(hook)
