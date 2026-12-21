@@ -471,7 +471,8 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     assert split.device_bytes - single.device_bytes == 8 * 2 * 4
 
     # Row 18914/18917 review: `launch_work` and `priced_launch` honor Mosaic pins and certified fallbacks.
-    from dew.nn.kernels import refusals, tuning
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import refusals
 
     base_block = merged._planned_candidate(launch, mosaic, merge="mosaic").block
     alt_block = 64 if base_block == 128 else 128

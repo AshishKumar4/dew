@@ -1624,21 +1624,22 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     import numpy as np
 
     from dew.nn import programs
-    from dew.nn.kernels import targets
+    from dew.nn.kernels import norm_swiglu, targets
     from dew.nn.kernels.templates import attention_algebra, merged
 
     gh200 = generation.gpu_target("NVIDIA GH200 480GB")
     b300 = generation.gpu_target("NVIDIA B300 SXM6 AC")
     assert facts.calibration_active(gh200, "rows")
     assert not facts.calibration_active(b300, "rows")
-    m_spec = attention_algebra.finished_form(
-        attention_algebra.Forward("full", 128, ids=False, scale=1.0))
-    m_padded = jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32)
-    m_stacked = jax.ShapeDtypeStruct((2, 2, 8, 16, 16), jnp.float32)
-    m_launch = merged.merge_launch(m_spec, m_padded, m_stacked, queries=4, width=128)
+    x_rms = jax.ShapeDtypeStruct((1024, 1024), jnp.bfloat16)
+    w_rms = jax.ShapeDtypeStruct((1024,), jnp.bfloat16)
+    norm_kw = norm_swiglu._Norm(
+        epsilon=1e-6, dtype="bfloat16", offset=False, stored="bfloat16",
+        after_cast=False, activation="none", interpret=False,
+    )._asdict()
     with generation.assumed(gh200):
-        rows_op = merged._mosaic_op(m_launch, gh200)
-        rows_ba = rows_op.bind(m_padded, m_stacked, ())
+        rows_op = norm_swiglu._RMS_FORWARD
+        rows_ba = rows_op.bind(x_rms, None, w_rms, None, None, **norm_kw)
         rows_specs, rows_fill = programs.holes(
             (rows_ba.args, rows_ba.kwargs),
             lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
@@ -1652,6 +1653,11 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     assert active_est.mu_seconds > 0.0 and active_est.mu_seconds != active_l1
     inactive_est = tuning_run._estimate_priced(shipped, p_rows, "b300", rows_op.resolved_calibration_family)
     assert inactive_est.mu_seconds == shipped.predict(p_rows.seconds, "b300", "rows")
+    m_spec = attention_algebra.finished_form(
+        attention_algebra.Forward("full", 128, ids=False, scale=1.0))
+    m_padded = jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32)
+    m_stacked = jax.ShapeDtypeStruct((2, 2, 8, 16, 16), jnp.float32)
+    m_launch = merged.merge_launch(m_spec, m_padded, m_stacked, queries=4, width=128)
     gh_priced = merged.priced_launch(m_launch, gh200)
     gh_analytic = merged._candidate_for_block(
         m_launch, merged._planned_candidate(m_launch, gh200, merge=None).block,
