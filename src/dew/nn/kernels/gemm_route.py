@@ -951,10 +951,10 @@ def in_bf16(lhs, rhs, groups, before, sides, layout, finish, arrays, axes, dtype
         right[join] *= len(plan.pairs)
     elif len(plan.pairs) > 1:
         prior = jax.ShapeDtypeStruct(shape, jnp.float32)
-    hook = _with_prior(finish, arrays, axes, prior, ('rows', 'columns'))
+    hook, operands, dims = _with_prior(finish, arrays, axes, prior, ('rows', 'columns'))
+    rows, matrix = plan.operands(left, right)
     options['summed_as'] = _FP32
-    return _gemm_call(*plan.operands(left, right), groups, before, sides, layout,
-                      *hook, dtypes, **options)
+    return _gemm_call(rows, matrix, groups, before, sides, layout, hook, operands, dims, dtypes, **options)
 
 
 def product_parts(lhs, rhs, precision, arrived=None) -> tuple[int, int] | None:
