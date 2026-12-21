@@ -68,6 +68,7 @@ def test_a_multimodal_model_serves_the_layout_asked_for(tmp_path, fixture, kv):
     assert record["sweep"][0]["repeats"][0]["output_tokens"] == 4 * 8
     assert record["kv"] == kv and record.get("page_size") == (16 if kv == "paged" else None)
     assert record["text_only"] is False and record["peak_mode"] == "isolated"
+    assert record["hardware"]["model_class"] == "MultimodalTransformer"
     if fixture == "qwen35-tiny-mm" and kv == "dense":
         out_to = tmp_path / "text_only.json"
         model_dir = str(ROOT / "tests" / "fixtures" / "hf" / fixture)
@@ -80,12 +81,14 @@ def test_a_multimodal_model_serves_the_layout_asked_for(tmp_path, fixture, kv):
         assert ran.returncode == 0, ran.stderr[-3000:]
         rec_to = json.loads(out_to.read_text())
         assert rec_to["text_only"] is True and rec_to["peak_mode"] == "in_process"
+        assert rec_to["hardware"]["model_class"] == "CausalTransformer"
         assert all(
             p["peak_device_bytes"] is None and "process_peak_device_bytes" in p for p in rec_to["sweep"]
         )
-        for bad_flag in ("--text-only", "--in-process-peak"):
+        for bad_args in (("--text-only",), ("--in-process-peak",), ("--peak-run", "0")):
             bad = subprocess.run([sys.executable, str(ROOT / "tools" / "benchmark_lm_serving.py"),
-                                  "--backend", "vllm-engine", "--model", "dummy", bad_flag,
+                                  "--backend", "vllm-engine", "--model", "dummy", *bad_args,
                                   "--out", str(tmp_path / "bad.json")],
                                  env=env, cwd=ROOT, capture_output=True, text=True)
-            assert bad.returncode != 0, (bad_flag, bad.stderr)
+            assert bad.returncode == 2 and bad_args[0] in bad.stderr and "apply only to Dew" in bad.stderr, (
+                bad_args, bad.returncode, bad.stderr)

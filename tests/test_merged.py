@@ -433,7 +433,7 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
     assert waited(SPECS["fold"], chunk + 1) == waited(SPECS["fold"], -(-(chunk + 1) // width) * width)
 
 
-def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span():
+def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span(tmp_path):
     """Each row writes one pair of stats. Blocks read each slice's stats on every pass, and its values once,
     fold and natural units alike.
     """
@@ -470,10 +470,11 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
                      for block in (128, 64))
     assert split.device_bytes - single.device_bytes == 8 * 2 * 4
 
-    # Row 18914/18917 review: `launch_work` and `priced_launch` honor Mosaic pins and certified fallbacks.
+    # Row 18914/18917 review: `launch_work` and `priced_launch` honor Mosaic pins, in-process refusals,
+    # persisted certification verdicts (zero in-process refusals), and explicit exhaustion (`None`).
     from dew.nn import programs
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import refusals
+    from dew.nn.kernels import tuning, verdict_store
+    from dew.nn.kernels.templates import assembled, refusals, report
 
     base_block = merged._planned_candidate(launch, mosaic, merge="mosaic").block
     alt_block = 64 if base_block == 128 else 128
@@ -495,6 +496,25 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
             refusals.refuse_launch(op, ba, merged.MergeConfig(base_block), ("merged_padded",))
             assert merged.launch_work(eq, mosaic) == alt_work
             assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
+        # Warm restarted worker: persisted spill verdict alone (no in-process refusals) steps to `alt_block`.
+        sm100_dev = generation.compile_only_gpus("sm100")[0]
+        spilled = {"merged_padded": ("mod", assembled.Binary(
+            "merged_padded", "launch", 168, 0, "mosaic_gpu", spilled=64))}
+        with verdict_store.verdicts_kept_in(str(tmp_path)), refusals.certifying(sm100_dev):
+            identity = refusals._identity(op, ba, mosaic)
+            v_target = report.verdict_target(sm100_dev)
+            v_key = report._verdict_key(identity, merged.MergeConfig(base_block), refusals._reversed(op),
+                                        report.op_provenance(op, ba.arguments), v_target)
+            verdict_store.store_verdict(v_target, v_key, spilled)
+            with refusals.scope():
+                assert merged.launch_work(eq, mosaic) == alt_work
+                assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
+        # Exhausting every candidate block keeps exhaustion explicit (`None`) rather than resurrecting argmin.
+        with refusals.scope():
+            for blk in merged._candidate_blocks(launch.call.width, launch.slices, mosaic=True):
+                refusals.refuse_launch(op, ba, merged.MergeConfig(blk), ("merged_padded",))
+            assert merged.launch_work(eq, mosaic) is None
+            assert merged.priced_launch(launch, mosaic) is None
     assert split.operations > single.operations
     # A tail of several chunks in both families, each walk a chunk of its family's width.
     tail = _state_launch(SPECS["fold"], 40, 80, physical=128)

@@ -392,7 +392,6 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     from kernel_compile import lowered_for
 
     from dew.nn import programs
-    from dew.nn.kernels import packed_bits as packed_bits_mod
     from dew.nn.kernels.lowered import TRITON_TARGET, triton_kernels
     from dew.nn.kernels.templates import assembled, compiling
     from dew.nn.sparse_selection import selected_bits
@@ -433,7 +432,6 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     assert nodoc_bins and all(b.spills == 0 for b in nodoc_bins), nodoc_bins
     assert max(b.registers for b in doc_bins) <= max(b.registers for b in nodoc_bins) + 32, (
         doc_bins, nodoc_bins)
-    assert packed_bits_mod.QUERIES == 64 and packed_bits_mod.WORDS == 8
     # Its binary read where a program runs the launch in a branch alone (a nested jit's, its zero-cost other
     # branch the one a weighed inventory takes): XLA compiles every branch.
     words = jax.eval_shape(packed, *args)

@@ -228,7 +228,7 @@ def dew_points(args):
     split = {axis for sharding in shardings for entry in sharding.spec
              for axis in (entry if isinstance(entry, tuple) else (entry,)) if axis is not None}
     hardware = {"devices": [device.device_kind for device in jax.devices()], "jax": jax.__version__,
-                "load_seconds": load_seconds,
+                "load_seconds": load_seconds, "model_class": type(task.model).__name__,
                 "weights": {"split_over": sorted(split), "devices": len(
                     {device for sharding in shardings for device in sharding.device_set})}}
     # No prefix reuse, as the engines run without it (vLLM's enable_prefix_caching=False): the timed
@@ -456,6 +456,7 @@ def main():
     # Dew's server's own settings, which every other backend's engine runs its own of.
     stated = [flag for flag, value in (("--decode-steps", args.decode_steps), ("--kv", args.kv),
                                        ("--page-size", args.page_size),
+                                       ("--peak-run", args.peak_run),
                                        ("--text-only", args.text_only or None),
                                        ("--in-process-peak", args.in_process_peak or None))
               if value is not None]

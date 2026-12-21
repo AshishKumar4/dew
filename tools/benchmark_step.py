@@ -440,8 +440,7 @@ def measured_row(case: Case, config: BenchmarkConfig) -> Row:
         (warm,), (row,) = (json.loads(Path(f"{out}.{stage}").read_text()) for stage in ("warm", "measure"))
     return {**row, "compile_seconds": warm["compile_seconds"],
             "compile_cached": warm["compile_cache_hits"] > 0, "compiled_while_measured": compiled,
-            "peak_device_bytes": None if peaks is None or None in peaks else max(
-                peak for peak in peaks if peak is not None),
+            "peak_device_bytes": peak_memory.max_peak(peaks),
             "peak_bytes_by_device": peaks}
 
 
