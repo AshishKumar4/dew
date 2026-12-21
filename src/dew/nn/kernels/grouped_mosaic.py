@@ -206,7 +206,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         rows', or bf16 where the launch forms an fp32 product's parts (`_formed`)."""
         return jnp.dtype(jnp.bfloat16) if self._formed(ba) is not None else ba.arguments['tokens'].dtype
 
-    def _formed(self, ba) -> int | None:
+    def _formed(self, ba) -> tuple[int, int] | None:
         from .templates.gemm import mosaic_gpu
 
         return mosaic_gpu.formed_call(ba.arguments)
@@ -876,8 +876,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         other = ba.arguments['cotangent' if self.STAGED_ROWS else 'kernel']
         left, right = _rows_bytes(ba), jax.dtypes.itemsize_bits(other.dtype) / 8
-        if (count := self._formed(ba)) is not None:
-            return (left, 2 * count), (pricing.Decoded(0, 1), None)
+        if (counts := self._formed(ba)) is not None:
+            if self.STAGED_ROWS:
+                return (left, right), (pricing.Decoded(2 * counts[0], 1),
+                                       pricing.Decoded(2 * counts[1], tile.warpgroups))
+            return (left, 2 * counts[1]), (pricing.Decoded(0, 1), None)
         return ((right, left) if tile.swapped else (left, right)), (None, None)
 
     def _priced_step(self, ba, tile, target, operands=None):
@@ -1653,7 +1656,8 @@ class MosaicGmm(_Mosaic):
         hooks, stored, formed = ba.arguments['hooks'], _stored_dtypes(ba), self._formed(ba)
         return allocations.gmm_allocations(
             config, family, dtype=ba.arguments['tokens'].dtype,
-            rhs_dtype=ba.arguments['kernel'].dtype if formed is None else jnp.bfloat16, formed=formed,
+            rhs_dtype=ba.arguments['kernel'].dtype if formed is None else jnp.bfloat16,
+            formed=None if formed is None else formed[1],
             transpose_rhs=ba.arguments['trans_rhs'], prologue_axes=hooks.prologue_axes,
             prologue_dtypes=tuple(side.dtype for side in ba.arguments['prologue_operands']),
             epilogue_axes=hooks.epilogue_axes,

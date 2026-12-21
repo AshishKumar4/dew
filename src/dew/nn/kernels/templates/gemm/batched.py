@@ -99,7 +99,8 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
 
 
 def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callable, *, dense: bool,
-                 hooks: tuple = (None, (), None, ()), named: bool = False) -> Callable:
+                 hooks: tuple = (None, (), None, ()), named: bool = False,
+                 required: bool = False) -> Callable:
     """Wrap `_gemm`'s dispatched call with `custom_vmap` so a dense `vmap` folds into one dense or grouped
     GEMM launch (row 6104) where its `hooks` (prologue and its sides' axes, epilogue and its sides' axes) may
     be called at the folded rows (`_folded_hook`); any other runs unfolded, its hooks at each call's own
@@ -113,13 +114,13 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
         # `custom_vmap` traces it with fresh tracers of them.
         settled = bodies.settled_through(dispatch_fn, args)
         return _with_committed(_vmapped_gemm(settled, run_gemm, portable_fn, dense=dense, hooks=hooks,
-                                             named=named), *args)
+                                             named=named, required=required), *args)
 
     return called
 
 
 def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callable, *, dense: bool,
-                  hooks: tuple, named: bool) -> Callable:
+                  hooks: tuple, named: bool, required: bool) -> Callable:
     """`batched_gemm`'s `custom_vmap` of `dispatch_fn` and its batching rule."""
     prologue, prologue_axes, epilogue, epilogue_axes = hooks
     @jax.custom_batching.custom_vmap
@@ -152,8 +153,8 @@ def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callab
                 flat_out = run_gemm(lhs_flat, rhs_in, sizes_in, before, after, dense=not rhs_b)
                 batched_out = jax.tree.map(lambda y: y.reshape(axis_size, rows_each, *y.shape[1:]), flat_out)
                 return batched_out, jax.tree.map(lambda _: True, batched_out)
-        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched, named=named,
-                              dense=dense)
+        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched,
+                              named=named or required, dense=dense)
 
     return dispatched
 
@@ -174,7 +175,8 @@ def _folded_sides(arrays: tuple, axes_of: tuple, mapped: tuple) -> tuple[tuple, 
 
 
 def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Callable, *, dense: bool,
-                   prologue: tuple = (None, ()), epilogue_axes: tuple = ()) -> Callable:
+                   prologue: tuple = (None, ()), epilogue_axes: tuple = (),
+                   required: bool = False) -> Callable:
     """Wrap `_gemm_t`'s dispatched call with `custom_vmap` so vmapped dense kernel gradients fold into one
     grouped `gemm_t` launch (row 6104) where its `prologue` (and its sides' axes) may be called at the
     folded rows (`_folded_hook`, `batched_gemm`'s rule), its epilogue's sides (`epilogue_axes`) folded too:
@@ -201,6 +203,7 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
                 after = _folded_sides(epilogue_arrays, epilogue_axes, tuple(epilogue_b))
                 return run_gemm_t(lhs_flat, rhs_flat, sizes_in, before, after,
                                   dense=False)[:, None, :, :], True
-        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched, dense=dense)
+        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched,
+                              named=required, dense=dense)
 
     return lambda *args: _with_committed(dispatched, *args)
