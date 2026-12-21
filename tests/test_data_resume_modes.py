@@ -699,6 +699,8 @@ def _check_modern_and_remote_preservation(tmp_path, rows_path, monkeypatch, unra
 
     # Row 19090: a modern durable header (`ramp_stated=True`) does not skip freezing a coexisting legacy
     # local tier referenced by the outgoing `run.json`.
+    import json
+
     mixed_dur, mixed_loc = tmp_path / "mixed_dur", tmp_path / "mixed_loc"
     _configured_ramped_train(mixed_dur, rows_path, "run", (8, 24, 8), 1, "relaxed",
                              local_dir=mixed_loc, checkpoint_every=1, local_every=1, eval_every=None)
