@@ -310,9 +310,22 @@ def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None
     if width % shards == 0 and not placed.spec.unreduced:
         if not placed.spec.reduced:
             return values.at[:, lo:hi].get(out_sharding=placed)
-        plain = jax.sharding.NamedSharding(placed.mesh, placed.spec.update(reduced=frozenset()))
-        sliced = jax.sharding.reshard(values, plain).at[:, lo:hi].get(out_sharding=plain)
-        return jax.sharding.reshard(sliced, placed)
+        red_axes = frozenset(placed.spec.reduced)
+        red_spec = placed.spec.update(partitions=())
+
+        def slice_local(local: jax.Array) -> jax.Array:
+            inner = explicit_placement(jax.typeof(local))
+            if inner is None:
+                return local[:, lo:hi]
+            plain = jax.sharding.NamedSharding(
+                inner.mesh, jax.sharding.PartitionSpec(*inner.spec.partitions))
+            return local.at[:, lo:hi].get(out_sharding=plain)
+
+        with jax.sharding.use_abstract_mesh(placed.mesh.abstract_mesh):
+            return jax.shard_map(
+                slice_local, mesh=placed.mesh, in_specs=red_spec, out_specs=red_spec,
+                axis_names=red_axes, check_vma=False,
+            )(values)
     sliced = whole_along(values, 1)[:, lo:hi]
     return jax.sharding.reshard(sliced, placed) if width % shards == 0 else sliced
 
