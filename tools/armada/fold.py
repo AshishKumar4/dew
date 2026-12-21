@@ -58,24 +58,61 @@ def lowered(session, warm: Mapping[str, float], rows: Mapping[str, list[dict]], 
             and seconds - took[node] > target / 8 else seconds for node, seconds in warm.items()}
 
 
-def entries(session, record: Mapping, kept: Mapping[str, float], rows: Mapping[str, list[dict]],
-            owning: Callable[[str], str]) -> dict:
-    """The durations `record`'s entries with main's CI verdict folded in (`session.entry`), from the warm
-    times ci.py's folds `kept` of it (`lowered`, then each file whole: a test the warm record drops loses its
-    cold time and peak with it, one record, so no test is timed cold or sized that the record no longer
-    holds; rows 7939 and 6003) and the verdict's `rows` by file (ci.py's `verdict_rows`):
+def _moved_cold(session, held: float | None, measured: float, target: float | None) -> float:
+    """The cold time to record for a test whose recorded one is `held` (None: never timed cold) and whose
+    newest green cold run took `measured`: taken on first observation, when `target` is absent, or when the
+    time moved past `session.KEPT` and an eighth (down) or sixteenth (up) of `target`."""
+    if held is None or target is None:
+        return measured
+    if measured > session.KEPT * held and measured - held > target / 16:
+        return measured
+    if held > session.KEPT * measured and held - measured > target / 8:
+        return measured
+    return held
 
-    - its cold time, a run in which it compiled a program the shared cache lacked (a row's `cold`): the most
-      its green rows so took (`evidence`), the newest run's, so one verdict folded again moves nothing (it was
-      the least ever, which held test_loop's threshold case at 33.8 s against 156 s cold); a red or cut-off
-      row's past it raises it, whatever the green rows took;
-    - its peak the newest of its rows' (`session.moved_peak`)."""
+
+def _cold_cut_stale(session, cuts, kept: Mapping[str, float], cold: Mapping[str, float],
+                    after: Mapping[str, float], file_green: Mapping[str, float],
+                    held: list[dict], target: float) -> bool:
+    """Whether redistributing cold times inside a complete green file makes the current cut exceed its
+    keep limit while recutting on the observed cold/mixed timings reduces the heaviest group."""
+    complete_rows = cuts.complete({"": held}).get("")
+    if not complete_rows:
+        return False
+    nodes = [node for row_ in complete_rows for node in row_.get("tests", {}) if node in kept]
+    if not nodes:
+        return False
+    rec_costs = {node: max(kept[node], after.get(node, cold.get(node, 0.0))) for node in nodes}
+    obs_costs = {node: max(kept[node], file_green.get(node, cold.get(node, 0.0))) for node in nodes}
+    took = max(sum(float(row_.get("seconds", 0.0)) for row_ in complete_rows), sum(obs_costs.values()))
+    return bool(cuts.stale(session, rec_costs, obs_costs, took, len(complete_rows), target))
+
+
+def entries(session, record: Mapping, kept: Mapping[str, float], rows: Mapping[str, list[dict]],
+            owning: Callable[[str], str], target: float | None = None, cuts=None) -> dict:
+    """The durations `record`'s entries with main's CI verdict folded in (`session.entry`), from the warm
+    times ci.py's folds `kept` of it (`lowered`, then each file whole) and the verdict's `rows` by file:
+
+    - its cold time: updated on first observation, genuine per-test movement (`_moved_cold`), whole-file
+      cold drift past `session.KEPT` and a quarter of `target`, or when observed cold/mixed timings make the
+      current complete cut stale (`_cold_cut_stale`); a red or cut-off row raises it unconditionally;
+    - its peak: only uncached rows with explicit `peak_scope='task'` update peaks, and legacy un-scoped
+      entries above `LARGE_FROM` (contaminated by shared-runner cgroups) are cleared until an isolated
+      task-scoped run measures them."""
     cold = {node: found for node, held in record.items()
             if (found := session.warm_cold(held)[1]) is not None}
-    peaks = {node: found for node, held in record.items() if (found := session.peak(held)) is not None}
-    green_cold: dict[str, float] = {}
+    peaks: dict[str, tuple[int, str | None]] = {}
+    for node, held in record.items():
+        found = session.peak(held)
+        if found is None:
+            continue
+        if session.peak_scoped(held):
+            peaks[node] = (found, "task")
+        elif found <= session.LARGE_FROM:
+            peaks[node] = (found, None)
+    green_cold_by_file: dict[str, dict[str, float]] = {}
     red_cold: dict[str, float] = {}
-    for held in rows.values():
+    for name, held in rows.items():
         for row_ in held:
             timed = row_.get("tests", {})
             for node in row_.get("cold", ()):
@@ -83,20 +120,38 @@ def entries(session, record: Mapping, kept: Mapping[str, float], rows: Mapping[s
                     if row_["exitCode"] != 0:
                         red_cold[node] = max(red_cold.get(node, 0.0), seconds)
                     elif evidence(row_):
-                        green_cold[node] = max(green_cold.get(node, 0.0), seconds)
-            # Each test's peak, the newest task's that ran it, red or green: a bound that follows its test as
-            # it grows, never the least of runs it has outgrown (`task_peak`).
-            if (measured := row_.get("peak")) is not None:
+                        file_cold = green_cold_by_file.setdefault(name, {})
+                        file_cold[node] = max(file_cold.get(node, 0.0), seconds)
+            if (measured := row_.get("peak")) is not None and not row_.get("cached") and (
+                row_.get("peak_scope") == "task"
+            ):
                 for node in timed:
                     if node in kept:
-                        peaks[node] = session.moved_peak(peaks.get(node), int(measured))
-                # A task killed before it reported a case (its pytest OOM-killed) still bounds its file's
-                # tests: their peaks raised to it, never lowered by a run that timed none of them (review).
+                        prev = peaks[node][0] if node in peaks else None
+                        peaks[node] = (session.moved_peak(prev, int(measured)), "task")
                 if not timed:
                     file = row_["name"].split(":", 1)[1].split("#", 1)[0]
                     for node in kept:
                         if owning(node) == file:
-                            peaks[node] = max(peaks.get(node, 0), int(measured))
-    cold.update(green_cold)
+                            prev = peaks[node][0] if node in peaks else 0
+                            peaks[node] = (max(prev, int(measured)), "task")
+    for name, file_green in green_cold_by_file.items():
+        after = {node: _moved_cold(session, cold.get(node), seconds, target)
+                 for node, seconds in file_green.items()}
+        if target is not None:
+            listed = sum(after.values())
+            ran_cold = sum(file_green.values())
+            if (max(listed, ran_cold) > session.KEPT * min(listed, ran_cold)
+                    and max(listed, ran_cold) - min(listed, ran_cold) > target / 4):
+                after = file_green
+            elif cuts is not None and after != file_green and _cold_cut_stale(
+                session, cuts, kept, cold, after, file_green, rows[name], target,
+            ):
+                after = file_green
+        cold.update(after)
     cold.update({node: max(cold.get(node, 0.0), seconds) for node, seconds in red_cold.items()})
-    return {node: session.entry(seconds, cold.get(node), peaks.get(node)) for node, seconds in kept.items()}
+    out: dict = {}
+    for node, seconds in kept.items():
+        peak_val, peak_sc = peaks.get(node, (None, None))
+        out[node] = session.entry(seconds, cold.get(node), peak_val, peak_scope=peak_sc)
+    return out

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
-    from cuts import Imputed
+    from cuts import CutHistory, Imputed
 
 ci: Any = __spec__.loader_state
 """tools/armada/ci.py's names, read as each is used (`ci._Names`), which ci.py hands as this file's spec's
@@ -19,7 +19,7 @@ loader state as it loads it (`ci._sibling`)."""
 
 
 class RecordedPlan(NamedTuple):
-    """Standing non-site tests' recorded unit weights, cold-time floors, and warm-basis unit weights by file."""
+    """Standing non-site unit weights, cold-time floors, and warm-basis unit weights by file."""
 
     units: dict[str, list[float]]
     cold_floors: dict[str, float]
@@ -27,11 +27,12 @@ class RecordedPlan(NamedTuple):
 
 
 def recorded_plan(only: Collection[str] | None = None) -> RecordedPlan:
-    """Each file's standing non-site tests' recorded unit weights (`own_tests`, `session.units`) and, for
-    each file with at least one standing cold entry, its cold-time floor (sum of `max(warm, cold)` unit
-    weights) and its warm-basis per-unit weights so setup inferred from prior warm or mixed fleet cuts is
-    measured on each prior row's actual warm/cold basis before adding cold test weights. When `only` is
-    given, unrelated files in the duration record are skipped before reading marks or shared setups."""
+    """Each file's standing non-site tests' recorded unit weights (`own_tests`, `session.units` computed once
+    per file) and, for each file with at least one standing cold entry, its cold-time floor (sum of
+    `max(warm, cold)` unit weights) and its warm-basis per-unit weights so setup inferred from prior warm or
+    mixed fleet cuts is measured on each prior row's actual warm/cold basis before adding cold test weights.
+    When `only` is given, unrelated files in the duration record are skipped before reading marks or shared
+    setups."""
     parted, warmed, cold = ci.run_keys.parted_record_with_cold()
     recorded: dict[str, list[float]] = {}
     cold_floors: dict[str, float] = {}
@@ -42,12 +43,16 @@ def recorded_plan(only: Collection[str] | None = None) -> RecordedPlan:
         if not (own := ci.run_keys.own_tests(name, tests)):
             continue
         nodes = list(own)
-        units = ci.session.unit_seconds(nodes, list(own.values()))
+        unit_groups = ci.session.units(nodes)
+        cold_vals = list(own.values())
+        units = [sum((float(cold_vals[index]) for index in group), 0.0) for group in unit_groups]
         recorded[name] = units
         if any(node in cold for node in own):
             cold_floors[name] = sum(units)
             warm_map = warmed[name]
-            warm_units[name] = ci.session.unit_seconds(nodes, [warm_map[node] for node in nodes])
+            warm_units[name] = [
+                sum((float(warm_map[nodes[index]]) for index in group), 0.0) for group in unit_groups
+            ]
     return RecordedPlan(recorded, cold_floors, warm_units)
 
 
@@ -58,37 +63,44 @@ def recorded_tests() -> dict[str, list[float]]:
 
 class MeasuredWeight(NamedTuple):
     """A file's measured fleet duration paired with its winning source table (`'files'` or `'rows'`),
-    cut count, heaviest individual shard duration, and optional complete multi-shard row cut."""
+    cut count, heaviest individual shard duration, and optional complete 1-indexed shard durations."""
 
     seconds: float
     source: str
     cut: int
     heaviest: float | None = None
-    row_cut: tuple[float, int] | None = None
+    row_shards: Mapping[int, float] | None = None
+
+
+def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "CutHistory"]:
+    """Parse `timings['rows']` once per file under `python` into one canonical `CutHistory` index."""
+    grouped = ci.grouped_rows(timings.get("rows", {}))
+    return {name: ci.cuts.history(grouped.get((python, name), {})) for name in files}
 
 
 def measured_weights(
-    files: list[str], timings: dict, python: str = ci.PYTHONS[0],
-    grouped: Mapping[tuple[str, str], Mapping[int, Mapping[int, float]]] | None = None,
+    files: list[str], timings: dict, python: str, histories: Mapping[str, "CutHistory"],
 ) -> dict[str, MeasuredWeight | None]:
     """Each file's seconds on the fleet under `python`, paired with the source table (`'files'` or `'rows'`),
-    cut count, heaviest observed shard, and any complete multi-shard row cut from one grouped index: armada's
-    estimate of its whole runs, or its rows' sum at the cut they name where the timings hold none
-    (`measured_cut`: the fleet keeps a plan's rows from run to run, and drops the file timings a run did not
-    itself measure, ledger 5579); None for a file the fleet has not timed whole or at every group of a cut,
-    which the plan estimates (`estimated`)."""
+    cut count, heaviest observed shard, and any complete multi-shard row timings from one pre-parsed
+    `CutHistory` index: armada's estimate of its whole runs, or its rows' sum at the cut they name where the
+    timings hold none (`measured_cut`); None for a file the fleet has not timed whole or at every group of a
+    cut, which the plan estimates (`estimated`)."""
     measured: dict[str, MeasuredWeight | None] = {}
     whole_files = timings.get("files", {})
-    by_row = ci.grouped_rows(timings.get("rows", {})) if grouped is None else grouped
     for name in files:
-        rows = ci.cuts.measured_rows(by_row.get((python, name), {}))
-        row_cut = (sum(rows), len(rows)) if rows is not None and len(rows) > 1 else None
+        rows = ci.cuts.measured_rows(histories[name])
+        row_shards = (
+            {index: value for index, value in enumerate(rows, start=1)}
+            if rows is not None and len(rows) > 1
+            else None
+        )
         held = whole_files.get(ci.row(python, name, ""))
         if held is not None:
-            measured[name] = MeasuredWeight(held, "files", 1, held, row_cut)
+            measured[name] = MeasuredWeight(held, "files", 1, held, row_shards)
         else:
             measured[name] = (
-                None if rows is None else MeasuredWeight(sum(rows), "rows", len(rows), max(rows), row_cut)
+                None if rows is None else MeasuredWeight(sum(rows), "rows", len(rows), max(rows), row_shards)
             )
     return measured
 
@@ -99,19 +111,16 @@ def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | N
     return ci.cuts.measured_cut(ci.grouped_rows(timings.get("rows", {})).get((python, name), {}))
 
 
-def estimated(files: list[str], timings: dict, python: str,
-              recorded: Mapping[str, list[float]],
-              grouped: Mapping[tuple[str, str], Mapping[int, Mapping[int, float]]] | None = None,
-              ) -> dict[str, "Imputed"]:
-    """For each of `files`, which no run measured whole or at every group of one cut (`weights` gives None),
-    an estimate of its seconds under `python`, never taken for a measure: the cut some of whose groups its
-    rows in `timings` measured, its other groups imputed (`cuts.imputed_cut`, from its tests' times
-    `recorded`), else its tests' times recorded summed. A file of neither is absent, and runs alone."""
-    by_row = ci.grouped_rows(timings.get("rows", {})) if grouped is None else grouped
+def estimated(files: list[str], recorded: Mapping[str, list[float]],
+              histories: Mapping[str, "CutHistory"]) -> dict[str, "Imputed"]:
+    """For each of `files`, which no run measured whole or at every group of one cut (`measured_weights`
+    gives None), an estimate of its seconds from one pre-parsed `CutHistory` index: the cut some of whose
+    groups its rows measured, its other groups imputed (`cuts.imputed_cut`, from its tests' times `recorded`),
+    else its tests' times recorded summed. A file of neither is absent, and runs alone."""
     found = {}
     for name in files:
         tests = recorded.get(name, [])
-        if (cut := ci.cuts.imputed_cut(ci.session, by_row.get((python, name), {}), tests)) is not None:
+        if (cut := ci.cuts.imputed_cut(ci.session, histories[name], tests)) is not None:
             found[name] = cut
         elif sum(tests) > 0:
             found[name] = ci.cuts.Imputed(sum(tests), None, 0)
