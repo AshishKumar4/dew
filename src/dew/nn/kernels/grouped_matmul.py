@@ -830,14 +830,14 @@ def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generati
             # A smaller region can still honor the stage. Preserve the
             # backend's causes while the planner considers those variants.
             raise selection.KernelRefused(stage, 'fused', error.first, iter(error.refusals[1:])) from error
-    if stage is not None and selected.forced != XLA.name and not generation.draws():
-        # CUTLASS forms its inputs before the FFI call. A handed-off
-        # Mosaic epilogue likewise runs after the product.
-        if selected.kernel != MOSAIC.name or (stage == generation.Choice.GEMM_EPILOGUE
-                                               and _hands_off(case.call)):
-            reason = selected.refusal or selection.Refusal(
-                'stage', f"{selected.kernel} cannot run {stage} inside this product", row=INHERENT)
-            raise selection.KernelRefused(stage, 'fused', reason, iter(()))
+    if stage is None or selected.forced == XLA.name or generation.draws():
+        return selected
+    # CUTLASS forms its inputs before the FFI call. A handed-off
+    # Mosaic epilogue likewise runs after the product.
+    if selected.kernel != MOSAIC.name or (stage == generation.Choice.GEMM_EPILOGUE and _hands_off(case.call)):
+        reason = selected.refusal or selection.Refusal(
+            'stage', f"{selected.kernel} cannot run {stage} inside this product", row=INHERENT)
+        raise selection.KernelRefused(stage, 'fused', reason, iter(()))
     return selected
 
 
