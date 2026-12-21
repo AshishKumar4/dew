@@ -223,7 +223,7 @@ def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_miss
             if split == 1:
                 self.misses[(self.rung(), 1)] = MemoryMiss(1, 100, 60)
             if split == 4 and keeping_it:
-                self.fits_at[self.rung()] = (split, (self.rung(), None, None), None, None)
+                self.fits_at[self.rung()] = (split, (self.rung(), None, None), None, None, None)
                 return True
             return False
 
