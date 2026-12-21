@@ -29,7 +29,6 @@ SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
 DEFAULT_NORM_BWD_GROUPS: int = 128
 
 COMPOSITE_NAMES: frozenset[str] = frozenset({
-    # Rows & pointwise (13)
     "rime.row_norm_fwd",
     "rime.row_norm_bwd",
     "rime.swiglu",
@@ -43,9 +42,7 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
     "rime.top_k_mask",
     "rime.chunked_prefix_scan",
     "rime.row_chain",
-    # Generic reduction (1)
     "rime.reduction",
-    # GEMM, grouped GEMM, decode GEMV, linear-CE (7 Stage 4 + 1 legacy)
     "rime.gemm_bf16_leaf",
     "rime.gemm",
     "rime.grouped_gmm",
@@ -54,14 +51,12 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
     "rime.splitk_gemv_merge",
     "rime.linear_ce",
     "rime.linear_ce_merge",
-    # Attention prefill, QSA, FlashDecoding (6)
     "rime.attention",
     "rime.attention_decode_direct",
     "rime.attention_decode_split_kv",
     "rime.attention_decode_merge",
     "rime.qsa_attention_fwd",
     "rime.qsa_attention_bwd",
-    # Recurrence & causal depthwise conv1d (8)
     "rime.recurrence",
     "rime.recurrence_step",
     "rime.recurrence_step_pool",
@@ -320,7 +315,7 @@ def _row_norm_fwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
         operands, 1, has_weight, has_bias, has_stream, has_inject, has_gate)
 
     io_dtype = x.dtype
-    rows, cols = x.shape
+    rows = x.shape[0]
     xf = x.astype(jnp.float32)
     stream_out: jax.Array | None = None
     if has_stream and branch is not None:
@@ -1211,7 +1206,7 @@ def row_chain(x: jax.Array, *sides: jax.Array, reduce: str = "none", pre_ops: st
               uses_pdl: bool = False, out_dtype: jnp.dtype | None = None) -> CompositeOut:
     """Emit `rime.row_chain` composable single-launch row fusion."""
     ops: list[jax.Array] = [x, *sides]
-    extra_attrs: dict[str, object] = {}
+    extra_attrs: dict[str, AttrInput] = {}
     if reduce == "rmsnorm":
         if weight is not None:
             ops.append(weight)
