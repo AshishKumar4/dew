@@ -191,11 +191,39 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, em
                                   layer.apply(variables, values))
 
 
-def _read_for(x):
+def _read_for(x, implementation="auto"):
     from dew.nn.norms import RMSNorm
 
-    norm = RMSNorm(scale_offset=True, scale_after_cast=True, epsilon=0.125)
+    norm = RMSNorm(scale_offset=True, scale_after_cast=True, epsilon=0.125, implementation=implementation)
     return norm.apply({"params": {"scale": jnp.ones(x.shape[-1], jnp.float32)}}, x, method=norm.square_read)
+
+
+@pytest.mark.parametrize(("implementation", "depth", "choices", "expected"), [
+    ("auto", 12352, {"gemm_epilogue": "xla"}, False),
+    ("pallas", 12352, {}, True),
+    ("xla", 12352, {"gemm_epilogue": "fused"}, False),
+    ("auto", 2048, {"gemm_epilogue": "fused"}, True),
+    ("auto", 2048, {"gemm_epilogue": "fused", "grouped_matmul": "xla"}, False),
+])
+def test_sandwich_statistics_respect_both_the_epilogue_and_the_norm_choice(
+        implementation, depth, choices, expected):
+    from dew.nn.kernels.projections import squared_product
+    from dew.nn.norms import Squared
+
+    rows = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
+
+    def project(x, matrix, residual):
+        request = _read_for(residual, implementation)
+        if request is None:
+            return None
+        return squared_product(x, matrix, None, request, precision=None)
+
+    matrix = jax.ShapeDtypeStruct((rows.shape[1], depth), rows.dtype)
+    residual = rows.update(shape=(rows.shape[0], depth))
+    with (generation.assumed("sm103"), jax.default_matmul_precision("tensorfloat32"),
+          generation.chosen(**choices)):
+        result = jax.eval_shape(project, rows, matrix, residual)
+    assert isinstance(result, Squared) == expected
 
 
 def test_priced_sandwich_norm_uses_the_layers_weight_cast_and_epsilon():
@@ -207,8 +235,7 @@ def test_priced_sandwich_norm_uses_the_layers_weight_cast_and_epsilon():
     x = (jnp.arange(4 * 128, dtype=jnp.float32).reshape(4, 128) % 11 - 5).astype(jnp.bfloat16)
     scale = jnp.linspace(-0.7, 0.7, x.shape[1], dtype=jnp.float32)
     with generation.assumed("sm103"):
-        ordinary, projected = fused_gemm._rms_passes(jax.ShapeDtypeStruct(x.shape, x.dtype),
-                                                     generation.gpu_target(), _read_for(x))
+        ordinary, projected = fused_gemm._rms_passes(x.dtype, generation.gpu_target(), _read_for(x))
 
     def quoted(weight):
         total = jnp.square(x.astype(jnp.float32)).sum(-1, keepdims=True)
