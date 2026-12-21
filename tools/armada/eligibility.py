@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import os
 
+import pytest
+
 ENV_VAR = "DEW_SKIP_ELIGIBILITY"
 
 _by_file: dict[str, dict[str, list[str]]] = {}
@@ -40,6 +42,7 @@ def _write(*, include_skipped: bool) -> None:
     os.replace(tmp, target)
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_collection_finish(session) -> None:
     """Record post-deselection CPU-eligible vs device-only (`gpu`/`tpu`) node IDs grouped by file and
     persist them atomically so even deadline-killed shards retain complete member sets (row 19081)."""
