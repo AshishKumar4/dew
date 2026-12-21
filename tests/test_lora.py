@@ -974,7 +974,7 @@ def test_an_adapter_naming_one_tensor_of_a_module_trains_it_beside_its_frozen_si
     """`LoRA.trained` naming one tensor of a module (`gate.pass_delta`, a looped mixture's router's offsets
     by pass, `Loop.router_deltas`) trains that tensor alone, PEFT's `modules_to_save` naming it: its router's
     kernel beside it stays the frozen base's, as no entry names the module whole; an entry naming the module
-    (`gate`) trains both."""
+    (`gate`) trains both; and one naming a model's own tensor (`loop_keys`) trains it beside its others."""
     model = _looped_experts(router_deltas=True)
     tokens = np.asarray(jax.random.randint(jax.random.key(0), (2, 8), 0, 37))
     variables = nn.unbox(model.init(jax.random.key(1), tokens))
@@ -984,6 +984,19 @@ def test_an_adapter_naming_one_tensor_of_a_module_trains_it_beside_its_frozen_si
     assert {name.rpartition(".")[2] for name in alone.trained} == {"pass_delta"}, alone.trained
     whole = dataclasses.replace(spec, trained=("gate",)).apply(model, variables, key=0)
     assert {"pass_delta", "kernel"} <= {name.rpartition(".")[2] for name in whole.trained}, whole.trained
+    # A model's own tensor (a residual-read loop's identity keys) beside its own others (its core keys).
+    from model_support import TINY_DECODER
+
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    rule = ResidualReads(1, TimeReads(2), identity_keys=True, core_read=True)
+    keyed = CausalTransformer(**{"vocab_size": 37, **TINY_DECODER,
+                                 "loop": Loop(2, step_norm=False, rule=rule)})
+    held = nn.unbox(keyed.init(jax.random.key(1), tokens))
+    assert {"loop_keys", "loop_core_keys"} <= set(held["params"]), sorted(held["params"])
+    own = LoRA(rank=2, modules=("q_proj",), trained=("loop_keys",)).apply(keyed, held, key=0)
+    assert set(own.trained) == {"loop_keys"}, own.trained
 
 
 @attending("reference")

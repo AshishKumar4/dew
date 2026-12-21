@@ -663,7 +663,7 @@ class Adapter:
             tensors[name] = layout.export(variables)
             entries = self._binding.saved
             saved.setdefault(component, set()).update(_saved_by(entries, relative) if entries
-                                                       else {_saved_module(relative)})
+                                                       else {_saved_module(relative) or relative})
         path = FilePath(path)
         path.mkdir(parents=True, exist_ok=True)
         configs = {component: _config(self, named.get(component, {}), self.bases.get(component),
@@ -2181,7 +2181,8 @@ def _trained(layouts: Mapping[str, WeightLayout], wanted: Sequence[str],
         if entries and all(path[0] == "params" for path in layout.paths):
             matched[name] = layout
             hit |= entries
-            if _saved_by(wanted, _saved_module(relative), whole=True):
+            module = _saved_module(relative)
+            if module is not None and _saved_by(wanted, module, whole=True):
                 modules |= {path[:-1] for path in layout.paths}
     missed = [entry for entry in wanted if entry not in hit]
     if missed:
@@ -2201,14 +2202,16 @@ def _saved_by(entries: Collection[str], relative: str, *, whole: bool = False) -
     that are its module's name (`_saved_module`) or its own, or end either after a `.` (a router's
     `pass_delta` alone, beside its kernel); with `whole`, those that name `relative` itself, a module
     (`relative` its name) an entry selects every parameter of."""
-    names = (relative,) if whole else (_saved_module(relative), relative)
+    module = None if whole else _saved_module(relative)
+    names = (relative,) if module is None else (module, relative)
     return {entry for entry in entries if any(name == entry or name.endswith("." + entry) for name in names)}
 
 
-def _saved_module(relative: str) -> str:
+def _saved_module(relative: str) -> str | None:
     """The module a tensor named `relative` is of, which `modules_to_save` names: its name's part before its
-    last `.`, or the whole name where no module holds it (a model's own parameter, `loop_theta`)."""
-    return relative.rpartition(".")[0] or relative
+    last `.`; None where no module holds it (a model's own parameter, `loop_theta`, `loop_keys`), which an
+    entry names as the tensor it is."""
+    return relative.rpartition(".")[0] or None
 
 
 def _own_layouts(variables: Variables) -> dict[str, WeightLayout]:

@@ -534,6 +534,31 @@ def test_a_bridged_loop_trains_its_gate_and_refinement_and_holds_its_calibrated_
     assert trained == {"gate_logit", "adapter_b"}, trained
 
 
+def test_a_bridged_loop_rebound_over_a_loaded_source_draws_its_calibration_among_its_constants():
+    """A loaded decoder holding no bridge rebound onto one gaining a bridged loop (`Pretrained.with_model`)
+    draws the bridge's parameters, named fresh, and its calibration among its constants (`constants`, the
+    identity as drawn), which no fresh name lists and no optimizer holds; the rebound model applies, and a
+    source holding a calibration keeps its own rebound again (row: the rebind drew parameters alone, and the
+    bridge read constants the source never held)."""
+    from pathlib import Path
+
+    from dew.interop import Pretrained
+
+    source = Path(__file__).with_name("fixtures") / "hf" / "qwen35-tiny"
+    loaded = Pretrained.load(str(source), dtype="float32")
+    looped = loaded.model.with_passes(2, (1, 4))
+    rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
+    bridged = loaded.with_model(looped.with_loop(dataclasses.replace(looped.loop, rule=rule)), key=0)
+    held = bridged.variables["constants"]["loop_bridge"]
+    assert np.array_equal(np.asarray(held["align_matrix"], np.float32), np.eye(held["align_matrix"].shape[0]))
+    assert not any("align" in name for name in bridged.fresh), bridged.fresh
+    bridged.model.apply(bridged.variables, jnp.zeros((1, 4), jnp.int32))
+    calibrated = {**bridged.variables, "constants": {**bridged.variables["constants"], "loop_bridge": {
+        **held, "align_scale": np.full_like(np.asarray(held["align_scale"]), 2.0)}}}
+    again = dataclasses.replace(bridged, variables=calibrated).with_model(bridged.model, key=1)
+    assert np.all(np.asarray(again.variables["constants"]["loop_bridge"]["align_scale"]) == 2.0)
+
+
 def _earlier(node):
     """`node` (a state, a mapping, an optimizer's tuple) with a loop memory's tables as an earlier Dew named
     them, while the update took the writing pass's row: a shortcut's knot `k` at its iterative row `2k`, its
