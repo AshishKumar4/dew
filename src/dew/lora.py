@@ -2079,7 +2079,7 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
     source = _holding(model, variables,
                       frozenset(path for layout in trained.values() for path in layout.paths))
     restored = _restored(source, shapes, trained, tensors)
-    return Adapter.bound(model, overlay(source, {**leaves, **restored}), targets, rslora, dropout, bound,
+    return Adapter.bound(model, overlay(overlay(source, leaves), restored), targets, rslora, dropout, bound,
                          bases, trained)
 
 
