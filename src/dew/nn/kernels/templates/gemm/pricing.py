@@ -464,6 +464,9 @@ class ScaleTraffic(NamedTuple):
     work: float = 0.0
 
 
+UNSCALED = ScaleTraffic()
+
+
 def scale_traffic(tiles: "Tiles", family: mosaic.Family, dtype, target, walks) -> ScaleTraffic:
     """Each box writes the whole slot, including a ragged tail. Only live
     steps move to tensor memory. Independent copies can overlap, but a
@@ -492,7 +495,7 @@ def scale_traffic(tiles: "Tiles", family: mosaic.Family, dtype, target, walks) -
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
                  decoded: tuple = (None, None), *, issued, terms: int = 1,
                  gathered_dtypes: tuple = ((), ()), gathered_steps: bool = False,
-                 scales: ScaleTraffic = ScaleTraffic()
+                 scales: ScaleTraffic = UNSCALED
                  ) -> float | None:
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'

@@ -1508,8 +1508,7 @@ def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
     product, args = _block_scaled("nvfp4", (4,))
     with generation.assumed("sm103"), tuning.seen() as seen:
         jax.eval_shape(product, *args)
-        [call] = [c for c in seen if isinstance(c.op, grouped_quantized.MosaicMxGmm)]
-        op, ba = call.op, call.arguments
+        [(op, ba)] = [(c.op, c.arguments) for c in seen if isinstance(c.op, grouped_quantized.MosaicMxGmm)]
         narrow = tiling.Tiles(128, 128, 256, 2, 1, family="tcgen05")
         deeper = dataclasses.replace(narrow, stages=3)
         spanned = dataclasses.replace(narrow, scale_span=4)
@@ -1520,7 +1519,11 @@ def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
         family = op.launch_family(ba, fourth, slower)
         plan = resources.plan([op.launch_of(ba, fourth, slower)], family, slower, programs=1)
         assert plan is not None and plan[0].stages >= fourth.stages
-        steps = [op._priced(ba, tile, slower).step_seconds for tile in (narrow, deeper, spanned)]
+        steps = []
+        for tile in (narrow, deeper, spanned):
+            walk = op._priced(ba, tile, slower)
+            assert walk is not None
+            steps.append(walk.step_seconds)
         assert steps[0] > steps[1] > steps[2]
         assert op._walk_seconds(ba, spanned, slower) < op._walk_seconds(ba, narrow, slower)
 

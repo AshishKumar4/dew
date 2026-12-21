@@ -83,8 +83,9 @@ def _activate(values, dtype, activation, limit, *, tile: bool):
     args = tuple(rounded_to(value, dtype).astype(dtype) for value in values)
     if activation == "relu2":
         return activations.relu2(*args)
+    gate, up = args
     product = activations.gated_product(activation, implementation="xla")
-    return product(*activations.swiglu_clamped(*args, limit))
+    return product(*activations.swiglu_clamped(gate, up, limit))
 
 
 def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation=None, limit=None):
@@ -172,14 +173,14 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
     read += strips * depth * width * sum(bank.dtype.itemsize for bank in matrices)
     if ids is not None:
         read += ids.size * tiles * splits * ids.dtype.itemsize
-    results = 1 if fused else len(matrices)
+    stores = 1 if fused else len(matrices)
     values = count * width
     estimate = pl.CostEstimate(flops=2 * values * len(matrices) * depth,
                                transcendentals=values if fused and activation != "relu2" else 0,
-                               bytes_accessed=read + values * results * stored.itemsize * splits)
+                               bytes_accessed=read + values * stores * stored.itemsize * splits)
     products = launches.pallas_call(
         kernel, name=name, grid=(strips, tiles, splits), interpret=routed.interpreted(),
-        out_shape=(shape,) * results, compiler_params=triton.CompilerParams(num_warps=warps),
+        out_shape=(shape,) * stores, compiler_params=triton.CompilerParams(num_warps=warps),
         cost_estimate=estimate,
     )(x, matrices, None if ids is None else ids.ravel(), layer)
     if partial:

@@ -586,10 +586,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         tiles. A balanced tail needs unspanned rings."""
         from .templates import resources
 
-        steps = self._spanned_steps(ba, tile, target)
-        if steps is None or target.copy_latency is None or self._balancing(ba, tile, target) is not None:
+        walks = self._span_walks(ba, tile, target)
+        if (walks is None or not walks.total or target.copy_latency is None
+                or self._balancing(ba, tile, target) is not None):
             return tile
-        walks = self._span_walks(ba, tile, steps, target)
 
         def price(at):
             scales = self._scale_traffic(ba, at, target, walks)
@@ -895,13 +895,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         sizes, decoded = self._operand_bytes(ba, tile) if operands is None else operands(tile)
         issued = self._operand_dtype(ba)
-        scales = pricing.ScaleTraffic()
+        scales = pricing.UNSCALED
         if self.BLOCK_SCALED:
             # With unspanned loads every step pays for one box.
             walks = SpanWalks((1,), 1, 1) if placed else None
             if placed and tile.scale_span > 1:
-                steps = self._spanned_steps(ba, tile, target)
-                walks = self._span_walks(ba, tile, steps, target)
+                walks = self._span_walks(ba, tile, target)
             scales = self._scale_traffic(ba, tile, target, walks)
         step = pricing.step_seconds(
             dataclasses.replace(tile, swapped=False) if tile.swapped else tile, target, sizes, decoded,
@@ -1360,12 +1359,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return config.pingpong and (not family.takes_pingpong or (self.STAGED_ROWS and not self.unstaged(ba))
                                     or self._scaled or config.swapped)
 
-    def _span_walks(self, ba, tile: tiling.Tiles, steps: int, target) -> SpanWalks:
+    def _span_walks(self, ba, tile: tiling.Tiles, target) -> SpanWalks | None:
         """The walks a tile of its launch takes (`SpanWalks`), the same at every span its price compares: a
         product's one of its `steps` (`_spanned_steps`), stated (a kernel gradient's its groups',
         `MosaicTgmm`)."""
-        del ba, tile, target
-        return SpanWalks((steps,), steps, 1)
+        steps = self._spanned_steps(ba, tile, target)
+        return None if steps is None else SpanWalks((steps,), steps, 1)
 
     def _span_refuses(self, ba, config: tiling.Tiles, target) -> bool:
         """Whether its launch refuses `config`'s scale span (`mosaic_gpu.span_refusal`, its launch's rule): a
