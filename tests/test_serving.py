@@ -1015,13 +1015,16 @@ def test_a_pool_its_rows_outgrow_preempts_the_row_seated_last_which_draws_what_i
 def test_a_pool_of_one_page_serves_a_request_whose_footprint_fills_it():
     """A sampled request whose prompt fills a pool's one page of four and whose budget is one draw, which no
     step feeds, fits it (`written_slots`: four slots), is seated holding that page alone and draws what it
-    draws alone (row: admission and seating charged a slot for every draw, two pages)."""
-    lone = task(Sampling(temperature=0.0), capacity=8)
-    server = Server.from_task(lone, slots=1, capacity=8,
-                              cache=PagedKV(page_size=4, pages=1, prefix_cache=False))
-    ticket = server.submit("1234", 1, key=0)
-    server.run()
-    assert_same_draws(ticket.result(), lone("1234", 1, key=0))
+    draws alone; and one whose prompt fills its rows' whole capacity, 64 slots, with a budget of one fits
+    them, as a lone call's cache does (row: admission, seating and the capacity check at its ingress charged
+    a slot for every draw)."""
+    for capacity, prompt, pages in ((8, "1234", 1), (64, "123456789" * 7 + "1", 16)):
+        lone = task(Sampling(temperature=0.0), capacity=capacity)
+        server = Server.from_task(lone, slots=1, capacity=capacity,
+                                  cache=PagedKV(page_size=4, pages=pages, prefix_cache=False))
+        ticket = server.submit(prompt[:capacity], 1, key=0)
+        server.run()
+        assert_same_draws(ticket.result(), lone(prompt[:capacity], 1, key=0))
 
 
 def test_a_prompt_seated_behind_an_unadmitted_writer_of_its_page_computes_its_own_keys():
@@ -1443,14 +1446,18 @@ def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
     """A server sharing prompts' pages (`PagedKV(shared=True)`) whose prompts prefill in pieces (`chunk`)
     over a mesh's two row groups keeps its pages below the measured crossover (`SHARED_PAGES_FROM`): whole
     rows prefill a piece only in the mixed admitting step, which row groups refuse, so the crossover is no
-    choice there (row 13539); each row draws what the task alone draws."""
+    choice there (row 13539); each row draws what the task alone draws. A pool of named pages its groups
+    cannot split whole (five over two) is refused by name, no page of it lost to the split."""
     from dew.inference.serving import SHARED_PAGES_FROM, PagedRows
 
     sampling = Sampling(temperature=0, eos_token_ids=EOS)
     lone = banked_task(sampling)
     alone = workload(lone)
     assert SHARED_PAGES_FROM > 128
-    server, tickets = served_alongside(banked_task(sampling, devices=2), cache=PagedKV(shared=True), chunk=16)
+    grouped = banked_task(sampling, devices=2)
+    server, tickets = served_alongside(grouped, cache=PagedKV(shared=True), chunk=16)
     assert server.groups == 2 and isinstance(server.rows, PagedRows)
+    with pytest.raises(ValueError, match="split over the 2 groups"):
+        Server.from_task(grouped, slots=4, capacity=128, cache=PagedKV(page_size=4, pages=5))
     for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), row)
