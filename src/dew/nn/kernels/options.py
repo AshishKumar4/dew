@@ -1433,8 +1433,23 @@ class OuterProgram:
         _facts.replay(accepted.reads)
         return executable
 
-    def _compiled_digested(self, args: tuple, kwargs: dict, joined: _Trace | None = None
-                           ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
+    def compiled_with(
+        self, args: tuple, kwargs: dict, *,
+        lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered],
+        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    ) -> jax.stages.Compiled:
+        """`compiled` lowering through `lower_with` (e.g. `tuning_run.tune`) without importing `tuning_run`
+        into `options.py`'s store digest closure (row 18968)."""
+        executable, _, accepted = self._compiled_digested(
+            args, kwargs, lower_with=lower_with, relower_context=relower_context)
+        _facts.replay(accepted.reads)
+        return executable
+
+    def _compiled_digested(
+        self, args: tuple, kwargs: dict, joined: _Trace | None = None, *,
+        lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
+        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`compiled`, the digest its collection holds it by within `collecting` (None elsewhere, and for a
         program none can state), its kept program's jit, the launches refused as it traced
         (`_accepted`), which its reservation is kept under (`_settle`), and the facts
@@ -1442,12 +1457,16 @@ class OuterProgram:
         (`telemetry.compiles.spanning`), the backend its executable targets stated on the span once it is
         compiled, which `dew.training.compiler.HostStartup` reads by backend."""
         with spanning(self.called) as span:
-            executable, digest, settled = self._compiled_spanned(span, args, kwargs, joined)
+            executable, digest, settled = self._compiled_spanned(
+                span, args, kwargs, joined, lower_with=lower_with, relower_context=relower_context)
             span.executable = executable
         return executable, digest, settled
 
-    def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None
-                          ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
+    def _compiled_spanned(
+        self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None, *,
+        lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
+        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
         from dew.nn.kernels.templates import compiling
 
@@ -1458,6 +1477,17 @@ class OuterProgram:
         if joined is not None:
             traced, refused, reads = joined
             lowered = traced.lower()
+        elif lower_with is not None:
+            settled_lower: list[tuple[jax.stages.Lowered, tuple, Facts]] = []
+
+            def lower_settled() -> jax.stages.Lowered:
+                relowered.clear()
+                built = self._lowered_aside(args, kwargs, relowered)
+                settled_lower.append(built)
+                return built[0]
+
+            lowered = lower_with(lower_settled)
+            _, refused, reads = settled_lower[-1]
         elif (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
               and _holds(begun.reads, refusals._snapshot())):
             lowered = begun.lowered
@@ -1477,9 +1507,12 @@ class OuterProgram:
                      == compiling.CompiledOnce.key(lowered, None))):
             first = begun.attempt.result()
         kept_from: list[jax.stages.Lowered] = []
-        executable = compiling.compiled(lowered,
-                                     relower=functools.partial(self._relowered, args, kwargs, relowered),
-                                     first=first, kept_from=kept_from)
+
+        def relower_fn() -> jax.stages.Lowered:
+            with relower_context():
+                return self._relowered(args, kwargs, relowered)
+
+        executable = compiling.compiled(lowered, relower=relower_fn, first=first, kept_from=kept_from)
         span.built = True
         # The program kept, a relowering's past the trace its refused config is in, or its own.
         settled = _accepted(kept_from, lowered, relowered, refused, reads)
@@ -1712,12 +1745,11 @@ def kernel_context() -> PriceContext | None:
     and for a compile-only one of its kind, where a parent on its own GPUs named every kernel its workers
     lowered on their compile-only ones apart from theirs, and lowered each again."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import compiling
 
     # Certifying a launch's reverse (`refusals._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(refusals._PULLED, value=False),
-          _records.scoped(tuning._READING, value=False),
+          _cache.TUNING_READS(0),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _cache.KERNEL_WEIGHED(None), _cache.KERNEL_BARE(None), _cache.KERNEL_BOUND(None),
@@ -1742,19 +1774,33 @@ def price_context(*, _trace: TraceContext | None = None, provenance: bool = True
     return _price_context_from(trace, names, provenance)
 
 
-def price_settings() -> tuple[contextvars.ContextVar, ...]:
-    """The context variables a price states by their values (its `selector`): whether a program lowers as
-    rewritten, its compile's options, whether a program's pass traces, whether its launches read stored
-    picks (`tuning.price_settings`: a tuned server's calls, whose every kernel was named by no price and kept
-    by no lowering store or worker, row 17283), and certification's (`refusals.price_settings`). Any other set
-    where a price is read is one it leaves out (`_cache.outside_pricing`), or it states no price there
-    (`price_context`'s None)."""
+@dataclasses.dataclass(frozen=True)
+class _TracedSelector:
+    """One traced `_cache` context serialized directly into `PriceContext.selector` with its stable label
+    and normalization rule."""
+
+    label: str
+    context: object
+    normalize: Callable[[object], Hashable]
+
+
+def _selector_schema() -> tuple[contextvars.ContextVar | _TracedSelector, ...]:
+    """Single ordered selector schema: stable label, value source (`ContextVar` or traced `_cache` context),
+    and normalization rule, preserving exact `price_context` and `kernel_context` entries."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import compiling
 
-    return (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *tuning.price_settings(),
-            *refusals.price_settings(), *compiling.price_settings())
+    return (
+        LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING,
+        _TracedSelector("dew_reading_picks", _cache.TUNING_READS,
+                        lambda raw: None if raw is None else bool(raw)),
+        *refusals.price_settings(), *compiling.price_settings(),
+    )
+
+
+def price_settings() -> tuple[contextvars.ContextVar, ...]:
+    """The `ContextVar` selector settings carried by `_selector_schema()`."""
+    return tuple(entry for entry in _selector_schema() if isinstance(entry, contextvars.ContextVar))
 
 
 @functools.lru_cache(maxsize=64)
@@ -1762,7 +1808,8 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
     traced, mesh, placement, scoped, axes, environ, deterministic = trace
     # A name is not a ContextVar identity. Admit only the actual selector settings, never another
     # library's variable of the same name or a live callback in one of the settings.
-    settings = price_settings()
+    schema = _selector_schema()
+    settings = tuple(entry for entry in schema if isinstance(entry, contextvars.ContextVar))
     active = dict(scoped)
     if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
         _log.debug("selector context is not portable: settings %s are no price's", unstated)
@@ -1771,7 +1818,12 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
     try:
         priced = functools.partial(_price_state, provenance=provenance)
         states = price_states(traced, names, provenance=provenance)
-        selector = tuple((setting.name, priced(active.get(setting))) for setting in settings)
+        selector = tuple(
+            (entry.label, entry.normalize(traced[_cache.STATE_INDEX[entry.context]]))
+            if isinstance(entry, _TracedSelector)
+            else (entry.name, priced(active.get(entry)))
+            for entry in schema
+        )
         return PriceContext(states, _price_mesh(mesh, provenance), tuple(map(priced, placement)),
                             tuple(map(priced, axes)), assumed, selector, environ, deterministic)
     except Unestablished as refused:

@@ -94,6 +94,8 @@ __all__ = [
     "CountedPredictionParameters",
     "CountedPredictionTraining",
     "CountedPredictions",
+    "CountedSelectedLogits",
+    "CountedSelectedLogitsTraining",
     "CountedSequences",
     "CountedSpatial",
     "CountedTraining",
@@ -105,6 +107,7 @@ __all__ = [
     "Exposing",
     "Generating",
     "HiddenStates",
+    "HiddenWidth",
     "HookedDecoder",
     "IntervalModel",
     "Lacks",
@@ -547,6 +550,24 @@ class CountedLogits(Counted, Protocol):
     """
 
     def logits_flops(self, lengths: np.ndarray) -> float: ...
+
+
+@runtime_checkable
+class CountedSelectedLogits(Protocol):
+    """Optional capability for selected-column vocabulary projections (`2*width` per selected column plus
+    any shared output projection over `lengths`, or full `logits_flops(lengths)` when no `OutputTable`
+    matrix serves the head)."""
+
+    def selected_logits_flops(self, lengths: np.ndarray, columns: np.ndarray) -> float: ...
+
+    def admits_output_table(self, variables: Mapping | None = None) -> bool: ...
+
+
+@runtime_checkable
+class CountedSelectedLogitsTraining(Protocol):
+    """Training work for selected-column vocabulary projections on adapted heads."""
+
+    def selected_logits_training_flops(self, lengths: np.ndarray, columns: np.ndarray) -> float: ...
 
 
 @runtime_checkable
@@ -1431,6 +1452,14 @@ class StatesVocabulary(Protocol):
 
     @property
     def vocab_size(self) -> int: ...
+
+
+@runtime_checkable
+class HiddenWidth(Protocol):
+    """A token backbone that exposes its residual hidden width (`emb_features`)."""
+
+    @property
+    def emb_features(self) -> int: ...
 
 
 @runtime_checkable

@@ -100,6 +100,8 @@ from dew.nn.protocols import (
     CountedLogitsTraining,
     CountedPredictions,
     CountedPredictionTraining,
+    CountedSelectedLogits,
+    CountedSelectedLogitsTraining,
     CrossAttending,
     DecoderTraining,
     ExitPasses,
@@ -751,6 +753,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
 
     counts_tokens = True
     passes_progress = True
+    _counts_own_flops: ClassVar[bool] = False
 
     loss_role: Role | None = None
     """The role whose targets alone count (`LMObjective`); None counts every target."""
@@ -859,7 +862,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
 
     def _missing_flops(self, model) -> str | None:
         """What the forward and training counts both lack, or None."""
-        if type(self) is not LMObjective:
+        if not self._counts_own_flops:
             return f"{type(self).__name__} needs counts for its auxiliary model forwards"
         if not isinstance(model, CountedLogits):
             return f"{type(model).__name__} does not declare logits_flops for the LM head"
@@ -989,6 +992,43 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         """The refinement term's one query's training work (`refinement`): its forward and its two backward
         products, the model's `refined_flops` thrice; none without the term."""
         return 0.0 if self.refinement is None else self.refinement.work(model, lengths)
+
+    def _head_forward_flops(self, model: CountedLogits, lengths: np.ndarray) -> float:
+        """Forward work of the vocabulary head over `lengths` across all scored passes."""
+        return self._head_passes(model) * model.logits_flops(lengths)
+
+    def _head_training_flops(self, model: CountedLogits, lengths: np.ndarray) -> float:
+        """Training work of the vocabulary head over `lengths` across all scored passes."""
+        per_pass = (model.logits_training_flops(lengths)
+                    if isinstance(model, CountedLogitsTraining) else 3.0 * model.logits_flops(lengths))
+        return self._head_passes(model) * per_pass
+
+    def _head_uses_full_logits(self, model) -> bool:
+        """Whether selected-column scoring statically falls back to full `model_logits` for `model` and
+        `self.variables` (frozen FP8, packed ternary, `head_transform`, `continuum`, adapted head, or
+        full-only models lacking `CountedSelectedLogits`)."""
+        return not isinstance(model, CountedSelectedLogits) or not model.admits_output_table(self.variables)
+
+    def _selected_head_flops(self, model: CountedLogits, lengths: np.ndarray, columns: np.ndarray, *,
+                             training: bool) -> float:
+        """Forward or training work of selected-column vocabulary projections (support replay, score
+        centering, OPRD; row 17758), falling back to full-head FLOPs when `model` or `self.variables`
+        cannot serve an `OutputTable`."""
+        if self._head_uses_full_logits(model):
+            return (self._head_training_flops(model, lengths) if training
+                    else self._head_forward_flops(model, lengths))
+        if training and isinstance(model, CountedSelectedLogitsTraining):
+            return model.selected_logits_training_flops(lengths, columns)
+        if isinstance(model, CountedSelectedLogits):
+            return (3.0 if training else 1.0) * model.selected_logits_flops(lengths, columns)
+        return (self._head_training_flops(model, lengths) if training
+                else self._head_forward_flops(model, lengths))
+
+    @staticmethod
+    def _trunk_training_flops(model: CountedLogits, lengths: np.ndarray) -> float:
+        """Training work of `model`'s trunk over `lengths`, honoring adapted `CountedLogitsTraining`."""
+        return (model.training_flops(lengths)
+                if isinstance(model, CountedLogitsTraining) else 3.0 * counted_flops(model, lengths))
 
     def _head_passes(self, model) -> int:
         """How many passes' states the head scores: each pass's where the loss reads every exit
@@ -1775,6 +1815,7 @@ class LMObjective(TokenScorer):
     takes no `samples`, refuses `policy` and records no task.
     """
 
+    _counts_own_flops = True
     resumable: ClassVar[tuple[str, ...]] = ("token_accuracy",)
     """Whether it reports its token accuracy, which no loss reads."""
 
