@@ -760,12 +760,26 @@ def _outside(index: Index, held: set[int]) -> Iterator[Region]:
 
 def _taken(index: Index, found: Region, base: tuple[Hashable, Hashable], *,
            report: bool = False) -> tuple[Region, RegionDecision] | None:
-    """Keep the first accepted decision beside its region, including the bare launch."""
+    """A smaller variant can recover a refused named stage only by running it."""
+    denied = {}
     for region, decision in _walked(index, found, lambda r: decided(index, r, _base=base)):
+        analysis = decision.analysis
+        if analysis is not None and analysis.denied is not None:
+            choice, kernel, reasons = analysis.denied
+            denied.setdefault(choice, (kernel, reasons))
         if decision.taken:
+            if denied and (analysis is None or not denied.keys() <= {
+                    stage.choice for stage in (analysis.prologue, analysis.epilogue)
+                    if stage is not None and stage.kernel == 'fused'}):
+                continue
             return region, decision
         if report and region is found and decision.candidate is not None:
             step_ab.listed(decision.candidate)
+    if denied:
+        from dew.nn.kernels.selection import KernelRefused
+
+        choice, (kernel, (first, *rest)) = next(iter(denied.items()))
+        raise KernelRefused(choice, kernel, first, iter(rest))
     return None
 
 
@@ -789,12 +803,7 @@ def _walked(index: Index, found: Region, decided: Callable[[Region], RegionDecis
 
 
 def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Region]:
-    """`region` with one stage fewer, as its `decision` allows each: without its prologue (its product and
-    its epilogue, reading the product's rows as given) where its launch is XLA's for no reason a prologue
-    enters (`RegionDecision.launchable`); without its epilogue (its prologue and its product, before the
-    first of its consumers, which read the product's value as the program wrote them) where its launch may
-    be the template's without it (`RegionDecision.launched`: an epilogue keys a cell of its own, so a launch
-    XLA's with it may not be without it). Each where the region has the stage it drops."""
+    """Try dropping each stage whose absence can change the launch (`RegionDecision`)."""
     jaxpr = index.jaxpr
     product = region.product
     if region.narrowed is not None:
@@ -905,6 +914,8 @@ def _chained_gradient(jaxpr: jcore.Jaxpr, region: Region, chain: Sequence[jcore.
         return stages_bound(chain, {made: sums.astype(rounded)}, sums.shape)[last]
 
     def call(*inputs):
+        if fused_gemm._stage(fused_gemm.EPILOGUE, (epilogue,)) is None:
+            return _replayed(jaxpr, region, fused_gemm)(*inputs)
         values = dict(zip(region.inputs, inputs, strict=True))
         operands = [atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in product.invars]
         return (_product(region.form, operands, product.params["precision"], forms.aval(out).dtype,
@@ -1370,16 +1381,11 @@ def _row_forming(equation: jcore.JaxprEqn, rows: tuple[int, ...]) -> bool:
     return equation.primitive is jax.lax.reshape_p and shape_of(equation.outvars[0])[:len(rows)] == rows
 
 
-def _prologue(index: Index, start: int, claimed: set[int], form: Form,
+def _prologue(index: Index, lhs, claimed: set[int],
               rows: tuple[int, ...] | None, *, mapped: bool = False) -> tuple[int, ...]:
-    """The product's entrywise producers, including a marked gated activation, before the first
-    equation of another shape or kind or one another region holds (claimed); include their captured
-    layout equations when nothing else reads them (a row statistic broadcast over the depth, a scale over
-    the rows), each a stage a product holding its rows in the axes `rows` takes (`_lays`). A product whose
-    left operand is not its rows (Xᵀ @ dY) has no prologue."""
+    """The entrywise producers of the rows and the layouts that only they read."""
     jaxpr, producer = index.jaxpr, index.producer
-    lhs = jaxpr.eqns[start].invars[0]
-    if form.transpose_lhs or not isinstance(lhs, jcore.Var):
+    if not isinstance(lhs, jcore.Var):
         return ()
     shape, members, frontier = shape_of(lhs), set(), [lhs]
     while frontier:
@@ -1518,7 +1524,8 @@ def _regions(index: Index) -> list[Region]:
                     claimed.add(start)
                 continue
             rows = shape_of(equation.invars[0])[:-1]
-        prologue = _prologue(index, start, claimed, form, rows, mapped=mapped)
+        prologue = () if form.transpose_lhs else _prologue(index, equation.invars[0], claimed, rows,
+                                                           mapped=mapped)
         shape = shape_of(equation.outvars[0])
         # A stage making bits read past the region (its output a bool array) ends it there: rescanned
         # stopping at that stage until no output is bits (`is_bits`).
@@ -1937,26 +1944,30 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None) ->
     return call
 
 
+def narrowed_stage(ways: int, width: int, producer: Callable[[], tuple]):
+    """A narrowed read uses unmodified rows in both forward and paired training rewrites."""
+    from dew.nn.kernels import fused_gemm, selection
+
+    stage = selection.select(fused_gemm.EPILOGUE, fused_gemm.Tiling((ways, width)))
+    reason = None
+    if stage.kernel != 'fused':
+        reason = "the call names XLA's for a product's epilogue"
+    elif generation.kernel_named(generation.Choice.GEMM_PROLOGUE) == "fused" and producer():
+        reason = "the product's named prologue needs its original row layout"
+    return stage, reason
+
+
 def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
-    """Whether `region`'s narrowed read (`_narrowed_call`) is taken (`_takes`): its launch the template's
-    (its selector's choice, nothing refused), and its price below the region apart (`fused_gemm.priced`): its
-    launch at the tile it derives through the read (`fused_gemm.launch_seconds`, the epilogue's work and its
-    sides' reads its own) against the product's plain launch and XLA's fusion of the stages after it, each
-    reading and writing what it does. Its epilogue a product's (`fused_gemm.EPILOGUE`, as `fused_gemm._stage`
-    selects one): a call naming XLA's for it keeps the region as written."""
+    """Price the admitted narrowed launch against its plain projection and separate consumer."""
     from dew.nn.kernels import fused_gemm, gemm
-    from dew.nn.kernels.selection import KernelRefused, select
+    from dew.nn.kernels.selection import KernelRefused
 
     plan = region.narrowed
     assert plan is not None
-    epilogue = select(fused_gemm.EPILOGUE, fused_gemm.Tiling((plan.read.ways, plan.width)))
-    if epilogue.kernel != 'fused':
-        named = fused_gemm.Analysis(None, None, None, refused="the call names XLA's for a product's epilogue")
+    epilogue, reason = narrowed_stage(plan.read.ways, plan.width, lambda: plan.plain.prologue)
+    if reason:
+        named = fused_gemm.Analysis(epilogue, None, None, refused=reason)
         return RegionDecision(taken=False, launchable=False, launched=True, analysis=named)
-    if plan.plain.prologue and generation.kernel_named(generation.Choice.GEMM_PROLOGUE) == "fused":
-        # The narrowed read starts from unmodified rows. Try the original
-        # region, which can run the requested prologue, before dropping it.
-        return RegionDecision(taken=False, launchable=False, launched=True)
     mapped = shards.of(index, region)
     shapes = _shapes(region.inputs, laid := shards.plan_of(region, mapped))  # As `analyzed` types them.
     try:
@@ -1964,7 +1975,7 @@ def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
               generation.routes(alone=True) as found, gemm.unbuilt()):
             jax.eval_shape(_narrowed_call(index.jaxpr, region, laid), *shapes)
     except KernelRefused as refusal:
-        refused = fused_gemm.Analysis(None, None, None, refused=str(refusal))
+        refused = fused_gemm.Analysis.rejected(refusal)
         return RegionDecision(taken=False, launchable=False, launched=True, analysis=refused)
     launch = next((route for route in reversed(found) if route.choice == "grouped_matmul"), None)
     template = launch is not None and launch.refusal is None and launch.kernel != "xla"
@@ -2239,28 +2250,16 @@ def _shapes(variables: Sequence[jcore.Var], plan: LaidRows | None = None, *,
 
 
 class RegionDecision(NamedTuple):
-    """A product region's weighing (`_takes`): whether it is fused; whether its product's launch may be the
-    template's without its prologue, so the region without it could be (`fused_program`): unless its launch
-    is XLA's for a reason no prologue enters (`_xla_whatever_its_prologue`). A launch XLA's because the
-    prologue's resources refused the template, or one no analysis reached (a stage refused first,
-    `fused_gemm.Analysis.refused`), may be. And whether its launch may be the template's without its
-    epilogue (`launched`), so the region without it could be: the template's or undecided, or XLA's by its
-    selector with an epilogue stated, which keys a cell of its own where a receipt timed it
-    (`grouped_cells.EPILOGUED`: the product's cell without it another); not XLA's by the call's naming it."""
+    """Whether to fuse a region, and whether removing its producer (`launchable`) or consumer
+    (`launched`) can expose another launch. A named XLA product stays on XLA in either case."""
 
     taken: bool
     launchable: bool
     launched: bool
     analysis: fused_gemm.Analysis | None = None
-    """What the region was weighed by (`analyzed`: each stage's route, both prices, residency, a refusal),
-    held with the decision, so a search reading it prices no region again; None for no region's (`fewer`'s
-    walk of every variant)."""
+    """The recorded decision, absent only during structural enumeration by `fewer`."""
     candidate: step_ab.Candidate | None = None
-    """Where the region is a whole step's A/B to decide (`step_ab.candidate`), what priced it so: its launch
-    XLA's by a measured cell, its nearest receipt's ratio still pricing it fused cheaper than its product and
-    its epilogue apart; None for every other region. Taken (its ratio within `step_ab.BEHIND`), it is written
-    with its launch named the template's (`_written_product`); not taken, the pass reports it
-    (`step_ab.listed`), a step's routes listing it."""
+    """A measured cell to compare on a whole step, if its fused price beats the separate programs."""
 
 
 _held: collections.OrderedDict[Hashable, Held[RegionDecision]] = collections.OrderedDict()
@@ -2289,25 +2288,15 @@ def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hasha
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:
-    """Whether the region is fused (`fused_gemm.analysis`): its product's launch the template's (its
-    selector's choice, or a call's, `generation.chosen`), its prologue and epilogue the kernel's, nothing
-    refused, fused the cheaper (`fused_gemm.Analysis.cheaper`), and its launch keeping with them the
-    residency it takes without (`fused_gemm.Analysis.resident`: KERNEL-TEMPLATES-13, row 9032); and whether
-    its launch may be the template's without its prologue (`RegionDecision`). The prices are a roofline on the
-    part's rates (each stage's units overlapped, plus the fixed launch), not the derived tile's walk: on a
-    cell where the launch is not declared for the template (`grouped_matmul.DECLARED`, per generation) they
-    favour fusion more than measurement does, so a region whose launch the selector gives XLA is never fused
-    by price alone; a call naming the template (an A/B's arm) fuses it. Where that measured cell's receipt
-    states the template's ratio `r` to XLA's dot and the region at it weighs cheaper fused
-    (`found.fused_seconds * r < found.unfused_seconds`, `step_ab.candidate`), the template takes it while it
-    runs at most `step_ab.BEHIND` behind XLA's dot, its launch named the template's where it is written
-    (`_fusing`): the whole step's A/B then confirms it. Further behind, it stays XLA's, a candidate for that
-    A/B, its fusions counted."""
+    """Admit the requested stages of a legal launch. Optional stages must also pay for their work
+    and preserve residency. Measured XLA cells use the whole-step comparison in `step_ab`."""
     if region.narrowed is not None:
         return _narrowed_takes(index, region)
     if region.laid is not None and not region.laid.placed and shards.of(index, region) is None:
-        # Rows laid flat only on each device's own (`LaidRows.placed`), which no map holds here: as written.
-        return RegionDecision(taken=False, launchable=True, launched=True)
+        from dew.nn.kernels import fused_gemm
+
+        unplaced = fused_gemm.Analysis(None, None, None, refused="no map holds the flattened rows")
+        return RegionDecision(taken=False, launchable=True, launched=True, analysis=unplaced)
     found = analyzed(index, region)
 
     def kernel(route) -> bool:
@@ -2320,20 +2309,12 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     launched = found.launch is None or kernel(found.launch) or (
         kernel(found.epilogue) and found.launch.forced is None)
     routes = [found.launch, *([found.prologue] if region.prologue else [])]
+    if region.form.transpose_lhs and found.epilogue is not None:
+        # A weight gradient's cast chain has no separate launch price.
+        return RegionDecision(kernel(found.launch) and kernel(found.epilogue), launchable, launched, found)
     if found.epilogue is None and (not region.prologue or found.widened):
-        # No stage to weigh (a bare product, a kernel gradient's): its launch's selector decides alone. A
-        # prologue the launch takes as a widened base (`fused_gemm.Analysis.widened`: the rows read narrow,
-        # computed at the widened dtype, their parts counted from the dtype they arrive in) is none to weigh
-        # either, and no consumer's price decides a region holding none.
         return RegionDecision(all(map(kernel, routes)), launchable, launched, found)
-    # A prologue the template refuses (a row normalized from float32 to bfloat16, `dtype_changes`) is no
-    # region's: the region without it is weighed instead (`fused_program`). Each stage it holds is weighed by
-    # price, a prologue's as an epilogue's (`fused_gemm.priced`: the operand formed in the launch, not
-    # written whole and read back).
     stages = (*routes, *([found.epilogue] if found.epilogue is not None else []))
-    # A neighbour joins the kernel only where the kernel with it keeps its residency (KERNEL-TEMPLATES-13, row
-    # 9032: `fused_gemm.Analysis.resident`); refused for it, the region is still weighed without its stages.
-    # Fused where it is the cheaper (`fused_gemm.Analysis.cheaper`: no more work no rule prices than XLA's).
     # Cost and residency decide optional stages. An explicit stage choice
     # still needs a legal launch and may not force an unnamed neighbour in
     # with it. When those disagree, _fewer tries each stage on its own.

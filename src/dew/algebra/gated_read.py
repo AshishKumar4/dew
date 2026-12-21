@@ -31,9 +31,11 @@ from dew.algebra.fusion import (
     Index,
     NarrowedRead,
     _declared_launch,
+    _prologue,
     _stated_program,
     dews_logistic,
     narrowed_epilogue,
+    narrowed_stage,
     product_form,
 )
 from dew.nn import derivative_kinds
@@ -801,15 +803,21 @@ def _private_confined(index: Index, prod: _Producer, allowed_places: set[int],
                and (v not in index.escaping or v in allowed_escaping) for v in private)
 
 
-def _admitted(prod: _Producer, *, mapped: shards.Shards | None = None,
+def _admitted(index: Index, prod: _Producer, *, mapped: shards.Shards | None = None,
               manual_mesh=None) -> bool:
     """Unified capability and selector admission across flat, remat, and shard-map rewrites."""
-    from dew.nn.kernels import fused_gemm, gemm
-    from dew.nn.kernels.selection import KernelRefused, select
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.selection import KernelRefused
 
     if not _reverse_supported():
         return False
-    if select(fused_gemm.EPILOGUE, fused_gemm.Tiling((prod.ways, prod.width))).kernel != "fused":
+    def producer():
+        gates = prod.up_fwd.gates
+        rows = shape_of(gates)[:-1] if len(shape_of(gates)) > 2 else None
+        return _prologue(index, gates, set(), rows, mapped=mapped is not None)
+
+    _, reason = narrowed_stage(prod.ways, prod.width, producer)
+    if reason:
         return False
     if prod.forward_read is None:
         return True
@@ -1017,7 +1025,7 @@ def _rewrite_flat(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
         if not _private_confined(index, prod, set(prod.places) | set(bwd.places), set()):
             continue
         mapped = None if plan is None else _flat_mapped(prod, plan)
-        if not _admitted(prod, mapped=mapped):
+        if not _admitted(index, prod, mapped=mapped):
             continue
         first_up_bwd = min(bwd.up_bwd.places)
         other_plan = _find_independent_other(index, bwd.d_normed, {bwd.d_up}, before_place=first_up_bwd,
@@ -1139,7 +1147,7 @@ def _try_rewrite_shard_pair(index: Index, fwd_eq: jcore.JaxprEqn, removed: set[i
         return None
     mesh = fwd_eq.params["mesh"]
     manual_mesh = mesh.update(axis_types=(jax.sharding.AxisType.Manual,) * len(mesh.axis_names))
-    if not _admitted(prod, manual_mesh=manual_mesh):
+    if not _admitted(fwd_index, prod, manual_mesh=manual_mesh):
         return None
     dn_out_i = bwd_body.outvars.index(bwd.d_normed)
     dn_outer = bwd_eq.outvars[dn_out_i]
