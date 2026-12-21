@@ -1661,6 +1661,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # of its options is one.
         tiled = {options for tile, _, options in least if tile is not None}
         least = {key: rung for key, rung in least.items() if key[0] is not None or key[2] not in tiled}
+        # A place at XLA's effort holds more than its twin at the default effort, which is its floor.
+        least = {key: rung for key, rung in least.items()
+                 if key[2] != (False, True) or (key[0], key[1], (False, False)) not in least}
         parts = self.parting is not None and bool(self.parting.estimate)
         floors: list[Rung] = []
         for rung in least.values():
