@@ -966,9 +966,10 @@ def _looped_experts() -> CausalTransformer:
 def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_merges_and_saves_them(
         tmp_path):
     """An adapter over a looped decoder's expert banks (`ExpertLinear`: each expert its own factors, its
-    update two more of the dispatch's grouped products) that trains the loop's bridge whole (`LoRA.trained`,
-    PEFT's `modules_to_save`): drawn, it computes the base; the Trainer moves every bank's factors and the
-    bridge's gate and refinement and leaves the frozen base bitwise; its merge adds each expert's update into
+    update two more of the dispatch's grouped products) that trains the loop's bridge and the layers'
+    routers whole (`LoRA.trained`, PEFT's `modules_to_save`): drawn, it computes the base; the Trainer moves
+    every bank's factors, the routers and the bridge's gate and refinement and leaves the frozen base
+    bitwise; its merge adds each expert's update into
     its own matrix of the bank and computes the adapted model; its record rebuilds it; and saved as PEFT
     writes it (each bank's factors `[experts, r, in]` and `[experts, out, r]`, the bridge's tensors beside
     them and named in `modules_to_save`), it loads over the base onto the model the Trainer left."""
@@ -980,7 +981,7 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
     tokens = np.asarray(jax.random.randint(jax.random.key(0), (2, 9), 0, 37))
     variables = nn.unbox(model.init(jax.random.key(1), tokens[:, :-1]))
     adapter = LoRA(rank=2, modules=("gate_proj", "up_proj", "down_proj"),
-                   trained=("loop_bridge",)).apply(model, variables, key=0)
+                   trained=("loop_bridge", "gate")).apply(model, variables, key=0)
     banks = {path[1:] for path in adapter.targets if path[-2] == "experts"}
     assert banks and len(banks) == len(adapter.targets), adapter.targets
     assert {name.partition(".")[0] for name in adapter.trained} == {"loop_bridge"}, adapter.trained
@@ -1023,7 +1024,7 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
 
     adapter.save(trained, tmp_path)
     config = json.loads((tmp_path / lora.PEFT_CONFIG).read_text())
-    assert config["modules_to_save"] == ["loop_bridge"], config
+    assert config["modules_to_save"] == ["gate", "loop_bridge"], config
     written = load_file(tmp_path / lora.PEFT_WEIGHTS)
     name = lora.PEFT_PREFIX + ".".join(bank)
     for factor in lora.FACTORS:

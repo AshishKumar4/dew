@@ -304,7 +304,7 @@ class LoRA:
         bases = {} if base is None else dict.fromkeys(_components(bound) or {""}, base)
         trained = _trained(layouts or _own_layouts(variables), self.trained, variables)
         return Adapter.bound(model, overlay(source, leaves), targets, self.rslora, self.dropout, bound,
-                             bases, trained)
+                             bases, trained, self.trained)
 
     def _imported(self, source: str, model: nn.Module, variables: Variables,
                   layouts: Mapping[str, WeightLayout] | None, scaling: float,
@@ -516,20 +516,21 @@ class Adapter:
     def bound(cls, model: nn.Module, variables: Variables, targets: Mapping[Path, Target], rslora: bool,
               dropout: float, layouts: Mapping[str, WeightLayout],
               bases: Mapping[str, AdapterBase] | None = None,
-              trained: Mapping[str, WeightLayout] | None = None) -> Adapter:
+              trained: Mapping[str, WeightLayout] | None = None, saved: Sequence[str] = ()) -> Adapter:
         """Adapt `model` to `targets` and split `variables` into factors and frozen weights.
 
         The factors go under `params` and everything else under `FROZEN`,
         but what a split tree already trains keeps training (`freeze`), as do
         a cross-attention block's leaves (`crossing`), which a source attached
         unsplit holds beside its weights (`Pretrained.with_cross_attention`),
-        and the leaves of the tensors it trains whole (`trained`, `LoRA.trained`).
-        `bases` are the published models its components were bound to
-        (`Adapter.bases`).
+        and the leaves of the tensors it trains whole (`trained`, by the entries
+        `saved` that select them, `LoRA.trained`). `bases` are the published
+        models its components were bound to (`Adapter.bases`).
         """
         from dew.nn.cross_attention import crossing
 
-        bound = _Bound(targets, rslora, dropout, layouts, dict(bases or {}), trained=dict(trained or {}))
+        bound = _Bound(targets, rslora, dropout, layouts, dict(bases or {}), trained=dict(trained or {}),
+                       saved=tuple(saved))
         variables = _holding(model, variables, bound.kept)
         split = frozen_as_stored(variables, lambda path: bound.trains(path) or crossing(path))
         return cls(_adapted(model, bound), _fp8_packed(model, split))
@@ -658,7 +659,9 @@ class Adapter:
         for name, layout in self.trained.items():
             component, relative = _component(components, name)
             tensors[name] = layout.export(variables)
-            saved.setdefault(component, set()).add(_saved_module(relative))
+            entries = self._binding.saved
+            saved.setdefault(component, set()).update(_saved_by(entries, relative) if entries
+                                                       else {_saved_module(relative)})
         path = FilePath(path)
         path.mkdir(parents=True, exist_ok=True)
         configs = {component: _config(self, named.get(component, {}), self.bases.get(component),
@@ -764,7 +767,7 @@ class AdapterSet:
         trained = {**traverse_util.flatten_dict(first.variables["params"]), **stacked}
         layouts = {name: layout for adapter in adapters.values() for name, layout in adapter.layouts.items()}
         model = _adapted(base, _Bound(targets, layouts=layouts, names=names, scales=scales,
-                                      trained=dict(first.trained)))
+                                      trained=dict(first.trained), saved=first._binding.saved))
         return cls(model, {**first.variables, "params": traverse_util.unflatten_dict(trained)})
 
 
@@ -908,6 +911,9 @@ class _Bound:
     """A set's scale of each target, adapter by adapter, zero where an adapter leaves the target be."""
     trained: Mapping[str, WeightLayout] = dataclasses.field(default_factory=dict)
     """The base's tensors the adapter trains whole (`LoRA.trained`), by the name a file stores each under."""
+    saved: tuple[str, ...] = ()
+    """The entries that select `trained` (`LoRA.trained`, PEFT's `modules_to_save`), which a saved config
+    names; none, each tensor's module."""
 
     @functools.cached_property
     def kept(self) -> frozenset[Path]:
@@ -1502,6 +1508,8 @@ class AdapterRecord:
     bases: Mapping[str, AdapterBase] = dataclasses.field(default_factory=dict)
     trained: Mapping[str, TrainedBinding] = dataclasses.field(default_factory=dict)
     """The tensors the adapter trains whole (`LoRA.trained`), by the name a file writes each under."""
+    saved: tuple[str, ...] = ()
+    """The entries that select `trained` (`LoRA.trained`), which a saved config names."""
 
     def __post_init__(self) -> None:
         for module, target in self.targets.items():
@@ -1524,7 +1532,7 @@ class AdapterRecord:
         model is rebuilt (`ModelConfig.build`); the checkpoint supplies the factors."""
         targets, layouts = self.bound()
         return _adapted(model, _Bound(targets, self.rslora, self.dropout, layouts, dict(self.bases),
-                                      trained=self.trained_layouts()))
+                                      trained=self.trained_layouts(), saved=self.saved))
 
     def bound(self) -> tuple[dict[Path, Target], dict[str, WeightLayout]]:
         """The targets by native path and the bindings by the name a file writes them under, an expert
@@ -1568,7 +1576,8 @@ def _record(bound: _Bound) -> AdapterRecord:
                          {'/'.join(path): _binding(bindings[path])
                           for path in sorted(targets) if path in bindings},
                          dict(bound.bases),
-                         {name: TrainedBinding.of(layout) for name, layout in sorted(bound.trained.items())})
+                         {name: TrainedBinding.of(layout) for name, layout in sorted(bound.trained.items())},
+                         bound.saved)
 
 
 def _binding(layouts: Sequence[WeightLayout]) -> AdapterBinding:
@@ -2079,8 +2088,9 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
     source = _holding(model, variables,
                       frozenset(path for layout in trained.values() for path in layout.paths))
     restored = _restored(source, shapes, trained, tensors)
+    saved = sorted({name for held in entries for name in held.config.trained})
     return Adapter.bound(model, overlay(overlay(source, leaves), restored), targets, rslora, dropout, bound,
-                         bases, trained)
+                         bases, trained, saved)
 
 
 def _source_layout(sources: Mapping[str, WeightLayout], name: str) -> WeightLayout:
@@ -2179,9 +2189,10 @@ def _trained(layouts: Mapping[str, WeightLayout], wanted: Sequence[str],
 
 def _saved_by(entries: Collection[str], relative: str) -> set[str]:
     """The `entries` (`modules_to_save`) that select a tensor named `relative` (`lm_head.weight`): those
-    that are its module's name (`_saved_module`) or end it after a `.`."""
-    module = _saved_module(relative)
-    return {entry for entry in entries if module == entry or module.endswith("." + entry)}
+    that are its module's name (`_saved_module`) or its own, or end either after a `.` (a router's
+    `pass_delta` alone, beside its kernel)."""
+    names = (_saved_module(relative), relative)
+    return {entry for entry in entries if any(name == entry or name.endswith("." + entry) for name in names)}
 
 
 def _saved_module(relative: str) -> str:
