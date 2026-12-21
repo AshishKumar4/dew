@@ -1454,7 +1454,7 @@ class OuterProgram:
     def compiled_with(
         self, args: tuple, kwargs: dict, *,
         lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered],
-        pool_gather: Callable[[bool | list[list[str]]], list] | None = None,
+        pool_gather: Callable[[_records.JSON], list] | None = None,
     ) -> jax.stages.Compiled:
         """`compiled` lowering (and any spill relowering) through `lower_with` (e.g. `tuning_run.tune`)
         without importing `tuning_run` into `options.py`'s store digest closure (rows 18968, 19211)."""
@@ -1466,7 +1466,7 @@ class OuterProgram:
     def _compiled_digested(
         self, args: tuple, kwargs: dict, joined: _Trace | None = None, *,
         lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
-        pool_gather: Callable[[bool | list[list[str]]], list] | None = None,
+        pool_gather: Callable[[_records.JSON], list] | None = None,
     ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`compiled`, the digest its collection holds it by within `collecting` (None elsewhere, and for a
         program none can state), its kept program's jit, the launches refused as it traced
@@ -1483,7 +1483,7 @@ class OuterProgram:
     def _compiled_spanned(
         self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None, *,
         lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
-        pool_gather: Callable[[bool | list[list[str]]], list] | None = None,
+        pool_gather: Callable[[_records.JSON], list] | None = None,
     ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
         from dew.nn.kernels.templates import compiling
