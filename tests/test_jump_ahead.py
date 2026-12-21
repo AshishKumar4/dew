@@ -224,8 +224,19 @@ def test_a_resume_whose_rung_records_no_gathered_read_asks_its_block_gathered(tm
 
 
 def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_runs(tmp_path, monkeypatch):
-    """Place the last fitting probe of the selected rung, even when both layouts fitted."""
+    """Place the last fitting probe of the selected rung, even when both layouts fitted. Read at XLA's
+    default effort, which the run states (`memory.EFFORT`): the snug room, a sharded fit's peak and an eighth
+    of the block past it, is sized against that effort's schedules, where the gathered copy's priced rise
+    is past it."""
+    from jax._src import config
+
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    with config.optimization_level("O0"):
+        _plan_reading_its_block_gathered()
+
+
+def _plan_reading_its_block_gathered() -> None:
+    """`test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_runs`'s plans."""
     trainer, batch = looped_decoder(ROOMY)
     roomy, chosen = reducing(trainer, batch)
     probes, winner = roomy.probes()
@@ -287,13 +298,14 @@ def _tight_looped_start():
     trainer, batch = looped_decoder(room, heavy=True)
     plan = planned(trainer, batch)
     jump = plan["jump"].get("missed", plan["jump"])
-    start, placed = read(plan)[:2]
+    # The start missed at XLA's effort and at its default effort (`at_default_effort`), then the jump.
+    start, effortless, placed = read(plan)[:3]
     frees = jump["freed"] + (jump["copy"] if placed[1] else 0)
-    assert start == (False, False) and jump["jumped"]
+    assert start == effortless == (False, False) and jump["jumped"]
     assert jump["rung"].get("loop_gathered", False) == placed[1]
     assert placed[0] == ("missed_by" not in jump), jump
     if not placed[0]:
-        assert jump["missed_by"] == -plan["probes"][1]["headroom"]
+        assert jump["missed_by"] == -plan["probes"][2]["headroom"]
     fields = jump["rung"].keys() | {"split", "gathered", "loop_gathered"}
     assert any(probe["fits"] and all(probe.get(k) == plan.get(k) for k in fields)
                for probe in plan["probes"])
@@ -333,7 +345,9 @@ def test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_pla
     sharded, gathered = roomy["probes"]
     room = ROOMY - gathered["headroom"] + (sharded["headroom"] - gathered["headroom"]) // 2
     plan = planned(*looped_decoder(room))
-    assert read(plan) == [(False, False), (True, True)] and plan.get("loop_gathered") is True, plan
+    # Its start, missing at XLA's effort, is asked at the default effort before its jump (at_default_effort).
+    assert read(plan) == [(False, False), (False, False), (True, True)] and plan.get("loop_gathered") is True
+    assert plan["probes"][0].get("pipelined") and not plan["probes"][1].get("pipelined"), plan["probes"]
     assert plan["jump"]["jumped"] and plan["jump"]["rung"].get("loop_gathered") is True, plan["jump"]
 
 
