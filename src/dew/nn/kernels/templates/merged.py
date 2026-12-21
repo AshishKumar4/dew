@@ -17,7 +17,6 @@ law's work on the row's states (its factors, total and maximum, which no channel
 block's outputs, the row's statistics stored by the first block alone. A call with an initial state merges it
 beside the slices on the law's path (`merged_padded`)."""
 import collections
-import contextlib
 import dataclasses
 import functools
 import math
@@ -44,14 +43,7 @@ from dew.nn.decode_geometry import ungrouped_rows
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, launches, selection, targets, tuning
-from dew.nn.kernels.templates import (
-    attention_algebra as algebra,
-    emission,
-    emitted,
-    merged_mosaic,
-    refusals,
-    report,
-)
+from dew.nn.kernels.templates import attention_algebra as algebra, emission, emitted, merged_mosaic, refusals
 from dew.nn.kernels.templates.attention import Initial, Kind, kept_dtype, kinds_of, output_hooked_rows
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
@@ -479,8 +471,8 @@ def _selected_candidate(launch: MergeLaunch, target: targets.GpuTarget, *, merge
     with generation.as_target(target):
         op = _mosaic_op(launch, target)
         ba = op.bind(launch.padded, launch.stacked, (*launch.initial, *launch.sides))
-        selected = op.selected_config(ba)
-    if selected is None:
+        selected = op.taken(ba, certify=False)
+    if not isinstance(selected, MergeConfig):
         return None
     family = targets.family(target.generation)
     calibrated = cost.calibration_active(target, "rows")
@@ -626,21 +618,6 @@ class MergedPadded(tuning.KernelOp):
 
     def _get_heuristics_config(self, ba) -> MergeConfig:
         return self._planned(ba, generation.gpu_target())[1]
-
-    def selected_config(self, ba) -> MergeConfig | None:
-        """Select the Mosaic channel block matching `taken` without compiling: explicit pin or admitted
-        tuning pick, else the first `remaining` block not refused in-process or in persisted verdicts."""
-        if (selected := self.chosen(ba)) is not None:
-            return selected if isinstance(selected, MergeConfig) else None
-        passed: list = []
-        while True:
-            with report.read_past(self, ba, passed) if passed else contextlib.nullcontext():
-                candidate = self.remaining(ba)
-            if candidate is None:
-                return None
-            if not (refused := report.refused_before(self, ba, candidate)):
-                return candidate
-            passed.append((candidate, refused))
 
     def remaining(self, ba) -> MergeConfig | None:
         target = generation.gpu_target()

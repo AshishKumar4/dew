@@ -414,9 +414,14 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     doc_bins = [b for b in assembled.binaries(compiled_docs, named=("packed_bits",))
                 if "packed_bits" in b.kernel]
     assert doc_bins and all(b.spills == 0 for b in doc_bins), doc_bins
-    # Verify the documented kernel actually emits the CTA document-overlap conditional guard (absent without
-    # documents) and matches zero-spill Blackwell compilation for both documented and undocumented calls.
-    from dew.nn.kernels import generation
+    # Row 19125: verify the documented CTA document-overlap guard emits a real `cond` in the kernel body and
+    # compare matched Blackwell `sm103` binaries (registers, spills, frames) against the unguarded documented
+    # 32-gather baseline on the exact same documented inputs `(chosen, groups, own, (docs, docs))`.
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton
+
+    from dew.nn.kernels import generation, launches, packed_bits as packed_bits_mod
+    from dew.nn.kernels.templates import outputs as kernel_outputs
 
     with generation.assumed("sm103"):
         traced_docs = jax.jit(packed).trace(*args).jaxpr.jaxpr
@@ -424,14 +429,53 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     assert pallas_doc and any(
         eq.primitive.name == "cond" for eq in programs.equations(pallas_doc[0].params["jaxpr"])
     ), pallas_doc
-    lowered_nodoc = lowered_for(
-        jax.jit(lambda c, g, o: selected_bits(c, g, o, None).words), args[:3], "sm103")
-    nodoc_bins = [b for b in assembled.binaries(compiling.xla_compiled(lowered_nodoc, None),
-                                                named=("packed_bits",))
-                  if "packed_bits" in b.kernel]
-    assert nodoc_bins and all(b.spills == 0 for b in nodoc_bins), nodoc_bins
-    assert max(b.registers for b in doc_bins) <= max(b.registers for b in nodoc_bins) + 32, (
-        doc_bins, nodoc_bins)
+
+    def _unguarded_doc_packed(chosen, groups, own, docs):
+        rows_b, queries_b, entries_b = chosen.shape
+        words_b = groups.shape[-1] // 32
+        ops_b = (chosen.astype(jnp.int8), groups.astype(jnp.int32), own.astype(jnp.int32),
+                 docs.astype(jnp.int32), docs.astype(jnp.int32))
+        q_tile, w_tile = packed_bits_mod.QUERIES, packed_bits_mod.WORDS
+
+        def _base_kernel(c_ref, e_ref, own_ref, qid_ref, kid_ref, out_ref):
+            row, block, tile = pl.program_id(0), pl.program_id(1), pl.program_id(2)
+            q_i = tile * q_tile + jnp.arange(q_tile)
+            w_i = block * w_tile + jnp.arange(w_tile)
+            held_b, within_b = q_i < queries_b, w_i < words_b
+            run_b = tuple(triton.load(own_ref.at[row, q_i, end], mask=held_b, other=0)[:, None]
+                          for end in (0, 1))
+            own_id = triton.load(qid_ref.at[row, q_i], mask=held_b, other=0)[:, None]
+            acc = jnp.zeros((q_tile, w_tile), jnp.int32)
+            for bit in range(32):
+                key = w_i * 32 + bit
+                at = triton.load(e_ref.at[row, key], mask=within_b, other=-1)
+                named = (at >= 0) & (at < entries_b)
+                key_id = triton.load(kid_ref.at[row, key], mask=within_b, other=0)[None, :]
+                same_doc = (key_id == own_id) & (key_id != 0)
+                seen = triton.load(c_ref.at[row, q_i[:, None], jnp.clip(at, 0, entries_b - 1)[None, :]],
+                                   mask=held_b[:, None] & named[None, :] & same_doc, other=0) != 0
+                seen = (seen | ((key[None, :] >= run_b[0]) & (key[None, :] < run_b[1]))) & same_doc
+                acc = acc | jnp.where(seen, jnp.left_shift(jnp.int32(1), bit), 0)
+            triton.store(out_ref.at[row, w_i[:, None], q_i[None, :]], acc.T,
+                         mask=within_b[:, None] & held_b[None, :])
+
+        return launches.pallas_call(
+            _base_kernel, name="packed_bits_base",
+            grid=(rows_b, pl.cdiv(words_b, w_tile), pl.cdiv(queries_b, q_tile)),
+            out_shape=kernel_outputs.output(
+                jnp.int32, kernel_outputs.axis(ops_b[0], 0), words_b, kernel_outputs.axis(ops_b[0], 1)),
+            compiler_params=triton.CompilerParams(num_warps=4, num_stages=1),
+        )(*ops_b)
+
+    lowered_base_doc = lowered_for(jax.jit(_unguarded_doc_packed), args, "sm103")
+    base_doc_bins = [b for b in assembled.binaries(compiling.xla_compiled(lowered_base_doc, None),
+                                                   named=("packed_bits_base",))
+                     if "packed_bits_base" in b.kernel]
+    assert base_doc_bins and all(b.spills == 0 for b in base_doc_bins), base_doc_bins
+    assert all(b.frame == 0 for b in doc_bins) and all(b.frame == 0 for b in base_doc_bins), (
+        doc_bins, base_doc_bins)
+    assert max(b.registers for b in doc_bins) <= max(b.registers for b in base_doc_bins) + 16, (
+        doc_bins, base_doc_bins)
     # Its binary read where a program runs the launch in a branch alone (a nested jit's, its zero-cost other
     # branch the one a weighed inventory takes): XLA compiles every branch.
     words = jax.eval_shape(packed, *args)

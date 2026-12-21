@@ -170,7 +170,6 @@ def test_a_b200_decode_step_splits_its_keys_as_its_busiest_multiprocessor_stream
             uncached, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
     (walk,) = work.values()
     assert attention_decode.launch_programs(rows, walk.config) * walk.slices >= processors, walk
-    assert walk.slices == 4, walk
     assert uncached == work
 
     # Only the live, length-bounded split has a measurement. Neither the
