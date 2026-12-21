@@ -719,15 +719,17 @@ def test_a_step_taking_its_gradients_at_its_copies_updates_as_their_widening_did
 
 def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alone():
     """A bf16 decoder's gathered loop over fp32 masters, its step compiled for eight compile-only sm103 GPUs
-    under FSDP, where the step holds the masters' bf16 compute copies (`COPIES`, as on every GPU): each
-    matrix the looped region gathers moves its copy's bf16 shards alone (`gathered_over`'s `copy`), never
-    its fp32 master beside them, which no forward of the region reads and XLA kept as a collective all the
-    same (row 19288: a 12-layer block's attention and feed-forward masters gathered whole in fp32 beside
-    their copies). The token table apart, whose lookup reads its fp32 rows as stored."""
+    under FSDP, each pass recomputed in its backward (`Loop.remat`), where the step holds the masters' bf16
+    compute copies (`COPIES`, as on every GPU): each matrix the looped region gathers moves its copy's bf16
+    shards alone (`gathered_over`'s `copy`), never its fp32 master beside them, which no forward of the
+    region reads and XLA kept as a collective all the same (row 19288: a 12-layer block's attention and
+    feed-forward masters gathered whole in fp32 beside their copies). The token table apart, whose lookup
+    reads its fp32 rows as stored."""
     from sharded import between_devices
     from token_support import token_rows
 
     from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.objectives.lm import LMObjective
@@ -739,7 +741,8 @@ def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alo
     vocabulary = 256
     model = CausalTransformer(vocab_size=vocabulary, emb_features=128, num_layers=4, num_heads=2, head_dim=64,
                               mlp_features=512, max_seq_len=64, dtype="bfloat16",
-                              loop=Loop(2, layers=(1, 3), gathered=True))
+                              remat=REMAT_POLICIES["minimal_with_context"],
+                              loop=Loop(2, layers=(1, 3), remat=True, gathered=True))
     trainer = Trainer(LMObjective(model, 64), OptimConfig(optimizer=AdamW(), lr=1e-3).build(4), key=0,
                       mesh=MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8, 2**36)),
                       advanced=TrainerAdvanced(layout=Layout(min_shard=1)), split=1)
