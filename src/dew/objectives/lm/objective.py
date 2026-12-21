@@ -163,7 +163,19 @@ from dew.objectives.lm.chunked import (
 )
 from dew.objectives.lm.head import HeadedObjective
 from dew.objectives.lm.stacking import stacked_scores
-from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, exits_weighed, weighed
+from dew.objectives.passes import (
+    PassReports,
+    PassWeighting,
+    PassWeights,
+    exiting,
+    exits_weighed,
+    map_val_passes,
+    primary_val_depth,
+    reported_exit_passes,
+    validate_val_passes,
+    weighed,
+    with_primary_pass,
+)
 from dew.objectives.refinement import (
     RefinementLoss,
     mass_weighted,
@@ -952,39 +964,29 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         return 0.0 if self.refinement is None else self.refinement.work(model, lengths)
 
     def _head_forward_flops(self, model: CountedLogits, lengths: np.ndarray) -> float:
-        """Forward work of the vocabulary head over `lengths` across all scored passes."""
         return self._head_passes(model) * model.logits_flops(lengths)
 
     def _head_training_flops(self, model: CountedLogits, lengths: np.ndarray) -> float:
-        """Training work of the vocabulary head over `lengths` across all scored passes."""
         per_pass = (model.logits_training_flops(lengths)
                     if isinstance(model, CountedLogitsTraining) else 3.0 * model.logits_flops(lengths))
         return self._head_passes(model) * per_pass
 
     def _head_uses_full_logits(self, model) -> bool:
-        """Whether selected-column scoring statically falls back to full `model_logits` for `model` and
-        `self.variables` (frozen FP8, packed ternary, `head_transform`, `continuum`, adapted head, or
-        full-only models lacking `CountedSelectedLogits`)."""
         return not isinstance(model, CountedSelectedLogits) or not model.admits_output_table(self.variables)
 
     def _selected_head_flops(self, model: CountedLogits, lengths: np.ndarray, columns: np.ndarray, *,
                              training: bool) -> float:
-        """Forward or training work of selected-column vocabulary projections (support replay, score
-        centering, OPRD; row 17758), falling back to full-head FLOPs when `model` or `self.variables`
-        cannot serve an `OutputTable`."""
-        if self._head_uses_full_logits(model):
-            return (self._head_training_flops(model, lengths) if training
-                    else self._head_forward_flops(model, lengths))
-        if training and isinstance(model, CountedSelectedLogitsTraining):
-            return model.selected_logits_training_flops(lengths, columns)
-        if isinstance(model, CountedSelectedLogits):
-            return (3.0 if training else 1.0) * model.selected_logits_flops(lengths, columns)
+        """Selected-column head FLOPs (row 17758), falling back to full head when `OutputTable` is unused."""
+        if not self._head_uses_full_logits(model):
+            if training and isinstance(model, CountedSelectedLogitsTraining):
+                return model.selected_logits_training_flops(lengths, columns)
+            if isinstance(model, CountedSelectedLogits):
+                return (3.0 if training else 1.0) * model.selected_logits_flops(lengths, columns)
         return (self._head_training_flops(model, lengths) if training
                 else self._head_forward_flops(model, lengths))
 
     @staticmethod
     def _trunk_training_flops(model: CountedLogits, lengths: np.ndarray) -> float:
-        """Training work of `model`'s trunk over `lengths`, honoring adapted `CountedLogitsTraining`."""
         return (model.training_flops(lengths)
                 if isinstance(model, CountedLogitsTraining) else 3.0 * counted_flops(model, lengths))
 
@@ -1894,31 +1896,8 @@ class LMObjective(TokenScorer):
         self.indexer = indexer
         self.val_passes = tuple(val_passes)
         self.val_primary_pass = val_primary_pass
-        if self.val_passes or self.val_primary_pass is not None:
-            from dew.nn.backbones.looping import model_count_refusal
-
-            model_obj: object = self.model
-            loop = model_obj.loop if isinstance(model_obj, Looped) else None
-            if loop is None:
-                raise ValueError("val_passes and val_primary_pass require a looped model")
-            if (refused := model_count_refusal(model_obj)) is not None:
-                raise ValueError(refused)
-            if adaptation is not None and adaptation.layers:
-                raise ValueError("val_passes and val_primary_pass cannot be combined with "
-                                 "ChunkAdaptation(layers=...)")
-            if self.val_passes and (
-                len(set(self.val_passes)) != len(self.val_passes)
-                or any(isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= loop.steps
-                       for k in self.val_passes)
-            ):
-                raise ValueError(
-                    f"val_passes must be unique ints in [1, {loop.steps}], got {self.val_passes}")
-            if self.val_primary_pass is not None and (
-                isinstance(self.val_primary_pass, bool) or not isinstance(self.val_primary_pass, int)
-                or not 1 <= self.val_primary_pass <= loop.steps
-            ):
-                raise ValueError(
-                    f"val_primary_pass must be an int in [1, {loop.steps}], got {self.val_primary_pass}")
+        validate_val_passes(self.model, self.val_passes, self.val_primary_pass,
+                            has_layer_adaptation=bool(adaptation is not None and adaptation.layers))
         self.phase = _phase_filter(self.model, indexer, {
             "balance": balance, "mtp_weight": mtp_weight, "loss_role": loss_role,
             "z_loss": z_loss or None, "exit_entropy": exit_entropy, "pass_weights": pass_weights,
@@ -2360,27 +2339,13 @@ class LMObjective(TokenScorer):
         prepared = {TEXT_KEY: self._text(batch), ROLES_KEY: self._batch_roles(batch)}
         return super().evaluate(params, prepared, step)
 
-    def _primary_val_depth(self) -> int | None:
-        return self.val_primary_pass if self.val_primary_pass is not None else (
-            self.val_passes[-1] if self.val_passes else None)
-
-    def _with_primary_pass(self, batch: Batch) -> Batch:
-        primary = self._primary_val_depth()
-        return {**batch, LOOP_PASSES: jnp.asarray(primary, jnp.int32)} if (
-            primary is not None and LOOP_PASSES not in batch) else batch
-
-    def _map_val_passes(self, score_depth):
-        depths, primary = self.val_passes, self._primary_val_depth()
-        scored = depths if primary is None or primary in depths else (*depths, primary)
-        stacked = jax.lax.map(score_depth, jnp.asarray(scored, jnp.int32))
-        by_depth = {d: jax.tree.map(lambda leaf, i=i: leaf[i], stacked) for i, d in enumerate(scored)}
-        return by_depth[depths[-1] if primary is None else primary], by_depth, depths
-
     def validation_loss(self, variables: Variables, batch: Batch, step: Step):
-        return super().validation_loss(variables, self._with_primary_pass(batch), step)
+        return super().validation_loss(
+            variables, with_primary_pass(batch, self.val_passes, self.val_primary_pass), step)
 
     def _validation_pass_losses(self, params, batch, step: Step):
-        main, by_depth, depths = self._map_val_passes(
+        main, by_depth, depths = map_val_passes(
+            self.val_passes, self.val_primary_pass,
             lambda depth: self._scored_loss(params, {**batch, LOOP_PASSES: depth}, step,
                                             train=False, predict=False)[0])
         return main, PassReports(tuple((by_depth[d], None) for d in depths), depths=depths)
@@ -2401,50 +2366,29 @@ class LMObjective(TokenScorer):
                 assert sc.correct is not None
                 return TokenScores(sc.losses, sc.weights, sc.correct)
 
-            main, by_depth, depths = self._map_val_passes(score_depth)
+            main, by_depth, depths = map_val_passes(self.val_passes, self.val_primary_pass, score_depth)
             return main, PassReports(tuple((None, by_depth[d]) for d in depths), depths=depths)
-        primary = self._primary_val_depth()
+        primary = primary_val_depth(self.val_passes, self.val_primary_pass)
         depth_arg = batch[LOOP_PASSES] if LOOP_PASSES in batch else (
             None if primary is None else jnp.asarray(primary, jnp.int32))
         weighed = self.pass_weights is not None and self._reads_exits(self.model)
         scores = self.token_scores(params, batch[TEXT_KEY], roles=batch[ROLES_KEY], predict=True,
                                    exits=weighed, loop_passes=depth_arg)
-        return self._reported(scores, batch, losses=False)
-
-    def _reported(self, scores, batch, *, losses: bool) -> TokenScores | tuple[TokenScores, PassReports]:
-        """`scores`' last pass's token scores, and where the loss weighs the passes and `scores` read them
-        each pass's beside them (`PassReports`): its cross entropy over the counted targets where `losses`
-        asks for it (as `ce` is the last pass's), and its tokens' scores."""
-        assert scores.correct is not None
-        scored = TokenScores(scores.losses, scores.weights, scores.correct)
-        if self.pass_weights is None or scores.exits is None:
-            return scored
-        terms, _, right, ran = scores.exits
-        assert right is not None, "a scoring predicts every pass"
-        # A pass a count given per call left unrun weighs none of its report (`ExitPasses.ran`).
-        ran = (*ran, True) if ran else (True,) * len(terms)
-        reported = []
-        for term, correct, each in zip(terms, right, ran, strict=True):
-            weights = scores.weights if isinstance(each, bool) else scores.weights * each.astype(
-                scores.weights.dtype)
-            mass = jax.lax.stop_gradient(self.row_mean(weights, batch).total) if losses else None
-            loss = None if mass is None else Ratio(self.row_mean(term, batch, weights=weights).total, mass)
-            reported.append((loss, TokenScores(term, weights, correct)))
-        return scored, PassReports(tuple(reported))
+        return reported_exit_passes(scores, batch, pass_weights=self.pass_weights,
+                                    row_mean=self.row_mean, token_scores_cls=TokenScores, losses=False)
 
     def _validation_scores(self, params, batch, step: Step) -> tuple[
             Ratio | RoutedStatistics, TokenScores | tuple[TokenScores, PassReports]]:
-        """The validation loss and the batch's scores, from one scoring of it:
-        the loss's, or in the warm-up, whose loss is the indexer's KL alone
-        (`_warmup_loss`), the tokens' with the KL the trunk sows. Where `val_passes` names explicit depths
-        (e.g. `(1, 2, 4, 8)`), scores each depth once via a single compiled `lax.map` over `LOOP_PASSES` and
-        labels each pass explicitly in `PassReports.depths`."""
+        """The validation loss and the batch's scores, from one scoring of it (`val_passes` scores each
+        explicit depth once via `lax.map` and labels `PassReports.depths`)."""
         if self._warmup:
             prepared = self._text(batch)
             scores = self.token_scores(params, prepared, roles=self._batch_roles(batch), indexer=True,
                                        predict=True)
             statistics, _ = self._warmup_statistics(scores.indexer, prepared, batch)
-            return statistics, self._reported(scores, batch, losses=True)
+            return statistics, reported_exit_passes(
+                scores, batch, pass_weights=self.pass_weights, row_mean=self.row_mean,
+                token_scores_cls=TokenScores, losses=True)
         if self.val_passes:
             def score_depth(depth: jax.Array):
                 stats, _, sc, _ = self._scored_loss(params, {**batch, LOOP_PASSES: depth}, step,
@@ -2452,11 +2396,15 @@ class LMObjective(TokenScorer):
                 assert sc.correct is not None
                 return stats, TokenScores(sc.losses, sc.weights, sc.correct)
 
-            (main_stats, main_scores), by_depth, depths = self._map_val_passes(score_depth)
+            (main_stats, main_scores), by_depth, depths = map_val_passes(
+                self.val_passes, self.val_primary_pass, score_depth)
             return main_stats, (main_scores, PassReports(tuple(by_depth[d] for d in depths), depths=depths))
-        statistics, _, scores, _ = self._scored_loss(params, self._with_primary_pass(batch), step,
-                                                     train=False, predict=True)
-        return statistics, self._reported(scores, batch, losses=True)
+        statistics, _, scores, _ = self._scored_loss(
+            params, with_primary_pass(batch, self.val_passes, self.val_primary_pass), step,
+            train=False, predict=True)
+        return statistics, reported_exit_passes(
+            scores, batch, pass_weights=self.pass_weights, row_mean=self.row_mean,
+            token_scores_cls=TokenScores, losses=True)
 
 
 class Perplexity:

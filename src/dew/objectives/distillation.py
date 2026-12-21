@@ -799,7 +799,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
 
     def _validation_pass_losses(self, params, batch: Batch, step: Step):
         from dew.batch import LOOP_PASSES
-        from dew.objectives.passes import PassReports
+        from dew.objectives.passes import PassReports, map_val_passes
 
         student_lm = self._student_lm()
         assert student_lm is not None
@@ -808,15 +808,19 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             loss_result = self.loss(params, {**batch, LOOP_PASSES: depth}, replace(step, training=False))
             return loss_result[0] if isinstance(loss_result, tuple) else loss_result
 
-        main, by_depth, depths = student_lm._map_val_passes(score_depth)
+        main, by_depth, depths = map_val_passes(
+            student_lm.val_passes, student_lm.val_primary_pass, score_depth)
         return main, PassReports(tuple((by_depth[d], None) for d in depths), depths=depths)
 
     def validation_loss(self, variables: Variables, batch: Batch, step: Step):
         if self.student_validation:
             return self.student.validation_loss(self.student_variables(variables), batch,
                                                 self._student_step(step))
+        from dew.objectives.passes import with_primary_pass
+
         student_lm = self._student_lm()
-        dated = batch if student_lm is None else student_lm._with_primary_pass(batch)
+        dated = (batch if student_lm is None
+                 else with_primary_pass(batch, student_lm.val_passes, student_lm.val_primary_pass))
         return super().validation_loss(variables, dated, step)
 
     def _validation_report(self, variables: Variables, batch: Batch, step: Step, *, loss: bool,
