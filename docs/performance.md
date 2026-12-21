@@ -2008,26 +2008,30 @@ combined to 128 MiB, MaxText's GPU value, lose on the 8B:
 
 Three runs of the 9B's FSDP 2 arm at 99397ff40 spread 0.8%.
 
-On 2026-12-21 the options moved from naming the scheduler to XLA's own
-effort O1 (`memory.EFFORT`). Toolbox's pipelined-collective flags above
-were ignored because XLA gates those passes on the compile's effort
-(`IsPassEnabledAtOptimizationEffort`). At O1 the compile turns on the
-latency-hiding scheduler, the collective pipeliner for all-gathers and
+On 2026-12-21, XLA's effort O1 was measured in place of naming the
+scheduler alone, and it was not adopted. Toolbox's pipelined-collective
+flags above are ignored because XLA gates those passes on the compile's
+effort (`IsPassEnabledAtOptimizationEffort`). At O1 the compile turns on
+the latency-hiding scheduler, the collective pipeliner for all-gathers and
 all-reduces (it pipelines reduce-scatters at any effort), host-offload
 pipelining, and double-buffered unrolling of loops that hold a collective.
-The measurements below are compile-only on eight sm103 (B300) devices. A
-dense looped decoder with 12 layers, width 512, and an 8-layer block run 4
+These measurements are compile-only on eight sm103 (B300) devices. A dense
+looped decoder with 12 layers, width 512, and an 8-layer block run 4
 passes over FSDP 8 at 8 x 256 tokens left 20 of its 30 reduce-scatter
-launches synchronous under the old options and 8 of 26 at O1. A
-synchronous launch is an async pair that XLA turned back into a
-synchronous one because nothing was scheduled between its start and done.
-Its temporaries grew 1.8%, from 291.8 to 297.0 MB. A 6-layer decoder,
-whose loops run only twice and are therefore unrolled whole, went from 20
-of 30 to 10 of 27, with temporaries 13% larger (84.3 to 95.0 MB). Its
-all-gathers stayed synchronous under both option sets. The schedule check
-that double buffering failed in a two-process pool (above) has not been
-measured again since then. A run that states its own effort
-(`jax_optimization_level`) keeps that effort.
+launches synchronous under the options and 8 of 26 at O1. A synchronous
+launch is an async pair that XLA turned back into a synchronous one
+because nothing was scheduled between its start and done. The plan read
+that block gathered, and its temporaries grew 1.8%, from 291.8 to 297.0
+MB. A 6-layer decoder whose loops run only twice, and so unroll whole,
+went from 20 of 30 to 10 of 27, with temporaries 13% larger (84.3 to 95.0
+MB). Its all-gathers stayed synchronous under both option sets. On two
+compile-only H100s, a looped block read sharded peaked 4.6% higher at O1
+(5.42 to 5.68 GB for a 2-layer block, 6.13 to 6.38 GB for a 4-layer one).
+The same block read gathered was unchanged. That cost is past the headroom
+of a run planned within 4% of its devices, and a step that misses under
+the options falls back to XLA's defaults (`Rung.xla_defaults`), without
+the scheduler. O1 waits for the planner to try a place at it before it
+tries the options without it.
 
 ### fsdp splits a parameter's leading dimension, 2026-10-12
 

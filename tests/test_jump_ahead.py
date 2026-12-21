@@ -3,7 +3,6 @@ compile-only H100, whose compile states the live intervals of its buffers
 (`dew.training.live_buffers.live_intervals`; a CPU's states none)."""
 
 import dataclasses
-import functools
 import json
 
 import jax
@@ -145,15 +144,13 @@ the kernel gradients' fp32 products formed in their launch, 'minimal' stepped be
 
 
 def looped_decoder(limit: int, policy=None, *, heavy: bool = False, gathered: bool = False,
-                   split: int | str = 1, block: tuple[int, int] = (1, 3)) -> tuple[Trainer, dict]:
-    """A twice-looped block of layers `block` on two compile-only H100s, one layer after it. In the heavy
-    variant weights dominate."""
+                   split: int | str = 1) -> tuple[Trainer, dict]:
+    """A twice-looped block on two compile-only H100s. In the heavy variant weights dominate."""
     from dew.nn.backbones.decoder_stack import Loop
 
     shape = ({"vocab_size": 256, "emb_features": 1024, "num_heads": 8, "mlp_features": 8192} if heavy
              else {"vocab_size": VOCAB, "emb_features": 128, "num_heads": 2, "mlp_features": 512})
-    model = Sourced(num_layers=block[1] + 1, max_seq_len=SEQ, loop=Loop(2, layers=block, gathered=gathered),
-                    **shape)
+    model = Sourced(num_layers=4, max_seq_len=SEQ, loop=Loop(2, layers=(1, 3), gathered=gathered), **shape)
     model = model if policy is None else model.with_remat(policy)
     # Its head named whole, as its rooms were sized: a cold search starts a head the template takes at its
     # tile (`memory.tiled_start`), which holds less than these loops' tight starts are measured against.
@@ -227,23 +224,22 @@ def test_a_resume_whose_rung_records_no_gathered_read_asks_its_block_gathered(tm
 
 
 def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_runs(tmp_path, monkeypatch):
-    """Place the last fitting probe of the selected rung, even when both layouts fitted. Its block of four
-    layers gathered whole outweighs the layer ahead of the one a sharded pass reads, which the step's
-    pipelined gathers hold, so a room lies between the two layouts' peaks."""
+    """Place the last fitting probe of the selected rung, even when both layouts fitted."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
-    looped = functools.partial(looped_decoder, block=(1, 5))
-    trainer, batch = looped(ROOMY)
+    trainer, batch = looped_decoder(ROOMY)
     roomy, chosen = reducing(trainer, batch)
     probes, winner = roomy.probes()
     sharded, gathered = probes
     assert winner == 1 and gathered.get("loop_gathered") and not sharded.get("loop_gathered")
-    # A room between the two layouts' peaks: the sharded one fits, the gathered copy does not.
-    room = ROOMY - gathered["headroom"] + (sharded["headroom"] - gathered["headroom"]) // 2
-    snug, kept = reducing(*looped(room))
+    shapes = jax.eval_shape(trainer.objective.model.init, jax.random.key(0), np.ones((1, SEQ), np.int32))
+    block = sum(leaf.size * leaf.dtype.itemsize for name in ("layers_1", "layers_2")
+                for leaf in jax.tree.leaves(shapes["params"][name]))
+    room = ROOMY - sharded["headroom"] + block // 8
+    snug, kept = reducing(*looped_decoder(room))
     roomy.keep()
-    warm, stated = reducing(*looped(ROOMY))
+    warm, stated = reducing(*looped_decoder(ROOMY))
     assert read(record(warm.compiled.plan, "plan")) == [(True, True)]
-    resume, text = looped(ROOMY)
+    resume, text = looped_decoder(ROOMY)
     resume._compiler.resume_rung(roomy.planned.rung)
     continued, resumed = reducing(resume, text)
     assert continued.probes()[0][0].get("loop_gathered")
@@ -252,7 +248,7 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
     assert read(small) == [(True, False)] and "loop_gathered" not in small
     replay = dataclasses.replace(snug.compiled, plan={**small, "probes": [*small["probes"], *probes]})
     assert snug._replace(compiled=replay).probes()[1] == 1
-    _, explicit = reducing(*looped(ROOMY, gathered=True))
+    _, explicit = reducing(*looped_decoder(ROOMY, gathered=True))
     assert chosen == stated == resumed == explicit < kept, (chosen, stated, resumed, explicit, kept)
 
 
