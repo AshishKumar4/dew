@@ -80,8 +80,10 @@ def moved_reads(variables, seed: int):
 
 def moved_draw(model):
     """A check-1 draw of a looped `model`'s arms: seed `seed`'s variables, its reads drawn away from their
-    starts (`moved_reads`), and its token ids."""
-    return lambda seed: (moved_reads(model.init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed))
+    starts (`moved_reads`), and its token ids; every draw's variables of one compiled init, where an eager one
+    dispatches each primitive of a loop's init apart at every draw (row 19296)."""
+    init = jax.jit(model.init)
+    return lambda seed: (moved_reads(init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed))
 
 
 def reached(model, variables, params, tokens, name: str) -> bool:
@@ -357,11 +359,12 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
     from dew.nn.kernels.generation import chosen
 
     looped = _streamed_memory_loop()
+    init = jax.jit(looped.init)
 
     def draw(seed):
         tokens = ids(length=6, seed=seed)
         cotangent = jax.random.normal(jax.random.key(seed + 1), (*tokens.shape, VOCAB))
-        return moved_reads(looped.init(jax.random.key(seed), tokens), seed), tokens, cotangent
+        return moved_reads(init(jax.random.key(seed), tokens), seed), tokens, cotangent
 
     held = jax.jit(_stepped(looped))
 
@@ -2268,7 +2271,10 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
     m_f64 = CausalTransformer(**base_kw, dtype=jnp.float64, remat=None)
 
     tok = ids(length=16, seed=3)
-    variables = moved_reads(m_ref.init(jax.random.key(3), tok, train=True), 3)
+    # Each draw's variables made by one compiled init: an eager one dispatches every primitive of the loop's
+    # init apart, eight seconds a draw of the gate's forty (row 19296).
+    init = jax.jit(functools.partial(m_ref.init, train=True))
+    variables = moved_reads(init(jax.random.key(3), tok), 3)
 
     def _seen_paths(model):
         paths: list[tuple[str, ...]] = []
@@ -2309,7 +2315,7 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
     def draw(seed):
         t = ids(length=16, seed=seed + 10)
         c = jax.random.normal(jax.random.key(seed + 11), (*t.shape, VOCAB), jnp.float32) * 0.1
-        v = moved_reads(m_ref.init(jax.random.key(seed + 10), t, train=True), seed + 10)
+        v = moved_reads(init(jax.random.key(seed + 10), t), seed + 10)
         return v, t, c
 
     def _step(model, *, dt=jnp.float32):
