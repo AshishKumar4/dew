@@ -699,12 +699,25 @@ def _assert_all_over_budget_setup(ci, tmp_path) -> None:
         whole_plus_split = _planned_file(ci, 480.0, split_overlay)
         assert len(whole_plus_split) == 2
         assert all(e["weight"] == 200.0 and e.get("unresolved_deadline") == 900.0 for e in whole_plus_split)
-    # Short unproven whole-file fragment below target never blocks a recut required by recorded work.
+    # Short unproven whole-file fragment below target never blocks a recut required by recorded work,
+    # and effective-target risk (`keep_limit(300)=450`) triggers recut on 500 s unproven whole or
+    # sub-limit tagged shard deadline.
     (tmp_path / "tests/test_durations.json").write_text(json.dumps({
         f"{f}::test_{index}": [100.0, None, 0] for index in range(8)
     }))
     short_unp = _planned_file(ci, 480.0, {"rows": {f"3.12:{f}": 200.0}, "unproven_rows": [f"3.12:{f}"]})
     assert len(short_unp) == 2 and all(e["weight"] == 400.0 for e in short_unp)
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"{f}::test_{index}": [12.5, None, 0] for index in range(8)
+    }))
+    t300_unp = _planned_file(ci, 300.0, {"rows": {f"3.12:{f}": 500.0}, "unproven_rows": [f"3.12:{f}"]})
+    assert len(t300_unp) == 2
+    assert all(e["weight"] == 50.0 and e.get("unresolved_deadline") == 500.0 for e in t300_unp)
+    sub_dl = _planned_file(ci, 480.0, {
+        "rows": {f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 400.0, f"3.12:{f}#3/3": 50.0},
+        "deadline_rows": [f"3.12:{f}#2/3"],
+    })
+    assert len(sub_dl) == 3 and all(e.get("unresolved_deadline") == 400.0 for e in sub_dl)
 
 
 def _assert_nonempty_shifted_members(ci, tmp_path) -> None:
@@ -818,15 +831,24 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
             }, file=uf)
         ]
         assert unrec_unp == [("1/3", 200.0, None), ("2/3", 200.0, None), ("3/3", 200.0, None)]
-        # Verified whole-file price floors missing unrecorded shards ((900 - 80) / 2 = 410).
-        unrec_whole_fill = [
-            (e["split"], e["weight"])
-            for e in _planned_file(ci, 480.0, {
-                "files": {f"3.12:{uf}": 900.0},
-                "rows": {f"3.12:{uf}#1/3": 80.0},
-            }, file=uf)
-        ]
+        # Verified whole-file price floors missing unrecorded shards ((900 - 80) / 2 = 410); short unproven
+        # whole-file fragment with no standing durations falls back to the unmeasured target weight (480).
+        unrec_whole_fill = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
+            "files": {f"3.12:{uf}": 900.0}, "rows": {f"3.12:{uf}#1/3": 80.0},
+        }, file=uf)]
         assert unrec_whole_fill == [("1/3", 80.0), ("2/3", 410.0), ("3/3", 410.0)]
+        unrec_short_unp = _planned_file(
+            ci, 480.0, {"rows": {f"3.12:{uf}": 120.0}, "unproven_rows": [f"3.12:{uf}"]}, file=uf,
+        )
+        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_short_unp] == [
+            ("", 480.0, None),
+        ]
+        unrec_whole_dl = _planned_file(
+            ci, 480.0, {"rows": {f"3.12:{uf}": 900.0}, "deadline_rows": [f"3.12:{uf}"]}, file=uf,
+        )
+        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_whole_dl] == [
+            ("", 480.0, 900.0),
+        ]
     finally:
         (tmp_path / uf).unlink(missing_ok=True)
     # With 3 indivisible units matching the 3-way cut, recutting cannot improve on 3 and #2/3 keeps 900 s.
@@ -839,76 +861,36 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
         **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
     }))
     try:
-        unsplit = [
-            (e["split"], e["weight"])
-            for e in ci.plan(
-                480.0,
-                {
-                    "rows": {
-                        "3.12:tests/test_three_units.py#1/3": 50.0,
-                        "3.12:tests/test_three_units.py#2/3": 900.0,
-                        "3.12:tests/test_three_units.py#3/3": 50.0,
-                    },
-                    "row_members": {
-                        "3.12:tests/test_three_units.py#2/3": ["tests/test_three_units.py::test_1"],
-                    },
-                },
-                selected=("3.12", ["tests/test_three_units.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_three_units.py"
-        ]
+        unsplit = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
+            "rows": {
+                "3.12:tests/test_three_units.py#1/3": 50.0,
+                "3.12:tests/test_three_units.py#2/3": 900.0,
+                "3.12:tests/test_three_units.py#3/3": 50.0,
+            },
+            "row_members": {"3.12:tests/test_three_units.py#2/3": ["tests/test_three_units.py::test_1"]},
+        }, file="tests/test_three_units.py")]
         assert len(unsplit) == 3 and unsplit[1][1] >= 900.0
         _assert_shifted_member_deadlines(ci, tmp_path)
-        # Fine-cut coarsening (`cut > 2 * needed`) checks observed shard floors first so a 900 s
-        # deadline shard in a 16-way cut is never merged into 4 groups priced at ~244 s.
         coarse_rows = {
             f"3.12:tests/test_sixteen_units.py#{idx}/16": (900.0 if idx == 1 else 5.0)
             for idx in range(1, 17)
         }
-        kept_fine = [
-            (e["split"], e["weight"])
-            for e in ci.plan(
-                480.0,
-                {
-                    "rows": coarse_rows,
-                    "row_members": {
-                        "3.12:tests/test_sixteen_units.py#1/16": ["tests/test_sixteen_units.py::test_0"],
-                    },
-                },
-                selected=("3.12", ["tests/test_sixteen_units.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_sixteen_units.py"
-        ]
+        kept_fine = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
+            "rows": coarse_rows,
+            "row_members": {"3.12:tests/test_sixteen_units.py#1/16": ["tests/test_sixteen_units.py::test_0"]},
+        }, file="tests/test_sixteen_units.py")]
         assert len(kept_fine) == 16 and kept_fine[0][1] >= 900.0
-        # Deleting test 16 leaves an empty trailing range in the 16-way cut; surviving shard #1 still keeps
-        # its 900 s observed floor instead of coarsening into 4 underpriced groups.
         written(tmp_path, {
             "test_sixteen_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(15)),
         })
-        kept_after_delete = [
-            e for e in ci.plan(
-                480.0,
-                {"rows": coarse_rows},
-                selected=("3.12", ["tests/test_sixteen_units.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_sixteen_units.py"
-        ]
+        kept_after_delete = _planned_file(ci, 480.0, {"rows": coarse_rows}, file="tests/test_sixteen_units.py")
         assert len(kept_after_delete) == 15
         assert all(e.get("unresolved_deadline") == 900.0 for e in kept_after_delete)
-        # When the 900 s observation sat on `#16/16` and deleting a test empties range 16, retain the
-        # observation as file-scope `unresolved_deadline` and block coarsening rather than dropping it.
         tail_rows = {
             f"3.12:tests/test_sixteen_units.py#{idx}/16": (900.0 if idx == 16 else 5.0)
             for idx in range(1, 17)
         }
-        kept_tail = [
-            e for e in ci.plan(
-                480.0,
-                {"rows": tail_rows},
-                selected=("3.12", ["tests/test_sixteen_units.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_sixteen_units.py"
-        ]
+        kept_tail = _planned_file(ci, 480.0, {"rows": tail_rows}, file="tests/test_sixteen_units.py")
         assert len(kept_tail) == 15 and all(e.get("unresolved_deadline") == 900.0 for e in kept_tail)
         assert all(e["weight"] < 50.0 for e in kept_tail)
         # Sixteen unproven 40 s shards over 150 s recorded work never inflate coarsening to 2x320 s.

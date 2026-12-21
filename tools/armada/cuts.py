@@ -16,7 +16,7 @@ CUT = re.compile(r"(\d+)/(\d+)")
 variant's is none (`measured_cut`)."""
 
 
-def _keep_limit(session, target: float) -> float:
+def keep_limit(session, target: float) -> float:
     """Heaviest group weight a retained cut may hold: within `KEPT` of `target`, never past the wall
     budget (`WALL_CAP * WALL_FILL`)."""
     return min(session.KEPT * target, session.WALL_CAP * session.WALL_FILL)
@@ -49,6 +49,12 @@ class ShardSample(NamedTuple):
         and within `cap`."""
         return self.is_proven_complete() and self.seconds <= cap
 
+    def risk_seconds(self, limit: float) -> float | None:
+        """One risk classification shared by group entry (`file_groups`), shard binding
+        (`_observed_prior`), unrecorded splits (`_split_unrecorded`), and whole-file overlays
+        (`weighed_groups`): returns `seconds` when tagged deadline or exceeding `limit`, else None."""
+        return self.seconds if (self.deadline or self.seconds > limit) else None
+
 
 def _observed_prior(
     tests: list[float],
@@ -61,9 +67,9 @@ def _observed_prior(
            float | None, list[tuple[frozenset[str], float]]]:
     """Map prior `samples` onto current `raw_prior` ranges without guessing shifted deadline ownership
     from numeric shard indices or dropping untimed newly collected tests (rows 19072, 19081, 19097):
-    - Every over-budget shard (`seconds > keep_limit`) whose verified `members` are all accounted for in
+    - Every shard with `risk_seconds(keep_limit)` whose verified `members` are all accounted for in
       `unit_nodes` resolves by actual surviving member IDs (`member_deadlines`).
-    - Every over-budget shard lacking verified `members` or containing an untimed member absent from
+    - Every such shard lacking verified `members` or containing an untimed member absent from
       `unit_nodes` (e.g. a newly added test that timed out before earning a standing duration) becomes
       file-scope `orphaned_deadline`.
     - Only `is_trusted_complete(keep_limit)` shards bind positionally as additive normal work."""
@@ -76,7 +82,7 @@ def _observed_prior(
     timed_nodes = frozenset().union(*unit_nodes) if unit_nodes else frozenset()
     if samples:
         for sample in samples.values():
-            if sample.seconds <= keep_limit:
+            if sample.risk_seconds(keep_limit) is None:
                 continue
             if sample.members and unit_nodes and sample.members <= timed_nodes:
                 member_deadlines.append((sample.members, sample.seconds))
@@ -193,7 +199,7 @@ def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float
                     groups.append(CutGroup(fill))
                 elif sample.is_proven_complete():
                     groups.append(CutGroup(sample.seconds))
-                elif sample.deadline or sample.seconds > keep_limit:
+                elif sample.risk_seconds(keep_limit) is not None:
                     groups.append(CutGroup(fill, sample.seconds))
                 else:
                     groups.append(CutGroup(fill))
@@ -300,14 +306,14 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
                trusted_total: float | None = None) -> list[CutGroup]:
     """The planned groups (`CutGroup`: additive weight plus optional non-additive `unresolved_deadline`
     provenance) for a file that took `seconds` as `cut` groups."""
-    keep_limit = _keep_limit(session, target)
+    limit = keep_limit(session, target)
     test_total = sum(tests)
     if test_total <= 0:
-        return _split_unrecorded(seconds, target, cut, keep_limit, samples, trusted_total=trusted_total)
+        return _split_unrecorded(seconds, target, cut, limit, samples, trusted_total=trusted_total)
     basis = test_total if measured_tests is None else measured_tests
     raw_prior = session.groups(tests, cut) if cut > 1 else []
     setup = baseline_setup(
-        session, tests, seconds, cut, limit=keep_limit,
+        session, tests, seconds, cut, limit=limit,
         measured_tests=measured_tests, samples=samples,
         raw_prior=raw_prior, fallback_setup=fallback_setup,
         allow_all_over=(fallback_setup is None and samples is not None and len(samples) == cut),
@@ -325,7 +331,7 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
     else:
         total = test_total + cut * setup
     prior_runs, est_prior, obs_prior, observed, orphaned, member_deadlines = _observed_prior(
-        tests, raw_prior, setup, keep_limit, samples if cut > 1 else None,
+        tests, raw_prior, setup, limit, samples if cut > 1 else None,
         unit_nodes=unit_nodes,
     )
     needed = math.ceil(session.KEPT * total / target)
@@ -336,9 +342,9 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
             for run in coarse_runs
         ]
         if (coarse_weights and orphaned is None and not member_deadlines
-                and (not observed or max(coarse_weights) <= keep_limit)):
+                and (not observed or max(coarse_weights) <= limit)):
             return [CutGroup(weight) for weight in coarse_weights]
-    if prior_runs and (max(obs_prior) <= keep_limit or max(est_prior) <= keep_limit):
+    if prior_runs and (max(obs_prior) <= limit or max(est_prior) <= limit):
         groups = _apply_member_deadlines(
             prior_runs, [CutGroup(weight) for weight in obs_prior], unit_nodes, member_deadlines,
         )
@@ -351,7 +357,7 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
         )
         return _with_orphan(groups, orphaned)
     return _finer_groups(
-        tests, session.groups(tests, count), setup, keep_limit, observed, orphaned,
+        tests, session.groups(tests, count), setup, limit, observed, orphaned,
         unit_nodes=unit_nodes, member_deadlines=member_deadlines,
     )
 
@@ -475,11 +481,10 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
     whole-file risk (`whole_sample` with `deadline=True` or over-limit `unproven=True`) applies even when
     a measured split prices additive work, and an untrusted whole-file run cuts on honest recorded test
     durations rather than scaling tests up to the untrusted wall time."""
-    keep_limit = _keep_limit(session, target)
+    limit = keep_limit(session, target)
     whole_risk = (
-        whole_sample.seconds
-        if whole_sample is not None
-        and (whole_sample.deadline or (whole_sample.unproven and whole_sample.seconds > keep_limit))
+        whole_sample.risk_seconds(limit)
+        if whole_sample is not None and not whole_sample.is_proven_complete()
         else None
     )
     trusted_whole = (
@@ -585,4 +590,4 @@ def stale(session, own: dict[str, float], observed: dict[str, float], seconds: f
         count = len(split(session, weights, seconds, target, cut))
         return max(sum(ran[run.start:run.stop]) + setup for run in session.groups(weights, count) if run)
 
-    return heaviest(recorded) > _keep_limit(session, target) and heaviest(ran) < heaviest(recorded)
+    return heaviest(recorded) > keep_limit(session, target) and heaviest(ran) < heaviest(recorded)

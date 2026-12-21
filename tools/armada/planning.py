@@ -822,7 +822,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         marked = {name: {test: mark for test, mark in held.items() if (name, test) not in site_found}
                   for name, held in marked.items()}
         tasks += [([(name, "")], target) for name, seconds in timed.items()
-                  if seconds is None and (name, "") not in found]
+                  if seconds is None and name not in groups and (name, "") not in found]
         tasks += [([(name, group.split)], group.weight) for name, cut in groups.items() for group in cut
                   if (name, group.split) not in found]
         tasks += light_tasks(timed, groups, found, min(target, budget))
@@ -909,13 +909,12 @@ class ResolvedCut(NamedTuple):
 
 
 class PlannedFile(NamedTuple):
-    """Single resolved planning record: whole-file projection, optional resolved cut, typed whole-file
-    observation (`ShardSample`), and heaviest untrusted/over-budget risk bound."""
+    """Single resolved planning record: whole-file projection, optional resolved cut, and typed
+    whole-file observation (`ShardSample`)."""
 
     seconds: float | None
     cut: ResolvedCut | None
     whole: Any = None
-    risk: float | None = None
 
 
 def _with_basis(
@@ -949,9 +948,11 @@ def _resolved_cut(seconds: float, shards: int, basis: float | None,
 def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
                    basis: float | None, heaviest: float | None, cold_floor: float | None,
                    samples: Mapping[int, Any] | None = None,
-                   whole_sample: Any = None) -> float:
+                   whole_sample: Any = None) -> float | None:
     """Project a `cut`-shard total onto one whole-file run, lower-bounded by `heaviest` observed shard
-    and any applicable cold floor without deriving setup or additive totals from deadline/unproven runs."""
+    and any applicable cold floor without deriving setup or additive totals from deadline/unproven runs.
+    Returns None for an untrusted whole-file observation when no standing node durations exist so the
+    planner routes it through its unmeasured-file path."""
     if cut > 1 and units:
         setup = ci.cuts.baseline_setup(
             ci.session, units, seconds, cut, measured_tests=basis, samples=samples,
@@ -964,26 +965,27 @@ def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
             return max(whole, cold_floor + (setup if basis is not None else 0.0))
         return whole
     if cut <= 1 and whole_sample is not None and not whole_sample.is_proven_complete():
-        return sum(units) if units else seconds
+        return sum(units) if units else None
     if cold_floor is not None:
         extra = ci.cuts.cut_setup(units, seconds, 1, measured_tests=basis) if basis is not None and units else 0.0
         return max(seconds, cold_floor + extra)
     return seconds
 
 
-def _risk_seconds(whole_sample: Any, samples: Mapping[int, Any] | None, budget: float) -> float | None:
-    """Heaviest deadline or over-budget bound across `whole_sample` and `samples` that must enter
-    `file_groups` without inflating additive whole-file weight."""
-    bounds: list[float] = []
-    if whole_sample is not None and (
-        whole_sample.deadline or (whole_sample.unproven and whole_sample.seconds > budget)
+def _needs_groups(item: PlannedFile, held: float) -> bool:
+    """Whether `item` enters `file_groups`: additive projection exceeds `held`, OR an untrusted whole-file
+    or shard observation carries risk under the exact same `cuts.keep_limit(session, held)` rule."""
+    if item.seconds is not None and item.seconds > held:
+        return True
+    limit = ci.cuts.keep_limit(ci.session, held)
+    if (
+        item.whole is not None
+        and not item.whole.is_proven_complete()
+        and item.whole.risk_seconds(limit) is not None
     ):
-        bounds.append(whole_sample.seconds)
-    if samples:
-        for sample in samples.values():
-            if sample.deadline or sample.seconds > budget:
-                bounds.append(sample.seconds)
-    return max(bounds) if bounds else None
+        return True
+    samples = item.cut.samples if item.cut is not None else None
+    return bool(samples and any(sample.risk_seconds(limit) is not None for sample in samples.values()))
 
 
 class PlannedGroup(NamedTuple):
@@ -1090,27 +1092,26 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                 _measured_basis(timings, python, name, obs.cut, recorded)
                 if cold_floor is not None else (None, None)
             )
-            whole = max(whole or 0.0, obs.heaviest)
+            proven_peak = max(
+                (sample.seconds for sample in obs.samples.values() if sample.is_proven_complete()),
+                default=None,
+            )
+            if proven_peak is not None:
+                whole = max(whole or 0.0, proven_peak)
             cut_rec = _resolved_cut(
                 proj_seconds, obs.cut, obs_basis, cold_floor, obs.samples,
                 shard_basis=obs_shard_basis, fallback_setup=trusted_setup,
             )
-        resolved[name] = PlannedFile(
-            whole,
-            cut_rec,
-            whole_sample,
-            _risk_seconds(whole_sample, cut_rec.samples if cut_rec is not None else None, budget),
-        )
+        resolved[name] = PlannedFile(whole, cut_rec, whole_sample)
     return resolved
 
 
 def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
                 ) -> dict[str, list[PlannedGroup]]:
-    """Cut each file of `planned` heavier than `held` seconds (or carrying a risk bound past `held`)
-    using its pre-resolved `ResolvedCut`."""
+    """Cut each file of `planned` selected by `_needs_groups` using its pre-resolved `ResolvedCut`."""
     groups: dict[str, list[PlannedGroup]] = {}
     for name, item in planned.items():
-        if item.seconds is not None and max(item.seconds, item.risk or 0.0) > held:
+        if _needs_groups(item, held):
             measured = None if item.cut is None else (item.cut.seconds, item.cut.shards)
             basis = None if item.cut is None else item.cut.basis
             samples = None if item.cut is None else item.cut.samples
@@ -1121,14 +1122,14 @@ def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
                 else None
             )
             cut = ci.cuts.weighed_groups(
-                ci.session, recorded.units.get(name, []), item.seconds, held, measured,
+                ci.session, recorded.units.get(name, []), item.seconds or 0.0, held, measured,
                 measured_tests=basis, samples=samples, unit_nodes=unit_nodes,
                 fallback_setup=fallback_setup, whole_sample=item.whole,
             )
             if len(cut) == 1:
                 weight = (
                     cut[0].weight
-                    if cut[0].unresolved_deadline is not None
+                    if cut[0].unresolved_deadline is not None or item.seconds is None
                     else max(cut[0].weight, item.seconds)
                 )
                 groups[name] = [PlannedGroup("", weight, cut[0].unresolved_deadline)]
