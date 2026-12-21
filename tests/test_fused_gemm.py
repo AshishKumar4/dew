@@ -147,7 +147,27 @@ def test_a_named_prologue_follows_a_widened_operand_without_a_tile_callback():
                                   ({"gemm_prologue": "fused", "grouped_matmul": "xla"}, False)):
             with generation.chosen(**choices), tuning.seen() as seen:
                 jax.eval_shape(algebra.rewritten(project, kernels=True), x, w)
-            assert any(isinstance(c.op, grouped_matmul.MosaicGmm) for c in seen) == expected
+            rows = [c.arguments.arguments["tokens"] for c in seen
+                    if isinstance(c.op, grouped_matmul.MosaicGmm)]
+            assert bool(rows) == expected
+            assert all(r.shape == x.shape and r.dtype == x.dtype for r in rows)
+
+
+@INTERPRETS
+def test_a_widened_read_keeps_the_matrix_low_bits_and_finishes_the_consumer_once():
+    from dew import algebra
+
+    def project(x, w, prior):
+        return x.astype(jnp.float32) @ w + prior
+
+    rng = np.random.default_rng(19233)
+    x = jnp.asarray(rng.integers(-4, 5, (128, 128)), jnp.bfloat16)
+    w = jnp.asarray(rng.integers(-2048, 2049, (128, 128)), jnp.float32) / 1024
+    prior = jnp.ones((128, 128), jnp.float32)
+    with (generation.assumed("sm90", interpreted=True), jax.default_matmul_precision("default"),
+          generation.chosen(gemm_prologue="fused", gemm_epilogue="fused")):
+        result = jax.jit(algebra.rewritten(project, kernels=True))(x, w, prior)
+    np.testing.assert_array_equal(result, project(x, w, prior))
 
 
 def test_a_bound_projection_cannot_hide_a_refused_named_stage():
@@ -178,6 +198,48 @@ def test_a_bound_projection_cannot_hide_a_refused_named_stage():
 def _weight_gradient(x, dy):
     rows = tuple(range(x.ndim - 1))
     return jax.lax.dot_general(x, dy, ((rows, rows), ((), ()))).astype(jnp.float32)
+
+
+def test_an_accumulated_gradient_stores_its_cast_before_the_side_update():
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def update(x, dy, prior):
+        return _weight_gradient(x, dy) + prior
+
+    rng = np.random.default_rng(19232)
+    x, dy = (jnp.asarray(rng.integers(-8, 9, (2, 128, 128)), jnp.bfloat16) for _ in range(2))
+    prior = jnp.full((128, 128), 0.25, jnp.float32)
+    with (generation.assumed("sm90", interpreted=True), generation.chosen(gemm_epilogue="fused"),
+          tuning.seen() as seen):
+        result = jax.jit(algebra.rewritten(update, kernels=True))(x, dy, prior)
+    store, = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicTgmm)]
+    assert store["hooks"].epilogue is not None and jnp.dtype(store["out_dtype"]) == jnp.float32
+    np.testing.assert_array_equal(result, update(x, dy, prior))
+
+
+def test_a_required_gradient_store_admits_only_tiles_that_run_it():
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    args = [jax.ShapeDtypeStruct((8192, n), jnp.bfloat16) for n in (2560, 1024)]
+
+    def launch():
+        with tuning.seen() as seen:
+            jax.eval_shape(algebra.rewritten(_weight_gradient, kernels=True), *args)
+        gradient, = [c for c in seen if isinstance(c.op, grouped_matmul.MosaicTgmm)]
+        return gradient
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        optional = launch()
+        assert optional.config.splits > 1
+        with generation.chosen(gemm_epilogue="fused"):
+            bound = launch()
+            assert bound.arguments.arguments["hooks"].epilogue is not None
+            assert bound.config.splits == 1
+            pin = {grouped_matmul.MosaicTgmm: optional.config}
+            with tuning.pinned(pin), pytest.raises(tuning.Unpinnable):
+                launch()
 
 
 def test_a_split_fp32_weight_gradient_finishes_in_the_last_product():
