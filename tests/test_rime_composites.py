@@ -49,10 +49,12 @@ def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
         expected_names={"row_norm_fwd", "row_norm_bwd"},
     )
     assert y.shape == (16, 64) and dx.shape == (16, 64) and dgate.shape == (16, 64) and dw.shape == (64,)
-    ref_s = (x.astype(jnp.float32) + branch.astype(jnp.float32)).astype(jnp.bfloat16).astype(jnp.float64)
-    ref_y = ref_s * jax.lax.rsqrt(jnp.mean(ref_s * ref_s, axis=-1, keepdims=True) + 1e-6) * w.astype(jnp.float64)
-    ref_y = ref_y * (gate.astype(jnp.float64) * jax.nn.sigmoid(gate.astype(jnp.float64)))
-    np.testing.assert_allclose(np.asarray(y, np.float32), np.asarray(ref_y, np.float32), rtol=2e-2, atol=2e-2)
+    ref_s = np.asarray((x.astype(jnp.float32) + branch.astype(jnp.float32)).astype(jnp.bfloat16), np.float64)
+    w64 = np.asarray(w, np.float64)
+    g64 = np.asarray(gate, np.float64)
+    ref_y = ref_s / np.sqrt(np.mean(ref_s * ref_s, axis=-1, keepdims=True) + 1e-6) * w64
+    ref_y = ref_y * (g64 / (1.0 + np.exp(-g64)))
+    np.testing.assert_allclose(np.asarray(y, np.float32), ref_y.astype(np.float32), rtol=2e-2, atol=2e-2)
 
     # 3. swiglu (apart & packed, fwd & bwd)
     g_up = jnp.concatenate([x, branch], axis=-1)
@@ -167,9 +169,11 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
     assert all(jnp.all(jnp.isfinite(o)) for o in gemm_outs)
     assert gemm_outs[8].shape == (2, 16)  # ceil(48 / 32) == 2 col_tiles
     # Verify linear_ce matches exact cross-entropy reference
-    ref_logits = jnp.einsum("mk,vk->mv", a.astype(jnp.float64), w_ce.astype(jnp.float64))
-    ref_loss = jax.nn.logsumexp(ref_logits, axis=-1) - ref_logits[jnp.arange(16), targets]
-    np.testing.assert_allclose(np.asarray(gemm_outs[4], np.float32), np.asarray(ref_loss, np.float32),
+    ref_logits = np.einsum("mk,vk->mv", np.asarray(a, np.float64), np.asarray(w_ce, np.float64))
+    ref_peak = np.max(ref_logits, axis=-1)
+    ref_lse = ref_peak + np.log(np.sum(np.exp(ref_logits - ref_peak[:, None]), axis=-1))
+    ref_loss = ref_lse - ref_logits[np.arange(16), np.asarray(targets)]
+    np.testing.assert_allclose(np.asarray(gemm_outs[4], np.float32), ref_loss.astype(np.float32),
                                rtol=1e-4, atol=1e-4)
 
     # Attention family (6 composites)
@@ -273,7 +277,7 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
 
 def test_dew_public_kernel_seams_emit_rime_composites():
     """Dew's public kernel entry points emit `rime.*` StableHLO composites directly (not Pallas/Triton)."""
-    from dew.nn.kernels import mx_quantize, norm_swiglu, routed, router
+    from dew.nn.kernels import mx_quantize, norm_swiglu, routed, router, short_conv
     from dew.nn.sparse_selection import _top_k_found
 
     rng = np.random.default_rng(19302)
@@ -288,8 +292,11 @@ def test_dew_public_kernel_seams_emit_rime_composites():
     lanes = jnp.asarray(rng.standard_normal((4, 8, 64)), jnp.bfloat16)
     mix = jnp.asarray(rng.uniform(0.1, 0.4, (8, 4, 4)), jnp.float32)
     rate = jnp.asarray(rng.uniform(0.1, 0.4, (8, 4)), jnp.float32)
+    xc = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
+    tc = jnp.asarray(rng.standard_normal((32, 4)), jnp.float32)
+    bc = jnp.asarray(rng.standard_normal((32,)), jnp.float32)
 
-    def run_seams(xi, wi, gi, ui, ski, lgi, tbi, kpi, lni, mxi, rti):
+    def run_seams(xi, wi, gi, ui, ski, lgi, tbi, kpi, lni, mxi, rti, xci, tci, bci):
         y_norm = norm_swiglu.rms_norm(
             xi, wi, 1e-6, jnp.bfloat16, False, False,
             lambda a, s: a * jax.lax.rsqrt(jnp.mean(a * a, axis=-1, keepdims=True) + 1e-6) * s)
@@ -300,13 +307,15 @@ def test_dew_public_kernel_seams_emit_rime_composites():
         yg = routed.gather_sum(xi, tbi, name="seam_gather")
         qc, qs = mx_quantize.launch(xi, transpose=False, interpret=True)
         tm = _top_k_found(xi.astype(jnp.float32), kpi, top_k=8)
-        return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, qc, qs, tm
+        (yc,) = short_conv.conv(xci, tci, bci, None, None, ((32, None),),
+                                activation=True, eps=1e-6, dtype=jnp.bfloat16, interpret=True)
+        return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, qc, qs, tm, yc
 
     outs = _assert_emits_rime(
-        run_seams, x, w, g, u, sk, logits, tbl, keep, lanes, mix, rate,
+        run_seams, x, w, g, u, sk, logits, tbl, keep, lanes, mix, rate, xc, tc, bc,
         expected_names={
             "row_norm_fwd", "swiglu", "sinkhorn", "mhc_stream_mix",
-            "router", "gather_row", "block_quantize", "top_k_mask",
+            "router", "gather_row", "block_quantize", "top_k_mask", "depthwise_conv1d_fwd",
         },
     )
     assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))

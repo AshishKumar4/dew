@@ -1381,15 +1381,7 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     accum = operands[idx] if accumulate else None
 
     sizes = jnp.diff(offsets).astype(jnp.int32)
-    acc = lax.ragged_dot(
-        a_eff, w, sizes,
-        dimension_numbers=lax.RaggedDotDimensionNumbers(
-            dot_dimension_numbers=(((1,), (2,)), ((), ())),
-            lhs_ragged_dimensions=[0],
-            rhs_group_dimensions=[0],
-        ),
-        preferred_element_type=jnp.float32,
-    )
+    acc = lax.ragged_dot(a_eff, jnp.swapaxes(w, 1, 2), sizes, preferred_element_type=jnp.float32)
     if bias is not None:
         row_ids = jnp.arange(a_eff.shape[0], dtype=jnp.int32)
         group_ids = jnp.clip(jnp.searchsorted(offsets[1:], row_ids, side="right"), 0, w.shape[0] - 1)

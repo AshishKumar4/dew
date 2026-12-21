@@ -143,8 +143,28 @@ def _launched(interpret: bool):
             "approx_math": not interpret and generation.numerics().forms == "fast"}
 
 
+def _rime_conv_eligible(x, valid, documents, parts, dtype) -> bool:
+    """Whether `short_conv` maps directly onto `rime.depthwise_conv1d_{fwd,bwd}`."""
+    return (valid is None and documents is None and all(head is None for _, head in parts)
+            and x.dtype in DTYPES and jnp.dtype(dtype) == x.dtype)
+
+
 def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: float, dtype, interpret: bool):
-    """Each piece's output, every piece's in one launch (`templates.recurrence.conv.forward`)."""
+    """Each piece's output, via `rime.depthwise_conv1d_fwd` where eligible else Mosaic GPU."""
+    if _rime_conv_eligible(x, valid, documents, parts, dtype):
+        from dew._rime import composites
+
+        y = composites.depthwise_conv1d_fwd(
+            x, taps.astype(jnp.float32),
+            bias=None if bias is None else bias.astype(jnp.float32),
+            has_silu=activation, accurate=generation.numerics().forms == "accurate")
+        if len(parts) == 1:
+            return (y,)
+        pieces, offset = [], 0
+        for width, _ in parts:
+            pieces.append(y[..., offset:offset + width])
+            offset += width
+        return tuple(pieces)
     from .templates.recurrence import conv
 
     return conv.forward(x, taps, bias, valid, documents, parts=tuple(parts), activation=activation, eps=eps,
@@ -153,9 +173,18 @@ def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: floa
 
 def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bool, eps: float,
               interpret: bool):
-    """Every piece's gradients in one launch (`templates.recurrence.conv.backward`), each piece's cotangent
-    read in its own dtype, a normalised piece's taken through its norm in its walk: one walk for all pieces,
-    not one a piece, and no joined cotangent."""
+    """Every piece's gradients, via `rime.depthwise_conv1d_bwd` where eligible else Mosaic GPU."""
+    if _rime_conv_eligible(x, valid, documents, parts, x.dtype):
+        from dew._rime import composites
+
+        dy = cotangents[0] if len(cotangents) == 1 else jnp.concatenate(cotangents, axis=-1)
+        dx, dw, *rest = composites.depthwise_conv1d_bwd(
+            x, taps.astype(jnp.float32), dy.astype(x.dtype),
+            bias=None if bias is None else bias.astype(jnp.float32),
+            has_silu=activation, accurate=generation.numerics().forms == "accurate")
+        dx_out, (d_taps, d_bias) = with_gradients_formed(
+            dx.astype(x.dtype), (dw.astype(taps.dtype), None if bias is None else rest[0].astype(bias.dtype)))
+        return dx_out, d_taps, d_bias
     from .templates.recurrence import conv
 
     dx, dw, db = conv.backward(x, taps, bias, valid, documents, tuple(cotangents), parts=tuple(parts),
