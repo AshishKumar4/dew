@@ -2055,9 +2055,9 @@ class _Passes:
         `stop_scanned`). The carry the last pass left, and the passes' outputs stacked; with `kept(view,
         variables)`, what they write is its to keep (`loop_window._scanned`), not appended (`PassStack`,
         each pass's where it `ran`, under a count given per call). When `differentiated` holds in training
-        without `Loop.remat` under a host-offloading rung (`offloads`), the outer pass scan is unrolled
-        before AD (`_unrolled_outer_scan`) so each pass's inner span/layer scan allocates its own host buffer
-        directly rather than routing already-hosted buffers through an outer device-initialized while loop."""
+        under a host-offloading rung (`offloads`), the outer pass scan is unrolled before AD
+        (`_unrolled_outer_scan`) so each pass's inner span/layer scan or `recomputed_pass` endpoint allocates
+        its own host buffer directly rather than routing host buffers through an outer while loop."""
         view, mapped = self.pass_stack(steps, stacked=True, exits_after=exits_after, ran=ran)
         shared = self.shared is not None
         stacked = tuple(collection for collection in mapped if not shared or collection != 'cache')
@@ -2075,8 +2075,7 @@ class _Passes:
                        variable_broadcast=broadcast, split_rngs=split_rngs,
                        length=len(steps), metadata_params={nn.PARTITION_NAME: None},
                        check_constancy_invariants=check_constancy)
-        if (differentiated and self.train and not self.model.is_initializing()
-                and offloads(self.model) and not self.loop.remat):
+        if differentiated and self.train and not self.model.is_initializing() and offloads(self.model):
             scan = _unrolled_outer_scan(scan)
         return nn.map_variables(scan, mapped_collections=mapped, trans_in_fn=view.inside,
                                 trans_out_fn=view.outside if kept is None else functools.partial(kept, view),
