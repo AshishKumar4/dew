@@ -2073,14 +2073,7 @@ class Checkpoints:
         return merge(params, values["ema"]) if "ema" in values else params
 
     def stored(self, step: int | str | None = None) -> Variables:
-        """Return what the checkpoint at `step` holds, without reading its values.
-
-        `step` defaults to the latest. Each state field comes back as a
-        shape/dtype tree, and an unset field as None. A step its retention
-        keeps for its model holds the model's fields (its post-hoc EMA
-        profiles, where it keeps them too, are `restore_profiles`'s); one kept
-        for its profiles alone is refused.
-        """
+        """Return what the checkpoint at `step` holds, without reading its values."""
         step = self.pinned(step)
         snapshot = self._step_metadata(step, local=step == self._local_latest())
         _refuse_profiles_alone(step, snapshot)
@@ -2103,8 +2096,10 @@ class Checkpoints:
     def accumulation_template(self, step: int):
         """Return the persisted pending-array shapes, a DiLoCo run's groups' stacked, without reading them."""
         from dew.state import CHECKPOINTED, OPTIONAL, Accumulation
-        metadata = _item_metadata(self._step_metadata(step, local=step == self._local_latest()))
-        if missing := set(CHECKPOINTED).difference(metadata.keys(), OPTIONAL):
+        snapshot = self._step_metadata(step, local=step == self._local_latest())
+        metadata = _item_metadata(snapshot)
+        frozen_top = {t for t in ((snapshot.custom_metadata or {}).get("frozen") or {}) if "/" not in t}
+        if missing := set(CHECKPOINTED).difference(metadata.keys() | frozen_top, OPTIONAL):
             raise ValueError(f"training checkpoint lacks required state fields {sorted(missing)}")
         pending = metadata["accumulation"] or (metadata.get("inner") or {}).get("accumulation")
         if pending is None:
@@ -2214,28 +2209,28 @@ class Checkpoints:
             _refuse_whole_item(step, snapshot, self.directory)
         _refuse_profiles_alone(step, snapshot)
         metadata = _item_metadata(snapshot)
-        stored = metadata.keys()
-        _check_template(template, metadata, stored, mapping=mapping)
-        placed = template
-        template = _clip_pooled_unsaved(_occupancy_unsaved(template, metadata), metadata)
-        # Read as the checkpoint holds it, each packed matrix its record, rebuilt once the read is whole.
-        typed, template = template, None if template is None else _stored_template(template, metadata)
         frozen = (snapshot.custom_metadata or {}).get('frozen') or {}
+        frozen_top = {t for t in frozen if "/" not in t and t not in metadata}
+        checked_meta = {**metadata, **{t: {} for t in frozen_top}} if frozen_top else metadata
+        stored = checked_meta.keys()
+        _check_template(template, checked_meta, stored, mapping=mapping)
+        placed = template
+        template = _clip_pooled_unsaved(_occupancy_unsaved(template, checked_meta), checked_meta)
+        typed, template = template, None if template is None else _stored_template(template, checked_meta)
         held: dict[str, dict] | None = None
         legacy = Migration({}, {}, {})
         if template is None:
             restored = self._host_restored(step, snapshot, metadata, local=from_local)
         else:
-            # Each leaf an earlier Dew wrote otherwise asked, read and decoded as the step holds it (an
-            # average's planes as the weights they differ from: rows 17119, 17181, 17315), handed back.
             state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
             p_path, p_deltas = _profile_deltas(snapshot)
             encoding = _delta_encoding(snapshot)
-            legacy = migration(state_tree, _logical_averages(metadata, deltas, p_path, p_deltas))
-            # A pool's local step read where it was written, which its placement check holds it to.
+            legacy = migration(state_tree, _logical_averages(checked_meta, deltas, p_path, p_deltas))
             state_tree = asked_fields(state_tree, legacy,
                                       metadata if from_local and jax.process_count() > 1 else None)
             held = _held_apart(state_tree, frozen)
+            if frozen_top:
+                state_tree = {k: v for k, v in state_tree.items() if k not in frozen_top or v}
             recovery = self._recovering(step) if from_local else None
             placement = (snapshot.custom_metadata or {}).get("placement", {})
             if from_local:

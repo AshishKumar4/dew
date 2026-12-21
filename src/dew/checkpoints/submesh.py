@@ -193,16 +193,13 @@ def _placement(arg: ocp.ArrayRestoreArgs) -> jax.sharding.Sharding | None:
 
 def _parse_sharding_metadata(raw: object) -> ocp.metadata.ShardingMetadata | None:
     """Deserialize an entry of Orbax's `_sharding` JSON file back into its `ShardingMetadata`."""
+    from orbax.checkpoint._src.metadata import sharding as ocp_sharding
+
     text = raw if isinstance(raw, str) else json.dumps(raw)
     try:
-        kind = json.loads(text).get("sharding_type")
-    except (ValueError, AttributeError):
+        return ocp_sharding.from_serialized_string(text)
+    except (ValueError, KeyError, TypeError):
         return None
-    if kind == "NamedSharding":
-        return ocp.metadata.NamedShardingMetadata.from_serialized_string(text)
-    if kind == "SingleDeviceSharding":
-        return ocp.metadata.SingleDeviceShardingMetadata.from_serialized_string(text)
-    return None
 
 
 class SubmeshArrays(ocp.type_handlers.ArrayHandler):
