@@ -358,7 +358,7 @@ def _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path) -> None:
         clock_val[0] += 0.6
         return clock_val[0]
 
-    timed_tracker = MemoryTracker()
+    timed_tracker = RecordingTracker()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(time, "perf_counter", fake_clock)
         Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=timed_tracker).fit(

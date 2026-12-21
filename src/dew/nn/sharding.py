@@ -935,18 +935,33 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     if not stacked:
         return jax.sharding.reshard(placed, kept)
     # Reorder mixed `(fsdp, tensor)` -> `(tensor, fsdp)` via `aligned` so `shard_map` over `stacked`
-    # keeps retained shards contiguous and preserves narrow `dtype` all-gather and FP32 reduce-scatter.
-    split = {dim: tuple(axis for axis in mesh_axes(entry) if axis in stacked)
-             for dim, entry in enumerate(spec_partitions(jax.typeof(placed).sharding.spec))
-             if set(mesh_axes(entry)) & set(stacked)}
+    # plus any retained axis sharing a dimension keeps retained shards contiguous and preserves narrow
+    # `dtype` all-gather and FP32 reduce-scatter.
+    placed_parts = spec_partitions(jax.typeof(placed).sharding.spec, x.ndim)
+    stacked_set = set(stacked)
+    split = {dim: tuple(axis for axis in mesh_axes(entry) if axis in stacked_set)
+             for dim, entry in enumerate(placed_parts)
+             if set(mesh_axes(entry)) & stacked_set}
     own = jax.sharding.PartitionSpec(*(split.get(dim) for dim in range(x.ndim)))
-    out = jax.sharding.PartitionSpec(*(None,) * x.ndim, reduced=frozenset(stacked))
+    shared_retained = {axis for dim in split for axis in mesh_axes(placed_parts[dim])
+                       if axis not in stacked_set}
+    mapped = stacked_set | shared_retained
+
+    def _entry(names: tuple[str, ...]) -> str | tuple[str, ...] | None:
+        return None if not names else names[0] if len(names) == 1 else names
+
+    in_spec = jax.sharding.PartitionSpec(*(
+        _entry(tuple(axis for axis in mesh_axes(entry) if axis in mapped))
+        for entry in placed_parts))
+    out_spec = jax.sharding.PartitionSpec(*(
+        _entry(tuple(axis for axis in mesh_axes(entry) if axis in shared_retained))
+        for entry in placed_parts), reduced=frozenset(stacked))
 
     def gathered(shard):
         # A step's copy takes this narrowing's place once a plan holds one (`narrowly`'s `copied`).
         return narrowly(functools.partial(_all_gathered, spec=own), shard, dtype, copied=True)
 
-    return jax.shard_map(gathered, in_specs=own, out_specs=out, axis_names=set(stacked),
+    return jax.shard_map(gathered, in_specs=in_spec, out_specs=out_spec, axis_names=mapped,
                          check_vma=False)(placed)
 
 

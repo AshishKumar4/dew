@@ -402,10 +402,10 @@ def wired_round(projected: Callable, send: jax.Array,
     plain_consts = staged_plain[1]
 
     def value(send, leaves, wide, sent, received, held_runs, cur_plain):
-        del cur_plain
         wired_send = wired_rows(wire, send if wire_dtype is None else send.astype(wire_dtype))
+        cur_proj = projected if wire_mxfp8 else functools.partial(staged_plain[0], cur_plain)
         return round_exchange(
-            projected, send, leaves, wide, sent, received, held_runs,
+            cur_proj, send, leaves, wide, sent, received, held_runs,
             landing_rows=landing_rows, updates=updates, slots=slots,
             wired_send=wired_send, wire_mxfp8=wire_mxfp8)
 
@@ -474,8 +474,8 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
             cur_proj = functools.partial(w_call, w_consts)
             rows_aval, obs_avals = jax.tree.unflatten(w_out_tree, w_out_avals)
         else:
-            p_call, p_consts, rows_aval, obs_avals = get_plain()
-            cur_proj = functools.partial(p_call, p_consts if pre_plain is None else cur_plain)
+            p_call, _, rows_aval, obs_avals = get_plain()
+            cur_proj = functools.partial(p_call, cur_plain)
         send = rebuilt(rebuilt_held)
         wired_send = None if not use_wire or wire is None else wired_rows(
             wire, send if wire_dtype is None else send.astype(wire_dtype))

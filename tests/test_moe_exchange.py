@@ -572,13 +572,17 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
     class _RecipeProject:
         accepts_mxfp8 = recipe == "mxfp8"
 
-        def __init__(self, expected_mx: bool | None = None):
+        def __init__(self, expected_mx: bool | None = None, seen_mx: list[bool] | None = None):
             self.expected_mx = expected_mx
+            self.seen_mx = seen_mx
 
         def __call__(self, rows, sizes, ids, banks):
             del ids
+            is_mx = isinstance(rows, formats.MxFp8)
+            if self.seen_mx is not None:
+                self.seen_mx.append(is_mx)
             if self.expected_mx is not None:
-                assert isinstance(rows, formats.MxFp8) is self.expected_mx, (
+                assert is_mx is self.expected_mx, (
                     f"expected MxFp8={self.expected_mx}, got {type(rows).__name__}")
             with projection_role("experts"):
                 out = projections.recipe_projection(rows, banks, sizes, out_dtype=x.dtype)
@@ -611,9 +615,11 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
             _check_wired_capacity(dispatched, mesh=mesh, placed=placed, given=given, banks=banks,
                                   x=x, landed=landed, recipe=recipe, capacity=capacity)
             if recipe == "mxfp8":
-                # Row 18808: stage only the chosen wired or plain arm rather than tracing both eagerly.
+                # Row 18808 / 18922: differentiated training never traces the wired MxFp8 arm, while forward
+                # wired execution passes typed `MxFp8` rows directly without decoding.
+                seen_mx: list[bool] = []
                 mx_only = jax.jit(jax.shard_map(
-                    functools.partial(make_dispatched(_RecipeProject(expected_mx=True)), wire="mxfp8",
+                    functools.partial(make_dispatched(_RecipeProject(seen_mx=seen_mx)), wire="mxfp8",
                                       capacity=capacity),
                     mesh=mesh, in_specs=P("expert"), out_specs=P("expert"), check_vma=False))
                 plain_map = jax.shard_map(
@@ -625,6 +631,7 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
                     argnums=(0, 1)))
                 x_sh, b_sh = jax.device_put(x, placed), jax.device_put(banks, placed)
                 mx_only(x_sh, given[0], b_sh, given[1])
+                assert True in seen_mx, seen_mx
                 plain_only(x_sh, b_sh)
     if recipe == "mxfp8" and exchange == "rows":
         _check_pipelined_overflow_closure_gain()
