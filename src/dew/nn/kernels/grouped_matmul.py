@@ -429,7 +429,7 @@ def _vector(case: GroupedCase) -> bool:
     from .templates.gemm import row_tiles
 
     binding = case.call.bound.get(MosaicGmm.name)
-    if binding is None or case.kind.made is not Made.FORWARD:
+    if binding is None or not _drawn(case):
         return False
     args = binding[1].arguments
     hooks, sizes = args['hooks'], args['sizes']
@@ -446,6 +446,14 @@ def _vector(case: GroupedCase) -> bool:
                     jnp.float16, jnp.bfloat16, jnp.float32))
 
 
+def _drawn(case: GroupedCase) -> bool:
+    """A product of rows by a matrix, no derivative's: a forward, or a draw's (`_cache.EXPERT_WIRE`, where
+    no derivative is taken) reading its matrix transposed where it lies depth-contiguous, whose walk the
+    call's kind states as an input gradient's."""
+    return case.kind.made is Made.FORWARD or (
+        bool(_cache.EXPERT_WIRE.value) and case.kind.made is Made.INPUT_GRADIENT)
+
+
 def _row_hooks(hooks: Hooks) -> bool:
     """Whether a row's vector launch runs `hooks` (`routed_vectors.dense`): entrywise functions of its loaded
     tile and of its sums alone, no side operand, range, form or second accumulator."""
@@ -460,8 +468,8 @@ def _decode_dot(case: GroupedCase) -> bool:
     from .templates.mosaic_sm80 import MmaIssuer
 
     target = case.call.target
-    if (not _cache.EXPERT_WIRE.value or not case.kind.dense or case.kind.made is not Made.FORWARD
-            or case.kind.fp8 or case.kind.promoted or not case.whole or case.product.refusal
+    if (not _cache.EXPERT_WIRE.value or not case.kind.dense or not _drawn(case) or case.kind.fp8
+            or case.kind.promoted or not case.whole or case.product.refusal
             or case.product.compute not in (jnp.float16, jnp.bfloat16) or case.extents[0] > MmaIssuer.rows):
         return False
     binding = case.call.bound.get(MosaicGmm.name)
@@ -562,7 +570,7 @@ CUTLASS = _launch_kernel(CutlassGmm.name, DECLARED_ONLY)
 """CUTLASS's launches, on their declared cells alone (`DECLARED_ONLY`)."""
 XLA = selection.Kernel[GroupedCase]('xla', (), generic=True)
 VECTOR = selection.Kernel[GroupedCase]('vector', (
-    _Need('direction', lambda case: case.kind.made is Made.FORWARD,
+    _Need('direction', _drawn,
           "a vector's transpose and kernel gradient use the ordinary derivative products",
           row=INHERENT, kind='handoff'),
     *SUPPORTS,
