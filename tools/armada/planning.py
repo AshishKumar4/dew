@@ -745,13 +745,19 @@ def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], tim
 
 def _plan_scope(census: bool, selected: tuple[str, Sequence[str]] | None
                 ) -> tuple[list[str], tuple[str, ...], dict[str, list[tuple[str, str]]]]:
-    """Resolve `(every_files, pythons, emulated_rows)` before mark validation and packing."""
+    """Resolve `(every_files, pythons, emulated_rows)` once before mark validation and packing.
+    Emulated-GPU execution applies only on the floor Python (`PYTHONS[0]`) outside census runs, so
+    scoped and full plans assign the exact same files to CPU vs emulated GPUs for every Python."""
     every = ci.test_files()
     if selected is not None:
         sel_python, sel_files = selected
         wanted = set(sel_files)
         every = [name for name in every if name in wanted]
-        emulated = emulated_rows(sel_python, [f for f in emulated_files() if f in wanted]) if not census else {}
+        emulated = (
+            emulated_rows(sel_python, [f for f in emulated_files() if f in wanted])
+            if not census and sel_python == ci.PYTHONS[0]
+            else {}
+        )
         return every, (sel_python,), emulated
     emulated = emulated_rows(ci.PYTHONS[0], emulated_files()) if not census else {}
     return every, ci.PYTHONS, emulated
@@ -818,7 +824,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     heavy = ci.session.heavy_files()
     entries = []
     for python in pythons:
-        files = ([name for name in every if name not in on_emulated]
+        emulated_here = on_emulated if python == ci.PYTHONS[0] else {}
+        files = ([name for name in every if name not in emulated_here]
                  if selected is not None or python == ci.PYTHONS[0] or census
                  else [name for name in every if name in ci.NEWEST_FILES])
         timings = ci.borrowed(timings, python)
@@ -1344,12 +1351,13 @@ def emulated_entries(python: str, rows: Mapping[str, list[tuple[str, str]]], tim
     histories = ci.cut_histories(files, emu_timings, python, observations=obs)
     file_samples = ci.packing.whole_file_samples(files, emu_timings, python)
     limit = ci.cuts.keep_limit(ci.session, wall_budget() if target is None else target)
-    command = ["env", f"NVGPU_LEAN_GPU={EMULATED_GPU}", "bash", "tools/nvgpu_lean_run.sh",
-               "python3", "tools/armada/ci.py", "gpu-lane", "--tests={tests}", "--out={out}",
-               "--cache={cache}", "--processes=1"]
+    command_base = ["env", f"NVGPU_LEAN_GPU={EMULATED_GPU}", "bash", "tools/nvgpu_lean_run.sh",
+                    "python3", "tools/armada/ci.py", "gpu-lane", "--tests={tests}", "--out={out}",
+                    "--cache={cache}", "--processes=1", f"--task-deadline={int(ci.session.DEADLINE)}"]
     entries = []
     for index, name in enumerate(files, start=1):
         component_rows = [ci.row(python, *row) for row in rows[name]]
+        command = [*command_base, f"--expected-rows={' '.join(component_rows)}"]
         file_sample = file_samples.get(name)
         hist = histories.get(name)
         parts = [

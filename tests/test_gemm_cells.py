@@ -263,17 +263,16 @@ def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_time
     rows, _, (width_in, width_out) = next(form for form in grouped_cells.EPILOGUED_FORMS_GH200
                                           if form[0] == 24576)
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    with (generation.assumed("sm90"), generation.chosen(gemm_epilogue="fused"),
-          grouped_matmul.weighed() as weighed):
-        jax.eval_shape(lambda *a: fused_gemm.fused(region, *a), shaped((rows, width_in)),
-                       shaped((width_in, width_out)))
-    stated = [given_hook(bound.arguments["hooks"].epilogue) for call, _ in weighed
-              for _, bound in call.bound.values()]
-    routes = {launch for call, launch in weighed
-              if any(isinstance(given_hook(bound.arguments["hooks"].epilogue), StatedEpilogue)
-                     for _, bound in call.bound.values())}
     bare = _route(_dense_case("sm90", grouped_cells.Made.FORWARD, (width_in, width_out), rows))
-    assert routes == ({grouped_matmul.MosaicGmm.name} if fused else {bare}), (routes, stated)
+    for choices in ({}, {"gemm_epilogue": "fused"}):
+        with (generation.assumed("sm90"), generation.chosen(**choices),
+              grouped_matmul.weighed() as weighed):
+            jax.eval_shape(lambda *a: fused_gemm.fused(region, *a), shaped((rows, width_in)),
+                           shaped((width_in, width_out)))
+        routes = {launch for call, launch in weighed
+                  if any(isinstance(given_hook(bound.arguments["hooks"].epilogue), StatedEpilogue)
+                         for _, bound in call.bound.values())}
+        assert routes == ({grouped_matmul.MosaicGmm.name} if fused or choices else {bare}), (choices, routes)
 
 
 def test_a_receipts_hook_states_its_own_form_whatever_scope_first_asks():

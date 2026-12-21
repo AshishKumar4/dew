@@ -8,7 +8,7 @@ tests a task cuts a file by are session.py's (`session.groups`), which ci.py han
 import math
 import re
 import statistics
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 CUT = re.compile(r"(\d+)/(\d+)")
@@ -188,27 +188,6 @@ def history_from_samples(
     complete = {count: held for count, held in counts.items() if len(held) == count}
     partial = {count: held for count, held in counts.items() if len(held) < count}
     return CutHistory(whole, complete, partial, tuple(active_deadlines))
-
-
-def history(
-    groups: Mapping[str, float],
-    members: Mapping[str, Collection[str]] | None = None,
-    deadlines: Collection[str] = (),
-    unproven: Collection[str] = (),
-    active_deadlines: Sequence[ShardSample] = (),
-) -> CutHistory:
-    """Parse `groups`, optional per-group `members`, `deadlines`, `unproven`, and `active_deadlines`
-    once into `CutHistory` (ignoring collection, site-judge, and variant rows)."""
-    deadline_set = set(deadlines)
-    unproven_set = set(unproven)
-    decoded: dict[str, ShardSample] = {}
-    for group, seconds in groups.items():
-        raw_members = members.get(group) if members and multi_shard(group) else None
-        kept_members = frozenset(str(m) for m in raw_members) if raw_members else None
-        decoded[group] = ShardSample(
-            seconds, None, kept_members, group in deadline_set, group in unproven_set,
-        )
-    return history_from_samples(decoded, active_deadlines)
 
 
 def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float,
@@ -413,21 +392,12 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
     )]
 
 
-def measured_rows(groups: Mapping[str, float] | CutHistory) -> list[float] | None:
-    """The seconds of the rows a file's measure is taken from (`measured_cut`), by their `groups` or parsed
-    `CutHistory`: each group's of `CutHistory.best_complete()`, in group order, else its whole row's, else
-    None."""
-    hist = groups if isinstance(groups, CutHistory) else history(groups)
+def measured_rows(hist: CutHistory) -> list[float] | None:
+    """The seconds of the rows a file's measure is taken from (`CutHistory`): each group's of
+    `CutHistory.best_complete()`, in group order, else its whole row's, else None."""
     if (held := hist.best_complete()) is not None:
         return [held[index].seconds for index in sorted(held)]
     return [hist.whole.seconds] if hist.whole is not None else None
-
-
-def measured_cut(groups: Mapping[str, float] | CutHistory) -> tuple[float, int] | None:
-    """What a file took at the cut its rows name, and that cut's count, from its rows' seconds by their
-    `groups` (ci.py's `measured_cut` reads them from armada's timings): its `measured_rows` summed."""
-    rows = measured_rows(groups)
-    return None if rows is None else (sum(rows), len(rows))
 
 
 class Imputed(NamedTuple):
@@ -471,12 +441,11 @@ def _imputed_for(session, count: int, held: Mapping[int, ShardSample], tests: li
     )
 
 
-def imputed_cut(session, groups: Mapping[str, float] | CutHistory, tests: list[float]) -> Imputed | None:
-    """A file some groups of a cut of which armada measured, but no cut whole (`measured_rows` reads none), by
-    its rows' seconds by their `groups` or parsed `CutHistory`: the cut most of whose groups have rows (the
-    finer of two alike), each unmeasured group weighed from non-deadline sibling pace (or recorded tests when
-    only deadline rows exist). None where no multi-shard cut has a row."""
-    hist = groups if isinstance(groups, CutHistory) else history(groups)
+def imputed_cut(session, hist: CutHistory, tests: list[float]) -> Imputed | None:
+    """A file some groups of a cut of which armada measured, but no cut whole (`measured_rows` reads none),
+    from its decoded `CutHistory`: the cut most of whose groups have rows (the finer of two alike), each
+    unmeasured group weighed from non-deadline sibling pace (or recorded tests when only deadline rows exist).
+    None where no multi-shard cut has a row."""
     all_cuts = {**hist.complete, **hist.partial}
     if not all_cuts:
         return None
