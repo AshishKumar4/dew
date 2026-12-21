@@ -23,7 +23,8 @@ def formation_pairs(counts: tuple[int, int]):
     from dew.nn.kernels.templates.product import parts, terms
 
     if min(counts) < parts(jnp.float32):
-        return sorted(itertools.product(*map(range, counts)), key=sum, reverse=True)
+        left, right = counts
+        return sorted(itertools.product(range(left), range(right)), key=sum, reverse=True)
     return terms(*counts)
 
 
