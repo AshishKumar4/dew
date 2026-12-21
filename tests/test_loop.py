@@ -1479,7 +1479,7 @@ def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apa
     mesh = jax.make_mesh((1,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:1])
     with jax.enable_x64(new_val=True):
         variables, ids, cotangent = with_logit_cotangent(drawn(model), VOCAB, 0x19275)(0)
-        variables = moved_reads(variables, 0)
+        variables, cotangent = moved_reads(variables, 0), cotangent.astype(np.float64)
         placed = jax.device_put(variables, NamedSharding(mesh, PartitionSpec()))
         apart = jax.device_put(variables["params"]["layers_4"], jax.devices()[0])
         params = {**placed["params"], "layers_4": apart}
