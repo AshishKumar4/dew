@@ -1377,6 +1377,25 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
     return y_f32.astype(out_dt)
 
 
+def _normalize_gemm_scale_operands(
+    a: jax.Array, b: jax.Array, extra: tuple[jax.Array, ...], scale_mode: str,
+) -> tuple[jax.Array, jax.Array, tuple[jax.Array, ...]]:
+    """Bitcast block-scale inputs (`float8_e8m0fnu`, `float4_e2m1fn`) to `uint8` (0-cost view)."""
+    if scale_mode in ("nvfp4", "block_scaled_nvfp4"):
+        if a.dtype == jnp.float4_e2m1fn:
+            a = lax.bitcast_convert_type(a.reshape(*a.shape[:-1], -1, 2), jnp.uint8)
+        if b.dtype == jnp.float4_e2m1fn:
+            b = lax.bitcast_convert_type(b.reshape(*b.shape[:-1], -1, 2), jnp.uint8)
+    if scale_mode in ("mxfp8", "block_scaled_mxfp8", "nvfp4", "block_scaled_nvfp4") and len(extra) >= 2:
+        a_s, b_s = extra[0], extra[1]
+        if a_s.dtype != jnp.uint8 and jnp.dtype(a_s.dtype).itemsize == 1:
+            a_s = lax.bitcast_convert_type(a_s, jnp.uint8)
+        if b_s.dtype != jnp.uint8 and jnp.dtype(b_s.dtype).itemsize == 1:
+            b_s = lax.bitcast_convert_type(b_s, jnp.uint8)
+        extra = (a_s, b_s, *extra[2:])
+    return a, b, extra
+
+
 def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
          scale_mode: str = "none", gather_mode: str = "none", accumulate: bool = False,
          tiled_scales: bool = False, persistent: bool = True, uses_clc: bool = False,
@@ -1384,6 +1403,7 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
          output_dtype: jnp.dtype | str | None = None,
          out_tensor_scale: float | None = None) -> CompositeOut:
     """Emit `rime.gemm` for K-minor `A[M, K] @ B[N, K]^T`."""
+    a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
     out_tag = (output_dtype if isinstance(output_dtype, str)
                else (_dtype_tag(output_dtype) if output_dtype is not None else None))
     return _emit(
@@ -1453,6 +1473,7 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
                 uses_clc: bool = False, uses_pdl: bool = False, accurate: bool = False,
                 output_dtype: jnp.dtype | None = None) -> jax.Array:
     """Emit `rime.grouped_gmm` over K-minor expert weights `W[G, N, K]`."""
+    a, w, extra = _normalize_gemm_scale_operands(a, w, extra, scale_mode)
     return _emit(
         "rime.grouped_gmm", _grouped_gmm_decomp, a, w, group_offsets, *extra,
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,

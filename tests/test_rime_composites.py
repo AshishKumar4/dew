@@ -11,6 +11,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+from generation_support import COMPILES_ON_CPU
 from reference_error import assert_rows_near
 
 from dew._rime import composites
@@ -381,3 +382,24 @@ def test_dew_public_kernel_seams_emit_rime_composites():
             "router", "gather_row", "top_k_mask", "depthwise_conv1d_fwd",
         })
     assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
+
+
+@COMPILES_ON_CPU
+def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
+    """Dense MXFP8 `rime.gemm` with `float8_e8m0fnu` row scales compiles natively on compile-only sm100."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled
+
+    def dense_mx(a_c, b_c, a_s, b_s):
+        return composites.gemm(a_c, b_c, a_s, b_s, scale_mode="mxfp8", output_dtype=jnp.bfloat16)
+
+    specs = (
+        jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
+        jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
+    )
+    compiled = lowered_for(dense_mx, specs, "sm100").compile()
+    binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "gemm" in b.kernel]
+    assert binaries and all(b.spills == 0 for b in binaries), assembled.binaries(compiled)
