@@ -1501,6 +1501,8 @@ def _block_scaled(format_: str, blocks: tuple[int, ...]):
 
 def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
     """A wider scale box reduces copy count but cannot issue ahead of the operand rings."""
+    from reference_error import assert_within_roundings
+
     target = targets.TARGETS["sm103"]
     fixed = 1e-6
     clocks = dataclasses.replace(target.clocks, copy=(fixed, fixed / 65536))
@@ -1540,7 +1542,9 @@ def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
         ordinary = op._priced_step(ba, narrow, crossing)[1]
         peaked = op._priced_step(ba, spanned, crossing)[1]
         assert peaked is not None and ordinary is not None and peaked > ordinary
-        assert peaked == pytest.approx(ordinary + scales * per_byte * (1 - 1 / spanned.scale_span))
+        # Rate, box transfer and the two weighted contributions round independently.
+        expected = ordinary + scales * per_byte * (1 - 1 / spanned.scale_span)
+        assert_within_roundings(peaked, expected, roundings=4, dtype=np.float64)
 
 
 def _projection(name, call, operands, *launches, weights=None):
