@@ -231,10 +231,8 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
     probes, winner = roomy.probes()
     sharded, gathered = probes
     assert winner == 1 and gathered.get("loop_gathered") and not sharded.get("loop_gathered")
-    shapes = jax.eval_shape(trainer.objective.model.init, jax.random.key(0), np.ones((1, SEQ), np.int32))
-    block = sum(leaf.size * leaf.dtype.itemsize for name in ("layers_1", "layers_2")
-                for leaf in jax.tree.leaves(shapes["params"][name]))
-    room = ROOMY - sharded["headroom"] + block // 8
+    # A room between the two layouts' peaks: the sharded one fits, the gathered copy does not.
+    room = ROOMY - gathered["headroom"] + (sharded["headroom"] - gathered["headroom"]) // 2
     snug, kept = reducing(*looped_decoder(room))
     roomy.keep()
     warm, stated = reducing(*looped_decoder(ROOMY))
