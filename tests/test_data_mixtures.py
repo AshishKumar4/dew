@@ -894,7 +894,8 @@ def stitched_data(records: int, batch: int, seed: int) -> Loader:
     carries on at another batch."""
 
     def train(partition: DataPartition) -> GlobalStream:
-        def open_at(offset: int):
+        def open_at(offset: int, *, balance_dealing: str = ""):
+            del balance_dealing
             order = pygrain.MapDataset.source(Indexed(1, records)).seed(seed).shuffle(seed).repeat(None)
             mine = order[offset + partition.index::partition.count]
             return Lowered(mine.to_iter_dataset(pygrain.ReadOptions(1, 8)).batch(partition.rows(batch)), {})

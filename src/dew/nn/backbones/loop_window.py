@@ -18,7 +18,6 @@ A cached call's traced count, and a sampled walk's, runs each later pass it may 
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping
@@ -27,7 +26,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from jax.custom_derivatives import zero_from_primal
 from jax.dtypes import float0
 
 from dew import _cache
@@ -35,7 +33,7 @@ from dew.batch import sows_appended
 from dew.layout import coordinates as build_coordinates
 
 from ..attention_residuals import SpannedBundle, SpannedRecord
-from ..derivatives import Realization, Statement, bind
+from ..derivatives import Realization, Statement, bind, differentiable, on_own_mesh, zero_cotangent, zero_like
 from ..dropout import adapter_dropout
 from ..host_memory import fetched, fetched_at, on_host
 from ..inputs import AttentionMetadata
@@ -59,7 +57,7 @@ from ..programs import holes
 from ..protocols import fixed_remat
 from ..scoped import applied_in_scope, with_rngs
 from ..sharding import explicit_placement
-from .loop_stopping import eval_avals, sown_switch, zero_like
+from .loop_stopping import eval_avals, sown_switch
 from .spanned import in_recomputed, offloads, recomputed_pass
 
 
@@ -350,19 +348,17 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
     Its state, bank and exits as `cut_window` leaves them, and its sows, a row a window step."""
     window = looped.loop.backprop_steps
     steps = cut + jnp.arange(window, dtype=jnp.int32)
-    skips = window > 1
     rows = None if thetas is None else jax.tree.map(
         lambda leaf: jnp.take(leaf, jnp.maximum(steps - 1, 0), axis=0), thetas)
     recomputes_later = looped.loop.remat
-    if skips and recomputes_later and _span_endpoints_of(bank) is not None:
+    if window > 1 and recomputes_later and _span_endpoints_of(bank) is not None:
         deduped = _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers, exits=exits)
         if deduped is not None:
             return deduped
-    taps = (gradient_taps(looped.model, looped.pass_stack(range(1, window + 1), stacked=True)[0].views)
-            if skips else None)
+    taps = gradient_taps(looped.model, looped.pass_stack(range(1, window + 1), stacked=True)[0].views)
 
     def passed(module, carry, rows, step):
-        # The step's pass, its parameters read through their taps where a switch skips it (`taps_read`).
+        # The step's pass, its parameters read through their taps so a skipped step's transpose is identity.
         x, bank, _, taps = carry
         at_cut = step == cut
         state, exited, _ = taps_read(looped.stepped, taps)(
@@ -375,24 +371,15 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
     def later(module, carry, step_inputs):
         rows, step = step_inputs
         index = jnp.maximum(step - 1, 0)
-        if skips:
-            def ran(module, carry):
-                state, exited, taps = passed(module, carry, rows, step)
-                return (*state, exits_filled(carry[2], exited, index), taps)
 
-            def switched(module, carry):
-                return sown_switch((step >= 1).astype(jnp.int32), (lambda module, carry: carry, ran), module,
-                                   carry)
-            return taps_stopped(switched, carry[3])(module, carry), None
-        x, bank, buffers, _ = carry
-        valid = step >= 1
-        state, exited, _ = passed(module, carry, rows, step)
-        x, bank = jax.tree.map(lambda new, old: jnp.where(valid, new, old), state, (x, bank))
-        exited = tuple(None if leaf is None else
-                       jnp.where(valid, leaf.astype(buffer.dtype), jax.lax.dynamic_index_in_dim(
-                           buffer, index, 0, keepdims=False))
-                       for buffer, leaf in zip(buffers, exited, strict=True))
-        return (x, bank, exits_filled(buffers, exited, index), None), None
+        def ran(module, carry):
+            state, exited, taps = passed(module, carry, rows, step)
+            return (*state, exits_filled(carry[2], exited, index), taps)
+
+        def switched(module, carry):
+            return sown_switch((step >= 1).astype(jnp.int32), (lambda module, carry: carry, ran), module,
+                               carry)
+        return taps_stopped(switched, carry[3])(module, carry), None
 
     (state, _), sown = _scanned(looped, later, range(1, window + 1), (x, bank, buffers, taps), (rows, steps))
     return state[:3], sown
@@ -425,10 +412,6 @@ def _with_endpoints(bank_no_ep, endpoints):
         return bank_no_ep._replace(point=bank_no_ep.point._replace(endpoints=endpoints, bundle=None))
     assert isinstance(bank_no_ep, SpanOffsets)
     return bank_no_ep._replace(endpoints=endpoints, bundle=None)
-
-
-def _is_float_leaf(leaf) -> bool:
-    return isinstance(leaf, jax.Array | np.ndarray) and jnp.issubdtype(leaf.dtype, jnp.inexact)
 
 
 def _split_window_params(model: nn.Module, views) -> tuple[dict, dict]:
@@ -471,18 +454,9 @@ def _unify_hoisted(*groups: list) -> tuple[list, tuple[tuple[int, ...], ...]]:
     return unified, tuple(maps)
 
 
-def _zero_for(leaf):
-    if isinstance(leaf, jax.Array):
-        own_mesh = jax.typeof(leaf).sharding.mesh
-        if own_mesh != jax.sharding.get_abstract_mesh():
-            with jax.sharding.use_abstract_mesh(own_mesh):
-                return zero_from_primal(leaf)
-    return zero_from_primal(leaf)
-
-
 def _split_diff(tree):
     leaves, treedef = jax.tree.flatten(tree)
-    flags = [_is_float_leaf(h) for h in leaves]
+    flags = [differentiable(h) for h in leaves]
     diff = [h for h, f in zip(leaves, flags, strict=True) if f]
     inert = [h for h, f in zip(leaves, flags, strict=True) if not f]
 
@@ -493,7 +467,7 @@ def _split_diff(tree):
     def cotangents(d_diff):
         it_d = iter(d_diff)
         return treedef.unflatten([
-            next(it_d) if f else _zero_for(h) for h, f in zip(leaves, flags, strict=True)
+            next(it_d) if f else zero_cotangent(h) for h, f in zip(leaves, flags, strict=True)
         ])
 
     return diff, rebuild, cotangents
@@ -541,7 +515,7 @@ def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, 
         next_endpoints = _span_endpoints_of(new_carry[1])
         saved_ep = jax.device_put(next_endpoints, jax.memory.Space.Host) if offload_ep else next_endpoints
         saved_extra = (jax.tree.map(
-            lambda leaf: jax.device_put(leaf, jax.memory.Space.Host) if _is_float_leaf(leaf) else leaf,
+            lambda leaf: jax.device_put(leaf, jax.memory.Space.Host) if differentiable(leaf) else leaf,
             extra_i) if offload_ep else extra_i)
         return new_carry, (x_in, _strip_endpoints(b_in), bf_in, saved_ep, saved_extra, sown_i)
 
@@ -550,28 +524,10 @@ def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, 
     return (final_carry, sows_all), (init_ep_saved, x_ins, b_no_ep_ins, bf_ins, out_eps, extras)
 
 
-def _leaf_mesh_ctx(leaf):
-    """Enter `leaf`'s abstract mesh only when it differs from the current context mesh (e.g., an `Auto`
-    caller-mesh exit-coda leaf inside an `Explicit` gathered loop window)."""
-    from jax._src import mesh as mesh_lib
-
-    mesh = jax.typeof(leaf).sharding.mesh
-    if mesh.empty or mesh == mesh_lib.get_abstract_mesh():
-        return contextlib.nullcontext()
-    return jax.sharding.use_abstract_mesh(mesh)
-
-
-def _ct_zeros(leaf):
-    """Cotangent-typed zeros for `leaf`, keeping Explicit `unreduced`/`reduced` sharding, Manual varying
-    axes, and caller-mesh residency via `to_ct_aval`, `_leaf_mesh_ctx`, and `zero_like`."""
-    with _leaf_mesh_ctx(leaf):
-        return zero_like(jax.typeof(leaf).to_ct_aval())
-
-
 def _ct_add(acc, grad):
     """Accumulate `grad` into `acc` under `acc`'s own abstract mesh so caller-mesh leaves on `Auto` never
     collide with an enclosing `Explicit` region context."""
-    with _leaf_mesh_ctx(acc):
+    with on_own_mesh(acc):
         return jnp.add(acc, grad)
 
 
@@ -584,9 +540,9 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
     w, s, o, rngs_in, _x0, _b0, _bf0, rows_in, steps_in, cut_in, op_in, hoisted_in = operands
     d_final_carry, d_sows_all = cotangent
     inert_sow = jax.tree.map(
-        lambda leaf: None if _is_float_leaf(leaf) else np.zeros(leaf.shape[1:], float0), d_sows_all)
+        lambda leaf: None if differentiable(leaf) else np.zeros(leaf.shape[1:], float0), d_sows_all)
     d_sows_scan = jax.tree.map(
-        lambda leaf: leaf if _is_float_leaf(leaf) else jnp.zeros((window,), jnp.float32), d_sows_all)
+        lambda leaf: leaf if differentiable(leaf) else jnp.zeros((window,), jnp.float32), d_sows_all)
     s_diff, rebuild_s, s_cotangents = _split_diff(s)
     o_diff, rebuild_o, o_cotangents = _split_diff(o)
     op_diff, rebuild_op, op_cotangents = _split_diff(op_in)
@@ -634,9 +590,9 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
 
         return jax.lax.cond(s_i >= 1, run_bwd, lambda acc: (acc, zero_row), carried)
 
-    start = (d_final_carry, jax.tree.map(_ct_zeros, w), jax.tree.map(_ct_zeros, s_diff),
-             jax.tree.map(_ct_zeros, o_diff), jax.tree.map(_ct_zeros, op_diff),
-             jax.tree.map(_ct_zeros, h_diff))
+    start = (d_final_carry, jax.tree.map(zero_cotangent, w), jax.tree.map(zero_cotangent, s_diff),
+             jax.tree.map(zero_cotangent, o_diff), jax.tree.map(zero_cotangent, op_diff),
+             jax.tree.map(zero_cotangent, h_diff))
     xs = (jnp.arange(window, dtype=jnp.int32), rows_in, steps_in, rngs_in, x_ins, b_no_ep_ins, bf_ins,
           d_sows_scan)
     ((d_x0, d_b0, d_bf0), d_w_total, d_s_total, d_o_total, d_op_diff_total,
@@ -649,7 +605,7 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
             slots.extend((None, leaf) for leaf in jax.tree.leaves(raw_group))
         else:
             slots.extend((grad, None) for grad in jax.tree.leaves(grad_group))
-    return tuple(_zero_for(leaf) if grad is None else grad for grad, leaf in (slots[i] for i in live))
+    return tuple(zero_cotangent(leaf) if grad is None else grad for grad, leaf in (slots[i] for i in live))
 
 
 def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tuple, *, exits: bool):
@@ -839,5 +795,4 @@ def sown_where(function, collections: tuple[str, ...], valid: jax.Array):
 
 def _stopped(tree):
     """`tree` with every float leaf cut from the gradient, every other leaf as it is."""
-    return jax.tree.map(lambda leaf: jax.lax.stop_gradient(leaf) if isinstance(leaf, jax.Array)
-                        and jnp.issubdtype(leaf.dtype, jnp.inexact) else leaf, tree)
+    return jax.tree.map(lambda leaf: jax.lax.stop_gradient(leaf) if differentiable(leaf) else leaf, tree)

@@ -20,7 +20,7 @@ import bisect
 import dataclasses
 import functools
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 import grain.experimental as gx
@@ -159,16 +159,80 @@ def _microbatch_order(works: Sequence[int], batch: int, balance: WorkBalance, wi
     return order + list(range(whole, len(works)))
 
 
+def resolved_dealing(rules: Mapping[str, object]) -> str:
+    """Resolved balance dealing rule from a plan's `rules` mapping (`WorkBalance.LEGACY_DEALING` for
+    saved legacy checkpoints, else `WorkBalance.DEALING`; row 19267)."""
+    if rules.get("balance") == WorkBalance.LEGACY_DEALING:
+        return WorkBalance.LEGACY_DEALING
+    return WorkBalance.DEALING
+
+
+def prior_dealings(phase: int, dealings: Mapping[int, str]) -> tuple[str, ...]:
+    """Per-phase resolved balance dealing tuple for phases `[0, phase)` (row 19267)."""
+    return tuple(dealings.get(index, WorkBalance.DEALING) for index in range(phase))
+
+
+def saved_phase_dealings(
+    plan: Mapping[str, object] | None, completed: int, *, unread: bool
+) -> dict[int, str]:
+    """Per-phase resolved balance dealing rules carried by a saved `PhasedStream` plan (row 19267)."""
+    if plan is None:
+        return {}
+    plans = plan.get("phases") if "phases" in plan else [plan]
+    if not isinstance(plans, list):
+        return {}
+    covered = plans[:completed] if unread else plans
+    return {
+        index: resolved_dealing(rules)
+        for index, phase_plan in enumerate(covered)
+        if isinstance(phase_plan, Mapping) and isinstance(rules := phase_plan.get("rules"), Mapping)
+    }
+
+
+def match_completed_dealings(
+    saved: Sequence[str], phase: int, identity: Callable[[int, str], str],
+    version: int | None, shares: int | None,
+) -> dict[int, str] | None:
+    """Match saved completed-phase identities (`saved[:phase]`) under one `(version, unstated, published)`
+    form, admitting historical `WorkBalance.LEGACY_DEALING` per phase and returning each completed phase's
+    matched dealing rule, or None on mismatch (row 19267)."""
+    from dew.data.plan import PLAN_VERSIONS, PUBLISHED_FORMS, described_under, shares_unstated
+
+    if len(saved) < phase:
+        return None
+
+    def match_form(unstated: int | None) -> dict[int, str] | None:
+        with shares_unstated(unstated):
+            for form in PUBLISHED_FORMS:
+                with form():
+                    resolved: dict[int, str] = {}
+                    for index in range(phase):
+                        target = saved[index]
+                        if target == identity(index, WorkBalance.DEALING):
+                            resolved[index] = WorkBalance.DEALING
+                        elif target == identity(index, WorkBalance.LEGACY_DEALING):
+                            resolved[index] = WorkBalance.LEGACY_DEALING
+                        else:
+                            break
+                    else:
+                        return resolved
+        return None
+
+    with described_under(PLAN_VERSIONS[-1] if version is None else version):
+        matched = match_form(None)
+        return matched if matched is not None or shares is None else match_form(shares)
+
+
 def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, window: int, *, shares: int = 1,
-                   shards: int = 1) -> list[int]:
+                   shards: int = 1, dealing: str = WorkBalance.DEALING) -> list[int]:
     """The places of a window's rows (each of `works`) in the order they are given: each step's `batch`
     rows over `shares` shares (each taking every `shares`-th) and `shards` row shards a share (each taking
-    its consecutive rows), at each place on a row shard a stratum of like work, alike on every shard. The
-    window's steps take one row of each `balance.steps` of like rank, so every step's work is alike and
-    each step holds one set of rows at any count of shares or shards; the window's `window`th draw (by
-    `balance.seed`) orders its steps and deals each stratum's rows among the shards. Its rows past its last
-    whole step keep their order. A balance dealing among microbatches deals as it did then
-    (`_microbatch_order`)."""
+    its consecutive rows), at each place on a row shard a stratum of like work, alike on every shard. New
+    runs (`WorkBalance.DEALING`) deal one contiguous block of `batch` like-ranked rows per step cut into
+    contiguous strata across the shards (row 18905); resumed checkpoints saved under
+    `WorkBalance.LEGACY_DEALING` (`'row-shard-strata'`) replay their original `steps`-strided order across
+    any count of shares or shards (row 19267). Its rows past its last whole step keep their order. A balance
+    dealing among microbatches deals as it did then (`_microbatch_order`)."""
     if balance.split is not None:
         return _microbatch_order(works, batch, balance, window, balance.split, shares=shares)
     steps = len(works) // batch
@@ -178,10 +242,11 @@ def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, windo
     order = []
     places = batch // spread
     for step in map(int, draws.permutation(steps)):
-        # One contiguous block of `batch` like-ranked rows per step (so each step holds one set of rows at
-        # any count of shares or shards), cut into `places` contiguous strata of `spread` consecutive ranks
-        # dealt across the shards so synchronous microbatches stay balanced across ranks (row 18905).
-        held = ranked[step * batch:(step + 1) * batch]
+        if dealing == WorkBalance.LEGACY_DEALING:
+            held = [ranked[at + (step if at // steps % 2 == 0 else steps - 1 - step)]
+                    for at in range(0, whole, steps)]
+        else:
+            held = ranked[step * batch:(step + 1) * batch]
         dealt = [0] * batch
         for at in range(places):
             stratum = held[at * spread:(at + 1) * spread]
@@ -252,6 +317,7 @@ class Balanced(WindowOrder):
     field: str
     shares: int = 1
     shards: int = 1
+    dealing_rule: str = WorkBalance.DEALING
     name: ClassVar[str] = "WorkBalancedDatasetIterator"
 
     def sized(self, window: int) -> int:
@@ -261,7 +327,8 @@ class Balanced(WindowOrder):
         works = [row_work(row, self.field) for row in records]
         batch = self.dealing.window(window)[2]
         return [records[place] for place in balanced_order(works, batch, self.balance, window,
-                                                            shares=self.shares, shards=self.shards)]
+                                                            shares=self.shares, shards=self.shards,
+                                                            dealing=self.dealing_rule)]
 
 
 class WorkBalanced(pygrain.IterDataset[Batch]):
@@ -272,9 +339,9 @@ class WorkBalanced(pygrain.IterDataset[Batch]):
     (`dew.data.ordering.Windowed`)."""
 
     def __init__(self, parent: pygrain.IterDataset[Batch], balance: WorkBalance, dealing: Dealing, field: str,
-                 *, shares: int = 1, shards: int = 1):
+                 *, shares: int = 1, shards: int = 1, dealing_rule: str = WorkBalance.DEALING):
         super().__init__(parent)
-        self._rows, self._order = parent, Balanced(balance, dealing, field, shares, shards)
+        self._rows, self._order = parent, Balanced(balance, dealing, field, shares, shards, dealing_rule)
 
     def __iter__(self) -> Windowed:
         return Windowed(self._rows.__iter__(), self._order)
@@ -290,10 +357,12 @@ class WorkBalancedRows[Item](Placed[Item]):
     resumed at another count trains them."""
 
     def __init__(self, given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance,
-                 dealing: Dealing, field: str, *, shares: int = 1, shards: int = 1):
+                 dealing: Dealing, field: str, *, shares: int = 1, shards: int = 1,
+                 dealing_rule: str = WorkBalance.DEALING):
         super().__init__(given)
         self._given, self._rows, self._balance, self._dealing = given, rows, balance, dealing
         self._field, self._shares, self._shards = field, shares, shards
+        self._dealing_rule = dealing_rule
         self._window: tuple[int, int, list[int]] | None = None
 
     def __len__(self) -> int:
@@ -309,7 +378,8 @@ class WorkBalancedRows[Item](Placed[Item]):
             # A row the read drops (None) holds no work.
             works = [0 if (row := self._rows[at]) is None else row_work(row, self._field) for at in held]
             dealt = number, start, balanced_order(works, batch, self._balance, number,
-                                                  shares=self._shares, shards=self._shards)
+                                                  shares=self._shares, shards=self._shards,
+                                                  dealing=self._dealing_rule)
             self._window = dealt
         _, start, order = dealt
         return start + order[index - start]
@@ -630,9 +700,11 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
     if over is not None and over.ramp and delivers(pipeline):
         rows = _delivered_stream(build, rows, pipeline, over, batching.size)
     if (hold := build.held(pipeline, pipeline.batch_at)) is None:
-        return WorkBalanced(rows, balance, dealt, field, shares=shares, shards=shards)
+        return WorkBalanced(rows, balance, dealt, field, shares=shares, shards=shards,
+                            dealing_rule=build.balance_dealing)
     units = Numbered(rows, reach=build.holding(pipeline, pipeline.batch_at, hold, apart=False).reach)
-    return Completed(WorkBalanced(units, balance, dealt, field, shares=shares, shards=shards))
+    return Completed(WorkBalanced(units, balance, dealt, field, shares=shares, shards=shards,
+                                  dealing_rule=build.balance_dealing))
 
 
 def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition
@@ -648,7 +720,8 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
     dealt_legacy(stage.size, partition.count, balance)
 
     def order(given: pygrain.MapDataset) -> pygrain.MapDataset:
-        return dealt_rows(given, rows, balance, field, partition, stage.size)
+        return dealt_rows(given, rows, balance, field, partition, stage.size,
+                          dealing_rule=build.balance_dealing)
 
     hold = build.held(pipeline, pipeline.batch_at)
     if hold is None:
@@ -658,7 +731,8 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
 
 
 def dealt_rows(given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance, field: str,
-               partition: DataPartition, size: int) -> WorkBalancedRows:
+               partition: DataPartition, size: int, *, dealing_rule: str = WorkBalance.DEALING
+               ) -> WorkBalancedRows:
     """A global order's `given` rows balanced whole by block of `rows`' work in batches of `size`, as
     `partition`'s readers cut them (`WorkBalancedRows`): each window where the steps its ramp takes of the
     order place it (`dealing`), each share's rows dealt among its row shards, or among its microbatches
@@ -666,4 +740,4 @@ def dealt_rows(given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: Wor
     (`dew.data.compile._drawn_order`) take (row 17633: the twin dealt the rows as one share would)."""
     shards = 1 if balance.split is not None else partition.row_multiple
     return WorkBalancedRows(given, rows, balance, dealing(balance, size, partition.ramp), field,
-                            shares=partition.count, shards=shards)
+                            shares=partition.count, shards=shards, dealing_rule=dealing_rule)

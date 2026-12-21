@@ -1179,6 +1179,8 @@ class _Build:
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
     """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
     reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
+    balance_dealing: str = WorkBalance.DEALING
+    """Resolved `WorkBalance` dealing rule for training reads (row 19267)."""
     DRAWN: ClassVar[str] = "drawn"
     """The `phases` rule a phase of a global order records where it continues a corpus past places the run
     trained out of order (`skipped`): where an earlier phase read it, as the order's twin of draws traces
@@ -1186,16 +1188,7 @@ class _Build:
     count of records its mix drew, as every phase did before (a plan of 13 still does)."""
 
     def rules(self, pipeline: Pipeline) -> dict[str, str]:
-        """The rules deciding which rows come next that a read of `pipeline` by this build reads by, each
-        its owner's one statement (docs/design/data.md, the rules): how its steps are named
-        (`dew.data.plan.IDENTITY`), a shuffle's key (`SHUFFLE`), a mix's schedule (`dew.data.mixing.MIX`),
-        where its loading workers read its inputs in their order, how they are dealt
-        (`dew.data.elastic_order.DEALING`), how a phase continues a corpus an earlier phase read out of
-        order (`DRAWN`), how a batched step's empty groups are refused
-        (`dew.data.pipeline.BatchedGroups.REFUSALS`), how a random step after an expansion draws
-        (`dew.data.handoff.EXPANDED_DRAWS`), how a training read's balance deals its rows
-        (`dew.data.pipeline.WorkBalance.DEALING`); only those the read uses, and none its lowering takes
-        (`noted`). A plan records them (`dew.data.plan.Plan.rules`) and a resume compares them."""
+        """Rules deciding row order for `pipeline` (`Plan.rules`, docs/design/data.md)."""
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
         from dew.data.plan import IDENTITY
@@ -1217,7 +1210,7 @@ class _Build:
                 **({"batched": BatchedGroups.REFUSALS} if batched else {}),
                 **({"best_fit": Pack.RANKING} if ranked else {}),
                 **({"expanded_draws": EXPANDED_DRAWS} if drawn else {}),
-                **({"balance": WorkBalance.DEALING} if WorkBalance.DEALING in dealt else {})}
+                **({"balance": self.balance_dealing} if WorkBalance.DEALING in dealt else {})}
 
     def accepted(self, parent: pygrain.IterDataset, name: str, label: str, **counter: Unpack[_Counter]
                  ) -> Accepted:
@@ -2188,10 +2181,12 @@ class _Build:
         """This share's batches, through the stages after the batch."""
         return iter(self.made(pipeline, partition, fill=fill).read)
 
-    def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
-             ) -> Lowered:
+    def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True,
+             balance_dealing: str | None = None) -> Lowered:
         """This share's batches past its batch, as datasets none started, with the rules its lowering took."""
-        making = dataclasses.replace(self, noted={})
+        making = dataclasses.replace(
+            self, noted={},
+            balance_dealing=self.balance_dealing if balance_dealing is None else balance_dealing)
         stream, after = making.batched(pipeline, partition, offset, fill=fill)
         return Lowered(making.after_batch(stream, after, pipeline, partition), making.noted)
 
