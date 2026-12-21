@@ -1066,10 +1066,10 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
     """An opt-in tuning run's program and what it may launch (`reach`, its last lowering's): what `lower()`
     lowers with every launch's config settled across the pool (or locally when `collective=False`). Process 0
     takes its stored pick for each launch the lowering records (`seen`), `measure` measuring and storing one
-    for a launch without where it has its device to itself; every process takes exactly process 0's configs (`_settle`), lowering again
-    where that changes a traced config; a launch without a pick takes its heuristic. Measuring a step
-    reaching no launch of Dew's (`_reached`) whose Triton kernels are another library's is refused
-    (`Untunable`). A GPU running Dew's Pallas kernels (`generation.triton_runs`) and a TPU core the trace
+    for a launch without where it has its device to itself; every process takes exactly process 0's configs
+    (`_settle`), lowering again where that changes a traced config; a launch without a pick takes its
+    heuristic. Measuring a step reaching no launch of Dew's (`_reached`) whose Triton kernels are another
+    library's is refused (`Untunable`). A GPU running Dew's Pallas kernels (`generation.triton_runs`) and a
     targets and the process runs on (`_on_its_tpu`) are tuned alike, each timed as its device reads it
     (`dew.telemetry.benchmark.device_time`); anywhere else the program is lowered as it is."""
     if not (generation.triton_runs() or _on_its_tpu()):

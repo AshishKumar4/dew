@@ -1231,7 +1231,7 @@ program traced naming them is never run, nor a body rewritten under it reused, w
 other way; no kernel's price or name states it (a name of no launch's). Made after every other context, so
 none's label (`STATE_LABELS`, by its order) moves and no price kept under one is named anew."""
 
-TUNING_READS = _context(default_value=False, priced=False)
+TUNING_READS = _context(default_value=0, priced=False)
 """Whether traces read stored tuning picks (`tuning.reading`), keyed in JAX's trace context so a tuned
 trace never aliases an earlier untuned trace of the same `jax.jit` callable without renumbering earlier
 `STATE_LABELS` entries (row 18968)."""
