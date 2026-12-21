@@ -95,6 +95,38 @@ def pair_numbers(batch, halved: bool = False) -> tuple[jax.Array, int]:
     return jnp.where(real, (jnp.cumsum(opened) - opened)[:, None] + local, 0), count
 
 
+def _row_sequence_reduce(anchor: jax.Array, operands: tuple[jax.Array, ...], local_fn):
+    """Run `local_fn(*operands)` per Explicit row/sequence shard and sum every output leaf across Explicit
+    sequence axes without gathering `[R, W]` token arrays (row 18992)."""
+    placed = explicit_placement(jax.typeof(anchor))
+    if placed is None:
+        return local_fn(*operands)
+    row_part, seq_part = spec_partitions(placed.spec, 2)
+    exp = frozenset(placed.mesh.explicit_axes) - frozenset(placed.mesh.manual_axes)
+    row_exp = tuple(a for a in mesh_axes(row_part) if a in exp)
+    seq_exp = tuple(a for a in mesh_axes(seq_part) if a in exp)
+    axes = frozenset((*row_exp, *seq_exp))
+    if not axes:
+        return local_fn(*operands)
+    row_spec = row_exp[0] if len(row_exp) == 1 else (row_exp or None)
+    seq_spec = seq_exp[0] if len(seq_exp) == 1 else (seq_exp or None)
+    in_spec = jax.sharding.PartitionSpec(row_spec, seq_spec)
+    out_spec = jax.sharding.PartitionSpec(row_spec, None)
+    seq_axis = seq_exp[0] if len(seq_exp) == 1 else seq_exp
+
+    def mapped(*args):
+        result = local_fn(*args)
+        return jax.tree.map(lambda leaf: jax.lax.psum(leaf, seq_axis), result) if seq_exp else result
+
+    sample = jax.eval_shape(local_fn, *operands)
+    out_specs = jax.tree.map(lambda _: out_spec, sample)
+    with anchor_mesh_scope(anchor)[0]:
+        return jax.shard_map(
+            mapped, mesh=placed.mesh, axis_names=axes,
+            in_specs=(in_spec,) * len(operands), out_specs=out_specs, check_vma=False,
+        )(*operands)
+
+
 def _row_pair_sums(values: jax.Array, chosen: jax.Array, rejected: jax.Array,
                    targets: jax.Array, pairs: int) -> tuple[jax.Array, jax.Array]:
     """Sum per-token `values` into `[R, pairs]` chosen/rejected pair totals row-locally, combining only
@@ -111,35 +143,7 @@ def _row_pair_sums(values: jax.Array, chosen: jax.Array, rejected: jax.Array,
 
         return jax.vmap(one_row)(v, cm, rm, t)
 
-    placed = explicit_placement(jax.typeof(values))
-    if placed is None:
-        return local_rows(values, chosen, rejected, targets)
-    row_part, seq_part = spec_partitions(placed.spec, 2)
-    exp = frozenset(placed.mesh.explicit_axes) - frozenset(placed.mesh.manual_axes)
-    row_exp = tuple(a for a in mesh_axes(row_part) if a in exp)
-    seq_exp = tuple(a for a in mesh_axes(seq_part) if a in exp)
-    axes = frozenset((*row_exp, *seq_exp))
-    if not axes:
-        return local_rows(values, chosen, rejected, targets)
-    row_spec = row_exp[0] if len(row_exp) == 1 else (row_exp or None)
-    seq_spec = seq_exp[0] if len(seq_exp) == 1 else (seq_exp or None)
-    in_spec = jax.sharding.PartitionSpec(row_spec, seq_spec)
-    out_spec = jax.sharding.PartitionSpec(row_spec, None)
-
-    def mapped(v, cm, rm, t):
-        c, r = local_rows(v, cm, rm, t)
-        if seq_exp:
-            axis_name = seq_exp[0] if len(seq_exp) == 1 else seq_exp
-            c = jax.lax.psum(c, axis_name)
-            r = jax.lax.psum(r, axis_name)
-        return c, r
-
-    with anchor_mesh_scope(values)[0]:
-        return jax.shard_map(
-            mapped, mesh=placed.mesh, axis_names=axes,
-            in_specs=(in_spec, in_spec, in_spec, in_spec),
-            out_specs=(out_spec, out_spec), check_vma=False,
-        )(values, chosen, rejected, targets)
+    return _row_sequence_reduce(values, (values, chosen, rejected, targets), local_rows)
 
 
 def _row_pair_present(pair_ids: jax.Array, pairs: int) -> jax.Array:
@@ -150,34 +154,7 @@ def _row_pair_present(pair_ids: jax.Array, pairs: int) -> jax.Array:
             lambda pr: jax.ops.segment_sum((pr > 0).astype(jnp.int32), pr, num_segments=pairs + 1)[1:]
         )(ids)
 
-    placed = explicit_placement(jax.typeof(pair_ids))
-    if placed is None:
-        return local_counts(pair_ids) > 0
-    row_part, seq_part = spec_partitions(placed.spec, 2)
-    exp = frozenset(placed.mesh.explicit_axes) - frozenset(placed.mesh.manual_axes)
-    row_exp = tuple(a for a in mesh_axes(row_part) if a in exp)
-    seq_exp = tuple(a for a in mesh_axes(seq_part) if a in exp)
-    axes = frozenset((*row_exp, *seq_exp))
-    if not axes:
-        return local_counts(pair_ids) > 0
-    row_spec = row_exp[0] if len(row_exp) == 1 else (row_exp or None)
-    seq_spec = seq_exp[0] if len(seq_exp) == 1 else (seq_exp or None)
-    in_spec = jax.sharding.PartitionSpec(row_spec, seq_spec)
-    out_spec = jax.sharding.PartitionSpec(row_spec, None)
-
-    def mapped(ids):
-        counts = local_counts(ids)
-        if seq_exp:
-            axis_name = seq_exp[0] if len(seq_exp) == 1 else seq_exp
-            counts = jax.lax.psum(counts, axis_name)
-        return counts
-
-    with anchor_mesh_scope(pair_ids)[0]:
-        counts = jax.shard_map(
-            mapped, mesh=placed.mesh, axis_names=axes,
-            in_specs=(in_spec,), out_specs=out_spec, check_vma=False,
-        )(pair_ids)
-    return counts > 0
+    return _row_sequence_reduce(pair_ids, (pair_ids,), local_counts) > 0
 
 
 def _halves(values: jax.Array, batch, scored: jax.Array, halved: bool,

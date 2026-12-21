@@ -1187,9 +1187,10 @@ def drop_leading(sharding: jax.sharding.NamedSharding, count: int = 1, *,
 def leading_row(stacked, index: tuple[int, ...]):
     """`stacked`'s row at `index`, the indices of its leading (stacked) axes, taken where it lies: a JAX array
     an Explicit axis splits (a stage-local store's leaf on its `stage` axis, `StageLocal`) placed as its own
-    spec past those axes, as JAX's gather of an Explicit dimension needs stated (`out_sharding`); any other
-    array, a host array or a leaf read as it is read (`quantization.PackedDecode`, `StoredRow`) among them,
-    by its own indexing."""
+    spec past those axes (`drop_leading`), selecting the indexed row on its owning shard before communicating
+    only that single row across split leading axes instead of gathering the whole bank; any other array, a
+    host array or a leaf read as it is read (`quantization.PackedDecode`, `StoredRow`) among them, by its own
+    indexing."""
     if not index:
         return stacked
     placed = explicit_spec(stacked) if isinstance(stacked, jax.Array) else None
@@ -1198,9 +1199,46 @@ def leading_row(stacked, index: tuple[int, ...]):
     raw = explicit_placement(jax.typeof(stacked))
     assert raw is not None
     out_sharding = drop_leading(raw, len(index))
-    if any(entry is not None for entry in spec_partitions(raw.spec, stacked.ndim)[:len(index)]):
-        stacked = jax.sharding.reshard(stacked, prefix_whole(out_sharding, len(index)))
-    return stacked.at[index].get(out_sharding=out_sharding)
+    parts = spec_partitions(raw.spec, stacked.ndim)
+    lead_parts = parts[:len(index)]
+    exp = frozenset(raw.mesh.explicit_axes) - frozenset(raw.mesh.manual_axes)
+    lead_axes = tuple(a for entry in lead_parts for a in mesh_axes(entry) if a in exp)
+    if not lead_axes:
+        return stacked.at[index].get(out_sharding=out_sharding)
+    lead_spec = jax.sharding.PartitionSpec(
+        *(tuple(a for a in mesh_axes(entry) if a in exp) or None for entry in lead_parts),
+        *(None,) * (stacked.ndim - len(index)),
+    )
+    normalized = tuple(idx % stacked.shape[d] for d, idx in enumerate(index))
+
+    def take_one(local):
+        owns = jnp.asarray(True)
+        loc_idx: list[int | jax.Array] = []
+        for d, idx in enumerate(normalized):
+            dim_axes = tuple(a for a in mesh_axes(lead_parts[d]) if a in exp)
+            if not dim_axes:
+                loc_idx.append(idx)
+                continue
+            shards = math.prod(raw.mesh.shape[a] for a in dim_axes)
+            local_dim = stacked.shape[d] // shards
+            rank = jax.lax.axis_index(dim_axes[0] if len(dim_axes) == 1 else dim_axes)
+            start = rank * local_dim
+            owns = owns & (idx >= start) & (idx < start + local_dim)
+            loc_idx.append(jnp.clip(idx - start, 0, local_dim - 1))
+        inner_mesh = jax.sharding.get_abstract_mesh()
+        inner_out = jax.sharding.NamedSharding(inner_mesh, out_sharding.spec)
+        row = local.at[tuple(loc_idx)].get(out_sharding=inner_out)
+        if row.dtype == jnp.bool_:
+            contrib = jnp.where(owns, row.astype(jnp.uint8), jnp.uint8(0))
+            return jax.lax.psum(contrib, lead_axes) != 0
+        contrib = jnp.where(owns, row, jnp.zeros((), row.dtype))
+        return jax.lax.psum(contrib, lead_axes)
+
+    with anchor_mesh_scope(stacked)[0]:
+        return jax.jit(jax.shard_map(
+            take_one, mesh=raw.mesh, axis_names=frozenset(lead_axes),
+            in_specs=(lead_spec,), out_specs=jax.sharding.PartitionSpec(), check_vma=False,
+        ))(stacked)
 
 
 def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding | None:

@@ -378,6 +378,92 @@ def _check_ppo_rescoring_and_kl_advantage_skip(sched_mod, sessions_mod) -> None:
     np.testing.assert_array_equal(np.asarray(penalized_batch[TOKEN_REWARDS_KEY]), expected_rewards)
     assert not np.array_equal(np.asarray(penalized_batch[RETURNS_KEY]),
                               np.asarray(unpenalized_batch[RETURNS_KEY]))
+    _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch)
+
+
+def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
+    """Verify PPO critic `ForkedCalls` contract on live `share`, unified admission+pack share policy on phase
+    switch, and unit-temperature synchronous rescoring when rollouts carry recorded top-p support."""
+    import dataclasses
+
+    from flax import linen as nn
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.progress import Progress
+    from dew.objectives.rl.ppo import PPOObjective
+    from dew.objectives.rl.scheduler import RolloutScheduler, Synchronous, scored_rows
+    from dew.objectives.rl.sessions import (
+        FORK_PARENTS_KEY,
+        SUPPORT_KEY,
+        Call,
+        Session,
+        Status,
+    )
+
+    class _NoForkCritic(nn.Module):
+        @nn.compact
+        def __call__(self, ids, *, segment_ids=None, positions=None, train: bool = False):
+            del segment_ids, positions, train
+            return jnp.zeros(ids.shape, jnp.float32)
+
+    fork_actor = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=2,
+                                   mlp_features=16, max_seq_len=16)
+    ppo_nofork = PPOObjective(fork_actor, 12, critic=_NoForkCritic())
+    assert ppo_nofork.actor.shares_prefixes(train=True) and not ppo_nofork.shares_prefixes(train=True)
+    assert sched_mod._objective_shares(ppo_nofork, True) is False
+    assert sched_mod._objective_shares(ppo_nofork.actor, False) is True
+
+    class _SupportCollector:
+        width = 12
+
+        def rows(self, tasks: int, samples: int) -> int:
+            return tasks * samples
+
+        def collect(self, tasks, samples: int, snapshot):
+            del snapshot
+            out = []
+            for task in tasks:
+                for idx in range(samples):
+                    call = Call(
+                        prompt=(1, 2, 3), completion=(4, 5), raw_log_probs=(-1.0, -1.0),
+                        support=((4, 5, 6), (5, 6, 7)), version=0,
+                    )
+                    out.append(Session(task=task.id, group=task.id, sample=idx, calls=(call,),
+                                       reward=float(idx), status=Status.COMPLETED))
+            return out
+
+    actor_unit = GRPOObjective(fork_actor, 11, sampling_temperature=1.0)
+    unit_state, _, _ = Trainer(
+        actor_unit, optax.sgd(0.0), key=jax.random.key(0),
+        advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
+    ).place()
+    seen_shares: list[bool] = []
+    real_planned = sched_mod.planned
+
+    def spy_planned(*args, **kwargs):
+        seen_shares.append(bool(kwargs.get("share")))
+        return real_planned(*args, **kwargs)
+
+    # Construction scorer refuses sharing (`ppo_nofork`), while live objective enables it (`actor_unit`).
+    sched = RolloutScheduler(Synchronous(_SupportCollector()), groups=2, scorer=ppo_nofork)
+    assert sched.share is False and Synchronous(_SupportCollector(), rescores=True).rescores_for(None)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sched_mod, "planned", spy_planned)
+        packed = sched(unit_state, task_batch, jax.random.key(9), objective=actor_unit)
+    assert seen_shares and all(seen_shares)
+    assert FORK_PARENTS_KEY in packed and SUPPORT_KEY in packed
+    expected_lp = scored_rows(actor_unit, unit_state.variables, packed, Progress(unit_state.updates))
+    np.testing.assert_array_equal(np.asarray(packed[OLD_LOG_PROBS_KEY]), expected_lp)
+    # Invoking the same scheduler under `ppo_nofork` keeps `share=False` in both admission and pack.
+    seen_shares.clear()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sched_mod, "planned", spy_planned)
+        packed_nf = sched(
+            dataclasses.replace(unit_state, variables={"params": {"policy": unit_state.variables["params"]}}),
+            task_batch, jax.random.key(10), objective=ppo_nofork,
+        )
+    assert seen_shares and not any(seen_shares)
+    assert FORK_PARENTS_KEY not in packed_nf
 
 
 COUNT_HIGH = 11

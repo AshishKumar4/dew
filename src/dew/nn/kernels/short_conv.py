@@ -201,33 +201,66 @@ def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float
     return convolved(x, taps, bias, valid, documents)
 
 
+def with_whole_sequence(x, seq_operands: tuple, body):
+    """Run `body(x, *seq_operands)` with Explicit axis-1 sequence splits made whole before padding/shifts,
+    then restore axis-1 placement on every returned array (rows 18819, 19013)."""
+    from dew.mesh import explicit_placement, mesh_axes, spec_partitions, whole_along, with_partitions
+
+    placed = explicit_placement(jax.typeof(x))
+    seq_entry = None if placed is None or x.ndim < 2 else spec_partitions(placed.spec, x.ndim)[1]
+    seq_axes = () if placed is None else tuple(
+        a for a in mesh_axes(seq_entry) if a in placed.mesh.explicit_axes)
+    if not seq_axes:
+        return body(x, *seq_operands)
+    assert placed is not None
+    x_whole = whole_along(x, 1)
+    seq_whole = tuple(None if arr is None else whole_along(arr, 1) for arr in seq_operands)
+    out = body(x_whole, *seq_whole)
+
+    def restore(leaf):
+        if not isinstance(leaf, jax.Array) or leaf.ndim < 2:
+            return leaf
+        cur = explicit_placement(jax.typeof(leaf))
+        if cur is None:
+            return leaf
+        entries = list(spec_partitions(cur.spec, leaf.ndim))
+        entries[1] = seq_entry
+        return jax.sharding.reshard(
+            leaf, jax.sharding.NamedSharding(cur.mesh, with_partitions(cur.spec, tuple(entries))))
+
+    return jax.tree.map(restore, out)
+
+
 def xla_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, segments=None,
                parts: Sequence[tuple[int, int | None]] | None = None,
                dtype=None) -> jax.Array | tuple[jax.Array, ...]:
     """`causal_conv1d`'s arithmetic in XLA: a CPU's and a TPU's, and the oracle of the GPU's kernels."""
-    dtype = x.dtype if dtype is None else jnp.dtype(dtype)
-    _, taps_width = kernel.shape
-    length = x.shape[1]
-    wide = jnp.promote_types(at_least_fp32(x.dtype), dtype)
-    padded = jnp.pad(x, ((0, 0), (taps_width - 1, 0), (0, 0))).astype(wide)
-    taps = kernel.astype(wide)
+    def run(x_in, valid_in, segments_in):
+        out_dtype = x_in.dtype if dtype is None else jnp.dtype(dtype)
+        _, taps_width = kernel.shape
+        length = x_in.shape[1]
+        wide = jnp.promote_types(at_least_fp32(x_in.dtype), out_dtype)
+        padded = jnp.pad(x_in, ((0, 0), (taps_width - 1, 0), (0, 0))).astype(wide)
+        taps = kernel.astype(wide)
 
-    def read(tap):
-        """The tokens `taps_width - 1 - tap` before each, those of its own document."""
-        window = padded[:, tap:tap + length]
-        if segments is None:
-            return window
-        before = jnp.pad(segments, ((0, 0), (taps_width - 1, 0)))[:, tap:tap + length]
-        return jnp.where((before == segments)[..., None], window, 0)
+        def read(tap):
+            """The tokens `taps_width - 1 - tap` before each, those of its own document."""
+            window = padded[:, tap:tap + length]
+            if segments_in is None:
+                return window
+            before = jnp.pad(segments_in, ((0, 0), (taps_width - 1, 0)))[:, tap:tap + length]
+            return jnp.where((before == segments_in)[..., None], window, 0)
 
-    spread_bias = None if bias is None else conv_bias(bias.astype(wide), x.shape[:2])
-    windows = preactivation([read(tap) for tap in range(taps_width)], spread_taps(taps, x.shape[:2]),
-                            spread_bias)
-    if activation:
-        windows = silu(windows)
-    if valid is not None:
-        windows = jnp.where(valid[:, :, None], windows, 0)
-    return conv_pieces(windows, parts, dtype)
+        spread_bias = None if bias is None else conv_bias(bias.astype(wide), x_in.shape[:2])
+        windows = preactivation([read(tap) for tap in range(taps_width)],
+                                spread_taps(taps, x_in.shape[:2]), spread_bias)
+        if activation:
+            windows = silu(windows)
+        if valid_in is not None:
+            windows = jnp.where(valid_in[:, :, None], windows, 0)
+        return conv_pieces(windows, parts, out_dtype)
+
+    return with_whole_sequence(x, (valid, segments), run)
 
 
 def conv_pieces(convolved, parts, dtype):

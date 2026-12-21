@@ -939,6 +939,66 @@ def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
                          for i in range(2)], axis=0)
     gv, rv = np.asarray(vmapped, np.float64), np.asarray(ref_vmap, np.float64)
     assert_rows_near(gv.reshape(-1, gv.shape[-1]), rv.reshape(-1, rv.shape[-1]), "vmap conv1d", scaled=1e-5)
+    _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rng)
+
+
+def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rng) -> None:
+    """Verify Explicit `sequence=2` `entered_conv1d`/`causal_conv1d`, `slice_sequence` preserving `reduced`
+    without gather, and `leading_row` communicating only a single indexed row across Explicit `stage=2`."""
+    from jax.sharding import NamedSharding
+    from reference_error import assert_rows_near
+
+    from dew.mesh import slice_sequence
+    from dew.nn.linear import causal_conv1d, entered_conv1d
+    from dew.nn.sharding import leading_row
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    x_np = rng.standard_normal((2, 8, 4)).astype(np.float32)
+    k_np = rng.standard_normal((4, 3)).astype(np.float32)
+    h_np = rng.standard_normal((2, 1, 2, 4)).astype(np.float32)
+    v_np = np.ones((2, 8), bool)
+    d_np = np.ones((2, 8), np.int32)
+    e_np = np.ones((2, 1), np.int32)
+    ref_c = np.asarray(causal_conv1d(jnp.asarray(x_np), jnp.asarray(k_np), valid=jnp.asarray(v_np),
+                                     segments=jnp.asarray(d_np)))
+    ref_e = np.asarray(entered_conv1d(jnp.asarray(x_np), jnp.asarray(k_np), jnp.asarray(v_np),
+                                      jnp.asarray(d_np), jnp.asarray(h_np), jnp.asarray(e_np)))
+    sp_3d = NamedSharding(seq_mesh, P("fsdp", "sequence", None))
+    sp_2d = NamedSharding(seq_mesh, P("fsdp", "sequence"))
+    sh_x = jax.device_put(jnp.asarray(x_np), sp_3d)
+    sh_k = jax.device_put(jnp.asarray(k_np), NamedSharding(seq_mesh, P()))
+    sh_h = jax.device_put(jnp.asarray(h_np), NamedSharding(seq_mesh, P("fsdp", None, None, None)))
+    sh_v, sh_d = jax.device_put(jnp.asarray(v_np), sp_2d), jax.device_put(jnp.asarray(d_np), sp_2d)
+    sh_e = jax.device_put(jnp.asarray(e_np), NamedSharding(seq_mesh, P("fsdp", None)))
+    with jax.set_mesh(seq_mesh):
+        got_c = jax.jit(lambda x, k, v, d: causal_conv1d(x, k, valid=v, segments=d))(sh_x, sh_k, sh_v, sh_d)
+        got_e = jax.jit(entered_conv1d)(sh_x, sh_k, sh_v, sh_d, sh_h, sh_e)
+        # Divisible `slice_sequence` on `P(None, 'sequence', None, reduced={'fsdp'})` stays gather-free.
+        red_in = jax.sharding.reshard(
+            jax.device_put(jnp.asarray(x_np), NamedSharding(seq_mesh, P(None, "sequence", None))),
+            NamedSharding(seq_mesh, P(None, "sequence", None, reduced={"fsdp"})))
+        red_sliced = jax.jit(lambda t: slice_sequence(t, 0, 4))(red_in)
+        red_exe = jax.jit(lambda t: slice_sequence(t, 0, 4)).lower(red_in).compile()
+    assert got_c.sharding.spec == P("fsdp", "sequence", None)
+    assert got_e.sharding.spec == P("fsdp", "sequence", None)
+    assert red_sliced.sharding.spec == P(None, "sequence", None, reduced={"fsdp"})
+    assert not [i for i in hlo_instructions(red_exe).values() if i.op == "all-gather"]
+    assert_rows_near(np.asarray(got_c, np.float64).reshape(-1, 4), ref_c.reshape(-1, 4),
+                     "sequence causal_conv1d", scaled=1e-5)
+    assert_rows_near(np.asarray(got_e, np.float64).reshape(-1, 4), ref_e.reshape(-1, 4),
+                     "sequence entered_conv1d", scaled=1e-5)
+
+    # Eager and jitted `leading_row` on a multi-row `stage=2` bank communicate 1 row, never all 8 rows.
+    bank8 = rng.standard_normal((8, 2, 4)).astype(np.float32)
+    bank8_sh = jax.device_put(jnp.asarray(bank8), NamedSharding(stage_mesh, P("stage", "fsdp", None)))
+    with jax.set_mesh(stage_mesh):
+        eager_r5 = leading_row(bank8_sh, (5,))
+        lead_exe = jax.jit(lambda b: leading_row(b, (5,))).lower(bank8_sh).compile()
+    assert eager_r5.sharding.spec == P("fsdp", None)
+    np.testing.assert_allclose(np.asarray(eager_r5), bank8[5], rtol=0, atol=0)
+    lead_comms = [i for i in hlo_instructions(lead_exe).values()
+                  if i.op in ("all-reduce", "all-gather", "collective-permute")]
+    assert lead_comms and all(8 not in (i.dims or ()) for i in lead_comms), lead_comms
 
 
 def _check_spread_and_quant_unreduced(mesh, P) -> None:

@@ -307,7 +307,7 @@ def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None
         return values
     width = max(0, hi - lo)
     shards = math.prod(placed.mesh.shape[a] for a in seq_axes)
-    if width % shards == 0 and not placed.spec.unreduced and not placed.spec.reduced:
+    if width % shards == 0 and not placed.spec.unreduced:
         return values.at[:, lo:hi].get(out_sharding=placed)
     sliced = whole_along(values, 1)[:, lo:hi]
     return jax.sharding.reshard(sliced, placed) if width % shards == 0 else sliced

@@ -419,23 +419,35 @@ def _check_fsdp_sequence_dpo_and_cross_axis_moments(seq_mesh, moe, assert_vg_nea
     assert_vg_near(got_dv, got_dg, ref_dv, ref_dg, "packed FSDP x sequence DPO VALID_ROWS+balance+watched")
 
     # Row 18992: row-local pair reductions keep `_halves` outputs sharded on Explicit `fsdp` (and combine
-    # only compact per-pair partials across `sequence=2`) for both multi-pair packed and `segments=1` halved
-    # batches without gathering token-scale tensors across `fsdp` or `sequence`.
+    # only compact `[R_local, pairs]` partials across `sequence=2`) for both multi-pair packed and
+    # `segments=1` halved batches without gathering token-scale tensors across `fsdp` or `sequence`.
     from dew.objectives.rl.preference import _halves
+    from dew.telemetry.instrumentation import hlo_instructions
 
-    packed2_batch = windows(held4 * 2, 6, share=True, pairs_a_window=2, count=4)
+    packed2_batch = windows(held4 * 2, 6, share=True, pairs_a_window=2, count=4, inputs=8)
     sh_p2 = shard_batch(fsdp_seq, packed2_batch)
     dpo_p2 = DPOObjective(moe, 4, beta=0.5, pairs=2)
     ref_p2v, ref_p2g = dpo_loss_vg(dpo_p2, packed2_batch)(dpo_p, dpo_r)
     with jax.set_mesh(fsdp_seq):
         got_p2v, got_p2g = dpo_loss_vg(dpo_p2, sh_p2)(sh_p, sh_r)
-        vals_sh = jax.device_put(
-            jnp.ones((4, packed2_batch[IDS_KEY].shape[1] - 1), jnp.float32),
-            NamedSharding(fsdp_seq, P("fsdp", None)))
-        c_sh, r_sh, w_sh = jax.jit(
-            lambda v, b: _halves(v, b, jnp.ones_like(v), halved=False, pairs=2))(vals_sh, sh_p2)
+        # Target width = `inputs = 8` (divisible by `sequence=2`): pass genuinely sequence-sharded values
+        # `P("fsdp", "sequence")` and verify compiled fwd+bwd collectives stay pair-scale (`<= 2 * pairs`),
+        # never gathering token-width arrays (`width >= 8`).
+        seq_spec = NamedSharding(fsdp_seq, P("fsdp", "sequence"))
+        vals_sh = jax.device_put(jnp.ones((4, 8), jnp.float32), seq_spec)
+        sh_p2_seq = {k: (jax.device_put(v, seq_spec) if isinstance(v, jax.Array) and v.ndim == 2
+                         and v.shape[1] % 2 == 0 else v) for k, v in sh_p2.items()}
+        def halves_fn(v, b):
+            return _halves(v, b, jnp.ones_like(v), halved=False, pairs=2)
+        c_sh, r_sh, w_sh = jax.jit(halves_fn)(vals_sh, sh_p2_seq)
+        halves_vg = jax.jit(jax.value_and_grad(lambda v, b: jnp.sum(halves_fn(v, b)[0]
+                                                                    + halves_fn(v, b)[1])))
+        halves_exe = halves_vg.lower(vals_sh, sh_p2_seq).compile()
     assert c_sh.sharding.spec == P("fsdp", None) and r_sh.sharding.spec == P("fsdp", None)
     assert w_sh.sharding.spec == P("fsdp", None)
+    pair_comms = [i for i in hlo_instructions(halves_exe).values()
+                  if i.op in ("all-reduce", "all-gather", "reduce-scatter")]
+    assert pair_comms and all(max(i.dims or (0,)) <= 4 for i in pair_comms), pair_comms
     assert_vg_near(got_p2v, got_p2g, ref_p2v, ref_p2g, "packed 2-pair FSDP x sequence DPO row-local")
 
     for width in (5, 9):
