@@ -1262,6 +1262,7 @@ def _check_pooled_tuning_dispatch(
     from dew import _cache, _coordination
     from dew.inference import serving as serving_mod, serving_kernel
     from dew.nn.kernels import tuning, tuning_run
+    from dew.nn.kernels.templates import attention_decode
 
     pooled_collectives: list[bool] = []
     real_tuned_compiled = tuning_run.tuned_compiled
