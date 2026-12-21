@@ -48,8 +48,12 @@ from typing_extensions import TypeVar
 
 from dew._records import JSON, UNREAD, checkpoint_training_envelope
 from dew.artifacts import Artifacts
-from dew.batch import FROZEN, LOOP_PASSES, Batch, Variables, at_path, merge, placed_at, without
+from flax.traverse_util import flatten_dict, unflatten_dict
+
+from dew.batch import FROZEN, LOOP_PASSES, Batch, Variables, at_path, merge, placed_at, thaw, without
 from dew.nn import categorical
+from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, StackView, rowed
+from dew.nn.host_memory import BankRow, bank_row, fetched_row
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import LoopGathering, OutputTable, StatesVocabulary, logits_width
 from dew.objectives.base import (
@@ -176,6 +180,55 @@ def _shared_leaf(variables: Variables, path: Sequence[str]):
     frozen = variables.get(FROZEN)
     held = frozen if isinstance(frozen, Mapping) else variables.get("params")
     return at_path(held, path) if isinstance(held, Mapping) else None
+
+
+def _run_of(view: StackView, layer: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """Where `view`'s scan on one stage reads stored layer `layer` (`StackView.scan_form`): its run's keys
+    and the run's layers in its rows' order; None for a layer read on its own."""
+    names = {f"{prefix}{index}": f"{prefix}{index}" for prefix in view.prefixes
+             for first, count in view.groups for index in range(first, first + count)}
+    return next(((keys, run) for keys, run in flatten_dict(view.scan_form(names, tuple)).items()
+                 if isinstance(run, tuple) and layer in run), None)
+
+
+def _site_of(sites: Sequence[DecoderBank], path: tuple[str, ...]) -> DecoderBank | None:
+    """The stack of `sites` whose layers hold the leaf at `path` (a layer's, below the stack's namespace)."""
+    return next((site for site in sites if path[:len(site.namespace)] == site.namespace
+                 and len(path) > len(site.namespace) + 1), None)
+
+
+def _joined_run(teacher: Variables, namespace: tuple[str, ...], keys: tuple[str, ...],
+                layers: tuple[str, ...], shared: Mapping[int, Mapping[tuple[str, ...], object]]) -> Variables:
+    """`teacher`'s tree with the leaves `shared` holds of one run's rows (by row, each by its keys in its
+    layer) joined into the run as its scan reads it: a leaf every row of which is its row of one bank in its
+    order (`BankRow`, the student's run banked alike) the bank whole, the run's own; any other, with the
+    run's rows its tree holds apart (on their layers, or read in place, `LAYER_ROWS`), its rows read where
+    they lie, a row each, so no second bank of them is made (row 19304)."""
+    params, at = teacher.get("params", {}), (*namespace, *keys)
+    held = at_path(teacher.get(LAYER_ROWS, {}), (*at, "params", LAYER_ROWS)) or {}
+    rows = [{**flatten_dict(dict(held.get(str(row), {}))),
+             **flatten_dict(dict(at_path(params, (*namespace, layer)) or {}))}
+            for row, layer in enumerate(layers)]
+    params = _without_pruned(params, [(*namespace, layer) for layer in layers])
+    bank = flatten_dict(dict(at_path(params, at) or {}))
+    for inner in dict.fromkeys(inner for row in shared.values() for inner in row):
+        given = [shared.get(row, {}).get(inner) for row in range(len(layers))]
+        whole = given[0].bank if bank_row(given[0]) else None
+        if whole is not None and whole.shape[0] == len(layers) and all(
+                bank_row(row) and row.bank is whole and row.index == (offset,)
+                for offset, row in enumerate(given)):
+            bank[inner] = whole
+            continue
+        for row, leaf in zip(rows, given, strict=True):
+            if leaf is not None:
+                row[inner] = leaf
+    if bank:
+        params = placed_at(params, at, unflatten_dict(bank))
+    joined = {**teacher, "params": params}
+    if any(rows):
+        joined[LAYER_ROWS] = placed_at(teacher.get(LAYER_ROWS, {}), at,
+                                       {"params": rowed([unflatten_dict(row) for row in rows])})
+    return joined
 
 
 def _without_pruned(tree: Variables, paths: Sequence[tuple[str, ...]]) -> Variables:
@@ -529,18 +582,58 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                     f"and teacher['params'] {t_spec}")
 
     def _teacher_variables(self, params: Variables) -> Variables:
-        """Teacher variables with any `shared_frozen` leaves merged by reference from the student's own
-        (`_shared_leaf`): its frozen ones, or its parameters where a view holds them there."""
+        """Teacher variables with any `shared_frozen` leaves joined by reference from the student's own,
+        each read where the student's tree holds it and joined where the teacher's reads it: at its path
+        (`_shared_leaf`), or a run's banked row (a host step's snapshot) read where it lies (`BankRow`,
+        through the student's stack view, `_student_row`); into the teacher's run where it holds the run
+        banked or the row lies in a bank (`_joined_run`), else at its path, a bank's row read."""
         teacher = params[TEACHER]
         if not self.shared_frozen:
             return teacher
         shared: dict[str, object] = {}
+        runs: dict[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], dict[int, dict]] = {}
+        own = teacher.get("params", {})
+        sites: tuple[DecoderBank, ...] | None = None
         for path in self.shared_frozen:
             leaf = _shared_leaf(params, path)
+            if leaf is None:
+                leaf = self._student_row(params, path)
             if leaf is None or isinstance(leaf, Mapping):
                 raise ValueError(f"shared_frozen path {'/'.join(path)!r} is missing from the student's tree")
-            shared = placed_at(shared, path, leaf)
-        return {**teacher, "params": merge(teacher.get("params", {}), shared)}
+            rowed_leaf = any(map(bank_row, jax.tree.leaves(leaf, is_leaf=bank_row)))
+            site = None
+            if rowed_leaf or at_path(own, path[:-1]) is None:
+                # Where the teacher's layout reads the layer, its tree holding none of it at its path.
+                sites = self.teacher.bank_sites(thaw(self.teacher.drawn_shapes())) if sites is None else sites
+                site = _site_of(sites, path)
+            depth = 0 if site is None else len(site.namespace)
+            run = None if site is None else _run_of(site.view, path[depth])
+            if run is not None and (rowed_leaf or any(
+                    at_path(teacher.get(name, {}), (*path[:depth], *run[0])) is not None
+                    for name in ("params", LAYER_ROWS))):
+                held = runs.setdefault((path[:depth], *run), {})
+                held.setdefault(run[1].index(path[depth]), {})[path[depth + 1:]] = leaf
+            else:
+                shared = placed_at(shared, path, fetched_row(leaf) if rowed_leaf else leaf)
+        joined = {**teacher, "params": merge(teacher.get("params", {}), shared)}
+        for (namespace, keys, layers), held in runs.items():
+            joined = _joined_run(joined, namespace, keys, layers, held)
+        return joined
+
+    def _student_row(self, params: Variables, path: tuple[str, ...]):
+        """The student's leaf at `path` where its tree holds the layer in a run's bank (a host step's
+        snapshot, `dew.training.execution.HostExecution.snapshot`): its row of the bank read where it lies
+        (`BankRow`), located by the student's stack view (`StackView.locations`); None where none holds it."""
+        frozen = params.get(FROZEN)
+        tree = frozen if isinstance(frozen, Mapping) else params.get("params", {})
+        site = _site_of(self.student.bank_sites(thaw(self.student.drawn_shapes())), path)
+        if site is None:
+            return None
+        depth = len(site.namespace)
+        for _, rows, node in site.view.locations(at_path(tree, site.namespace) or {}, path[depth]):
+            if rows and (bank := at_path(node, path[depth + 1:])) is not None:
+                return jax.tree.map(lambda leaf, rows=rows: BankRow(leaf, rows), bank)
+        return None
 
     def held_variables(self) -> Variables | None:
         """Return the student's held tree, if any, with the teacher's under `teacher` (omitting any

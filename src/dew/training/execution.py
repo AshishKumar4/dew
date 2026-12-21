@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew.batch import FROZEN, PROBES, at_path, merge, placed_at, select, thaw
@@ -49,7 +50,7 @@ from dew.inference.banks import (
     one_layer,
     without_banks,
 )
-from dew.nn.backbones.decoder_stack import DecoderBank
+from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
 from dew.nn.backbones.layer_names import layer_index
 from dew.nn.inspection import unscaled, unscaling
 from dew.nn.kernels.options import Option, abstract_signature, owned_program, program
@@ -106,6 +107,15 @@ def _within(sites, collection: str) -> tuple[DecoderBank, ...]:
     """The `sites` below `collection`, seen from the variables it holds."""
     return tuple(dataclasses.replace(site, root=site.root[1:])
                  for site in sites if site.root[:1] == (collection,))
+
+
+def _parted(rows: list[Variables]) -> tuple[list[Variables], list[Variables]]:
+    """A frozen run's rows (`one_layer`'s) as the leaves every row holds, and apart, each row's others."""
+    leaves = [flatten_dict(row) for row in rows]
+    every = set(leaves[0]).intersection(*leaves[1:])
+    return ([unflatten_dict({keys: held[keys] for keys in every}) for held in leaves],
+            [unflatten_dict({keys: leaf for keys, leaf in held.items() if keys not in every})
+             for held in leaves])
 
 
 def frozen_trees(variables, sites):
@@ -443,10 +453,11 @@ class HostExecution:
         """`tree` moved where `placement` places it (`transfer`)."""
         return transfer(tree, placement)
 
-    def _assembled(self, variables, placement, sites, moved):
+    def _assembled(self, variables, placement, sites, moved, *, frozen: bool = False):
         """`snapshot` of `variables` placed by `placement`: the stacks of `sites` in their own tree as
         banks, each nested root's (`DecoderBank.root`) assembled the same way in the collection holding
-        it, and everything else as it is stored, each moved by `moved` (`placed`, `_stack_rows`)."""
+        it, a `frozen` tree's (a nested root's, which trains nothing), and everything else as it is stored,
+        each moved by `moved` (`placed`, `_stack_rows`)."""
         nested, own = _nested(sites), _own(sites)
         whole, placement = thaw(variables), thaw(placement)
         weights = {"params": whole["params"]}
@@ -460,23 +471,37 @@ class HostExecution:
 
         def bank(site, first: int, count: int, name: str):
             """A group's bank from the state: its rows stacked on the CPU into the bank's placement
-            (`_stack_rows`) over the frozen bank the state holds, or its one layer placed as it is."""
+            (`_stack_rows`) over the frozen bank the state holds, or its one layer placed as it is. A
+            `frozen` tree's leaves only some of its rows hold (a teacher's own rows of a leaf it shares with
+            its student at its other layers, `dew.objectives.distillation`) are read where they lie, a row
+            each (`LAYER_ROWS`), not stacked into a second bank of them each step (row 19304)."""
             banks = in_namespace(weights, site.namespace)["params"]
             rows = [one_layer(weights, index, namespace=site.namespace)
                     for index in range(first, first + count)]
             held = {"params": banks[name]} if count > 1 and name in banks else {}
-            if not rows[0]:
+            if not any(rows):
                 return held or None
-            spread = _bank_shardings(one_layer(places, first, namespace=site.namespace),
-                                     self.accelerator, count)
+
+            def spread(index: int, tree, layers: int):
+                laid = flatten_dict(one_layer(places, index, namespace=site.namespace))
+                return _bank_shardings(unflatten_dict({keys: laid[keys] for keys in flatten_dict(tree)}),
+                                       self.accelerator, layers)
             if count == 1:
-                return moved.placed(rows[0], spread)
-            return merge(held, jax.tree_util.tree_map_with_path(
-                lambda path, sharding, *leaves: moved._stack_rows(leaves, sharding), spread, *rows))
+                return moved.placed(rows[0], spread(first, rows[0], 1))
+            rows, apart = _parted(rows) if frozen else (rows, [{}] * count)
+            if rows[0]:
+                held = merge(held, jax.tree_util.tree_map_with_path(
+                    lambda path, sharding, *leaves: moved._stack_rows(leaves, sharding),
+                    spread(first, rows[0], count), *rows))
+            if any(apart):
+                held = {**held, LAYER_ROWS: {"params": rowed(
+                    [moved.placed(row, spread(first + offset, row, 1)).get("params", {})
+                     for offset, row in enumerate(apart)])}}
+            return held
 
         return {**merge(store, assembled(own, bank)),
                 **{collection: self._assembled(variables[collection], placement[collection],
-                                               _within(sites, collection), moved)
+                                               _within(sites, collection), moved, frozen=True)
                    for collection in nested if collection in variables}}
 
     def _stack_rows(self, rows, sharding):
@@ -659,7 +684,8 @@ def banked_frozen(objective, variables, stack, release=None):
     """`variables` with each scanned run's shared leaves of every frozen tree (`frozen_trees`) stacked
     into one bank (`dew.inference.banks.banked`), the runs `objective`'s stacks declare (`stack_sites`):
     `stack(rows, path)` is given each bank's path from the root of `variables`, and
-    `release(tree, namespace, index, keys, bank)` the path of the frozen tree a row left.
+    `release(tree, namespace, index, keys, row)` the path of the frozen tree a row left and its row of the
+    bank.
 
     That is the shape a placement and a checkpoint template take, and the
     arrays the state holds."""
@@ -692,9 +718,9 @@ def placed_host(objective, fresh: Callable[[], TrainState], state_mesh: Mesh,
         if trees:
             # A scanned run's frozen rows become its bank here and the bank lands where it stays
             # resident before the next is stacked, so the host holds one bank in transit, not the
-            # stack; the rows' pages are let go as it lands and the held tree holds the placed bank
-            # where each row was. An objective placed this way holds banks at its rows afterwards and
-            # does not seed a second trainer.
+            # stack; the rows' pages are let go as it lands and the held tree holds the bank's row
+            # (`StoredRow`) where each row was, of the row's shape (row 19303): the objective holds
+            # each bank once, and draws and seeds another run as before (`dew.objectives.drawn`).
             def stack(rows, path):
                 target = at_path(shardings.variables, path)
                 assert isinstance(target, jax.sharding.Sharding), path
@@ -703,7 +729,7 @@ def placed_host(objective, fresh: Callable[[], TrainState], state_mesh: Mesh,
                     evict(np.asarray(row))
                 return bank
 
-            def release(tree, namespace, index, keys, bank):
+            def release(tree, namespace, index, keys, row):
                 # The rows sit under the held tree's own frozen split when it came split, or under its
                 # params when init split it; a nested model's, under its own params (`frozen_trees`).
                 node = (None if held is None else held.get(FROZEN, held.get("params")) if tree == (FROZEN,)
@@ -711,7 +737,7 @@ def placed_host(objective, fresh: Callable[[], TrainState], state_mesh: Mesh,
                 for component in (*namespace, f"layers_{index}", *keys[:-1]):
                     node = node.get(component) if isinstance(node, dict) else None
                 if isinstance(node, dict) and keys[-1] in node:
-                    node[keys[-1]] = bank
+                    node[keys[-1]] = row
             state = dataclasses.replace(
                 state, variables=banked_frozen(objective, state.variables, stack, release))
     params = stream(state.variables, shardings.variables, held)

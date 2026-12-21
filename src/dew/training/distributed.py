@@ -430,10 +430,19 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
     copy of them is made."""
     where, takes = _placements(held, variables, shardings, mesh, shared)
     shared = shared or {}
-    return _split(takes, jax.tree.map(
-        lambda leaf, target: (jax.device_put(leaf, target)
-                              if id(leaf) in shared or not isinstance(leaf, jax.Array)
-                              else transferred_copy(leaf, target)), held, where))
+    copies: dict[tuple[int, Sharding], jax.Array] = {}
+
+    def placed(leaf, target):
+        if id(leaf) in shared or not isinstance(leaf, jax.Array):
+            return jax.device_put(leaf, target)
+        # An array the tree holds at several places copied once: a bank whose rows a placed run left its
+        # objective (`dew.objectives.drawn.held_traced`), each row the bank whole beside its index.
+        held_copy = copies.get((id(leaf), target))
+        if held_copy is None:
+            held_copy = copies[id(leaf), target] = transferred_copy(leaf, target)
+        return held_copy
+
+    return _split(takes, jax.tree.map(placed, held, where))
 
 
 def transferred_copy(leaf: jax.Array, target: Sharding | None = None) -> jax.Array:

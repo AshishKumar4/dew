@@ -72,7 +72,7 @@ from dew.nn.precision import ROUNDING_STREAM, accumulated, at_least_fp32, fp32_s
 from dew.nn.progress import END, Progress, ReadsProgress
 from dew.nn.protocols import HiddenStates, OutputTable, ProjectsParameters, StagedStacks
 from dew.nn.sharding import LogicalAxes, abstract, boxed_axes, rows_taken
-from dew.objectives.drawn import WHOLE, Held, bound_draw, drawn_once
+from dew.objectives.drawn import WHOLE, Held, bound_draw, drawn_once, held_read, held_traced
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -1323,7 +1323,7 @@ class Objective(ABC, Generic[Loss, Effects]):
         stated = frozen_value(settings)
         if stated is UNKEYED or (self.ema is not None and self.ema.stated is None):
             return None
-        return (tuple(self.program_key()), held_shapes(self.held_variables()),
+        return (tuple(self.program_key()), held_shapes(held_traced(self.held_variables())),
                 None if self.ema is None else (self.ema.stated, self.ema.progressed), stated)
 
     def program_key(self) -> tuple[ProgramModule, ...]:
@@ -1405,7 +1405,7 @@ class Objective(ABC, Generic[Loss, Effects]):
         its own compilation, and the call always goes through the public `init`. Its structure holds the
         objective weakly, as caches keyed by it outlive the fit; the value keeps it alive (`bound_draw`).
         """
-        held = self.held_variables()
+        held = held_traced(self.held_variables())
         return bound_draw(self, type(self)._drawn, **({} if held is None else {"variables": held}))
 
     def _drawn(self, key: jax.Array, variables: Variables | None = None) -> Variables:
@@ -1419,7 +1419,7 @@ class Objective(ABC, Generic[Loss, Effects]):
 
         with fresh_draw():
             # An override may take its variables by keyword alone, as the base names them.
-            return self.init(key) if variables is None else self.init(key, variables=variables)
+            return self.init(key) if variables is None else self.init(key, variables=held_read(variables))
 
     _held_parts: ClassVar[bool] = False
     """Whether the held tree may be parts a fresh draw goes beside (a
@@ -1447,9 +1447,9 @@ class Objective(ABC, Generic[Loss, Effects]):
         if jax_core.trace_state_clean():
             # Outside any trace, one program, not each operation's, its held arrays kept (row 8682): this
             # body's, which an override calling it then changes once (row 8730's class).
-            return drawn_once(lambda tree, draw: self._initialized(draw, tree), held, key, WHOLE,
-                              kept=(Held(self), "init"))
-        return self._initialized(key, held)
+            return drawn_once(lambda tree, draw: self._initialized(draw, held_read(tree)), held_traced(held),
+                              key, WHOLE, kept=(Held(self), "init"))
+        return self._initialized(key, held_read(held_traced(held)))
 
     def _initialized(self, key: jax.Array, held: Variables | None) -> Variables:
         """`init`'s body over the held tree it resolved, which an override reaches through the base alone."""
