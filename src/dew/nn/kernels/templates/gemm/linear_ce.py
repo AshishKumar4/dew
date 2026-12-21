@@ -632,6 +632,26 @@ class MosaicLinearCE(TilesTemplate):
              interpret: bool = False, logits: bool = False, best: bool = False, config: Tiles,
              return_residuals: bool = False):
         del return_residuals
+        if (not logits and transpose_rhs and x.dtype in (jnp.bfloat16, jnp.float16)
+                and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype)):
+            from dew._rime import composites
+
+            v = weight.shape[0]
+            targets_i32 = targets.astype(jnp.int32)
+            bias_f32 = None if bias is None else bias.astype(jnp.float32)
+            accurate = generation.numerics().forms == "accurate"
+            ce_out = composites.linear_ce(
+                x, weight, targets_i32, bias=bias_f32, round_logits=round_logits,
+                emit_best=best, accurate=accurate)
+            in_m, in_l, in_t, in_r = ce_out[:4]
+            in_b = ce_out[4] if best else None
+            merged = composites.linear_ce_merge(
+                in_m, in_l, in_t, in_r, targets_i32, vocab_size=v, in_b=in_b, accurate=accurate)
+            loss, peak, mass, rest, *rest_out = merged
+            # Dew's chunked CE scores out-of-range targets by their log partition (`categorical.label_logit`).
+            tok_ok = (targets_i32 >= 0) & (targets_i32 < v)
+            loss = jnp.where(tok_ok, loss, peak + jnp.log(mass))
+            return (loss, peak, mass, rest, *rest_out), None
         target = generation.gpu_target()
         bound = self.bind(x, weight, targets, bias, transpose_rhs=transpose_rhs, round_logits=round_logits,
                           interpret=interpret, logits=logits, best=best)

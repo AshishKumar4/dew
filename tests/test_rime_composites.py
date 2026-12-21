@@ -249,3 +249,45 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
     assert all(jnp.all(jnp.isfinite(o)) for o in rec_outs)
     np.testing.assert_allclose(np.asarray(rec_outs[1], np.float32), np.asarray(rec_outs[3], np.float32),
                                rtol=0, atol=0)
+
+
+def test_dew_public_kernel_seams_emit_rime_composites():
+    """Dew's public kernel entry points emit `rime.*` StableHLO composites directly (not Pallas/Triton)."""
+    from dew.nn.kernels import mx_quantize, norm_swiglu, routed, router
+    from dew.nn.sparse_selection import _top_k_found
+
+    rng = np.random.default_rng(19302)
+    x = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(0.5, 1.5, (64,)), jnp.bfloat16)
+    g = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
+    u = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
+    sk = jnp.asarray(rng.standard_normal((4, 4, 4)), jnp.float32)
+    logits = jnp.asarray(rng.standard_normal((1, 16)), jnp.float32)
+    tbl = jnp.asarray(rng.integers(0, 8, (4, 2)), jnp.int32)
+    keep = jnp.ones((8, 64), jnp.bool_)
+    lanes = jnp.asarray(rng.standard_normal((4, 8, 64)), jnp.bfloat16)
+    mix = jnp.asarray(rng.uniform(0.1, 0.4, (8, 4, 4)), jnp.float32)
+    rate = jnp.asarray(rng.uniform(0.1, 0.4, (8, 4)), jnp.float32)
+
+    def run_seams(xi, wi, gi, ui, ski, lgi, tbi, kpi, lni, mxi, rti):
+        y_norm = norm_swiglu.rms_norm(
+            xi, wi, 1e-6, jnp.bfloat16, False, False,
+            lambda a, s: a * jax.lax.rsqrt(jnp.mean(a * a, axis=-1, keepdims=True) + 1e-6) * s)
+        y_sw = norm_swiglu.swiglu(gi, ui, lambda a, b: jax.nn.silu(a) * b)
+        y_sk = norm_swiglu.softmax_sinkhorn(ski, 4, 1e-6, lambda a: jax.nn.softmax(a, axis=-1))
+        y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda l, m, r, t: l)
+        rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True)
+        yg = routed.gather_sum(xi, tbi, name="seam_gather")
+        qc, qs = mx_quantize.launch(xi, transpose=False, interpret=True)
+        tm = _top_k_found(xi.astype(jnp.float32), kpi, top_k=8)
+        return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, qc, qs, tm
+
+    outs = _assert_emits_rime(
+        run_seams, x, w, g, u, sk, logits, tbl, keep, lanes, mix, rate,
+        expected_names={
+            "row_norm_fwd", "swiglu", "sinkhorn", "mhc_stream_mix",
+            "router", "gather_row", "block_quantize", "top_k_mask",
+        },
+    )
+    assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
+
