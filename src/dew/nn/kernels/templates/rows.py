@@ -359,11 +359,12 @@ def has_gpu_backend() -> bool:
     return warpgroups(_target(), mosaic=True) or generation.triton_runs()
 
 
-def block_shape(block: int) -> tuple[int, int]:
-    """Fit whole scale groups on either axis, the tile its two live fp32 vectors' register budget holds
-    (`_capacity`): a warp's rows (at least a warpgroup's threads a row), its columns the budget's rest."""
+def block_shape(block: int, outputs: int = 1) -> tuple[int, int]:
+    """Fit whole scale groups on either axis, the tile the register budget of two live fp32 vectors an
+    output coded holds (`_capacity`: the tile read and its coding, each further output's coding held beside
+    the read tile): a warp's rows (at least a warpgroup's threads a row), its columns the budget's rest."""
     target = _target()
-    capacity = _power_tile(_capacity(target, 2))
+    capacity = _power_tile(_capacity(target, 2 * outputs))
     height = max(block, min(target.multiprocessor.warp_threads, capacity // max(block, scan.THREADS)))
     return height, max(block, capacity // height)
 
@@ -435,7 +436,7 @@ def _mapped(x, transform: Callable, *, block: int, name: str, outputs: tuple[Cod
     output's codes and scale bytes a pair with the values `kept` beside them."""
     from dew.nn.kernels.templates import mosaic_sm100
 
-    height, width = block_shape(block) if tile is None else tile
+    height, width = block_shape(block, len(outputs)) if tile is None else tile
     if any((height if output.transpose else width) % block for output in outputs) or block % pack:
         raise ValueError("a tile must contain whole blocks and each block whole packed units")
     if decoded and len(outputs) > 1:
