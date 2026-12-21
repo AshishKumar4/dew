@@ -583,6 +583,55 @@ def _dot_gated_read(hc: int, dtype):
     return fwd
 
 
+def test_a_narrowed_read_reports_the_producer_it_keeps_in_the_ordinary_projection():
+    from dew.nn.kernels.templates import layers
+
+    read = _dot_gated_read(4, jnp.bfloat16)
+
+    def scaled(rows, matrix, streams):
+        return read(rows * jnp.bfloat16(0.25), matrix, streams)
+
+    args = [jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+            for shape in ((2, 128, 256), (256, 2048), (2, 128, 2048))]
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_prologue="fused"):
+        plan = layers.plan(jax.make_jaxpr(scaled)(*args).jaxpr)
+    assert any(region.passed is not None and "prologue" in region.passed.stages
+               and any(variant.refused for variant in region.variants) for region in plan.today)
+
+
+def test_training_keeps_the_same_named_producer_as_a_gated_read_forward():
+    from flax import linen as nn
+
+    import dew
+    from dew.nn.hyper_connections import GatedRead, GatedResidual, HyperConnections
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    site = GatedResidual(HyperConnections(hc_mult=4, hc_lowrank=64, head="gated"), 128, dtype=jnp.bfloat16)
+    streams = jax.ShapeDtypeStruct((2, 8, 4, 128), jnp.bfloat16)
+    params = nn.unbox(jax.eval_shape(site.init, jax.random.key(0), streams))
+
+    def forward(variables, x):
+        result = site.apply(variables, x)
+        assert isinstance(result, GatedRead)
+        return result.read, result.injection
+
+    def train(variables, x):
+        values, pull = jax.vjp(forward, variables, x)
+        return values, pull(values)
+
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic", gemm_prologue="fused"):
+        for fn in (forward, train):
+            with tuning.seen() as seen, generation.routes() as routes:
+                dew.jit(fn).trace(params, streams)
+            # The collection includes the original program and its rewritten launches.
+            up = [args["hooks"] for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)
+                  and (args := c.arguments.arguments)["kernel"].shape[-2:] == (64, 512)
+                  and not args["trans_rhs"]]
+            assert any(r.choice == "gemm_prologue" and r.kernel == "fused" for r in routes)
+            assert any(hook.prologue is not None for hook in up)
+            assert not any(getattr(form, "narrowed", 0) for hook in up for form in hook.out_forms or ())
+
+
 def _check_gated_read_boundaries(o_args, b300, hc: int, width: int, rank: int, bf16) -> None:
     """Verify constant-add `gemm` epilogues are never dropped and `sm75` Turing stays off Triton."""
     import numpy as np

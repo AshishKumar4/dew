@@ -31,9 +31,11 @@ from dew.algebra.fusion import (
     Index,
     NarrowedRead,
     _declared_launch,
+    _prologue,
     _stated_program,
     dews_logistic,
     narrowed_epilogue,
+    narrowed_stage,
     product_form,
 )
 from dew.nn import derivative_kinds
@@ -803,16 +805,24 @@ def _private_confined(index: Index, prod: _Producer, allowed_places: set[int],
                and (v not in index.escaping or v in allowed_escaping) for v in private)
 
 
-def _admitted(prod: _Producer, *, mapped: shards.Shards | None = None,
-              manual_mesh=None) -> bool:
+def _admitted(index: Index, prod: _Producer, *, mapped: shards.Shards | None = None,
+              manual_mesh=None) -> generation.Route | None:
     """Unified capability and selector admission across flat, remat, and shard-map rewrites."""
-    from dew.nn.kernels import fused_gemm, gemm
-    from dew.nn.kernels.selection import KernelRefused, select
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.selection import KernelRefused
 
-    if select(fused_gemm.EPILOGUE, fused_gemm.Tiling((prod.ways, prod.width))).kernel != "fused":
-        return False
+    if generation.kernel_named(generation.Choice.GROUPED_MATMUL) == "xla":
+        return None
+    def producer():
+        gates = prod.up_fwd.gates
+        rows = shape_of(gates)[:-1] if len(shape_of(gates)) > 2 else None
+        return _prologue(index, gates, set(), rows, mapped=mapped is not None)
+
+    stage, reason = narrowed_stage(prod.ways, prod.width, producer)
+    if reason:
+        return None
     if prod.forward_read is None:
-        return True
+        return stage
     call = _narrowed_interleaved_call(prod, prod.forward_read)
     norm_tail = shape_of(prod.normed)[len(prod.rows):]
     if mapped is not None:
@@ -832,9 +842,9 @@ def _admitted(prod: _Producer, *, mapped: shards.Shards | None = None,
                 generation.routes(alone=True)) as found, gemm.unbuilt():
             jax.eval_shape(call, *shapes)
     except KernelRefused:
-        return False
+        return None
     launch = next((route for route in reversed(found) if route.choice == "grouped_matmul"), None)
-    return launch is not None and launch.refusal is None and launch.kernel != "xla"
+    return stage if launch is not None and launch.refusal is None and launch.kernel != "xla" else None
 
 
 def _trace_eqns(fn: Callable, in_vars: Sequence[jcore.Var], out_vars: Sequence[jcore.Var], *,
@@ -1017,7 +1027,7 @@ def _rewrite_flat(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
         if not _private_confined(index, prod, set(prod.places) | set(bwd.places), set()):
             continue
         mapped = None if plan is None else _flat_mapped(prod, plan)
-        if not _admitted(prod, mapped=mapped):
+        if (stage := _admitted(index, prod, mapped=mapped)) is None:
             continue
         first_up_bwd = min(bwd.up_bwd.places)
         other_plan = _find_independent_other(index, bwd.d_normed, {bwd.d_up}, before_place=first_up_bwd,
@@ -1032,6 +1042,7 @@ def _rewrite_flat(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
                                    (up_inter, plan.final))
             removed.update(prod.places)
             insert_at.setdefault(prod.places[-1], []).extend(fwd_eqns)
+            generation.published(stage)
         else:
             prod_p = prod.up_fwd.places[0]
             prod_eq = jaxpr.eqns[prod_p]
@@ -1139,7 +1150,7 @@ def _try_rewrite_shard_pair(index: Index, fwd_eq: jcore.JaxprEqn, removed: set[i
         return None
     mesh = fwd_eq.params["mesh"]
     manual_mesh = mesh.update(axis_types=(jax.sharding.AxisType.Manual,) * len(mesh.axis_names))
-    if not _admitted(prod, manual_mesh=manual_mesh):
+    if (stage := _admitted(fwd_index, prod, manual_mesh=manual_mesh)) is None:
         return None
     dn_out_i = bwd_body.outvars.index(bwd.d_normed)
     dn_outer = bwd_eq.outvars[dn_out_i]
@@ -1185,4 +1196,5 @@ def _try_rewrite_shard_pair(index: Index, fwd_eq: jcore.JaxprEqn, removed: set[i
     new_bwd_body = _apply_splice(bwd_body, bwd_rem, bwd_ins, invars=invars_inner)
     new_bwd_eq = bwd_eq.replace(
         invars=invars_outer, params={**bwd_eq.params, "jaxpr": new_bwd_body, "in_specs": tuple(in_specs)})
+    generation.published(stage)
     return bwd_p, new_fwd_eq, new_bwd_eq, extra_rem, var_sub

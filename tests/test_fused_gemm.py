@@ -85,6 +85,65 @@ def test_a_named_stage_can_select_its_launch_without_overriding_a_named_product(
                    and c.arguments.arguments["hooks"].epilogue is not None for c in launched) == fused
 
 
+def test_a_forced_prologue_cannot_disappear_when_the_bare_product_is_legal():
+    from dew import algebra
+    from dew.nn.kernels.selection import KernelRefused
+
+    def project(rows, matrix):
+        return rows.astype(jnp.bfloat16) @ matrix
+
+    args = jax.ShapeDtypeStruct((256, 512), jnp.float32), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        run = algebra.rewritten(project, kernels=True)
+        assert jax.eval_shape(run, *args).dtype == jnp.bfloat16
+        with generation.chosen(gemm_prologue="fused"), pytest.raises(KernelRefused) as error:
+            jax.eval_shape(run, *args)
+        assert error.value.choice == generation.Choice.GEMM_PROLOGUE
+        assert error.value.first.code == "dtype_changes"
+        with generation.chosen(grouped_matmul="xla", gemm_prologue="fused"):
+            assert jax.eval_shape(run, *args).dtype == jnp.bfloat16
+
+
+def _weight_gradient(x, dy):
+    return jax.lax.dot_general(x, dy, (((0,), (0,)), ((), ()))).astype(jnp.float32)
+
+
+def test_a_weight_gradient_can_request_its_store_on_a_measured_xla_cell():
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    args = [jax.ShapeDtypeStruct((24576, size), jnp.bfloat16) for size in (2560, 9216)]
+    with generation.assumed("sm100"):
+        for choices in ({}, {"gemm_epilogue": "fused"}):
+            with generation.chosen(**choices), tuning.seen() as seen:
+                jax.eval_shape(algebra.rewritten(_weight_gradient, kernels=True), *args)
+            assert any(isinstance(c.op, grouped_matmul.MosaicTgmm)
+                       and c.arguments.arguments["hooks"].epilogue is not None for c in seen) == bool(choices)
+
+
+def test_weight_gradient_casts_follow_the_epilogue_choice():
+    from test_algebra_fusion import grouped_kernel_gradient
+
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def dense(x, w, bias, dy):
+        del w, bias
+        return _weight_gradient(x, dy)
+
+    operand = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        for fn in (dense, grouped_kernel_gradient):
+            for stage in ("xla", "fused"):
+                with generation.chosen(gemm_epilogue=stage), tuning.seen() as seen:
+                    out = jax.eval_shape(algebra.rewritten(fn, kernels=True), *(operand,) * 4)
+                gradient, = [c.arguments.arguments for c in seen
+                             if isinstance(c.op, grouped_matmul.MosaicTgmm)]
+                assert (gradient["hooks"].epilogue is not None) == (stage == "fused")
+                assert jnp.dtype(gradient["out_dtype"]) == (jnp.float32 if stage == "fused" else jnp.bfloat16)
+                assert out.dtype == jnp.float32
+
+
 def _gated(x, w, up):
     """A gated product's region: the product's logistic gate times its side's rows."""
     product = fused_gemm.product(x, w, out_dtype=jnp.float32)
