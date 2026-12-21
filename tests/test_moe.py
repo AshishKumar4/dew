@@ -260,14 +260,18 @@ def test_an_expert_layers_dispatch_traced_again_is_the_program_its_first_trace_m
     assert first and len(calls) == first, (first, len(calls))
 
 
-@pytest.mark.parametrize('activation', ['swiglu', 'geglu', 'relu2'])
-def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_combine(activation):
+@pytest.mark.parametrize(("activation", "width", "hidden"), [
+    ("swiglu", 95, 73), ("geglu", 95, 73), ("relu2", 95, 73),
+    ("swiglu", 31, 59), ("geglu", 31, 59)])
+def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_combine(
+        activation, width, hidden):
     from reference_error import FEWEST_SEEDS, assert_as_exact
 
     from dew.nn import activations, moe
     from dew.nn.kernels import combined, generation
 
-    width, hidden, output = 95, 73, 95
+    # Ragged on both axes, including projections with no depth split.
+    output = width
     experts, tokens, slots = 8, 2, 3
     gated = activation != 'relu2'
     names = ('gate_proj', 'up_proj', 'down_proj') if gated else ('up_proj', 'down_proj')

@@ -1459,12 +1459,13 @@ def test_a_narrow_kernel_gradient_prices_the_half_swizzle_alongside_whole_swizzl
             jax.eval_shape(gradient, *operands)
             [(op, ba, tile)] = [(each.op, each.arguments, each.config) for each in seen
                                 if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+            assert isinstance(tile, tiling.Tiles)
             if operands[-1].shape[-1] == 320:
                 alternative = tiling.Tiles(128, 160, 64, 3, 1, family="tcgen05")
                 assert op.takes(ba, alternative, target)
                 assert op._walk_seconds(ba, tile, target) <= op._walk_seconds(ba, alternative, target)
             walk = op._priced(ba, tile, target)
-            assert walk.holds(tile.splits)
+            assert walk is not None and walk.holds(tile.splits)
             for slices in range(1, walk.steps + 1):
                 if not walk.holds(slices):
                     break
