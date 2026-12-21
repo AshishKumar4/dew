@@ -85,6 +85,42 @@ def test_a_named_stage_can_select_its_launch_without_overriding_a_named_product(
                    and c.arguments.arguments["hooks"].epilogue is not None for c in launched) == fused
 
 
+def test_a_forced_prologue_cannot_disappear_when_the_bare_product_is_legal():
+    from dew import algebra
+    from dew.nn.kernels.selection import KernelRefused
+
+    def project(rows, matrix):
+        return rows.astype(jnp.bfloat16) @ matrix
+
+    args = jax.ShapeDtypeStruct((256, 512), jnp.float32), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        run = algebra.rewritten(project, kernels=True)
+        assert jax.eval_shape(run, *args).dtype == jnp.bfloat16
+        with generation.chosen(gemm_prologue="fused"), pytest.raises(KernelRefused) as error:
+            jax.eval_shape(run, *args)
+        assert error.value.choice == generation.Choice.GEMM_PROLOGUE
+        assert error.value.first.code == "dtype_changes"
+
+
+def test_weight_gradient_casts_follow_the_epilogue_choice():
+    from test_algebra_fusion import grouped_kernel_gradient, kernel_gradient
+
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    operand = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        for fn in (kernel_gradient, grouped_kernel_gradient):
+            for stage in ("xla", "fused"):
+                with generation.chosen(gemm_epilogue=stage), tuning.seen() as seen:
+                    out = jax.eval_shape(algebra.rewritten(fn, kernels=True), *(operand,) * 4)
+                gradient, = [c.arguments.arguments for c in seen
+                             if isinstance(c.op, grouped_matmul.MosaicTgmm)]
+                assert (gradient["hooks"].epilogue is not None) == (stage == "fused")
+                assert jnp.dtype(gradient["out_dtype"]) == (jnp.float32 if stage == "fused" else jnp.bfloat16)
+                assert out.dtype == jnp.float32
+
+
 def _gated(x, w, up):
     """A gated product's region: the product's logistic gate times its side's rows."""
     product = fused_gemm.product(x, w, out_dtype=jnp.float32)
