@@ -627,7 +627,7 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
     from dew.data.pipeline import DeviceStep, Pipeline
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective
-    from dew.training import Observe, Trainer, trainer as trainer_mod
+    from dew.training import MeshSpec, Observe, Trainer, trainer as trainer_mod
 
     class _NoopDeviceStep(DeviceStep):
         def __call__(self, batch):
@@ -635,7 +635,8 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
 
     lm_model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=2,
                                  mlp_features=16, max_seq_len=8, dtype="float32")
-    lm_tr = Trainer(LMObjective(lm_model, 7), optax.sgd(0.01), key=jax.random.key(0))
+    lm_tr = Trainer(LMObjective(lm_model, 7), optax.sgd(0.01),
+                    mesh=MeshSpec().build(jax.devices()[:1]), key=jax.random.key(0))
     drains = [0]
     real_read_taken = trainer_mod.read_taken
 

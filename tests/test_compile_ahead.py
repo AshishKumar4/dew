@@ -1129,11 +1129,13 @@ def _check_bt11_migration_and_context_contracts(
 
     # 1. Pre-change `WrappedScheduleState(count)` checkpoint migration through public `Trainer.fit`.
     from dew.data.dataset import DataPartition
+    from dew.training.budget import Pause
 
     base_dir = tmp_path / "b1_base_wrapped"
     legacy_dir = tmp_path / "b1_legacy_wrapped"
     base_state = make_b1_trainer(checkpoints=Checkpoints(str(base_dir))).fit(
-        batch, steps=2, checkpoint_every=2, log_every=2)
+        batch, steps=4, checkpoint_every=2, log_every=2, stop=Pause(0.5))
+    assert int(base_state.step) == 2, base_state.step
     saved_pos = Checkpoints(str(base_dir)).position(2, DataPartition())
 
     def to_legacy_b1(_path, node):
