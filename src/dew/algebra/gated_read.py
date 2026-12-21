@@ -12,7 +12,6 @@ one producer/pullback matcher, one capability/admission check, and one backward 
 
 from __future__ import annotations
 
-import contextlib
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import NamedTuple
@@ -808,11 +807,11 @@ def _private_confined(index: Index, prod: _Producer, allowed_places: set[int],
 def _admitted(index: Index, prod: _Producer, *, mapped: shards.Shards | None = None,
               manual_mesh=None) -> generation.Route | None:
     """Unified capability and selector admission across flat, remat, and shard-map rewrites."""
-    from dew.nn.kernels import gemm
-    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels import fused_gemm
 
     if generation.kernel_named(generation.Choice.GROUPED_MATMUL) == "xla":
         return None
+
     def producer():
         gates = prod.up_fwd.gates
         rows = shape_of(gates)[:-1] if len(shape_of(gates)) > 2 else None
@@ -825,26 +824,13 @@ def _admitted(index: Index, prod: _Producer, *, mapped: shards.Shards | None = N
         return stage
     call = _narrowed_interleaved_call(prod, prod.forward_read)
     norm_tail = shape_of(prod.normed)[len(prod.rows):]
-    if mapped is not None:
-        local = mapped.plan.local or prod.rows
-        shapes = (jax.ShapeDtypeStruct((*local, shape_of(prod.up_fwd.gates)[-1]), prod.up_dtype),
-                  jax.ShapeDtypeStruct(shape_of(prod.up_fwd.w_up), prod.up_dtype),
-                  jax.ShapeDtypeStruct((*local, *norm_tail), prod.up_dtype))
-        ctx = shards.weighed(mapped)
-    else:
-        shapes = (jax.ShapeDtypeStruct((*prod.rows, shape_of(prod.up_fwd.gates)[-1]), prod.up_dtype),
-                  jax.ShapeDtypeStruct(shape_of(prod.up_fwd.w_up), prod.up_dtype),
-                  jax.ShapeDtypeStruct((*prod.rows, *norm_tail), prod.up_dtype))
-        ctx = (jax.sharding.use_abstract_mesh(manual_mesh) if manual_mesh is not None
-               else contextlib.nullcontext())
-    try:
-        with forms.meshed((prod.up_fwd.gates, prod.up_fwd.w_up, prod.normed)), ctx, (
-                generation.routes(alone=True)) as found, gemm.unbuilt():
-            jax.eval_shape(call, *shapes)
-    except KernelRefused:
-        return None
-    launch = next((route for route in reversed(found) if route.choice == "grouped_matmul"), None)
-    return stage if launch is not None and launch.refusal is None and launch.kernel != "xla" else None
+    local = prod.rows if mapped is None else mapped.plan.local or prod.rows
+    shapes = (jax.ShapeDtypeStruct((*local, shape_of(prod.up_fwd.gates)[-1]), prod.up_dtype),
+              jax.ShapeDtypeStruct(shape_of(prod.up_fwd.w_up), prod.up_dtype),
+              jax.ShapeDtypeStruct((*local, *norm_tail), prod.up_dtype))
+    ctx = jax.sharding.use_abstract_mesh(manual_mesh) if manual_mesh is not None else shards.weighed(mapped)
+    with forms.meshed((prod.up_fwd.gates, prod.up_fwd.w_up, prod.normed)), ctx:
+        return stage if fused_gemm.analysis(call, *shapes).template else None
 
 
 def _trace_eqns(fn: Callable, in_vars: Sequence[jcore.Var], out_vars: Sequence[jcore.Var], *,

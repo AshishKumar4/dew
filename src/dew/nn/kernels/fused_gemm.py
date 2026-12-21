@@ -223,10 +223,20 @@ class Analysis:
         denied = (error.choice, error.kernel, tuple(error.refusals)) if stage else None
         return cls(None, None, None, refused=str(error), denied=denied)
 
+    @property
+    def template(self) -> bool:
+        """Whether the product has an accepted native launch for this region."""
+        return self.launch is not None and self.launch.refusal is None and self.launch.kernel != "xla"
+
 
 def analysis(region, *inputs) -> Analysis:
     """`fused(region, *inputs)` traced for its shapes alone, nothing run: what its selectors decide, and
     its two prices (`priced`), so a pass fuses where the fused one is the less and no stage refused."""
+    # A named portable product has no tiled stages to admit. Keep that
+    # decision in the same cache as the kernel alternatives.
+    if generation.kernel_named(Choice.GROUPED_MATMUL) == "xla":
+        launch = generation.routed(Choice.GROUPED_MATMUL, kernel="xla", forced="xla")
+        return Analysis(None, None, launch)
     priced_calls: list = []
     token = _PRICED.set(priced_calls)
     try:
