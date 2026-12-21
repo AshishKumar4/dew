@@ -151,11 +151,13 @@ def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
     tree = _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
     if not held.wrapped_schedules:
         return tree
-    from dew.optim_schedules import WRAPPED_SCHEDULE_STATE, _scheduled
+    from dew.optim_schedules import _scheduled, wrapped_schedule_state_type
+
+    wrapped_cls = wrapped_schedule_state_type()
 
     def wrap_legacy(keypath, leaf):
         if _scheduled(leaf) and _names(keypath) in held.wrapped_schedules:
-            return WRAPPED_SCHEDULE_STATE(count=leaf.updates)
+            return wrapped_cls(count=leaf.updates)
         return leaf
 
     return jax.tree_util.tree_map_with_path(wrap_legacy, tree, is_leaf=_scheduled)
@@ -191,14 +193,16 @@ def migrated(tree, held: Migration, placed=None):
     carrying it, a host array's rows taken."""
     named = migrated_paths(tree, held)
     if held.wrapped_schedules:
-        from dew.optim_schedules import WRAPPED_SCHEDULE_STATE, ProgressState, RateState, placed_like
+        from dew.optim_schedules import ProgressState, RateState, placed_like, wrapped_schedule_state_type
+
+        wrapped_cls = wrapped_schedule_state_type()
 
         def is_wrapped(node) -> bool:
-            return isinstance(node, WRAPPED_SCHEDULE_STATE)
+            return isinstance(node, wrapped_cls)
 
         def unwrap_legacy(keypath, leaf):
             path = _names(keypath)
-            if not isinstance(leaf, WRAPPED_SCHEDULE_STATE) or path not in held.wrapped_schedules:
+            if not isinstance(leaf, wrapped_cls) or path not in held.wrapped_schedules:
                 return leaf
             target = held.wrapped_schedules[path]
             assert isinstance(target, RateState | ProgressState)

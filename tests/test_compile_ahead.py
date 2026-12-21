@@ -1124,7 +1124,7 @@ def _check_bt11_migration_and_context_contracts(
 
     from dew.checkpoints import Checkpoints
     from dew.nn.kernels import options as kernel_options
-    from dew.optim_schedules import WRAPPED_SCHEDULE_STATE, RateState, injected_edited
+    from dew.optim_schedules import RateState, injected_edited, wrapped_schedule_state_type
     from dew.telemetry.compiles import executable_only
 
     # 1. Pre-change `WrappedScheduleState(count)` checkpoint migration through public `Trainer.fit`.
@@ -1140,7 +1140,7 @@ def _check_bt11_migration_and_context_contracts(
 
     def to_legacy_b1(_path, node):
         if isinstance(node.hyperparams_states.get("b1"), RateState):
-            wrapped = WRAPPED_SCHEDULE_STATE(count=node.hyperparams_states["b1"].updates)
+            wrapped = wrapped_schedule_state_type()(count=node.hyperparams_states["b1"].updates)
             return node._replace(hyperparams_states={**node.hyperparams_states, "b1": wrapped})
         return node
 

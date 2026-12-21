@@ -352,8 +352,11 @@ INJECTED = (optax.InjectHyperparamsState, optax.InjectStatefulHyperparamsState)
 it is handed at each update (`hyperparams`), control values a schedule or the user sets, not state its
 updates accumulate."""
 
-WRAPPED_SCHEDULE_STATE: type = type(optax.WrappedSchedule(lambda _: 0.0).init())
-"""Optax's `WrappedScheduleState(count)` class produced by plain-callable `inject_hyperparams` schedules."""
+@functools.cache
+def wrapped_schedule_state_type() -> type:
+    """Optax's `WrappedScheduleState(count)` class produced by plain-callable `inject_hyperparams` schedules,
+    resolved lazily on first use so importing this module never touches the JAX backend."""
+    return type(optax.WrappedSchedule(lambda _: 0.0).init())
 
 
 def learning_rate(opt_state: optax.OptState) -> jax.typing.ArrayLike | None:
@@ -405,7 +408,7 @@ def reclocked(opt_state: optax.OptState, made: optax.OptState) -> optax.OptState
     def converted(own, held):
         if not _scheduled(own) or type(own) is type(held):
             return held
-        if isinstance(held, WRAPPED_SCHEDULE_STATE):
+        if isinstance(held, wrapped_schedule_state_type()):
             updates, rates = held.count, own.rates
         else:
             updates, rates = held.updates, held.rates
