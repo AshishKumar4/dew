@@ -417,7 +417,7 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
                      step_scaled: bool = False, block_scaled: bool = False, unstaged: bool = False,
                      gathered: tuple[bool, ...] = (False, False), interpret: bool = False,
                      whole: bool = False, parts: tuple[int, int] | None = None,
-                     formed: int | None = None, ranges: int = 1, epilogue_axes: tuple = (),
+                     formed: tuple[int, int] | None = None, ranges: int = 1, epilogue_axes: tuple = (),
                      epilogue_dtypes: tuple = (),
                      scale_loads: scales_of.ScaleLoads | None = None) -> Allocations:
     """Dew: `tgmm`'s allocations at `tiles` (`Allocations`): a ring for the rows, the cotangent and each
@@ -464,8 +464,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
                   TAIL: ((block_k, parts[1]), rhs_dtype)}
     shared = () if gathered[1] else ('ring_1',) if parts is None else ('ring_1', TAIL)
     parted = () if formed is None else tuple(
-        family.staged_memory((tiles.warpgroups, formed, block_k, columns), jnp.bfloat16)
-        for columns in (tiles.share, block_n))
+        family.staged_memory((tiles.warpgroups, count, block_k, columns), jnp.bfloat16)
+        for columns, count in zip((tiles.share, block_n), formed, strict=True))
     sides = side_staging(tiles, family, part, epilogue_axes, epilogue_dtypes)
     windows = [] if scale_loads is None else scales_of.window_buffers(family, tiles, part[1], scale_loads)
     return Allocations(blocks, (*sides, held['fixed_smems'], held['fixed_barriers'], list(parted), windows,
