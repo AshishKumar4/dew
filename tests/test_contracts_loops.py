@@ -590,7 +590,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     m_f64 = tiny(num_layers=6, dtype="float64", mixture=mix, remat=None, loop=loop_win)
 
     def _draw_win(seed, k_val):
-        tok = jnp.asarray(np.random.default_rng(seed + 170).integers(1, VOCAB, (2, 8)), jnp.int32)
+        tok = jnp.asarray(np.random.default_rng(seed + 170).integers(1, VOCAB, (4, 16)), jnp.int32)
         cot = jax.random.normal(jax.random.key(seed + 171), (*tok.shape, VOCAB), jnp.float32) * 0.1
         v = moved_reads(nn.unbox(m_save.init(jax.random.key(seed + 172), tok, train=True)), seed + 172)
         return v, tok, cot, jnp.int32(k_val)
