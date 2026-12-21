@@ -3,8 +3,6 @@ stacks, each run of layers a bank, its student sharing frozen rows with its teac
 fetched stack reading a leaf a row an iteration where each row lies (`decoder_stack.LAYER_ROWS`), a row of
 another bank among them (`host_memory.BankRow`)."""
 
-from typing import cast
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -21,6 +19,7 @@ from dew.nn.backbones.decoder_stack import LAYER_ROWS, rowed
 from dew.nn.backbones.layer_names import StoredRow, group_layers
 from dew.nn.host_memory import BankRow
 from dew.nn.kernels import generation
+from dew.nn.sharding import drop_leading
 from dew.objectives import DistillationObjective
 from dew.objectives.base import TEACHER
 from dew.objectives.lm import LMObjective
@@ -79,12 +78,13 @@ def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sha
         assert_rows_near(np.asarray(got), np.asarray(want), jax.tree_util.keystr(path), scaled=STEP_ROUNDING)
 
     # The teacher's snapshot tree as its step reads it: the student's rows, not a copy of them.
-    sites = stack_sites(objective, objective.drawn_shapes())
-    mesh = hosted.device_mesh
-    execution = HostExecution(objective, hosted.layout, mesh, companion_mesh(mesh), sites)
-    with jax.set_mesh(execution.cpu):
-        store = execution.snapshot(state.variables)
-    joined = objective._teacher_variables(store)
+    with generation.chosen(layer_scan="scanned"):
+        sites = stack_sites(objective, objective.drawn_shapes())
+        mesh = hosted.device_mesh
+        execution = HostExecution(objective, hosted.layout, mesh, companion_mesh(mesh), sites)
+        with jax.set_mesh(execution.cpu):
+            store = execution.snapshot(state.variables)
+        joined = objective._teacher_variables(store)
     (run,) = [name for name in sites[0].view.bank_names() if len(group_layers(name) or ()) > 1]
     for path in shared:
         if path[0] not in ("layers_0", "layers_1"):
@@ -138,10 +138,11 @@ def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
     (run,) = [name for name in on_host["params"] if len(group_layers(name) or ()) > 1]
     held = flatten_dict(on_host["params"][run])
     inner = sorted(held)[0]
-    bank = cast(jax.Array, held.pop(inner))
+    bank = held.pop(inner)
+    assert isinstance(bank, jax.Array) and isinstance(bank.sharding, jax.sharding.NamedSharding)
     another = jax.device_put(np.asarray(bank), bank.sharding)
-    rows = [BankRow(another, (row,)) if row % 2 == 0
-            else jax.device_put(jnp.asarray(np.asarray(bank)[row]), jax.memory.Space.Device)
+    on_device = drop_leading(bank.sharding, 1).with_memory_kind("device")
+    rows = [BankRow(another, (row,)) if row % 2 == 0 else jax.device_put(np.asarray(bank)[row], on_device)
             for row in range(bank.shape[0])]
     mixed = {**on_host, "params": {**on_host["params"], run: unflatten_dict(held)},
              LAYER_ROWS: {run: {"params": rowed([unflatten_dict({inner: row}) for row in rows])}}}

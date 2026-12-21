@@ -591,12 +591,12 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             return teacher
         shared: dict[str, object] = {}
         runs: dict[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], dict[int, dict]] = {}
-        own = teacher.get("params", {})
+        own, stopped = teacher.get("params", {}), {}
         sites: tuple[DecoderBank, ...] | None = None
         for path in self.shared_frozen:
             leaf = _shared_leaf(params, path)
             if leaf is None:
-                leaf = self._student_row(params, path)
+                leaf = self._student_row(params, path, stopped)
             if leaf is None or isinstance(leaf, Mapping):
                 raise ValueError(f"shared_frozen path {'/'.join(path)!r} is missing from the student's tree")
             rowed_leaf = any(map(bank_row, jax.tree.leaves(leaf, is_leaf=bank_row)))
@@ -619,19 +619,27 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             joined = _joined_run(joined, namespace, keys, layers, held)
         return joined
 
-    def _student_row(self, params: Variables, path: tuple[str, ...]):
+    def _student_row(self, params: Variables, path: tuple[str, ...], stopped: dict[int, jax.Array]):
         """The student's leaf at `path` where its tree holds the layer in a run's bank (a host step's
         snapshot, `dew.training.execution.HostExecution.snapshot`): its row of the bank read where it lies
-        (`BankRow`), located by the student's stack view (`StackView.locations`); None where none holds it."""
+        (`BankRow`), located by the student's stack view (`StackView.locations`); None where none holds it.
+        The bank read as a value, once (`stopped`, by the bank): a frozen row a snapshot stacks beside its
+        run's moving rows lies in a bank the step's pullback differentiates, which the teacher reads none
+        of."""
         frozen = params.get(FROZEN)
         tree = frozen if isinstance(frozen, Mapping) else params.get("params", {})
         site = _site_of(self.student.bank_sites(thaw(self.student.drawn_shapes())), path)
         if site is None:
             return None
         depth = len(site.namespace)
+        def value(leaf: jax.Array) -> jax.Array:
+            if id(leaf) not in stopped:
+                stopped[id(leaf)] = jax.lax.stop_gradient(leaf)
+            return stopped[id(leaf)]
+
         for _, rows, node in site.view.locations(at_path(tree, site.namespace) or {}, path[depth]):
             if rows and (bank := at_path(node, path[depth + 1:])) is not None:
-                return jax.tree.map(lambda leaf, rows=rows: BankRow(leaf, rows), bank)
+                return jax.tree.map(lambda leaf, rows=rows: BankRow(value(leaf), rows), bank)
         return None
 
     def held_variables(self) -> Variables | None:

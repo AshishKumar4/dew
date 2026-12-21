@@ -32,11 +32,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from flax.traverse_util import flatten_dict, unflatten_dict
+from flax.traverse_util import unflatten_dict
 from flax.typing import Dtype, PrecisionLike
 
 from dew._records import JSON, NUMBERS, ROUNDS, RUNS, TRAINS
-from dew.batch import Variables, merge
+from dew.batch import Variables, leaves_by_path, merge
 from dew.layout import Coordinates, cached_coordinates, prefix_sum, token_coordinates
 from dew.nn.continuum import (
     HeadTerms,
@@ -1834,13 +1834,13 @@ class CausalTransformer(LinearProducts):
                 if found:
                     variables[collection] = functools.reduce(merge, found)
             for joined, row in rowed:
-                laid = flatten_dict(variables.get(joined, {}))
-                read = flatten_dict(jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
-                                                 row, is_leaf=bank_row))
+                laid = leaves_by_path(variables.get(joined, {}))
+                read = leaves_by_path(jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
+                                                   row, is_leaf=bank_row))
                 for keys, leaf in read.items():
-                    if keys in laid and np.shape(laid[keys]) != np.shape(leaf):
+                    if keys in laid and laid[keys].shape != leaf.shape:
                         raise ValueError(f"layer {index} holds {'/'.join((joined, *keys))} in a bank and in "
-                                         f"its row at the shapes {np.shape(laid[keys])} and {np.shape(leaf)}")
+                                         f"its row at the shapes {laid[keys].shape} and {leaf.shape}")
                 variables[joined] = unflatten_dict({**read, **laid})
             return variables
 

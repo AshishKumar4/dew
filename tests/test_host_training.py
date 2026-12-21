@@ -24,7 +24,7 @@ from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
 from dew.inference.banks import spread
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.layer_names import group_layers
+from dew.nn.backbones.layer_names import StoredRow, group_layers
 from dew.nn.inputs import ModelInputs
 from dew.objectives.base import Aux, EMASpec, Objective
 from dew.objectives.distillation import DistillationObjective
@@ -505,10 +505,11 @@ def _named_leaves(tree):
 
 @pytest.mark.usefixtures("scanned_stacks")
 def test_place_streams_the_held_tree_and_releases_each_source():
-    """The objective's held leaves become the placed arrays as they land, so
-    the state and the objective share one array per leaf and no numpy copy
-    stays beside it; a run so streamed, its root leaves frozen too, updates
-    on par with the resident stack (`assert_banked_as_resident`)."""
+    """The objective's held leaves become the placed arrays as they land, a
+    banked row the bank's row (`StoredRow`, its layer's shape), so the state
+    and the objective share one array per leaf and no numpy copy stays beside
+    it; a run so streamed, its root leaves frozen too, updates on par with the
+    resident stack (`assert_banked_as_resident`)."""
     model = decoder()
     drawn = nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32)))
     held = freeze(jax.tree.map(np.asarray, drawn),
@@ -518,12 +519,15 @@ def test_place_streams_the_held_tree_and_releases_each_source():
                       advanced=TrainerAdvanced(layout=HOST))
     state, _, _ = trainer.place()
     for path, leaf in _named_leaves(held):
-        assert isinstance(leaf, jax.Array), path
+        assert isinstance(leaf, jax.Array | StoredRow), path
     # A leaf every row froze lives once, as the run's bank; the held tree
-    # holds that bank where each row was, so no row copy stays beside it.
+    # holds that bank's row where each row was, so no row copy stays beside it
+    # and the tree keeps its layers' shapes (row 19303).
     bank = state.variables[FROZEN]["layers_0_1"]["mlp"]["gate_proj"]["kernel"]
-    assert held[FROZEN]["layers_1"]["mlp"]["gate_proj"]["kernel"] is bank
-    assert held[FROZEN]["layers_0"]["mlp"]["gate_proj"]["kernel"] is bank
+    for row in (0, 1):
+        held_row = held[FROZEN][f"layers_{row}"]["mlp"]["gate_proj"]["kernel"]
+        assert isinstance(held_row, StoredRow) and held_row.bank is bank and held_row.index == (row,)
+        assert held_row.shape == bank.shape[1:]
     assert (
         state.variables["params"]["layers_0"]["self_attn"]["q_proj"]["kernel"]
         is held["params"]["layers_0"]["self_attn"]["q_proj"]["kernel"]
