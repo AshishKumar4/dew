@@ -434,6 +434,26 @@ def host_memory_bytes() -> int:
     return min(limits)
 
 
+def _local_process_count() -> int:
+    """Processes sharing this host's system RAM from standard multi-rank launcher environments (PyTorch,
+    Slurm, OpenMPI, MVAPICH, MPICH/PALS/PMI), defaulting to 1."""
+    for name in ("LOCAL_WORLD_SIZE", "OMPI_COMM_WORLD_LOCAL_SIZE", "MV2_COMM_WORLD_LOCAL_SIZE",
+                 "MPI_LOCALNRANKS", "PALS_LOCAL_SIZE", "PMI_LOCAL_SIZE"):
+        raw = os.environ.get(name, "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    slurm_per_node = os.environ.get("SLURM_NTASKS_PER_NODE", "").strip()
+    if slurm_per_node:
+        leading = slurm_per_node.split("(", 1)[0].strip()
+        if leading.isdigit() and int(leading) > 0:
+            return int(leading)
+    if os.environ.get("SLURM_NNODES") == "1" or os.environ.get("SLURM_STEP_NUM_NODES") == "1":
+        slurm_tasks = os.environ.get("SLURM_NTASKS", "").strip()
+        if slurm_tasks.isdigit() and int(slurm_tasks) > 0:
+            return int(slurm_tasks)
+    return 1
+
+
 def preallocate_gpu_pool() -> None:
     """Hold XLA's pool to 95% of each GPU (`DEW_SHARE`) for a training process, preallocated, unless the
     run named its fraction (`FRACTIONS`), and configure lazy pinned host memory capped from system RAM for
@@ -458,9 +478,8 @@ def preallocate_gpu_pool() -> None:
         write_share(DEW_SHARE, "dew")
     os.environ.setdefault(HOST_PREALLOCATE, "false")
     if HOST_LIMIT_MB not in os.environ:
-        raw_local = os.environ.get("LOCAL_WORLD_SIZE", "1")
-        local_ranks = int(raw_local) if raw_local.isdigit() and int(raw_local) > 0 else 1
-        limit_mb = max(1024, int(host_memory_bytes() * HOST_MEMORY_SHARE) // local_ranks // (1024 * 1024))
+        local_ranks = _local_process_count()
+        limit_mb = max(1, int(host_memory_bytes() * HOST_MEMORY_SHARE) // local_ranks // (1024 * 1024))
         os.environ[HOST_LIMIT_MB] = str(limit_mb)
 
 

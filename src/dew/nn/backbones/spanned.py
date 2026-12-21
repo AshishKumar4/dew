@@ -20,7 +20,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
 import jax
@@ -64,10 +64,25 @@ then recomputes each sub-block from the kept endpoints, whatever its run's rung 
 in the trace's key and read by no kernel's price (`_cache.outside_pricing`), as
 `decoder_block._SCANNED_REMAT`."""
 
-_SPAN_CAPTURE: contextvars.ContextVar[list | None] = unheld_while(_cache.untraced(
-    contextvars.ContextVar("dew.nn.backbones.spanned: capture window endpoints", default=None)))
-_SPAN_REPLAY: contextvars.ContextVar[list | None] = unheld_while(_cache.untraced(
-    contextvars.ContextVar("dew.nn.backbones.spanned: replay window endpoints", default=None)))
+@dataclasses.dataclass(frozen=True)
+class SpannedRecord:
+    """Typed endpoints, sows, and step residuals captured from one non-pulled `spanned_run`."""
+
+    endpoints: jax.Array
+    sown: object
+    saved_steps: object
+
+
+@dataclasses.dataclass(frozen=True)
+class _SpanExchange:
+    """Single typed window exchange state for `spanned_run`: either capturing or replaying `SpannedRecord`s."""
+
+    mode: str
+    records: list[SpannedRecord]
+
+
+_SPAN_EXCHANGE: contextvars.ContextVar[_SpanExchange | None] = unheld_while(_cache.untraced(
+    contextvars.ContextVar("dew.nn.backbones.spanned: window span exchange", default=None)))
 
 
 @contextlib.contextmanager
@@ -81,27 +96,27 @@ def in_recomputed() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def capturing_spanned() -> Iterator[list]:
-    """Capture `(endpoints, sown, saved_steps)` from each non-pulled `spanned_run` within a window pass."""
-    captured: list = []
-    token = _SPAN_CAPTURE.set(captured)
+def capturing_spanned() -> Iterator[list[SpannedRecord]]:
+    """Capture a `SpannedRecord` from each non-pulled `spanned_run` within a window pass."""
+    captured: list[SpannedRecord] = []
+    token = _SPAN_EXCHANGE.set(_SpanExchange("capture", captured))
     try:
         yield captured
     finally:
-        _SPAN_CAPTURE.reset(token)
+        _SPAN_EXCHANGE.reset(token)
 
 
 @contextlib.contextmanager
-def replaying_spanned(saved: list) -> Iterator[None]:
-    """Supply previously captured `(endpoints, sown, saved_steps)` to `spanned_run` during window replay."""
+def replaying_spanned(saved: Sequence[SpannedRecord]) -> Iterator[None]:
+    """Supply previously captured `SpannedRecord`s to `spanned_run` during window replay."""
     queue = list(saved)
-    token = _SPAN_REPLAY.set(queue)
+    token = _SPAN_EXCHANGE.set(_SpanExchange("replay", queue))
     try:
         yield
         if queue:
             raise RuntimeError(f"unused replaying_spanned entries: {len(queue)}")
     finally:
-        _SPAN_REPLAY.reset(token)
+        _SPAN_EXCHANGE.reset(token)
 
 
 def recomputed_pass[**Given, Value](function: Callable[Given, Value],
@@ -293,14 +308,16 @@ def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed,
 
     reverse = functools.partial(_pulled, replayed, count, moving, pulled, row_groups)
     has_bank = call_operands[5] is not None
-    if not pulled and has_bank and (capturing := _SPAN_CAPTURE.get()) is not None:
+    exchange = _SPAN_EXCHANGE.get() if not pulled and has_bank else None
+    if exchange is not None and exchange.mode == "capture":
         w_c, o_c, rngs_c, r_c, stream_c, initial_c, fixed_c, rw_c = call_operands
         endpoints, sown, saved_steps = scanned(
             w_c, o_c, rngs_c, r_c, stream_c, initial_c, fixed_c, rw_c, arrays, hoisted, is_vjp=False)
-        capturing.append((endpoints, sown, saved_steps))
+        exchange.records.append(SpannedRecord(endpoints, sown, saved_steps))
         return endpoints, sown
-    if not pulled and has_bank and (replaying := _SPAN_REPLAY.get()) is not None:
-        r_endpoints, r_sown, r_saved = replaying.pop(0)
+    if exchange is not None and exchange.mode == "replay":
+        rec = exchange.records.pop(0)
+        r_endpoints, r_sown, r_saved = rec.endpoints, rec.sown, rec.saved_steps
 
         def replay_value(*given):
             return value(*given[:-3])
@@ -650,6 +667,7 @@ def _chunked_step(apply, slices: tuple[tuple[int, int], ...], path: tuple[str, .
 
 __all__ = [
     "SPANNED_ENDPOINTS",
+    "SpannedRecord",
     "capturing_spanned",
     "in_recomputed",
     "in_recomputed_pass",
