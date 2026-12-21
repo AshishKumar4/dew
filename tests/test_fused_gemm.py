@@ -278,7 +278,7 @@ def test_a_gradient_can_keep_its_private_unary_prefix_before_a_broadcast_update(
     from dew.nn.kernels import grouped_matmul, tuning
 
     def update(x, dy, prior):
-        return -(x.T @ dy) + prior
+        return -jax.lax.dot_general(x, dy, (((0,), (0,)), ((), ()))) + prior
 
     x = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
     prior = jax.ShapeDtypeStruct((128,), x.dtype)

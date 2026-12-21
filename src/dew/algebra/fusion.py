@@ -1528,10 +1528,11 @@ def _regions(index: Index) -> list[Region]:
                 rows = shape_of(equation.invars[0])[:-1]
         prologue = () if form.transpose_lhs else _prologue(index, equation.invars[0], claimed, rows,
                                                            mapped=mapped)
-        if prologue and _widens(jaxpr.eqns[prologue[-1]]):
+        rhs = equation.invars[1]
+        if prologue and _widens(jaxpr.eqns[prologue[-1]]) and isinstance(rhs, jcore.Var):
             # Keep the matrix's stored dtype visible to the same operand
             # decision as the widened rows. Its layout stays independent.
-            matrix = index.producer.get(equation.invars[1])
+            matrix = index.producer.get(rhs)
             if matrix is not None and matrix not in claimed and _widens(jaxpr.eqns[matrix]):
                 prologue = tuple(sorted({*prologue, matrix}))
         shape = shape_of(equation.outvars[0])
@@ -2196,7 +2197,8 @@ def _laid_plan(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> Lai
     if flat is None:
         return None
     made = {var for place in region.replayed for var in jaxpr.eqns[place].outvars}
-    made.discard(jaxpr.eqns[region.product].invars[1])
+    if isinstance(matrix := jaxpr.eqns[region.product].invars[1], jcore.Var):
+        made.discard(matrix)
     laid = [forms.aval(var) for var in (*flat, *made) if len(shape_of(var)) > 1]
     placed = all(_placeable(aval, rows) for aval in laid)
     if not placed and not (all(_placeable(aval, rows, mapped=True) for aval in laid)
