@@ -623,9 +623,11 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     counter-based row keys too, as the RBG implementation keys them (3617: every row's own stream, whatever
     slot it sits in, where vmap would draw them all from the first), served outside the context that made
     RBG the default, as an engine's thread serves it (3943; row 17578: rows a loop's passes drafted for,
-    seated beside drafted ones, held no pending token's leaf). Speculation over paged or chunked rows is
-    refused by name, and so is a reload with a row running, whose next block would open on the old
-    weights' logits."""
+    seated beside drafted ones, held no pending token's leaf); and over a pool of pages of four, each row
+    taking its pages as its blocks reach them and the pool's rows outgrowing it, a block's rejected keys left
+    past its row's cursor in its own pages (`kv_cache.committed`), every request draws the same. Speculation
+    over chunked rows or a prefix cache is refused by name, and so is a reload with a row running, whose next
+    block would open on the old weights' logits."""
     from dew.nn.backbones.decoder_stack import Loop
 
     if drafter == "depth":
@@ -643,7 +645,14 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     server, tickets = served_by(server)
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), lone)
-    for options in ({"cache": PagedKV(page_size=16, pages=12)}, {"chunk": 3}):
+    pooled = PagedKV(page_size=4, pages=8, prefix_cache=False)
+    with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
+        paged = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps,
+                                 cache=pooled)
+    paged, tickets = served_by(paged)
+    for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
+        assert_same_draws(ticket.result(), lone)
+    for options in ({"cache": PagedKV(page_size=16, pages=12, prefix_cache=True)}, {"chunk": 3}):
         with pytest.raises(ValueError):
             Server.from_task(bound, slots=2, capacity=128, **options)
     server.submit(PROMPTS[0], 50, key=0)

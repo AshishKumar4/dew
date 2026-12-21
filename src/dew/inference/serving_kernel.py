@@ -468,17 +468,17 @@ class Paged:
         """
         rows = admission.cursors.shape[0]
         adapters = _rows_of(model, admission)
-        # The rows' fresh cache, as the model's holders state it (`init_cache`), under the rows' adapters.
+        ops = decode_ops(model, params, pad_id, drafting_depths(model, self.plan), progress)
+        # The rows' fresh cache, as the model's holders state it (`empty_cache`), its drafters' beside it
+        # where the rows draft (`plan`), under the rows' adapters.
         allocated = with_rounding_keys(
-            model.apply(params, rows, method="init_cache", mutable=["cache"],
-                        **adapter_field(adapters))[1]["cache"],
+            empty_cache(model, params, rows, ops.depths, ops.record is not None, adapters),
             rounding_keys(jax.random.wrap_key_data(admission.keys, impl=self.prng)))
         # Each row continues its slot's state at its cursor, over the pool's pages its table names
         # (`continued_rows`).
         cache = continued_rows(
             state.decoder.cache, allocated, admission.cursors, tables=admission.tables,
             rows=lambda path, leaf: _taken(leaf, admission.slots, self.groups, row_axis(path)))
-        ops = decode_ops(model, params, pad_id, drafting_depths(model, self.plan), progress)
         counts = _checked(model, self.plan, admission.passes) if self.counted else None
         fresh, real = prefill_state(model, params, admission.prompts, ops, cache=cache, progress=progress,
                                     adapters=adapters, passes=counts)

@@ -531,6 +531,11 @@ class Server:
         # Its rows' keys' PRNG implementation, and the trace states it was made under (`_context`).
         self.decode_steps, self.steps, self.prng, self._made_under = (decode_steps, 0, rows.placement.prng,
                                                                       _cache.carried())
+        plan = rows.placement.plan
+        self.written = decode_steps * (1 if plan is None else plan.block)
+        """The slots a drawing row's call writes at most: a token an iteration, a speculative block's `block`
+        (its pending token and the candidates its verify feeds), which its pages (`Row.due`) and its step's
+        reach hold."""
         self._waiting: Waiting[Row] = Waiting("the server stopped after a device check failed")
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
@@ -572,12 +577,11 @@ class Server:
             self.keyed = ROUNDING_KEYS in held
             """Whether a layer's decode cache holds its rows' rounding keys (`dew.nn.kv_cache.ROUNDING_KEYS`),
             so a prompt's state follows its request's key, which then names its prefix too (`_prepared`)."""
-            self._reaches = rows.placement.plan is None and (isinstance(rows, PagedRows)
-                                                              or bool(held & SLOT_LEAVES))
+            self._reaches = isinstance(rows, PagedRows) or bool(held & SLOT_LEAVES)
             """Whether a decoding step reads less of the cache at a shorter reach (`Dense.reach`): a pool's
             rows through their tables' first pages, a dense row's slot leaves (a QSA layer's windows) at
             their first entries; a dense cache of keys alone reads each row to its cursor whatever its
-            reach. A row drawing speculative blocks writes a block a step, which its reach would hold."""
+            reach. A row drawing speculative blocks reaches the block its call writes (`written`)."""
             # None selects the one mixed forward of `_mixed_step`.
             self.mixed_refusal = ("its prompts prefill on a mesh of their own" if prefill_mesh is not None
                                   else mixed_refusal(model, shapes, rows.placement))
@@ -1593,7 +1597,9 @@ class Server:
                 waiting.append((slot, row))
                 # Its piece, and where it ends the prompt the call's draws after it, all but the last fed.
                 end = self._piece_end(row)
-                row.due = end if end < len(row.prompt) else min(row.most, end + self.decode_steps - 1)
+                # A sampled row's first draw is its prompt's, which the call feeds none of.
+                fed = self.written - (self.rows.placement.plan is None)
+                row.due = end if end < len(row.prompt) else min(row.most, end + fed)
         widest = max((self._piece_end(row) - row.prefilled for waiting in pending for _, row in waiting),
                      default=0)
         fields = sorted({name for waiting in pending for _, row in waiting for name in row.groups})
@@ -1609,18 +1615,19 @@ class Server:
                          "reach": max((row.due for row in self._rows.values()), default=0)}
 
     def _grown(self, retired: list[int]) -> int:
-        """Each drawing row's slots once the next call runs (`Row.due`: its next `decode_steps` draws fed, to
-        its most), oldest seated first, and over a paged cache the pages they reach (`PagedRows.grow`). Where
-        its group's part lacks them, a pool that grows asks for the part that holds them (returned; 0 where
-        none is asked, and `_seated` seats nothing more), and one at its most preempts the row its group
-        seated last (`_preempted`), the row itself where none was seated after it, as vLLM's scheduler
-        preempts its newest request: a pool never holds less than a lone row's most (`PagedRows.refuse`)."""
+        """Each drawing row's slots once the next call runs (`Row.due`: the slots its call writes,
+        `written`, to its most), oldest seated first, and over a paged cache the pages they reach
+        (`PagedRows.grow`). Where its group's part lacks them, a pool that grows asks for the part that
+        holds them (returned; 0 where none is asked, and `_seated` seats nothing more), and one at its most
+        preempts the row its group seated last (`_preempted`), the row itself where none was seated after
+        it, as vLLM's scheduler preempts its newest request: a pool never holds less than a lone row's most
+        (`PagedRows.refuse`)."""
         rows = self.rows
         short = [0] * self.groups
         for slot, row in sorted(self._rows.items(), key=lambda pair: pair[1].seat):
             if slot not in self._rows or row.prefilled < len(row.prompt):
                 continue
-            row.due = min(row.most, row.held + self.decode_steps)
+            row.due = min(row.most, row.held + self.written)
             if not isinstance(rows, PagedRows):
                 continue
             while not rows.grow(row):
@@ -1637,12 +1644,12 @@ class Server:
     def _tables(self) -> tuple[list[np.ndarray], bool]:
         """The pages a drawing row took since the device's table last held its pages (`Row.synced`), each at
         its column, as `(slots, columns, pages)` of this process's groups in order, each group's padded to the
-        most its rows take a call (`decode_steps` slots' pages a row), a slot at the group's size dropped
+        most its rows take a call (`written` slots' pages a row), a slot at the group's size dropped
         (`table_program`); and whether a row took any. An admitted row's admission writes its table whole."""
         if not isinstance(self.rows, PagedRows):
             return [], False
         size = self.slots // self.groups
-        count = size * self.rows.needed(self.decode_steps)
+        count = size * self.rows.needed(self.written)
         updates = np.zeros((3, len(self._local), count), np.int32)
         updates[0] = size
         filled = [0] * len(self._local)
@@ -2132,11 +2139,12 @@ def _holds(model: nn.Module, capacity: int, page_size: int | None) -> bool:
 def _pages_itself(task: TextGeneration, paged: KVCache, capacity: int, strategy: Strategy,
                   prefill_mesh: Mesh | None) -> bool:
     """Whether a server pages its rows itself over `paged`, its model's own layout in pages, where its caller
-    names no cache (`_laid`): its rows sample a token a step on its own mesh, a paged cache computes what the
-    model computes (`_unserved_modes`), the model's longest cache holds a row in whole pages (`_holds`), the
-    rows are at least the measured crossover's capacity (`SHARED_PAGES_FROM`, below which whole rows drew
-    faster and held little), and the model keeps some leaf in pages (`_pages_some`)."""
-    return (isinstance(strategy, Sample) and prefill_mesh is None and type(capacity) is int
+    names no cache (`_laid`): its rows draw a token or a speculative block a step on its own mesh, a paged
+    cache computes what the model computes (`_unserved_modes`), the model's longest cache holds a row in
+    whole pages (`_holds`), the rows are at least the measured crossover's capacity (`SHARED_PAGES_FROM`,
+    below which whole rows drew faster and held little), and the model keeps some leaf in pages
+    (`_pages_some`)."""
+    return (isinstance(strategy, Sample | Speculative) and prefill_mesh is None and type(capacity) is int
             and capacity >= SHARED_PAGES_FROM and _unserved_modes(task.model, paged=True) is None
             and _holds(task.model, capacity, paged.page_size) and _pages_some(task, paged, capacity))
 
@@ -2255,7 +2263,7 @@ def _served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Stra
     """The task's model sized to the cache `Server.from_task` serves it over (`_laid`), the host side of
     its rows (`_cache_rows`) and the capacity rounded to whole tiles and pages: a paged cache's prefix cache
     as it names it, none where the server pages its rows itself, for their memory alone, a caller naming one
-    where its requests share; a speculative plan's rows dense."""
+    where its requests share."""
     layout = _laid(task, cache, capacity, strategy, prefill_mesh, chunk)
     own = task.model.kv_cache if isinstance(task.model, Layered) else None
     kept = cache if isinstance(cache, PagedKV) else PagedKV(prefix_cache=False if layout != own else None)
@@ -2265,13 +2273,14 @@ def _served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Stra
     if chunk is not None and (type(chunk) is not int or chunk < 1):
         raise ValueError("chunk must be a positive number of prompt tokens per piece")
     model, layout, rounded = _served_layout(task.model, layout, capacity)
+    # A call's iterations each write a token, a speculative block's `block` of them (`Server.written`).
+    ahead = decode_steps * (1 if plan is None else plan.block)
     model, rows = _cache_rows(cache_sized(model, rounded), layout, slots, rounded, groups, chunk,
                               prefix_cache, kept.prefix_states, kept.prefix_state_every, kept.host_pages,
-                              ahead=decode_steps)
+                              ahead=ahead)
     if plan is not None:
-        if isinstance(rows, PagedRows):
-            raise ValueError("speculative rows rewind a block's rejected keys from the cache saved before "
-                             "it, which a dense cache holds per row; serve without page_size")
+        # A block's rejected keys lie past its row's committed cursor, in its own pages as in its own row,
+        # which its next block writes again (`kv_cache.committed`).
         rows.placement = dataclasses.replace(rows.placement, plan=plan)
     return model, rows, rounded
 
