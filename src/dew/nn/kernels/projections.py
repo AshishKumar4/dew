@@ -55,6 +55,7 @@ from dew.nn.sharding import (
     explicit_spec,
     on_shards,
     placed_layout,
+    placed_like,
     reductions_dropped,
     rows_on_mesh,
     shard_shapes,
@@ -910,7 +911,10 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
         d_x, d_w = joined(x, w_ins, group_blocks, dy, interpret,
                           **held(() if codes is None else (codes.rows, codes.joined())))
         pieces = d_w if isinstance(d_w, tuple) else jnp.split(d_w, len(w_ins), axis=-1)
-        return d_x, tuple(part.astype(w.dtype) for part, w in zip(pieces, w_ins, strict=True)), d_w_down
+        # Each matrix's gradient placed as the matrix is: the one product's pieces lie as it laid them, which
+        # matrices placed apart (a whole gate, an up split by its columns) do not share.
+        return d_x, tuple(placed_like(part.astype(w.dtype), w)
+                          for part, w in zip(pieces, w_ins, strict=True)), d_w_down
     if gradients is None:
         gradients = pull(d_activated)
     pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks, *pair), masked(d_product))
