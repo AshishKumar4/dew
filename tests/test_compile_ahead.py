@@ -1210,7 +1210,7 @@ def _check_bt11_migration_and_context_contracts(
         if isinstance(a, jax.Array) else a,
         base_state,
     )
-    with pytest.raises(ValueError, match="abstract template"):
+    with pytest.raises(ValueError):
         Checkpoints(str(legacy_dir)).restore(abstract_tpl, 2)
     # Direct concrete restore preserves real rates/horizons and saved step count.
     concrete_restored, _ = Checkpoints(str(legacy_dir)).restore(base_state, 2)

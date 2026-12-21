@@ -1235,13 +1235,13 @@ def _extract_box(target: tuple[tuple[int, int], ...], leaf_shape: tuple[int, ...
     shape = tuple(stop - start for start, stop in target)
     dtype = shard_entries[0][1].dtype
     out = np.empty((*shape, *leaf_shape[len(target):]), dtype=dtype)
-    for box, arr in shard_entries:
+    for box, shard_values in shard_entries:
         overlaps = [(max(t0, b0), min(t1, b1)) for (t0, t1), (b0, b1) in zip(target, box, strict=True)]
         if any(lo >= hi for lo, hi in overlaps):
             continue
         dst = tuple(slice(lo - t0, hi - t0) for (lo, hi), (t0, _) in zip(overlaps, target, strict=True))
         src = tuple(slice(lo - b0, hi - b0) for (lo, hi), (b0, _) in zip(overlaps, box, strict=True))
-        out[dst] = arr[src]
+        out[dst] = shard_values[src]
     return out
 
 
@@ -1252,14 +1252,15 @@ def aligned_local_chunks(
     per-shard `(row, col)` coordinates for non-rectangular/diagonal 2D shardings and places complementary
     partial shardings onto a common ownership plan before host reads so no entry is mismatched or skipped
     (rows 19088, 19089, 19191)."""
-    partials = [(k, v) for k, v in arrays.items() if _is_partial_array(v)]
+    partials: list[tuple[str, _ShardedArray]] = [
+        (k, v) for k, v in arrays.items() if _is_partial_array(v) and isinstance(v, _ShardedArray)
+    ]
     if not partials:
         hosted = {k: np.asarray(jax.device_get(v)) if isinstance(v, jax.Array) else np.asarray(v)
                   for k, v in arrays.items()}
         first = next(iter(hosted.values()))
         return [(tuple(slice(0, dim) for dim in first.shape), hosted)]
     anchor_key, anchor = max(partials, key=lambda pair: pair[1].ndim)
-    assert isinstance(anchor, _ShardedArray)
     ref_shape = anchor.shape
     if anchor.ndim == 0:
         return [((), {k: local_rows(v) if isinstance(v, jax.Array) else np.asarray(v)
@@ -1304,10 +1305,10 @@ def aligned_local_chunks(
                 axes, v_shape, entries = partial_shards[k]
                 chunk[k] = _extract_box(ab[:axes], v_shape, entries) if axes else entries[0][1]
             else:
-                arr = host_full[k]
-                axes = _matched_axes(ref_shape, arr.shape)
+                host_values = host_full[k]
+                axes = _matched_axes(ref_shape, host_values.shape)
                 sl = tuple(slice(lo, hi) for lo, hi in ab[:axes])
-                chunk[k] = arr[sl] if axes else arr
+                chunk[k] = host_values[sl] if axes else host_values
         chunks.append((anchor_sl, chunk))
     return chunks
 

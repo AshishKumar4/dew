@@ -1164,9 +1164,9 @@ def centered_heads(packed: Mapping[str, object], *, require_columns: bool = True
               SESSION_INDEX_KEY, CALL_INDEX_KEY)
     present = {k: packed[k] for k in needed if k in packed}
     if (not _cache.in_executable_only() and present
-            and all(isinstance(v, jax.Array) for v in present.values())):
-        if bool(jax.device_get(centered_heads_valid(present, vocab_size=vocab_size))):
-            return
+            and all(isinstance(v, jax.Array) for v in present.values())
+            and bool(jax.device_get(centered_heads_valid(present, vocab_size=vocab_size)))):
+        return
     named = SESSION_INDEX_KEY in present and CALL_INDEX_KEY in present
     owners_set: set[tuple[int, int]] = set()
     for box_slices, chunk in aligned_local_chunks(present):
