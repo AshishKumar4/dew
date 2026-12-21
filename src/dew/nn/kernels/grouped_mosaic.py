@@ -597,7 +597,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         def price(at):
             scales = self._scale_traffic(ba, at, target, walks)
-            return max(useful or 0.0, scales.seconds), scales.work, -at.stages
+            return scales.overlapped(useful or 0.0), scales.work, -at.stages
 
         best, least = tile, price(tile)
         for span in (span for span in self._scale_spans(ba, walks) if span > 1):

@@ -459,10 +459,19 @@ def scale_streams(tiles: "Tiles", family: mosaic.Family, dtype):
 
 
 class ScaleTraffic(NamedTuple):
-    """Shared bytes and copy time per step, and total copy work over the walks."""
+    """Bytes through shared memory, copy work and the shared load warp's deadlines."""
     shared: float = 0.0
-    seconds: float = 0.0
     work: float = 0.0
+    base: float = 0.0
+    mean: float = 0.0
+    boundary: float = 0.0
+    fraction: float = 0.0
+
+    def overlapped(self, step: float) -> float:
+        """Only the steps opening a scale box pay its exposed latency."""
+        if step <= self.base:
+            return self.mean
+        return step + self.fraction * max(0.0, self.boundary - step)
 
 
 UNSCALED = ScaleTraffic()
@@ -475,7 +484,7 @@ def scale_traffic(tiles: "Tiles", family: mosaic.Family, dtype, target, walks) -
     the operands and both boxes within the operand ring's producer lead.
     A wider box saves issues but does not extend that lead."""
     fixed, per_byte = target.copy_latency or (0.0, 0.0)
-    shared = copied = work = burst = 0.0
+    shared = copied = work = every = burst = fraction = 0.0
     for span, size in scale_streams(tiles, family, dtype):
         shared += size
         if walks is None:
@@ -486,12 +495,19 @@ def scale_traffic(tiles: "Tiles", family: mosaic.Family, dtype, target, walks) -
             box = span * size
             copied += count * box / walks.total
             work += count * (fixed + box * per_byte)
-            burst += box
-    latency = 0.0
-    if burst:
-        operands = sum(step_staged_elements(tiles)) * dtypes.itemsize_bits(dtype) // 8
-        latency = (fixed + (operands + burst) * per_byte) / (tiles.stages - 1)
-    return ScaleTraffic(shared + copied, max(latency, copied * per_byte), work)
+            if span == 1:
+                every += box
+            else:
+                # Both spanned streams use the tile's span and open together.
+                burst += box
+                fraction = count / walks.total
+    if walks is None or not walks.total:
+        return ScaleTraffic(shared + copied)
+    operands = sum(step_staged_elements(tiles)) * dtypes.itemsize_bits(dtype) // 8
+    lead = tiles.stages - 1
+    base = (fixed + (operands + every) * per_byte) / lead
+    mean = (fixed + (operands + copied) * per_byte) / lead
+    return ScaleTraffic(shared + copied, work, base, mean, base + burst * per_byte / lead, fraction)
 
 
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
@@ -539,7 +555,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     gather = target.gather_latency if gathers else None
     if gather is not None:
         staged = (*staged, step_gathers(tiles, family, gathered_dtypes, target, steps=gathered_steps))
-    return max(products, decode_seconds(tiles, decoded, rates), scales.seconds, *staged)
+    return scales.overlapped(max(products, decode_seconds(tiles, decoded, rates), *staged))
 
 
 def summed_seconds(tiles: "Tiles", target) -> float:
