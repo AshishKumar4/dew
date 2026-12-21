@@ -6,6 +6,7 @@ or combination with the other routes of the same token.
 
 from __future__ import annotations
 
+import functools
 import math
 
 import jax
@@ -14,9 +15,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton
 from jax.sharding import PartitionSpec as P
 
-from dew import _cache
 from dew.mesh import TENSOR_AXIS, kept_axes, logical_spec
-from dew.nn.kernels import combined, generation, launches, routed, tuning
+from dew.nn.kernels import combined, generation, launches, routed
 from dew.nn.kernels.templates import copies, outputs, scan
 from dew.nn.kernels.templates.mosaic_sm80 import MmaIssuer
 from dew.nn.kernels.templates.product import declared
@@ -103,8 +103,6 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False):
         present = start_row + jnp.arange(height) < per_group
         stack = () if index is None else (index[()],)
         expert = group if routes is None else routes[row]
-        active = expert < experts
-        bank = jnp.where(active, expert, 0) if dropped else expert
         source = row // copies_per_row
 
         def accumulate(i, totals):
@@ -120,7 +118,7 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False):
                         triton.load(rows.at[source, k], mask=valid, other=0)).astype(jnp.float32)
 
             def update(total, matrix):
-                position = (*stack, bank, k, tile)
+                position = (*stack, expert, k, tile)
                 block = (matrix[position] if depth % step == width % columns == 0 else
                          triton.load(matrix.at[position], mask=valid[:, None] & live[None, :], other=0))
                 if batch:
@@ -132,11 +130,15 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False):
         zero = jnp.zeros((height, columns) if batch else (columns,), jnp.float32)
         start = split * steps // splits
         end = (split + 1) * steps // splits
+        if dropped:
+            # Every lane sees the same route. A dropped one has no
+            # matrix, so all its depth ranges have zero trips.
+            end = jnp.where(expert < experts, end, start)
         totals = jax.lax.fori_loop(start, end, accumulate, (zero,) * len(banks))
         at = pl.ds(row, height) if batch else row
         position = (at, split, tile) if partial else (at, tile)
         for out, total in zip(outputs_, totals, strict=True):
-            value = (jnp.where(active, total, 0) if dropped else total).astype(stored)
+            value = total.astype(stored)
             if width % columns or per_group % height:
                 mask = present[:, None] & live[None, :] if batch else live
                 triton.store(out.at[position], value, mask=mask)
@@ -167,27 +169,12 @@ def dense(x, matrix, *, dtype):
     return out
 
 
-def _selected(grouped):
-    """Consult the very same grouped bindings a sorted call would execute.
-    A pin on another projection or a store miss leaves this call free."""
-    from dew.nn.kernels import gemm, grouped_matmul
-
-    if not _cache.KERNEL_PINS.value and not tuning.reads_picks():
-        return False
-    with gemm.unbuilt(), grouped_matmul.weighed() as calls, generation.routes(alone=True):
-        grouped()
-    return any(op.chosen(ba) is not None for call, _ in calls
-               for op, ba in call.bound.values() if isinstance(op, grouped_matmul.MosaicGmm))
-
-
-def projected(tokens, banks, indices, weights, initial, layer, *, activation, dropped: bool, dtype,
-              precision, grouped):
-    """Use the existing dispatch's local rows and split the hidden dimension
-    over a remaining tensor axis. Return None where grouping is cheaper."""
+def plan(tokens, banks, indices, weights, initial, layer, *, activation, dropped: bool, dtype, precision):
+    """Bind the local rows and split the hidden dimension over a remaining
+    tensor axis. Return the launch without running it, or None for grouped dispatch."""
     from dew.nn.kernels.generation import Choice
 
-    # An existing launch pin, measured pick or named projection owns the
-    # product. Do not replace the sort and both projections underneath it.
+    # A named projection owns its product and the sort feeding it.
     if (any(generation.kernel_named(choice) is not None for choice in (
             Choice.GROUPED_MATMUL, Choice.GATE_UP, Choice.GEMM_EPILOGUE, Choice.GEMM_PROLOGUE,
             Choice.ROUTED_SUM)) or generation.kernel_named(Choice.GATED_MLP) not in (None, "fused")):
@@ -210,25 +197,24 @@ def projected(tokens, banks, indices, weights, initial, layer, *, activation, dr
     slots = indices.shape[-1]
     if not direct(generation.gpu_target(), local_ids.size // slots, slots, banks, shards):
         return None
-    if _selected(grouped):
-        return None
 
     def local(x, matrices, ids, scales, prior, index):
         *inputs, down = matrices
-        flat = x.reshape(-1, x.shape[-1])
+        flat = x.reshape(-1, x.shape[-1]).astype(dtype)
         flat_ids = ids.reshape(-1, slots)
         pair = _contract(flat, tuple(inputs), flat_ids, index, name='expert_vectors_in', dtype=jnp.float32,
                          dropped=dropped)
-        mid = activation(*(rounded_to(v, x.dtype).astype(x.dtype) for v in pair))
+        mid = activation(*(rounded_to(v, dtype).astype(dtype) for v in pair))
         products, = _contract(mid, (down,), flat_ids, index, name='expert_vectors_out', dtype=jnp.float32,
                               dropped=dropped)
         if parts is not None:
             products = jax.lax.psum(products, parts)
-        ordered = rounded_to(products, x.dtype).astype(x.dtype).reshape(*ids.shape, down.shape[-1])
+        ordered = rounded_to(products, dtype).astype(dtype).reshape(*ids.shape, down.shape[-1])
         return combined.weighted_slots(ordered, scales, prior)
 
     prefix = (None,) if layer is not None else ()
     specs = (*(P(*prefix, None, None, parts) for _ in banks[:-1]), P(*prefix, None, parts, None))
     placed = (layout, specs, layout, layout, None if initial is None else layout,
               None if layer is None else P())
-    return manual_map(local, placed, layout)(tokens.astype(dtype), banks, indices, weights, initial, layer)
+    launch = manual_map(local, placed, layout)
+    return functools.partial(launch, tokens, banks, indices, weights, initial, layer)

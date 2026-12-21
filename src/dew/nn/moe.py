@@ -119,6 +119,7 @@ from .sharding import (
     gathered_whole,
     mapped_part,
     on_shards,
+    pipeline_stages,
     placed_for_map,
     typed_mesh,
     whole_along,
@@ -1475,7 +1476,7 @@ def expert_dispatch[Parameters](
             dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
             capacity=capacity, gathered_project=gathered_project, combined=combined, wire=wire,
             wire_dtype=wire_dtype)
-        if mesh.shape.get(STAGE_AXIS, 1) > 1:
+        if pipeline_stages() > 1:
             # A pipeline's stages trace the dispatch inside their own manual
             # axes, which a jvp rule traced outside them cannot hold.
             return run(x, routing, parameters, input_weights, initial)
@@ -1511,6 +1512,19 @@ def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, paramete
     return out, tuple(jnp.zeros(each.shape, each.dtype) for each in observed)
 
 
+def _grouped_chosen(run, operands) -> bool:
+    """A grouped binding with a matching launch pin or admitted measured pick.
+    Probe the dispatch abstractly only while the caller supplies either."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    if not _cache.KERNEL_PINS.value and not tuning.reads_picks():
+        return False
+    with gemm.unbuilt(), grouped_matmul.weighed() as calls, generation.routes(alone=True):
+        jax.eval_shape(run, *operands)
+    return any(op.chosen(ba) is not None for call, _ in calls
+               for op, ba in call.bound.values() if isinstance(op, grouped_matmul.MosaicGmm))
+
+
 def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...],
              offloaded: tuple[str, ...], *operands, reader, dropped: bool):
     """Trace the launch and its delayed JVP under the same immutable residual policy. A checkpoint
@@ -1521,10 +1535,9 @@ def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...],
             # any tensor partition the active routes can use in place.
             x, routing, parameters, weights, initial = operands
             ids = routing[0] if isinstance(routing, tuple) else routing
-            vector = reader.decode(x, ids, parameters, weights, initial, dropped=dropped,
-                                   grouped=functools.partial(jax.eval_shape, run, *operands))
-            if vector is not None:
-                return vector, ()
+            plan = reader.decode(x, ids, parameters, weights, initial, dropped=dropped)
+            if plan is not None and not _grouped_chosen(run, operands):
+                return plan(), ()
         return run(*operands)
 
 
@@ -1637,7 +1650,7 @@ def _dispatched[Parameters](
     manual = spec_axes(tokens)
     # A pipeline's vmapped stage dimension must be manual. With one stage
     # there is no pipeline or corresponding cotangent reduction.
-    if mesh.shape.get(STAGE_AXIS, 1) > 1 and STAGE_AXIS not in mesh.manual_axes:
+    if pipeline_stages() > 1 and STAGE_AXIS not in mesh.manual_axes:
         manual.add(STAGE_AXIS)
     # Where every axis the map holds is Explicit, a parameter's spec is its type's (`_parameter_specs`).
     explicit = manual <= set(mesh.explicit_axes)
@@ -2108,8 +2121,8 @@ class ExpertProjection:
     delayed: tuple[bool, ...]
     accepts_mxfp8: ClassVar[bool] = True
 
-    def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool, grouped):
-        """Local active routes, before forming a sort or any group tables."""
+    def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool):
+        """Plan active local routes before forming a sort or any group tables."""
         from dew.nn.kernels.templates.gemm import routed_vectors
 
         if (self.implementation != 'auto' or any(self.delayed) or isinstance(self.activation, Situ)
@@ -2135,9 +2148,8 @@ class ExpertProjection:
 
             activation = apply_gate
 
-        return routed_vectors.projected(tokens, banks, ids, weights, initial, layer,
-                                        activation=activation, dropped=dropped, precision=self.precision,
-                                        dtype=jnp.dtype(self.dtype), grouped=grouped)
+        return routed_vectors.plan(tokens, banks, ids, weights, initial, layer, activation=activation,
+                                   dropped=dropped, precision=self.precision, dtype=jnp.dtype(self.dtype))
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  _expert_ids: jax.Array, parameters: tuple) -> Projected:

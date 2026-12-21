@@ -320,7 +320,8 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     from kernel_compile import compiling_for
 
     import dew
-    from dew.nn import moe
+    from dew.mesh import STAGE_AXIS
+    from dew.nn import moe, sharding
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.kernels.templates import assembled
@@ -356,6 +357,14 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     assert any(c.name == 'dew_tgmm' for c, _ in kernel_launches(grad))
     binaries = assembled.binaries(compiled, named=names, spills=True)
     assert {b.kernel for b in binaries} == set(names) and not any(b.spills or b.frame for b in binaries)
+
+    # Serving retains the run's mesh but executes the whole stack.
+    stages = jax.sharding.Mesh(generation.compile_only_gpus('sm103', 2), (STAGE_AXIS,))
+    replicated = jax.sharding.NamedSharding(stages, jax.sharding.PartitionSpec())
+    args = jax.tree.map(lambda a: a.update(sharding=replicated), (p, x, w, ids))
+    with compiling_for('sm103', stages), sharding.whole():
+        served = dew.jit(step).trace(*args).lower()
+    assert {c.name for c, _ in kernel_launches(served)} == set(names)
 
 
 def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pins():
