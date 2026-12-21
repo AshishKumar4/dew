@@ -103,14 +103,18 @@ def test_a_forced_prologue_cannot_disappear_when_the_bare_product_is_legal():
 
 
 def test_weight_gradient_casts_follow_the_epilogue_choice():
-    from test_algebra_fusion import grouped_kernel_gradient, kernel_gradient
+    from test_algebra_fusion import grouped_kernel_gradient
 
     from dew import algebra
     from dew.nn.kernels import grouped_matmul, tuning
 
+    def dense(x, w, bias, dy):
+        del w, bias
+        return jax.lax.dot_general(x, dy, (((0,), (0,)), ((), ()))).astype(jnp.float32)
+
     operand = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        for fn in (kernel_gradient, grouped_kernel_gradient):
+        for fn in (dense, grouped_kernel_gradient):
             for stage in ("xla", "fused"):
                 with generation.chosen(gemm_epilogue=stage), tuning.seen() as seen:
                     out = jax.eval_shape(algebra.rewritten(fn, kernels=True), *(operand,) * 4)
