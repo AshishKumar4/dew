@@ -84,7 +84,7 @@ import math
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from typing import Literal
@@ -1855,20 +1855,18 @@ class Server:
                 context_lengths[index] = len(row.context)
             if final[index]:
                 self.rows.prefilled(row)
-        # One named tree of the admission's arrays, placed whole: its inputs, their fields and conditioning,
-        # and each row's own.
-        placed = self._placed({
-            "tokens": tokens,
-            "fields": {VALIDITY_FIELD: valid, **pieces},
-            "conditioning": {} if cross is None else {CONTEXT: contexts, CONTEXT_LENGTHS: context_lengths},
-            "rows": {"slots": slots, "budgets": budgets,
-                     "keys": _row_keys(tuple(keys), seeds, seeded, folds, continuations, self.prng),
-                     "tables": tables, "cursors": cursors, "final": final, "history": history,
-                     "history_valid": history_valid, "adapters": adapters, "passes": passes, "steps": steps,
-                     "automatons": automatons, "pending": unfed},
-        })
-        return Admission(ModelInputs(placed["tokens"], placed["fields"], placed["conditioning"]),
-                         **placed["rows"])
+        # The admission's arrays placed by name, each payload declared once: its inputs, their fields and
+        # conditioning, and each row's own.
+        inputs = self._named({"tokens": tokens, **({} if cross is None else {
+            CONTEXT: contexts, CONTEXT_LENGTHS: context_lengths})})
+        fields = self._named({VALIDITY_FIELD: valid, **pieces})
+        rows = self._named({"slots": slots, "budgets": budgets,
+                            "keys": _row_keys(tuple(keys), seeds, seeded, folds, continuations, self.prng),
+                            "tables": tables, "cursors": cursors, "final": final, "history": history,
+                            "history_valid": history_valid, "adapters": adapters, "passes": passes,
+                            "steps": steps, "automatons": automatons, "pending": unfed})
+        tokens_placed = inputs.pop("tokens")
+        return Admission(ModelInputs(tokens_placed, fields, inputs), **rows)
 
     @functools.cached_property
     def _grammar_tables(self) -> tuple[np.ndarray, np.ndarray]:
@@ -1887,16 +1885,18 @@ class Server:
             state = int(transitions[state, classes[token]])
         return state
 
-    def _placed[T](self, local: T) -> T:
+    def _named(self, local: Mapping[str, np.ndarray | jax.Array]) -> dict[str, jax.Array]:
+        """`local`'s arrays placed as an admission's are (`_placed`), by their names."""
+        return dict(zip(local, self._placed(list(local.values())), strict=True))
+
+    def _placed(self, local: list) -> list[jax.Array]:
         """This process's rows of an admission's arrays placed as the admission is (`_admitted`): every row
         where one process holds the mesh, and on a mesh over several, the admission's global arrays made
         of each process's rows."""
         if not self.pooled:
             return jax.device_put(local, self._admitted)
         assert self._admitted is not None, "a server over several processes is on a mesh"
-        admitted = self._admitted
-        return jax.tree.map(lambda leaf: jax.make_array_from_process_local_data(admitted, np.asarray(leaf)),
-                            local)
+        return [jax.make_array_from_process_local_data(self._admitted, np.asarray(leaf)) for leaf in local]
 
     def _settle(self) -> None:
         """Read the previous call's draws into their rows, iteration by
