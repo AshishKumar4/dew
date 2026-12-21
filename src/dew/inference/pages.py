@@ -388,6 +388,22 @@ class Pages:
             self._this_step.update((digest, page) for digest, page in written if digest in writing)
         return pages + fresh, held, entry, writing
 
+    def grow(self, pages: list[int], needed: int) -> bool:
+        """A drawing row's `pages` taken on to `needed` pages, fresh ones (a cached page no row holds given
+        way, `_take`), as its draws reach them; whether the pool had them: where not, nothing changes."""
+        extra = needed - len(pages)
+        if extra > self.available:
+            return False
+        pages.extend(self._take() for _ in range(extra))
+        return True
+
+    def extend(self, count: int) -> None:
+        """The pool grown to `count` pages, the new ones free past the old: every page a table names keeps its
+        index, as its keys keep their place (`dew.inference.serving_kernel.grown_program`)."""
+        self._free.extend(range(self.count, count))
+        self._holders = np.concatenate([self._holders, np.zeros(count - self.count, np.int32)])
+        self.count = count
+
     def _uploaded(self, slot: int, digest: bytes) -> int:
         """A fresh device page that host `slot`'s copy of `digest`'s page is read back into, held."""
         page = self._take()

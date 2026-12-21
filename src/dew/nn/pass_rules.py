@@ -37,7 +37,7 @@ from .._records import ADDED
 from .activations import logistic
 from .derivative_kinds import Protected
 from .derivatives import contracted, declared_derivative, declared_tangent
-from .precision import at_least_fp32, rms_statistics
+from .precision import accumulated, at_least_fp32, rms_statistics
 from .sharding import LogicalAxes, constrained, residual_axes, sums_first
 
 
@@ -243,6 +243,50 @@ class AnchorShift(nn.Module):
         shift = self.param('bias', nn.initializers.zeros, (self.knots, self.features), jnp.float32)
         shift = constrained(shift, jax.sharding.PartitionSpec())
         return jnp.einsum('...r,rd->...d', jnp.asarray(weights, jnp.float32), shift)
+
+
+class LoopBridge(nn.Module):
+    """A later evaluation's bridge from the pass before it (`ResidualReads.bridge_init`): that pass's end `h`,
+    the block's input plus its offsets, aligned by a calibrated affine map held apart from training
+    (`(h - align_src_mean) @ align_matrix * align_scale + align_dst_mean`, the identity as drawn, which its
+    caller sets from paired passes' statistics) and a trainable low-rank refinement (`adapter_a` drawn
+    normal, `adapter_b` at zero), toward which the evaluation's entry moves by its knots' gate (`gate_logit`,
+    each knot's the logit of `init_gate` as drawn, weighed by the evaluation's knot weights `[..., knots]`).
+    Returns the gate `[..., 1]` and the aligned end, in at least fp32."""
+
+    knots: int
+    features: int
+    init_gate: float
+    rank: int
+
+    @nn.compact
+    def __call__(self, end: jax.Array, weights, dtype) -> tuple[jax.Array, jax.Array]:
+        width, wide = self.features, at_least_fp32(end.dtype)
+
+        def held(name: str, init, shape: tuple[int, ...], kind=jnp.float32) -> jax.Array:
+            # Held whole before the tokens contract it, as `AnchorShift`'s shift is.
+            return constrained(self.param(name, init, shape, kind), jax.sharding.PartitionSpec())
+
+        def identity(_, shape, kind):
+            return jnp.eye(shape[0], dtype=kind)
+
+        matrix, source, target, scale = (jax.lax.stop_gradient(held(*leaf)) for leaf in (
+            ('align_matrix', identity, (width, width), jnp.bfloat16),
+            ('align_src_mean', nn.initializers.zeros, (width,)),
+            ('align_dst_mean', nn.initializers.zeros, (width,)),
+            ('align_scale', nn.initializers.ones, (1,))))
+        logit = math.log(self.init_gate / (1.0 - self.init_gate))
+        gate = held('gate_logit', nn.initializers.constant(logit), (self.knots,))
+        down = held('adapter_a', nn.initializers.normal(width ** -0.5), (width, self.rank))
+        up = held('adapter_b', nn.initializers.zeros, (self.rank, width))
+
+        def product(a: jax.Array, b: jax.Array) -> jax.Array:
+            return accumulated(jnp.matmul, a.astype(dtype), b.astype(dtype)).astype(wide)
+
+        aligned = product(end.astype(wide) - source, matrix) * scale + target
+        refined = aligned + product(product(aligned, down), up)
+        opened = logistic(jnp.einsum('...r,r->...', jnp.asarray(weights, wide), gate.astype(wide)))
+        return opened[..., None], refined
 
 
 class TimedStep(NamedTuple):
@@ -583,6 +627,12 @@ class ResidualReads:
     sigmoid of the stream's normalized rows, starting at `λ₀` (`dew.nn.inputs.REFERENCE_START`) so the pass
     is its own where its reads depart from nothing; a block's other mixers (a linear attention's) read
     none. The first pass is the decoder's own."""
+    bridge_init: float | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
+    """The gate, in (0, 1), at which a later evaluation's entry starts moving toward the end of the pass
+    before it, aligned (`LoopBridge`); None bridges none. Unlike the reads, a bridge changes a pretrained
+    decoder's later passes as drawn, by its gate."""
+    bridge_rank: int = dataclasses.field(default=32, repr=False, metadata={ADDED: True})
+    """The rank of a bridge's trainable refinement of its alignment (`LoopBridge`)."""
 
     @classmethod
     def loop_res(cls, block_size: int, read_at: PassReads | TimeReads, **overrides) -> ResidualReads:
@@ -620,6 +670,10 @@ class ResidualReads:
         if not math.isfinite(self.previous_weight):
             raise ValueError(f"previous_weight weighs the last estimate's offsets, finite, got "
                              f"{self.previous_weight}")
+        if self.bridge_init is not None and not 0.0 < self.bridge_init < 1.0:
+            raise ValueError(f"a bridge's gate starts within (0, 1), got bridge_init={self.bridge_init!r}")
+        if type(self.bridge_rank) is not int or self.bridge_rank < 1:
+            raise ValueError(f"bridge_rank must be a positive integer, got {self.bridge_rank!r}")
 
     def sub_blocks(self, span: tuple[int, int]) -> tuple[tuple[int, int], ...]:
         """The sub-blocks `[start, end)` of the block `span`, refused where they do not cut it evenly."""
@@ -989,12 +1043,15 @@ def read_modules(model, num_layers: int, features: int, norm_eps: float, stream)
     if reads.memory_lanes:
         model.loop_memory = CrossPassMemory(rows, reads.memory_rows, reads.memory_lanes, features, norm_eps,
                                             mixed=reads.memory_mixed, name='loop_memory')
+    if reads.bridge_init is not None:
+        model.loop_bridge = LoopBridge(rows, features, reads.bridge_init, reads.bridge_rank,
+                                       name='loop_bridge')
 
 
 def draw_reads(model, x) -> None:
     """Draw every read of a residual-read loop (`ResidualReads`) on stand-in sources, each as many as its
-    layer reads, and its anchor shift where it holds one: a model drawn at any count of passes, one among
-    them, holds every parameter its loop reads at any other."""
+    layer reads, and its anchor shift and bridge where it holds them: a model drawn at any count of passes,
+    one among them, holds every parameter its loop reads at any other."""
     reads = model.loop.rule
     assert isinstance(reads, ResidualReads)
     span = model.loop.span(model.num_layers)
@@ -1014,6 +1071,8 @@ def draw_reads(model, x) -> None:
         model.loop_step_gate(x, x, rows)
     if reads.memory_lanes:
         model.loop_memory.read(jnp.broadcast_to(x, (reads.memory_lanes, *x.shape)), rows)
+    if reads.bridge_init is not None:
+        model.loop_bridge(x, rows, x.dtype)
 
 
 def exit_buffers(model, x, count: int, states: bool, outputs: bool, gated: bool) -> tuple:

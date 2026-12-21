@@ -512,6 +512,28 @@ def test_a_loop_memorys_every_table_trains(case):
     assert not still, still
 
 
+def test_a_bridged_loop_trains_its_gate_and_refinement_and_holds_its_calibrated_alignment():
+    """A loop's bridge (`ResidualReads.bridge_init`, `pass_rules.LoopBridge`): each later pass's entry moves
+    toward the end of the pass before it, aligned, by its knots' gate, so the gate and the refinement's up
+    projection (drawn at zero, its down projection's gradient through it zero as drawn) take a gradient, and
+    the calibrated alignment its caller sets takes none; drawn, it moves a pretrained decoder's later passes
+    by its gate."""
+    rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
+    looped, tokens = decoder(Loop(3, step_norm=False, rule=rule)), ids()
+    variables = looped.init(jax.random.key(0), tokens)
+    unbridged = decoder(Loop(3, step_norm=False, rule=dataclasses.replace(rule, bridge_init=None)))
+    held = {**variables, "params": {name: leaf for name, leaf in variables["params"].items()
+                                    if name != "loop_bridge"}}
+    assert not np.array_equal(looped.apply(variables, tokens), unbridged.apply(held, tokens))
+
+    def loss(params):
+        return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
+
+    grads = jax.grad(loss)(variables["params"])["loop_bridge"]
+    trained = {name for name, leaf in grads.items() if np.any(np.asarray(leaf))}
+    assert trained == {"gate_logit", "adapter_b"}, trained
+
+
 def _earlier(node):
     """`node` (a state, a mapping, an optimizer's tuple) with a loop memory's tables as an earlier Dew named
     them, while the update took the writing pass's row: a shortcut's knot `k` at its iterative row `2k`, its

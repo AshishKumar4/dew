@@ -1660,8 +1660,9 @@ class CausalSelfAttention(nn.Module):
         firsts = store.entries(INDEX_STARTS)
         own = jnp.take_along_axis(firsts, jnp.maximum(places, 0), axis=1)
         if masking.mask is not None:
-            # A decode step's one query: the keys its mask shows it (`_hides_keys`).
-            seen = jnp.broadcast_to(masking.mask, (B, 1, 1, capacity))[:, 0, 0]
+            # A decode step's one query: the keys its mask shows it (`_hides_keys`), within the slots its call
+            # reaches (`kv_cache.reaching`), where its raw keys lie.
+            seen = jnp.broadcast_to(masking.mask[..., :capacity], (B, 1, 1, capacity))[:, 0, 0]
         else:
             assert masking.valid is not None
             seen = filled_slots(jnp.max(places, axis=1) + 1, capacity) & jnp.asarray(masking.valid, bool)
@@ -1692,10 +1693,11 @@ class CausalSelfAttention(nn.Module):
         (a 16-token verify at a budget of 2048, ratio 4, over 32768 slots)."""
         assert self.qsa is not None
         blocks, firsts = windows
-        # A row's slots its keys fill, its call's among them; a padding row's (all -1) none.
-        filled = filled_slots(jnp.max(append.positions, axis=1) + 1, self.ctx.max_seq_len)
-        bits = piece_bits(self.qsa, query, blocks, firsts, append.positions, store.entries(INDEX_STARTS),
-                          filled, self.indexer)
+        # A row's slots its keys fill, its call's among them, of those its reads reach (`reaching`); a padding
+        # row's (all -1) none.
+        starts = store.entries(INDEX_STARTS)
+        filled = filled_slots(jnp.max(append.positions, axis=1) + 1, starts.shape[1])
+        bits = piece_bits(self.qsa, query, blocks, firsts, append.positions, starts, filled, self.indexer)
         return masking._replace(runs=bits, causal=False, window=None, mask=None, documents=None,
                                 max_segments=None, valid=None, cursor=None, starts=None, groups=_Groups(),
                                 query_places=None)

@@ -876,9 +876,12 @@ def test_a_rollout_server_serves_its_policys_eos_ids_however_many_criteria_hold_
         served(3)
 
 
-WITHDRAWN_BUDGET = 40
-"""The tokens a request draws that another withdraws as it draws: three pages of 16 with its prompt, which a
-pool of four holds once."""
+WITHDRAWN_BUDGET = 24
+"""The tokens a request draws that another withdraws as it draws: beside a 33-token prompt, four pages of 16,
+which a pool of four holds once."""
+WITHDRAWN_PROMPTS = ("1234567890" * 3 + "123", "9876543210" * 3 + "987", "2468013579" * 3 + "246")
+"""Prompts of 33 tokens, each seated with its first draw in three pages of 16 (`PagedRows.seat`), so a pool of
+four seats one at a time."""
 
 
 def withdrawing_server(sampling: Sampling) -> Server:
@@ -905,7 +908,7 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     lone = task(sampling)
     server = withdrawing_server(sampling)
     running, waiting, dropped = (server.submit(prompt, WITHDRAWN_BUDGET, key=key)
-                                 for key, prompt in enumerate(PROMPTS[2:5]))
+                                 for key, prompt in enumerate(WITHDRAWN_PROMPTS))
     server.step()
     server.step()
     assert running.running() and (server.occupancy, server.queued) == (1, 2)
@@ -915,7 +918,7 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     with pytest.raises(CancelledError):
         running.result()
     assert dropped.cancelled() and not wait([running, waiting, dropped], timeout=0).not_done
-    assert_same_draws(waiting.result(), lone(PROMPTS[3], WITHDRAWN_BUDGET, key=1))
+    assert_same_draws(waiting.result(), lone(WITHDRAWN_PROMPTS[1], WITHDRAWN_BUDGET, key=1))
     assert server.steps < 2 * WITHDRAWN_BUDGET, server.steps
 
     paired = Server.from_task(dataclasses.replace(lone, n=2), slots=1, capacity=128)
@@ -960,6 +963,70 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     steps = emptied.steps
     emptied.step()
     assert emptied.steps == steps and (emptied.occupancy, emptied.queued) == (0, 0), emptied.steps
+
+
+PREEMPTED_BUDGET = 12
+"""The tokens each of `PROMPTS` draws over a pool of eight pages of 4: three rows seat in it, their draws
+outgrow it."""
+
+
+def alternating() -> Sampling:
+    """A sampled policy under a repetition penalty and a grammar alternating odd and even ids (`Grammar`), a
+    preempted row's draws read again as its history and its grammar state."""
+    from dew.sampling.guided import Grammar
+    from dew.sampling.strategies import Sample
+
+    classes = jnp.asarray(np.arange(VOCAB) % 2, jnp.int32)
+    transitions = jnp.asarray([[1, 2], [-1, 2], [1, -1]], jnp.int32)
+    return Sampling(temperature=0.8, repetition_penalty=1.25, strategy=Sample(Grammar(transitions, classes)))
+
+
+@pytest.mark.parametrize("sampling, decode_steps", [
+    (Sampling(temperature=0.0), 1), (Sampling(temperature=0.0), 2), (alternating(), 1),
+], ids=["greedy", "greedy-two-steps", "sampled-penalized-guided"])
+def test_a_pool_its_rows_outgrow_preempts_the_row_seated_last_which_draws_what_it_draws_alone(
+        sampling, decode_steps):
+    """A server of three slots over a pool of eight pages of 4, which its rows' prompts seat in, each row
+    taking its pages as its draws reach them (`PagedRows.grow`), and which their draws outgrow: the pool
+    preempts the row seated last (`Server._preempted`), which prefills its prompt and its draws again and
+    draws on from them, at its step, its key, its history and its grammar state (`Admission.steps`), the
+    draws a call in flight made there read by no row; every request draws what it draws alone, at one or
+    two iterations a call, greedily, or sampled under a repetition penalty and a grammar."""
+    lone = task(sampling)
+    server = Server.from_task(lone, slots=3, capacity=128, decode_steps=decode_steps,
+                              cache=PagedKV(page_size=4, pages=8))
+    budgets = [PREEMPTED_BUDGET] * len(PROMPTS)
+    tickets = workload(server.submit, budgets)
+    server.run()
+    assert server.preempted
+    for ticket, alone in zip(tickets, workload(lone, budgets), strict=True):
+        assert_same_draws(ticket.result(), alone)
+
+
+def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_them_to_their_reach(
+        monkeypatch):
+    """A server whose caller names no cache, its crossover at 16 slots (`SHARED_PAGES_FROM`): over rows of
+    128 slots it pages its rows itself (`_laid`), its pool beginning at a page a slot and doubling as its
+    rows' draws reach a second (`Server._grow_pool`), each decoding step reading its rows to the power of
+    two their slots reach (`Dense.reach`), every request drawing what it draws alone; a stack of recurrent
+    mixers alone, which keeps no keys to page, holds its rows whole."""
+    from dew.inference import serving
+    from dew.inference.serving import PagedRows, served_layout
+
+    monkeypatch.setattr(serving, "SHARED_PAGES_FROM", 16)
+    lone = task(Sampling(temperature=0.0))
+    server = Server.from_task(lone, slots=3, capacity=128)
+    assert isinstance(server.rows, PagedRows)
+    begun = server.rows.pages[0].count
+    budgets = [70] * 3
+    tickets = [server.submit(prompt, budget, key=key)
+               for key, (prompt, budget) in enumerate(zip(PROMPTS, budgets, strict=False))]
+    server.run()
+    assert begun < server.rows.pages[0].count == server.rows.most
+    for key, (ticket, prompt) in enumerate(zip(tickets, PROMPTS, strict=False)):
+        assert_same_draws(ticket.result(), lone(prompt, budgets[key], key=key))
+    recurrent = decoder("recurrent").clone(max_seq_len=128)
+    assert served_layout(TextGeneration(recurrent, initialized(recurrent)), 128).page_size is None
 
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
