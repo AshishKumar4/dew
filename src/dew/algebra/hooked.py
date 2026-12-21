@@ -582,6 +582,7 @@ def _partial_gradient(index: Index, var: jcore.Var) -> bool:
     An all-reduce retains the full output shape. Its local cast can run in
     the store, as can the shared prefix of independent optimizer updates."""
     from jax._src import ad_util, shard_map
+    from jax.extend.core import primitives
 
     from dew.mesh import spec_axes
     from dew.nn.programs import read_by
@@ -594,6 +595,9 @@ def _partial_gradient(index: Index, var: jcore.Var) -> bool:
         for at in index.readers.get(value, ()):
             reader = index.jaxpr.eqns[at]
             if reader.primitive is ad_util.add_jaxvals_p:
+                return True
+            if (reader.primitive is primitives.reduce_scatter_p
+                    and forms.aval(reader.outvars[0]).size < forms.aval(value).size):
                 return True
             if reader.primitive in PLACEMENTS or reader.primitive is jax.lax.optimization_barrier_p:
                 pending.extend(out for source, out in zip(reader.invars, reader.outvars, strict=True)

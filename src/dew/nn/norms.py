@@ -530,6 +530,7 @@ class RMSNorm(nn.Module):
     mamba_ssm's Block and transformers' Mamba blocks cast the residual to the norm weight's dtype before
     the norm (`self.norm(residual.to(dtype=self.norm.weight.dtype))`)."""
 
+    @nn.nowrap
     def square_read(self, rows) -> RmsRead | None:
         """Bind the call consuming a projection's FP32 totals on its residual rows."""
         if not (self.fp32_statistics and self.groups == 1 and self.activation is None
@@ -544,11 +545,13 @@ class RMSNorm(nn.Module):
         return RmsRead(self._epsilon(jnp.float32), None if dtype is None else jnp.dtype(dtype).name,
                        self.scale_offset, self.scale_after_cast, self.implementation, scale)
 
+    @nn.nowrap
     def _norm_result_dtype(self, scale):
         if self.dtype is not None:
             return self.dtype
         return scale.dtype if self.weight_dtype_reads and scale is not None else None
 
+    @nn.nowrap
     def _epsilon(self, dtype):
         return float(jnp.finfo(at_least_fp32(dtype)).eps) if self.epsilon is None else self.epsilon
 
