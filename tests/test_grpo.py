@@ -386,6 +386,7 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
     switch, and unit-temperature synchronous rescoring when rollouts carry recorded top-p support."""
     import dataclasses
 
+    import optax
     from flax import linen as nn
 
     from dew.nn.backbones.causal_transformer import CausalTransformer

@@ -976,8 +976,8 @@ def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rn
         # Divisible `slice_sequence` on `P(None, 'sequence', None, reduced={'fsdp'})` stays gather-free.
         plain_seq = jax.device_put(jnp.asarray(x_np), NamedSharding(seq_mesh, P(None, "sequence", None)))
         red_in = jax.shard_map(
-            lambda x: x, mesh=seq_mesh, axis_names=frozenset({"fsdp"}),
-            in_specs=P(), out_specs=P(reduced={"fsdp"}), check_vma=False)(plain_seq)
+            lambda x: x, mesh=seq_mesh, in_specs=P(None, "sequence", None),
+            out_specs=P(None, "sequence", None, reduced={"fsdp"}), check_vma=False)(plain_seq)
         red_sliced = jax.jit(lambda t: slice_sequence(t, 0, 4))(red_in)
         red_exe = jax.jit(lambda t: slice_sequence(t, 0, 4)).lower(red_in).compile()
     assert got_c.sharding.spec == P("fsdp", "sequence", None)
