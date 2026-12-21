@@ -14,7 +14,14 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   `cache` pages a model's rows itself where they are at least the crossover's (`SHARED_PAGES_FROM`) and the
   model keeps keys to page. A decoding step reads each row to the power of two its slots reach, so a QSA
   layer within its budget decodes as plain paged attention and a longer context scores its own windows, not
-  the capacity's. `Server.preempted` counts the rows preempted.
+  the capacity's. `Server.preempted` counts the rows preempted. Speculative blocks (`Speculative`) serve
+  over pages too, a server's own or a named `PagedKV` without a prefix cache: each row takes the pages its
+  call's blocks reach, a block's rejected keys left past its cursor in its own pages for its next block to
+  write again.
+- A gathered loop whose step holds bf16 compute copies of its fp32 masters gathers each matrix's copy
+  alone, its gradient still summed and reduce-scattered in fp32: the master gathered beside it, which no
+  forward read, was a collective XLA kept (a 12-layer block's attention and feed-forward masters, whole in
+  fp32, every step).
 - `LoRA.trained` (`--lora.trained`, PEFT's `modules_to_save`) trains modules of the base whole beside
   the factors (a head, a looped decoder's `loop_bridge`): they train, merge, record, save under their own
   names with `modules_to_save` in the config, and load back. An adapter adapts an expert bank
