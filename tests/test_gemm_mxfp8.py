@@ -133,6 +133,40 @@ def test_recipe_projections_consume_partial_rows_before_padding_and_quantization
         np.testing.assert_array_equal(got, want)
 
 
+def test_a_cotangent_both_gradients_read_is_coded_by_one_launch_reading_it_once():
+    """A source two products read in both orientations (an MX projection's cotangent: its input gradient's
+    rows and its kernel gradient's transposed) is coded by one launch reading it once
+    (`MxFp8.quantized_both`, `rows.map_blocks`' orientations), bitwise each orientation's own quantization,
+    its scales tiled or not in each, its rows past a live bound read as zeros in both; and a B200's MX step
+    reads its cotangent in that one launch, where each orientation's launch read it apart."""
+    from dew.nn.kernels import lowered as lowered_ops
+
+    rng = np.random.default_rng(19001)
+    x = rng.standard_normal((2, 256, 256)) * np.exp2(rng.integers(-8, 8, (2, 256, 1)))
+    x, live = jnp.asarray(x, jnp.bfloat16), jnp.int32(200)
+    with generation.assumed("sm100", interpreted=True):
+        for tiled in itertools.product((False, True), repeat=2):
+            both = formats.MxFp8.quantized_both(x, live=live, tiled=tiled)
+            apart = (formats.MxFp8.quantized(x, live=live, tiled=tiled[0]),
+                     formats.MxFp8.quantized(x, transpose=True, live=live, tiled=tiled[1]))
+            for got, want in zip(jax.tree.leaves(both), jax.tree.leaves(apart), strict=True):
+                np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
+
+    blocks = jnp.asarray([3], jnp.int32)
+
+    def step(x, w, cotangent):
+        return jax.vjp(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype), x, w)[1](
+            cotangent)
+
+    shapes = ((384, 256), (1, 256, 128), (384, 128))
+    with generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]):
+        lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+    readers = [call for call in lowered_ops.custom_calls(lowered)
+               if any(shape == shapes[2] and kind == "bf16"
+                      for shape, kind in zip(call.operands, call.operand_types, strict=True))]
+    assert len(readers) == 1, readers
+
+
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])
 def test_an_mxfp8_projections_training_step_is_on_par(blocks):
     """Check both gradients and the output against sums of decoded values; one group's kernel gradient is the

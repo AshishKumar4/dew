@@ -539,6 +539,29 @@ class MxFp8:
                                           rounded=None if rounded is None else rounded.name, tiled=tiled)
         return marked(kind, quantize)(x, live)
 
+    @classmethod
+    @whole_first
+    def quantized_both(cls, x: jax.Array, *, live: jax.Array | None = None,
+                       rounded_to: DTypeLike | None = None,
+                       tiled: tuple[bool, bool] = (False, False)) -> "tuple[MxFp8, MxFp8]":
+        """`quantized(x)` and `quantized(x, transpose=True)`, each `tiled` as given (a product's rows and its
+        kernel gradient's of one source: an input gradient's and a kernel gradient's cotangent): both from one
+        launch reading `x` once where the quantization's selector takes both (`mx_quantize.quantized_both`),
+        else each as `quantized` makes it. Its derivative is zero, a rounding's."""
+        from dew.nn.kernels import mx_quantize
+
+        x = jnp.asarray(x)
+        rounded = _rounding(x, rounded_to)
+        wholes = tuple(placed and whole_scale_tiles(x, formats_of.MXFP8.depth, transpose=transpose)
+                       for placed, transpose in zip(tiled, (False, True), strict=True))
+        launched = mx_quantize.quantized_both(x, live=live, rounded_to=rounded, tiled=(wholes[0], wholes[1]))
+        if launched is None:
+            return (cls.quantized(x, live=live, rounded_to=rounded_to, tiled=tiled[0]),
+                    cls.quantized(x, transpose=True, live=live, rounded_to=rounded_to, tiled=tiled[1]))
+        rows, columns = (cls(codes, laid_scales(scales, placed, whole), tiled=placed)
+                         for (codes, scales), placed, whole in zip(launched, tiled, wholes, strict=True))
+        return rows, columns
+
     @overload
     @classmethod
     def gated(cls, joined: jax.Array, activation, *, out_dtype, tiled: bool = False,
