@@ -195,6 +195,10 @@ class TrainerConfig:
     and waits for room for the run's last; "raise" ends the run."""
     checkpoint_wait: float = 3600.0
     """The seconds the run's last checkpoint waits for room (`checkpoint_faults`); 0 raises at once."""
+    checkpoint_codec: Literal["plane", "planes", "blosc", "zstd"] = "plane"
+    """Lossless storage codec for checkpoint arrays (`Checkpoints.codec`): `"plane"` (default; alias
+    `"planes"`) writes ZipNN-style bit-plane Zarr arrays readable by Dew and `dew export`, while `"blosc"`
+    and `"zstd"` write stock-Orbax Zarr arrays readable directly by plain Orbax without Dew."""
     resume: Resume = "auto"
     """Whether the run continues its directory's latest checkpoint: where there is one, "require" for a
     job that must not start afresh, or "never" for one that must not continue another (`Trainer.fit`)."""
@@ -481,10 +485,13 @@ class TrainerConfig:
         """The checkpoints of the run `name` in `checkpoint_dir` (`directory`), or in `directory` where
         given (a saved run read where it lies), keeping `keep`, with its local tier under `name` in
         `local_directory`, so runs sharing a local disk resume each only its own."""
+        from dew.checkpoints._handlers import codec_for
+
         return Checkpoints(self.directory(name) if directory is None else directory, keep=self.keep,
                            local_directory=None if self.local_directory is None else os.path.join(
                                self.local_directory, name), local_every=self.local_every,
-                           faults=self.checkpoint_faults, wait=self.checkpoint_wait)
+                           faults=self.checkpoint_faults, wait=self.checkpoint_wait,
+                           codec=codec_for(self.checkpoint_codec))
 
     def source_placement(self, *, frozen: bool) -> SourcePlacement:
         """Where a run that starts from a source (`Pretrained.load`) reads it: the load's keywords,

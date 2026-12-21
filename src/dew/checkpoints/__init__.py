@@ -86,7 +86,7 @@ from dew._coordination import agreed, broadcast_from_process_zero, from_every_pr
 from dew._files import is_uri, write_atomically
 from dew._records import JSON, duration, json_value, record, share
 from dew.batch import PARAMETER_ROOTS, Variables, under_roots
-from dew.checkpoints import _host
+from dew.checkpoints import _host, _planes
 from dew.checkpoints._handlers import (
     CODEC,
     ORDERED_DIRECTORIES,
@@ -113,6 +113,7 @@ from dew.checkpoints._payloads import (
     _held_payloads,
     _in_payloads,
     _payload,
+    _profile_node,
     _profile_path,
     _refuse_cut_resume,
     _refuse_profiles_alone,
@@ -151,7 +152,7 @@ from dew.checkpoints._state_trees import (
     _named,
     _plane_templates,
     _profile_deltas,
-    _profile_record,
+    _profile_metadata,
     _profiles_at,
     _snapshot_weights,
     _variable_trees,
@@ -976,7 +977,7 @@ class Checkpoints:
         self._provisional: int | None = None
         self._planned: tuple[Sequence[preservation.PolicyCheckpointInfo],
                              preservation.PreservationContext] | None = None
-        self._metadata: tuple[bool, int, _StepFacts] | None = None
+        self._metadata: tuple[bool, int, tuple[tuple[str, float, int], ...], _StepFacts] | None = None
         self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
         self._local_written: tuple[int, str] | None = None
         self._recovery: _Recovery | None = None
@@ -1233,9 +1234,11 @@ class Checkpoints:
     def _step_metadata(self, step: int, *, local: bool = False) -> _StepFacts:
         """Share Orbax's array metadata across shape and value reads until a save or close.
         For a missing local copy, the first surviving holder supplies the metadata to every rank."""
+        root = epath.Path(self.local_path) / str(step) if local else epath.Path(self.path(step))
+        stamp = _planes.planes_stamp(root)
         held = self._metadata
-        if held is not None and held[:2] == (local, step):
-            return held[2]
+        if held is not None and held[:3] == (local, step, stamp):
+            return held[3]
         metadata: _StepFacts
         recovery = self._recovering(step) if local else None
         if recovery is not None:
@@ -1259,7 +1262,7 @@ class Checkpoints:
         if selected is not None and step == selected.step and (
                 (metadata.custom_metadata or {}).get("save") != selected.custom.get("save")):
             raise ValueError(f"checkpoint {step} in {self.directory} was replaced during resume")
-        self._metadata = local, step, metadata
+        self._metadata = local, step, stamp, metadata
         return metadata
 
     @property
@@ -1474,8 +1477,7 @@ class Checkpoints:
             state_tree, deltas, profile_deltas = (
                 _with_ema_deltas(held) if any(frozen.values()) else snapshot.encoded)
             payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
-        profile_metadata = None if profiles is None else {**_profile_record(profiles[1]),
-                                                          'at': _named(profiles[0])}
+        profile_metadata = _profile_metadata(snapshot.tree, profiles)
         self._metadata = None
         if profiles is not None:
             self._profile_snapshots.add(step)
@@ -1635,16 +1637,17 @@ class Checkpoints:
                                if (name != 'params' or (frozen_ema and path[-1] == 'ema'))
                                and jax.tree.leaves(value)}
                 for path, collections in trees.items()}
-        digests = {tree: {name: _digest(value) for name, value in values.items()}
-                   for tree, values in held.items()}
+        from dew.checkpoints._planes import frozen_store_key
+
+        digests = {tree: {name: frozen_store_key(_digest(value), value, self.codec)
+                          for name, value in values.items()} for tree, values in held.items()}
         root = epath.Path(self.directory) / FROZEN_STORE
         recorded = {digest for values in digests.values() for digest in values.values()}
         if jax.process_index() == 0 and root.exists():
             referenced = {*recorded, *self._frozen_pending}
             for kept in self.kept():
                 frozen = _frozen_held(self._custom(kept.step).get('frozen') or {}, self._payloads(kept.step))
-                for values in frozen.values():
-                    referenced.update(values.values())
+                referenced.update(v for values in frozen.values() for v in values.values())
             for path in root.iterdir():
                 if path.name not in referenced and ocp.utils.is_checkpoint_finalized(path):
                     path.rmtree()
@@ -1652,9 +1655,6 @@ class Checkpoints:
         stored = set(broadcast_from_process_zero([path.name for path in root.iterdir()] if listed else []))
         anew = {digests[tree][name]: value for tree, values in held.items() for name, value in values.items()
                 if digests[tree][name] not in stored}
-        # What the save still writes, before its first write (`_room.written` sizes room by it): every leaf of
-        # the step but the collections held apart, and each of those the store lacks once, less each as it
-        # lands in the store.
         apart = sum(need(value) for values in held.values() for value in values.values())
         self._writing = need(state_tree) - apart + sum(need(value) for value in anew.values())
         for digest, value in anew.items():
@@ -1665,10 +1665,8 @@ class Checkpoints:
         for path, collections in trees.items():
             values = held[_named(path)]
             remaining = {name: value for name, value in collections.items() if name not in values}
-            if not remaining and len(path) == 1:
-                kept_tree = {name: value for name, value in kept_tree.items() if name != path[0]}
-            else:
-                kept_tree = _with(kept_tree, path, remaining)
+            kept_tree = ({name: value for name, value in kept_tree.items() if name != path[0]}
+                         if not remaining and len(path) == 1 else _with(kept_tree, path, remaining))
         return kept_tree, digests
 
     def _store(self, path: epath.Path, value: Variables, held_apart: bool) -> None:
@@ -1740,7 +1738,7 @@ class Checkpoints:
                     item=stored, restore_args=restore_args, partial_restore=not whole))
                 if whole:
                     found = _digest(tree)
-                    if found != digest:
+                    if found != digest.split("-", 1)[0]:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
                                          f"step recorded for its {name} collection")
                 if template is not None and not on_host:
@@ -1874,8 +1872,7 @@ class Checkpoints:
         self._local_written = (step, identity)
         self._metadata = None
         profiles = _profiles_at(snapshot.tree)
-        profile_metadata = None if profiles is None else {**_profile_record(profiles[1]),
-                                                          "at": _named(profiles[0])}
+        profile_metadata = _profile_metadata(snapshot.tree, profiles)
         enc = DELTA_ENCODING if (deltas or profile_deltas) else None
         with region("checkpoint.submit_local"):
             local.save(
@@ -2086,9 +2083,9 @@ class Checkpoints:
         step = self.pinned(step)
         snapshot = self._step_metadata(step, local=step == self._local_latest())
         _refuse_profiles_alone(step, snapshot)
-        p_path, p_deltas = _profile_deltas(snapshot)
+        p_path, p_node, p_deltas = _profile_deltas(snapshot)
         stored = _logical_averages(stored_shapes(_item_metadata(snapshot)), _ema_deltas(snapshot),
-                                   p_path, p_deltas)
+                                   p_path, p_deltas, p_node)
         frozen = epath.Path(self.directory) / FROZEN_STORE
         with ocp.Checkpointer(_handler()) as checkpointer:
             for tree, names in ((snapshot.custom_metadata or {}).get('frozen') or {}).items():
@@ -2100,6 +2097,7 @@ class Checkpoints:
                     stored = _with(stored, path, {**collections, **{
                         name: stored_shapes(_item_metadata(checkpointer.metadata(frozen / digest)))
                         for name, digest in names.items()}})
+        assert isinstance(stored, Mapping)
         return stored
 
     def accumulation_template(self, step: int):
@@ -2250,9 +2248,9 @@ class Checkpoints:
                              frozen_top, where: str, share: DataPartition | None, *,
                              from_local: bool, mapping: bool) -> tuple[dict, dict[str, dict], Migration]:
         state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
-        p_path, p_deltas = _profile_deltas(snapshot)
+        p_path, p_node, p_deltas = _profile_deltas(snapshot)
         encoding = _delta_encoding(snapshot)
-        legacy = migration(state_tree, _logical_averages(checked_meta, deltas, p_path, p_deltas))
+        legacy = migration(state_tree, _logical_averages(checked_meta, deltas, p_path, p_deltas, p_node))
         state_tree = asked_fields(state_tree, legacy,
                                   metadata if from_local and jax.process_count() > 1 else None)
         held = _held_apart(state_tree, frozen)
@@ -2263,7 +2261,7 @@ class Checkpoints:
         if from_local:
             self._check_placement(step, state_tree, snapshot, recovery)
         state_tree, targets, p_plan = _plane_templates(
-            state_tree, deltas, p_path, p_deltas)
+            state_tree, deltas, p_path, p_deltas, p_node)
         _refuse_reshaped(state_tree, metadata, where)
         positioned = 'position' in stored and not mapping and share is not None
         if recovery is not None and recovery.lost:
@@ -2364,9 +2362,9 @@ class Checkpoints:
         if ONE_ITEM in facts.payloads:
             one = ocp.args.PyTreeRestore(item=asked, restore_args=restore_args, partial_restore=partial)
             return dict(self._open().restore(step, args=ocp.args.Composite(**{ONE_ITEM: one}))[ONE_ITEM])
-        at = _profile_path(facts.custom_metadata)
-        args = restore_args if by_payload else _in_payloads(restore_args, at)
-        trees = {} if asked is None else _in_payloads(asked, at)
+        at, node = _profile_path(facts.custom_metadata), _profile_node(facts.custom_metadata)
+        args = restore_args if by_payload else _in_payloads(restore_args, at, node)
+        trees = {} if asked is None else _in_payloads(asked, at, node)
         # An item whose leaves the read holds back (`ocp.PLACEHOLDER`) is not read.
         wanted = [name for name, tree in args.items()
                   if any(leaf is not ocp.PLACEHOLDER for leaf in jax.tree.leaves(trees.get(name, tree)))]
@@ -2380,7 +2378,7 @@ class Checkpoints:
         restored = self._open().restore(step, args=ocp.args.Composite(**{name: ocp.args.PyTreeRestore(
             item=trees.get(name), restore_args=args[name], partial_restore=partial) for name in wanted}))
         read = {name: dict(restored[name]) for name in wanted}
-        return read if by_payload else _from_payloads(read, at)
+        return read if by_payload else _from_payloads(read, at, node)
 
     def _check_placement(self, step: int, state_tree: Mapping[str, StateLeaf], snapshot: _StepFacts,
                          recovery: _Recovery | None) -> None:
