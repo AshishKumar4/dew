@@ -95,6 +95,9 @@ class GatedCase:
     layer: jax.ShapeDtypeStruct | None = None
     names: tuple[str, str, str] | None = None
     unclamped_swiglu: bool = False
+    adapted: bool = False
+    """Whether an adapter's update adds to each grouped projection's output (`moe.gated_experts`' `adapted`),
+    which no fused product holds."""
     prologue: Hook | None = None
     """The prologue the pair's launch reads its rows through (a mixture's scaling of the rows it gathers,
     `moe._streamed`'s), its side operands abstract; None for rows read as they lie."""
@@ -557,6 +560,10 @@ _ACTIVATION = Requirement[GatedCase](
 
 
 FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
+    # First, so a fused MLP named over an adapted call is refused whatever else hands it off.
+    Requirement('unadapted', lambda case: not case.adapted,
+                "an adapter's update adds to each projection's output, which neither the paired product's "
+                "epilogue nor the down product's prologue holds", row='ledger 19313'),
     _ACTIVATION,
     *projection_requirements(lambda case: case.projections, "the fused MLP"),
     Requirement('uniform', lambda case: case.uniform,
@@ -573,8 +580,9 @@ FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
                 kind='handoff'),
     analysed('launched', lambda case: case.launch_refusal(), INHERENT, kind='handoff'),
 )
-"""What the fused MLP needs to stand in for the projections' own calls: each a handoff, so a call outside
-them runs its projections apart even where the fused MLP is named."""
+"""What the fused MLP needs to stand in for the projections' own calls: but an adapter's update (a
+capability, which a named fused MLP is refused for), each a handoff, so a call outside them runs its
+projections apart even where the fused MLP is named."""
 
 FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS)
 """The three products on the template's hooks (`fused_products`)."""
@@ -868,14 +876,15 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
                  gather: jax.Array | jax.ShapeDtypeStruct | None = None,
                  scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
                  layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
-                 prologue: Hook | None = None) -> GatedCase:
+                 prologue: Hook | None = None, adapted: bool = False) -> GatedCase:
     """The `GatedCase` of a grouped gated expert MLP (`moe.gated_experts`, row 12847) over `rows` in its
     compute dtype and `(gate, down)` expert kernel shapes (`[experts, in, hidden]` / `[experts, hidden, out]`
     or stacked `[layers, experts, ...]` with `layer`, None where unavailable; the down's None where it is a
     packed bank's launch over formed rows, alike fused or apart, unweighed), its gated product `gated`'s
     (the activation and the limit its hook is made from, `activations.gated_hook`; None for an activation
     with no hook, a `Situ`), plus optional `group_sizes`, `gather`, `scatter`, `layer` and `prologue` (the
-    rows' scaling the pair's launch reads them through) launch descriptors. `whole`, whether the launches
+    rows' scaling the pair's launch reads them through) launch descriptors, and whether an adapter's update
+    adds to each projection (`adapted`). `whole`, whether the launches
     read their operands whole on every device (`launched_whole`); unnamed, as these describe them, which a
     caller holding the operands themselves names from theirs (`moe.gated_experts`)."""
     dtype = jnp.dtype(rows.dtype)
@@ -899,7 +908,7 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
         gather=_shape_struct(gather, jnp.int32),
         scatter=_shape_struct(scatter, jnp.int32),
         layer=None if layer is None else jax.ShapeDtypeStruct((), jnp.int32),
-        unclamped_swiglu=gated == ("swiglu", None),
+        unclamped_swiglu=gated == ("swiglu", None), adapted=adapted,
         prologue=None if prologue is None else Hook(prologue.fn, tuple(
             Side(_shape_struct(side.value), side.axes) for side in prologue.sides)))
 
@@ -914,13 +923,13 @@ def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
                   gather: jax.Array | jax.ShapeDtypeStruct | None = None,
                   scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
                   layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
-                  prologue: Hook | None = None) -> bool:
+                  prologue: Hook | None = None, adapted: bool = False) -> bool:
     """Whether a grouped gated expert MLP (`moe.gated_experts`) runs fused on the GEMM template's hooks, as
     `GATED_MLP` selects it (`grouped_case`'s arguments)."""
     return select(GATED_MLP, grouped_case(
         rows, kernels, precision, gated, paired=paired, down_prologue=down_prologue, whole=whole,
         group_sizes=group_sizes, gather=gather, scatter=scatter, layer=layer,
-        prologue=prologue)).kernel == 'fused'
+        prologue=prologue, adapted=adapted)).kernel == 'fused'
 
 
 def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, *,

@@ -1076,9 +1076,11 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
             paired=paired is not None and down_layer is paired[-1],
             down_prologue=not _recipe_takes_experts(down_stack),
             whole=launched_whole(paired, down_stack, group_sizes, permutation), group_sizes=group_sizes,
-            gather=rows, scatter=permutation, layer=down_layer, prologue=prologue.get('prologue'))
-    # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
-    if paired is None or hook is None or not fused or adapted is not None:
+            gather=rows, scatter=permutation, layer=down_layer, prologue=prologue.get('prologue'),
+            adapted=adapted is not None)
+    # The selector fuses a pair alone, of a gated product with a hook and no adapter's update (its `paired`,
+    # `hook` and `unadapted` requirements).
+    if paired is None or hook is None or not fused:
         if (hook is not None and scales is None and noted is None and adapted is None
                 and (chained := _recipe_chain(x, (gate, up, down), hook, group_sizes, compute)) is not None):
             return _scattered(chained, scatter)
@@ -1095,10 +1097,13 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
         hidden = named_gated_product(gated_product(activation)(*swiglu_clamped(gate_rows, up_rows, limit)))
         if noted is not None:
             noted(hidden)
-        out = _computed(expert_projection(hidden, down, group_sizes, compute, implementation, precision,
-                                          scatter=scatter, tensor_scale=down_scale, contiguous=contiguous),
-                        compute)
-        return out if adapted is None else adapted(2, hidden, out, scatter)
+
+        def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
+            return _computed(expert_projection(
+                hidden, down, group_sizes, compute, implementation, precision, scatter=landed,
+                tensor_scale=down_scale, contiguous=contiguous), compute)
+
+        return down_rows(scatter) if adapted is None else adapted_rows(adapted, 2, hidden, down_rows, scatter)
     gate_rows, up_rows, hidden = _paired_call(
         paired, group_sizes, compute, implementation, precision, epilogue=rounded_gated(hook, compute),
         named=(Residual.GATE_PROJ, Residual.UP_PROJ, None), contiguous=contiguous)
@@ -1115,6 +1120,18 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
                         applied_name=kept_gated_product(explicit=permutation is not None))
     return _computed(_combined_with(out, scatter) if isinstance(scatter, Combined) and apart else out,
                      compute)
+
+
+def adapted_rows(adapted: Callable[..., jax.Array], index: int, rows, product: Callable[..., jax.Array],
+                 scatter: jax.Array | Combined | None) -> jax.Array:
+    """A last projection's `product` of `rows` with its adapter's update (`adapted`, at its `index`) added to
+    each expert's rows, each landed at its slot where `scatter` places them: where `scatter` weighs and sums
+    them into their tokens (`Combined`), the update joins each row before that one combine, which adds its
+    `initial` (a mixture's shared experts' output) once; an update combined apart added it again (row
+    19312)."""
+    landed = None if isinstance(scatter, Combined) else scatter
+    out = adapted(index, rows, product(landed), landed)
+    return _scattered(out, scatter) if isinstance(scatter, Combined) else out
 
 
 def _apart(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array, compute: Dtype,
@@ -2111,7 +2128,7 @@ class ExpertProjection:
                 x, kernel, sizes, self.dtype, self.implementation, self.precision, scatter=scatter,
                 tensor_scale=tensor_scale, recipe=not factors, contiguous=self.contiguous and not factors))
 
-        def adapted(index: int, x, out: jax.Array, scatter: jax.Array | Combined | None = None) -> jax.Array:
+        def adapted(index: int, x, out: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
             # A projection's adapter update of the same rows (`LowRank.added`): its factors' products no
             # recipe's, read as stored, its dropout's rows whole.
             update = updates[index]
@@ -2130,7 +2147,12 @@ class ExpertProjection:
             up = checkpoint_name(adapted(0, tokens, linear(tokens, kernels[0], tensor_scale=up_scale)),
                                  Residual.UP_PROJ)
             hidden_rows.append(relu2(up))
-            out = adapted(1, hidden_rows[0], linear(hidden_rows[0], kernels[1], slots, down_scale), slots)
+
+            def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
+                return linear(hidden_rows[0], kernels[1], landed, down_scale)
+
+            out = (down_rows(slots) if updates[1] is None
+                   else adapted_rows(adapted, 1, hidden_rows[0], down_rows, slots))
             return checkpoint_name(out, Residual.DOWN_PROJ), observed()
         # The gate and up projections read the same rows: one paired product, their gated product its
         # epilogue and the down projection's prologue (`gated_experts`).

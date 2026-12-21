@@ -61,9 +61,10 @@ class LowRank:
         a, b = (factor_axes(kernel or (), factor, 3, batch=1) or () for factor in LOW_RANK_FACTORS)
         return (a, b) if self.key is None else (a, b, ())
 
-    def added(self, out: jax.Array, x, product: Product, scatter=None) -> jax.Array:
+    def added(self, out: jax.Array, x, product: Product, scatter: jax.Array | None = None) -> jax.Array:
         """`out`, the bank's product of the rows `x`, with the update of the same rows added, each output row
-        where `scatter` places the product's."""
+        where `scatter` places the product's (a permutation of its rows: a combine into their tokens sums
+        the updated rows after, `moe.adapted_rows`)."""
         rows = x if self.key is None else self._dropped(x, self.key)
         delta = product(product(rows, self.a), self.b, scatter)
         return out + (jnp.asarray(self.site.scale, delta.dtype) * delta).astype(out.dtype)

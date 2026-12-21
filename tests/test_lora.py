@@ -1000,6 +1000,33 @@ def test_an_adapter_naming_one_tensor_of_a_module_trains_it_beside_its_frozen_si
 
 
 @attending("reference")
+def test_an_adapter_over_a_shared_expert_mixtures_banks_adds_its_zero_update_to_nothing():
+    """A mixture whose routes are summed after its shared experts' output (`Mixture.shared_features`: the
+    down projection's combine starts from it, `combined.Combined`'s `initial`), adapted at its banks, each
+    `B` zero as LoRA draws it: computes the base model's output bit for bit, the update joining each expert's
+    rows before their one combine (row 19312: the update's own combine added the shared output again). A
+    fused gated MLP named over the adapted banks is refused by name, as no fused product holds an update
+    (row 19313: it ran apart unsaid)."""
+    from model_support import TINY_DECODER
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.selection import KernelRefused
+
+    model = CausalTransformer(**{"vocab_size": 37, **TINY_DECODER, "tie_embeddings": False,
+                                 "mixture": Mixture(experts=4, top_k=2, shared_features=32)})
+    tokens = np.asarray(jax.random.randint(jax.random.key(0), (2, 8), 0, 37))
+    variables = nn.unbox(model.init(jax.random.key(1), tokens))
+    adapter = LoRA(rank=2, modules=("experts.gate_proj", "experts.up_proj", "experts.down_proj")).apply(
+        model, variables, key=0)
+    assert adapter.targets and all(path[-2] == "experts" for path in adapter.targets), adapter.targets
+    base = model.apply(variables, tokens)
+    np.testing.assert_array_equal(adapter.model.apply(adapter.variables, tokens), base)
+    with generation.chosen(gated_mlp="fused"), pytest.raises(KernelRefused) as refused:
+        adapter.model.apply(adapter.variables, tokens)
+    assert refused.value.first.code == "unadapted"
+
+
 def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_merges_and_saves_them(
         tmp_path):
     """An adapter over a looped decoder's expert banks (`ExpertLinear`: each expert its own factors, its
