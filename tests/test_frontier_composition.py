@@ -763,12 +763,11 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
     + GPU pipelined host-offload compiler options + derived multi-rank/low-cgroup host-memory defaults
     + stable `_cache.OFFLOADED` registration order (rows 19027, 19028)."""
     import functools
-    import os
 
     from jax.sharding import NamedSharding, PartitionSpec as P
     from reference_error import assert_rows_near
 
-    from dew import _cache, _devices
+    from dew import _cache
     from dew.nn.kernels import generation
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.objectives.lm.objective import LMObjective
