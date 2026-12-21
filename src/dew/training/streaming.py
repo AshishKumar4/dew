@@ -164,15 +164,27 @@ def frozen_loops(trainer, variables) -> str | None:
     return next((reason for reason in reasons if reason is not None), None)
 
 
+def _inventory_flops(inventory, split: int):
+    """Total logical-step FLOPs across a plan's role inventory (`step` x `split`, `prepare`/`commit` once;
+    rows 19022, 19026); None if any role's FLOPs are unknown."""
+    total = None
+    for role, executable in inventory:
+        role_flops = step_flops(executable)
+        if role_flops is None:
+            return None
+        weighted = split * role_flops if role == "step" else role_flops
+        total = weighted if total is None else total + weighted
+    return total
+
+
 def priced(plan, dtype, moved: int = 0) -> StepPrice:
-    """The step of the device plan `plan` (`StepCompiler.planned_unplaced`'s), priced (`device_price`):
-    its executable runs once a microbatch, `plan.split` of them a step; where its layout keeps some of the
-    commit's fields in the host's memory (`_spilled_taken`), their `moved` bytes fetched and written back over
-    the host link once a step, as it commits, past its backward (`StepPrice.host`). Priced where the part
-    states its host link, as the streamed step is (`refusal`)."""
-    flops = step_flops(plan.executable)
+    """The step of the device plan `plan` (`StepCompiler.planned_unplaced`'s), priced (`device_price`)
+    across its role inventory (`step` x `split`, `prepare`/`commit` once; row 19026); where its layout keeps
+    some of the commit's fields in the host's memory (`_spilled_taken`), their `moved` bytes fetched and
+    written back over the host link once a step, as it commits, past its backward (`StepPrice.host`)."""
+    flops = _inventory_flops(plan.inventory(sampled=False), plan.split)
     target = gpu_target()
-    price = device_price(None if flops is None else plan.split * flops, target, dtype)
+    price = device_price(flops, target, dtype)
     if not moved:
         return price
     rate = target.host_link_rate
@@ -182,9 +194,9 @@ def priced(plan, dtype, moved: int = 0) -> StepPrice:
 
 def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: float
              ) -> tuple[bool, int | None, StepPrice | None]:
-    """Admit the streamed step and any sampled variant before placement. Include input staging and
-    prefetched batches in the memory estimate. Price one microbatch per link transfer and one update
-    on the host, returning the tightest local headroom as well as the fit and estimated latency."""
+    """Admit the streamed step, its split-prepare companion when active, and any sampled variant before
+    placement (row 19022). Include input staging and prefetched batches in the memory estimate, and price
+    one microbatch per link transfer plus prepare work once per logical step."""
     mesh, abstract = trainer.device_mesh, start.abstract
     # The batch read in the split the run states, each microbatch an attempt of its own that fetches the
     # parameters again (`StepCompiler._compile_host`).
@@ -194,11 +206,15 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     # trace under a GPU's mesh may.
     companion = companion_mesh(mesh)
     watched = None if trainer.inspection is None else trainer.inspection.watched
+    prepare_exe = None
     with trainer._traced_on(mesh):
         execution = HostExecution(trainer.objective, trainer.layout, mesh, companion,
                                   stack_sites(trainer.objective, abstract.variables), device=device_steps,
                                   gathered=layer_gathers(trainer.objective, abstract.variables,
-                                                         mesh.devices.size))
+                                                         mesh.devices.size),
+                                  split=split)
+        if execution._pre_transformed:
+            prepare_exe, batch = execution.compiled_prepare(whole_batch)
         window = split * trainer.accumulation
         steps = []
         for sampled in (None, *(() if watched is None else (watched,))):
@@ -212,12 +228,16 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     # A process whose compile XLA refused for memory (None) takes part in the agreement as one that does
     # not fit, as a plan's candidate's does: every process answers alike, and none waits on another.
     fits, headroom = step_fits(compiled, mesh, prefetched + built, built, placed=False)
+    if execution._pre_transformed:
+        prep_fit, prep_room = step_fits(prepare_exe, mesh, prefetched + built, 0, placed=False)
+        fits = fits and prep_fit
+        headroom = None if headroom is None or prep_room is None else min(headroom, prep_room)
     for sampled, _ in sampled_steps:
         # The tighter margin of the two, unknown where the sampled step's is.
         held, room = step_fits(sampled, mesh, prefetched + built, built, placed=False)
         fits = fits and held
         headroom = None if headroom is None or room is None else min(headroom, room)
-    if not fits or compiled is None:
+    if not fits or compiled is None or (execution._pre_transformed and prepare_exe is None):
         return False, headroom, None
     # The parameters the step trains, the vjp's primal, moved there and back each attempt.
     parameters = max(device_bytes(primal, devices).values())
@@ -233,8 +253,12 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     banks = device_bytes(banked, devices, memory="pinned_host")
     averaged = max(ema[device] + banks[device] for device in devices)
     try:
-        flops = step_flops(compiled)
-        price = streamed_price(None if flops is None else split * flops, gpu_target(), dtype,
+        role_inventory = (
+            (("step", compiled), ("prepare", prepare_exe))
+            if prepare_exe is not None else (("step", compiled),)
+        )
+        flops = _inventory_flops(role_inventory, split)
+        price = streamed_price(flops, gpu_target(), dtype,
                                split * parameters, update, read_once=split * averaged)
     except Unpriced:
         price = None

@@ -113,7 +113,7 @@ from dew.state import MODEL_STATE, TrainState, drawn_in, occupied, refuse_unrepl
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
-from dew.training import _cooling as cooling, restoring as _restoring, streaming
+from dew.training import _cooling as cooling, compiler as _compiler, restoring as _restoring, streaming
 from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, prepared_for
 from dew.training._fit import (
     Emptied,
@@ -142,7 +142,6 @@ from dew.training._fit import (
     restored,
     restored_or_restarted,
     resumed_on,
-    run_checked_step,
     settled_heap,
     stage_reached,
     staged,
@@ -1122,6 +1121,7 @@ class Trainer(Generic[Loss, Effects]):
         refuse_unreplayed(state, "step")
         self._update_known()
         self._handed_ahead()
+        _compiler.admit_batch(self.objective, batch, has_device_steps=bool(self.phase_passes.steps(batch)))
         with _restoring.with_state_objective(self, state), self.phase_passes.scoped(self, self._compiler):
             compiled = self._took(self._compiler.compile(self._stepping(), state, batch, trials))
         assert compiled.step is not None
@@ -1176,13 +1176,12 @@ class Trainer(Generic[Loss, Effects]):
         from is released with its plan (`Planned.released`)."""
         return None if self._compiled is None else self._compiled.executable
 
-    def _stepped(self, train_step: CompiledStep, state: TrainState, device: Batch, step: int, *,
-                 sampled: bool):
-        """`train_step` over `state` and `device`, a newly compiled step's first run's failure on its
-        devices raised as the step's (`dew.training.memory.first_run_failed`), wherever the program it ran
-        raised it: at its own wait or at its admission's (`dew.communicators.called`)."""
+    def _run_step(self, train_step: CompiledStep, state: TrainState, device: Batch, step: int, *,
+                  sampled: bool):
+        """Run `train_step` under `host_admitted`, surfacing first-run runtime failures."""
         try:
-            return run_checked_step(train_step, state, device, sampled=sampled)
+            with _compiler.host_admitted():
+                return train_step(state, device, sampled=sampled)
         except jax.errors.JaxRuntimeError as error:
             if not self._unproven:
                 raise
@@ -1492,9 +1491,9 @@ class Trainer(Generic[Loss, Effects]):
                 with run.startup.phase("compile", "compiling the step", when=not known):
                     train_step, flops, state = self._compiled_for(compiled, state, device, run, interval)
                 if compiled.made > known and self.executable is not None and not self.host_master:
-                    # By the step's key, as placement finds it (`FitRun.placing`).
-                    signature = batch_signature(device)
-                    run.reads[self.phase_passes.key(signature)] = step_reads(self.executable, signature)
+                    sig = batch_signature(device)
+                    prep = None if self._compiled is None else self._compiled.prepare_executable
+                    run.reads[self.phase_passes.key(sig)] = step_reads(self.executable, sig, prepare=prep)
                 interval.compiles = compiled.made
                 if not known:
                     # Rebound once the step is compiled, so the first tick measures steps, not the compile.
@@ -1506,7 +1505,7 @@ class Trainer(Generic[Loss, Effects]):
                     interval.compiling = before + time.perf_counter() - began
                 with (region("train.step"),
                       run.startup.phase("dispatch", "dispatching the first step", when=not seen)):
-                    state, loss, aux, finite, accepted, committed = self._stepped(
+                    state, loss, aux, finite, accepted, committed = self._run_step(
                         train_step, state, device, run.current, sampled=self.inspection is not None
                         and self.inspection.samples(run.current + 1, self.accumulation))
                 if not seen and self.phase_passes.phased:
@@ -2260,6 +2259,7 @@ class Trainer(Generic[Loss, Effects]):
                                run.stop_control)
         if persistent or local:
             read_taken(self, run)
+            interval.check_finite(current, self._display)
             run.other += saved_checkpoint(
                 self, checkpoints, current, state, position, interval, scores=scores, ranking=ranking,
                 training_best=not plan.validation and not plan.best, run=run,

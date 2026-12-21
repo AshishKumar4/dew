@@ -162,11 +162,17 @@ from dew.checkpoints._step_files import (
 )
 from dew.checkpoints._step_records import (
     Selected,
+    adaptation_clean_revision,
+    adaptation_generation_id,
+    bind_adaptation_weighted,
+    bound_adaptation_weighted,
     counted_processes,
     gather_positions,
     newest_committed_step,
     read_position,
     saved_under,
+    selected_generation,
+    selected_generations,
     step_header,
     step_provenance,
     step_record,
@@ -1100,15 +1106,7 @@ class Checkpoints:
         return read() if recovery is None else self._from_holder(recovery.holders, read)
 
     def artifact(self, step: int | str | None = None) -> JSON:
-        """Return the selected step's inference declaration, from its custom metadata alone (`_custom`), as
-        `control` reads a committed step's: the manager's metadata opens every array's TensorStore besides
-        (1.7 s of a U-Net run's reload, which reads it before anything, row 3763); a local step's as its
-        process holds it.
-
-        It is None when the step's objective declares no inference record. A declaration written before its
-        memory's timing was recorded reads at the timing its step's tables were stored under
-        (`memory_timing`, row 17554): the one source every reader of it shares, a resume's identity check
-        and a served model alike."""
+        """Return the selected step's inference declaration from its custom metadata (`_custom`)."""
         from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
 
         pinned = self.pinned(step)
@@ -1117,21 +1115,28 @@ class Checkpoints:
             return held
         return with_record_memory_timing(held, self.memory_timing(pinned))
 
-    def training(self, step: int) -> JSON:
-        """What the objective's loss computed at `step` (`Objective.training_record`), which a resume holds
-        the run to (`dew.training.startup.computation_differs`); None for a step saved outside `fit` or before
-        Dew recorded it. Resolves `ADAPTATION_WEIGHTED` from saved `artifact` provenance on markerless
-        `ChunkAdaptation` + `ProbabilityWeights` checkpoints (row 18771)."""
-        from dew.objectives.lm.objective import needs_adaptation_provenance, with_adaptation_provenance
+    def bind_adaptation_weighted(self, step: int | str | None = None, *, weighted: bool) -> None:
+        """Bind `ADAPTATION_WEIGHTED` provenance to verified holder generations of `step` (18849, 19020)."""
+        pinned = self.pinned(step)
+        custom, commits = selected_generations(self, pinned)
+        if jax.process_index() == 0:
+            bind_adaptation_weighted(self.directory, pinned, weighted=weighted, custom=custom,
+                                     commit_ns=commits)
 
+    def training(self, step: int) -> JSON:
+        """Return `step`'s training record, resolving `ADAPTATION_WEIGHTED` on markerless saves."""
+        from dew.objectives.lm.objective import needs_adaptation_provenance, with_adaptation_provenance
         held = saved_under(self, step, "training")
         if not needs_adaptation_provenance(held):
             return held
-        return with_adaptation_provenance(held, saved_under(self, step, "artifact"))
+        custom, commit_ns = selected_generation(self, step)
+        gen_id = adaptation_generation_id(custom, commit_ns)
+        weighted = bound_adaptation_weighted(self.directory, step, gen_id)
+        return with_adaptation_provenance(held, saved_under(self, step, "artifact"), weighted=weighted,
+                                          clean_revision=adaptation_clean_revision(custom))
 
     def control(self, step: int) -> dict:
-        """The run's control `step` resumes with: its save's, or that save's published with its late scores,
-        read from their one file (`published_for`, `merged`'s generation check, its local copy's alike)."""
+        """Return `step`'s control record merged with any late published scores."""
         custom = merged({}, self._custom_of(step), published_for(self.directory, step))[1]
         return copy.deepcopy(dict(record(custom.get('control', {}), 'control')))
 
@@ -1479,7 +1484,7 @@ class Checkpoints:
         rules = self._ranked(rankings, scores)
         identity = _save or generation()
         enc = DELTA_ENCODING if (deltas or profile_deltas) else None
-        custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
+        custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity, saved=saved,
                                 profile_deltas=profile_deltas, delta_encoding=enc),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
@@ -1875,7 +1880,7 @@ class Checkpoints:
                 args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, _laid.held_apart)),
                 force=True,
                 custom_metadata={
-                    **step_record(state_tree, deltas, _laid, control, artifact, identity,
+                    **step_record(state_tree, deltas, _laid, control, artifact, identity, saved=saved,
                                   profile_deltas=profile_deltas, delta_encoding=enc),
                     "processes": jax.process_count(),
                     "placement": written,
@@ -2456,11 +2461,7 @@ class Checkpoints:
                 ("Checkpoint detach", detached), *(("Checkpoint close", writer.close) for writer in opened)]
 
     def wait(self) -> None:
-        """Block until pending async writes have landed on disk.
-
-        Saving is async so it stays off the training loop's critical path;
-        anything that reads a checkpoint back has to call this first.
-        """
+        """Block until pending async writes have landed on disk."""
         with region("checkpoint.wait"):
             # The persistent save in flight settled by its own writer's failure alone: one short of room is
             # skipped, every process alike (`_room.landed`); the local writer's and the compiles' raised.

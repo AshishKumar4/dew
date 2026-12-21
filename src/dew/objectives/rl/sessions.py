@@ -1155,6 +1155,9 @@ def centered_heads(packed: Mapping[str, object], *, require_columns: bool = True
     at a nonnegative id (legitimate `-inf` absence is allowed), or indexes past `vocab_size` (the policy's
     declared scored logits width; rows 17775, 17793, 17838, 18750). Shared by `pack(..., centered=True)` and
     learner admission (`GRPOObjective.admit`)."""
+    if any(isinstance(v, jax.Array) and not v.is_fully_addressable for v in packed.values()):
+        packed = {k: local_rows(v) if isinstance(v, jax.Array) and not v.is_fully_addressable else v
+                  for k, v in packed.items()}
     if not centered_heads_schema(packed, require_columns=require_columns):
         return
     rows, columns = np.nonzero(_centered_head_invalid(np, packed, vocab_size))
