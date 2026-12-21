@@ -58,6 +58,7 @@ from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import holding
 from ..kv_retention import kept_rows
+from ..mixer_base import MixerBase
 from ..moe import passed_with
 from ..pass_rules import (
     MemoryBank,
@@ -96,6 +97,7 @@ from ..precision import at_least_fp32
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks, VisitDrafting
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView
 from .layer_names import group_layers
+from .layer_plan import LayerSpec, ResolvedKind
 from .loop_gathering import _block_reader, _placed_passes, first_exit_apart
 from .loop_stopping import (
     PassExit,
@@ -727,10 +729,10 @@ class _LayerSpecProvider(Protocol):
     """Unbound backbone exposing layer specs and KV sharing without requiring a Flax scope."""
 
     @property
-    def per_layer_types(self) -> Sequence[Any]: ...
+    def per_layer_types(self) -> Sequence[str]: ...
 
     @property
-    def layer_mixer(self) -> Any: ...
+    def layer_mixer(self) -> MixerBase: ...
 
     @property
     def kv_sharing(self) -> Mapping[int, int]: ...
@@ -739,11 +741,13 @@ class _LayerSpecProvider(Protocol):
     def num_layers(self) -> int: ...
 
     @property
-    def loop(self) -> Any: ...
+    def loop(self) -> Loop | None: ...
 
-    def layer_kinds(self, types: Any) -> Sequence[Any]: ...
+    def layer_kinds(self, types: Sequence[str]) -> dict[str, ResolvedKind]: ...
 
-    def layer_specs(self, types: Any, kinds: Any, mixer: Any) -> Sequence[Any]: ...
+    def layer_specs(
+        self, types: Sequence[str], kinds: dict[str, ResolvedKind], mixer_spec: MixerBase
+    ) -> Sequence[LayerSpec]: ...
 
 
 def _coda_reads_block(model, span: tuple[int, int] | None = None) -> bool:
@@ -768,7 +772,11 @@ def _coda_reads_block(model, span: tuple[int, int] | None = None) -> bool:
             return False
         specs, default_mixer = model.specs, model.mixer
     # The block `span`, else the loop's last (`Loop.schedule`).
-    first, end = span if span is not None else model.loop.schedule(model.num_layers)[-1]
+    if span is not None:
+        first, end = span
+    else:
+        assert model.loop is not None
+        first, end = model.loop.schedule(model.num_layers)[-1]
     providers = model.kv_sharing
     if any(first <= providers.get(layer, -1) < end for layer in range(end, model.num_layers)):
         return True
