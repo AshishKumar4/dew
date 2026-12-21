@@ -1252,6 +1252,11 @@ TUNING_READS = _context(default_value=None, priced=False)
 trace never aliases an earlier untuned trace of the same `jax.jit` callable without renumbering earlier
 `STATE_LABELS` entries (row 18968)."""
 
+OFFLOADED = _context((), priced=False)
+"""The names a block's remat rung offloads to pinned host memory (`dew.nn.residuals.recomputing`), keyed on
+as `RECOMPUTED` and `RETAINED` are; registered after `TUNING_READS` so existing context labels never
+shift."""
+
 
 def keeps_picks() -> bool:
     """Whether this process reads and stores GPU picks, XLA's and the

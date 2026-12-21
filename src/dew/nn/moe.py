@@ -57,7 +57,7 @@ from dew.nn.expert_low_rank import LowRank, LowRankSite
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import narrower
-from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, chain_names, recomputing
+from dew.nn.residuals import OFFLOADED, RECOMPUTED, RETAINED, Residual, chain_names, recomputing
 
 from .activations import (
     GatedActivation,
@@ -1505,7 +1505,7 @@ def expert_dispatch[Parameters](
             # A pipeline's stages trace the dispatch inside their own manual
             # axes, which a jvp rule traced outside them cannot hold.
             return run(x, routing, parameters, input_weights, initial)
-        at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value)
+        at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value, OFFLOADED.value)
         return _stored_primal(at_rung, x, routing, parameters, input_weights, initial)
 
 
@@ -1534,10 +1534,11 @@ def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, paramete
     return out, tuple(jnp.zeros(each.shape, each.dtype) for each in observed)
 
 
-def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...], *operands):
+def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...],
+             offloaded: tuple[str, ...], *operands):
     """Trace the launch and its delayed JVP under the same immutable residual policy. A checkpoint
     can linearize the stored primal after the layer that requested its expert activations has returned."""
-    with recomputing(recomputed, retained=retained):
+    with recomputing(recomputed, retained=retained, offloaded=offloaded):
         return run(*operands)
 
 
@@ -1616,7 +1617,8 @@ def _dispatched[Parameters](
     mesh = jax.sharding.get_abstract_mesh()
     shards = mesh.shape.get(EXPERT_AXIS, 1)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
-    if not exchanging and (initializing or mesh.empty):
+    all_manual = set(mesh.axis_names) <= set(mesh.manual_axes)
+    if not exchanging and (initializing or mesh.empty or all_manual):
         placed = None if mesh.empty or not mesh.explicit_axes else explicit_placement(jax.typeof(x))
         if placed is not None:
             lead = (*placed.spec.partitions, *(None,) * x.ndim)[:x.ndim - 1]

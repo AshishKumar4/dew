@@ -1375,6 +1375,15 @@ class Plan:
                 "rejections": self.rejections, "cache": list(self.cache), "volatile": self.volatile,
                 "members": json_value(self.members, "members"), "exact": self.manifest.exact}
 
+    def with_balance_dealing(self, dealing: str) -> Plan:
+        """This plan recording `dealing` under `rules['balance']` when it balances rows (row 19267)."""
+        from dew.data.pipeline import WorkBalance
+
+        current = self.rules.get("balance")
+        if current not in (WorkBalance.DEALING, WorkBalance.LEGACY_DEALING) or current == dealing:
+            return self
+        return dataclasses.replace(self, rules={**self.rules, "balance": dealing})
+
     def identity(self) -> str:
         """What every process of a pool reads, which the pool agrees before any
         reads: the order, as a reader can follow it, then the rest of the plan
@@ -1606,9 +1615,20 @@ class Plan:
         """Refuse a saved plan that read by a rule (`rules`) whose value is not this Dew's, naming the rule:
         its rows come next by another rule than this read's. Grain's, whose iterator state a reader
         compares itself (`dew.data.readers._PerShare.set_state`), and those a reader's lowering takes
-        (`LOWERED`, `lowered_alike`), which it compares once it is lowered, are not compared here."""
+        (`LOWERED`, `lowered_alike`), which it compares once it is lowered, are not compared here.
+        Saved `WorkBalance.LEGACY_DEALING` (`'row-shard-strata'`) plans are admitted so readers replay them
+        in their original dealing order (row 19267)."""
+        from dew.data.pipeline import WorkBalance
+
+        def differs(name: str) -> bool:
+            s_val, c_val = saved.get(name), self.rules.get(name)
+            if s_val == c_val:
+                return False
+            return not (name == "balance" and c_val == WorkBalance.DEALING
+                        and s_val == WorkBalance.LEGACY_DEALING)
+
         differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain", *LOWERED})
-                  if saved.get(name) != self.rules.get(name)]
+                  if differs(name)]
         if differ:
             # Every rule that differs, named at once (the restart's record names each).
             read = "; ".join(f"{name} {saved.get(name)!r} where this Dew reads by {self.rules.get(name)!r}"

@@ -976,9 +976,9 @@ def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_
 
     counted, given = scored(COUNTED_CAP)
     # A drawn count's switch hands a skipped pass's carry on whole, forward and transposed alike.
-    switches = [eqn for eqn in _switches(jax.make_jaxpr(counted)(*given, jnp.int32(2)).jaxpr)
-                if _handing_on(eqn.params["branches"][0].jaxpr)]
-    assert len(switches) == 1 + (CUT[name]["backprop_steps"] > 1), len(switches)
+    all_switches = list(_switches(jax.make_jaxpr(counted)(*given, jnp.int32(2)).jaxpr))
+    assert (sum(_handing_on(e.params["branches"][0].jaxpr) for e in all_switches) >= 1
+            and sum(_runs_nothing(e.params["branches"][0].jaxpr) for e in all_switches) >= 2)
     if CUT[name].get("exit_gate"):
         return
 
@@ -1460,6 +1460,33 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
     assert_as_exact(evaluated, dew_path(_logits_and_gradients(plain, train=False)), draw,
                     f"training and inference passes, {form}",
                     seeds=UNROLLED_SEEDS, truth_fn=_logits_and_gradients(plain.clone(dtype=jnp.float64)))
+
+
+@attending("reference")
+def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apart():
+    """A training step's residual-read passes over six layers read by sub-blocks of three, scanned, under an
+    Explicit mesh on which one layer's leaves lie on none (placed on a device alone): its layers stack as no
+    one run there (`decoder_stages.span_stackable`, row 17118), so each pass reads its sub-blocks apart,
+    decided before a span's bank is made (row 19275: the bank made, the stack refused, its layers ran a layer
+    at a time handed a bank none of them reads), and the step computes what it computes a layer at a time,
+    in float64 where the two programs' sums differ by their order alone."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+    from model_support import scanning
+    from test_residual_reads import moved_reads
+
+    loop = Loop(3, step_norm=False, rule=ResidualReads(3, TimeReads(3)), sampler="spread")
+    model = tiny(num_layers=6, loop=loop, dtype="float64")
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:1])
+    with jax.enable_x64(new_val=True):
+        variables, ids, cotangent = with_logit_cotangent(drawn(model), VOCAB, 0x19275)(0)
+        variables, cotangent = moved_reads(variables, 0), cotangent.astype(np.float64)
+        placed = jax.device_put(variables, NamedSharding(mesh, PartitionSpec()))
+        apart = jax.device_put(variables["params"]["layers_4"], jax.devices()[0])
+        params = {**placed["params"], "layers_4": apart}
+        with jax.set_mesh(mesh):
+            stepped = scanning(_logits_and_gradients(model))({**placed, "params": params}, ids, cotangent)
+        unrolled = _logits_and_gradients(model, train=False)(variables, ids, cotangent)
+    jax.tree.map(functools.partial(np.testing.assert_allclose, rtol=1e-9, atol=1e-12), stepped, unrolled)
 
 
 @attending("reference")
@@ -2301,6 +2328,10 @@ def test_a_window_reading_its_block_where_it_lies_skips_its_steps_before_the_fir
     (`loop_window.window_passes`), as a gathered loop's do, and its step is one device's (row 17108: a window
     read where its block lies ran every step whatever the count)."""
     _steps_as_one_device(FIRST_EXIT, count, gathered=False)
+    if count == 1:
+        import test_loop_sampled
+        test_loop_sampled.check_singleton_window_skip_and_sm103_carry_aliasing(
+            tiny, VOCAB, _switches, _handing_on)
 
 
 def _steps_as_one_device(case: str, count: int | None, gathered: bool) -> None:

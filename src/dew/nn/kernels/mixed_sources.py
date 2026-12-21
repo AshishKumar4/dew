@@ -742,7 +742,7 @@ def _chunked_source_dot(source, q_wide: jax.Array, w_wide: jax.Array, wide) -> j
 def _factored_read(
     sources: Sequence, weights: jax.Array, per: int, queries: jax.Array, *,
     starts=None, known: jax.Array | None, valid: jax.Array | None, norm_eps: float,
-    scaled: bool, anchored: bool, dtype=None,
+    scaled: bool, anchored: bool, dtype=None, fixed_scores: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array, jax.Array | None]:
     """Single factored scoring and stream-normalization computation shared by `_adapted_forward`,
     `_adapted_reference`, and `_factored_shares` (rows 18759, 18792, 18794): mixes `[R_a, r] @ [r, D]` once
@@ -755,16 +755,28 @@ def _factored_read(
     rows_a, knots = weights.shape
     width = queries.shape[-1]
     w_wide, q_wide = weights.astype(wide), queries.astype(wide)
-    if per > 1 or rows_a <= knots:
-        q_mix = w_wide @ q_wide
-        dots_list = [jnp.sum(_whole(s).reshape(rows_a, per, width) * q_mix[:, None, :], axis=-1).reshape(-1)
-                     for s in sources]
-    else:
-        dots_list = [_chunked_source_dot(s, q_wide, w_wide, wide) for s in sources]
-    rms_list = [rms_statistics(_whole(s), norm_eps)[1][..., 0] for s in sources]
-    dots, rms_inv = jnp.stack(dots_list, axis=-1), jnp.stack(rms_list, axis=-1)
     inv_sqrt_d = jnp.asarray(width ** -0.5, wide) if scaled else jnp.asarray(1.0, wide)
-    scores = dots * rms_inv * inv_sqrt_d
+    pre = 0 if fixed_scores is None else fixed_scores.shape[-1]
+    rest = sources[pre:]
+    if rest:
+        if per > 1 or rows_a <= knots:
+            q_mix = w_wide @ q_wide
+            dots_list = [
+                jnp.sum(_whole(s).reshape(rows_a, per, width) * q_mix[:, None, :], axis=-1).reshape(-1)
+                for s in rest
+            ]
+        else:
+            dots_list = [_chunked_source_dot(s, q_wide, w_wide, wide) for s in rest]
+        rms_list = [rms_statistics(_whole(s), norm_eps)[1][..., 0] for s in rest]
+        dots, rms_inv = jnp.stack(dots_list, axis=-1), jnp.stack(rms_list, axis=-1)
+        tail_scores = dots * rms_inv * inv_sqrt_d
+        scores = (tail_scores if fixed_scores is None
+                  else jnp.concatenate([fixed_scores.astype(wide), tail_scores], axis=-1))
+    else:
+        assert fixed_scores is not None
+        scores = fixed_scores.astype(wide)
+        dots = scores
+        rms_inv = jnp.ones_like(scores)
     if known is not None:
         scores = scores + _expanded_rows(per, w_wide @ known.astype(wide))
     if valid is not None:
@@ -781,23 +793,31 @@ def _factored_read(
 
 def _factored_shares(values: list[jax.Array], weights: jax.Array, per: int, queries: jax.Array, *,
                      anchored: bool, known: jax.Array | None, valid: jax.Array | None, norm_eps: float,
-                     scaled: bool) -> jax.Array:
+                     scaled: bool, fixed_scores: jax.Array | None = None) -> jax.Array:
     """Each source's share `[R, n]` via `_factored_read` (rows 18759, 18792)."""
     return _factored_read(values, weights, per, queries, known=known, valid=valid, norm_eps=norm_eps,
-                          scaled=scaled, anchored=anchored)[0]
+                          scaled=scaled, anchored=anchored, fixed_scores=fixed_scores)[0]
 
 
 def _portable_scores(values: list[jax.Array], queries: jax.Array, mix: Callable[[jax.Array], jax.Array], *,
-                     known: jax.Array | None, valid: jax.Array | None, norm_eps: float, scaled: bool
-                     ) -> jax.Array:
+                     known: jax.Array | None, valid: jax.Array | None, norm_eps: float, scaled: bool,
+                     fixed_scores: jax.Array | None = None) -> jax.Array:
     """Each source's score `[..., n]` in `values[0]`'s wide dtype using `mix` for queries and known terms,
-    masked to `-inf` where `valid` is zero."""
+    masked to `-inf` where `valid` is zero; when `fixed_scores` `[..., F]` is supplied, skips redundant
+    per-layer RMS and query-dot reductions on the first `F` invariant sources."""
     wide = values[0].dtype
-    query = mix(queries)
-    scores = jnp.stack([jnp.sum(v * query, axis=-1) * rms_statistics(v, norm_eps)[1][..., 0]
-                        for v in values], axis=-1)
-    if scaled:
-        scores = scores * jnp.asarray(queries.shape[-1] ** -0.5, wide)
+    pre = 0 if fixed_scores is None else fixed_scores.shape[-1]
+    rest = values[pre:]
+    if rest:
+        query = mix(queries)
+        tail = jnp.stack([jnp.sum(v * query, axis=-1) * rms_statistics(v, norm_eps)[1][..., 0]
+                          for v in rest], axis=-1)
+        if scaled:
+            tail = tail * jnp.asarray(queries.shape[-1] ** -0.5, wide)
+        scores = tail if fixed_scores is None else jnp.concatenate([fixed_scores.astype(wide), tail], axis=-1)
+    else:
+        assert fixed_scores is not None
+        scores = fixed_scores.astype(wide)
     if known is not None:
         scores = scores + mix(known)
     return scores if valid is None else jnp.where(valid > 0, scores, -jnp.inf)
@@ -805,12 +825,12 @@ def _portable_scores(values: list[jax.Array], queries: jax.Array, mix: Callable[
 
 def _portable_shares(values: list[jax.Array], queries: jax.Array, mix: Callable[[jax.Array], jax.Array], *,
                      anchored: bool, known: jax.Array | None, valid: jax.Array | None, norm_eps: float,
-                     scaled: bool) -> jax.Array:
+                     scaled: bool, fixed_scores: jax.Array | None = None) -> jax.Array:
     """Each source's share `[..., n]` in `values[0]`'s wide dtype (`_portable_scores` ->
     `_shares_from_scores`), shared by `_adapted_reference`, `_reference`, and `portable_departure`."""
     wide = values[0].dtype
     scores = _portable_scores(values, queries, mix, known=known, valid=valid, norm_eps=norm_eps,
-                              scaled=scaled)
+                              scaled=scaled, fixed_scores=fixed_scores)
     return _shares_from_scores(scores, anchored=anchored, valid=valid, wide=wide)
 
 
@@ -830,7 +850,8 @@ def _portable_departure_from_shares(values: list[jax.Array], starts, shares: jax
 
 def portable_departure(values, starts, at: jax.Array, queries: jax.Array, *, bias: jax.Array | None = None,
                        known: jax.Array | None = None, valid: jax.Array | None = None, norm_eps: float,
-                       scaled: bool, stream: bool = False, normalize_stream: bool = False
+                       scaled: bool, stream: bool = False, normalize_stream: bool = False,
+                       fixed_scores: jax.Array | None = None, stream_dtype=None
                        ) -> tuple[jax.Array, jax.Array | None]:
     """Toolkit's one portable depth-read implementation over `[*lead, D]` sources (rows 17746 and 17781),
     in at least float32. When `values[0]` carries no Explicit mesh sharding (single device or inside
@@ -846,19 +867,20 @@ def portable_departure(values, starts, at: jax.Array, queries: jax.Array, *, bia
         held = [v.astype(wide) for v in values]
         mix = _ranked_mixer(at_w, wide)
         shares = _portable_shares(held, queries, mix, anchored=bias is not None, known=known, valid=valid,
-                                  norm_eps=norm_eps, scaled=scaled)
+                                  norm_eps=norm_eps, scaled=scaled, fixed_scores=fixed_scores)
     else:
         held = [v.reshape(-1, width).astype(wide) for v in values]
         weights, per = row_weights(at_w, lead, queries.shape[0])
         mix = _flat_mixer(weights, per, wide)
+        pre_scores = None if fixed_scores is None else fixed_scores.reshape(-1, fixed_scores.shape[-1])
         shares = _factored_shares(held, weights, per, queries, anchored=bias is not None, known=known,
-                                  valid=valid, norm_eps=norm_eps, scaled=scaled)
+                                  valid=valid, norm_eps=norm_eps, scaled=scaled, fixed_scores=pre_scores)
     departed = _portable_departure_from_shares(held, starts, shares, mix, bias=bias)
     if not preserve:
         departed = departed.reshape(*lead, width)
     if not stream:
         return departed, None
-    weighed = (_normalized_stream(held, starts, norm_eps) if normalize_stream
+    weighed = (_normalized_stream(held, starts, norm_eps, dtype=stream_dtype) if normalize_stream
                else _weighed([jnp.asarray(start, wide) for start in starts], held))
     return departed, weighed if preserve else weighed.reshape(*lead, width)
 

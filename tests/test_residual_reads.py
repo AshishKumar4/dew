@@ -2180,3 +2180,141 @@ def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
     ran = program(jnp.zeros((), jnp.int32), {}, jnp.zeros((), jnp.int32), [], jnp.full(3, 2.0), None, stream,
                   None, None, None, [], *hoisted)
     np.testing.assert_array_equal(np.asarray(ran), np.full(3, 2.0))
+
+
+def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptors():
+    """`RematPolicy.spanned_chunk` splits a periodic `spanned_local` sub-block into physical replay chunks
+    (both even and uneven), preserving `SPANNED_ENDPOINTS`, auxiliary sows, Flax interceptors, and Check 1
+    float64 gradient parity across Pass 1 and later passes in BF16."""
+    from dew.nn.backbones.decoder_block import (
+        REMAT_POLICIES,
+        Mixture,
+        RematPolicy,
+        remat_policy,
+        remat_record,
+    )
+    from dew.nn.backbones.spanned import SPANNED_ENDPOINTS
+
+    with pytest.raises(ValueError):
+        RematPolicy(save=("o_proj",), spanned_local=False, spanned_chunk=2)
+    with pytest.raises(ValueError):
+        RematPolicy(save=("o_proj",), spanned_local=True, spanned_chunk=0)
+    pol = dataclasses.replace(REMAT_POLICIES["minimal"], spanned_local=True, spanned_chunk=2)
+    assert remat_policy(remat_record(pol)) == pol
+
+    rule = ResidualReads(
+        block_size=4, read_at=TimeReads(knots=2, anchor_shift=True),
+        previous_weight=0.0, adapter_rank=4, memory_lanes=1,
+        identity_keys=True, core_read=True,
+    )
+    base_kw = {
+        "vocab_size": VOCAB, "num_layers": 8, "emb_features": 64, "num_heads": 4,
+        "num_kv_heads": 2, "head_dim": 16, "mlp_features": 128, "tie_embeddings": False,
+        "mixture": Mixture(experts=4, top_k=2),
+        "loop": Loop(steps=4, step_norm=False, remat=True, backprop_steps=4, sampler="exp", rule=rule),
+    }
+    base_pol = dataclasses.replace(REMAT_POLICIES["save_dot_with_context_except_mlp"], spanned_local=True)
+    m_ref = CausalTransformer(**base_kw, dtype=jnp.bfloat16, remat=base_pol)
+    m_c2 = CausalTransformer(**base_kw, dtype=jnp.bfloat16,
+                             remat=dataclasses.replace(base_pol, spanned_chunk=2))
+    m_c3 = CausalTransformer(**base_kw, dtype=jnp.bfloat16,
+                             remat=dataclasses.replace(base_pol, spanned_chunk=3))
+    m_f64 = CausalTransformer(**base_kw, dtype=jnp.float64, remat=None)
+
+    tok = ids(length=16, seed=3)
+    variables = moved_reads(m_ref.init(jax.random.key(3), tok, train=True), 3)
+
+    def _seen_paths(model):
+        paths: list[tuple[str, ...]] = []
+
+        def intercept(call, args, kwargs, ctx):
+            if ctx.method_name == "__call__":
+                paths.append(ctx.module.path)
+            return call(*args, **kwargs)
+
+        with nn.intercept_methods(intercept):
+            out, state = model.apply(variables, tok, train=True, mutable=["aux_losses"])
+        return out, state, paths
+
+    _, st_ref, p_ref = _seen_paths(m_ref)
+    for m_chk in (m_c2, m_c3):
+        _, st_c, p_c = _seen_paths(m_chk)
+        assert p_c == p_ref
+        assert jax.tree.structure(st_c) == jax.tree.structure(st_ref)
+
+    def _traced(p_):
+        return jnp.sum(jnp.asarray(m_c2.apply({**variables, "params": p_}, tok, train=True), jnp.float32))
+
+    def _markers(jaxpr):
+        found = set()
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "name":
+                found.add(eqn.params.get("name", ""))
+            for v in eqn.params.values():
+                if hasattr(v, "jaxpr"):
+                    found |= _markers(v.jaxpr)
+                elif hasattr(v, "eqns"):
+                    found |= _markers(v)
+        return found
+
+    traced_vg = jax.make_jaxpr(jax.value_and_grad(_traced))(variables["params"]).jaxpr
+    assert SPANNED_ENDPOINTS in _markers(traced_vg)
+
+    def draw(seed):
+        t = ids(length=16, seed=seed + 10)
+        c = jax.random.normal(jax.random.key(seed + 11), (*t.shape, VOCAB), jnp.float32) * 0.1
+        v = moved_reads(m_ref.init(jax.random.key(seed + 10), t, train=True), seed + 10)
+        return v, t, c
+
+    def _step(model, *, dt=jnp.float32):
+        def run(v, t, c):
+            def loss(p):
+                y, st = model.apply({**v, "params": p}, t, train=True, mutable=["aux_losses"])
+                aux = sum((jnp.sum(a.astype(dt)) for a in jax.tree.leaves(st)
+                           if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, dt))
+                return jnp.sum(jnp.asarray(y, dt) * c.astype(dt)) + 0.01 * aux, y
+            (_, y), g = jax.value_and_grad(loss, has_aux=True)(v["params"])
+            return (y, *jax.tree.leaves(g))
+        return jax.jit(run)
+
+    m_off = CausalTransformer(**base_kw, dtype=jnp.bfloat16,
+                              remat=dataclasses.replace(REMAT_POLICIES["minimal_with_context_offload_gate"],
+                                                        spanned_local=True, spanned_chunk=3))
+    truth_step = _step(m_f64, dt=jnp.float64)
+    for m_chk, lbl in ((m_c2, "spanned_chunk=2 bf16"), (m_off, "spanned_chunk=3 offload bf16")):
+        assert_as_exact(_step(m_chk), dew_path(_step(m_ref)), draw, lbl, seeds=8, truth_fn=truth_step)
+
+
+def test_span_offsets_shared_slots_cancelling_cotangents():
+    """Sharing one wide FP32 `SpanOffsets.slots()` tuple across `sum_slots` and BF16 consumers preserves
+    small cancelling endpoint gradients that independent BF16 transposes would round to zero."""
+    from dew.nn.pass_rules import SpanOffsets, sum_slots
+
+    def _draw(seed):
+        rng = np.random.default_rng(18772 + seed)
+        return (jnp.asarray(rng.normal(size=(1, 2, 8, 16)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(5, 2, 8, 16)), jnp.bfloat16))
+
+    def shared_grad(ent, eps):
+        def loss(e, p):
+            slots = SpanOffsets(e, p).slots()
+            return jnp.sum(slots[-1].astype(jnp.bfloat16).astype(jnp.float32) - 0.999 * sum_slots(slots))
+        return jax.grad(loss, argnums=(0, 1))(ent, eps)
+
+    def mat_grad(ent, eps):
+        def loss(e, p):
+            mat = SpanOffsets(e, p).materialize()
+            return jnp.sum(mat[-1].astype(jnp.bfloat16).astype(jnp.float32) - 0.999 * jnp.sum(mat, axis=0))
+        return jax.grad(loss, argnums=(0, 1))(ent, eps)
+
+    def truth_grad(ent, eps):
+        def loss(e, p):
+            mat = SpanOffsets(e, p).materialize()
+            return jnp.sum(mat[-1].astype(jnp.float64) - 0.999 * jnp.sum(mat.astype(jnp.float64), axis=0))
+        return jax.grad(loss, argnums=(0, 1))(ent.astype(jnp.float64), eps.astype(jnp.float64))
+
+    g_sample = shared_grad(*_draw(0))
+    assert bool(jnp.any(g_sample[1][-1] != 0))
+    assert_as_exact(jax.jit(shared_grad), dew_path(jax.jit(mat_grad)), _draw,
+                    "shared SpanOffsets slots with cancelling cotangents", seeds=8,
+                    truth_fn=jax.jit(truth_grad))

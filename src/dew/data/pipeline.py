@@ -975,10 +975,15 @@ class WorkBalance:
     a share (`dealt_legacy`), so a position that run saved resumes into the rows it would have read; its
     plan names no dealing (`DEALING`), as that run's did. None, the default, deals by row shard."""
 
-    DEALING: ClassVar[str] = "row-shard-strata"
-    """How a balance deals a window's rows (docs/design/data.md, the rules): each step one row of each
-    `steps` of like rank, each place on a row shard a stratum of like rows. Recorded in the plan of a
-    balanced read, so a position saved under another dealing is refused, not resumed into other rows."""
+    LEGACY_DEALING: ClassVar[str] = "row-shard-strata"
+    """Earlier dealing rule (`steps`-strided row selection per step), replayed automatically when resuming a
+    saved checkpoint whose plan recorded it (row 19267)."""
+
+    DEALING: ClassVar[str] = "contiguous-shard-strata"
+    """How a balance deals a window's rows (docs/design/data.md, the rules): each step one contiguous block
+    of `batch` like-ranked rows cut into contiguous strata of like rows across the row shards. Recorded in
+    the plan of a balanced read; saved checkpoints naming `LEGACY_DEALING` replay in their original order,
+    while unruled or unknown dealings are refused."""
 
     def __post_init__(self) -> None:
         if self.steps < 1:

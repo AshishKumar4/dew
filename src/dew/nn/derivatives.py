@@ -85,11 +85,13 @@ __all__ = [
     "contracted",
     "declared_derivative",
     "declared_tangent",
+    "differentiable",
     "formed_together",
     "held_together",
     "linear_tangent",
     "live_tangent",
     "marked",
+    "on_own_mesh",
     "straight_through",
     "surrogate",
     "symbolic_tangent",
@@ -97,6 +99,7 @@ __all__ = [
     "with_gradients_formed_at",
     "with_tangents_formed",
     "with_tangents_formed_at",
+    "zero_cotangent",
 ]
 
 
@@ -211,8 +214,34 @@ def _leaves(tree) -> list:
 def _floating(leaf) -> bool:
     """Whether `leaf` is an array of a floating dtype, which the rule's barrier holds: no symbolic zero (a
     tangent no derivative moves, `jax.custom_jvp`'s `SymbolicZero`), which carries no value to hold."""
+    return not isinstance(leaf, SymbolicZero) and differentiable(leaf)
+
+
+def differentiable(leaf) -> bool:
+    """Whether a derivative moves `leaf`, a value or its shape (`jax.ShapeDtypeStruct`, an aval): one of an
+    inexact dtype; an integer's, a boolean's or a key's not, nor anything holding no dtype. What every
+    reverse rule splits its operands' leaves by, its float cotangents carried and every other leaf's a
+    placeholder (`zero_cotangent`)."""
     dtype = getattr(leaf, "dtype", None)
-    return not isinstance(leaf, SymbolicZero) and dtype is not None and jnp.issubdtype(dtype, jnp.inexact)
+    return dtype is not None and jnp.issubdtype(dtype, jnp.inexact)
+
+
+def on_own_mesh(leaf) -> contextlib.AbstractContextManager:
+    """A block run under the abstract mesh `leaf` is typed on, where that is another than the context's: a
+    leaf a region reads where it lies (a gathered loop's caller-mesh leaves inside its Explicit region), whose
+    zeros, sums and placeholders the block types on its own mesh, not the region's. The context's own for a
+    leaf typed on none (an empty mesh's, a host value's), which carries no placement to keep."""
+    mesh = jax.typeof(leaf).sharding.mesh if isinstance(leaf, jax.Array) else None
+    if mesh is None or mesh.empty or mesh == jax.sharding.get_abstract_mesh():
+        return contextlib.nullcontext()
+    return jax.sharding.use_abstract_mesh(mesh)
+
+
+def zero_cotangent(leaf):
+    """`leaf`'s zero cotangent (`zero_from_primal`: a float's zeros, any other leaf's float0), typed on the
+    mesh `leaf` is (`on_own_mesh`): what a reverse rule returns for an operand it moves nothing of."""
+    with on_own_mesh(leaf):
+        return zero_from_primal(leaf)
 
 
 def live_tangent(fn: Callable, operands, tangents, output, *, jvp: Callable = jax.jvp, kept: bool = False):
