@@ -726,11 +726,11 @@ class MultiHeadLatentAttention(LinearProducts):
         projection (`_output`); a latent attention anneals nothing over a run (`progress`)."""
         sow_context_logits(self, query, key, lengths, queries, segments)
         # A row without context reads its first slot, so its softmax stays finite (`CausalSelfAttention`).
-        attention = checkpoint_name(scaled_dot_product_attention(
+        attention = scaled_dot_product_attention(
             query, key, value, dtype=self.dtype, precision=self.precision,
             force_fp32_for_softmax=self.force_fp32_for_softmax,
             key_value_seq_lengths=jnp.maximum(lengths, 1), segment_ids=queries, key_segment_ids=segments,
-            max_segments=max_segments), Residual.CONTEXT)
+            max_segments=max_segments, context_named=True)
         return self._output(attention, gate)
 
     @nn.nowrap

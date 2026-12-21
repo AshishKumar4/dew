@@ -612,6 +612,11 @@ class RematPolicy:
     under no checkpoint either, the one program its reverse replays (`span_forward`). A save list's, the full
     rung's empty one among them, whose checkpoint the reverse skips alike (row 17128); `recompute` and
     `offload` keep by rules of their own. Off the ladder (`decoder_recompute.standing`)."""
+    spanned_chunk: int | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
+    """Optional physical replay chunk size (layers per local chunk) within a `spanned_local` periodic
+    sub-block (`spanned.spanned_run`): retains one intermediate stream per chunk boundary inside
+    `SPANNED_ENDPOINTS` so the reverse replays and differentiates `spanned_chunk` layers at a time without
+    altering logical sub-block boundaries or adding extra layer forwards."""
 
     def __post_init__(self):
         object.__setattr__(self, 'save', tuple(self.save))
@@ -619,9 +624,15 @@ class RematPolicy:
         object.__setattr__(self, 'recompute', tuple(self.recompute))
         if not isinstance(self.spanned_local, bool):
             raise TypeError(f"spanned_local is a bool, got {self.spanned_local!r}")
-        if self.spanned_local and (self.recompute or self.offload):
-            raise ValueError("spanned_local takes a save list alone: a recompute or offload list keeps by "
-                             "rules of its own")
+        if self.spanned_chunk is not None:
+            if isinstance(self.spanned_chunk, bool) or not isinstance(self.spanned_chunk, int):
+                raise TypeError(f"spanned_chunk is a positive int or None, got {self.spanned_chunk!r}")
+            if self.spanned_chunk < 1:
+                raise ValueError(f"spanned_chunk must be >= 1, got {self.spanned_chunk!r}")
+            if not self.spanned_local:
+                raise ValueError("spanned_chunk requires spanned_local=True")
+        if self.spanned_local and self.recompute:
+            raise ValueError("spanned_local cannot combine with a recompute list")
         if self.recompute and (self.save or self.offload):
             raise ValueError("a remat policy recomputes named residuals and keeps the rest, or keeps "
                              "named residuals and recomputes the rest, not both")
@@ -704,6 +715,11 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'full': RematPolicy(),
     'all_but_delta_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY,)),
     'all_but_recurrence_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY, Residual.LOG_LINEAR_LEVELS)),
+    'minimal_with_context_mixer_normed_delta_proj_scan_conv_and_memory': RematPolicy(save=(
+        *ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES,
+        Residual.DELTA_INVERSE, Residual.DELTA_MEMORY)),
+    'minimal_with_context_mixer_normed_delta_proj_scan_and_conv': RematPolicy(save=(
+        *ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES)),
     'minimal_with_mixer_normed_delta_proj_scan_and_conv': RematPolicy(save=(
         *ATTENTION_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES)),
     'minimal_with_normed_delta_proj_scan_and_conv': RematPolicy(save=(
@@ -714,12 +730,29 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'minimal_with_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.CONV, *MLP_RESIDUALS)),
     'minimal': RematPolicy(save=ATTENTION_RESIDUALS + MLP_RESIDUALS),
     'minimal_with_context': RematPolicy(save=(*ATTENTION_CONTEXT_RESIDUALS, *MLP_RESIDUALS)),
+    'minimal_with_context_offload_q_proj': RematPolicy(
+        save=(*(r for r in ATTENTION_CONTEXT_RESIDUALS if r != Residual.Q_PROJ), *MLP_RESIDUALS),
+        offload=(Residual.Q_PROJ,)),
+    'minimal_with_context_offload_gate': RematPolicy(
+        save=(*ATTENTION_CONTEXT_RESIDUALS, Residual.UP_PROJ, Residual.DOWN_PROJ),
+        offload=(Residual.GATE_PROJ,)),
+    'minimal_with_context_offload_mlpwi': RematPolicy(
+        save=(*ATTENTION_CONTEXT_RESIDUALS, Residual.DOWN_PROJ),
+        offload=(Residual.GATE_PROJ, Residual.UP_PROJ)),
+    'minimal_with_context_offload_all': RematPolicy(
+        offload=(*ATTENTION_CONTEXT_RESIDUALS, *MLP_RESIDUALS)),
+    'minimal_with_context_mixer_normed_delta_proj_scan_conv_memory_offload': RematPolicy(
+        save=(Residual.DOWN_PROJ,),
+        offload=(*ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED,
+                 Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, Residual.DELTA_INVERSE,
+                 Residual.DELTA_MEMORY, Residual.GATE_PROJ, Residual.UP_PROJ)),
     'save_dot_except_mlp': RematPolicy(save=ATTENTION_RESIDUALS),
     'save_dot_with_context_except_mlp': RematPolicy(save=ATTENTION_CONTEXT_RESIDUALS),
     'save_dot_except_mlpwi': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.DOWN_PROJ)),
     'save_qkv_proj': RematPolicy(save=QKV_RESIDUALS),
     'save_out_proj': RematPolicy(save=(Residual.O_PROJ,)),
     'minimal_offloaded': RematPolicy(offload=ATTENTION_RESIDUALS + MLP_RESIDUALS),
+    'q_proj_offloaded': RematPolicy(offload=(Residual.Q_PROJ,)),
     'qkv_proj_offloaded': RematPolicy(offload=QKV_RESIDUALS),
 }
 """MaxText's remat recipes (nnx_decoders.py, get_remat_policy), fastest and
@@ -759,7 +792,8 @@ def recomputed_inside(remat: RematPolicy | None) -> tuple[str, ...]:
 
 
 def remat_policy(
-        value: RematPolicy | str | Mapping[str, Sequence[str] | bool] | None) -> RematPolicy | None:
+        value: RematPolicy | str | Mapping[str, Sequence[str] | bool | int | None] | None
+) -> RematPolicy | None:
     """Return `value` as the `RematPolicy` it names, or None.
 
     `value` is a `RematPolicy`, a name in `REMAT_POLICIES`, a record of
@@ -1374,8 +1408,9 @@ class DecoderBlock(nn.Module):
         # spanned run whose reverse recomputes it, outside its checkpoint where its policy says so
         # (`spanned_local`), as the rung computes, in its forward and its reverse's replay of it alike.
         policy = self.remat
-        spanned = policy is not None and policy.spanned_local and _SPAN_FORWARD.get()
+        spanned = policy is not None and policy.spanned_local and not policy.offload and _SPAN_FORWARD.get()
         retained = () if policy is None or decode else (*policy.save, *policy.offload)
+        offloaded = () if policy is None or decode else policy.offload
         # Ordinary training already saves the down projection's input. Its producer
         # can return that product directly instead of launching a separate activation.
         if policy is None and train and not decode and not self.is_initializing():
@@ -1385,7 +1420,8 @@ class DecoderBlock(nn.Module):
                 retained = (Residual.GATED_PRODUCT,)
         remat = (None if policy is None or policy.recompute or spanned or self.is_initializing() or decode
                  else policy)
-        with recomputing(recomputed_inside(policy), retained=retained), jax.named_scope(RUNG_SCOPE):
+        with (recomputing(recomputed_inside(policy), retained=retained, offloaded=offloaded),
+              jax.named_scope(RUNG_SCOPE)):
             if remat is None:
                 return self._forward(x, train, decode, kv_store, per_layer_input, attention_metadata,
                                      prediction_phase, prior_bank)
