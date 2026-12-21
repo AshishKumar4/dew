@@ -553,17 +553,17 @@ CONTEXT_LABEL = "dew context "
 states alike, Dew's contexts registered in its modules' order."""
 
 
-_EXECUTABLE_ONLY = threading.local()
+_EXECUTABLE_ONLY: contextvars.ContextVar[int] = contextvars.ContextVar("executable_only", default=0)
 
 
 def in_executable_only() -> bool:
     """Whether the current thread is inside an `executable_only` block forbidding new JAX traces."""
-    return bool(getattr(_EXECUTABLE_ONLY, "depth", 0))
+    return _EXECUTABLE_ONLY.get() > 0
 
 
 def _set_executable_only(delta: int) -> int:
-    depth = getattr(_EXECUTABLE_ONLY, "depth", 0) + delta
-    _EXECUTABLE_ONLY.depth = depth
+    depth = _EXECUTABLE_ONLY.get() + delta
+    _EXECUTABLE_ONLY.set(depth)
     return depth
 
 

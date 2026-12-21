@@ -1118,6 +1118,18 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
         long_state = long_tr.fit(batch, steps=20, log_every=2, stop=Pause(0.1))
     assert long_tr.executable is short_tr.executable
     assert int(long_state.step) == 2 and read_b1(long_state.opt_state) > 0.9, read_b1(long_state.opt_state)
+    _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path)
+
+
+def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) -> None:
+    """Rows 18990, 18993, 19029: verify `_handed_ahead` rank agreement, content-addressed autotune digest,
+    and `TrainerConfig.resumes()` / `compile_ahead(..., resume=...)`."""
+    import os
+
+    from dew.checkpoints import Checkpoints
+    from dew.config.trainer import TrainerConfig
+    from dew.training import trainer as trainer_mod
+    from dew.training.ahead import autotune_digest, compile_ahead
 
     # Row 18990: `_handed_ahead` routes `runnable` through `agreed_values` so a partial untuned verdict
     # clears `ahead` on every rank and a local target refusal raises through the agreement phase.

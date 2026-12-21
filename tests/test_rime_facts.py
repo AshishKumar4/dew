@@ -551,14 +551,9 @@ def _assert_selector_layer2_calibration() -> None:
                 n_feat = len(facts.RESIDUAL_FEATURE_NAMES)
                 rime_idx = facts.RESIDUAL_FEATURE_NAMES.index("rime_priced")
                 rows_h100 = [
-                    (
-                        "h100", "recurrence", 1.0e-4,
-                        1.0e-4 * (1.35 if idx < 12 else 0.75),
-                        tuple(
-                            1.0 if dim == rime_idx else float(idx if dim == 0 else dim)
-                            for dim in range(n_feat)
-                        ),
-                    )
+                    ("h100", "recurrence", 1.0e-4, 1.0e-4 * (1.35 if idx < 12 else 0.75),
+                     tuple(1.0 if dim == rime_idx else float(idx if dim == 0 else dim)
+                           for dim in range(n_feat)))
                     for idx in range(24)
                 ]
                 fitted_h100 = facts.ResidualCalibrator.fit(rows_h100)

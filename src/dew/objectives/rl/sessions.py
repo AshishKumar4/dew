@@ -53,7 +53,7 @@ from dew.batch import Variables
 from dew.data.forked_rows import ForkedRows, token_keys, windows_needed
 from dew.inference.rollouts import Draw, Routing, routing_rows
 from dew.layout import Coordinates, Forks, coordinates
-from dew.nn.inputs import aligned_local_rows
+from dew.nn.inputs import aligned_local_rows, local_rows
 from dew.objectives.base import joined_moments
 from dew.rl import group_advantage, rloo_advantage
 

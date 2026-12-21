@@ -106,7 +106,7 @@ from dew.objectives.base import (
 )
 from dew.objectives.drawn import Held, OwnedDraws, drawn_once, traced_draw
 from dew.objectives.lm.chunked import templated_heads
-from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise
+from dew.optim import OptimConfig, OptimizerSpec, ScheduleBase, declaring, layerwise
 from dew.optim_schedules import schedule_states, settable_rates, with_config_rates
 from dew.registry import Unrecordable
 from dew.scores import Summary

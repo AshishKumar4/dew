@@ -129,7 +129,8 @@ class Field:
             low_d, high_d = jax.device_get((jnp.min(checked), jnp.max(checked)))
             if int(low_d) >= 0 and int(high_d) < table.rows:
                 return
-        ids, media_host = aligned_local_rows(held, raw_media)
+        ref_array = held if isinstance(held, jax.Array | np.ndarray) else np.asarray(held)
+        ids, media_host = aligned_local_rows(ref_array, raw_media)
         if ids.size == 0 or ids.dtype.kind not in "iu":
             return
         if media_host:
