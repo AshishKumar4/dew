@@ -2243,7 +2243,7 @@ class Checkpoints:
         return restored, saved
 
     def _restore_device_tree(self, step: int, template, snapshot, metadata, checked_meta, stored, frozen,
-                             frozen_top, where: epath.Path, share: DataPartition | None, *,
+                             frozen_top, where: str, share: DataPartition | None, *,
                              from_local: bool, mapping: bool) -> tuple[dict, dict[str, dict], Migration]:
         state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
         p_path, p_deltas = _profile_deltas(snapshot)
