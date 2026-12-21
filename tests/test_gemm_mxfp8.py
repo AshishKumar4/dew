@@ -174,17 +174,17 @@ def test_a_rung_keeping_an_mx_projections_codes_codes_each_operand_once():
     blocks = jnp.asarray([3], jnp.int32)
     shapes = ((384, 256), (1, 256, 128), (384, 128))
 
-    def projected(interpret: bool):
+    def projected(*, interpret: bool):
         return functools.partial(projections.mxfp8_projection, group_blocks=blocks, out_dtype=jnp.bfloat16,
                                  interpret_on_cpu=interpret)
 
     def readers(kept: tuple) -> list[int]:
-        step = _pulled_step(_rung_checkpointed(projected(False), kept))
+        step = _pulled_step(_rung_checkpointed(projected(interpret=False), kept))
         return _bf16_readers(_rung_lowered(step, kept, shapes), *shapes[:2])
 
     assert readers((Residual.MX_CODES,)) == [1, 1]
     assert readers(()) == [2, 2]
-    _assert_rung_sums_alike(_pulled_step(projected(True)), shapes)
+    _assert_rung_sums_alike(_pulled_step(projected(interpret=True)), shapes)
 
 
 @pytest.mark.parametrize("form", ["dense", "kept", "experts"])
@@ -202,7 +202,7 @@ def test_a_rung_keeping_an_mx_chains_codes_codes_each_operand_once(form):
     shapes = ((384, 256), (groups, 256, 512), (groups, 256, 512), (groups, 512, 128), (384, 128))
     products = (Residual.GATE_PROJ, Residual.UP_PROJ, *((Residual.GATED_PRODUCT,) if form == "kept" else ()))
 
-    def chained(interpret: bool):
+    def chained(*, interpret: bool):
         def chain(rows, gate, up, down):
             return projections._chained(
                 "mxfp8", rows, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=jnp.bfloat16, gate=gate,
@@ -213,7 +213,7 @@ def test_a_rung_keeping_an_mx_chains_codes_codes_each_operand_once(form):
 
     def readers(kept: tuple) -> list[int]:
         saved = (*products, *kept)
-        step = _pulled_step(_rung_checkpointed(chained(False), saved))
+        step = _pulled_step(_rung_checkpointed(chained(interpret=False), saved))
         rows, gate, _, down = _bf16_readers(_rung_lowered(step, saved, shapes), *shapes[:4])
         # Each first matrix's readers its own, the gate's and the up's alike in shape.
         return [rows, gate, down]
@@ -221,15 +221,14 @@ def test_a_rung_keeping_an_mx_chains_codes_codes_each_operand_once(form):
     held, apart = readers((Residual.MX_CODES,)), readers(())
     assert held == [1, 2, 1], held
     assert apart == [2 if experts else 3, 4, 2], apart
-    _assert_rung_sums_alike(_pulled_step(chained(True)), shapes, retained=products)
+    _assert_rung_sums_alike(_pulled_step(chained(interpret=True)), shapes, retained=products)
 
 
 def _pulled_step(function: Callable) -> Callable:
     """A step of `function`: its output, and its operands' cotangents of a cotangent, its last operand."""
     def step(*operands):
-        *inputs, cotangent = operands
-        out, pull = jax.vjp(function, *inputs)
-        return out, pull(cotangent)
+        out, pull = jax.vjp(function, *operands[:-1])
+        return out, pull(operands[-1])
 
     return step
 
