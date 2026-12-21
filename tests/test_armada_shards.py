@@ -778,7 +778,9 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
     written(tmp_path, {"test_unrecorded_deadline.py": "def test_a(): pass\ndef test_b(): pass\n"})
     try:
         u_rows = {f"3.12:{uf}#1/3": 50.0, f"3.12:{uf}#2/3": 900.0, f"3.12:{uf}#3/3": 50.0}
-        unrecorded_cut = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {"rows": u_rows}, file=uf)]
+        unrecorded_cut = [
+            (e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {"rows": u_rows}, file=uf)
+        ]
         assert unrecorded_cut == [("1/3", 50.0), ("2/3", 900.0), ("3/3", 50.0)]
         unrec_dl = [
             (e["split"], e["weight"], e.get("unresolved_deadline"))
