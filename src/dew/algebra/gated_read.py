@@ -754,6 +754,7 @@ def _narrowed_interleaved_call(prod: _Producer, plan: NarrowedRead):
         hook = narrowed_epilogue(plan, (side,), saved=True, returned=True)
         assumed = generation.assumption()
         made = gemm.gemm(gates.reshape(-1, gates.shape[-1]), w_inter, None, epilogue=hook,
+                         stages=(generation.Choice.GEMM_EPILOGUE,),
                          out_dtype=prod.out_dtype, out_dtypes=(prod.up_dtype, prod.out_dtype),
                          precision=prod.up_fwd.precision,
                          interpret_on_cpu=assumed is not None and assumed.interpreted)

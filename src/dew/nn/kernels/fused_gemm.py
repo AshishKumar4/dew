@@ -620,6 +620,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     (precision, out_dtype), (*operand_fusions, out_fusion) = declared, fusions
     lhs_fusion, *rest_fusions = operand_fusions
     lhs, prologue, formed, compute = _prologue(lhs_fusion, gathered=has_gather)
+    stages = (Choice.GEMM_PROLOGUE,) if formed is not None or compute is not None else ()
     # The dtype its product multiplies in: a widened base's widened one (`Widened`), else its rows'.
     operands = jnp.dtype(lhs.dtype if compute is None else compute)
     # A pytree operand's fusions read as its leaves' values (a `Gather`'s table's); the matrix (`_matrix`).
@@ -642,7 +643,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # The product as its unfused path launches it, at its declared result, with `hooks`.
         return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
                          precision=precision, gather=gather, scatter=scatter, compute=compute,
-                         interpret_on_cpu=interpret_on_cpu, **hooks)
+                         interpret_on_cpu=interpret_on_cpu,
+                         stages=stages if hooks or compute is not None else (), **hooks)
 
     def weighed(call):
         # `call()`'s value, whether its launch keeps the residency of the same launch of the bare product
@@ -704,7 +706,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
                          out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
                          out_dtypes=dtypes if several else None, precision=precision, compute=compute,
                          gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
-                         named=(None,) * outputs + names, **prologue)
+                         named=(None,) * outputs + names, stages=(Choice.GEMM_EPILOGUE, *stages), **prologue)
 
     if collected is None:
         consumed = hooked()
