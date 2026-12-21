@@ -259,7 +259,8 @@ async def _reserved_bytes(limiter, needed: int, fallback_bytes: int | None = Non
         yield
         return
     cap = _limiter_cap(limiter, fallback_bytes)
-    charge = max(1, min(int(needed), cap) if cap > 0 else int(needed))
+    ceiling = max(1, cap - 1) if cap > 0 else 0
+    charge = max(1, min(int(needed), ceiling) if ceiling > 0 else int(needed))
     await limiter.wait_for_bytes(charge)
     try:
         yield
@@ -363,7 +364,7 @@ async def write_plane_arrays(
         stores = dict(zip(pnames, await asyncio.gather(*(open_plane(p) for p in pnames)), strict=True))
         limiter = param.byte_limiter
         cap = _limiter_cap(limiter, concurrent_bytes)
-        max_raw = cap // 3 if cap > 0 else 0
+        max_raw = max(1, (cap - 1) // 3) if cap > 1 else 0
         itemsize = int(entry.dtype.itemsize)
 
         async def write_chunk(shard_arr: jax.Array, g_idx: tuple[slice, ...], l_idx: tuple[slice, ...],
@@ -417,7 +418,7 @@ async def read_plane_slice(
     limiter = param.byte_limiter
     cap = _limiter_cap(limiter, concurrent_bytes)
     multiplier = 3 if casting else 2
-    max_raw = cap // multiplier if cap > 0 else 0
+    max_raw = max(1, (cap - 1) // multiplier) if cap > 1 else 0
     itemsize = int(dtype.itemsize)
     req_slices = [tuple(slice(0, dim) for dim in global_shape)] if slices is None else list(slices)
 
