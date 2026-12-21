@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import sys
 from collections.abc import Callable, Mapping
 from typing import NamedTuple, TypeGuard
 
@@ -355,8 +356,12 @@ updates accumulate."""
 @functools.cache
 def wrapped_schedule_state_type() -> type:
     """Optax's `WrappedScheduleState(count)` class produced by plain-callable `inject_hyperparams` schedules,
-    resolved lazily on first use so importing this module never touches the JAX backend."""
-    return type(optax.WrappedSchedule(lambda _: 0.0).init())
+    resolved directly from Optax's defining module without initializing a JAX array."""
+    found = vars(optax).get("WrappedScheduleState")
+    if found is None:
+        found = vars(sys.modules[optax.WrappedSchedule.__module__])["WrappedScheduleState"]
+    assert isinstance(found, type)
+    return found
 
 
 def learning_rate(opt_state: optax.OptState) -> jax.typing.ArrayLike | None:

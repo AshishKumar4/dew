@@ -1149,6 +1149,20 @@ def _check_bt11_migration_and_context_contracts(
     with Checkpoints(str(legacy_dir)) as writer:
         writer.save(2, legacy_state, saved=saved_pos, share=DataPartition())
         writer.wait()
+    # Direct abstract restore without concrete schedule rates/horizons must refuse instead of zeroing.
+    abstract_tpl = jax.tree.map(
+        lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=a.sharding)
+        if isinstance(a, jax.Array) else a,
+        base_state,
+    )
+    with pytest.raises(ValueError, match="abstract template"):
+        Checkpoints(str(legacy_dir)).restore(abstract_tpl, 2)
+    # Direct concrete restore preserves real rates/horizons and saved step count.
+    concrete_restored, _ = Checkpoints(str(legacy_dir)).restore(base_state, 2)
+    for orig_leaf, got_leaf in zip(
+        jax.tree.leaves(base_state.opt_state), jax.tree.leaves(concrete_restored.opt_state), strict=True,
+    ):
+        np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(orig_leaf))
     resumed_done = make_b1_trainer(checkpoints=Checkpoints(str(legacy_dir))).fit(batch, steps=4, log_every=4)
     for fresh_leaf, resumed_leaf in zip(
         jax.tree.leaves(fresh_done.variables), jax.tree.leaves(resumed_done.variables), strict=True,
@@ -1159,11 +1173,14 @@ def _check_bt11_migration_and_context_contracts(
                          b.reshape(-1, b.shape[-1] if b.ndim else 1),
                          "wrapped b1 checkpoint migration", scaled=1e-6)
 
-    # 2. `executable_only()` never leaks into `trace_context()` or invalidates `price_context()`.
+    # 2. `executable_only()` never leaks into `trace_context()` or invalidates `price_context()`, and
+    # resolving `wrapped_schedule_state_type()` inside `executable_only()` creates no JAX array/trace.
     tc_before = kernel_options.trace_context()
     pc_before = kernel_options.price_context()
     assert pc_before is not None
+    wrapped_schedule_state_type.cache_clear()
     with executable_only():
+        assert wrapped_schedule_state_type().__name__ == "WrappedScheduleState"
         assert kernel_options.trace_context() == tc_before
         assert kernel_options.price_context() == pc_before
     assert kernel_options.trace_context() == tc_before

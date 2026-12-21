@@ -209,19 +209,30 @@ def migrated(tree, held: Migration, placed=None):
             updates = leaf.count
             placed_sh = updates.sharding if isinstance(updates, jax.Array) else None
 
-            def fill(target_leaf) -> jax.Array:
+            def require_concrete(target_leaf, field_name: str) -> jax.Array:
+                if isinstance(target_leaf, jax.Array):
+                    return (target_leaf if placed_sh is None or target_leaf.sharding == placed_sh
+                            else jax.device_put(target_leaf, placed_sh))
+                raise ValueError(
+                    f"cannot migrate legacy WrappedScheduleState at {path!r} onto an abstract template "
+                    f"(missing concrete {field_name}): restore with an initialized or configured "
+                    "TrainState template (e.g. Trainer.initial_state() or Trainer.fit)")
+
+            def zero_progress(target_leaf) -> jax.Array:
                 if isinstance(target_leaf, jax.Array):
                     return target_leaf
                 if isinstance(updates, jax.Array):
                     return placed_like(0, target_leaf, placed_sh)
                 return jnp.zeros(target_leaf.shape, target_leaf.dtype)
 
-            rates = {name: fill(entry) for name, entry in target.rates.items()}
+            rates = {name: require_concrete(entry, f"rates[{name!r}]")
+                     for name, entry in target.rates.items()}
             if isinstance(target, RateState):
-                horizons = {name: fill(entry) for name, entry in target.horizons.items()}
+                horizons = {name: require_concrete(entry, f"horizons[{name!r}]")
+                            for name, entry in target.horizons.items()}
                 return RateState(updates, rates, horizons)
-            marks = {name: fill(entry) for name, entry in target.marks.items()}
-            return ProgressState(updates, rates, marks, fill(target.held))
+            marks = {name: zero_progress(entry) for name, entry in target.marks.items()}
+            return ProgressState(updates, rates, marks, zero_progress(target.held))
 
         named = jax.tree_util.tree_map_with_path(unwrap_legacy, named, is_leaf=is_wrapped)
     if not held.rows:

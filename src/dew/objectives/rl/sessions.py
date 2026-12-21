@@ -48,12 +48,13 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
+from dew import _cache
 from dew._records import JSON, finite, json_value, record as section, text
 from dew.batch import Variables
 from dew.data.forked_rows import ForkedRows, token_keys, windows_needed
 from dew.inference.rollouts import Draw, Routing, routing_rows
 from dew.layout import Coordinates, Forks, coordinates
-from dew.nn.inputs import aligned_local_rows, local_rows
+from dew.nn.inputs import aligned_local_chunks, local_rows
 from dew.objectives.base import joined_moments
 from dew.rl import group_advantage, rloo_advantage
 
@@ -1161,20 +1162,27 @@ def centered_heads(packed: Mapping[str, object], *, require_columns: bool = True
         return
     needed = (HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY, RESPONSE_MASK_KEY, VALID_ROWS,
               SESSION_INDEX_KEY, CALL_INDEX_KEY)
-    anchor_key = next((k for k in needed
-                       if isinstance(v := packed.get(k), jax.Array) and not v.is_fully_addressable), None)
-    if anchor_key is not None:
-        anchor_val = packed[anchor_key]
-        assert isinstance(anchor_val, jax.Array)
-        other = {k: packed[k] for k in needed if k in packed and k != anchor_key}
-        anchor_host, aligned = aligned_local_rows(anchor_val, other)
-        packed = {anchor_key: anchor_host, **aligned}
-    rows, columns = np.nonzero(_centered_head_invalid(np, packed, vocab_size))
-    if rows.size:
-        named = SESSION_INDEX_KEY in packed and CALL_INDEX_KEY in packed
-        owners = sorted({(int(np.asarray(packed[SESSION_INDEX_KEY])[row, column]),
-                          int(np.asarray(packed[CALL_INDEX_KEY])[row, column])) if named else (row, column)
-                         for row, column in zip(rows.tolist(), columns.tolist(), strict=True)})
+    present = {k: packed[k] for k in needed if k in packed}
+    if (not _cache.in_executable_only() and present
+            and all(isinstance(v, jax.Array) for v in present.values())):
+        if bool(jax.device_get(centered_heads_valid(present, vocab_size=vocab_size))):
+            return
+    named = SESSION_INDEX_KEY in present and CALL_INDEX_KEY in present
+    owners_set: set[tuple[int, int]] = set()
+    for box_slices, chunk in aligned_local_chunks(present):
+        rows, columns = np.nonzero(_centered_head_invalid(np, chunk, vocab_size))
+        if not rows.size:
+            continue
+        r0 = int(box_slices[0].start or 0) if len(box_slices) >= 1 else 0
+        c0 = int(box_slices[1].start or 0) if len(box_slices) >= 2 else 0
+        for row, column in zip(rows.tolist(), columns.tolist(), strict=True):
+            if named:
+                owners_set.add((int(chunk[SESSION_INDEX_KEY][row, column]),
+                                int(chunk[CALL_INDEX_KEY][row, column])))
+            else:
+                owners_set.add((r0 + row, c0 + column))
+    if owners_set:
+        owners = sorted(owners_set)
         bound = "" if vocab_size is None else f" within scored vocabulary {vocab_size}"
         raise ValueError(f"score centering reads each trained sampled id's sampler head{bound}, which the "
                          f"{'(session, call)s' if named else '(row, column)s'} {owners} recorded none of, or "

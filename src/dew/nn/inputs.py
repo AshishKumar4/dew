@@ -17,6 +17,7 @@ import numpy as np
 from flax import struct
 from jax.core import Tracer
 
+from dew import _cache
 from dew._coordination import agreed
 from dew.batch import (
     COORDINATES_FIELD,
@@ -1151,38 +1152,21 @@ def _is_partial_array(value) -> bool:
     return isinstance(value, jax.Array) and not value.is_fully_addressable
 
 
-def _assembled_local_shards(leaf: _ShardedArray
-                            ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Assemble `leaf`'s process-local shards in global order alongside exact global row and column index
-    arrays (recording axis-1 indices even when a process owns a single partial sequence shard)."""
-    pieces: dict[tuple[int, ...], tuple[tuple[slice, ...], np.ndarray]] = {}
+def _dedup_shards(leaf: _ShardedArray) -> dict[tuple[int, ...], tuple[tuple[slice, ...], jax.Shard]]:
+    """Deduplicate process-local shards by global slice origin before transferring any shard to host."""
+    pieces: dict[tuple[int, ...], tuple[tuple[slice, ...], jax.Shard]] = {}
     for shard in leaf.addressable_shards:
         key = tuple(part.start or 0 for part in shard.index)
-        if key not in pieces:
-            pieces[key] = (shard.index, np.asarray(jax.device_get(shard.data)))
-    row_starts = sorted({key[0] for key in pieces})
-    blocks: list[np.ndarray] = []
-    row_slices: list[slice] = []
-    col_slices: list[slice] | None = None
-    for start in row_starts:
-        columns = sorted(key for key in pieces if key[0] == start)
-        row_slices.append(pieces[columns[0]][0][0])
-        if col_slices is None and leaf.ndim >= 2:
-            col_slices = [pieces[key][0][1] for key in columns]
-        blocks.append(np.concatenate([pieces[key][1] for key in columns], axis=1)
-                      if len(columns) > 1 else pieces[columns[0]][1])
-    row_idx = np.concatenate([np.arange(*s.indices(leaf.shape[0])) for s in row_slices])
-    col_idx = (None if col_slices is None
-               else np.concatenate([np.arange(*s.indices(leaf.shape[1])) for s in col_slices]))
-    return np.concatenate(blocks, axis=0), row_idx, col_idx
+        pieces.setdefault(key, (shard.index, shard))
+    return pieces
 
 
 def local_rows(leaf: jax.typing.ArrayLike, *, host: bool = True) -> jax.Array | np.ndarray:
     """This process's rows in global order, optionally kept on device.
 
     With ``host=False``, fully addressable JAX arrays retain their placement.
-    Partial global arrays still gather local shards on the host, reassembling
-    a sequence-split second dimension.
+    Partial global arrays still gather deduplicated local shards on the host,
+    reassembling a sequence-split second dimension without allocating index arrays.
     """
     if isinstance(leaf, jax.Array) and leaf.is_fully_addressable and not host:
         return leaf
@@ -1190,55 +1174,142 @@ def local_rows(leaf: jax.typing.ArrayLike, *, host: bool = True) -> jax.Array | 
         return np.asarray(jax.device_get(leaf))
     if leaf.ndim == 0:
         return np.asarray(jax.device_get(leaf.addressable_shards[0].data))
-    return _assembled_local_shards(leaf)[0]
+    pieces = _dedup_shards(leaf)
+    row_starts = sorted({key[0] for key in pieces})
+    blocks = []
+    for start in row_starts:
+        columns = sorted(key for key in pieces if key[0] == start)
+        row_parts = [np.asarray(jax.device_get(pieces[key][1].data)) for key in columns]
+        blocks.append(np.concatenate(row_parts, axis=1) if len(row_parts) > 1 else row_parts[0])
+    return np.concatenate(blocks, axis=0)
 
 
-def _align_axis(values: np.ndarray, axis: int, held_idx: np.ndarray, want_idx: np.ndarray) -> np.ndarray:
-    """Slice `values` along `axis` from global coordinates `held_idx` to the requested `want_idx`."""
-    if np.array_equal(held_idx, want_idx):
-        return values
-    pos = np.searchsorted(held_idx, want_idx)
-    if np.any(pos >= held_idx.size) or not np.array_equal(held_idx[pos], want_idx):
-        raise ValueError("partially sharded companion does not cover the anchor shard's global slice")
-    return np.take(values, pos, axis=axis)
+def _slice_bounds(slices: tuple[slice, ...], shape: tuple[int, ...], axes: int
+                  ) -> tuple[tuple[int, int], ...]:
+    return tuple((slices[ax].indices(shape[ax])[0], slices[ax].indices(shape[ax])[1]) for ax in range(axes))
 
 
-def aligned_local_rows(
-    reference: jax.typing.ArrayLike | _ShardedArray,
-    companions: Mapping[str, object],
-) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    """Host rows of `reference` aligned with every array in `companions` on the same global row/column
-    slices: handles replicated, host-resident, and partially sharded companions (including single local
-    sequence shards with nonzero origins; rows 19088, 19089)."""
-    if not _is_partial_array(reference):
-        ref_host = np.asarray(jax.device_get(reference))
-        return ref_host, {k: np.asarray(jax.device_get(v)) if isinstance(v, jax.Array) else np.asarray(v)
-                          for k, v in companions.items()}
-    assert isinstance(reference, _ShardedArray)
-    if reference.ndim == 0:
-        ref_host = np.asarray(jax.device_get(reference.addressable_shards[0].data))
-        return ref_host, {k: local_rows(v) if isinstance(v, jax.Array) else np.asarray(v)
-                          for k, v in companions.items()}
-    ref_host, row_idx, col_idx = _assembled_local_shards(reference)
-    ref_shape = reference.shape
-    aligned: dict[str, np.ndarray] = {}
-    for k, v in companions.items():
+def _common_sharding(anchor: jax.Array, companion: jax.Array) -> jax.sharding.NamedSharding | None:
+    """Sharding placing `companion` on `anchor`'s ownership along matching leading axes."""
+    if not (isinstance(anchor.sharding, jax.sharding.NamedSharding)
+            and isinstance(companion.sharding, jax.sharding.NamedSharding)):
+        return None
+    spec = anchor.sharding.spec
+    matched = [spec[0] if len(spec) > 0 and companion.ndim >= 1 and companion.shape[0] == anchor.shape[0]
+               else None]
+    if companion.ndim >= 2:
+        matched.append(
+            spec[1] if len(spec) > 1 and anchor.ndim >= 2 and companion.shape[1] == anchor.shape[1]
+            else None)
+    matched.extend([None] * (companion.ndim - len(matched)))
+    return jax.sharding.NamedSharding(anchor.sharding.mesh, jax.sharding.PartitionSpec(*matched))
+
+
+def _matched_axes(ref_shape: tuple[int, ...], leaf_shape: tuple[int, ...]) -> int:
+    if len(leaf_shape) >= 2 and len(ref_shape) >= 2 and leaf_shape[1] == ref_shape[1]:
+        return 2
+    if len(leaf_shape) >= 1 and len(ref_shape) >= 1 and leaf_shape[0] == ref_shape[0]:
+        return 1
+    return 0
+
+
+def _boxes_cover(target: tuple[tuple[int, int], ...],
+                 shard_bounds: Sequence[tuple[tuple[int, int], ...]]) -> bool:
+    """Whether `shard_bounds` completely cover `target` (exact per-box coverage without flattening)."""
+    shape = tuple(stop - start for start, stop in target)
+    if any(dim <= 0 for dim in shape):
+        return True
+    covered = np.zeros(shape, dtype=np.bool_)
+    for box in shard_bounds:
+        overlaps = [(max(t0, b0), min(t1, b1)) for (t0, t1), (b0, b1) in zip(target, box, strict=True)]
+        if any(lo >= hi for lo, hi in overlaps):
+            continue
+        dst = tuple(slice(lo - t0, hi - t0) for (lo, hi), (t0, _) in zip(overlaps, target, strict=True))
+        covered[dst] = True
+    return bool(covered.all())
+
+
+def _extract_box(target: tuple[tuple[int, int], ...], leaf_shape: tuple[int, ...],
+                 shard_entries: Sequence[tuple[tuple[tuple[int, int], ...], np.ndarray]]) -> np.ndarray:
+    """Assemble exact global box `target` from covered deduplicated host shards."""
+    shape = tuple(stop - start for start, stop in target)
+    dtype = shard_entries[0][1].dtype
+    out = np.empty((*shape, *leaf_shape[len(target):]), dtype=dtype)
+    for box, arr in shard_entries:
+        overlaps = [(max(t0, b0), min(t1, b1)) for (t0, t1), (b0, b1) in zip(target, box, strict=True)]
+        if any(lo >= hi for lo, hi in overlaps):
+            continue
+        dst = tuple(slice(lo - t0, hi - t0) for (lo, hi), (t0, _) in zip(overlaps, target, strict=True))
+        src = tuple(slice(lo - b0, hi - b0) for (lo, hi), (b0, _) in zip(overlaps, box, strict=True))
+        out[dst] = arr[src]
+    return out
+
+
+def aligned_local_chunks(
+    arrays: Mapping[str, object],
+) -> list[tuple[tuple[slice, ...], dict[str, np.ndarray]]]:
+    """Per-shard aligned `(global_slices, {name: host_chunk})` views across `arrays`: preserves exact
+    per-shard `(row, col)` coordinates for non-rectangular/diagonal 2D shardings and places complementary
+    partial shardings onto a common ownership plan before host reads so no entry is mismatched or skipped
+    (rows 19088, 19089, 19191)."""
+    partials = [(k, v) for k, v in arrays.items() if _is_partial_array(v)]
+    if not partials:
+        hosted = {k: np.asarray(jax.device_get(v)) if isinstance(v, jax.Array) else np.asarray(v)
+                  for k, v in arrays.items()}
+        first = next(iter(hosted.values()))
+        return [(tuple(slice(0, dim) for dim in first.shape), hosted)]
+    anchor_key, anchor = max(partials, key=lambda pair: pair[1].ndim)
+    assert isinstance(anchor, _ShardedArray)
+    ref_shape = anchor.shape
+    if anchor.ndim == 0:
+        return [((), {k: local_rows(v) if isinstance(v, jax.Array) else np.asarray(v)
+                      for k, v in arrays.items()})]
+    anchor_dedup = sorted(_dedup_shards(anchor).items())
+    anchor_axes = min(2, anchor.ndim)
+    anchor_bounds = [_slice_bounds(sl, ref_shape, anchor_axes) for _, (sl, _) in anchor_dedup]
+    partial_shards: dict[str, tuple[int, tuple[int, ...],
+                                    list[tuple[tuple[tuple[int, int], ...], np.ndarray]]]] = {}
+    host_full: dict[str, np.ndarray] = {}
+    for k, v in arrays.items():
+        if k == anchor_key:
+            continue
         if _is_partial_array(v):
             assert isinstance(v, _ShardedArray)
-            host_leaf, v_rows, v_cols = _assembled_local_shards(v)
-            if v.ndim >= 1 and v.shape[0] == ref_shape[0]:
-                host_leaf = _align_axis(host_leaf, 0, v_rows, row_idx)
-            if col_idx is not None and v.ndim >= 2 and v.shape[1] == ref_shape[1] and v_cols is not None:
-                host_leaf = _align_axis(host_leaf, 1, v_cols, col_idx)
-            aligned[k] = host_leaf
+            axes = _matched_axes(ref_shape, v.shape)
+            v_dedup = sorted(_dedup_shards(v).items())
+            v_bounds = [_slice_bounds(sl, v.shape, axes) for _, (sl, _) in v_dedup]
+            if axes and not all(_boxes_cover(ab[:axes], v_bounds) for ab in anchor_bounds):
+                common = (_common_sharding(anchor, v) if isinstance(anchor, jax.Array)
+                          and isinstance(v, jax.Array) and not _cache.in_executable_only() else None)
+                if common is None:
+                    raise ValueError(
+                        "partially sharded companion does not cover the anchor shard's global slice")
+                v = jax.device_put(v, common)
+                v_dedup = sorted(_dedup_shards(v).items())
+                v_bounds = [_slice_bounds(sl, v.shape, axes) for _, (sl, _) in v_dedup]
+            partial_shards[k] = (
+                axes, v.shape,
+                [(b, np.asarray(jax.device_get(sh.data)))
+                 for b, (_, (_, sh)) in zip(v_bounds, v_dedup, strict=True)],
+            )
         else:
-            host_leaf = np.asarray(jax.device_get(v)) if isinstance(v, jax.Array) else np.asarray(v)
-            if host_leaf.ndim >= 1 and host_leaf.shape[0] == ref_shape[0]:
-                host_leaf = host_leaf[row_idx]
-            if col_idx is not None and host_leaf.ndim >= 2 and host_leaf.shape[1] == ref_shape[1]:
-                host_leaf = host_leaf[:, col_idx]
-            aligned[k] = host_leaf
-    return ref_host, aligned
+            host_full[k] = np.asarray(jax.device_get(v)) if isinstance(v, jax.Array) else np.asarray(v)
+    chunks: list[tuple[tuple[slice, ...], dict[str, np.ndarray]]] = []
+    for (_, (anchor_sl, anchor_sh)), ab in zip(anchor_dedup, anchor_bounds, strict=True):
+        chunk: dict[str, np.ndarray] = {anchor_key: np.asarray(jax.device_get(anchor_sh.data))}
+        for k in arrays:
+            if k == anchor_key:
+                continue
+            if k in partial_shards:
+                axes, v_shape, entries = partial_shards[k]
+                chunk[k] = _extract_box(ab[:axes], v_shape, entries) if axes else entries[0][1]
+            else:
+                arr = host_full[k]
+                axes = _matched_axes(ref_shape, arr.shape)
+                sl = tuple(slice(lo, hi) for lo, hi in ab[:axes])
+                chunk[k] = arr[sl] if axes else arr
+        chunks.append((anchor_sl, chunk))
+    return chunks
 
 
 def host_rows(leaf: jax.typing.ArrayLike, rows: int | None) -> np.ndarray:
