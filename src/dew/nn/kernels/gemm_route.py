@@ -50,7 +50,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     stated_forms,
 )
 from dew.nn.kernels.templates.gemm.locality import RowProgram
-from dew.nn.kernels.templates.product import bf16_part_count, declared, terms
+from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.norms import RmsRead
 from dew.nn.precision import exact_products, stated_algorithm
 from dew.nn.precision_values import asks_default_precision, dtype_lossless_in, half
@@ -512,12 +512,16 @@ def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict, 
     dtypes = hooks[-1]
     before = options.get("before", (None, (), ()))
     whole = launched_whole(lhs, rhs, group_sizes, before[1], hooks[1], options['first'], options['gather'])
+    counts = product_parts(lhs, rhs, options["precision"])
     own = functools.partial(_gemm_call, lhs, rhs, group_sizes, *before, *hooks, several=len(dtypes) > 1,
-                            **called)
+                            formation=counts, **called)
     parts = None if before[0] is not None or len(dtypes) > 1 else functools.partial(
-        in_bf16, lhs, rhs, group_sizes, *before, *hooks, several=False, **called)
-    formed, plan = parts_route(own, product_parts(lhs, rhs, options['precision']), whole, parts)
-    call, product = own(formed=formed) if plan is None or parts is None else parts(plan=plan)
+        in_bf16, lhs, rhs, group_sizes, *before, *hooks, several=False, stages=stages, **called)
+    formed, plan = parts_route(own, counts, whole, parts, stages=stages)
+    if plan is None or parts is None:
+        call, product = own(formed=formed)
+    else:
+        call, product, _ = tuple(parts(plan=plan))[-1]
     return grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages)
 
 
