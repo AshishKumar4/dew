@@ -520,10 +520,9 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
                 if target_dtype != stored_dtype:
                     pieces = [piece.astype(target_dtype) for piece in pieces]
                 by_key = dict(zip(keys, pieces, strict=True))
-                mem_kind = getattr(placed, "memory_kind", None)
                 shards = [
                     jax.device_put(by_key[_unique(shard_slices)],
-                                   make_single_device_sharding(dev, memory_kind=mem_kind))
+                                   make_single_device_sharding(dev, memory_kind=placed.memory_kind))
                     for dev, shard_slices in dev_map.items() if shard_slices is not None
                 ]
                 restored_array = jax.make_array_from_single_device_arrays(

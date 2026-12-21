@@ -224,7 +224,7 @@ def _check_codec_review_contracts(tmp_path, model, mesh1, lm_batch, prof_state, 
     from dew.checkpoints import Checkpoints, Keep, PlaneCodec, _planes, submesh
     from dew.checkpoints._handlers import _handler
     from dew.objectives.lm import LMObjective
-    from dew.optim import AdamW, OptimConfig
+    from dew.optim import AdamW, OptimConfig, PowerProfilesState
     from dew.training import Trainer
 
     # 1. FP32 chained profiles restored into a BF16 template decode in FP32 before casting to BF16.
@@ -234,8 +234,12 @@ def _check_codec_review_contracts(tmp_path, model, mesh1, lm_batch, prof_state, 
         prof_state,
     )
     bf16_restored, _ = p_open.restore(bf16_tpl, 3)
+    assert isinstance(bf16_restored.opt_state, PowerProfilesState)
+    assert isinstance(prof_state.opt_state, PowerProfilesState)
     for got_avg, ref_avg in zip(bf16_restored.opt_state.averages, prof_state.opt_state.averages, strict=True):
-        same(got_avg, jax.tree.map(lambda a: a.astype(jnp.bfloat16) if a.dtype == jnp.float32 else a, ref_avg))
+        expected_avg = jax.tree.map(
+            lambda a: a.astype(jnp.bfloat16) if a.dtype == jnp.float32 else a, ref_avg)
+        same(got_avg, expected_avg)
 
     # 2. Local tier (`save_local`) records `profiles.at` so local reopen decodes chained profiles cleanly.
     loc_dur, loc_dir = tmp_path / "loc_prof_dur", tmp_path / "loc_prof_local"
@@ -245,6 +249,7 @@ def _check_codec_review_contracts(tmp_path, model, mesh1, lm_batch, prof_state, 
         OptimConfig(optimizer=AdamW(), lr=1e-3, ema_profiles=(0.05, 0.1, 0.2)),
         key=jax.random.key(2), mesh=mesh1, checkpoints=loc_ckpt,
     ).fit(lm_batch, steps=2, checkpoint_every=10, checkpoint_final=False, log_every=1)
+    assert isinstance(loc_state.opt_state, PowerProfilesState)
     loc_reopened = Checkpoints(str(loc_dur), local_directory=str(loc_dir), local_every=1)
     same(loc_reopened.restore(loc_state, 2)[0].opt_state, loc_state.opt_state)
     same(loc_reopened.restore(None, 2)[0]["opt_state"]["averages"], loc_state.opt_state.averages)

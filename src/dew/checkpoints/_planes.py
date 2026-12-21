@@ -165,7 +165,7 @@ def _manifest_kvstore(param: ocp.type_handlers.ParamInfo, filename: str) -> dict
         param.replace(name=filename), use_ocdbt=False)["kvstore"]
 
 
-def _validate_planes_manifest(parsed: Mapping[str, object]) -> dict[str, object]:
+def _validate_planes_manifest(parsed: Mapping[str, object]) -> Mapping[str, object]:
     """Validate `_planes` manifest version and per-entry schema so corruption never falls back silently."""
     out: dict[str, object] = {}
     for key, desc in parsed.items():
@@ -182,7 +182,8 @@ async def read_json_manifest(param: ocp.type_handlers.ParamInfo, filename: str, 
                              validate_planes: bool = False) -> Mapping[str, object]:
     """Read a step-level JSON object (`_planes` or `_sharding`), returning `{}` only when the file is absent
     and propagating I/O, JSON, or schema errors when present."""
-    parent = getattr(param, "parent_dir", None) or (None if param.path is None else param.path.parent)
+    parent = param.parent_dir if param.parent_dir is not None else (
+        None if param.path is None else param.path.parent)
     if parent is not None and not (epath.Path(parent) / filename).exists():
         return {}
     try:
@@ -299,7 +300,7 @@ async def write_plane_arrays(
             return
         # Charge both raw hosted shard and split-plane buffers (`2x`) to the active byte limiter.
         charge = max(1, 2 * entry.local_bytes)
-        limiter = getattr(param, "byte_limiter", None)
+        limiter = param.byte_limiter
         grant = 0
         if limiter is not None:
             await limiter.wait_for_bytes(charge)
@@ -308,10 +309,13 @@ async def write_plane_arrays(
         try:
             array = await asyncio.to_thread(entry.host_fn)
             pnames = plane_names_for(entry.dtype)
-            split_slices = await asyncio.to_thread(_split_slices, array.slices) if array.slices else []
+            plane_slices = await asyncio.to_thread(_split_slices, array.slices) if array.slices else []
             del array
 
-            async def write_plane(pname: str) -> None:
+            async def write_plane(
+                pname: str,
+                chunks: list[tuple[tuple[slice, ...], dict[str, np.ndarray]]],
+            ) -> None:
                 pdt = plane_dtype_for(pname)
                 spec = ocp.type_handlers.get_json_tspec_write(
                     param.replace(name=f"{param.name}/{pname}"), use_ocdbt=ocdbt,
@@ -324,12 +328,12 @@ async def write_plane_arrays(
                 else:
                     spec["assume_metadata"] = True
                     store = await ts.open(spec, open=True, context=param.ts_context, transaction=transaction)
-                if split_slices:
+                if chunks:
                     await asyncio.gather(*(
-                        store[index].write(planes[pname]) for index, planes in split_slices))
+                        store[index].write(planes[pname]) for index, planes in chunks))
 
-            await asyncio.gather(*(write_plane(pname) for pname in pnames))
-            del split_slices
+            await asyncio.gather(*(write_plane(pname, plane_slices) for pname in pnames))
+            plane_slices.clear()
         finally:
             if limiter is not None:
                 await limiter.release_bytes(charge)
