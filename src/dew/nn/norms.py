@@ -476,8 +476,9 @@ class RmsRead:
     dtype: str | None
     scale_offset: bool
     scale_after_cast: bool
+    implementation: str
+    rows: jax.ShapeDtypeStruct
     scale: jax.ShapeDtypeStruct | None
-    placement: jax.sharding.PartitionSpec | None
 
     def apply(self, x, weight, *, inverse):
         return _rms_body(x, weight, self.epsilon, self.dtype or x.dtype, self.scale_offset,
@@ -535,16 +536,14 @@ class RMSNorm(nn.Module):
         from .kernels import norm_swiglu
 
         if not (self.fp32_statistics and self.groups == 1 and self.activation is None
-                and self.implementation == 'auto' and type(self).__call__ is RMSNorm.__call__
+                and type(self).__call__ is RMSNorm.__call__
                 and type(self).seam is RMSNorm.seam):
             return None
         weight = self.weight(rows.shape[-1])
-        scale = None if weight is None else jax.ShapeDtypeStruct(
-            weight.shape, weight.dtype, sharding=jax.typeof(weight).sharding)
+        local, scale = norm_swiglu.projected_operands(rows, weight, residual_axes(rows))
         dtype = self._norm_result_dtype(weight)
         return RmsRead(self._epsilon(jnp.float32), None if dtype is None else jnp.dtype(dtype).name,
-                       self.scale_offset, self.scale_after_cast, scale,
-                       norm_swiglu.shard_spec(residual_axes(rows), rows))
+                       self.scale_offset, self.scale_after_cast, self.implementation, local, scale)
 
     def _norm_result_dtype(self, scale):
         if self.dtype is not None:

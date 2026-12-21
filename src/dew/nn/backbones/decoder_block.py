@@ -249,7 +249,7 @@ def _output_statistics(producer: nn.Module, norm: nn.Module, rows) -> dict:
     from ..dense import intercepting, observed
     from ..kernels import generation
 
-    if (not producer.is_initializing() and generation.kernel_named(generation.Choice.RMS_NORM) is None
+    if (not producer.is_initializing()
             and 'tcgen05' in generation.gpu_target().architecture.issuers
             and not any(intercepting(module) or observed(module) for module in (producer, norm))
             and isinstance(producer, WritesSquares) and isinstance(norm, ReadsSquares)

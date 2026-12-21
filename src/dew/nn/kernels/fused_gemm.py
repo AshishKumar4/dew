@@ -436,7 +436,7 @@ def _sum_finish(rows: int, width: int, block: int, dtype):
     return jax.make_jaxpr(lambda x: x.sum(axis=0).astype(dtype))(partials).jaxpr
 
 
-def _rms_passes(source, target, norm):
+def _rms_passes(dtype, target, norm):
     """Compare the row kernel with the bound consumer of the projection's total.
     The inverse feeds the weighted row directly, with no global inverse array."""
     from dew.nn.kernels.norm_swiglu import projected_rms
@@ -451,10 +451,7 @@ def _rms_passes(source, target, norm):
         mean, inverse = rms_statistics(read, norm.epsilon)
         return norm.apply(x, weight, inverse=inverse), (mean + norm.epsilon).reshape(-1)
 
-    scale = norm.scale
-    if scale is not None and norm.placement is not None:
-        # Each row shard reads the entire weight inside its map.
-        scale = jax.ShapeDtypeStruct(scale.shape, scale.dtype)
+    source, scale = norm.rows.update(dtype=dtype), norm.scale
     extra = (source,) if rows.rereads_row(target, source, weighted=scale is not None) else ()
     total = jax.ShapeDtypeStruct((source.shape[0], 1), jnp.float32)
     return (jax.make_jaxpr(ordinary)(source, scale, *extra).jaxpr,
@@ -500,7 +497,7 @@ def consumer_region(hooked, h_tile, plain, p_tile, consumer: gemm_route.Consumer
         return region
     finish = _sum_finish(rows, width, hook.out_forms[-1].divisor, jnp.float32)
     if isinstance(consumer, gemm_route.RmsRead):
-        baseline, apply = _rms_passes(acc.update(dtype=summed), target, consumer)
+        baseline, apply = _rms_passes(summed, target, consumer)
         return dataclasses.replace(region, finish=finish, after_finish=(apply,), native_rows=baseline)
     reverse, generic, weights_dtype, retained, matrix_live, in_kernel = consumer()
     grouped = not options['dense']

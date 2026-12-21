@@ -128,7 +128,7 @@ def _mosaic_route(case: grouped_matmul.GroupedCase,
     (`tuning.KernelOp.pin_refuses`: a chain narrowing a 64-column pin to 16), as `side_by_side` reads its
     candidate's. Each is the products' decision to run apart, as before."""
     try:
-        route = selection.decided(grouped_matmul.GROUPED, case)
+        route = grouped_matmul._chosen(case, selected=None)
     except selection.KernelRefused:
         # A named kernel refusing the products in one launch: they run apart, each through its own call,
         # where that refusal is reported if it refuses one.
@@ -486,7 +486,8 @@ def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tupl
     with _cache.trial():
         for hooks in ((*plain, outs[0]), (hook, sides, side_axes, outs[1])):
             try:
-                found.append(_case(lhs, rhs, group_sizes, hooks, summed_as, options))
+                case = _case(lhs, rhs, group_sizes, hooks, summed_as, options)
+                found.append((grouped_matmul._chosen(case, selected=None).kernel, case))
             except selection.KernelRefused:
                 if not found:
                     raise
@@ -494,11 +495,8 @@ def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tupl
     return tuple(kernel for kernel, _ in found), tuple(case for _, case in found)
 
 
-def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict) -> tuple:
-    """The kernel `grouped_matmul.GROUPED` chooses for `lhs @ rhs` with `hooks` (its epilogue, its sides,
-    their axes and its outputs' dtypes), read without reporting it (`selection.selected`), and its case, as
-    `_gemm` runs it: one call, or its bf16 parts' launches where a call of one output takes them
-    (`parts_route`); `KernelRefused` raised where the chosen kernel refuses it."""
+def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict) -> grouped_matmul.GroupedCase:
+    """Bind the stated epilogue as `_gemm` runs it, including a product formed in bf16 parts."""
     group_sizes = DENSE_SIZES if group_sizes is None else group_sizes
     called = {'transpose_rhs': options['transpose_rhs'], 'precision': options['precision'],
               'interpret': xla_products.interpreted(options['interpret_on_cpu']),
@@ -513,8 +511,7 @@ def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict) 
         in_bf16, lhs, rhs, group_sizes, *before, *hooks, several=False, **called)
     formed, apart = parts_route(own, product_parts(lhs, rhs, options['precision']), whole, parts)
     call, product = own(formed=formed) if apart is None or parts is None else parts()
-    case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
-    return selection.selected(grouped_matmul.GROUPED, case).name, case
+    return grouped_matmul.grouped_case(*call, product=product, whole=whole)
 
 
 def _weight_block(d, matrix, group_sizes, width: int, stored, summed, options: dict) -> int | None:
@@ -527,7 +524,8 @@ def _weight_block(d, matrix, group_sizes, width: int, stored, summed, options: d
     from dew.nn.kernels.templates.gemm import pricing, tiling
 
     with _cache.trial():
-        kernel, case = _case(d, matrix, group_sizes, (None, (), (), (stored,)), (summed,), options)
+        case = _case(d, matrix, group_sizes, (None, (), (), (stored,)), (summed,), options)
+        kernel = grouped_matmul._chosen(case, selected=None).kernel
     if kernel != grouped_matmul.MOSAIC.name:
         return None
     template, ba = case.call.bound[kernel]
@@ -653,6 +651,11 @@ def stores_consumer(rows, matrix, epilogue, after, outputs, consumer, *, precisi
     """Compare a dense projection and the same projection storing a consumer.
     An already formed operand is the launch's input. Otherwise both arms
     load the prologue's side tiles. The epilogue sides are common to both."""
+    from dew.nn.kernels import fused_gemm
+
+    stage = selection.decided(fused_gemm.EPILOGUE, fused_gemm.Tiling((after,)))
+    if stage.kernel != 'fused':
+        return False
     before = (prologue.fn, *hook_sides.split(prologue.sides, "prologue", None))
     if applied is not None:
         rows, before = applied, (None, (), ())
@@ -660,6 +663,13 @@ def stores_consumer(rows, matrix, epilogue, after, outputs, consumer, *, precisi
     options = {"transpose_rhs": False, "precision": precision, "interpret_on_cpu": interpret_on_cpu,
                "dense": True, "first": None, "gather": None, "before": before}
     bank = jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype)
+    if stage.forced is not None:
+        # A named epilogue needs only the hooked launch. The unhooked
+        # projection may be a measured XLA cell with no comparable tile.
+        with _cache.trial():
+            case = _case(rows, bank, None, (after, sides, axes, outputs), (rows.dtype,), options)
+            route = _mosaic_route(case)
+            return bool(route and grouped_matmul.takes_launch(case, selected=route))
     plain = (epilogue.fn, sides, axes)
     found = _launched(rows, bank, None, after, sides, ((rows.dtype,), outputs), (rows.dtype,), options,
                       side_axes=axes, plain=plain)
