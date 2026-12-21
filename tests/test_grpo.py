@@ -621,6 +621,12 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         field_mm.bounded(mi)
 
     # Sparse `Observe(1000, ...)` with `DeviceStep` does not drain `read_taken` on non-due steps.
+    _check_sparse_observe_device_step_drains()
+
+
+def _check_sparse_observe_device_step_drains() -> None:
+    """Verify sparse `Observe(1000, ...)` with `DeviceStep` skips blocking `read_taken` drains on non-due
+    steps compared to `Observe(1, ...)`."""
     import optax
 
     from dew.data import Memory

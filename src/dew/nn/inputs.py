@@ -1193,14 +1193,14 @@ def local_rows(leaf: jax.typing.ArrayLike, *, host: bool = True) -> jax.Array | 
     return _assembled_local_shards(leaf)[0]
 
 
-def _align_axis(arr: np.ndarray, axis: int, held_idx: np.ndarray, want_idx: np.ndarray) -> np.ndarray:
-    """Slice `arr` along `axis` from global coordinates `held_idx` to the requested `want_idx`."""
+def _align_axis(values: np.ndarray, axis: int, held_idx: np.ndarray, want_idx: np.ndarray) -> np.ndarray:
+    """Slice `values` along `axis` from global coordinates `held_idx` to the requested `want_idx`."""
     if np.array_equal(held_idx, want_idx):
-        return arr
+        return values
     pos = np.searchsorted(held_idx, want_idx)
     if np.any(pos >= held_idx.size) or not np.array_equal(held_idx[pos], want_idx):
         raise ValueError("partially sharded companion does not cover the anchor shard's global slice")
-    return np.take(arr, pos, axis=axis)
+    return np.take(values, pos, axis=axis)
 
 
 def aligned_local_rows(

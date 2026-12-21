@@ -209,18 +209,18 @@ def migrated(tree, held: Migration, placed=None):
             updates = leaf.count
             placed_sh = updates.sharding if isinstance(updates, jax.Array) else None
 
-            def fill(val):
-                if isinstance(val, jax.Array):
-                    return val
+            def fill(target_leaf) -> jax.Array:
+                if isinstance(target_leaf, jax.Array):
+                    return target_leaf
                 if isinstance(updates, jax.Array):
-                    return placed_like(0, val, placed_sh)
-                return np.zeros(val.shape, val.dtype)
+                    return placed_like(0, target_leaf, placed_sh)
+                return jnp.zeros(target_leaf.shape, target_leaf.dtype)
 
-            rates = {name: fill(val) for name, val in target.rates.items()}
+            rates = {name: fill(entry) for name, entry in target.rates.items()}
             if isinstance(target, RateState):
-                horizons = {name: fill(val) for name, val in target.horizons.items()}
+                horizons = {name: fill(entry) for name, entry in target.horizons.items()}
                 return RateState(updates, rates, horizons)
-            marks = {name: fill(val) for name, val in target.marks.items()}
+            marks = {name: fill(entry) for name, entry in target.marks.items()}
             return ProgressState(updates, rates, marks, fill(target.held))
 
         named = jax.tree_util.tree_map_with_path(unwrap_legacy, named, is_leaf=is_wrapped)

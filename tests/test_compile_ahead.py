@@ -1123,13 +1123,13 @@ def _check_bt11_migration_and_context_contracts(
     from reference_error import assert_rows_near
 
     from dew.checkpoints import Checkpoints
+    from dew.data.dataset import DataPartition
     from dew.nn.kernels import options as kernel_options
     from dew.optim_schedules import RateState, injected_edited, wrapped_schedule_state_type
     from dew.telemetry.compiles import executable_only
+    from dew.training.budget import Pause
 
     # 1. Pre-change `WrappedScheduleState(count)` checkpoint migration through public `Trainer.fit`.
-    from dew.data.dataset import DataPartition
-    from dew.training.budget import Pause
 
     base_dir = tmp_path / "b1_base_wrapped"
     legacy_dir = tmp_path / "b1_legacy_wrapped"
@@ -1144,7 +1144,8 @@ def _check_bt11_migration_and_context_contracts(
             return node._replace(hyperparams_states={**node.hyperparams_states, "b1": wrapped})
         return node
 
-    legacy_state = dataclasses.replace(base_state, opt_state=injected_edited(base_state.opt_state, to_legacy_b1))
+    legacy_state = dataclasses.replace(
+        base_state, opt_state=injected_edited(base_state.opt_state, to_legacy_b1))
     with Checkpoints(str(legacy_dir)) as writer:
         writer.save(2, legacy_state, saved=saved_pos, share=DataPartition())
         writer.wait()
