@@ -237,10 +237,10 @@ class Template[Config: Hashable](tuning.KernelOp):
             # Refused before the config it steps to is judged legal, which reads them as its derivation did.
             for each, refused in passed.items():
                 refusals.refuse_launch(self, ba, each, refusals.spilled(refused))
-        legal = config is not None and self.legal(ba, config, target)
+        legal = config is not None and self._typed(config) and self.legal(ba, config, target)
         for index, (each, refused) in enumerate(passed.items() if stepped else ()):
             report.missed(self, ba, each, refused, stepped=index + 1 < len(passed) or legal)
-        return (config,) if config is not None and legal else ()
+        return (config,) if config is not None and self._typed(config) and legal else ()
 
     def pinnable(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
         # A pin may name any legal config of the launch's type.

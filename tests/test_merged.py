@@ -533,7 +533,7 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
             bound_s = functools.partial(bind_s, sp_s, None, partial=True)
             with pytest.MonkeyPatch.context() as mp:
                 mp.setattr(merged, "priced_launch",
-                           lambda cur, tgt: None if cur.slices == 2 else 1e-4)
+                           lambda cur, tgt, **_kw: None if cur.slices == 2 else 1e-4)
                 picked = attention_decode._priced_slices(
                     q_s, k_s, sp_s, None, t1, [2, 4], scale=None, target=mosaic,
                     bound=bound_s, proxy=None, single_launch=(op1, ba1), finished=None, alone=False)
