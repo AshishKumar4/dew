@@ -422,10 +422,11 @@ def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTar
     if launched == 0:
         return _BlockCandidate(block, total, 0, 0.0)
     if calibrated:
-        # Mosaic GPU `merged_mosaic` uses zero SMEM (`merged_mosaic.py:90`); Triton SMEM is compiler-internal.
+        # Mosaic GPU `merged_mosaic` (`family is not None`) uses zero SMEM (`merged_mosaic.py:90`);
+        # Triton (`family is None`) SMEM is compiler-internal.
         emitted_launch = cost.EmittedLaunch(
             "merge", total, launched, 1, warps, tuple(role.live for role in block_roles),
-            shared_bytes_cta=0 if family == "mosaic" else None,
+            shared_bytes_cta=0 if family is not None else None,
         )
         seconds = cost.quote_emitted((emitted_launch,), target).calibrated(target, "rows")
     else:
