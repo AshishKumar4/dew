@@ -86,7 +86,7 @@ from dew.training.diloco import regrouped
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
 from dew.training.memory import CodeBounded, code_bytes
-from dew.training.model_flops import BATCH_ADMITTED, model_shapes
+from dew.training.model_flops import model_shapes
 from dew.training.observe import Observe
 from dew.training.profiling import ProfileWindow, start_capture, stop_capture
 from dew.training.rollout import Rollout, rolled_out
@@ -777,11 +777,10 @@ class FitRun:
     def hold_step(self, signature: Hashable, step: tuple, executable: jax.stages.Compiled | None,
                   planned: Planned | None, program: Hashable) -> None:
         """Hold `step`, compiled for `signature` running `program` (`PhasePasses.program`), charged the device
-        code of its `executable`, its `planned` sampled step's and its commit's as every process charges it
-        (`compiled`)."""
-        beside = () if planned is None else tuple(
-            each.executable for each in (planned.sampled, planned.commit) if each is not None)
-        self.compiled.hold(signature, step, max(from_every_process(code_bytes(executable, *beside))))
+        code of every retained executable in `planned.inventory()` (step, prepare, sampled, commit; 19023)."""
+        executables = ((executable,) if planned is None
+                       else tuple(exe for _, exe in planned.inventory()))
+        self.compiled.hold(signature, step, max(from_every_process(code_bytes(*executables))))
         self.programs.add(program)
 
     def placing(self, phases: PhasePasses) -> Reads:
@@ -1459,29 +1458,6 @@ def check_inputs(trainer, device: Batch) -> None:
             trainer.objective.admit_shapes(checked)
 
     agreed("training input declaration", _admit_shapes)
-
-
-def check_batch_admitted(aux: dict[str, jax.Array]) -> None:
-    """Strip internal post-`DeviceStep` admission verdict from `aux` and refuse any rejected batch across
-    all processes (`Objective.admit_device`, row 18751)."""
-    if (admitted := aux.pop(BATCH_ADMITTED, None)) is None:
-        return
-
-    def _require() -> None:
-        if float(admitted) < 1.0:
-            raise ValueError("batch failed objective admission after DeviceStep: centered sampler heads "
-                             "must hold finite mass, no NaN/+inf entries, and ids within scored "
-                             "output_vocab")
-
-    agreed("training batch admission", _require)
-
-
-def run_checked_step(train_step, state: TrainState, device: Batch, *, sampled: bool = False):
-    """Execute one compiled step and enforce any post-`DeviceStep` admission verdict (`check_batch_admitted`)
-    at the single step boundary shared by `Trainer._stepped` and `_cooling.cooled` (row 18751)."""
-    stepped = train_step(state, device, sampled=sampled)
-    check_batch_admitted(stepped[2])
-    return stepped
 
 
 def unrecorded_parts(objective: str, dataset: Dataset | Loader | Handed, *, optimized: bool,

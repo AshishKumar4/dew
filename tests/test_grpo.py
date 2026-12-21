@@ -1056,6 +1056,80 @@ def _check_oprd_support_only_overlap(vocab: int, embed: int, rows: int) -> None:
     with jax.default_matmul_precision("default"), jax.set_mesh(mesh):
         assert_as_exact(sharded, dew_path(unsharded), draw, "bf16 oprd support-only overlap", seeds=8)
 
+    _check_selected_barrier_and_softcap_rings(rng, rows, seq, embed, vocab, k_sup, targets, sup_ids, ascent)
+
+
+def _check_selected_barrier_and_softcap_rings(
+    rng, rows: int, seq: int, embed: int, vocab: int, k_sup: int, targets, sup_ids, ascent,
+) -> None:
+    """Rows 18850 & 18852: verify (1) both `support_sums` and `support_log_probs` fence `d_hidden` together
+    with parameter cotangents through `optimization_barrier` (`with_gradients_formed`), and (2) softcapped
+    BF16 Explicit FSDP `centered_score_loss` backward reuses assembled block residuals with one forward
+    ring + one backward ring per block instead of rerunning `local_fwd`."""
+    from jax.core import ShapedArray
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.nn import programs as dew_programs
+    from dew.nn.protocols import OutputTable
+    from dew.objectives.lm.chunked import centered_score_loss, support_log_probs
+    from dew.training import MeshSpec
+
+    fsdp_m = MeshSpec(fsdp=4, explicit=("fsdp",)).build(jax.devices()[:4])
+    r3 = NamedSharding(fsdp_m, P("fsdp", None, None))
+    r2 = NamedSharding(fsdp_m, P("fsdp", None))
+    t_sh = NamedSharding(fsdp_m, P("fsdp", None))
+    k3 = NamedSharding(fsdp_m, P("fsdp", None, None))
+    s_vec = NamedSharding(fsdp_m, P("fsdp"))
+    h_b = jnp.asarray(rng.normal(size=(rows, seq, embed)) * 0.2, jnp.bfloat16)
+    m_b = jnp.asarray(rng.normal(size=(vocab, embed)) * 0.2, jnp.bfloat16)
+    sc_b = jnp.ones((vocab,), jnp.bfloat16)
+    bs_b = jnp.zeros((vocab,), jnp.bfloat16)
+    hl_b = jnp.full((rows, seq, k_sup), -np.log(k_sup), jnp.float32)
+    lp_b = jnp.full((rows, seq), -1.5, jnp.float32)
+
+    def softcap_center(h, mat, sc, bs, tg, ids, hl, lp, asc):
+        head = OutputTable(mat, scale=sc, bias=bs, softcap=30.0, vocab_major=True)
+        return centered_score_loss(h, head, tg, ids, hl, lp, asc, temperature=0.8)[0]
+
+    def replay_fn(h, mat, tg, s_ids, s_cols):
+        head = OutputTable(mat, vocab_major=True)
+        return jnp.sum(support_log_probs(h, head, tg, s_ids, s_cols, temperature=0.8)[0])
+
+    s_cols = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None, :], (rows, seq))
+    s_ids = targets
+    with jax.default_matmul_precision("default"), jax.set_mesh(fsdp_m):
+        sh_args = (jax.sharding.reshard(h_b, r3), jax.sharding.reshard(m_b, t_sh),
+                   jax.sharding.reshard(sc_b, s_vec), jax.sharding.reshard(bs_b, s_vec),
+                   jax.sharding.reshard(targets, r2), jax.sharding.reshard(sup_ids, k3),
+                   jax.sharding.reshard(hl_b, k3), jax.sharding.reshard(lp_b, r2),
+                   jax.sharding.reshard(ascent, r2))
+        j_center = jax.make_jaxpr(jax.grad(softcap_center, argnums=(0, 1, 2, 3)))(*sh_args)
+        j_replay = jax.make_jaxpr(jax.grad(replay_fn, argnums=(0, 1)))(
+            sh_args[0], sh_args[1], sh_args[4], jax.sharding.reshard(s_ids, r2),
+            jax.sharding.reshard(s_cols, r2))
+        for label, jx in (("support_sums", j_center), ("support_log_probs", j_replay)):
+            barriers = [
+                {tuple(v.aval.shape) for v in eqn.outvars if isinstance(v.aval, ShapedArray)}
+                for eqn in dew_programs.equations(jx.jaxpr)
+                if eqn.primitive.name == "optimization_barrier"
+            ]
+            assert any((rows, seq, embed) in shapes and (vocab, embed) in shapes for shapes in barriers), (
+                label, barriers)
+        # Softcapped backward ring count: 5 ppermutes (fwd) + 5 (bwd recompute) + 6 (bwd vjp) = 16,
+        # NOT 21 (which occurs if `_sharded_block_bwd` reruns `local_fwd` for the softcap epilogue).
+        ppermutes = [eqn for eqn in dew_programs.equations(j_center.jaxpr)
+                     if eqn.primitive.name == "ppermute"]
+        assert len(ppermutes) == 16, (
+            f"expected 5 fwd + 5 bwd-recompute + 6 bwd-vjp ppermutes (16), got {len(ppermutes)}")
+        sh_g = jax.jit(jax.grad(softcap_center, argnums=(0, 1, 2, 3)))(*sh_args)
+    ref_g = jax.jit(jax.grad(softcap_center, argnums=(0, 1, 2, 3)))(
+        h_b, m_b, sc_b, bs_b, targets, sup_ids, hl_b, lp_b, ascent)
+    for got, want in zip(sh_g, ref_g, strict=True):
+        g, w = np.asarray(got, np.float64), np.asarray(want, np.float64)
+        assert_rows_near(g.reshape(-1, g.shape[-1]), w.reshape(-1, w.shape[-1]),
+                         "softcapped Explicit FSDP selected-head gradient", scaled=1e-2)
+
 
 def _check_sm103_selected_head_hlo(tied: bool, head_axes: tuple[str, ...], score) -> None:
     """Row 17804: verify Blackwell `8x B300` (`sm103`) compiled forward+backward HLO communication and
@@ -1295,7 +1369,7 @@ def _check_device_step_centered_admission(padded_model, valid: dict, rows: int, 
 
     from dew.data import Memory
     from dew.data.pipeline import DeviceStep, Pipeline
-    from dew.training import Cooldowns, Layout, Trainer
+    from dew.training import Layout, Trainer
 
     eager_calls = 0
 
@@ -1362,18 +1436,319 @@ def _check_device_step_centered_admission(padded_model, valid: dict, rows: int, 
         run_pipeline(headless if rollout else oob_tokens, AssembleHeads(),
                      returned=oob_tokens if rollout else None)
     if not rollout:
-        from recording import RecordingTracker
+        _check_device_step_transaction_and_cooldown(
+            padded_model, valid, headless, rows, run_pipeline, AssembleHeads, CorruptHeads,
+            CorruptWhenFlagged)
 
-        flags = np.concatenate([np.zeros(rows, np.int32), np.ones(rows, np.int32)], axis=0)
-        val = {"val": {PROMPT_KEY: np.asarray(valid[IDS_KEY]), LENGTH_KEY: np.full((rows,), 4, np.int32)}}
-        tracker = RecordingTracker()
-        with pytest.raises(ValueError):
-            run_pipeline(valid, CorruptWhenFlagged(), cooldowns=Cooldowns(at=(1,), length=1),
-                         extra_columns={"corrupt_step": flags}, steps=2, validation=val,
-                         tracker=tracker, log_every=1)
-        assert any(step == 1 for step, _ in tracker.scalars), tracker.scalars
-        assert not any(name.startswith("cooldown/") for _, scalars in tracker.scalars
-                       for name in scalars), tracker.scalars
+
+def _check_device_step_transaction_and_cooldown(
+    padded_model, valid: dict, headless: dict, rows: int, run_pipeline,
+    assemble_cls, corrupt_cls, corrupt_flagged_cls,
+) -> None:
+    """Row 18804: valid centered GRPO + DeviceStep fit performs zero per-step admission host syncs /
+    `agreed` rendezvouses, keeps `aux` clean of internal keys, rejects corrupt batches BEFORE transaction
+    effects (weights, optimizer, step, microstep untouched), and surfaces at the existing interval boundary
+    (including `log_every > 1` and `Cooldowns`)."""
+    import optax
+    from recording import RecordingTracker
+
+    from dew import _coordination
+    from dew.training import Cooldowns, Layout, Trainer, _fit as fit_mod
+
+    agreed_phases: list[str] = []
+    real_agreed = _coordination.agreed
+
+    def spy_agreed(what, action, *args, **kwargs):
+        agreed_phases.append(what)
+        return real_agreed(what, action, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_coordination, "agreed", spy_agreed)
+        mp.setattr(fit_mod, "agreed", spy_agreed)
+        valid_done = run_pipeline(headless, assemble_cls(), steps=3, log_every=3)
+    assert int(valid_done.step) == 3
+    assert "training batch admission" not in agreed_phases, agreed_phases
+
+    # Direct compiled step rejects before any parameter/clock update and reports typed `committed.admitted`.
+    bad_trainer = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                          key=jax.random.key(0), advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    bad_trainer.phase_passes.read(((corrupt_cls("oob_vocab"),),))
+    bad_state, _, _ = bad_trainer.place()
+    before_step, before_microstep = int(bad_state.step), int(bad_state.microstep)
+    before_params = jax.tree.map(np.asarray, bad_state.variables["params"])
+    compiled_bad = bad_trainer.compile(bad_state, valid)
+    after_state, _, bad_aux, _, accepted, committed = compiled_bad(bad_state, valid)
+    assert committed is not None and committed.admitted is not None
+    assert not bool(committed.admitted) and not bool(accepted)
+    assert int(after_state.step) == before_step
+    assert int(after_state.microstep) == before_microstep
+    assert "__dew_batch_admitted__" not in bad_aux
+    for before, after in zip(jax.tree.leaves(before_params),
+                             jax.tree.leaves(after_state.variables["params"]), strict=True):
+        np.testing.assert_array_equal(before, np.asarray(after))
+    _check_split_and_separate_commit_admission(padded_model, valid, rows, corrupt_flagged_cls)
+
+    # Non-logged NaN corruption still surfaces ValueError (admission precedence over non-finite).
+    with pytest.raises(ValueError):
+        run_pipeline(valid, corrupt_cls("nan"), steps=3, log_every=3)
+
+    flags = np.concatenate([np.zeros(rows, np.int32), np.ones(rows, np.int32)], axis=0)
+    val = {"val": {PROMPT_KEY: np.asarray(valid[IDS_KEY]), LENGTH_KEY: np.full((rows,), 4, np.int32)}}
+    tracker = RecordingTracker()
+    with pytest.raises(ValueError):
+        run_pipeline(valid, corrupt_flagged_cls(), cooldowns=Cooldowns(at=(1,), length=1),
+                     extra_columns={"corrupt_step": flags}, steps=2, validation=val,
+                     tracker=tracker, log_every=1)
+    assert any(step == 1 for step, _ in tracker.scalars), tracker.scalars
+    assert not any(name.startswith("cooldown/") for _, scalars in tracker.scalars
+                   for name in scalars), tracker.scalars
+
+
+def _check_split_and_separate_commit_admission(
+    padded_model, valid: dict, rows: int, corrupt_flagged_cls,
+) -> None:
+    """Row 18804: verify (1) single-pass whole-step `prepare` companion and atomic rollback on `split=2`
+    (corrupting only part 1) for BOTH device-resident and host-mastered `Layout(host=('variables',))` runners;
+    (2) gating of the separate `commit_window` executable on `accumulation=2, split=1` SGD and exact
+    occupancy recovery when a valid replacement batch retries after rejection."""
+    import optax
+
+    from dew.training import Layout, MeshSpec, Trainer
+
+    split_batch = {k: np.asarray(v) for k, v in valid.items()} | {
+        "corrupt_step": np.arange(rows, dtype=np.int32) % 2}
+    one_device = MeshSpec().build(jax.devices()[:1])
+
+    for host_fields in ((), ("variables",)):
+        # Count Python invocations of `DeviceStep.__call__` while tracing: `split=2` transforms each part
+        # once inside the shared preparation program rather than `N^2` times inside per-part programs.
+        trace_calls = 0
+
+        class _CountedCorrupt(corrupt_flagged_cls):
+            def __call__(self, batch):
+                nonlocal trace_calls
+                trace_calls += 1
+                return super().__call__(batch)
+
+        split_trainer = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                                mesh=one_device, key=jax.random.key(0), split=2,
+                                advanced=TrainerAdvanced(layout=Layout(min_shard=1, host=host_fields)))
+        split_trainer.phase_passes.read(((_CountedCorrupt(),),))
+        split_state, _, _ = split_trainer.place()
+        sp_step, sp_micro = int(split_state.step), int(split_state.microstep)
+        sp_params = jax.tree.map(np.asarray, split_state.variables["params"])
+        compiled_split = split_trainer.compile(split_state, split_batch)
+        assert trace_calls > 0
+        if not host_fields:
+            assert split_trainer._compiled is not None and split_trainer._compiled.planned.prepare is not None
+            # Step program receives prepared microbatches directly: it must never invoke `DeviceStep` again.
+            calls_before_step = trace_calls
+            sp_after, _, _, _, sp_acc, sp_comm = compiled_split(split_state, split_batch)
+            assert trace_calls == calls_before_step
+        else:
+            sp_after, _, _, _, sp_acc, sp_comm = compiled_split(split_state, split_batch)
+        assert sp_comm is not None and sp_comm.admitted is not None
+        assert not bool(sp_comm.admitted) and not bool(sp_acc)
+        assert int(sp_after.step) == sp_step and int(sp_after.microstep) == sp_micro
+        assert sp_after.accumulation is None or int(sp_after.accumulation.fill) == 0
+        for before, after in zip(jax.tree.leaves(sp_params),
+                                 jax.tree.leaves(sp_after.variables["params"]), strict=True):
+            np.testing.assert_array_equal(before, np.asarray(after))
+
+    acc_trainer = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                          mesh=one_device, key=jax.random.key(0), accumulation=2,
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    acc_trainer.phase_passes.read(((corrupt_flagged_cls(),),))
+    acc_state, _, _ = acc_trainer.place()
+    nonzero_adv = np.ones_like(np.asarray(valid[ADVANTAGES_KEY]))
+    good_part = {k: np.asarray(v) for k, v in valid.items()} | {
+        ADVANTAGES_KEY: nonzero_adv, "corrupt_step": np.zeros(rows, np.int32)}
+    bad_part = {k: np.asarray(v) for k, v in valid.items()} | {
+        ADVANTAGES_KEY: nonzero_adv, "corrupt_step": np.ones(rows, np.int32)}
+    compiled_acc = acc_trainer.compile(acc_state, good_part)
+    acc_s1, _, _, _, acc_ok1, acc_c1 = compiled_acc(acc_state, good_part)
+    assert acc_c1 is not None and acc_c1.admitted is not None and bool(acc_c1.admitted) and bool(acc_ok1)
+    assert acc_s1.accumulation is not None and int(acc_s1.accumulation.fill) == 1
+    p_after_1 = jax.tree.map(np.asarray, acc_s1.variables["params"])
+    s1_step, s1_micro = int(acc_s1.step), int(acc_s1.microstep)
+    acc_s2, _, _, _, _, acc_c2 = compiled_acc(acc_s1, bad_part)
+    assert acc_c2 is not None and acc_c2.admitted is not None and not bool(acc_c2.admitted)
+    assert int(acc_s2.step) == s1_step and int(acc_s2.microstep) == s1_micro
+    assert acc_s2.accumulation is not None and int(acc_s2.accumulation.fill) == 1
+    for before, after in zip(jax.tree.leaves(p_after_1),
+                             jax.tree.leaves(acc_s2.variables["params"]), strict=True):
+        np.testing.assert_array_equal(before, np.asarray(after))
+    # Retrying with a valid replacement closing batch on the same compiled step keeps WindowCount aligned
+    # with the preserved device occupancy (fill=1 -> fill=2 -> separate commit resets fill to 0).
+    acc_s3, _, _, _, acc_ok3, acc_c3 = compiled_acc(acc_s2, good_part)
+    assert acc_c3 is not None and acc_c3.admitted is not None and bool(acc_c3.admitted) and bool(acc_ok3)
+    assert int(acc_c3.count) == 1 and int(acc_s3.step) == s1_step + 1
+    assert acc_s3.accumulation is not None and int(acc_s3.accumulation.fill) == 0
+    assert any(not np.array_equal(before, np.asarray(after))
+               for before, after in zip(jax.tree.leaves(p_after_1),
+                                        jax.tree.leaves(acc_s3.variables["params"]), strict=True))
+    _check_split_inventory_and_compile_admission(padded_model, valid, rows, corrupt_flagged_cls)
+
+
+def _check_split_inventory_and_compile_admission(
+    padded_model, valid: dict, rows: int, corrupt_flagged_cls,
+) -> None:
+    """Rows 18940, 18942, 18945, 18946, 17832: verify (1) separate commit with device admission performs
+    zero `WindowCount.read` host D2H syncs; (2) `Candidate.prepared_live` charges sibling prepared
+    microbatches on `step` without double-counting on `prepare`; (3) `step_reads` includes raw keys read
+    only by `prepare`; (4) shared objective across host-mastered `split=2` and `split=4` trainers does not
+    collide in `host_prepare` cache; (5) `Trainer.compile` and its returned step share concrete GRPO
+    score-centering admission without host reads on abstract batches."""
+    import optax
+
+    from dew.distributed.batches import batch_signature
+    from dew.state import WindowCount
+    from dew.training import Layout, MeshSpec, Trainer
+    from dew.training.distributed import step_reads
+
+    one_device = MeshSpec().build(jax.devices()[:1])
+    nonzero_adv = np.ones_like(np.asarray(valid[ADVANTAGES_KEY]))
+    good_part = {k: np.asarray(v) for k, v in valid.items()} | {
+        ADVANTAGES_KEY: nonzero_adv, "corrupt_step": np.zeros(rows, np.int32)}
+    bad_part = {k: np.asarray(v) for k, v in valid.items()} | {
+        ADVANTAGES_KEY: nonzero_adv, "corrupt_step": np.ones(rows, np.int32)}
+
+    # 1. Row 18940: device-gated separate commit never calls `WindowCount.read` (zero per-step host syncs).
+    read_calls = 0
+    real_wc_read = WindowCount.read
+
+    def spy_wc_read(self, acc):
+        nonlocal read_calls
+        read_calls += 1
+        return real_wc_read(self, acc)
+
+    acc_tr = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                     mesh=one_device, key=jax.random.key(0), accumulation=2,
+                     advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    acc_tr.phase_passes.read(((corrupt_flagged_cls(),),))
+    acc_st, _, _ = acc_tr.place()
+    step_acc = acc_tr.compile(acc_st, good_part)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(WindowCount, "read", spy_wc_read)
+        acc_st, *_ = step_acc(acc_st, good_part)
+        acc_st, *_ = step_acc(acc_st, bad_part)
+        acc_st, _, _, _, _, comm = step_acc(acc_st, good_part)
+    assert read_calls == 0 and comm is not None and int(comm.count) == 1, (read_calls, comm)
+
+    # 2. Rows 18942 & 18946: sibling prepared microbatch live bytes + prepare-only raw key in `step_reads`.
+    sp_tr = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                    mesh=one_device, key=jax.random.key(0), split=2,
+                    advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    sp_tr.phase_passes.read(((corrupt_flagged_cls(),),))
+    sp_st, _, _ = sp_tr.place()
+    sp_tr.compile(sp_st, good_part)
+    assert sp_tr._compiled is not None and sp_tr._compiled.planned is not None
+    planned = sp_tr._compiled.planned
+    assert planned.candidate.prepared_live > 0 and planned.prepare is not None
+    sig = batch_signature(good_part)
+    keys_order = list(sig[0].unflatten(range(sig[0].num_leaves)).keys())
+    with_prep = step_reads(planned.executable, sig, prepare=planned.prepare.executable)
+    assert with_prep[keys_order.index("corrupt_step")] is True
+
+    # 3. Row 18945: shared objective across host-mastered `split=2` and `split=4` does not collide.
+    shared_obj = GRPOObjective(padded_model, 7, score_centering=True)
+    rows4 = {k: np.concatenate([np.asarray(v), np.asarray(v)], axis=0) for k, v in good_part.items()}
+    for split_n, batch_n in ((2, good_part), (4, rows4)):
+        h_tr = Trainer(shared_obj, optax.sgd(0.1), mesh=one_device, key=jax.random.key(0), split=split_n,
+                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, host=("variables",))))
+        h_tr.phase_passes.read(((corrupt_flagged_cls(),),))
+        h_st, _, _ = h_tr.place()
+        h_step = h_tr.compile(h_st, batch_n)
+        _, _, _, _, h_ok, h_comm = h_step(h_st, batch_n)
+        assert h_comm is not None and bool(h_comm.admitted) and bool(h_ok)
+
+    # 4. Row 17832: `Trainer.compile` and its returned step reject headless sampled calls on concrete
+    #    batches while abstract compilation performs zero host reads.
+    plain_tr = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                       mesh=one_device, key=jax.random.key(0),
+                       advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    plain_st, _, _ = plain_tr.place()
+    plain_good = {k: np.asarray(v) for k, v in valid.items()}
+    plain_bad = {**plain_good, HEAD_IDS_KEY: np.full_like(plain_good[HEAD_IDS_KEY], -1)}
+    with pytest.raises(ValueError):
+        plain_tr.compile(plain_st, plain_bad)
+    compiled_plain = plain_tr.compile(plain_st, plain_good)
+    with pytest.raises(ValueError):
+        compiled_plain(plain_st, plain_bad)
+    abs_batch = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), plain_good)
+    plain_tr.compile(plain_st, abs_batch)
+    _check_sampled_resumed_and_commit_inventory(padded_model, good_part, rows, corrupt_flagged_cls)
+
+
+def _check_sampled_resumed_and_commit_inventory(
+    padded_model, good_part: dict, rows: int, corrupt_flagged_cls,
+) -> None:
+    """Rows 18940, 18942: verify (1) ordinary `accumulation=2` separate-commit keeps `WindowCount` in sync
+    across interleaved sampled and unsampled executions; (2) device-gated `split=2, accumulation=2` starting
+    from a partially filled window (`fill=3`) closes mid-step on part 0 without overflowing;
+    (3) `Planned.fits` charges `prepared_live` on `commit` and `(held, 0)` on `prepare`."""
+    import dataclasses
+
+    import optax
+
+    from dew.training import Inspection, Layout, MeshSpec, Trainer, planning as planning_mod
+
+    one_device = MeshSpec().build(jax.devices()[:1])
+    plain_batch = {k: v for k, v in good_part.items() if k != "corrupt_step"}
+    # 1. Interleaved sampled/ordinary steps on ordinary SGD `accumulation=2` with Inspection.
+    insp_tr = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                      mesh=one_device, key=jax.random.key(0), accumulation=2,
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1), inspection=Inspection(every=2)))
+    insp_st, _, _ = insp_tr.place()
+    step_insp = insp_tr.compile(insp_st, plain_batch)
+    assert insp_tr._compiled is not None and insp_tr._compiled.planned is not None
+    assert insp_tr._compiled.planned.commit is not None and insp_tr._compiled.planned.sampled is not None
+    # Step 1 sampled (0 -> 1), Step 2 ordinary (1 -> 2 -> commit -> 0), Step 3 ordinary (0 -> 1),
+    # Step 4 sampled (1 -> 2 -> internal commit -> 0), Step 5 ordinary (0 -> 1, no premature commit).
+    insp_st, _, _, _, _, c1 = step_insp(insp_st, plain_batch, sampled=True)
+    assert c1 is not None and int(c1.count) == 0 and int(insp_st.accumulation.fill) == 1
+    insp_st, _, _, _, _, c2 = step_insp(insp_st, plain_batch, sampled=False)
+    assert c2 is not None and int(c2.count) == 1 and int(insp_st.accumulation.fill) == 0
+    insp_st, _, _, _, _, c3 = step_insp(insp_st, plain_batch, sampled=False)
+    assert c3 is not None and int(c3.count) == 0 and int(insp_st.accumulation.fill) == 1
+    insp_st, _, _, _, _, c4 = step_insp(insp_st, plain_batch, sampled=True)
+    assert c4 is not None and int(c4.count) == 1 and int(insp_st.accumulation.fill) == 0
+    insp_st, _, _, _, _, c5 = step_insp(insp_st, plain_batch, sampled=False)
+    assert c5 is not None and int(c5.count) == 0 and int(insp_st.accumulation.fill) == 1
+
+    # 2. Device-gated `split=2, accumulation=2` (`window_size=4`) resumed at `fill=3` closes on part 0
+    #    and leaves part 1 at `fill=1` (never overflowing past `window_size`).
+    mid_tr = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                     mesh=one_device, key=jax.random.key(0), split=2, accumulation=2,
+                     advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    mid_tr.phase_passes.read(((corrupt_flagged_cls(),),))
+    mid_st, _, _ = mid_tr.place()
+    mid_step = mid_tr.compile(mid_st, good_part)
+    mid_planned = mid_tr._compiled.planned
+    assert mid_planned is not None and mid_planned.prepare is not None and mid_planned.commit is not None
+    # Verify shared `Planned.fits` charges `prepared_live` on `commit` and `(held, 0)` on `prepare`.
+    seen_fits: dict[int, tuple[int, int]] = {}
+    real_step_fits = planning_mod.step_fits
+
+    def spy_sf(exe, mesh, held=0, built=0, *, placed=True):
+        seen_fits[id(exe)] = (held, built)
+        return real_step_fits(exe, mesh, held, built, placed=placed)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(planning_mod, "step_fits", spy_sf)
+        mid_planned.fits(one_device, 1000, 200)
+    assert seen_fits[id(mid_planned.commit.executable)] == (1000 + mid_planned.candidate.prepared_live, 200)
+    assert seen_fits[id(mid_planned.prepare.executable)] == (1000, 0)
+
+    mid_st, *_ = mid_step(mid_st, good_part)  # fill 0 -> 2
+    assert mid_st.accumulation is not None and int(mid_st.accumulation.fill) == 2
+    resumed_acc = dataclasses.replace(
+        mid_st.accumulation, fill=jnp.asarray(3, mid_st.accumulation.fill.dtype))
+    mid_st = dataclasses.replace(mid_st, accumulation=resumed_acc)
+    # part 0: fill 3 -> 4 -> commit -> 0; part 1: fill 0 -> 1.
+    mid_st, _, _, _, _, mid_comm = mid_step(mid_st, good_part)
+    assert mid_comm is not None and int(mid_comm.count) == 1, mid_comm
+    assert mid_st.accumulation is not None and int(mid_st.accumulation.fill) == 1, mid_st.accumulation.fill
 
 
 OPRD_GRPO_SEEDS = 16

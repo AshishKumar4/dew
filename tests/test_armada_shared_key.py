@@ -5,7 +5,7 @@ import hashlib
 import json
 
 import pytest
-from armada_support import loaded
+from armada_support import cached_checkout, loaded
 from tool_support import git
 
 
@@ -382,3 +382,108 @@ def test_a_change_to_what_rusts_extension_is_built_from_keeps_the_cache_on(ci, t
     git(tmp_path, "commit", "-qam", "change")
     assert ci.policy(base) == "on"
     assert ci.digests.native_build() != before_digest
+
+
+def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_keys(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """Moving `MIRRORED` out of `invocation.py`, splitting `peaks.py` out of `progress.py`, and running
+    automatic teardown telemetry under `SHARED` keep `ci.shared` unchanged and reuse pre-cutover green
+    rows in the planner; editing `peaks.py` reuses ordinary tests while re-keying explicit callers
+    (rows 19082, 19085)."""
+    from types import SimpleNamespace
+
+    harness = tmp_path / "tools/armada"
+    harness.mkdir(parents=True)
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / ".armada.json").write_text(json.dumps({
+        "environment": {"key": []},
+        "task": {"cpu": {"vendor": "GenuineIntel", "family": 6, "model": 143}},
+    }))
+    inv_body = 'SELECTION = ("-m", "not network")\ndef pytest_run(p):\n    return [p]\n'
+    prog_exec = (
+        'import json\nimport os\nfrom pathlib import Path\n\n'
+        'SET_ASIDE = "DEW_SET_ASIDE"\n\n'
+        'def pytest_collection_finish(session) -> None:\n'
+        '    named = os.environ.get(SET_ASIDE)\n'
+        '    if named:\n'
+        '        Path(named).read_text()\n'
+    )
+    (harness / "invocation.py").write_text(inv_body + 'MIRRORED = ("tools/armada/prepares.py",)\n')
+    (harness / "progress.py").write_text(
+        prog_exec + 'def task_peak(host):\n    return None\n'
+    )
+    (tmp_path / "tests/test_cached_cutover.py").write_text("def test_ok():\n    pass\n")
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        "tests/test_cached_cutover.py::test_ok": [1.0, None, 0],
+    }))
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "pre-cutover")
+    base = git(tmp_path, "rev-parse", "HEAD").strip()
+
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+    monkeypatch.setenv(ci.READ_TOKEN, "token")
+    common_before = ci.shared("3.12")
+    ci.task("3.12", ["tests/test_cached_cutover.py"], "", out, 120)
+    assert json.loads(out.read_text())["rows"][0]["exitCode"] == 0
+
+    # Apply the cutover: remove `MIRRORED` from `invocation.py`, split out `peaks.py`, update `progress.py`.
+    (harness / "invocation.py").write_text(inv_body)
+    (harness / "peaks.py").write_text("def task_peak(host):\n    return None\n")
+    (harness / "progress.py").write_text(
+        "import sys\n" + prog_exec + "def _peaks():\n    return None\n"
+        "def task_peak(host):\n    return 1\n"
+    )
+    git(tmp_path, "add", "tools/armada")
+    git(tmp_path, "commit", "-qm", "post-cutover")
+    assert ci.policy(base) == "on" and ci.shared("3.12") == common_before
+    key_impact: dict = {}
+    planned = ci.plan(
+        480.0, {}, key_impact=key_impact, selected=("3.12", ["tests/test_cached_cutover.py"]),
+    )
+    assert key_impact["3.12"]["kept"] == 1
+    assert any(
+        e["python"] == "3.12" and ci.session.KEPT_AT in e["tests"]
+        for e in planned
+    )
+    out_after = tmp_path / ".verdict/post-cutover.json"
+    ci.task("3.12", ["tests/test_cached_cutover.py"], "", out_after, 120)
+    assert json.loads(out_after.read_text())["rows"][0].get("cached")
+    # An execution-affecting edit to `progress.py` still forces cold and changes `ci.shared`.
+    (harness / "progress.py").write_text(
+        "import sys\n" + prog_exec.replace("DEW_SET_ASIDE", "DEW_SET_ASIDE_V2")
+    )
+    git(tmp_path, "commit", "-qam", "exec-change")
+    assert ci.policy(base) == "cold" and ci.shared("3.12") != common_before
+
+    # Per-test telemetry ownership (row 19085): automatic teardown peak logging runs under `SHARED` so
+    # `MIRRORED` excludes `peaks.py` from ordinary tests while preserving explicit test-body calls.
+    log_path = tmp_path / "exec.log"
+    events: list[tuple[str, str]] = []
+    owners = [""]
+    fake_lifetime = SimpleNamespace(
+        SHARED="", log=object(),
+        push=lambda name: owners.append(name),
+        pop=lambda: owners.pop(),
+    )
+    monkeypatch.setitem(ci.progress.sys.modules, "lifetime", fake_lifetime)
+    monkeypatch.setitem(ci.progress._session, "artifacts", str(tmp_path / "art"))
+    monkeypatch.setattr(ci.progress, "task_peak", lambda _host: (
+        events.append((owners[-1], "tools/armada/peaks.py::task_peak")), None,
+    )[1])
+    monkeypatch.syspath_prepend(str(ci.HERE))
+    for test_file, explicit in (("tests/test_plain.py", False), ("tests/test_peak_caller.py", True)):
+        owners[:] = [test_file]
+        events.append((test_file, ci.followed.VISIT))
+        if explicit:
+            ci.progress.task_peak(ci.host)
+        for when in ("setup", "call", "teardown"):
+            ci.progress.pytest_runtest_logreport(SimpleNamespace(
+                when=when, passed=True, nodeid=f"{test_file}::test_a", duration=0.1, user_properties=[],
+            ))
+    events.append(("", ci.followed.CLOSED))
+    log_path.write_text("".join(f"{who}\t{what}\n" for who, what in events))
+    rec = ci.followed.recorded(log_path, {}, ci.run_keys.MIRRORED)
+    assert "tools/armada/peaks.py::task_peak" not in rec["tests/test_plain.py"]["depends"]
+    assert "tools/armada/peaks.py::task_peak" in rec["tests/test_peak_caller.py"]["depends"]

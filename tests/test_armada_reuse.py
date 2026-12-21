@@ -80,7 +80,8 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     ci.task("3.12", [cpu_file], "", out, 120)
     same, = json.loads(out.read_text())["rows"]
     assert same["exitCode"] == 0 and same["cached"]
-    # Real ci.py task records post-deselection cpu_eligible/device_only on fresh and reused rows (row 18996).
+    # Real ci.py task and ci.py pytest (running.targeted) both load shipped tools/armada/eligibility.py
+    # and emit identical post-deselection cpu_eligible/device_only/skipped evidence (rows 18996, 19034).
     mix_file = "tests/test_skip_elig.py"
     written(tmp_path, {
         "test_skip_elig.py": (
@@ -89,19 +90,49 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
             "def test_skip_cpu(): pytest.skip('needs 8 devices')\n"
             "@pytest.mark.gpu\n"
             "def test_skip_gpu(): pytest.skip('gpu only')\n"
+            "@pytest.mark.tpu\n"
+            "def test_skip_tpu(): pytest.skip('tpu only')\n"
+            "@pytest.mark.parametrize('devs', [1, 8])\n"
+            "def test_param(devs):\n"
+            "    if devs == 8: pytest.skip('needs 8 devices')\n"
         ),
     })
     ci.task("3.12", [mix_file], "", out, 120)
     fresh_mix, = json.loads(out.read_text())["rows"]
-    want_cpu = [f"{mix_file}::test_ok", f"{mix_file}::test_skip_cpu"]
-    want_dev = [f"{mix_file}::test_skip_gpu"]
+    want_cpu = [
+        f"{mix_file}::test_ok",
+        f"{mix_file}::test_param[1]",
+        f"{mix_file}::test_param[8]",
+        f"{mix_file}::test_skip_cpu",
+    ]
+    want_dev = [f"{mix_file}::test_skip_gpu", f"{mix_file}::test_skip_tpu"]
+    want_skip = [f"{mix_file}::test_param[8]", f"{mix_file}::test_skip_cpu", *want_dev]
     assert not fresh_mix.get("cached") and fresh_mix["cpu_eligible"] == want_cpu
-    assert fresh_mix["device_only"] == want_dev
-    assert fresh_mix["skipped"] == [f"{mix_file}::test_skip_cpu", f"{mix_file}::test_skip_gpu"]
+    assert fresh_mix["device_only"] == want_dev and fresh_mix["skipped"] == want_skip
     ci.task("3.12", [mix_file], "", out, 120)
     cached_mix, = json.loads(out.read_text())["rows"]
     assert cached_mix["cached"] and cached_mix["cpu_eligible"] == want_cpu
-    assert cached_mix["device_only"] == want_dev and cached_mix["skipped"] == fresh_mix["skipped"]
+    assert cached_mix["device_only"] == want_dev and cached_mix["skipped"] == want_skip
+    elig_path = tmp_path / "targeted-elig.json"
+    monkeypatch.setenv("DEW_SKIP_ELIGIBILITY", str(elig_path))
+    assert ci.running.targeted("3.12", [mix_file], tmp_path / "targeted-full.xml") == 0
+    full_elig = json.loads(elig_path.read_text())
+    assert full_elig["cpu_eligible"] == want_cpu and full_elig["device_only"] == want_dev
+    assert full_elig["skipped_nodes"] == want_skip
+    elig_path.unlink()
+    assert ci.running.targeted("3.12", ["-m", "tpu", mix_file], tmp_path / "targeted-tpu.xml") == 0
+    tpu_elig = json.loads(elig_path.read_text())
+    assert tpu_elig["cpu_eligible"] == [] and tpu_elig["device_only"] == [f"{mix_file}::test_skip_tpu"]
+    assert tpu_elig["skipped_nodes"] == [f"{mix_file}::test_skip_tpu"]
+    elig_path.unlink()
+    assert ci.running.targeted(
+        "3.12", ["--junitprefix=custom", f"{mix_file}::test_param"], tmp_path / "targeted-param.xml",
+    ) == 0
+    param_elig = json.loads(elig_path.read_text())
+    assert param_elig["cpu_eligible"] == [f"{mix_file}::test_param[1]", f"{mix_file}::test_param[8]"]
+    assert param_elig["device_only"] == []
+    assert param_elig["skipped_nodes"] == [f"{mix_file}::test_param[8]"]
+    monkeypatch.delenv("DEW_SKIP_ELIGIBILITY")
 
 
 def planned_checkout(ci, root: Path, monkeypatch, cache_worker,

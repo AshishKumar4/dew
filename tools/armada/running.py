@@ -43,8 +43,15 @@ def targeted(python: str, arguments: list[str], report: Path, tests: Sequence[st
                               site=site is not None or named)
     environment = ci.site_child(ci.invocation.pytest_environment(ci.site_environment(site, tests)), site)
     chosen, beside = cell_selected(tests, split, site)
-    return ci.stopped_at_deadline([*run, *arguments, *ci.invocation.selection(list(tests), chosen), *beside],
-                                  environment, deadline, python)
+    elig_plug = (
+        ["-p", "eligibility"]
+        if os.environ.get("DEW_SKIP_ELIGIBILITY") and "eligibility" not in arguments
+        else []
+    )
+    return ci.stopped_at_deadline(
+        [*run, *elig_plug, *arguments, *ci.invocation.selection(list(tests), chosen), *beside],
+        environment, deadline, python,
+    )
 
 
 PID_ARTIFACT = "pytest.pid"
@@ -481,29 +488,13 @@ def epochs_first(python: str, tests: list[str], group: str, common: str, network
 class Processes:
     """A task's pytest runs (`ran_in_processes`): its last's `watched_pytest` result, each earlier one's
     reported cases and output, how many ran, what its first selected (recycle.py's `SELECTED`), and its
-    first segment's post-deselection skip eligibility (`DEW_ELIGIBILITY`)."""
+    first segment's post-deselection skip eligibility (`tools/armada/eligibility.py`)."""
     last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict]
     earlier: list[ET.Element]
     outputs: list[str]
     segments: int
     first_selected: list[str]
     first_elig: dict[str, Any] = dataclasses.field(default_factory=dict)
-
-
-_ELIGIBILITY_PLUGIN = (
-    "import json, os\n"
-    "def pytest_collection_finish(session):\n"
-    "    by_file = {}\n"
-    "    for item in session.items:\n"
-    "        name = item.nodeid.split('::', 1)[0]\n"
-    "        bucket = by_file.setdefault(name, {'cpu_eligible': [], 'device_only': []})\n"
-    "        key = 'device_only' if (item.get_closest_marker('gpu') or item.get_closest_marker('tpu')) "
-    "else 'cpu_eligible'\n"
-    "        bucket[key].append(item.nodeid)\n"
-    "    out = {k: {m: sorted(v) for m, v in b.items()} for k, b in by_file.items()}\n"
-    "    with open(os.environ['DEW_ELIGIBILITY'], 'w') as fh:\n"
-    "        json.dump(out, fh)\n"
-)
 
 
 RECORDS = "DEW_RECORDS"
@@ -540,13 +531,10 @@ def ran_in_processes(base: list[str], resumes: bool,
     python, tests, group = named
     # A resuming task's, or a dry prepare's, tests set aside as they pass; a dry prepare's run past a recycle.
     sets_aside = resumes or recycle_at is not None
-    (root / "dew_eligibility.py").write_text(_ELIGIBILITY_PLUGIN)
     elig_file = root / "eligibility.json"
-    command = [*base, "-p", "dew_eligibility", *(["-p", "progress"] if sets_aside else []),
+    command = [*base, "-p", "eligibility", *(["-p", "progress"] if sets_aside else []),
                *(["-p", "recycle"] if recycle_at is not None else [])]
-    environment = environment_of(aside if sets_aside else None)
-    py_path = os.pathsep.join(filter(None, [str(root), environment.get("PYTHONPATH")]))
-    environment = {**environment, "DEW_ELIGIBILITY": str(elig_file), "PYTHONPATH": py_path}
+    environment = {**environment_of(aside if sets_aside else None), "DEW_SKIP_ELIGIBILITY": str(elig_file)}
     recycled, selected = root / "recycled", root / "recycle-selected.json"
     if recycle_at is not None:
         environment = {**environment, ci.recycle.RECYCLE_AT: str(recycle_at),
@@ -578,7 +566,7 @@ def ran_in_processes(base: list[str], resumes: bool,
         returncode, output, expired = last[0], last[1], last[2]
         if not recycles:
             first_selected = (ci.read_json(selected) or {}).get("selected", [])
-            first_elig = ci.read_json(elig_file) or {}
+            first_elig = (ci.read_json(elig_file) or {}).get("by_file", {})
         done, _ = ci.reported_cases(report)
         stopped = recycled.read_text() if recycled.is_file() else None
         if (expired or stopped is None or returncode != ci.INTERRUPTED
@@ -624,12 +612,16 @@ def row_tests(name: str, own: list[ET.Element], done_before: Mapping[str, float]
     set aside (`progress.resumed`); those of them pytest skipped (`skipped`); and the post-deselection
     `cpu_eligible`/`device_only` node IDs recorded during collection so fresh and cached rows alike carry
     skip eligibility without re-collecting (rows 14313, 18996)."""
+    recalled = {node: seconds for node, seconds in done_before.items() if ci.grading.holds(name, node)}
+    own_times = {ci.grading.node_of(case): float(case.get("time") or 0) for case in own}
     out: dict[str, Any] = {
-        "tests": {**{node: seconds for node, seconds in done_before.items()
-                     if ci.grading.holds(name, node)},
-                  **{ci.grading.node_of(case): float(case.get("time") or 0) for case in own}},
+        "tests": {**recalled, **own_times},
         "skipped": sorted({ci.grading.node_of(case) for case in own if case.find("skipped") is not None}),
     }
+    if recalled:
+        # Attempt-scoped test duration for setup inference after recall (row 19084): `row['seconds']`
+        # measures only the current attempt's wall time while `tests` merges recalled cases for grading.
+        out["attempt_test_seconds"] = round(sum(own_times.values()), 3)
     if "cpu_eligible" in collection_info or "device_only" in collection_info:
         out["cpu_eligible"] = sorted(
             node for node in collection_info.get("cpu_eligible", ()) if ci.grading.holds(name, node)
@@ -692,7 +684,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     if processes is None:
         return ci.unstarted(out, rows, python, tests, group)
     returncode, output, expired, dump, opened, wrote, evidence = processes.last
-    # This attempt's peak, and an earlier attempt's where it ran tests this row carries (`progress.resumed`).
+    # This attempt's isolated peak (progress.task_peak returns None on shared cgroups), plus any task-scoped
+    # peak carried from a recalled earlier attempt (`progress.resumed`).
     peak = max((found for found in (ci.progress.task_peak(ci.host), peak_before) if found is not None),
                default=None)
     terminal, reported = ci.reported_cases(report)
@@ -736,7 +729,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     **({"cold": cold} if (cold := sorted(set(ci.grading.compiled_cold(own)) | {
                         node for node in cold_before if ci.grading.holds(name, node)})) else {}),
                     "ynn_switched": ci.grading.ynn_switched(own), "cells": ci.grading.flow_cells(own),
-                    **({"peak": peak} if peak is not None else {}),
+                    **({"peak": peak, "peak_scope": "task"} if peak is not None else {}),
                     **judging(python, name, site, ci.row(python, name, group if site or variant.startswith(
                         ci.prepares.PREPARE) else ""), seconds), **cause, **ci.asked(site),
                     **ci.stopped(site)})

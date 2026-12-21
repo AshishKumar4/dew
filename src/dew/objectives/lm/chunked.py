@@ -1865,8 +1865,8 @@ def support_log_probs(hidden, head: OutputTable, targets, support_ids, support_c
                 else drop_pull(acc_sc, sc_in, drop_v).astype(sc_in.dtype))
         d_bs = (None if bs_in is None or acc_bs is None
                 else drop_pull(acc_bs, bs_in, drop_v).astype(bs_in.dtype))
-        return (acc_h.astype(h_in.dtype), d_t, d_sc, d_bs,
-                zero_from_primal(ids_in), zero_from_primal(cols_in))
+        d_h, (d_t, d_sc, d_bs) = with_gradients_formed(acc_h.astype(h_in.dtype), (d_t, d_sc, d_bs))
+        return (d_h, d_t, d_sc, d_bs, zero_from_primal(ids_in), zero_from_primal(cols_in))
 
     scored_blocks = contracted("test_the_lm_heads_hold_every_order_of_their_gradient")(
         linear_tangent(_fwd, _bwd, _run_primal, primal=_run_primal, kind=Protected()))
@@ -1974,8 +1974,9 @@ def support_sums(hidden, head: OutputTable, support_ids, pieces, per_block, *, c
             at, asc, abs_ = carry
             states_b, ids_b, *given_b = piece
             safe_ids = jnp.maximum(ids_b, 0)
-            z_b = selected_block_step(
-                head, 'btd,btkd->btk', temperature, wide, states_b, safe_ids, t_w, sc_w, bs_w)
+            z_b, block_res = selected_block_step(
+                head, 'btd,btkd->btk', temperature, wide, states_b, safe_ids, t_w, sc_w, bs_w,
+                return_residuals=True)
             diff_g = tuple(v for v, diff in zip(given_b, diff_flags, strict=True) if diff)
 
             def block_out(z, *dg):
@@ -1989,7 +1990,7 @@ def support_sums(hidden, head: OutputTable, support_ids, pieces, per_block, *, c
             d_z_b, *d_diff_b = pull_block(d_sums)
             d_st_w, at, asc, abs_ = selected_block_step(
                 head, 'btd,btkd->btk', temperature, wide, states_b, safe_ids, t_w, sc_w, bs_w,
-                d_logits=d_z_b, acc=(at, asc, abs_))
+                d_logits=d_z_b, acc=(at, asc, abs_), residuals=block_res)
             return (at, asc, abs_), (d_st_w.astype(h_in.dtype), *d_diff_b)
 
         read = (pieced(h_in, 0), pieced(ids_in, -1),
@@ -2003,7 +2004,8 @@ def support_sums(hidden, head: OutputTable, support_ids, pieces, per_block, *, c
         diff_it = iter(d_diff_blocks)
         d_pieces = tuple(unpieced(next(diff_it), orig) if diff else zero_from_primal(orig)
                          for orig, diff in zip(p_in, diff_flags, strict=True))
-        return (unpieced(d_h_blocks, h_in), d_t, d_sc, d_bs, zero_from_primal(ids_in), *d_pieces)
+        d_h, (d_t, d_sc, d_bs) = with_gradients_formed(unpieced(d_h_blocks, h_in), (d_t, d_sc, d_bs))
+        return (d_h, d_t, d_sc, d_bs, zero_from_primal(ids_in), *d_pieces)
 
     summed = contracted("test_the_lm_heads_hold_every_order_of_their_gradient")(
         linear_tangent(_fwd, _bwd, _run_primal, primal=_run_primal, kind=Protected()))

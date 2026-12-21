@@ -50,6 +50,7 @@ from dew._rime.facts import (
     issued as issue_slots,
     most,
     nvfp4_product,
+    price_emitted,
     quote_emitted,
     rates as unit_rates,
     repeated,
@@ -2464,14 +2465,11 @@ def emitted_launch(
     held = held_of(kernel, target)
     wanted = resident_of(kernel) if planned is None else planned(kernel)
     eff_resident = wanted if held is None else max(1, min(wanted, held))
-    return EmittedLaunch(
-        name=kernel_names.kernel_of(kernel.params.get("name") or "")[0],
-        work=counted.work,
-        programs=launch_programs(kernel),
-        resident=eff_resident,
-        warps=counted.warps,
-        live=counted.live,
-    ), held
+    name = kernel_names.kernel_of(kernel.params.get("name") or "")[0]
+    emitted = EmittedLaunch(
+        name, counted.work, launch_programs(kernel), eff_resident, counted.warps, counted.live,
+    )
+    return emitted, held
 
 
 def quote_launches(
@@ -2479,9 +2477,16 @@ def quote_launches(
     planned: Callable[[jax_core.JaxprEqn], int] | None = None,
 ) -> NativeQuote:
     """Price each emitted launch in `found` on `target` once via `facts.quote_emitted`."""
-    return quote_emitted(tuple(
-        emitted_launch(kernel, counted, target, planned=planned)[0] for kernel, counted in found
-    ), target)
+    return quote_emitted(tuple(emitted_launch(k, c, target, planned=planned)[0] for k, c in found), target)
+
+
+def price_launches(
+    found: Sequence[tuple[jax_core.JaxprEqn, Launched]], target: targets.GpuTarget,
+    family: str | None, *, planned: Callable[[jax_core.JaxprEqn], int] | None = None,
+) -> float:
+    """Price emitted launches via `facts.price_emitted`, quoting only active calibration cells."""
+    emitted = tuple(emitted_launch(k, c, target, planned=planned)[0] for k, c in found)
+    return price_emitted(emitted, target, family)
 
 
 def work_of(kernel) -> Work | None:

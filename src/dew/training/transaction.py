@@ -140,6 +140,10 @@ class Committed:
     finite loss over a gradient that is not trains nothing. None under a loss scale, whose overflow its
     scale backs off from, the step reporting its loss's finiteness, and past the step, whose own finiteness
     the whole of its parts states (`whole_step`)."""
+    admitted: jax.Array | None = None
+    """Post-`DeviceStep` learner admission verdict (`Objective.admit_device`, row 18804): scalar bool `True`
+    when every microbatch of the step passed admission, `False` when rejected before transaction effects,
+    and `None` when no `DeviceStep` runs device admission."""
 
     @classmethod
     def counted(cls, applied, norm, tokens, inspected, **details) -> Committed:
@@ -299,8 +303,13 @@ def outcome_of(step: jax.Array, clock: jax.Array | None, microstep: jax.Array, a
         assert "evaluated" in aux.record, "a recording transaction stacks its evaluations (`recorded`)"
         metrics |= recorded_metrics(aux.record)
     clock = None if clock is None else (clock + consumed).astype(clock.dtype)
+    next_step = step + stepped
+    if committed is not None and committed.admitted is not None:
+        next_step = jnp.where(committed.admitted, next_step, step)
+        clock = None if clock is None else jnp.where(committed.admitted, clock, clock - consumed).astype(
+            clock.dtype)
     finite = jnp.isfinite(loss) if committed is None or committed.finite is None else committed.finite
-    return (step + stepped, clock, loss, metrics, finite, advanced > microstep,
+    return (next_step, clock, loss, metrics, finite, advanced > microstep,
             dataclasses.replace(committed, finite=None) if committed is not None else None)
 
 
@@ -919,6 +928,7 @@ class Realization(Generic[Loss, Effects]):
     aux: Aux[Effects]
     pullback: Callable[[Loss], Variables]
     probed: Callable[[Loss], tuple[Variables, Variables]] | None = None
+    admitted: jax.Array | None = None
     """Where the step summarizes its watched outputs' cotangents (`Watched.cotangents`), the pullback
     that also gives its probes' gradient (`dew.nn.inspection.tapped`), one backward for both."""
 
@@ -1751,10 +1761,13 @@ class Transaction:
             due, recopied, lambda x: (x, uncommitted, *idle), operand)
         return dataclasses.replace(committed, accumulation=state.accumulation), kept, *outputs
 
-    def commit_window(self, state: TrainState, loss: jax.Array, finite: jax.Array
+    def commit_window(self, state: TrainState, loss: jax.Array, finite: jax.Array,
+                      admitted: jax.Array | None = None
                       ) -> tuple[TrainState, jax.Array, jax.Array, Committed]:
-        """Apply the pooled gradient where the window has support. Report its pooled loss on an
-        update and otherwise keep the closing microbatch's loss and finiteness."""
+        """Apply the pooled gradient where the device window is full (`occupancy >= window_size`), has
+        support, and passed device admission (`admitted`) without host-side occupancy syncs (row 18940).
+        Reset the window only when filled and admitted; otherwise keep the closing microbatch's loss,
+        finiteness, and preserved device state (row 18804)."""
         previous = state.accumulation
         if (not self.apart or previous is None or previous.mass is None or previous.gradient is None
                 or state.scale is not None or holds_back(state.opt_state)):
@@ -1762,21 +1775,27 @@ class Transaction:
                              "(`Transaction(apart=True)`), with no loss scale and no held updates")
         pooled = Ratio(previous.statistics[0], previous.mass)
         value, active = pooled.mean()
+        filled = occupancy(previous) >= state.window_size
+        if admitted is not None:
+            filled = filled & admitted
+        due = active & filled
         # Taken as formed (`_finiteness`): its loss read alone, its gradient by its commit's norm.
-        admitted = all_finite(value)
+        finite_val = all_finite(value)
         pending: PendingAttempt = PendingAttempt(
-            occupancy(previous), active, active, value, admitted, jnp.asarray(a=False), pooled,
+            occupancy(previous), due, active, value, finite_val, jnp.asarray(a=False), pooled,
             previous.effects, previous.qk_stats, previous, previous.gradient, amax=previous.amax)
         numerical, rest, inspected, native_finite, norm, *_ = self.committed_when(
-            active, state, pending, admitted)
-        advanced = dataclasses.replace(numerical, **rest, accumulation=_reset(previous))
+            due, state, pending, finite_val)
+        reset_acc = _chosen(filled, _reset(previous), previous)
+        advanced = dataclasses.replace(numerical, **rest, accumulation=reset_acc)
         done = update_applied(state.opt_state, advanced.opt_state)
-        counted = active & done
+        counted = due & done
         logged = jnp.where(counted, value, loss).astype(loss.dtype)
-        summary = Committed.counted(counted, norm, previous.tokens, inspected)
-        return advanced, logged, finite & admitted & native_finite, summary
+        finite_out = jnp.where(due, finite & finite_val & native_finite, finite)
+        summary = Committed.counted(counted, norm, previous.tokens, inspected, admitted=admitted)
+        return advanced, logged, finite_out, summary
 
-    def finish_attempt(self, state, batch, aux, pending, attempt, tokens, probed=None):
+    def finish_attempt(self, state, batch, aux, pending, attempt, tokens, probed=None, admitted=None):
         """Advance the clocks, keeping the original weights and dropping the window on rejection.
         Dynamic scaling gates on finite losses and gradients. A held update also requires a finite
         optimizer state. Longer windows keep their reads until their closing attempt can replay them."""
@@ -1798,6 +1817,8 @@ class Transaction:
         # microbatch's gradient here too would hold an extra reduction live through the split step.
         attempted = all_finite((loss, aux.variables)) if gated else None
         due = pending.due & pending.active & accepted
+        if admitted is not None:
+            due = due & admitted
         held = (tokens if previous is None or previous.tokens is None
                 else TokenCount.add(previous.tokens, tokens))
         numerical, rest, inspected, native_finite, norm, state_finite, unfinite = self.committed_when(
@@ -1847,13 +1868,19 @@ class Transaction:
             # (`whole_step`).
             own = self.objective.reduce_loss(pending.own)[0].astype(loss.dtype)
             loss = jnp.where(counted, loss, own)
+        if admitted is not None:
+            # Reject before any transaction effect (weights, optimizer, EMA, collections, scale, window,
+            # clocks) and latch the verdict on `Committed` for the existing interval boundary (row 18804).
+            advanced = _chosen(admitted, advanced, state)
+            counted = counted & admitted
         return advanced, loss, aux, Committed.counted(
             counted, norm, held, inspected,
             own=pending.own if self.split > 1 else None,
             finite=(accepted if holding else finite) if scale is None else None,
             unfinite_layer=None if pending.applied is None else pending.applied.unfinite_layer,
             unfinite_state=None if scale is None or holding else unfinite if rest else unfinite_state(
-                checked(advanced)))
+                checked(advanced)),
+            admitted=admitted)
 
     @staticmethod
     def _run_norms(params: Variables, runs: Sequence[tuple[str, ...]]) -> Variables:
@@ -2210,7 +2237,7 @@ class Transaction:
         # The variables a host step's forward reads, their projection's arithmetic a program (`Read`).
         reading = Read(self.read) if host else self.read
 
-        def run(state, batch, part, tokens, closes=None, whole=None):
+        def run(state, batch, part, tokens, closes=None, whole=None, admitted=None):
             # The `part`th microbatch of the step's batch is attempt step *
             # split + part, with a draw of its own; the objective's schedules
             # count steps, however many microbatches each is read in. `tokens`
@@ -2297,19 +2324,15 @@ class Transaction:
             if own is not None:
                 realized = dataclasses.replace(realized, aux=dataclasses.replace(realized.aux, record=(
                     recorded_into(state, part, own, replays or [], pending.fill, replayed))))
+            verdict = (realized.admitted if admitted is None else admitted
+                       if realized.admitted is None else (admitted & realized.admitted))
             if not host:
-                # The commit compiles as the host-master step's does, over values
-                # already computed: without the barrier XLA fuses the gradient's
-                # producers into the optimizer's arithmetic, which then rounds
-                # otherwise than the host's compiled commit on the same platform.
-                # One barrier a leaf, so each leaf's update can start as soon as
-                # its own gradient is ready.
                 copied = held_copies(state.compute) if self.size == 1 else {}
                 aux, pending = _computed(realized.aux, pending, copied)
-                return finish(state, batch, aux, pending, attempt, tokens, probed)
+                return finish(state, batch, aux, pending, attempt, tokens, probed, verdict)
             moving, held = apart(state, frozen)
             advanced, loss, aux, committed = finish(
-                moving, batch, realized.aux, pending, attempt, tokens, probed)
+                moving, batch, realized.aux, pending, attempt, tokens, probed, verdict)
             return together(advanced, held), loss, aux, committed
         return run
 
