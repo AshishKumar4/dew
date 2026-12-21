@@ -150,7 +150,7 @@ def test_a_named_prologue_follows_a_widened_operand_without_a_tile_callback():
             assert any(isinstance(c.op, grouped_matmul.MosaicGmm) for c in seen) == expected
 
 
-def test_a_bound_projection_cannot_hide_a_refused_named_consumer():
+def test_a_bound_projection_cannot_hide_a_refused_named_stage():
     from dew import algebra
     from dew.nn.dense import Dense
     from dew.nn.kernels.selection import KernelRefused
@@ -161,13 +161,18 @@ def test_a_bound_projection_cannot_hide_a_refused_named_consumer():
         return layer.apply({"params": {"kernel": w}}, x) * bias[0]
 
     args = [jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in ((256, 512), (512, 256), (256,))]
+    def cast(x, w):
+        return layer.apply({"params": {"kernel": w}}, x.astype(jnp.bfloat16))
+
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        run = algebra.rewritten(scaled, kernels=True)
-        assert jax.eval_shape(run, *args).shape == (256, 256)
-        with generation.chosen(gemm_epilogue="fused"), pytest.raises(KernelRefused) as error:
-            jax.eval_shape(run, *args)
-        assert error.value.choice == generation.Choice.GEMM_EPILOGUE
-        assert error.value.first.code == "scalar_prefetch"
+        # A dynamic scale can be lifted into a vector of columns.
+        with generation.chosen(gemm_epilogue="fused"), generation.routes() as routes:
+            jax.eval_shape(algebra.rewritten(scaled, kernels=True), *args)
+        assert any(r.choice == "gemm_epilogue" and r.kernel == "fused" for r in routes)
+        with generation.chosen(gemm_prologue="fused"), pytest.raises(KernelRefused) as error:
+            jax.eval_shape(algebra.rewritten(cast, kernels=True), args[0].update(dtype=jnp.float32), args[1])
+        assert error.value.choice == generation.Choice.GEMM_PROLOGUE
+        assert error.value.first.code == "dtype_changes"
 
 
 def _weight_gradient(x, dy):

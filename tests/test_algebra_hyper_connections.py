@@ -599,8 +599,10 @@ def test_a_narrowed_read_reports_the_producer_it_keeps_in_the_ordinary_projectio
                and any(variant.refused for variant in region.variants) for region in plan.today)
 
 
-@pytest.mark.parametrize("placement", [None, jax.sharding.AxisType.Auto, jax.sharding.AxisType.Explicit])
-def test_training_keeps_the_same_named_producer_as_a_gated_read_forward(placement):
+@pytest.mark.parametrize(("placement", "width", "length"), [
+    (None, 128, 8), (jax.sharding.AxisType.Auto, 128, 8), (jax.sharding.AxisType.Explicit, 128, 8),
+    (jax.sharding.AxisType.Explicit, 256, 32)])
+def test_training_keeps_the_same_named_producer_as_a_gated_read_forward(placement, width, length):
     from flax import linen as nn
     from jax.sharding import Mesh, NamedSharding
 
@@ -611,8 +613,10 @@ def test_training_keeps_the_same_named_producer_as_a_gated_read_forward(placemen
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.sharding import placing
 
-    site = GatedResidual(HyperConnections(hc_mult=4, hc_lowrank=64, head="gated"), 128, dtype=jnp.bfloat16)
-    streams = jax.ShapeDtypeStruct((2, 8, 4, 128), jnp.bfloat16)
+    rank = width // 2
+    spec = HyperConnections(hc_mult=4, hc_lowrank=rank, head="gated")
+    site = GatedResidual(spec, width, dtype=jnp.bfloat16)
+    streams = jax.ShapeDtypeStruct((2, length, 4, width), jnp.bfloat16)
     params = nn.unbox(jax.eval_shape(site.init, jax.random.key(0), streams))
 
     def forward(variables, x):
@@ -638,11 +642,11 @@ def test_training_keeps_the_same_named_producer_as_a_gated_read_forward(placemen
                 dew.jit(fn).trace(params, streams)
             # The collection includes the original program and its rewritten launches.
             up = [args for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)
-                  and (args := c.arguments.arguments)["kernel"].shape[-2:] == (64, 512)
+                  and (args := c.arguments.arguments)["kernel"].shape[-2:] == (rank, 4 * width)
                   and not args["trans_rhs"]]
             assert any(r.choice == "gemm_prologue" and r.kernel == "fused" for r in routes)
             assert {a["tokens"].shape[0] for a in up if a["hooks"].prologue is not None} == {
-                16 if placement is None else 8}
+                2 * length if placement is None else length}
             assert not any(getattr(form, "narrowed", 0) for a in up for form in a["hooks"].out_forms or ())
 
 
