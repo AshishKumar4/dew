@@ -362,7 +362,8 @@ def _distill_run(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
         return tuple(jax.lax.dynamic_update_slice_in_dim(acc, val, t_start, axis=0)
                      for acc, val in zip(carry, part, strict=True))
 
-    done = _over_tiles((*out_init, *norm_init), total_tokens, token_tile, tok_step)
+    with jax.named_scope("distill_tiled"):
+        done = _over_tiles((*out_init, *norm_init), total_tokens, token_tile, tok_step)
     shaped = tuple(layout.unflatten(v) for v in done)
     return shaped[:n_outs], shaped[n_outs:]
 
@@ -551,13 +552,14 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
         ref_cap=ref_cap, excluded=excluded, s_prec=s_prec, t_prec=t_prec, s_op=s_op, t_op=t_op, work=work,
         t_work=t_work, kl_work=kl_work, unit_temp=unit_temp)
 
-    d_states, d_table, d_cap, d_columns = _over_tiles(
-        (tuple(_token_sum((layout.total_tokens, layout.features), work,
-                          layout.local_vocab, layout.vocab_tile)),
-         jnp.zeros(s_table.shape, table.dtype) if table_live else None,
-         None if cap is None else running_sum(jnp.shape(cap), work),
-         jax.tree.map(lambda terms: jnp.zeros(terms.shape, work), columns)),
-        layout.local_vocab, layout.vocab_tile, vocabulary)
+    with jax.named_scope("distill_tiled"):
+        d_states, d_table, d_cap, d_columns = _over_tiles(
+            (tuple(_token_sum((layout.total_tokens, layout.features), work,
+                              layout.local_vocab, layout.vocab_tile)),
+             jnp.zeros(s_table.shape, table.dtype) if table_live else None,
+             None if cap is None else running_sum(jnp.shape(cap), work),
+             jax.tree.map(lambda terms: jnp.zeros(terms.shape, work), columns)),
+            layout.local_vocab, layout.vocab_tile, vocabulary)
     d_table_out = _scatter_axes(d_table, table_axes) if d_table is not None else zero_from_primal(table)
     d_columns = jax.tree.map(lambda g, t: g.astype(t.dtype), d_columns, columns)
     d_states = running_total(d_states)

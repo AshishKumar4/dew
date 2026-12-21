@@ -1970,17 +1970,18 @@ def _check_sm103_distillation_hlo(short_batch, long_batch) -> None:
             (n, i.op, i.dims) for n, i in instrs.items()
             if (i.op == "dot" or "dot" in i.fused
                 or (i.op == "custom-call" and i.flops is not None and i.flops > 0))
-            and any("_distill_" in t or "head_distillation" in t for t in i.traced)
+            and any("distill_tiled" in t for t in i.traced)
             and i.dims
         ]
-        assert distill_ops, "expected traced _distill_ contractions in compiled sm103 HLO"
+        assert distill_ops, "expected traced distill_tiled contractions in compiled sm103 HLO"
         assert any(20 in dims and any(d <= 4 for d in dims) for _, _, dims in distill_ops), distill_ops
         bad = [(n, op, dims) for n, op, dims in distill_ops if forbidden_vocab.intersection(dims)]
         assert not bad, bad
 
     # Long-token table-gather regime on `fsdp=2`: gathers bf16 tables, never f32 tables.
     fsdp_mesh = MeshSpec(fsdp=2).build(sm103_devs)
-    c_long = compile_on(hlo_obj, fsdp_mesh, "fsdp", long_batch)
+    wide_long = {TEXT_KEY: jnp.tile(long_batch[TEXT_KEY], (2, 1))}
+    c_long = compile_on(hlo_obj, fsdp_mesh, "fsdp", wide_long)
     in_long = hlo_instructions(c_long)
     assert "bf16" in {i.element for i in in_long.values() if i.op == "all-gather"}
     assert not any(
