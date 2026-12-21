@@ -25,16 +25,17 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 MEASURED = """
 import atexit, json, os, runpy, sys
-import jax
 from dew.telemetry.instrumentation import compilation_cache_counts, count_compilation_cache
 from dew.telemetry.compiles import Compiles
 stage, out, *argv = sys.argv[1:]
 # The script's own directory first, as `python script.py` puts it, for the modules beside it.
 sys.path[0] = os.path.dirname(os.path.abspath(argv[0]))
+import peak_memory
 count_compilation_cache()
 needed = Compiles(None).__enter__()
 
@@ -42,9 +43,8 @@ needed = Compiles(None).__enter__()
 def report():
     if stage == "measure":
         loaded = compilation_cache_counts().get("train/cache_hits", 0)
-        peaks = [(device.memory_stats() or {}).get("peak_bytes_in_use") for device in jax.local_devices()]
         with open(out, "w") as written:
-            json.dump({"compiled": needed.count - int(loaded), "peaks": peaks}, written)
+            json.dump({"compiled": needed.count - int(loaded), "peaks": peak_memory.local_peaks()}, written)
 
 
 atexit.register(report)
@@ -64,6 +64,21 @@ class CompiledWhileMeasured(RuntimeError):
     def __init__(self, message: str, compiled: int):
         super().__init__(message)
         self.compiled = compiled
+
+
+def local_peaks() -> list[int | None]:
+    """Each local device's allocator high-water (`peak_bytes_in_use`), or None where a device reports none."""
+    import jax
+
+    return [(device.memory_stats() or {}).get("peak_bytes_in_use") for device in jax.local_devices()]
+
+
+def max_peak(peaks: Sequence[int | None] | None) -> int | None:
+    """Maximum across `peaks` only when every local device reported a peak; None if any device is missing."""
+    if not peaks:
+        return None
+    kept = [held for held in peaks if held is not None]
+    return max(kept) if len(kept) == len(peaks) else None
 
 
 def keeps_high_water() -> bool:

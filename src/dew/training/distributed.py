@@ -321,22 +321,29 @@ frozen tree (`dew.state.apart`, `dew.training._candidates.step_program`), before
 it runs."""
 
 
-def step_reads(executable: jax.stages.Compiled, signature: Signature) -> tuple[bool, ...]:
-    """Which leaves of its batch (`STEP_BATCH`) a compiled step reads,
-    in the leaf order of the batch's own `signature` (`batch_signature`):
-    those the executable kept, where JAX pruned the rest
-    (`jax.stages.Compiled.input_shardings` names no sharding for those). A
-    field the batch holds as None, as an optional part of `Coordinates`, is
-    None in the shardings too and no leaf of the batch, so the batch's tree,
-    not the shardings', says where its leaves are."""
-    arguments, _ = executable.input_shardings
+def step_reads(executable: jax.stages.Compiled, signature: Signature, *,
+               prepare: jax.stages.Compiled | None = None) -> tuple[bool, ...]:
+    """Which leaves of its batch (`STEP_BATCH`) a compiled step (and optional split `prepare` companion;
+    row 18946) reads, in the leaf order of the batch's own `signature` (`batch_signature`): those any
+    consuming executable kept, where JAX pruned the rest (`jax.stages.Compiled.input_shardings` names no
+    sharding for those). A field the batch holds as None, as an optional part of `Coordinates`, is None in
+    the shardings too and no leaf of the batch, so the batch's tree, not the shardings', says where its
+    leaves are."""
     tree, _ = signature
-    placed = arguments[STEP_BATCH]
-    # A field the step adds to the batch it fetched (a drawn pass count, `LOOP_PASSES`) is none of its leaves.
     fetched = tree.unflatten(range(tree.num_leaves))
-    if isinstance(placed, dict) and isinstance(fetched, dict):
-        placed = {name: placed[name] for name in fetched}
-    return tuple(sharding is not None for sharding in tree.flatten_up_to(placed))
+
+    def _mask(compiled: jax.stages.Compiled, arg_index: int) -> tuple[bool, ...]:
+        arguments, _ = compiled.input_shardings
+        placed = arguments[arg_index]
+        # A field the step adds to the batch it fetched (`LOOP_PASSES`) is none of its leaves.
+        if isinstance(placed, dict) and isinstance(fetched, dict):
+            placed = {name: placed[name] for name in fetched}
+        return tuple(sharding is not None for sharding in tree.flatten_up_to(placed))
+
+    step_mask = _mask(executable, STEP_BATCH)
+    if prepare is None:
+        return step_mask
+    return tuple(a or b for a, b in zip(step_mask, _mask(prepare, 0), strict=True))
 
 
 @dataclasses.dataclass

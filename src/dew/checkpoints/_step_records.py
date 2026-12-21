@@ -6,6 +6,7 @@ save share."""
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import json
@@ -113,18 +114,20 @@ class Selected:
         recovery = checkpoints._recovering(step) if local == step else None
         selected = agreed("resume metadata", lambda: None if recovery and recovery.lost else metadata())
         if recovery is not None:
-            # Holders supply both custom metadata and commit timestamp to lost replicas.
+            # Holders supply both custom metadata and canonical holder commit timestamp to all ranks.
             def held() -> JSON:
                 assert selected is not None
                 return {"custom": json_value(selected.custom, "local checkpoint"),
                         "commit": selected.commit_ns}
 
             payload = record(checkpoints._from_holder(recovery.holders, held), "local checkpoint")
+            raw_commit = payload.get("commit")
+            commit_ns = raw_commit if isinstance(raw_commit, int) else None
             if selected is None:
-                raw_commit = payload.get("commit")
-                commit_ns = raw_commit if isinstance(raw_commit, int) else None
                 selected = cls(step, local, record(payload["custom"], "local checkpoint"),
                                commit_ns=commit_ns, attestation_ns=None)
+            else:
+                selected = dataclasses.replace(selected, commit_ns=commit_ns)
         assert selected is not None
         if local == step:
             own_r0 = selected.commit_ns if (jax.process_index() == 0
@@ -159,15 +162,25 @@ def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:
 
 
 def step_record(tree: Mapping[str, object], deltas: Mapping[str, list[str]], laid: _Laid,
-                control: dict | None, artifact: JSON, identity: str) -> dict:
+                control: dict | None, artifact: JSON, identity: str, *,
+                saved: bytes | None = None,
+                profile_deltas: Mapping[str, list[str]] | None = None,
+                delta_encoding: str | None = None) -> dict:
     """Metadata shared by both tiers. The control snapshot belongs to this exact update. Record the
-    writer's environment when the step carries a cursor, so data resume can explain a mismatch."""
+    writer's environment when the step carries a cursor, so data resume can explain a mismatch, and mark
+    `ramp_stated` when the cursor already states its ramp policy so modern saves skip legacy ramp
+    migration (row 18805)."""
     from dew.data.plan import running_environment
+    from dew.data.ramp import needs_ramp_steps
 
+    ramp_stated = "position" in tree and saved is not None and not needs_ramp_steps(saved)
     return {"deltas": dict(deltas), "control": copy.deepcopy(control or {}), "rung": laid.rung,
             "artifact": artifact, "training": laid.training, "boxed": boxed_record(laid.boxed),
             "keys": key_record(tree), "save": identity,
-            **({"environment": running_environment()} if "position" in tree else {})}
+            **({"profile_deltas": dict(profile_deltas)} if profile_deltas else {}),
+            **({"delta_encoding": delta_encoding} if delta_encoding is not None else {}),
+            **({"environment": running_environment()} if "position" in tree else {}),
+            **({"ramp_stated": True} if ramp_stated else {})}
 
 
 def key_record(tree: Mapping[str, object] | None) -> dict[str, str]:
@@ -212,6 +225,117 @@ def _row(table: dict, index: int) -> bytes:
 LEGACY_RAMP_FILE = "legacy_ramp.json"
 """Frozen `(step, save)`-bound ramp provenance captured before `run.json` is overwritten on resume."""
 
+ADAPTATION_PROVENANCE_FILE = "adaptation_provenance.json"
+"""Explicit `(step, save)`-bound `ADAPTATION_WEIGHTED` migration provenance for markerless training-only
+checkpoints lacking both `artifact["adaptation"]` and a resolvable writer revision (row 18849)."""
+
+
+def adaptation_clean_revision(custom: Mapping[str, object]) -> str | None:
+    """Return the saved writer revision when `custom["environment"]` records a clean build (row 18947)."""
+    env = custom.get("environment")
+    if isinstance(env, Mapping) and env.get("clean") is True and isinstance(rev := env.get("revision"), str):
+        return rev
+    return None
+
+
+def adaptation_generation_id(custom: Mapping[str, object], commit_ns: int | None = None) -> str:
+    """Attested generation identity for `ADAPTATION_PROVENANCE_FILE`: `custom["save"]` when present,
+    or `commit_timestamp_nsecs` for legacy headers lacking a save ID (never descriptive metadata)."""
+    raw_save = custom.get("save")
+    if isinstance(raw_save, str) and raw_save:
+        return f"save:{raw_save}"
+    if isinstance(commit_ns, int):
+        return f"commit:{commit_ns}"
+    raise ValueError("checkpoint header lacks both save ID and commit timestamp to attest its generation")
+
+
+def selected_generation(checkpoints: Checkpoints, step: int) -> tuple[Mapping[str, object], int | None]:
+    """Return `(custom_metadata, canonical_commit_ns)` for `step`, sharing one pool-wide holder
+    commit timestamp across all ranks for local saves (both all-present and recovered; row 18849)."""
+    local = step == checkpoints._local_latest()
+    custom = checkpoints._custom_of(step)
+    commit_ns, attestation_ns = _commit_origin(checkpoints, step, local=local)
+    return custom, (attestation_ns if attestation_ns is not None else commit_ns)
+
+
+def selected_generations(checkpoints: Checkpoints, step: int
+                         ) -> tuple[Mapping[str, object], tuple[int | None, ...]]:
+    """Return `(custom_metadata, attested_commit_ns_tuple)` for binding `step` at migration time.
+    For multi-process markerless local saves, collects every verified holder's Orbax commit timestamp so
+    exact resume survives losing rank 0 without rebinding (row 19020)."""
+    local = step == checkpoints._local_latest()
+    custom, canonical = selected_generation(checkpoints, step)
+    raw_save = custom.get("save")
+    if (isinstance(raw_save, str) and raw_save) or not local or pool_size() == 1:
+        return custom, (canonical,)
+    recovery = checkpoints._recovering(step)
+    all_commits = from_every_process(_header_commit_ns(checkpoints, step, local=True))
+    holders = None if recovery is None else recovery.holders
+    attested: list[int | None] = [
+        ts for rank, ts in enumerate(all_commits)
+        if isinstance(ts, int) and (holders is None or rank in holders)
+    ]
+    if canonical is not None and canonical not in attested:
+        attested.insert(0, canonical)
+    return custom, (tuple(dict.fromkeys(attested)) or (canonical,))
+
+
+def bind_adaptation_weighted(directory: str | Checkpoints, step: int | str | None = None, *,
+                             weighted: bool, custom: Mapping[str, object] | None = None,
+                             commit_ns: int | Sequence[int | None] | None = None) -> None:
+    """Persist an explicit `(step, generation)` `ADAPTATION_WEIGHTED` provenance binding without erasing
+    coexisting durable/local generations at the same numeric step (rows 18849, 19020)."""
+    if not isinstance(directory, str):
+        directory.bind_adaptation_weighted(step, weighted=weighted)
+        return
+    if not isinstance(step, int):
+        raise TypeError(f"step must be an int when binding by directory path, got {step!r}")
+    root = epath.Path(directory)
+    if custom is None:
+        header = step_header(root / str(step))
+        if header is None:
+            raise ValueError(f"checkpoint {step} in {directory} does not exist")
+        custom = header.custom_metadata or {}
+        commit_ns = header.commit_timestamp_nsecs
+    commits: tuple[int | None, ...] = (
+        (commit_ns,) if commit_ns is None or isinstance(commit_ns, int) else tuple(commit_ns))
+    generations = tuple(dict.fromkeys(adaptation_generation_id(custom, ts) for ts in commits))
+    path = root / ADAPTATION_PROVENANCE_FILE
+    existing = _read_json_mapping(path)
+    raw_steps = existing.get("steps") if isinstance(existing, Mapping) else None
+    steps: dict[str, dict[str, bool]] = {}
+    if isinstance(raw_steps, Mapping):
+        for key, value in raw_steps.items():
+            if not isinstance(value, Mapping):
+                continue
+            old_gen, old_w = value.get("generation"), value.get("weighted")
+            if isinstance(old_gen, str) and isinstance(old_w, bool):
+                steps[str(key)] = {old_gen: old_w}
+            else:
+                entries = {str(gk): gv for gk, gv in value.items() if isinstance(gv, bool)}
+                if entries:
+                    steps[str(key)] = entries
+    by_gen = dict(steps.get(str(step), {}))
+    for generation in generations:
+        by_gen[generation] = bool(weighted)
+    steps[str(step)] = by_gen
+    write_atomically(path, json.dumps({"steps": steps}, indent=2, sort_keys=True))
+
+
+def bound_adaptation_weighted(directory: str, step: int, generation: str) -> bool | None:
+    """Return an explicitly bound `ADAPTATION_WEIGHTED` boolean for `(step, generation)` in `directory`."""
+    path = epath.Path(directory) / ADAPTATION_PROVENANCE_FILE
+    loaded = _read_json_mapping(path)
+    steps = loaded.get("steps") if isinstance(loaded, Mapping) else None
+    entry = steps.get(str(step)) if isinstance(steps, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return None
+    if isinstance(found := entry.get(generation), bool):
+        return found
+    if entry.get("generation") == generation and isinstance(legacy := entry.get("weighted"), bool):
+        return legacy
+    return None
+
 
 @dataclasses.dataclass(frozen=True)
 class StepProvenance:
@@ -225,23 +349,74 @@ class StepProvenance:
     attestation_ns: int | None = None
 
 
-def _read_local_attested_json(path: epath.Path, attestation_ns: int,
-                              run_directory: str) -> Mapping[str, object] | None:
-    """Open local `run.json` once, fstat that exact descriptor against `attestation_ns`, verify the journal,
-    and decode the same descriptor's bytes so concurrent atomic replacement cannot split mtime and body."""
+_PRESERVED_RUN_DIR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_PRESERVED_RUN_DIR", default=None)
+
+
+@contextlib.contextmanager
+def preserved_run_directory(run_directory: str) -> Iterator[None]:
+    """Mark `run_directory` as already preserved during an enclosing `RunConfig.train` save so
+    `RunConfig.save` skips repeating tier scans for that directory while still preserving any other
+    directory written by a subclass override (row 18805)."""
+    token = _PRESERVED_RUN_DIR.set(str(epath.Path(run_directory)))
+    try:
+        yield
+    finally:
+        _PRESERVED_RUN_DIR.reset(token)
+
+
+def _read_local_json_with_mtime(path: epath.Path) -> tuple[Mapping[str, object], int] | None:
+    """Open local `run.json` once, fstat its descriptor, and decode its JSON mapping from that exact fd."""
     raw = str(path)
     if "://" in raw:
         return None
     content: bytes | None = None
+    mtime_ns: int | None = None
     with contextlib.suppress(OSError), open(raw, "rb") as handle:
-        if os.fstat(handle.fileno()).st_mtime_ns <= attestation_ns:
-            content = handle.read()
-    if content is None or _journal_overwritten(run_directory, attestation_ns):
+        mtime_ns = os.fstat(handle.fileno()).st_mtime_ns
+        content = handle.read()
+    if content is None or mtime_ns is None:
         return None
     parsed: object = None
     with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
         parsed = json.loads(content)
-    return parsed if isinstance(parsed, Mapping) else None
+    return (parsed, mtime_ns) if isinstance(parsed, Mapping) else None
+
+
+def _latest_journal_run_ns(run_directory: str) -> int | None:
+    """Newest `RunRecord` timestamp (ns) in local `tracking/records.jsonl`, read once (row 18805)."""
+    if "://" in run_directory:
+        return None
+    journal = epath.Path(run_directory) / "tracking" / "records.jsonl"
+    if not journal.exists():
+        return None
+    lines: list[str] = []
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        lines = journal.read_text().splitlines()
+    latest: int | None = None
+    for line in lines:
+        entry: object = None
+        with contextlib.suppress(json.JSONDecodeError):
+            entry = json.loads(line)
+        if isinstance(entry, Mapping) and entry.get("type") == "RunRecord":
+            recorded_at = entry.get("time")
+            if isinstance(recorded_at, (int, float)):
+                stamp = int(recorded_at * 1_000_000_000)
+                latest = stamp if latest is None or stamp > latest else latest
+    return latest
+
+
+def _read_local_attested_json(path: epath.Path, attestation_ns: int,
+                              run_directory: str) -> Mapping[str, object] | None:
+    """Open local `run.json` once, fstat that exact descriptor against `attestation_ns`, verify the journal,
+    and decode the same descriptor's bytes so concurrent atomic replacement cannot split mtime and body."""
+    found = _read_local_json_with_mtime(path)
+    if found is None:
+        return None
+    parsed, mtime_ns = found
+    if mtime_ns > attestation_ns or _journal_overwritten(run_directory, attestation_ns):
+        return None
+    return parsed
 
 
 def _read_json_mapping(path: epath.Path) -> Mapping[str, object] | None:
@@ -255,23 +430,8 @@ def _read_json_mapping(path: epath.Path) -> Mapping[str, object] | None:
 
 def _journal_overwritten(run_directory: str, commit_ns: int) -> bool:
     """Whether a local `tracking/records.jsonl` records a `RunRecord` started after `commit_ns`."""
-    if "://" in run_directory:
-        return False
-    journal = epath.Path(run_directory) / "tracking" / "records.jsonl"
-    if not journal.exists():
-        return False
-    lines: list[str] = []
-    with contextlib.suppress(OSError, UnicodeDecodeError):
-        lines = journal.read_text().splitlines()
-    for line in lines:
-        entry: object = None
-        with contextlib.suppress(json.JSONDecodeError):
-            entry = json.loads(line)
-        if isinstance(entry, Mapping) and entry.get("type") == "RunRecord":
-            recorded_at = entry.get("time")
-            if isinstance(recorded_at, (int, float)) and int(recorded_at * 1_000_000_000) > commit_ns:
-                return True
-    return False
+    latest = _latest_journal_run_ns(run_directory)
+    return latest is not None and latest > commit_ns
 
 
 def _header_commit_ns(checkpoints: Checkpoints, step: int, *, local: bool) -> int | None:
@@ -388,13 +548,17 @@ def _directory_step_header(directory: epath.Path) -> tuple[int, ocp.metadata.Ste
     return None if header is None else (step, header)
 
 
-def _latest_directory_provenances(run_directory: str) -> list[StepProvenance]:
-    """Provenances for every eligible outgoing resume generation across `run_directory` (its newest
+def _latest_directory_provenances(
+    run_directory: str, *, outgoing_raw: Mapping[str, object] | None = None,
+) -> list[StepProvenance]:
+    """Provenances for every eligible outgoing legacy resume generation across `run_directory` (its newest
     resumable durable step) and the outgoing `run.json`'s own rank-0 local tier (its newest resumable local
-    step when at least as new as the durable step), ordered local-first."""
+    step when at least as new as the durable step), ordered local-first, skipping modern saves whose headers
+    already record `ramp_stated` (row 18805)."""
     root = epath.Path(run_directory)
     durable = _directory_step_header(root)
-    local_root = _recorded_local_dir(_read_json_mapping(root / "run.json"))
+    raw_run = _read_json_mapping(root / "run.json") if outgoing_raw is None else outgoing_raw
+    local_root = _recorded_local_dir(raw_run)
     local = _directory_step_header(epath.Path(local_root) / "process0") if local_root is not None else None
     selected: list[tuple[int, ocp.metadata.StepMetadata]] = []
     if local is not None and (durable is None or local[0] >= durable[0]):
@@ -403,7 +567,10 @@ def _latest_directory_provenances(run_directory: str) -> list[StepProvenance]:
         selected.append(durable)
     found: list[StepProvenance] = []
     for step, header in selected:
-        raw_save = (header.custom_metadata or {}).get("save")
+        custom = header.custom_metadata or {}
+        if custom.get("ramp_stated") is True:
+            continue
+        raw_save = custom.get("save")
         save = raw_save if isinstance(raw_save, str) else None
         commit = header.commit_timestamp_nsecs
         commit_ns = commit if isinstance(commit, int) else None
@@ -449,39 +616,60 @@ def _step_ramp_record(provenance: StepProvenance) -> Mapping[str, object] | None
     return _read_local_attested_json(root / "run.json", provenance.attestation_ns, provenance.run_directory)
 
 
-def preserve_legacy_ramp(run_directory: str, extra: Sequence[StepProvenance] = ()) -> None:
+def preserve_legacy_ramp(run_directory: str, extra: Sequence[StepProvenance] = (), *,
+                         admitted_modern: bool = False, incoming_ramped: bool = True) -> None:
     """Freeze all attested outgoing legacy generations across `run_directory`, its outgoing `run.json`'s
     rank-0 local tier, and any already-admitted generation in `extra` once before `run.json` is overwritten,
     so an interrupted relaxed resume, moved local tier, local-tier loss, or direct `RunConfig.save` keeps
-    every attested generation's ramp and never attributes the new `run.json`'s ramp to an older cursor."""
+    every attested generation's ramp and never attributes the new `run.json`'s ramp to an older cursor.
+    Skips remote URIs without an existing sidecar (where mutable `run.json` is never attested), modern
+    self-describing saves, unramped-to-unramped overwrites (where neither outgoing nor incoming `run.json`
+    states a ramp), and repeated calls for the same directory, reading outgoing facts and each distinct
+    legacy generation once (row 18805)."""
     from dew.data.ramp import recorded_ramp_record
 
+    if "://" in run_directory:
+        return
     root = epath.Path(run_directory)
-    legacy_file = root / LEGACY_RAMP_FILE
-    if legacy_file.exists() or not (root / "run.json").exists():
-        return
     same_dir = str(root)
-    scoped_extra = tuple(entry for entry in extra if str(epath.Path(entry.run_directory)) == same_dir)
-    candidates = (*_latest_directory_provenances(run_directory), *scoped_extra)
-    if not candidates:
+    legacy_file = root / LEGACY_RAMP_FILE
+    if "://" in same_dir or _PRESERVED_RUN_DIR.get() == same_dir or legacy_file.exists():
         return
-    steps: dict[str, list[dict[str, object]]] = {}
-    seen: set[tuple[int, str | None, int | None]] = set()
-    for candidate in candidates:
-        raw = _step_ramp_record(candidate)
-        attested = None if raw is None else recorded_ramp_record(raw)
-        if attested is None:
+    if admitted_modern and not extra:
+        return
+    outgoing = _read_local_json_with_mtime(root / "run.json")
+    if outgoing is None:
+        return
+    outgoing_raw, outgoing_mtime_ns = outgoing
+    attested = recorded_ramp_record(outgoing_raw)
+    scoped_extra = tuple(entry for entry in extra if str(epath.Path(entry.run_directory)) == same_dir)
+    if attested is None and not incoming_ramped and not scoped_extra:
+        return
+    directory_candidates = _latest_directory_provenances(run_directory, outgoing_raw=outgoing_raw)
+    # Deduplicate distinct legacy generations before attesting so an unattested `extra` cannot shadow a
+    # valid durable entry (row 17939) and each generation is attested at most once (row 18805).
+    distinct: dict[tuple[int, str | None, int | None], StepProvenance] = {}
+    for candidate in (*directory_candidates, *scoped_extra):
+        if not candidate.is_latest or candidate.attestation_ns is None:
             continue
         identity = (candidate.step, candidate.save,
                     None if candidate.save is not None else candidate.commit_ns)
-        if identity in seen:
-            continue
-        seen.add(identity)
-        steps.setdefault(str(candidate.step), []).append({
-            "save": candidate.save,
-            **({} if candidate.save is not None else {"commit": candidate.commit_ns}),
-            "record": attested,
-        })
+        distinct.setdefault(identity, candidate)
+    if not distinct:
+        return
+    journal_latest = None if attested is None else _latest_journal_run_ns(run_directory)
+    steps: dict[str, list[dict[str, object]]] = {}
+    if attested is not None:
+        for candidate in distinct.values():
+            assert candidate.attestation_ns is not None
+            if outgoing_mtime_ns > candidate.attestation_ns or (
+                    journal_latest is not None and journal_latest > candidate.attestation_ns):
+                continue
+            steps.setdefault(str(candidate.step), []).append({
+                "save": candidate.save,
+                **({} if candidate.save is not None else {"commit": candidate.commit_ns}),
+                "record": attested,
+            })
     write_atomically(legacy_file, json.dumps({"steps": steps}, indent=2, sort_keys=True))
 
 

@@ -45,6 +45,46 @@ def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matr
     assert found.fused_seconds >= 4 * 4096 * 4096 * 2 / rate, found
 
 
+def test_a_named_gated_prologue_runs_even_when_the_separate_activation_is_cheaper():
+    from test_algebra_fusion import gated_projection
+
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+    from tools.timing_cases import DENSE
+
+    hidden, width = DENSE["qwen3.5-4b down"]
+    rows = jax.ShapeDtypeStruct((256, hidden), jnp.bfloat16)
+    weight = jax.ShapeDtypeStruct((hidden, width), jnp.bfloat16)
+
+    def with_bias(gate, up, down, bias):
+        return gated_projection(gate, up, down) + bias
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        for stage in ("xla", "fused"):
+            with generation.chosen(gemm_prologue=stage), tuning.seen() as launched:
+                jax.jit(algebra.rewritten(with_bias, kernels=True)).trace(
+                    rows, rows, weight, jax.ShapeDtypeStruct((width,), jnp.bfloat16))
+            hooks, = [entry.arguments.arguments["hooks"] for entry in launched
+                      if isinstance(entry.op, grouped_matmul.MosaicGmm)]
+            assert (hooks.prologue is not None) == (stage == "fused")
+
+
+def test_a_named_stage_can_select_its_launch_without_overriding_a_named_product():
+    from test_algebra_fusion import converted_gradient
+
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    rows = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
+    matrix = jax.ShapeDtypeStruct((2560, 4096), jnp.bfloat16)
+    for choices, fused in (({}, False), ({"gemm_epilogue": "fused"}, True),
+                           ({"gemm_epilogue": "fused", "grouped_matmul": "xla"}, False)):
+        with generation.assumed("sm90"), generation.chosen(**choices), tuning.seen() as launched:
+            jax.jit(algebra.rewritten(converted_gradient, kernels=True)).trace(rows, matrix)
+        assert any(isinstance(c.op, grouped_matmul.MosaicGmm)
+                   and c.arguments.arguments["hooks"].epilogue is not None for c in launched) == fused
+
+
 def _gated(x, w, up):
     """A gated product's region: the product's logistic gate times its side's rows."""
     product = fused_gemm.product(x, w, out_dtype=jnp.float32)

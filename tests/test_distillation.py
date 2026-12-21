@@ -428,8 +428,8 @@ def test_a_checkpoint_recording_no_weighting_of_its_targets_resumes_unweighed_an
         written = Objective.training_record(self)
         return {name: value for name, value in written.items() if name != "token_weights"}
 
-    def unrecorded(*fields) -> dict:
-        return {name: value for name, value in step_record(*fields).items() if name != "training"}
+    def unrecorded(*fields, **kwargs) -> dict:
+        return {name: value for name, value in step_record(*fields, **kwargs).items() if name != "training"}
 
     tokens = {TEXT_KEY: jax.random.randint(jax.random.key(1), (jax.device_count(), 9), 1, 64, jnp.int32)}
     with monkeypatch.context() as patched:

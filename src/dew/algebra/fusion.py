@@ -812,6 +812,9 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
         first = min(place for var in made for place in index.readers[var])
         fewer.append(_planned(jaxpr, Region(places, region_inputs(jaxpr, sorted(computed)), made, first,
                                             product, region.form, region.prologue)))
+    # If the pair loses, keep the requested producer ahead of an optional consumer.
+    if len(fewer) == 2 and generation.kernel_named(generation.Choice.GEMM_PROLOGUE) == "fused":
+        fewer.reverse()
     return fewer
 
 
@@ -1946,9 +1949,14 @@ def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
 
     plan = region.narrowed
     assert plan is not None
-    if select(fused_gemm.EPILOGUE, fused_gemm.Tiling((plan.read.ways, plan.width))).kernel != 'fused':
+    epilogue = select(fused_gemm.EPILOGUE, fused_gemm.Tiling((plan.read.ways, plan.width)))
+    if epilogue.kernel != 'fused':
         named = fused_gemm.Analysis(None, None, None, refused="the call names XLA's for a product's epilogue")
         return RegionDecision(taken=False, launchable=False, launched=True, analysis=named)
+    if plan.plain.prologue and generation.kernel_named(generation.Choice.GEMM_PROLOGUE) == "fused":
+        # The narrowed read starts from unmodified rows. Try the original
+        # region, which can run the requested prologue, before dropping it.
+        return RegionDecision(taken=False, launchable=False, launched=True)
     mapped = shards.of(index, region)
     shapes = _shapes(region.inputs, laid := shards.plan_of(region, mapped))  # As `analyzed` types them.
     try:
@@ -1961,8 +1969,9 @@ def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
     launch = next((route for route in reversed(found) if route.choice == "grouped_matmul"), None)
     template = launch is not None and launch.refusal is None and launch.kernel != "xla"
     fused, apart, cheaper = _narrowed_priced(index, region, mapped)
-    return RegionDecision(taken=template and cheaper, launchable=False, launched=True,
-                          analysis=fused_gemm.Analysis(None, None, launch, fused, apart, cheaper))
+    return RegionDecision(taken=template and (epilogue.forced == "fused" or cheaper),
+                          launchable=False, launched=True,
+                          analysis=fused_gemm.Analysis(epilogue, None, launch, fused, apart, cheaper))
 
 
 def _narrowed_priced(index: Index, region: Region, mapped: shards.Shards | None
@@ -2325,7 +2334,11 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     # A neighbour joins the kernel only where the kernel with it keeps its residency (KERNEL-TEMPLATES-13, row
     # 9032: `fused_gemm.Analysis.resident`); refused for it, the region is still weighed without its stages.
     # Fused where it is the cheaper (`fused_gemm.Analysis.cheaper`: no more work no rule prices than XLA's).
-    taken = all(map(kernel, stages)) and found.cheaper and found.resident
+    # Cost and residency decide optional stages. An explicit stage choice
+    # still needs a legal launch and may not force an unnamed neighbour in
+    # with it. When those disagree, _fewer tries each stage on its own.
+    named = all(stage is not None and stage.forced == "fused" for stage in stages[1:])
+    taken = all(map(kernel, stages)) and (named or (found.cheaper and found.resident))
     if taken or not all(map(kernel, stages[1:])) or not kernel(found.epilogue):
         return RegionDecision(taken, launchable, launched, found)
     mapped = shards.of(index, region)

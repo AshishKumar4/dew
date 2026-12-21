@@ -115,6 +115,9 @@ class Book(NamedTuple):
     closed_commits: jax.Array
     closed_training: jax.Array
     closed_scored: jax.Array
+    rejected: jax.Array
+    """The first step since the last check rejected by post-`DeviceStep` learner admission
+    (`Committed.admitted`, row 18804), by its place among them (`stepped`, from 1), 0 for none."""
 
 
 def _zeros(loss: jax.Array | jax.ShapeDtypeStruct) -> tuple[np.ndarray, ...]:
@@ -124,7 +127,7 @@ def _zeros(loss: jax.Array | jax.ShapeDtypeStruct) -> tuple[np.ndarray, ...]:
             np.zeros((2,), np.uint32), np.zeros((), dtype), np.zeros((), np.int32), np.zeros((2,), np.uint32),
             np.full((), -1, np.int32), np.zeros((), np.int32), np.zeros((), np.int32), np.zeros((), dtype),
             np.zeros((), dtype), np.zeros((), np.int32), np.array([-1, 0], np.int32), np.zeros((), np.int32),
-            np.zeros((), np.int32), np.zeros((), dtype), np.zeros((2,), np.uint32))
+            np.zeros((), np.int32), np.zeros((), dtype), np.zeros((2,), np.uint32), np.zeros((), np.int32))
 
 
 def fresh_book(loss: jax.Array) -> Book:
@@ -158,7 +161,8 @@ def streak_of(book: Book) -> Streak:
     """What `book`'s steps that were not finite left (`Streak`), on the devices, one program: a run's start
     compiled ahead holds it (`dew.training.ahead`), so its first check compiles nothing."""
     return Streak(jnp.stack([book.worst_bad_run, book.unfinite_layer, book.first_bad, book.stepped,
-                             book.broken, *book.broken_state]), jnp.stack([book.bad_loss, book.bad_norm]))
+                             book.broken, *book.broken_state, book.rejected]),
+                  jnp.stack([book.bad_loss, book.bad_norm]))
 
 
 @program
@@ -187,6 +191,8 @@ def bookkeep(book: Book, loss: jax.Array, finite: jax.Array, committed: Committe
     work, read = book.training + training, TokenCount.add(book.scored, scored)
     # The counts through the latest step that committed an update (`Book.closed`).
     commit = jnp.asarray(a=False) if committed is None else committed.count > 0
+    rejected = (jnp.asarray(a=False) if committed is None or committed.admitted is None
+                else (~committed.admitted) & (book.rejected == 0))
     return Book(book.loss + loss.astype(dtype), bad_run, jnp.maximum(book.worst_bad_run, bad_run),
                 work, TokenCount.add(book.tokens, tokens), norms, commits, read, layer.astype(jnp.int32),
                 stepped, jnp.where(first, stepped, book.first_bad),
@@ -196,7 +202,8 @@ def bookkeep(book: Book, loss: jax.Array, finite: jax.Array, committed: Committe
                 jnp.where(commit, stepped, book.closed),
                 jnp.where(commit, commits, book.closed_commits).astype(book.closed_commits.dtype),
                 jnp.where(commit, work, book.closed_training).astype(book.closed_training.dtype),
-                jnp.where(commit, read, book.closed_scored))
+                jnp.where(commit, read, book.closed_scored),
+                jnp.where(rejected, stepped, book.rejected))
 
 
 class _Watch:
@@ -402,7 +409,7 @@ class Interval:
         book, fresh = self.book, self.fresh
         self.book = book._replace(worst_bad_run=fresh.worst_bad_run, unfinite_layer=fresh.unfinite_layer,
                                   first_bad=fresh.first_bad, stepped=fresh.stepped, broken=fresh.broken,
-                                  broken_state=fresh.broken_state)
+                                  broken_state=fresh.broken_state, rejected=fresh.rejected)
         return streak_of(book)
 
     def check_finite(self, step: int, display: TrainingDisplay) -> None:
@@ -1043,7 +1050,12 @@ def checked_finite(streak: Streak, step: int, display: TrainingDisplay, *, skips
     path (`kept`): no back-off of the scale brings it back, and a moment gone to infinity stops its parameter
     with every later loss and gradient finite (row 6748). Checked at the logging cadence so the
     step loop never synchronises; detection is late by at most that many steps, never missed."""
-    worst, layer, first, stepped, broken, leaf, leaves = (int(value) for value in streak.counts)
+    worst, layer, first, stepped, broken, leaf, leaves, rejected = (int(value) for value in streak.counts)
+    if rejected:
+        raise ValueError(
+            f"step {step - stepped + rejected} failed objective admission after DeviceStep: "
+            "centered sampler heads must hold finite mass, no NaN/+inf entries, and ids within "
+            "scored output_vocab")
     if broken:
         named = kept[leaf] if 0 <= leaf < len(kept) else f"leaf {leaf}"
         raise RuntimeError(f"step {step - stepped + broken}'s update left {leaves} leaf(s) of its state not "

@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import math
 from collections.abc import Callable
+from typing import Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -114,14 +115,6 @@ def _aligned_selected_term(
     return drop_explicit_axes(term, manual, axis=0), P(), False, manual
 
 
-def _axis_rank(axes: tuple[str, ...], mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh) -> jax.Array:
-    """Linear shard rank along `axes` inside `shard_map`."""
-    rank = jnp.asarray(0, jnp.int32)
-    for axis in axes:
-        rank = rank * mesh.shape[axis] + jax.lax.axis_index(axis)
-    return rank
-
-
 def _sum_optional_grad(
     term: jax.Array | None, sharded: bool, spec: P | None, grad_sharded: jax.Array | None,
     grad_epilogue: jax.Array | None, manual: frozenset[str], overlap: tuple[str, ...],
@@ -139,13 +132,14 @@ def _sum_optional_grad(
 
 
 def _selected_local_terms(
-    mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, vocab_axes: tuple[str, ...],
+    vocab_axes: tuple[str, ...],
     embed_axes: tuple[str, ...], subscripts: str, slice_embed: bool, bf16_round: bool,
     wide: jnp.dtype, precision: jax.lax.PrecisionLike, scale_sharded: bool, bias_sharded: bool,
     loc_tbl: jax.Array,
 ):
     """Build the shard-local unrounded partial-contraction + optional scale/bias lookup callable."""
-    v_rank, e_rank = _axis_rank(vocab_axes, mesh), _axis_rank(embed_axes, mesh)
+    v_rank = jax.lax.axis_index(vocab_axes) if vocab_axes else jnp.int32(0)
+    e_rank = jax.lax.axis_index(embed_axes) if embed_axes else jnp.int32(0)
     v_offset, e_offset = v_rank * loc_tbl.shape[0], e_rank * loc_tbl.shape[1]
 
     def partial_terms(st: jax.Array, ch: jax.Array, tbl: jax.Array,
@@ -256,12 +250,15 @@ def _sharded_block_bwd(
     local_terms: Callable[[jax.Array], Callable], apply_epilogue: Callable, local_fwd: Callable,
     operands: tuple[jax.Array, jax.Array, jax.Array, jax.Array | None, jax.Array | None,
                     jax.Array, jax.Array],
+    residuals: tuple[jax.Array, jax.Array | None, jax.Array | None] | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]:
-    """Shard-mapped wide-cotangent pullback for one selected block across `manual` Explicit axes."""
+    """Shard-mapped wide-cotangent pullback for one selected block across `manual` Explicit axes.
+    When `residuals` (`dot, s_val, b_val`) from the same block's forward are supplied (row 18852), feeds
+    them directly into the epilogue pullback instead of rerunning `local_fwd`."""
     s_spec, c_spec, t_spec, scale_spec, bias_spec = specs
     scale_sharded, bias_sharded = sharded_terms
 
-    def local_bwd(loc_st, loc_ch, loc_tbl, loc_sc, loc_bs, loc_dl, loc_at):
+    def local_bwd(loc_st, loc_ch, loc_tbl, loc_sc, loc_bs, loc_dl, loc_at, loc_res):
         if not table_axes:
             z_sc = None if loc_sc is None else jnp.zeros(loc_sc.shape, wide)
             z_bs = None if loc_bs is None else jnp.zeros(loc_bs.shape, wide)
@@ -276,7 +273,10 @@ def _sharded_block_bwd(
             d_bs_w = None if d_bs_w is None else jax.lax.psum(d_bs_w, sum_t)
             return d_st_w, loc_at + d_tbl_w, d_sc_w, d_bs_w
 
-        _, loc_dot, loc_sv, loc_bv = local_fwd(loc_st, loc_ch, loc_tbl, loc_sc, loc_bs)
+        if loc_res is not None:
+            loc_dot, loc_sv, loc_bv = loc_res
+        else:
+            _, loc_dot, loc_sv, loc_bv = local_fwd(loc_st, loc_ch, loc_tbl, loc_sc, loc_bs)
         sv_w = None if loc_sv is None else loc_sv.astype(wide)
         bv_w = None if loc_bv is None else loc_bv.astype(wide)
         sc_w = None if loc_sc is None else loc_sc.astype(wide)
@@ -322,11 +322,13 @@ def _sharded_block_bwd(
                                     manual, overlap, c_sum)
         return d_st_w, out_at, d_sc_w, d_bs_w
 
+    res_spec = (P() if residuals is None else (
+        c_spec, c_spec if residuals[1] is not None else P(), c_spec if residuals[2] is not None else P()))
     return jax.shard_map(
         local_bwd, mesh=mesh, axis_names=manual,
-        in_specs=(s_spec, c_spec, t_spec, scale_spec, bias_spec, c_spec, t_spec),
+        in_specs=(s_spec, c_spec, t_spec, scale_spec, bias_spec, c_spec, t_spec, res_spec),
         out_specs=(s_spec, t_spec, scale_spec, bias_spec), check_vma=False,
-    )(*operands)
+    )(*operands, residuals)
 
 
 def _align_states(st: jax.Array, chosen: jax.Array, embed_axes: tuple[str, ...],
@@ -343,19 +345,52 @@ def _align_states(st: jax.Array, chosen: jax.Array, embed_axes: tuple[str, ...],
     return st_co
 
 
+@overload
+def selected_block_step(
+    head: OutputTable, subscripts: str, temperature: float, wide: jnp.dtype,
+    states: jax.Array, chosen: jax.Array, table: jax.Array, scale: jax.Array | None,
+    bias: jax.Array | None, *, d_logits: None = None, acc: None = None,
+    return_residuals: Literal[False] = False, residuals: None = None,
+) -> jax.Array: ...
+
+
+@overload
+def selected_block_step(
+    head: OutputTable, subscripts: str, temperature: float, wide: jnp.dtype,
+    states: jax.Array, chosen: jax.Array, table: jax.Array, scale: jax.Array | None,
+    bias: jax.Array | None, *, d_logits: None = None, acc: None = None,
+    return_residuals: Literal[True], residuals: None = None,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array | None, jax.Array | None] | None]: ...
+
+
+@overload
+def selected_block_step(
+    head: OutputTable, subscripts: str, temperature: float, wide: jnp.dtype,
+    states: jax.Array, chosen: jax.Array, table: jax.Array, scale: jax.Array | None,
+    bias: jax.Array | None, *, d_logits: jax.Array,
+    acc: tuple[jax.Array, jax.Array | None, jax.Array | None],
+    return_residuals: Literal[False] = False,
+    residuals: tuple[jax.Array, jax.Array | None, jax.Array | None] | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]: ...
+
+
 def selected_block_step(
     head: OutputTable, subscripts: str, temperature: float, wide: jnp.dtype,
     states: jax.Array, chosen: jax.Array, table: jax.Array, scale: jax.Array | None,
     bias: jax.Array | None, *, d_logits: jax.Array | None = None,
     acc: tuple[jax.Array, jax.Array | None, jax.Array | None] | None = None,
+    return_residuals: bool = False,
+    residuals: tuple[jax.Array, jax.Array | None, jax.Array | None] | None = None,
 ):
     """Score one selected block (`d_logits is None`) or accumulate its wide cotangents directly into `acc`
     (`d_logits is not None`), keeping primal ring/gather traffic narrow while reducing `d_states`, `d_table`,
-    `d_scale`, and `d_bias` in `wide` across all hops, shards, and enclosing scan blocks (row 17804)."""
+    `d_scale`, and `d_bias` in `wide` across all hops, shards, and enclosing scan blocks (rows 17804,
+    18852)."""
     placed = explicit_placement(jax.typeof(table))
     if placed is None:
         if d_logits is None:
-            return _plain_block_fwd(head, subscripts, temperature, states, chosen, table, scale, bias)
+            logits = _plain_block_fwd(head, subscripts, temperature, states, chosen, table, scale, bias)
+            return (logits, None) if return_residuals else logits
         assert acc is not None
         return _plain_block_bwd(head, subscripts, temperature, wide, states, chosen, d_logits,
                                 table, scale, bias, *acc)
@@ -386,7 +421,8 @@ def selected_block_step(
     manual = frozenset(table_axes) | row_axes
     if not manual:
         if d_logits is None:
-            return _plain_block_fwd(head, subscripts, temperature, states, chosen, table, scale, bias)
+            logits = _plain_block_fwd(head, subscripts, temperature, states, chosen, table, scale, bias)
+            return (logits, None) if return_residuals else logits
         assert acc is not None
         return _plain_block_bwd(head, subscripts, temperature, wide, states, chosen, d_logits,
                                 table, scale, bias, *acc)
@@ -398,7 +434,7 @@ def selected_block_step(
     slice_embed = bool(embed_axes and not s_embed_axes)
     bf16_round = rounds_to_bf16(states.dtype if head.compute is None else head.compute, head.precision)
     local_terms = functools.partial(
-        _selected_local_terms, placed.mesh, vocab_axes, embed_axes, subscripts, slice_embed,
+        _selected_local_terms, vocab_axes, embed_axes, subscripts, slice_embed,
         bf16_round, wide, head.precision, scale_sharded, bias_sharded)
 
     def _apply_epilogue(dot: jax.Array, s_val: jax.Array | None, b_val: jax.Array | None,
@@ -414,10 +450,18 @@ def selected_block_step(
 
     all_specs = (*specs, scale_spec, bias_spec)
     if d_logits is None:
-        return jax.shard_map(
-            lambda st, ch, tbl, sc, bs: local_fwd(st, ch, tbl, sc, bs)[0],
-            mesh=placed.mesh, axis_names=manual, in_specs=all_specs, out_specs=specs[1], check_vma=False,
+        if not return_residuals:
+            return jax.shard_map(
+                lambda st, ch, tbl, sc, bs: local_fwd(st, ch, tbl, sc, bs)[0],
+                mesh=placed.mesh, axis_names=manual, in_specs=all_specs, out_specs=specs[1], check_vma=False,
+            )(states, chosen, table, work_scale, work_bias)
+        s_out = specs[1] if (table_axes and scale_sharded and work_scale is not None) else P()
+        b_out = specs[1] if (table_axes and bias_sharded and work_bias is not None) else P()
+        logits, dot, s_val, b_val = jax.shard_map(
+            local_fwd, mesh=placed.mesh, axis_names=manual, in_specs=all_specs,
+            out_specs=(specs[1], specs[1], s_out, b_out), check_vma=False,
         )(states, chosen, table, work_scale, work_bias)
+        return logits, (dot, s_val, b_val) if table_axes else None
 
     assert acc is not None and d_logits is not None
     acc_tbl, acc_sc, acc_bs = acc
@@ -427,7 +471,7 @@ def selected_block_step(
     d_st_w, acc_tbl, d_sc_w, d_bs_w = _sharded_block_bwd(
         head, subscripts, temperature, wide, placed.mesh, manual, table_axes, overlap, all_specs,
         (scale_sharded, bias_sharded), local_terms, _apply_epilogue, local_fwd,
-        (states, chosen, table, work_scale, work_bias, dl, acc_tbl))
+        (states, chosen, table, work_scale, work_bias, dl, acc_tbl), residuals=residuals)
     if explicit_placement(jax.typeof(orig_states)) != s_placed:
         _, pull_st = jax.vjp(
             lambda st: _align_states(st, chosen, embed_axes, explicit), wide_zeros_like(orig_states, wide))

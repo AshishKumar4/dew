@@ -202,7 +202,8 @@ def packed_shifted(values, at, shares, starts, bias, low, adapter_b, *, state=No
         len(leaves), count, tuple(each.dtype for each in leaves), out_dtype, extra_state=extra_state)
     sparse_cols = (rows.row_walked(width, fwd_walk)
                    if anchored and mixed_sources.walks(sources, interpret)
-                   and rows.row_walked(width, rev_walk, kept=count) is not None else None)
+                   and rows.row_walked(width, rev_walk, kept=count, fused_outputs=True) is not None
+                   else None)
     if (weights_and_per is not None and sparse_cols is not None
             and not _dense_epilogue_cheaper(
                 knots, rank, count, tokens, width, len(leaves), extra_state, compute, wide, out_dtype,
@@ -348,12 +349,21 @@ def _sparse_anchored_reverse(operands, cotangent, *, width: int, count: int, kno
         return tables.fold((tables.zero,) * count, lambda knot, weight, accs: tuple(
             running + weight * tables.read(0, knot, source) for source, running in enumerate(accs)))
 
-    def summed(parts_read, _scalars, tables):
+    def summed(parts_read, scalars, tables):
         vals, rest, _ = mixed_sources._taken(sources, parts_read)
         out_cotangent = rest[0][0]
-        yield from (value * out_cotangent for value in vals)
+        shares_row, omega = scalars
         betas = mix_betas(tables)
-        yield from (betas[source] * value * out_cotangent for source, value in enumerate(vals))
+        terms = (*(value * out_cotangent for value in vals),
+                 *(betas[source] * value * out_cotangent for source, value in enumerate(vals)))
+        made = []
+        for source, src_spec in enumerate(sources):
+            term = (shares_row[source] * (omega[source] + betas[source]) - omega[source]) * out_cotangent
+            if isinstance(src_spec, mixed_sources.Partial):
+                made += [term + out_cotangent if state_is_partial else term, -term]
+            else:
+                made.append(term)
+        return terms, tuple((grad,) for grad in made), ()
 
     def per_row(totals, scalars):
         shares_row, omega = scalars
@@ -362,22 +372,8 @@ def _sparse_anchored_reverse(operands, cotangent, *, width: int, count: int, kno
         d_starts = [(shares_row[source] - 1.0) * against[source] for source in range(count)]
         return d_shares, d_starts
 
-    def finished(_row, parts_read, scalars, tables):
-        vals, rest, _ = mixed_sources._taken(sources, parts_read)
-        out_cotangent = rest[0][0]
-        shares_row, omega = scalars
-        betas = mix_betas(tables)
-        made = []
-        for source, (src_spec, _val) in enumerate(zip(sources, vals, strict=True)):
-            term = (shares_row[source] * (omega[source] + betas[source]) - omega[source]) * out_cotangent
-            if isinstance(src_spec, mixed_sources.Partial):
-                made += [term + out_cotangent if state_is_partial else term, -term]
-            else:
-                made.append(term)
-        return tuple((grad,) for grad in made), ()
-
     walked = rows.row_walk(
-        (*leaves, out_bar), (shares_flat, starts_row), summed, finished, walk, width=width,
+        (*leaves, out_bar), (shares_flat, starts_row), summed, None, walk, width=width,
         name="mixed_anchored_shift_reverse", interpret=interpret,
         keeping=(count, lambda row, _s: tuple(row[1])), noting=(count, lambda row, _s: tuple(row[0])),
         per_row=per_row, weighted=weighted)
