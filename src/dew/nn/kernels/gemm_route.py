@@ -957,10 +957,6 @@ class Term(NamedTuple):
     accumulators: int = 1
     final: bool = True
 
-    def gradient(self):
-        """The final launch owns the last addition even when its consumer runs separately."""
-        return self if self.final else Term(None, (), (), _FP32, self.stages)
-
 
 def _term(priors, prior_axes, hook, arrays, axes, dtypes, stages, *, final):
     """The consumer and operands of one term, shared by admission and emission."""
