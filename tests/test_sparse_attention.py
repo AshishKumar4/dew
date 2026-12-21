@@ -329,6 +329,12 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
         bounds = None if runs is None else jnp.asarray(runs)
         got = packed_bits(jnp.asarray(chosen), jnp.asarray(entry), bounds, held, interpret=True)
         np.testing.assert_array_equal(np.asarray(got), words_of(expected))
+    # Disjoint document IDs across query tiles and word blocks must short-circuit to exact zeros (row 19032).
+    disjoint_q = np.full((rows, queries), 5, np.int32)
+    disjoint_k = np.full((rows, keys), 2, np.int32)
+    got_empty = packed_bits(jnp.asarray(chosen), jnp.asarray(entry), jnp.asarray(own),
+                            (jnp.asarray(disjoint_q), jnp.asarray(disjoint_k)), interpret=True)
+    np.testing.assert_array_equal(np.asarray(got_empty), np.zeros_like(np.asarray(got_empty)))
 
 
 def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int], list]:
@@ -385,8 +391,9 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     does not take, XLA's."""
     from kernel_compile import lowered_for
 
+    from dew.nn import programs
     from dew.nn.kernels.lowered import TRITON_TARGET, triton_kernels
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels.templates import assembled, compiling
     from dew.nn.sparse_selection import selected_bits
 
     queries, entries = 4096, 1024
@@ -403,7 +410,28 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
 
     lowered = lowered_for(jax.jit(packed), args, "sm103")
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
-    compiling.xla_compiled(lowered, None)
+    compiled_docs = compiling.xla_compiled(lowered, None)
+    doc_bins = [b for b in assembled.binaries(compiled_docs, named=("packed_bits",))
+                if "packed_bits" in b.kernel]
+    assert doc_bins and all(b.spills == 0 for b in doc_bins), doc_bins
+    # Verify the documented kernel actually emits the CTA document-overlap conditional guard (absent without
+    # documents) and matches zero-spill Blackwell compilation for both documented and undocumented calls.
+    from dew.nn.kernels import generation
+
+    with generation.assumed("sm103"):
+        traced_docs = jax.jit(packed).trace(*args).jaxpr.jaxpr
+    pallas_doc = [eq for eq in programs.equations(traced_docs) if "pallas_call" in eq.primitive.name]
+    assert pallas_doc and any(
+        eq.primitive.name == "cond" for eq in programs.equations(pallas_doc[0].params["jaxpr"])
+    ), pallas_doc
+    lowered_nodoc = lowered_for(
+        jax.jit(lambda c, g, o: selected_bits(c, g, o, None).words), args[:3], "sm103")
+    nodoc_bins = [b for b in assembled.binaries(compiling.xla_compiled(lowered_nodoc, None),
+                                                named=("packed_bits",))
+                  if "packed_bits" in b.kernel]
+    assert nodoc_bins and all(b.spills == 0 for b in nodoc_bins), nodoc_bins
+    assert max(b.registers for b in doc_bins) <= max(b.registers for b in nodoc_bins) + 32, (
+        doc_bins, nodoc_bins)
     # Its binary read where a program runs the launch in a branch alone (a nested jit's, its zero-cost other
     # branch the one a weighed inventory takes): XLA compiles every branch.
     words = jax.eval_shape(packed, *args)

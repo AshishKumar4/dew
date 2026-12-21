@@ -358,28 +358,75 @@ def test_normalized_probability_weights_keep_refinement_mass_and_distillation_we
         assert_computes_the_oracle(np.asarray(d_ref_loss - d_plain_loss),
                                    np.asarray(0.6 * 0.5 * d_ref_mean),
                                    "distillation refinement term", roundings=roundings)
+        if floor == 0.05:
+            _check_best_pass_normalized_ranking(roundings)
 
-    # Row 18769: `RefinementLoss(target="best")` under `ProbabilityWeights(normalized=True)` ranks each
-    # candidate pass by its own effective weights and denominator rather than shared mixture `mass_weights`.
-    if floor == 0.05:
-        from dew.objectives.refinement import owned_masses
 
-        # Pass 0: CE = [0.1, 4.0] -> w0 = [0.905, 0.05] -> norm0 = (0.0905 + 0.2) / 0.955 = 0.304.
-        # Pass 1: CE = [1.0, 1.0] -> w1 = [0.368, 0.368] -> norm1 = 1.000.
-        # Shared mixture weight [0.636, 0.209] gives mix0 = 0.900 > mix1 = 0.845 (wrongly picks 1), while
-        # per-pass normalized weights/denominators give norm0 = 0.304 < norm1 = 1.000 (rightly picks 0).
-        pw = ProbabilityWeights(floor=0.05, normalized=True)
-        loss0 = jnp.asarray([[0.1, 4.0]], jnp.float32)
-        loss1 = jnp.asarray([[1.0, 1.0]], jnp.float32)
-        raw_w = jnp.ones((1, 2), jnp.float32)
-        owned = jnp.zeros((1, 2), jnp.int32)
-        w0 = raw_w * pw.held(loss0)
-        w1 = raw_w * pw.held(loss1)
-        mix_w = 0.5 * (w0 + w1)
-        mix_mass = owned_masses(mix_w, owned, 1)
-        term_best = RefinementLoss(0.5, target="best")
-        assert int(term_best.best((loss0, loss1), mix_w, owned, mix_mass)[0]) == 1
-        assert int(term_best.best((loss0, loss1), mix_w, owned, mix_mass, pass_weights=(w0, w1))[0]) == 0
+def _check_best_pass_normalized_ranking(roundings: int) -> None:
+    """Rows 18769 & 18848: `RefinementLoss(target="best")` under `ProbabilityWeights(normalized=True)` ranks
+    each candidate pass through the LM objective's `_refined` path by its own effective weights and
+    denominator rather than shared mixture `mass_weights` (reverts of `_refined` plumbing fail here)."""
+    from dew.objectives.lm import ProbabilityWeights
+    from dew.objectives.refinement import refinement_terms, walks
+
+    best_model = decoder(LOOP)
+    best_obj = LMObjective(best_model, 2, pad_id=0, pass_weights=(0.5, 0.5),
+                           token_weights=ProbabilityWeights(0.05, normalized=True),
+                           refinement=RefinementLoss(0.5, target="best"))
+    best_vars = widened(moved_reads(best_obj.init(jax.random.key(18848)), 15))
+    small_rows = jnp.asarray([[1, 2, 3]], jnp.int32)
+    # Collect pass-0 and pass-1 hidden states from the real looped backbone and solve `lm_head` so pass 0
+    # gets exact token CEs [0.1, 4.0] (normalized 0.304, shared-mix 0.900) and pass 1 gets [1.0, 1.0]
+    # (normalized 1.000, shared-mix 0.845): per-pass normalized ranking picks pass 0, shared-mix picks 1.
+    last_h, sown_exits = best_obj._scored_trunk(best_model).apply(
+        best_vars, small_rows[:, :-1], train=False, mutable=["exits"], method="hidden_states")
+    exit_states = (*best_obj._looped().exit_passes(sown_exits).states, last_h)
+    assert len(exit_states) == 2
+    h_mat = np.concatenate([np.asarray(s[0], np.float64) for s in exit_states], axis=0)
+    vocab_sz = best_model.vocab_size
+    target_logits = np.zeros((4, vocab_sz), np.float64)
+    for row_i, (tok, ce) in enumerate(((2, 0.1), (3, 4.0), (2, 1.0), (3, 1.0))):
+        target_logits[row_i, tok] = np.log((vocab_sz - 1) / (np.exp(ce) - 1.0))
+    solved_w, *_ = np.linalg.lstsq(h_mat, target_logits, rcond=None)
+    best_vars = {**best_vars, "params": {
+        **best_vars["params"],
+        "lm_head": {**best_vars["params"]["lm_head"],
+                    "kernel": jax.tree.map(lambda leaf: jnp.asarray(solved_w, leaf.dtype),
+                                           best_vars["params"]["lm_head"]["kernel"])},
+    }}
+    st = step(1, seed=18848)
+    _, best_aux = best_obj.loss(best_vars, {TEXT_KEY: small_rows}, st)
+    got_ref, _ = reported(best_aux).mean()
+    # Compare against the exact trajectories for `best=[0]` (normalized) vs `best=[1]` (shared mix).
+    scores_b = best_obj.token_scores(best_vars, small_rows, train=True, exits=True, refinement=True)
+    assert scores_b.exits is not None and scores_b.refinement is not None
+    assert_computes_the_oracle(np.asarray(scores_b.exits[0][0]), np.asarray([0.1, 4.0]),
+                               "pass 0 token CEs", roundings=roundings)
+    assert_computes_the_oracle(np.asarray(scores_b.losses[0]), np.asarray([1.0, 1.0]),
+                               "pass 1 token CEs", roundings=roundings)
+    _, drawn_q, _ = best_obj._query(best_vars, best_obj._text({TEXT_KEY: small_rows}),
+                                    {TEXT_KEY: small_rows}, st)
+    q_times, docs_q, segs_q = drawn_q
+
+    def field_fn(_site, anchor, at, tau):
+        return best_obj._scored_trunk(best_model).apply(
+            best_vars, anchor, at, tau, small_rows[:, :-1], train=True, method="refined")
+
+    real_b = jnp.ones((1, 2), bool)
+    ref_pass0 = refinement_terms(field_fn, walks(scores_b.refinement), st, rows=1, documents=docs_q,
+                                 segments=segs_q, real=real_b, query_times=q_times,
+                                 term=best_obj.refinement, model=best_model,
+                                 best=jnp.asarray([0], jnp.int32))[0]
+    ref_pass1 = refinement_terms(field_fn, walks(scores_b.refinement), st, rows=1, documents=docs_q,
+                                 segments=segs_q, real=real_b, query_times=q_times,
+                                 term=best_obj.refinement, model=best_model,
+                                 best=jnp.asarray([1], jnp.int32))[0]
+    assert float(ref_pass1) > 0.0, (ref_pass0, ref_pass1)
+    with pytest.raises(AssertionError):
+        assert_computes_the_oracle(np.asarray(got_ref), np.asarray(ref_pass1),
+                                   "target='best' must not pick pass 1", roundings=roundings)
+    assert_computes_the_oracle(np.asarray(got_ref), np.asarray(ref_pass0),
+                               "target='best' normalized pass selection", roundings=roundings)
 
 
 @pytest.mark.mesh(devices=2)

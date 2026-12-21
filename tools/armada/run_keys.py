@@ -801,6 +801,26 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
         kept()
 
 
+MIRRORED = (
+    "tools/armada/prepares.py",
+    "tools/armada/peaks.py",
+    "tools/armada/progress.py::_peaks",
+    "tools/armada/progress.py::task_scoped",
+    "tools/armada/progress.py::task_peak",
+    "tools/armada/eligibility.py::pytest_collection_finish",
+    "tools/armada/eligibility.py::pytest_sessionfinish",
+    "tools/armada/eligibility.py::_write",
+    *(f"tools/armada/session.py::{unit}" for unit in (
+        "<module>", "_beside", "entry", "warm_cold", "peak", "peak_scoped", "cost", "costs",
+        "declared_marks", "declared", "drawn_from", "site_name", "unit_seconds", "cut", "planned",
+        "bound", "standing", "own", "cut_record", "starts", "milliseconds", "groups", "entries",
+        "moved_peak", "heavy_files", "sized",
+    )),
+)
+"""Planner-only and peak-provenance helpers whose decisions do not change pass/fail test execution; kept
+outside `invocation.WHOLE_HARNESS` so updating them never forces a shared result-cache rebuild."""
+
+
 def _record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
             opened: set[str] | None = None, unkeyed: Container[str] = (),
             changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
@@ -827,8 +847,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     held = device_class(network)
     unnamed = baselines(python, rows, held)
     unrevoked: list[str] = []
-    # Each file's record in the process's log (followed.py's `recorded`): none for a file it never reached.
-    executed = followed.recorded(log, installed(python), invocation.MIRRORED)
+    executed = followed.recorded(log, installed(python), MIRRORED)
     if opened is not None:
         recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
         opened = opened | native_inputs(opened, recorded)

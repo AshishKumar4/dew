@@ -7,16 +7,13 @@ takes no derivative of moved as their codes and scales (`Wired`); `dew.nn.moe`'s
 them."""
 
 import functools
-import inspect
 import math
-import types
 from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 from flax.typing import Dtype
-from jax._src import core as jax_core
 from jax.core import ShapedArray, eval_jaxpr
 from jax.custom_derivatives import zero_from_primal
 
@@ -344,11 +341,12 @@ def _largest(first: tuple[jax.Array, ...], second: tuple[jax.Array, ...]) -> tup
     return tuple(jnp.maximum(one, other) for one, other in zip(first, second, strict=True))
 
 
-def _mx_landed_aval(landing_rows: int, depth: int) -> formats.MxFp8:
+def _mx_landed_aval(landing_rows: int, depth: int, like_aval: ShapedArray | None = None) -> formats.MxFp8:
     """Abstract `MxFp8` operand for `landing_rows` landed rows of `depth` features (`wire_unpacked`)."""
     wire_width = depth + depth // formats.formats_of.MXFP8.depth
-    return jax.eval_shape(lambda buf: wire_unpacked(buf, depth),
-                          jax.ShapeDtypeStruct((landing_rows, wire_width), jnp.uint8))
+    buf_aval = (jax.ShapeDtypeStruct((landing_rows, wire_width), jnp.uint8) if like_aval is None
+                else like_aval.update(shape=(landing_rows, wire_width), dtype=jnp.uint8))
+    return jax.eval_shape(lambda buf: wire_unpacked(buf, depth), buf_aval)
 
 
 def round_exchange(projected: Callable, send: jax.Array, leaves: list, wide: list,
@@ -378,183 +376,15 @@ def round_exchange(projected: Callable, send: jax.Array, leaves: list, wide: lis
     return returned, observed
 
 
-def _instance_children(node) -> list:
-    """Child references of a non-builtin class instance (`__dict__`, slot descriptors, and class methods)."""
-    owner = type(node)
-    if owner.__module__ == "builtins":
-        return []
-    children = (list(vars(node).values())
-                if any("__dict__" in base.__dict__ for base in owner.__mro__) else [])
-    for base in owner.__mro__:
-        if base.__module__ == "builtins":
-            continue
-        for member in base.__dict__.values():
-            if isinstance(member, types.MemberDescriptorType):
-                children.append(member.__get__(node, owner))
-            elif isinstance(member, types.FunctionType):
-                children.append(member)
-    return children
+def _stage_projected(projected: Callable, arrived_aval, leaves, wide, runs_aval):
+    """Stage `projected` via JAX's `make_jaxpr` so every closed-over array or tracer read by this arm
+    (closures, defaults, callable objects, or `ContextVar` bindings) is lifted into explicit `consts`
+    without inspecting or cloning Python objects (row 18922)."""
+    def _aval(leaf):
+        return jax.typeof(leaf) if isinstance(leaf, jax.Array) else leaf
 
-
-def _node_children(node) -> list:
-    """Direct child references of `node` scanned for live JAX tracers."""
-    if isinstance(node, types.FunctionType):
-        return [
-            *inspect.getclosurevars(node).nonlocals.values(),
-            *(node.__defaults__ or ()),
-            *(node.__kwdefaults__ or {}).values(),
-        ]
-    if isinstance(node, types.MethodType):
-        return [node.__func__, node.__self__]
-    if isinstance(node, functools.partial):
-        return [node.func, *node.args, *node.keywords.values()]
-    if isinstance(node, dict):
-        return list(node.values())
-    if isinstance(node, (tuple, list)):
-        return list(node)
-    return _instance_children(node)
-
-
-def _scan_live_tracers(root) -> tuple[list[jax.Array], dict[int, int], set[int]]:
-    """Collect every live JAX `Tracer` reachable from callable `root` (across closures, defaults, partials,
-    bound methods, containers, and non-builtin instances/methods) without tracing either exchange arm."""
-    captured: list[jax.Array] = []
-    slots: dict[int, int] = {}
-    dirty: set[int] = set()
-    seen: set[int] = set()
-
-    def scan(node) -> bool:
-        if isinstance(node, jax_core.Tracer):
-            node_id = id(node)
-            if node_id not in slots:
-                slots[node_id] = len(captured)
-                captured.append(node)
-            dirty.add(node_id)
-            return True
-        if node is None or isinstance(
-            node, (int, float, bool, str, bytes, type, types.ModuleType, types.CodeType, jax.Array)
-        ):
-            return False
-        node_id = id(node)
-        if node_id in seen:
-            return node_id in dirty
-        seen.add(node_id)
-        found = False
-        for child in _node_children(node):
-            if scan(child):
-                found = True
-        if found:
-            dirty.add(node_id)
-        return found
-
-    scan(root)
-    return captured, slots, dirty
-
-
-def _rebuild_with_tracers(node, values: tuple[jax.Array, ...], slots: dict[int, int],
-                          dirty: set[int], memo):
-    """Rebuild only the closure/container/instance paths in `dirty`, substituting `values[slots[id]]`."""
-    node_id = id(node)
-    if node_id in memo:
-        return memo[node_id]
-    if node_id in slots:
-        return values[slots[node_id]]
-    if node_id not in dirty:
-        return node
-    if isinstance(node, types.FunctionType):
-        nonlocals = inspect.getclosurevars(node).nonlocals
-        new_closure = (
-            None if node.__closure__ is None else tuple(
-                types.CellType(_rebuild_with_tracers(nonlocals[name], values, slots, dirty, memo))
-                if name in nonlocals and id(nonlocals[name]) in dirty else cell
-                for name, cell in zip(node.__code__.co_freevars, node.__closure__, strict=True)
-            )
-        )
-        new_defaults = (
-            None if node.__defaults__ is None
-            else tuple(_rebuild_with_tracers(entry, values, slots, dirty, memo)
-                       for entry in node.__defaults__)
-        )
-        rebound = types.FunctionType(node.__code__, node.__globals__, node.__name__,
-                                     new_defaults, new_closure)
-        if node.__kwdefaults__ is not None:
-            rebound.__kwdefaults__ = {
-                key: _rebuild_with_tracers(entry, values, slots, dirty, memo)
-                for key, entry in node.__kwdefaults__.items()
-            }
-        memo[node_id] = rebound
-        return rebound
-    if isinstance(node, types.MethodType):
-        rebound = types.MethodType(_rebuild_with_tracers(node.__func__, values, slots, dirty, memo),
-                                   _rebuild_with_tracers(node.__self__, values, slots, dirty, memo))
-        memo[node_id] = rebound
-        return rebound
-    if isinstance(node, functools.partial):
-        rebound = functools.partial(
-            _rebuild_with_tracers(node.func, values, slots, dirty, memo),
-            *(_rebuild_with_tracers(entry, values, slots, dirty, memo) for entry in node.args),
-            **{key: _rebuild_with_tracers(entry, values, slots, dirty, memo)
-               for key, entry in node.keywords.items()},
-        )
-        memo[node_id] = rebound
-        return rebound
-    if isinstance(node, dict):
-        rebound = {key: _rebuild_with_tracers(entry, values, slots, dirty, memo)
-                   for key, entry in node.items()}
-        memo[node_id] = rebound
-        return rebound
-    if isinstance(node, list):
-        rebound = [_rebuild_with_tracers(entry, values, slots, dirty, memo) for entry in node]
-        memo[node_id] = rebound
-        return rebound
-    if isinstance(node, tuple):
-        entries = tuple(_rebuild_with_tracers(entry, values, slots, dirty, memo) for entry in node)
-        rebound = type(node)(*entries) if "_fields" in type(node).__dict__ else entries
-        memo[node_id] = rebound
-        return rebound
-    owner = type(node)
-    rebound_methods: dict[str, types.FunctionType] = {}
-    for base in reversed(owner.__mro__):
-        if base.__module__ == "builtins":
-            continue
-        for name, member in base.__dict__.items():
-            if isinstance(member, types.FunctionType) and id(member) in dirty:
-                rebuilt_member = _rebuild_with_tracers(member, values, slots, dirty, memo)
-                assert isinstance(rebuilt_member, types.FunctionType)
-                rebound_methods[name] = rebuilt_member
-    target_cls = type(owner.__name__, (owner,), rebound_methods) if rebound_methods else owner
-    clone = object.__new__(target_cls)
-    memo[node_id] = clone
-    if any("__dict__" in base.__dict__ for base in owner.__mro__):
-        clone.__dict__.update(
-            {key: _rebuild_with_tracers(entry, values, slots, dirty, memo)
-             for key, entry in vars(node).items()}
-        )
-    for base in owner.__mro__:
-        if base.__module__ == "builtins":
-            continue
-        for member in base.__dict__.values():
-            if isinstance(member, types.MemberDescriptorType):
-                member.__set__(clone, _rebuild_with_tracers(member.__get__(node, owner), values, slots,
-                                                            dirty, memo))
-    return clone
-
-
-def _lift_captured_tracers(
-    projected: Callable,
-) -> tuple[Callable[[tuple[jax.Array, ...]], Callable], tuple[jax.Array, ...]]:
-    """Lift every live JAX `Tracer` closed over by `projected` into explicit `bind` operands and return
-    `(rebind, captured)` so each binder arm specializes only itself with fresh tracers (rows 18801, 18808)."""
-    captured, slots, dirty = _scan_live_tracers(projected)
-    if not captured:
-        return (lambda _values: projected), ()
-
-    def rebind(values: tuple[jax.Array, ...]) -> Callable:
-        rebuilt = _rebuild_with_tracers(projected, values, slots, dirty, {})
-        assert callable(rebuilt)
-        return rebuilt
-
-    return rebind, tuple(captured)
+    return _staged(projected, arrived_aval, jax.tree.map(_aval, leaves),
+                   jax.tree.map(_aval, wide), jax.tree.map(_aval, runs_aval))
 
 
 def wired_round(projected: Callable, send: jax.Array,
@@ -562,24 +392,31 @@ def wired_round(projected: Callable, send: jax.Array,
                 landing_rows: int, slots: int, updates: int | None,
                 wire: str, wire_dtype: Dtype | None = None, wire_mxfp8: bool = False
                 ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
-    """Single-round wired exchange and projection (`moe._rounds`, rows 17821, 17855, 18808): lifts any live
-    captured tracers of `projected` into `bind`'s explicit operands without tracing either arm ahead of time,
-    so `value` runs only the wired arm and `meaning` runs only the plain arm."""
-    rebind, captured = _lift_captured_tracers(projected)
+    """Single-round wired exchange and projection (`moe._rounds`, rows 17821, 17855, 18808, 18922): stages
+    `projected`'s actual JAX captures once at the derivative boundary via `make_jaxpr` so warmed
+    `jax.grad(jax.jit(...))` differentiates every closed-over or context-bound gain cleanly."""
+    send_aval = jax.typeof(send)
+    plain_aval = send_aval.update(shape=(landing_rows, send.shape[-1]))
+    staged_plain = _stage_projected(projected, plain_aval, leaves, wide, held_runs)
+    plain_consts = staged_plain[1]
 
-    def value(send, leaves, wide, sent, received, held_runs, cur_captured):
+    def value(send, leaves, wide, sent, received, held_runs, cur_plain):
         wired_send = wired_rows(wire, send if wire_dtype is None else send.astype(wire_dtype))
-        return round_exchange(rebind(cur_captured), send, leaves, wide, sent, received, held_runs,
-                              landing_rows=landing_rows, updates=updates, slots=slots,
-                              wired_send=wired_send, wire_mxfp8=wire_mxfp8)
+        cur_proj = projected if wire_mxfp8 else functools.partial(staged_plain[0], cur_plain)
+        return round_exchange(
+            cur_proj, send, leaves, wide, sent, received, held_runs,
+            landing_rows=landing_rows, updates=updates, slots=slots,
+            wired_send=wired_send, wire_mxfp8=wire_mxfp8)
 
-    def meaning(send, leaves, wide, sent, received, held_runs, cur_captured):
-        return round_exchange(rebind(cur_captured), send, leaves, wide, sent, received, held_runs,
-                              landing_rows=landing_rows, updates=updates, slots=slots)
+    def meaning(send, leaves, wide, sent, received, held_runs, cur_plain):
+        cur_proj = functools.partial(staged_plain[0], cur_plain)
+        return round_exchange(
+            cur_proj, send, leaves, wide, sent, received, held_runs,
+            landing_rows=landing_rows, updates=updates, slots=slots)
 
     call = bind(Statement("test_a_wired_expert_exchange_holds_every_order", meaning=meaning),
                 Realization(value, differentiated_meaning=True))
-    return call(send, leaves, wide, sent, received, held_runs, captured)
+    return call(send, leaves, wide, sent, received, held_runs, plain_consts)
 
 
 def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array],
@@ -589,10 +426,10 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
                     wire_mxfp8: bool = False
                     ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """An exchange's rounds (`moe._rounds`) folded into one total and largest magnitudes, as one bound loop
-    over every round the routing takes (`0 .. rounds - 1`, of `most_rounds` it may take): lifts any live
-    captured tracers of `projected` into `bind`'s explicit operands without tracing an inactive arm, so each
-    binder arm specializes only itself and warmed `jax.grad(jax.jit(...))` differentiates custom projections
-    cleanly (rows 17855, 17915, 18801, 18808)."""
+    over every round the routing takes (`0 .. rounds - 1`, of `most_rounds` it may take): stages
+    `projected`'s actual JAX captures once at the derivative boundary via `make_jaxpr` so warmed
+    `jax.grad(jax.jit(...))` differentiates every closed-over or context-bound gain without inspecting
+    Python object graphs (rows 17855, 17915, 18801, 18808, 18922)."""
     rebuilt, rebuilt_held, send_avals, _ = _staged(routed)
     runs, runs_held, runs_avals, runs_tree = _staged(runs_of, jax.ShapeDtypeStruct((), jnp.int32))
     runs_out = jax.tree.unflatten(runs_tree, runs_avals)
@@ -600,14 +437,17 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
     assert isinstance(send_aval, ShapedArray)
     arrived_aval = send_aval.update(shape=(landing_rows, send_aval.shape[-1]))
     use_mxfp8 = wire == 'mxfp8' and wire_mxfp8
-    rebind, captured = _lift_captured_tracers(projected)
+    plain_box: list = []
 
-    def output_avals(cur_captured, cur_leaves, cur_wide, *, use_mx: bool):
-        in_aval = _mx_landed_aval(landing_rows, send_aval.shape[-1]) if use_mx else arrived_aval
-        return jax.eval_shape(
-            lambda cap, *rest: rebind(cap)(*rest),
-            cur_captured, in_aval, cur_leaves, cur_wide, runs_out[2],
-        )
+    def get_plain():
+        if not plain_box:
+            call, consts, out_avals, out_tree = _stage_projected(
+                projected, arrived_aval, leaves, wide, runs_out[2])
+            plain_box.append((call, consts, *jax.tree.unflatten(out_tree, out_avals)))
+        return plain_box[0]
+
+    pre_plain = get_plain()
+    plain_consts = pre_plain[1]
 
     def initial_carry(send: jax.Array, rows_aval, observed_avals):
         total = varying_like(jnp.zeros((slots, rows_aval.shape[-1]), rows_aval.dtype), send)
@@ -625,34 +465,40 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
             wired_send=wired_send, wire_mxfp8=use_mx)
         return returned, _largest(observed, more)
 
-    def looped(rounds, leaves, wide, runs_held, cur_captured, rebuilt_held, *, use_wire: bool):
-        cur_proj = rebind(cur_captured)
+    def looped(rounds, leaves, wide, runs_held, cur_plain, rebuilt_held, *, use_wire: bool):
+        if use_wire and use_mxfp8:
+            wired_aval = _mx_landed_aval(landing_rows, send_aval.shape[-1], send_aval)
+            w_call, w_consts, w_out_avals, w_out_tree = _stage_projected(
+                projected, wired_aval, leaves, wide, runs_out[2])
+            cur_proj = functools.partial(w_call, w_consts)
+            rows_aval, obs_avals = jax.tree.unflatten(w_out_tree, w_out_avals)
+        else:
+            p_call, _, rows_aval, obs_avals = get_plain()
+            cur_proj = functools.partial(p_call, cur_plain)
         send = rebuilt(rebuilt_held)
         wired_send = None if not use_wire or wire is None else wired_rows(
             wire, send if wire_dtype is None else send.astype(wire_dtype))
-        use_mx = bool(wired_send is not None and use_mxfp8)
-        rows_aval, observed_avals = output_avals(cur_captured, leaves, wide, use_mx=use_mx)
 
         def round_of(carry):
             index, total, observed = carry
             return index + 1, *folded(cur_proj, wired_send, index, total, observed, send, leaves, wide,
                                       runs_held)
 
-        total, observed = initial_carry(send, rows_aval, observed_avals)
+        total, observed = initial_carry(send, rows_aval, obs_avals)
         _, total, observed = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
                                                 (jnp.int32(0), total, observed))
         return total, observed
 
-    def value(rounds, leaves, wide, runs_held, cur_captured, rebuilt_held):
-        return looped(rounds, leaves, wide, runs_held, cur_captured, rebuilt_held, use_wire=True)
+    def value(rounds, leaves, wide, runs_held, cur_plain, rebuilt_held):
+        return looped(rounds, leaves, wide, runs_held, cur_plain, rebuilt_held, use_wire=True)
 
     def forward(*operands):
         return looped(*operands, use_wire=False), ()
 
-    def meaning(rounds, leaves, wide, runs_held, cur_captured, rebuilt_held):
-        cur_proj = rebind(cur_captured)
+    def meaning(rounds, leaves, wide, runs_held, cur_plain, rebuilt_held):
+        p_call, p_consts, plain_rows_aval, plain_obs_avals = get_plain()
+        cur_proj = functools.partial(p_call, p_consts if pre_plain is None else cur_plain)
         send = rebuilt(rebuilt_held)
-        rows_aval, observed_avals = output_avals(cur_captured, leaves, wide, use_mx=False)
 
         def round_at(index, carry):
             # Its rounds counted in 32 bits, as the staged runs read a round's start (`_staged`), x64 or not.
@@ -664,42 +510,50 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
 
             return jax.lax.cond(index < rounds, taken, lambda carry: carry, carry)
 
-        return jax.lax.fori_loop(0, most_rounds, round_at, initial_carry(send, rows_aval, observed_avals))
+        return jax.lax.fori_loop(0, most_rounds, round_at,
+                                 initial_carry(send, plain_rows_aval, plain_obs_avals))
 
-    stages = _Rounds(runs, rebind, rebuilt, landing_rows, share, updates)
+    def pulled(saved, operands, cotangent, live):
+        p_call, p_consts, _, _ = get_plain()
+        stages = _Rounds(runs, p_call, rebuilt, landing_rows, share, updates, pre_plain is None, p_consts)
+        return _overflow_pulled(stages, saved, operands, cotangent, live)
+
     loop = bind(Statement("test_an_overflowing_expert_exchange_holds_every_order", meaning=meaning),
-                Realization(value, forward=forward, pulled=functools.partial(_overflow_pulled, stages)))
-    return loop(rounds, leaves, wide, runs_held, captured, rebuilt_held)
+                Realization(value, forward=forward, pulled=pulled))
+    return loop(rounds, leaves, wide, runs_held, plain_consts, rebuilt_held)
 
 
 class _Rounds(NamedTuple):
-    """An overflow loop's staged parts (`overflow_rounds`): a round's runs from its start, its rebinding
-    projection factory, the sent rows rebuilt from the tokens, the landed rows' count, a round's share of
-    rows and its updates a run."""
+    """An overflow loop's staged parts (`overflow_rounds`): a round's runs from its start, its staged plain
+    projection, the sent rows rebuilt from the tokens, the landed rows' count, a round's share of rows,
+    its updates a run, and whether plain captures were staged lazily."""
 
     runs: Callable
-    rebind: Callable[[tuple[jax.Array, ...]], Callable]
+    plain_call: Callable
     rebuilt: Callable
     landing_rows: int
     share: int
     updates: int | None
+    lazy_plain: bool
+    lazy_consts: list
 
 
 def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple:
     """`overflow_rounds`' reverse, a `while_loop` over all rounds `0 .. rounds - 1`: rebuilds `send` from
     the tokens (`stages.rebuilt`), sends each round's output cotangent back over its runs (`stages.runs`),
-    pulls through `stages.rebind`, accumulates `d_send` and parameter/captured sums in fp32, and pulls
+    pulls through `stages.plain_call`, accumulates `d_send` and parameter/captured sums in fp32, and pulls
     `d_send` back into `rebuilt_held`."""
     del saved
-    runs, rebind, rebuilt, landing_rows, share, updates = stages
-    rounds, leaves, wide, runs_held, cur_captured, rebuilt_held = operands
+    runs, plain_call, rebuilt, landing_rows, share, updates, lazy_plain, lazy_consts = stages
+    rounds, leaves, wide, runs_held, cur_plain, rebuilt_held = operands
+    active_plain = lazy_consts if lazy_plain else cur_plain
     send, pull_send = jax.vjp(rebuilt, rebuilt_held)
     # A copy read through its master (`compute_read`) takes no derivative, its master's in its place.
     unread = jax.tree.map(lambda master: varying_like(jnp.zeros(master.shape, master.dtype), master), wide)
-    given = (leaves, unread, cur_captured)
+    given = (leaves, unread, active_plain)
     copies = [jax.tree.map(lambda _, master=master: master is not None, leaf)
               for leaf, master in zip(leaves, wide, strict=True)]
-    flags = (copies, jax.tree.map(lambda _: False, unread), jax.tree.map(lambda _: False, cur_captured))
+    flags = (copies, jax.tree.map(lambda _: False, unread), jax.tree.map(lambda _: False, active_plain))
     moves = [not read_through and jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)
              for read_through, leaf in zip(jax.tree.leaves(flags), jax.tree.leaves(given), strict=True)]
     moving, fill = holes(given, moves)
@@ -713,7 +567,7 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
 
         def projected_at(arrived, *values):
             cur_leaves, cur_wide, cur_cap = fill(values)
-            return rebind(cur_cap)(arrived, cur_leaves, cur_wide, runs_read)[0]
+            return plain_call(cur_cap, arrived, cur_leaves, cur_wide, runs_read)[0]
 
         rows, pull = jax.vjp(projected_at, arrived, *moving)
         back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, updates=updates)
@@ -730,10 +584,11 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
                                          (jnp.int32(0), *zeros))
     _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
-    d_leaves, d_wide, d_captured = formed(sums)
+    d_leaves, d_wide, d_plain = formed(sums)
     (d_rebuilt,) = pull_send(d_send)
     held_still = [jax.tree.map(zero_from_primal, operand) for operand in operands]
-    cotangents = (held_still[0], d_leaves, d_wide, held_still[3], d_captured, d_rebuilt)
+    cotangents = (held_still[0], d_leaves, d_wide, held_still[3],
+                  held_still[4] if lazy_plain else d_plain, d_rebuilt)
     flat = jax.tree.leaves(cotangents)
     return tuple(flat[index] for index in live)
 

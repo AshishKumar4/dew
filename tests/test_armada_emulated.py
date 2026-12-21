@@ -54,3 +54,49 @@ def test_a_listed_file_runs_on_emulated_gpus_alone_as_a_task_of_its_own(ci, tmp_
     planned: dict = {}
     ci.plan(30.0, {}, reach=planned)
     assert {("tests/test_gpu_e.py", ""), ("tests/test_gpu_e.py", "@users")} <= set(planned["3.12"][0])
+    # Emulated pricing consumes only execution-mode-scoped `timings['emulated']` observations (never CPU
+    # rows/deadlines, even across `borrowed`), composes serial wall risk across sequential components, and
+    # keeps fallback additive weights free of timeout seconds.
+    emu_f = "tests/test_gpu_e.py"
+    emu_rows = {emu_f: [(emu_f, ""), (emu_f, "@users")]}
+    emu_s = ci.planning.EMULATED_SECONDS
+    for emu_body, want_w, want_dl in (
+        ({"rows": {f"3.12:{emu_f}#@users": 700.0}}, 700.0 + emu_s, None),
+        ({"rows": {f"3.12:{emu_f}": 200.0}}, 200.0 + emu_s, None),
+        ({"rows": {f"3.12:{emu_f}": 100.0, f"3.12:{emu_f}#@users": 900.0},
+          "deadline_rows": [f"3.12:{emu_f}#@users"]}, 100.0 + emu_s, 1000.0),
+        ({"rows": {f"3.12:{emu_f}#@users": 900.0}, "deadline_rows": [f"3.12:{emu_f}#@users"]},
+         2.0 * emu_s, emu_s + 900.0),
+        ({"files": {f"3.12:{emu_f}": 900.0}, "deadline_files": [f"3.12:{emu_f}"]},
+         2.0 * emu_s, emu_s + 900.0),
+        ({"rows": {f"3.12:{emu_f}#2/3": 900.0}, "unproven_rows": [f"3.12:{emu_f}#2/3"]},
+         2.0 * emu_s, emu_s + 900.0),
+        ({"rows": {f"3.12:{emu_f}": 200.0}, "active_deadlines": {f"3.12:{emu_f}": {"seconds": 850.0}}},
+         200.0 + emu_s, emu_s + 850.0),
+        ({"rows": {f"3.12:{emu_f}": 900.0}, "deadline_rows": [f"3.12:{emu_f}"],
+          "files": {f"3.12:{emu_f}": 250.0}}, 250.0 + emu_s, emu_s + 900.0),
+        ({"rows": {f"3.12:{emu_f}": 900.0, f"3.12:{emu_f}#1/2": 120.0, f"3.12:{emu_f}#2/2": 130.0},
+          "deadline_rows": [f"3.12:{emu_f}"]}, 250.0 + emu_s, emu_s + 900.0),
+        ({"rows": {f"3.12:{emu_f}#1/2": 700.0, f"3.12:{emu_f}#2/2": 100.0}}, 800.0 + emu_s, None),
+    ):
+        [emu_got] = ci.planning.emulated_entries("3.12", emu_rows, {"emulated": emu_body}, {})
+        assert emu_got["weight"] == want_w and emu_got.get("unresolved_deadline") == want_dl
+    [one_dl] = ci.planning.emulated_entries(
+        "3.12", {emu_f: [(emu_f, "")]},
+        {"emulated": {"rows": {f"3.12:{emu_f}": 400.0}, "deadline_rows": [f"3.12:{emu_f}"]}},
+        {}, target=300.0,
+    )
+    assert one_dl["weight"] == emu_s and one_dl.get("unresolved_deadline") == 400.0
+    cpu_only = {
+        "rows": {f"3.12:{emu_f}": 900.0, f"3.14:{emu_f}": 180.0},
+        "deadline_rows": [f"3.12:{emu_f}"],
+        "active_deadlines": {f"3.12:{emu_f}": {"seconds": 900.0}},
+    }
+    [iso_emu] = [e for e in ci.plan(650.0, cpu_only) if e.get("gpu") == 1]
+    assert iso_emu["weight"] == 2.0 * emu_s and iso_emu.get("unresolved_deadline") is None
+    # Mode-scoped borrowing transfers `3.14` emulated observations to `3.12` without reading CPU rows.
+    [borrowed_emu] = [
+        e for e in ci.plan(650.0, {**cpu_only, "emulated": {"rows": {f"3.14:{emu_f}": 200.0}}})
+        if e.get("gpu") == 1
+    ]
+    assert borrowed_emu["weight"] == 200.0 + emu_s and borrowed_emu.get("unresolved_deadline") is None
