@@ -1130,7 +1130,7 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
 
     agree_tr = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(trainer_mod, "agreed_values", peer_untuned)
+        mp.setattr(trainer_mod._coordination, "agreed_values", peer_untuned)
         agree_tr._handed_ahead()
     assert handed_phases == ["ahead-of-time target admission"]
     assert agree_tr._compiler.ahead is None and agree_tr._ahead_handed is None
@@ -1138,14 +1138,14 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
     bad_ahead = dataclasses.replace(fit_ahead, built=dataclasses.replace(fit_ahead.built, devices=999))
     refuse_tr = fine_tune(cpu_mesh, dtype="float32", ahead=bad_ahead)
     refuse_phases: list[str] = []
-    real_tr_agreed = trainer_mod.agreed_values
+    real_tr_agreed = trainer_mod._coordination.agreed_values
 
     def trace_tr_agreed(phase, operation, said):
         refuse_phases.append(phase)
         return real_tr_agreed(phase, operation, said)
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(trainer_mod, "agreed_values", trace_tr_agreed)
+        mp.setattr(trainer_mod._coordination, "agreed_values", trace_tr_agreed)
         with pytest.raises(ValueError):
             refuse_tr._handed_ahead()
     assert refuse_phases == ["ahead-of-time target admission"] and refuse_tr._ahead_handed is bad_ahead
@@ -1188,7 +1188,7 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
     assert TrainerConfig(name=None, checkpoint_dir=str(ckpt_root), resume="require").resumes() is True
     assert TrainerConfig(name=None, checkpoint_dir=str(ckpt_root), resume="require").source_placement(
         frozen=False) == {"weights": False}
-    empty_ckpt = Checkpoints(tmp_path / "empty_aot")
+    empty_ckpt = Checkpoints(str(tmp_path / "empty_aot"))
     empty_gpu_mesh = MeshSpec().build(list(compile_only_gpus("sm90", 1, 80 * 2**30)))
     empty_tr = Trainer(
         LMObjective(models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2), 7),
