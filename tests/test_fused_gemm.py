@@ -238,6 +238,50 @@ def test_mixed_widening_preserves_both_operand_significands(precision):
     np.testing.assert_array_equal(result, np.asarray(matrix, np.float32) * np.float32(x[0, 0]))
 
 
+@INTERPRETS
+@pytest.mark.parametrize("gradient", [False, True])
+@pytest.mark.parametrize("target", ["sm90", "sm100"])
+def test_formed_and_separate_mixed_products_keep_the_last_cross_term(target, gradient):
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def multiply(rows, matrix):
+        options = {"precision": jax.lax.Precision.HIGHEST, "interpret_on_cpu": True, "out_dtype": jnp.float32}
+        if gradient:
+            return gemm.gemm_t(rows, matrix, None, **options)[0]
+        return gemm.gemm(rows, matrix, compute=jnp.float32, **options)
+
+    x = jnp.eye(128, dtype=jnp.float16) * jnp.float16(1 + 3 / 1024)
+    w = jnp.broadcast_to(jnp.array([1 + 16555 / 2**23, -1 - 16555 / 2**23], jnp.float32),
+                         (128, 64, 2)).reshape(128, 128)
+    with (generation.assumed(target, interpreted=True), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as seen):
+        result = jax.jit(multiply)(x, w)
+    kind = grouped_matmul.MosaicTgmm if gradient else grouped_matmul.MosaicGmm
+    inputs = [c.arguments.arguments["tokens"].dtype for c in seen if isinstance(c.op, kind)]
+    assert inputs and (jnp.dtype(jnp.float32) in inputs) == (target == "sm90")
+    np.testing.assert_array_equal(result, x[0, 0].astype(jnp.float32) * w)
+
+
+@INTERPRETS
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16])
+def test_a_paired_widening_finishes_both_accumulators_before_the_consumer(dtype):
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    def project(x, w, v, bias):
+        hook = Hook(lambda a, b, c: a - 2 * b + c, (Side(bias, ("columns",)),))
+        return gemm.gemm(x, w, paired=v, compute=jnp.float32, out_dtype=jnp.float32,
+                         precision=jax.lax.Precision.HIGHEST, epilogue=hook, interpret_on_cpu=True,
+                         stages=(generation.Choice.GEMM_PROLOGUE,))
+
+    rng = np.random.default_rng(19260)
+    x = jnp.eye(128, dtype=dtype)
+    w, v = (jnp.asarray(rng.integers(-2048, 2049, x.shape), jnp.float32) / 1024 for _ in range(2))
+    bias = jnp.arange(128, dtype=jnp.float32) / 128
+    with generation.assumed("sm90", interpreted=True), generation.chosen(gemm_prologue="fused"):
+        result = jax.jit(project)(x, w, v, bias)
+    np.testing.assert_array_equal(result, w - 2 * v + bias)
+
+
 @pytest.mark.parametrize("depth", [128, 4096])
 def test_the_final_term_is_priced_with_the_depth_and_sides_it_launches(depth):
     from dew.nn.kernels import grouped_matmul, tuning
@@ -427,6 +471,23 @@ def test_a_split_fp32_weight_gradient_finishes_in_the_last_product():
     previous, = store["epilogue_operands"]
     assert previous.shape == (1, *result.shape)
     np.testing.assert_array_equal(result, step(x, dy))
+
+
+def test_a_refused_gradient_store_does_not_issue_partial_products():
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.selection import KernelRefused
+
+    def update(x, dy):
+        return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32,
+                           precision=jax.lax.Precision.HIGHEST, epilogue=lambda s: s + s[:1],
+                           stages=(generation.Choice.GEMM_EPILOGUE,))
+
+    operand = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+    with (generation.assumed("sm100"), generation.chosen(gemm_epilogue="fused"),
+          tuning.seen() as seen, pytest.raises(KernelRefused) as failure):
+        jax.eval_shape(update, operand, operand)
+    assert failure.value.choice == generation.Choice.GEMM_EPILOGUE
+    assert not any(isinstance(c.op, grouped_matmul.MosaicTgmm) for c in seen)
 
 
 def test_a_weight_gradient_can_request_its_store_on_a_measured_xla_cell():
