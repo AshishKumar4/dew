@@ -229,7 +229,8 @@ def test_a_rung_keeping_an_expert_mx_chains_codes_lays_its_banks_as_their_joined
     by its hidden columns, under a rung keeping its codes, checkpointed: its reverse reads its first banks'
     codes in one product side by side, each laid as that product's plan lays them (`_both_coded`'s
     `joined`), so they join (laid for each bank's own product apart, the whole gate's scales tiled and the
-    split up's not, they would not). Lowered for a B200, its rows coded once."""
+    split up's not, they would not), and each matrix's gradient placed as the matrix is. Lowered for a B200:
+    its whole gate and down banks each coded once (the split up's shard by shard, apart)."""
     from dew.distributed.placement import MeshSpec
     from dew.nn.residuals import Residual, recomputing
 
@@ -252,7 +253,7 @@ def test_a_rung_keeping_an_expert_mx_chains_codes_lays_its_banks_as_their_joined
     specs = [placed(shape, split=index == 2) for index, shape in enumerate(shapes)]
     with (jax.default_device(devices[0]), generation.assumed("sm100"), recomputing((), retained=saved)):
         lowered = jax.jit(step).trace(*specs).lower(lowering_platforms=("cuda",))
-    assert _bf16_readers(lowered, shapes[0]) == [1]
+    assert _bf16_readers(lowered, shapes[1], shapes[3]) == [1, 1]
 
 
 def _pulled_step(function: Callable) -> Callable:
