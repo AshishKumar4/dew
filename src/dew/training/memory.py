@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
+from jax._src import config as jax_config
 from jax.sharding import AbstractMesh, Mesh, NamedSharding
 
 from dew import communicators
@@ -66,8 +67,20 @@ one at a time (`step_compiler_options`): at two, a ragged all-to-all inside a wh
 overlapped an outer one still in flight, with no edge between them, on the one barrier counter their
 communicator holds, which neither orders."""
 
+EFFORT = 'optimization_level'
+"""The effort XLA compiles a step over several GPUs at (`COLLECTIVES`: O1), which turns its collective
+optimizations on together by XLA's own rule (`IsPassEnabledAtOptimizationEffort`,
+xla/backends/gpu/hlo/utils/flag_utils.h): the latency hiding scheduler; the collective pipeliner for
+all-gathers and all-reduces beside the reduce-scatters it pipelines at any effort (a loop's next trip's
+gather issued in this one, its last trip's reduction carried into the next), and for host offloads (a trip's
+residual moved to the host while the next computes); and every loop holding a collective unrolled twice
+(`DoubleBufferLoopUnrolling`'s auto rule), so its scheduler overlaps one trip's collectives with the other's
+compute. The pipeliner reaches the outermost loops alone, while a looped decoder nests each pass's layer scan
+inside its passes' loop: unrolled twice, that scan reduces one layer's gradient while the next layer computes.
+A run that states its own effort (`jax_optimization_level`) keeps it."""
+
 COLLECTIVES = {
-    'xla_gpu_enable_latency_hiding_scheduler': True,
+    EFFORT: 'O1',
     OVERLAP_LIMIT: 2,
     'xla_gpu_all_reduce_combine_threshold_bytes': 1 << 30,
     'xla_gpu_all_gather_combine_threshold_bytes': 1 << 30,
@@ -79,7 +92,8 @@ COLLECTIVES = {
     'xla_while_loop_all_reduce_dus_code_motion_max_size_bytes': 1 << 30,
 }
 """NVIDIA JAX-Toolbox's collective options for a GPU step over several devices: the scheduler overlaps
-each collective with compute, and the collectives combine into few large ones. Measured in
+each collective with compute, loops pipeline theirs (`EFFORT`), and the collectives combine into few large
+ones. Measured in
 docs/performance.md, "Collectives over several GPUs". A step that gathers its layers' parameters combines
 its all-gathers up to one layer's instead (`gathered_layer_bytes`).
 
@@ -223,7 +237,7 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
     generation = device_generation()
     options: dict[str, Option] = {}
     if collects(devices):
-        options.update({name: value for name, value in COLLECTIVES.items() if xla_flag(name) is None})
+        options.update({name: value for name, value in COLLECTIVES.items() if _stated(name) is None})
         if experts and xla_flag(OVERLAP_LIMIT) is None:
             options[OVERLAP_LIMIT] = 1
         if gathered and xla_flag(GATHER_THRESHOLD) is None:
@@ -239,6 +253,15 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
                                     for module in modules)):
         options['xla_gpu_enable_triton_gemm'] = False
     return merged(options, compiler_options()) or None
+
+
+def _stated(name: str) -> str | None:
+    """What the run itself states for the collective option `name` (`COLLECTIVES`): JAX's compile effort
+    where it sets one (`jax_optimization_level` past its default), else XLA_FLAGS' (`xla_flag`)."""
+    if name == EFFORT:
+        level = str(jax_config.optimization_level.value)
+        return None if level == 'UNKNOWN' else level
+    return xla_flag(name)
 
 
 def admitted_or_missed(take: Callable[[], jax.stages.Compiled],
