@@ -13,7 +13,6 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax.typing import Dtype
 from jax.core import ShapedArray, eval_jaxpr
 from jax.custom_derivatives import zero_from_primal

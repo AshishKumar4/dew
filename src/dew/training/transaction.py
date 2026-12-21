@@ -55,13 +55,7 @@ from dew.nn.numerics import Numerics
 from dew.nn.precision import at_least_fp32
 from dew.nn.programs import called, computed
 from dew.nn.protocols import COPIES, GATHERED_COPY, UPDATE_SCOPE
-from dew.nn.sharding import (
-    constrained,
-    handed_layout,
-    manual_map,
-    reordered_placement,
-    rows_spec,
-)
+from dew.nn.sharding import constrained, handed_layout, manual_map, reordered_placement, rows_spec
 from dew.objectives.base import (
     EXAMPLE_STREAM,
     Aux,

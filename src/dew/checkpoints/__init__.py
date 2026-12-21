@@ -277,9 +277,6 @@ class Ranking:
 
 
 def _recorded_rank(metrics):
-    # Orbax records the metrics file only when best_fn is configured. The
-    # retention policy and named readers use every independently stored rank;
-    # this hands orbax the first, or None for a save that recorded none.
     return metrics.get(next((key for key in metrics if key.startswith('checkpoint/rank/')), None))
 
 
@@ -287,15 +284,11 @@ class Metrics(Mapping):
     """Recorded scalars indexed by their names or by the objects that produced them."""
     def __init__(self, values: Mapping[str, float]):
         self._values = values
-
     def __getitem__(self, key):
         from dew.scores import recorded_name
-
         return self._values[key if isinstance(key, str) else recorded_name(key, self._values)]
-
     def __iter__(self):
         return iter(self._values)
-
     def __len__(self):
         return len(self._values)
 
@@ -805,19 +798,20 @@ class _RankedSteps(preservation.PreservationPolicy):
                  if key.startswith('checkpoint/rank/')}
         for rank in ranks:
             name = rank.removeprefix('checkpoint/rank/')
-            # `Keep(ranked=False)` disables implicit fallback ranking retention while keeping explicit
-            # `Best` / `Ranking` winners submitted by the caller (row 18907).
+            # `Keep(ranked=False)` disables implicit fallback ranking while keeping explicit `Best` winners.
             scored = sorted(
                 (checkpoint for checkpoint in checkpoints
                  if rank in (checkpoint.metrics or {})
-                 and (keep.ranked or not ((custom(checkpoint.step).get('rankings') or {}).get(name) or {}).get(
-                     'implicit', False))),
+                 and (keep.ranked or not (
+                     (custom(checkpoint.step).get('rankings') or {}).get(name) or {}
+                 ).get('implicit', False))),
                 key=lambda checkpoint: -checkpoint.step,
             )
             if not scored:
                 continue
-            best = preservation.BestN(get_metric_fn=lambda metrics, rank=rank: metrics[rank], reverse=True,
-                                      n=owner._rank_limits.get(name, 1))
+            best = preservation.BestN(
+                get_metric_fn=lambda metrics, rank=rank: metrics[rank], reverse=True,
+                n=owner._rank_limits.get(name, 1))
             for checkpoint, kept in zip(scored, best.should_preserve(scored, context=context), strict=True):
                 if kept:
                     rule = (custom(checkpoint.step).get('rankings') or {}).get(name) or {}

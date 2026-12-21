@@ -347,8 +347,8 @@ def _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path) -> None:
             dataset(train=Training), steps=3, checkpoint_every=None, eval_every="checkpoint",
             log_every=1, validation=two_suites())
     # Timed `eval_every="checkpoint"` without `Checkpoints` consumes each timed tick once (advancing the
-    # virtual checkpoint clock instead of re-evaluating on every subsequent log step), and `Keep(ranked=False)`
-    # keeps explicit `Best` winners while still rejecting `restore_best=True` with no explicit ranking.
+    # virtual checkpoint clock instead of re-evaluating every log step), and `Keep(ranked=False)` keeps
+    # explicit `Best` winners while still rejecting `restore_best=True` with no explicit ranking.
     import datetime
     import time
 
