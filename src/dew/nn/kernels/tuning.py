@@ -868,7 +868,8 @@ class KernelOp(tokamax.Op):
         store is read in at the first lookup of each GPU model."""
         from dew.nn.kernels.pick_store import _stored_picks
 
-        kind = device_kind or get_default_device().device_kind
+        kind = (device_kind
+                or (jax.sharding.get_abstract_mesh().abstract_device or get_default_device()).device_kind)
         if _SETTLED_ONLY.get():
             return _SETTLED_PICKS.setdefault((_identity(self), kind), _Picks())
         with _LOADING:
