@@ -1062,10 +1062,11 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
         param_groups=(ParamGroup("all", ("*",), b1=Cosine(peak_value=0.95, end_value=0.1, warmup_steps=0)),),
     )
 
-    def make_b1_trainer(ahead=None):
+    def make_b1_trainer(ahead=None, checkpoints=None):
         model = models.build("causal_transformer", vocab_size=VOCAB, **{**TINY_DECODER, "dtype": "float32"},
                              num_kv_heads=2)
         return Trainer(LMObjective(model, 7), b1_optim, mesh=cpu_mesh, key=jax.random.key(0),
+                       checkpoints=checkpoints,
                        advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead))
 
     short_tr = make_b1_trainer()
@@ -1110,7 +1111,7 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
     # Also confirm that at step 2 of a 20-step horizon, `b1` stays near 0.94 rather than decaying to 0.1.
     from dew.training.budget import Pause
 
-    long_tr = make_b1_trainer(ahead=b1_ahead)
+    long_tr = make_b1_trainer(ahead=b1_ahead, checkpoints=Checkpoints(tmp_path / "b1_pause"))
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(Executable, "loaded", lambda self, devices: short_tr.executable)
         mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
