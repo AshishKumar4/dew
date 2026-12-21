@@ -160,7 +160,10 @@ def task(python: str, tests: list[str], split: str, out: Path, deadline: float, 
         recycle_at = None if coverage is not None or census else ci.PLAIN_RECYCLE_AT
         code = max(code, ci.tested(python, left_tests, group, part, left, "off", grace, common, environ,
                                    coverage, written=written, recycle_at=recycle_at))
-        rows += json.loads(part.read_text())["rows"]
+        part_rows = json.loads(part.read_text())["rows"]
+        rows += part_rows
+        if later and any("pending_revocations" in r for r in part_rows):
+            ci.running.write_verdict(out, rows)
         # The next process sees the commit's checkout, not what this one left in it (row 3932's review).
         if later:
             ci.restored(written[-1] if written else set(), before, out)
@@ -829,7 +832,9 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
             if ci.run_keys.baselines_asked()
             else set()
         )
-    if unnamed or any("prepare_publication" in r or "result_pointer" in r for r in ran):
+    if unnamed or any(
+        "prepare_publication" in r or "result_pointer" in r or "pending_revocations" in r for r in ran
+    ):
         ci.running.write_verdict(out, rows + ci.unbaselined(python, ran, unnamed))
         return True
     return False

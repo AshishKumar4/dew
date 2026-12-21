@@ -698,18 +698,61 @@ def cell_task(python: str, name: str, test: str, cell: str) -> str:
     return f"{site_task(python, name, test)}-cell-{cell_digest(cell)}"
 
 
-def revoke_site(python: str, row_name: str, classes: Iterable[str], common: str, token: str) -> list[str]:
-    """A red map task's revocation of its site's verdict on each of `classes` (its own host's and every
-    class a lookup reads, planning.py's `pinned_classes`, as a judge on any of them pools its draws): the
-    judge's row begins its next epoch on each, as a red run of that row does (`records.revoked`), so no green
-    of the site recorded before stands, though its judge, its draws failing, never ran (running.py's
-    `afforded`). The judge's row on each class whose epoch the Worker did not take."""
+def _site_judge(python: str, row_name: str) -> str:
+    """The check-1 judge row name corresponding to a map task's `row_name`."""
     _, name, group = parsed_row(row_name)
     site = invocation.SITE.fullmatch(group)
     assert site is not None and site["start"] is not None, row_name
     test = site["test"]
-    judge = rows.row(python, name, test.partition("[")[0] if drawn_cell(test, [name]) else test)
-    return [f"{judge} on {each}" for each in dict.fromkeys(classes)
+    return rows.row(python, name, test.partition("[")[0] if drawn_cell(test, [name]) else test)
+
+
+def revocation_targets(
+    python: str,
+    entry: Mapping[str, object],
+    common: str,
+    *,
+    prepare_common: str | None = None,
+) -> dict[str, list[str]]:
+    """Controller-authorized epoch key templates (with `__worker__` placeholder) keyed by verdict row name.
+
+    Shared by the trainci planner and recorder so every red row can only request outbox revocation of its own
+    assigned epoch keys. Emulated GPU entries return empty because their device class is resolved on the GPU node.
+    """
+    if entry.get("gpu") or not python:
+        return {}
+    tokens = str(entry.get("tests") or "").split()
+    if not tokens:
+        return {}
+    row_names = [
+        r["name"] if isinstance(r, Mapping) and isinstance(r.get("name"), str) else r
+        for r in (entry.get("rows") or ())
+        if isinstance(r, str) or (isinstance(r, Mapping) and isinstance(r.get("name"), str))
+    ]
+    if any(t.startswith(prepares.TOKEN) for t in tokens):
+        if not prepare_common or not row_names:
+            return {}
+        return {r: [records.epoch_key(python, r, "__worker__", prepare_common)] for r in row_names}
+    split = str(entry.get("split") or "")
+    if ".draws-" in split:
+        if len(tokens) != 1:
+            return {}
+        site = invocation.SITE.fullmatch(split)
+        if site is None or site["start"] is None:
+            return {}
+        map_row = rows.row(python, tokens[0], split)
+        judge = _site_judge(python, map_row)
+        return {map_row: [records.epoch_key(python, judge, "__worker__", common)]}
+    if not row_names and entry.get("after") and len(tokens) == 1:
+        row_names = [rows.row(python, tokens[0], split)]
+    return {r: [records.epoch_key(python, r, "__worker__", common)] for r in row_names}
+
+
+def _revoke_site_unrevoked(python: str, row_name: str, classes: Iterable[str],
+                           common: str, token: str) -> list[tuple[str, str]]:
+    """Pairs `(judge_row, class)` whose site epoch revocation the Worker did not take."""
+    judge = _site_judge(python, row_name)
+    return [(judge, each) for each in dict.fromkeys(classes)
             if revoked(python, judge, each, common, token) == UNREAD]
 
 
@@ -860,12 +903,12 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     # epoch): a prepare's main pointer cannot precede its required baseline.
     held = device_class(network) if held_class is None else held_class
     unnamed = baselines(python, rows, held)
-    unrevoked: list[str] = []
+    failed_rotations: list[tuple[int, str, str, str]] = []
     executed = followed.recorded(log, installed(python), MIRRORED)
     if opened is not None:
         recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
         opened = opened | native_inputs(opened, recorded)
-    for row_ in rows:
+    for row_idx, row_ in enumerate(rows):
         name = parsed_row(row_["name"])[1]
         # A test node's row (`file::test`) keeps its file's record, the one its process's log holds.
         file = grading.owning(name)
@@ -890,7 +933,8 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day).
         if site is not None and site["start"] is not None:
             if row_["exitCode"] != 0:
-                unrevoked += revoke_site(python, row_["name"], [held, *classes], common, token)
+                for judge, each in _revoke_site_unrevoked(python, row_["name"], [held, *classes], common, token):
+                    failed_rotations.append((row_idx, judge, each, records.epoch_key(python, judge, each, common)))
             continue
         if ran["depends"] is not None and judged is None:
             why.append("its check-1 site's judge ran over map tasks not drawn whole")
@@ -913,7 +957,9 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             continue
         current, revoker = ran_in
         revokers = revokers_of(python, row_, held, revoker, classes, common, token)
-        unrevoked += [f"{row_['name']} on {each}" for each, began in revokers.items() if began == UNREAD]
+        for each, began in revokers.items():
+            if began == UNREAD:
+                failed_rotations.append((row_idx, row_["name"], each, records.epoch_key(python, row_["name"], each, common)))
         if revoker == UNREAD:
             continue
         if parts is None and ran["depends"] is not None:
@@ -921,8 +967,10 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         digests = None if parts is None else part_digests(parts)
         kept_evidence(python, row_["name"], revokers, ran["depends"], digests, token, until)
         stated = (why or None) if key is None and row_["exitCode"] == 0 else None
-        # A pending publication belongs to this execution, not to a reusable stored row.
-        kept_row = {k: v for k, v in row_.items() if k != "prepare_publication"} if due(row_) else row_
+        # A pending publication or outbox revocation belongs to this execution, not to a reusable stored row.
+        kept_row = {k: v for k, v in row_.items() if k not in ("prepare_publication", "pending_revocations")} if (
+            due(row_) or "pending_revocations" in row_
+        ) else row_
         body = json.dumps({"key": key, "why": stated,
                            "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
                            "parts": digests,
@@ -945,10 +993,21 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
                     unnamed.add(row_["name"])
             elif current not in (None, UNREAD):
                 result_pointer(row_, held, key, retry=None if kept_green else body)
-    if unrevoked:
+    if failed_rotations:
+        owned = os.environ.get("DEW_REQUIRED_OUTBOX_STORE")
+        if (os.environ.get("DEW_OUTBOX_REVOCATION") == "1"
+                and owned and owned == os.environ.get("DEW_XLA_CACHE_URL")):
+            by_row: dict[int, set[str]] = {}
+            for row_idx, _, _, key in failed_rotations:
+                by_row.setdefault(row_idx, set()).add(key)
+            for row_idx, keys in by_row.items():
+                rows[row_idx]["pending_revocations"] = sorted(keys)
+            print(f"ci: delegated {len(failed_rotations)} unrevoked epoch(s) to trainci outbox", file=sys.stderr)
+            return unnamed
         # A red the Worker took no revocation of leaves an earlier green standing: the task fails for it, so
         # its run is tried again, never taken for one whose revocation stands.
-        raise Unread(f"no epoch revoked for {', '.join(unrevoked)}: an earlier green of each may stand")
+        named = ", ".join(f"{target} on {each}" for _, target, each, _ in failed_rotations)
+        raise Unread(f"no epoch revoked for {named}: an earlier green of each may stand")
     return unnamed
 
 

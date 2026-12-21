@@ -3,6 +3,7 @@ seeds sharded across map tasks that record their draws and one judge that pools 
 written here, each task run as armada starts it."""
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -2064,6 +2065,30 @@ def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_
     monkeypatch.setattr(ci.run_keys.records, "begun", lambda *args, **named: ci.run_keys.UNREAD)
     with pytest.raises(ci.run_keys.Unread):
         entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/unrevoked")
+    # Under trainci's durable outbox (`DEW_OUTBOX_REVOCATION=1` matching `DEW_XLA_CACHE_URL`), an unrevoked red
+    # attaches exact epoch keys to the failing row instead of crashing the task and corrupting sibling rows.
+    outbox_out = tmp_path / ".verdict/outbox-unrevoked.json"
+    monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
+    monkeypatch.setenv("DEW_OUTBOX_REVOCATION", "1")
+    assert entry_task(ci, monkeypatch, draw, outbox_out, artifacts=tmp_path / ".verdict/outbox-unrevoked") == 1
+    outbox_row = row_of(outbox_out)
+    assert outbox_row["exitCode"] != 0
+    site_row = ci.row("3.12", *SITE_ROW)
+    expected_keys = sorted({
+        ci.run_keys.records.epoch_key("3.12", site_row, cls, ci.shared("3.12"))
+        for cls in [ci.run_keys.device_class(False), *ci.pinned_classes()]
+    })
+    assert outbox_row["pending_revocations"] == expected_keys
+    # Dew's single `revocation_targets` derivation matches map->judge, skips emulated GPU, and uses prepare_common.
+    map_targets = ci.run_keys.revocation_targets("3.12", draw, ci.shared("3.12"))
+    assert map_targets == {outbox_row["name"]: [ci.run_keys.records.epoch_key("3.12", site_row, "__worker__", ci.shared("3.12"))]}
+    assert ci.run_keys.revocation_targets("3.12", {**draw, "gpu": True}, ci.shared("3.12")) == {}
+    prep_entry = {"tests": f"{ci.prepares.TOKEN}tests/test_site.py", "rows": ["3.12:tests/test_site.py#@prepare-sm90"]}
+    assert ci.run_keys.revocation_targets("3.12", prep_entry, ci.shared("3.12"), prepare_common="p" * 64) == {
+        "3.12:tests/test_site.py#@prepare-sm90": [
+            ci.run_keys.records.epoch_key("3.12", "3.12:tests/test_site.py#@prepare-sm90", "__worker__", "p" * 64)
+        ]
+    }
 
 
 @pytest.mark.parametrize("red", ["judge", "inline"])
