@@ -1604,10 +1604,9 @@ class GatedDeltaNet(nn.Module):
 
         if self.has_variable('params', 'in_proj_all'):
             group = self._input_group()
-            if self.fused_in_proj or generation.kernel_named(Choice.DELTA_GATES) != 'apart':
-                parts = group.split(projected(self.in_proj_all))
-            else:
-                parts = self._gates_apart(x, group)
+            if not self.fused_in_proj and generation.kernel_named(Choice.DELTA_GATES) == 'apart':
+                return self._gates_apart(x, group)
+            parts = group.split(projected(self.in_proj_all))
             if not self.fused_in_proj:
                 mixed, z, b, a = parts
                 return mixed, z, constrain(b, HEADS[:3]), constrain(a, HEADS[:3])
