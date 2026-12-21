@@ -165,20 +165,14 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          applied: jax.Array | None = None, applied_name: str | None = None, named: tuple = (),
          selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None,
          stages: tuple[generation.Choice, ...] = ()):
-    """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
-    `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly
-    or through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels:
-    the product `precision` declares (`templates.product.declared`), which every launch of the call and of
-    its derivative keeps. The prologue's derivatives are those of `prologue_meaning(lhs, *sides)`, what it
-    computes (a fused producer's program, `fused`), on tiles as `prologue_tiling` runs it where given
-    (`_prologued`). `compute`, where given, is the dtype the products take, `lhs` rounded to it as `rhs`
-    is, where `lhs`'s own dtype is what its cotangent takes, summed in fp32 and rounded once to it (an fp32
-    input's of a bf16 product); the rounding passes tangents through unrounded, the MoE projection's law
-    (`xla_products.portable_projection`); a prologue forms its operand in it. `layer`, where given (a
-    traced index), picks one layer of a stacked `rhs` (`[layers, *matrices]`: a layer's groups, or its one
-    matrix for a dense product), read in place: the launches take the layer's groups and read their
-    matrices where they lie in the stack, from the layer's first (`_grouped`), no slice made: they tile,
-    split and sum as over the layer's alone. Its gradient is the stack's, every other layer's zero.
+    """Multiply each group's rows by its matrix, returning `[rows, width]` in `out_dtype` or a tuple
+    in `out_dtypes`. Forward and reverse use the same declared precision (`templates.product.declared`).
+    The fusion planner supplies `stages` even when a widened producer needs no tile callback.
+    The prologue differentiates as `prologue_meaning(lhs, *sides)`, tiled by `prologue_tiling`.
+    `compute` rounds both operands before multiplication, passing tangents through unrounded.
+    The input cotangent accumulates in fp32 before rounding to the input dtype.
+    A traced `layer` selects matrices in place from stacked weights. Its gradient fills that layer
+    and is zero everywhere else.
     `paired`, a second matrix of `rhs`'s shape (a stack of them at the same `layer`), the rows multiply
     into a second accumulator the epilogue takes before its side operands (`epilogue(acc, paired_acc,
     *sides)`: a gate's and an up projection's SwiGLU), else an output. `gather`, int32 `[rows]` of a
