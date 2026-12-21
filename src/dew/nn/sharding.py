@@ -77,7 +77,7 @@ from dew.mesh import (
     spec_partitions,
     summed_over as _summed_over,
     sums_taken,
-    whole_along,
+    whole_along as whole_along,
     with_partitions,
 )
 from dew.nn.derivative_kinds import KernelGlue

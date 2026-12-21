@@ -47,7 +47,7 @@ from dew.state import TrainState
 from ..lm.objective import _predicted, _target_predecessors
 from .episodes import EpisodeCollector, EpisodeInference
 from .grpo import GRPOObjective, onto_ids
-from .scheduler import RolloutScheduler, SchedulerRecord, Synchronous, _rescores, task_ids
+from .scheduler import RolloutScheduler, SchedulerRecord, Synchronous, task_ids
 from .sessions import (
     ADVANTAGES_KEY,
     CALL_INDEX_KEY,

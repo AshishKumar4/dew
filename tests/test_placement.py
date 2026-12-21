@@ -893,10 +893,14 @@ def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
         got_e = jax.jit(
             lambda x, k, v, d, eh, en: entered_conv1d(_tag_reduced(x), k, v, d, _tag_reduced(eh), en)
         )(sh_x, sh_k, sh_v, sh_d, sh_eh, sh_ent)
-    np.testing.assert_allclose(np.asarray(got_c), ref_c, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(np.asarray(got_h), np.asarray(ref_h), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(np.asarray(got_hs), np.asarray(ref_hs), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(np.asarray(got_e), ref_e, rtol=1e-5, atol=1e-5)
+    from reference_error import assert_rows_near
+
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    for got, ref, label in ((got_c, ref_c, "conv1d"), (got_h, ref_h, "held_conv1d"),
+                            (got_hs, ref_hs, "held_conv1d state"), (got_e, ref_e, "entered_conv1d")):
+        g, r = np.asarray(got, np.float64), np.asarray(ref, np.float64)
+        assert_rows_near(g.reshape(-1, g.shape[-1]), r.reshape(-1, r.shape[-1]), label, scaled=1e-5)
 
     # Row 19014: divisible `ModelInputs.slice_tokens` / `slice_sequence` preserves Explicit `sequence=2`
     # directly without gathering (indivisible slices still fall back via `whole_along`).
@@ -908,11 +912,11 @@ def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
         div_sliced = jax.jit(lambda m: m.slice_tokens(stop=4))(mi)
         shifted_div = jax.jit(lambda t: slice_sequence(t, 1, 5))(tok_sh)
         indiv = jax.jit(lambda t: slice_sequence(t, 0, 3))(tok_sh)
-        div_hlo = jax.jit(lambda t: slice_sequence(t, 0, 4)).lower(tok_sh).compile().as_text()
+        div_exe = jax.jit(lambda t: slice_sequence(t, 0, 4)).lower(tok_sh).compile()
     assert div_sliced.tokens.sharding.spec == P("fsdp", "sequence")
     assert shifted_div.sharding.spec == P("fsdp", "sequence")
     assert indiv.sharding.spec == P("fsdp", None)
-    assert "all-gather" not in div_hlo, div_hlo
+    assert not [i for i in hlo_instructions(div_exe).values() if i.op == "all-gather"]
     np.testing.assert_array_equal(np.asarray(div_sliced.tokens), np.arange(16).reshape(2, 8)[:, :4])
     np.testing.assert_array_equal(np.asarray(shifted_div), np.arange(16).reshape(2, 8)[:, 1:5])
     np.testing.assert_array_equal(np.asarray(indiv), np.arange(16).reshape(2, 8)[:, :3])
@@ -926,13 +930,15 @@ def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
     kern_sh = jax.device_put(jnp.asarray(kern_np), NamedSharding(stage_mesh, P("stage", None, None)))
     with jax.set_mesh(stage_mesh):
         row0 = jax.jit(lambda b: leading_row(b, (0,)))(bank_sh)
-        assert row0.sharding.spec == drop_leading(NamedSharding(stage_mesh, P("stage", "fsdp", None, None)), 1).spec
+        expected_spec = drop_leading(NamedSharding(stage_mesh, P("stage", "fsdp", None, None)), 1).spec
+        assert row0.sharding.spec == expected_spec
         vmapped = jax.jit(
             jax.vmap(causal_conv1d, in_axes=(0, 0), out_axes=0, spmd_axis_name="stage")
         )(bank_sh, kern_sh)
     ref_vmap = np.stack([np.asarray(causal_conv1d(jnp.asarray(bank_np[i]), jnp.asarray(kern_np[i])))
                          for i in range(2)], axis=0)
-    np.testing.assert_allclose(np.asarray(vmapped), ref_vmap, rtol=1e-5, atol=1e-5)
+    gv, rv = np.asarray(vmapped, np.float64), np.asarray(ref_vmap, np.float64)
+    assert_rows_near(gv.reshape(-1, gv.shape[-1]), rv.reshape(-1, rv.shape[-1]), "vmap conv1d", scaled=1e-5)
 
 
 def _check_spread_and_quant_unreduced(mesh, P) -> None:

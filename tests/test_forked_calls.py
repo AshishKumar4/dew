@@ -594,7 +594,7 @@ def _check_forked_gathered_and_targets_placement(
                          f"{mixer} explicit unreduced forked gather", scaled=1e-5)
 
         # Row 19012: odd pack width `W=9` needs multiple windows per block; supply distinct finite scores for
-        # EVERY packed window `[P, 8, V]` and verify against an independent numpy slot oracle beside `split_3d`.
+        # EVERY packed window `[P, 8, V]` and verify against an independent numpy oracle beside `split_3d`.
         odd_pack = ForkedRows.pack([row[:9] for row in rows], 9, length=9, blocks=2)
         odd_windows = odd_pack.tokens.shape[0]
         assert odd_windows > np.asarray(logits).shape[0]

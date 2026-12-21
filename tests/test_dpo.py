@@ -432,7 +432,8 @@ def _check_fsdp_sequence_dpo_and_cross_axis_moments(seq_mesh, moe, assert_vg_nea
         vals_sh = jax.device_put(
             jnp.ones((4, packed2_batch[IDS_KEY].shape[1] - 1), jnp.float32),
             NamedSharding(fsdp_seq, P("fsdp", None)))
-        c_sh, r_sh, w_sh = jax.jit(lambda v, b: _halves(v, b, jnp.ones_like(v), False, 2))(vals_sh, sh_p2)
+        c_sh, r_sh, w_sh = jax.jit(
+            lambda v, b: _halves(v, b, jnp.ones_like(v), halved=False, pairs=2))(vals_sh, sh_p2)
     assert c_sh.sharding.spec == P("fsdp", None) and r_sh.sharding.spec == P("fsdp", None)
     assert w_sh.sharding.spec == P("fsdp", None)
     assert_vg_near(got_p2v, got_p2g, ref_p2v, ref_p2g, "packed 2-pair FSDP x sequence DPO row-local")

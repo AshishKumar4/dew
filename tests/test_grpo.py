@@ -316,13 +316,28 @@ def test_a_synchronous_collection_rescores_a_ratio_read_at_another_temperature()
         mp.setattr(sched_mod, "advantages", count_adv)
         kl_sched(st_kl, first_prompt, jax.random.key(12), objective=kl_grpo)
     assert adv_calls == 1, adv_calls
+    _check_ppo_rescoring_and_kl_advantage_skip(sched_mod, sessions_mod)
 
-    # Row 17805 + 19005: PPOObjective's actor sampling_temperature and reward_kl flow through PPORollout /
-    # RolloutScheduler without running GRPO advantage estimation (`adv_calls == 0`).
+
+def _check_ppo_rescoring_and_kl_advantage_skip(sched_mod, sessions_mod) -> None:
+    """Row 17805 + 19005: PPOObjective's actor sampling_temperature and reward_kl flow through PPORollout /
+    RolloutScheduler without running GRPO advantage estimation (`adv_calls == 0`)."""
+    import dataclasses
+
     from episode_support import build_ppo
 
+    from dew.nn.progress import Progress
     from dew.objectives.rl.ppo import RETURNS_KEY, PPOObjective
+    from dew.objectives.rl.scheduler import scored_rows
     from dew.objectives.rl.sessions import RESPONSE_MASK_KEY, TOKEN_REWARDS_KEY
+
+    adv_calls = 0
+    real_adv = sessions_mod.advantages
+
+    def count_adv(*args, **kwargs):
+        nonlocal adv_calls
+        adv_calls += 1
+        return real_adv(*args, **kwargs)
 
     ppo_plain, plain_rollout = build_ppo(sampling_temperature=0.7)
     ppo_kl, kl_rollout = build_ppo(sampling_temperature=0.7, reward_kl=0.5)
@@ -331,7 +346,6 @@ def test_a_synchronous_collection_rescores_a_ratio_read_at_another_temperature()
     assert kl_rollout.reads_reference(ppo_kl.objective)
     plain_state, _, _ = ppo_plain.place()
     task_batch = {"task_id": np.asarray([31, 32], np.int32)}
-    adv_calls = 0
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(sessions_mod, "advantages", count_adv)
         mp.setattr(sched_mod, "advantages", count_adv)
@@ -341,10 +355,7 @@ def test_a_synchronous_collection_rescores_a_ratio_read_at_another_temperature()
                            Progress(plain_state.updates), subtree="policy")
     np.testing.assert_array_equal(np.asarray(ppo_packed[OLD_LOG_PROBS_KEY]), rescored)
 
-    import dataclasses
-
     kl_state, _, _ = ppo_kl.place()
-    # Perturb live policy away from frozen EMA reference so old_log_probs != ref_log_probs.
     shifted_policy = jax.tree.map(
         lambda a: a + jnp.asarray(0.25, a.dtype) if jnp.issubdtype(a.dtype, jnp.floating) else a,
         kl_state.variables["params"]["policy"])
