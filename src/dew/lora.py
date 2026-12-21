@@ -965,6 +965,12 @@ class _Branch:
                 self.dropout and module.has_rng("dropout")
                 and any(_targets_under(self.targets, root + path)
                         for path in stored_paths((*module.path, name))))
+        if context.method_name == "setup" and isinstance(module, ExpertLinear):
+            # A targeted expert bank's factors, declared where its parameters are (a bank's setup).
+            next_fun(*args, **kwargs)
+            if (target := _stored_target(self.targets, root, module.path)) is not None:
+                _expert_factors(module, target.rank)
+            return None
         if context.method_name == "low_rank" and isinstance(module, ExpertLinear):
             # An expert bank's update (`ExpertLinear.low_rank`), which its layer's dispatch adds to each of
             # its grouped products (`expert_low_rank`).
@@ -1084,17 +1090,22 @@ class _Branch:
         return rows, jnp.asarray(_stored_target(self.bound.scales, self.root, module.path), jnp.float32)
 
 
-def _expert_update(module: ExpertLinear, target: Target, rslora: bool, rate: float) -> LowRank:
-    """An expert bank's update at `target` (`ExpertLinear.low_rank`): its factors, each expert's,
-    `[experts, in, r]` and `[experts, r, out]`, declared with the bank's axes on each one's side of the rank
-    (its experts on both, `factor_axes`), and where its branch drops its input (`rate`), one stream an
-    expert of the dropout's."""
+def _expert_factors(module: ExpertLinear, rank: int) -> None:
+    """Declare an expert bank's factors at `rank` in its setup: each expert's, `[experts, in, r]` and
+    `[experts, r, out]`, with the bank's axes on each one's side of the rank (its experts on both,
+    `factor_axes`)."""
     shape = (module.num_experts, module.in_features, module.features)
     axes = module.kernel_axes or ()
-    a, b = (module.param(factor, declared(init, factor_axes(axes, factor, 3, batch=1) if axes else None),
-                         side, FACTOR_DTYPE)
-            for factor, init, side in zip(LOW_RANK_FACTORS, (INIT_A_EXPERTS, INIT_B),
-                                          factor_shapes(shape, 1, target.rank, batch=1), strict=True))
+    for factor, init, side in zip(LOW_RANK_FACTORS, (INIT_A_EXPERTS, INIT_B),
+                                  factor_shapes(shape, 1, rank, batch=1), strict=True):
+        module.param(factor, declared(init, factor_axes(axes, factor, 3, batch=1) if axes else None), side,
+                     FACTOR_DTYPE)
+
+
+def _expert_update(module: ExpertLinear, target: Target, rslora: bool, rate: float) -> LowRank:
+    """An expert bank's update at `target` (`ExpertLinear.low_rank`): its factors (`_expert_factors`) at
+    its scale, and where its branch drops its input (`rate`), one stream an expert of the dropout's."""
+    a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
     seeds = jax.random.uniform(module.make_rng("dropout"), (module.num_experts,)) if rate else None
     return LowRank(LowRankSite(_scale(target, rslora), rate), a, b, seeds)
 
