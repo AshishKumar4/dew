@@ -133,8 +133,11 @@ def prepare_worker(args, *, multi_host: bool | None = False) -> None:
             "OMPI_COMM_WORLD_LOCAL_RANK": str(args.process_id),
             "JAX_COORDINATOR_ADDRESS": args.coordinator,
         })
+    from dew import _coordination
     from dew.training.runtime import prepare_process
 
+    if getattr(args, "failure_grace", None) is not None:
+        _coordination.FAILURE_GRACE_SECONDS = args.failure_grace
     prepare_process(multi_host=True if args.coordinator else multi_host)
 
 
@@ -158,6 +161,9 @@ def worker_parser(modes: Mapping[str, Callable], doc: str | None) -> argparse.Ar
     parser.add_argument("--processes", type=int, default=1)
     parser.add_argument("--process-id", type=int, default=0)
     parser.add_argument("--fsdp-size", type=int, default=1)
+    parser.add_argument("--failure-grace", type=float,
+                        help="seconds a published failure may go unheard before the process ends "
+                             "(`dew._coordination.FAILURE_GRACE_SECONDS`)")
     _PARSERS[:] = [parser]
     return parser
 

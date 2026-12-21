@@ -580,6 +580,12 @@ def _check_streamed_phased_legacy_dealing() -> None:
         got_srest = [np.asarray(b["index"]).tolist() for b in itertools.islice(sres, 2)]
     assert got_s1 + got_srest == p1_expected
     assert json.loads(chained_phased)[_position.STEP_PHASES]["identities"] == after_p0_ids
+    # A restart (`StepPhases.restarted`, a relaxed resume's) past the legacy-dealt phase keeps the dealing
+    # that phase's identity matched in the run's position (`matched_dealings`, row 19276), and reads on.
+    with contextlib.closing(sdata.train(DataPartition())) as again:
+        again.set_state(again.restarted(4, after_p0))
+        assert json.loads(again.get_state())[_position.STEP_PHASES]["identities"][0] == after_p0_ids[0]
+        assert len(list(itertools.islice(again, 2))) == 2
     with contextlib.closing(sdata.train(DataPartition())) as sres2:
         sres2.set_state(chained_phased)
         assert [np.asarray(b["index"]).tolist() for b in itertools.islice(sres2, 2)] == p1_expected[1:]

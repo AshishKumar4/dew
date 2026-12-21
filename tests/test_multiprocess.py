@@ -1317,12 +1317,16 @@ def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
     2026-10-05; here a file stands where its local directory was) raises at
     its next save, and the pool ends with it, rather than the two processes
     waiting for ever in barriers the other will not reach: that shard's pool
-    hung until its 600 s timeout."""
+    hung until its 600 s timeout. The pool hears it at that save's agreement
+    (row 19281: the others went on into a collective, ended only past the
+    failure watch's grace, which raced this test's bound), so no grace ends it
+    here."""
     directory = tmp_path
     coordinator = f"127.0.0.1:{coordinator_port()}"
     (directory / "out").mkdir()
     pool = [spawn("fit", directory / "out" / f"process{index}.json", processes=2, process_id=index,
-                  coordinator=coordinator, **local_flags(directory), fail_local_save=LOCAL_EVERY * 2)
+                  coordinator=coordinator, **local_flags(directory), fail_local_save=LOCAL_EVERY * 2,
+                  failure_grace=3600)
             for index in range(2)]
     outputs = []
     for process in pool:
@@ -1332,6 +1336,36 @@ def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
             raise stuck(pool, "end after a failed local save") from late
     assert pool[1].returncode != 0 and "NotADirectoryError" in outputs[1], outputs[1][-4000:]
     assert pool[0].returncode != 0, outputs[0][-4000:]
+
+
+@pytest.mark.distributed
+def test_a_pool_reading_a_lost_replica_from_a_corrupt_planes_manifest_ends_together(tmp_path):
+    """A pool resuming its local checkpoints coded in planes (`PlaneCodec`), one process's copy lost and the
+    survivor's `_planes` manifest disagreeing with the planes it stores: the survivor refuses the read
+    inside the read every process agrees on (`agreed`, row 19176's validation of a pooled cold read), so
+    the pool ends together, its peer refused at the agreement, with no failure watch's grace to end it."""
+    from dew.checkpoints._planes import PLANES_MANIFEST
+
+    directory = killed_pool(tmp_path, plane_codec=True)
+    shutil.rmtree(directory / "local" / "process1")
+    manifest = next((directory / "local" / "process0" / str(LOCAL_KILL_AFTER)).rglob(PLANES_MANIFEST))
+    described = json.loads(manifest.read_text())
+    entry = next(iter(described.values()))
+    entry["shape"] = [2 * dim for dim in entry["shape"]]
+    manifest.write_text(json.dumps(described))
+    coordinator = f"127.0.0.1:{coordinator_port()}"
+    (tmp_path / "resumed").mkdir()
+    pool = [spawn("fit", tmp_path / "resumed" / f"process{index}.json", processes=2, process_id=index,
+                  coordinator=coordinator, **local_flags(directory, plane_codec=True), failure_grace=3600)
+            for index in range(2)]
+    outputs = []
+    for process in pool:
+        try:
+            outputs.append(output(process, 180))
+        except subprocess.TimeoutExpired as late:
+            raise stuck(pool, "end after a refused planes manifest") from late
+    assert pool[0].returncode != 0 and "CorruptPlanesManifest" in outputs[0], outputs[0][-4000:]
+    assert pool[1].returncode != 0, outputs[1][-4000:]
 
 
 @pytest.mark.distributed

@@ -1235,13 +1235,12 @@ class Checkpoints:
 
     def _step_metadata(self, step: int, *, local: bool = False) -> _StepFacts:
         """Share Orbax's array metadata across reads until a save or close while the step's stored generation
-        holds (`_planes.step_generation`), its planes validated as it is read (row 19176); a missing local
-        copy's, its first surviving holder's for every rank, read anew inside a read they agree on."""
+        holds (`_planes.step_generation`), its planes validated as read (row 19176); a missing local copy's,
+        its first surviving holder's for every rank, read anew inside a read they agree on."""
         root = epath.Path(self.local_path) / str(step) if local else epath.Path(self.path(step))
         recovery = self._recovering(step) if local else None
         stored: str | None = None
         if recovery is not None:
-
             def read_local() -> _StepFacts:
                 _planes.validate_step_planes(root, use_zarr3=True)
                 return _facts(self._open_local().metadata(step))
@@ -1253,10 +1252,9 @@ class Checkpoints:
                 return {"custom": own.custom_metadata, "tree": _tree_record(_item_metadata(own))}
 
             recorded = record(self._from_holder(recovery.holders, read), "recovered step")
-            metadata = (_StepFacts(dict(record(recorded["custom"], "custom metadata")),
-                                   record(_from_tree_record(json_value(recorded["tree"], "tree")),
-                                          "item metadata"))
-                        if own is None else own)
+            metadata = own if own is not None else _StepFacts(
+                dict(record(recorded["custom"], "custom metadata")),
+                record(_from_tree_record(json_value(recorded["tree"], "tree")), "item metadata"))
         else:
             stored = _planes.step_generation(root)
             held = self._metadata
@@ -1874,6 +1872,8 @@ class Checkpoints:
                 lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
         identity = _save or generation()
         local = self._open_local()
+        # The previous one's outcome agreed: one failed in the background ends the pool together (row 19281).
+        agreed("the previous local save", local.wait_until_finished)
         for stale in [held for held in local.all_steps() if held >= step]:
             local.delete(stale)
         self._local_written = (step, identity)
