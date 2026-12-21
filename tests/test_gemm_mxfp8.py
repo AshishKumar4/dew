@@ -167,7 +167,9 @@ def test_a_rung_keeping_an_mx_projections_codes_codes_each_operand_once():
     room for them asks), its projection checkpointed under the rung's policy as a block's is: its forward
     codes its rows and its matrix each in one launch reading it once, in both orientations, and its backward
     reads the codes the policy kept, its replay coding neither again; a rung keeping none codes each in each
-    pass. Its gradients those of the projection's own. A B200's step, lowered; interpreted, its sums."""
+    pass. Its gradients those of the projection's own. A B200's step, lowered; interpreted, its sums (with
+    the codes kept as the rung keeps them, no checkpoint: an interpreted launch's callbacks are effects a
+    checkpoint's derivative refuses)."""
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.kernels import lowered as lowered_ops
     from dew.nn.residuals import Residual, recomputing
@@ -176,12 +178,12 @@ def test_a_rung_keeping_an_mx_projections_codes_codes_each_operand_once():
     shapes = ((384, 256), (1, 256, 128), (384, 128))
 
     def rung_step(kept: tuple, *, interpret: bool = False):
-        policy = RematPolicy(save=kept)
+        project = functools.partial(projections.mxfp8_projection, group_blocks=blocks, out_dtype=jnp.bfloat16,
+                                    interpret_on_cpu=interpret)
+        if not interpret:
+            project = jax.checkpoint(project, policy=RematPolicy(save=kept).checkpoint_policy())
 
         def step(x, w, cotangent):
-            project = jax.checkpoint(functools.partial(projections.mxfp8_projection, group_blocks=blocks,
-                                                       out_dtype=jnp.bfloat16, interpret_on_cpu=interpret),
-                                     policy=policy.checkpoint_policy())
             out, pull = jax.vjp(project, x, w)
             return out, pull(cotangent)
 
