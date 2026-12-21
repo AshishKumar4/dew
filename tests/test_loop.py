@@ -1476,15 +1476,16 @@ def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apa
 
     loop = Loop(3, step_norm=False, rule=ResidualReads(3, TimeReads(3)), sampler="spread")
     model = tiny(num_layers=6, loop=loop, dtype="float64")
-    variables, ids, cotangent = with_logit_cotangent(drawn(model), VOCAB, 0x19275)(0)
-    variables = moved_reads(variables, 0)
     mesh = jax.make_mesh((1,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:1])
-    placed = jax.device_put(variables, NamedSharding(mesh, PartitionSpec()))
-    apart = jax.device_put(variables["params"]["layers_4"], jax.devices()[0])
-    params = {**placed["params"], "layers_4": apart}
-    with jax.set_mesh(mesh):
-        stepped = scanning(_logits_and_gradients(model))({**placed, "params": params}, ids, cotangent)
-    unrolled = _logits_and_gradients(model, train=False)(variables, ids, cotangent)
+    with jax.enable_x64(new_val=True):
+        variables, ids, cotangent = with_logit_cotangent(drawn(model), VOCAB, 0x19275)(0)
+        variables = moved_reads(variables, 0)
+        placed = jax.device_put(variables, NamedSharding(mesh, PartitionSpec()))
+        apart = jax.device_put(variables["params"]["layers_4"], jax.devices()[0])
+        params = {**placed["params"], "layers_4": apart}
+        with jax.set_mesh(mesh):
+            stepped = scanning(_logits_and_gradients(model))({**placed, "params": params}, ids, cotangent)
+        unrolled = _logits_and_gradients(model, train=False)(variables, ids, cotangent)
     jax.tree.map(functools.partial(np.testing.assert_allclose, rtol=1e-9, atol=1e-12), stepped, unrolled)
 
 
