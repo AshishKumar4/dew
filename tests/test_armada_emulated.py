@@ -196,6 +196,7 @@ def _assert_emulated_task_deadline(ci, tmp_path, monkeypatch, emu_f: str) -> Non
         mp.delenv("DEW_TASK_DEADLINE_AT", raising=False)
         mp.setattr(ci.lanes.time, "monotonic", lambda: clock[0])
         mp.setattr(ci.lanes.subprocess, "run", fake_lane_run)
+        mp.setattr(ci.session.subprocess, "run", fake_lane_run)
         orig_gpu_query = ci.run_keys.gpu_query
         seen_measure_until: list[float | None] = []
 
@@ -210,11 +211,11 @@ def _assert_emulated_task_deadline(ci, tmp_path, monkeypatch, emu_f: str) -> Non
         mp.setattr(ci.gpu_measures, "carried_needs", lambda *_a: {})
         mp.setattr(ci, "lane_inputs", lambda *_a: "common")
         mp.setattr(ci, "tested", fake_tested)
-        def run_lane(out_p, **kw):
+        def run_lane(out_p, *, expect_rc: int = 0, **kw):
             assert ci.gpu_lane(
                 "3.12", [emu_f], out_p, cache="off", processes=1, deadline=3600.0,
                 task_deadline=1680.0, **kw,
-            ) == 0
+            ) == expect_rc
             return json.loads(out_p.read_text())["rows"]
 
         published = run_lane(tmp_path / "emu-verdict.json")
@@ -234,13 +235,17 @@ def _assert_emulated_task_deadline(ci, tmp_path, monkeypatch, emu_f: str) -> Non
         run_lane(out_boot)
         assert seen_deadlines == [(f"3.12:{emu_f}", 1480.0), (f"3.12:{emu_f}#@users", 480.0)]
         prep_seen: list[float] = []
-        mp.setattr(ci, "gpu_prepared", lambda *_a, deadline, **_kw: (prep_seen.append(deadline), 0)[1])
-        parser = ci.command_line.parser(ci.PYTHONS, ci.session.DEADLINE)
-        prep_args = parser.parse_args([
-            "gpu-lane", "--prepare", f"--tests={emu_f}", f"--out={out_boot}",
-            "--processes=1", "--deadline=3600", "--task-deadline=500",
-        ])
-        assert ci.lane_asked(parser, prep_args) == 0 and prep_seen == [500.0]
+        with monkeypatch.context() as mp_prep:
+            mp_prep.setattr(
+                ci, "gpu_prepared",
+                lambda *_a, deadline, **_kw: (prep_seen.append(deadline), 0)[1],
+            )
+            parser = ci.command_line.parser(ci.PYTHONS, ci.session.DEADLINE)
+            prep_args = parser.parse_args([
+                "gpu-lane", "--prepare", f"--tests={emu_f}", f"--out={out_boot}",
+                "--processes=1", "--deadline=3600", "--task-deadline=500",
+            ])
+            assert ci.lane_asked(parser, prep_args) == 0 and prep_seen == [500.0]
         _assert_emulated_preflight_expiry(
             ci, tmp_path, monkeypatch, emu_f, run_lane, fake_lane_run, orig_gpu_query, seen_measure_until,
         )
@@ -265,18 +270,182 @@ def _assert_emulated_task_deadline(ci, tmp_path, monkeypatch, emu_f: str) -> Non
             (f"3.12:{emu_f}", "deadline"),
             (f"3.12:{emu_f}#@users", ci.grading.STALE),
         ]
+    _assert_emulated_device_class_and_deferred_publish(ci, tmp_path, monkeypatch, emu_f, fake_lane_run)
+
+
+def _assert_emulated_device_class_and_deferred_publish(
+    ci, tmp_path, monkeypatch, emu_f: str, fake_lane_run,
+) -> None:
+    """Verify real `gpu_lane -> tested -> unrun/epochs_first/kept_records` probes `device_class` once
+    at preflight, flushes combined `out` before each unit's publication, hashes inputs and revokes at each
+    unit boundary before later units mutate shared files, and skips `device_class` when non-recording."""
+    out_pub = tmp_path / "emu-deferred-pub.json"
+    probe_calls: list[bool] = []
+    seen_reused_classes: list[list[str]] = []
+    seen_reused_until: list[float | None] = []
+    seen_epoch_classes: list[str] = []
+    seen_record_classes: list[str] = []
+    pre_publish_snaps: list[list[tuple[str, int, str | None]]] = []
+    events: list[str] = []
+    recorded_bytes: dict[str, bytes] = {}
+    emu_path = tmp_path / emu_f
+    orig_emu_text = emu_path.read_text()
+
+    def single_device_class(network: bool = False, *, timeout: float | None = None) -> str:
+        probe_calls.append(network)
+        if len(probe_calls) > 1:
+            raise AssertionError("device_class re-probed after preflight")
+        return "emulated-h100"
+
+    def fake_green_record(_py, _name, _split, _common, _tok, classes, _reading, _why,
+                          *, placed=True, inline=False, until=None):
+        seen_reused_classes.append(list(classes))
+        seen_reused_until.append(until)
+
+    def fake_epochs_of(_py, _rows, _common, held, _until):
+        seen_epoch_classes.append(held)
+        return {}
+
+    def fake_ran_in_processes(_base, _resumes, _env_of, _recycle, _root, _ends, _grace, files,
+                              named, _began, _aside, _done, _out):
+        _py, _tests, group = named
+        events.append(f"run:{group}")
+        if group:
+            # Second serial unit mutates the shared file after unit 1 finished (Sol62 F2).
+            emu_path.write_text(orig_emu_text + "\n# mutated by second unit\n")
+        report, _pid, _collection = files
+        report.write_text(
+            f'<testsuite><testcase classname="{emu_f[:-3].replace("/", ".")}" '
+            f'name="test_e" time="1.0"/></testsuite>'
+        )
+        return ci.Processes((0, "", False, "", set(), set(), {}), [], [], 1, [f"{emu_f}::test_e"], {})
+
+    def fake_epoch_ran_in(_py, row_, held, _common, _tok, _began, _until):
+        seen_record_classes.append(held)
+        events.append(f"record:{row_['name']}")
+        assert out_pub.is_file()
+        pre_publish_snaps.append([
+            (r["name"], r["exitCode"], r.get("kind"))
+            for r in json.loads(out_pub.read_text())["rows"]
+        ])
+        recorded_bytes[row_["name"]] = emu_path.read_bytes()
+        return ("epoch-1", None)
+
+    try:
+        with monkeypatch.context() as mp:
+            for k, v in (
+                ("DEW_XLA_CACHE_TOKEN", "tok"),
+                ("DEW_XLA_CACHE_URL", "https://cache.invalid"),
+                ("DEW_PUBLISH_RESULT_POINTERS", "1"),
+            ):
+                mp.setenv(k, v)
+            for k in ("DEW_TASK_DEADLINE_AT", ci.RECORDS, ci.run_keys.BASELINES):
+                mp.delenv(k, raising=False)
+            for obj, attr, fn in (
+                (ci.lanes.subprocess, "run", fake_lane_run),
+                (ci.session.subprocess, "run", fake_lane_run),
+                (ci.run_keys, "gpu_query", lambda *_a, **_kw: ["81920,0"]),
+                (ci.run_keys, "device_class", single_device_class),
+                (ci, "lane_measures", lambda _p, units, *_a, **_kw: dict.fromkeys(units)),
+                (ci.gpu_measures, "prepared_needs", lambda *_a: {}),
+                (ci.gpu_measures, "carried_needs", lambda *_a: {}),
+                (ci, "lane_inputs", lambda *_a: "common"),
+                (ci, "green_record", fake_green_record),
+                (ci, "epochs_of", fake_epochs_of),
+                (ci, "ran_in_processes", fake_ran_in_processes),
+                (ci.run_keys, "digest_table", lambda *_a, **_kw: (lambda: None)),
+                (ci.run_keys, "installed", lambda *_a: {}),
+                (
+                    ci.run_keys.followed, "recorded",
+                    lambda *_a: {
+                        emu_f: {"depends": [emu_f], "reads": [], "peak": None, "shares": 0, "pools": 0},
+                    },
+                ),
+                (ci.run_keys, "epoch_ran_in", fake_epoch_ran_in),
+                (ci.run_keys, "write_result", lambda *_a, **_kw: True),
+                (ci.run_keys, "written", lambda *_a, **_kw: True),
+            ):
+                mp.setattr(obj, attr, fn)
+            assert ci.gpu_lane(
+                "3.12", [emu_f], out_pub, cache="on", processes=1, deadline=3600.0, task_deadline=1680.0,
+            ) == 0
+            # Non-recording `kept_records` with no requested baselines never probes `device_class`.
+            ci.kept_records(
+                "3.12", [], [], tmp_path / "norec.json", (tmp_path / "l", tmp_path / "u"),
+                "common", network=False, began_in=None, recording=False,
+                reads=(set(), set(), None), held_class=None,
+            )
+    finally:
+        emu_path.write_text(orig_emu_text)
+    assert probe_calls == [False]
+    assert seen_reused_classes and all("emulated-h100" in cls for cls in seen_reused_classes)
+    assert all(u is not None for u in seen_reused_until)
+    assert seen_epoch_classes == ["emulated-h100", "emulated-h100"]
+    assert seen_record_classes == ["emulated-h100", "emulated-h100"]
+    # Unit 1 records and hashes before unit 2 starts/mutates, and `out_pub` is flushed before publication.
+    assert events == ["run:", f"record:3.12:{emu_f}", "run:@users", f"record:3.12:{emu_f}#@users"]
+    assert recorded_bytes[f"3.12:{emu_f}"] == orig_emu_text.encode()
+    assert recorded_bytes[f"3.12:{emu_f}#@users"] != orig_emu_text.encode()
+    assert pre_publish_snaps == [
+        [(f"3.12:{emu_f}", 0, None), (f"3.12:{emu_f}#@users", 1, ci.grading.STALE)],
+        [(f"3.12:{emu_f}", 0, None), (f"3.12:{emu_f}#@users", 0, None)],
+    ]
+    final_rows = json.loads(out_pub.read_text())["rows"]
+    assert all(r.get("result_pointer", {}).get("class") == "emulated-h100" for r in final_rows)
+    _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f)
+
+
+def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str) -> None:
+    """Verify a failing aggregate verdict flush never skips mandatory red epoch revocation (row 19207)."""
+    revoked_red: list[tuple[str, int]] = []
+    with monkeypatch.context() as mp:
+        mp.setenv("DEW_XLA_CACHE_TOKEN", "tok")
+        mp.setenv("DEW_XLA_CACHE_URL", "https://cache.invalid")
+        mp.delenv(ci.RECORDS, raising=False)
+        mp.setattr(
+            ci, "ran_in_processes",
+            lambda _b, _r, _e, _rc, _rt, _en, _g, files, _n, _bg, _a, _d, _o: (
+                files[0].write_text(
+                    f'<testsuite><testcase classname="{emu_f[:-3].replace("/", ".")}" '
+                    f'name="test_e" time="1.0"><failure message="boom"/></testcase></testsuite>'
+                ),
+                ci.Processes((1, "boom", False, "", set(), set(), {}), [], [], 1, [f"{emu_f}::test_e"], {}),
+            )[1],
+        )
+        mp.setattr(ci, "epochs_of", lambda *_a, **_kw: {})
+        mp.setattr(ci.run_keys, "digest_table", lambda *_a, **_kw: (lambda: None))
+        mp.setattr(ci.run_keys, "installed", lambda *_a: {})
+        mp.setattr(
+            ci.run_keys.followed, "recorded",
+            lambda *_a: {emu_f: {"depends": [emu_f], "reads": [], "peak": None, "shares": 0, "pools": 0}},
+        )
+        mp.setattr(
+            ci.run_keys, "epoch_ran_in",
+            lambda _py, row_, *_a: (revoked_red.append((row_["name"], row_["exitCode"])), None)[1],
+        )
+
+        def fail_flush() -> None:
+            raise OSError("ENOSPC")
+
+        with pytest.raises(OSError):
+            ci.tested(
+                "3.12", [emu_f], "", tmp_path / "red-unit.json", 60.0, "off", 5.0, "common", {},
+                held_class="emulated-h100", on_local_verdict=fail_flush,
+            )
+    assert revoked_red == [(f"3.12:{emu_f}", 1)]
 
 
 def _assert_emulated_preflight_expiry(
     ci, tmp_path, monkeypatch, emu_f: str, run_lane, fake_lane_run, orig_gpu_query,
     seen_measure_until: list[float | None],
 ) -> None:
-    """Verify pre-entry expiry, fixture-fetch timeout, and real `gpu_query` `nvidia-smi` timeout all emit
-    every planned row as stale and pass `until=task_ends` to `lane_measures`."""
+    """Verify pre-entry expiry and `nvidia-smi` timeout emit stale rows, while fixture-fetch timeout or
+    exit 75 on both emulated `gpu_lane` and `gpu_prepared` emit typed `fixture_infra` rows (row 19221)."""
     import subprocess
 
     planned_rows = [f"3.12:{emu_f}", f"3.12:{emu_f}#@users"]
     want_stale = [(f"3.12:{emu_f}", ci.grading.STALE), (f"3.12:{emu_f}#@users", ci.grading.STALE)]
+    want_fi = [(f"3.12:{emu_f}", "fixture_infra"), (f"3.12:{emu_f}#@users", "fixture_infra")]
     assert seen_measure_until and seen_measure_until[-1] == 1480.0
     with monkeypatch.context() as mp:
         mp.setenv("DEW_TASK_DEADLINE_AT", "4999.0")
@@ -284,7 +453,7 @@ def _assert_emulated_preflight_expiry(
         def fail_run(*_a, **_kw):
             raise AssertionError("ran")
 
-        mp.setattr(ci.lanes.subprocess, "run", fail_run)
+        mp.setattr(ci.session.subprocess, "run", fail_run)
         exp_rows = run_lane(tmp_path / "exp.json", expected_rows=planned_rows)
         assert [(r["name"], r.get("kind")) for r in exp_rows] == want_stale
     with monkeypatch.context() as mp:
@@ -293,9 +462,24 @@ def _assert_emulated_preflight_expiry(
         def timeout_fetch(cmd, *_a, **_kw):
             raise subprocess.TimeoutExpired(cmd, 10.0)
 
-        mp.setattr(ci.lanes.subprocess, "run", timeout_fetch)
-        to_rows = run_lane(tmp_path / "to.json", expected_rows=planned_rows)
-        assert [(r["name"], r.get("kind")) for r in to_rows] == want_stale
+        mp.setattr(ci.session.subprocess, "run", timeout_fetch)
+        to_rows = run_lane(tmp_path / "to.json", expect_rc=3, expected_rows=planned_rows)
+        assert [(r["name"], r.get("kind")) for r in to_rows] == want_fi
+        prep_out = tmp_path / "prep-to.json"
+        assert ci.gpu_prepared(
+            "3.12", [emu_f], prep_out, processes=1, deadline=10.0, expected_rows=planned_rows,
+        ) == 1
+        assert [(r["name"], r.get("kind")) for r in json.loads(prep_out.read_text())["rows"]] == want_fi
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ci.session.subprocess, "run",
+            lambda cmd, *_a, **_kw: subprocess.CompletedProcess(cmd, 75, "", "HTTP 503"),
+        )
+        prep_fi = tmp_path / "prep-75.json"
+        assert ci.gpu_prepared("3.12", [emu_f], prep_fi, processes=1, deadline=10.0) == 1
+        assert [(r["name"], r.get("kind")) for r in json.loads(prep_fi.read_text())["rows"]] == [
+            (f"3.12:{emu_f}", "fixture_infra"),
+        ]
     with monkeypatch.context() as mp:
         mp.setenv("DEW_TASK_DEADLINE_AT", "5010.0")
         mp.setattr(ci.run_keys, "gpu_query", orig_gpu_query)

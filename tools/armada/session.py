@@ -608,29 +608,32 @@ class FixtureFetchInfra(RuntimeError):
     """Transient fixture-download infrastructure failure (HTTP 429/5xx, DNS, reset, or timeout)."""
 
 
+def fetch_fixtures(python: str, timeout: float | None, *, only_absent: bool = False) -> float:
+    """Fetch pinned fixtures (all or `--absent`) under one subprocess contract shared by ordinary tasks,
+    emulated/CUDA `gpu_lane`, and `gpu_prepared` (rows 19183, 19221): transient exit 75 or timeout raises
+    `FixtureFetchInfra`; pin/checksum/404 failures raise `CalledProcessError`."""
+    began = time.monotonic()
+    cmd = [f".venv-{python}/bin/python", "tools/fetched_fixtures.py", "fetch",
+           *(("--absent",) if only_absent else ())]
+    try:
+        done = subprocess.run(cmd, timeout=timeout, capture_output=True, text=True, check=False)
+    except subprocess.TimeoutExpired as error:
+        bound = f" after {timeout:.0f}s" if timeout is not None else ""
+        raise FixtureFetchInfra(f"fixture fetch timed out{bound}") from error
+    if done.stdout:
+        print(done.stdout, end="", flush=True)
+    if done.stderr:
+        print(done.stderr, end="", file=sys.stderr, flush=True)
+    if done.returncode == 75:
+        detail = (done.stderr or done.stdout).strip() or "transient fixture download failure"
+        raise FixtureFetchInfra(detail)
+    if done.returncode != 0:
+        raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
+    return time.monotonic() - began
+
+
 def fetched_absent(python: str, deadline: float, lacking: Mapping[str, object]) -> float:
     """The fixtures this commit pins and its environment's store lacks (`lacking`, fetched_fixtures' `absent`)
     fetched, within `deadline` seconds, and the seconds that took, which the task's own deadline loses
-    (ci.py's `main`): the environment holds the pins of the commit it was built at, and its key reads no
-    pin (tools/armada/install.sh). Where it lacks none, as for a commit that moves no pin, nothing is
-    started. A transient network/HTTP 429/5xx failure (exit 75) or timeout raises `FixtureFetchInfra` so
-    tasks emit typed `fixture_infra` rows; pin/checksum failures raise `CalledProcessError`."""
-    began = time.monotonic()
-    if lacking:
-        try:
-            done = subprocess.run(
-                [f".venv-{python}/bin/python", "tools/fetched_fixtures.py", "fetch", "--absent"],
-                timeout=deadline, capture_output=True, text=True, check=False,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise FixtureFetchInfra(f"fixture fetch timed out after {deadline:.0f}s") from error
-        if done.stdout:
-            print(done.stdout, end="", flush=True)
-        if done.stderr:
-            print(done.stderr, end="", file=sys.stderr, flush=True)
-        if done.returncode == 75:
-            detail = (done.stderr or done.stdout).strip() or "transient fixture download failure"
-            raise FixtureFetchInfra(detail)
-        if done.returncode != 0:
-            raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
-    return time.monotonic() - began
+    (ci.py's `main`): where it lacks none, nothing is started."""
+    return fetch_fixtures(python, deadline, only_absent=True) if lacking else 0.0

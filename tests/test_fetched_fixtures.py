@@ -666,3 +666,25 @@ def test_a_download_a_transient_failure_cuts_is_asked_again_and_any_other_failur
     ))
     with pytest.raises(ValueError):
         store.main(["fetch", "--absent"])
+    # Hub `LocalEntryNotFoundError` wrapping transient 503 or `httpx.ConnectError` exits 75, while
+    # a 404 cause or bare missing local entry stays permanent (row 19219).
+    import httpx
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    def raise_wrapped(cause: BaseException | None):
+        def _boom(**_kw):
+            if cause is None:
+                raise LocalEntryNotFoundError("not cached")
+            raise LocalEntryNotFoundError("not cached") from cause
+        return _boom
+
+    monkeypatch.setattr(store, "fetch", raise_wrapped(httpx.ConnectError("dial failed")))
+    assert store.main(["fetch", "--absent"]) == store.TRANSIENT_EXIT
+    monkeypatch.setattr(store, "fetch", raise_wrapped(urllib.error.HTTPError("u", 503, "busy", None, None)))
+    assert store.main(["fetch", "--absent"]) == store.TRANSIENT_EXIT
+    monkeypatch.setattr(store, "fetch", raise_wrapped(urllib.error.HTTPError("u", 404, "gone", None, None)))
+    with pytest.raises(LocalEntryNotFoundError):
+        store.main(["fetch", "--absent"])
+    monkeypatch.setattr(store, "fetch", raise_wrapped(None))
+    with pytest.raises(LocalEntryNotFoundError):
+        store.main(["fetch", "--absent"])

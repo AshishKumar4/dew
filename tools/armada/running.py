@@ -318,7 +318,8 @@ def stages_file() -> Path:
 def reused_rows(python: str, tests: list[str], group: str, common: str, network: bool,
                 kept: Mapping[str, tuple[str, str]] | None = None,
                 named: dict[str, tuple[str, str]] | None = None,
-                reading: "Reading | None" = None, *, inline: bool = False) -> list[dict]:
+                reading: "Reading | None" = None, *, inline: bool = False,
+                held_class: str | None = None, until: float | None = None) -> list[dict]:
     """The green rows of `tests` in `group` recorded on these inputs on this host's class (`reused`), those
     its plan kept read where it found them (`kept`), said, each one's run (its class and key) in `named` by
     its row's name. They are looked up before any test runs, from one reading of the checkout (`Reading`)."""
@@ -326,9 +327,10 @@ def reused_rows(python: str, tests: list[str], group: str, common: str, network:
     reading = ci.run_keys.Reading() if reading is None else reading
     rows = [found for name in tests
             if (found := ci.reused(python, name, group, common, network, kept.get(name), reading, named,
-                                   inline=inline, replacement=True))]
+                                   inline=inline, replacement=True, held_class=held_class, until=until))]
     if rows:
-        print(f"{len(rows)} files ran green on these inputs on {', '.join(ci.reused_classes(network))}; "
+        classes = ci.reused_classes(network, held_class=held_class)
+        print(f"{len(rows)} files ran green on these inputs on {', '.join(classes)}; "
               "their rows are reused")
     return rows
 
@@ -439,7 +441,7 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
           network: bool, kept: Mapping[str, tuple[str, str]] | None,
           judged: Callable[[list[dict]], list[dict]] | None, deadline: float,
           reading: "Reading | None" = None, afford: bool = True,
-          publish_by: float | None = None) -> tuple[list[dict], list[str]]:
+          publish_by: float | None = None, held_class: str | None = None) -> tuple[list[dict], list[str]]:
     """`tested`'s rows it need not run (reused, no site's map task; kept, `afforded` where `afford`),
     graded by `judged`, and the tests it must, from `reading`; a reused row named the commit's only as its
     grade leaves it green, its writes within `publish_by` where one is given (`tested`)."""
@@ -450,7 +452,8 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     # among them) is read here.
     rows = ([] if cache == "off" or site is not None and not site["inline"] and not kept
             else ci.reused_rows(python, tests, group, common, network, kept, named, reading,
-                                inline=bool(site and site["inline"])))
+                                inline=bool(site and site["inline"]),
+                                held_class=held_class, until=publish_by))
     tests = [name for name in tests if ci.row(python, name, group) not in {found["name"] for found in rows}]
     if kept and afford:
         tests, stale_rows = ci.afforded(python, tests, group, kept, deadline - (time.monotonic() - began))
@@ -468,20 +471,58 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     return rows, tests
 
 
+def _write_json(path: Path, payload: object) -> None:
+    """Atomically replace `path` with JSON `payload` so lane verdict flushes never read torn files."""
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(json.dumps(payload))
+    tmp.replace(path)
+
+
+def _emit_verdict(out: Path, rows: list[dict], on_local_verdict: Callable[[], None] | None) -> None:
+    _write_json(out, {"rows": rows})
+    if on_local_verdict is not None:
+        on_local_verdict()
+
+
+def _record_and_flush(
+    python: str, rows: list[dict], ran: list[dict], out: Path, files: tuple[Path, Path],
+    common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
+    reads: tuple[set[str] | None, set[str], list[set[str]] | None], publish_by: float | None,
+    held_class: str | None, on_local_verdict: Callable[[], None] | None,
+) -> None:
+    """Persist local verdict and notify the lane BEFORE `kept_records`, ensuring a failing aggregate
+    flush never prevents mandatory red revocation while refreshing `out` only when recording updates it."""
+    flush_error: BaseException | None = None
+    if on_local_verdict is not None:
+        try:
+            on_local_verdict()
+        except BaseException as error:
+            flush_error = error
+    updated = ci.kept_records(
+        python, rows, ran, out, files, common, network, began_in, recording,
+        reads, publish_by, held_class=held_class,
+    )
+    if flush_error is not None:
+        raise flush_error
+    if updated and on_local_verdict is not None:
+        on_local_verdict()
+
+
 def unstarted(out: Path, rows: list[dict], python: str, tests: list[str], group: str) -> int:
     """`rows`, and each of `tests` stale (never red for time not given), where the task's time went first."""
     why = "its task's time was spent before pytest began (its reuse and epochs read), so it ran no test"
-    out.write_text(json.dumps({"rows": rows + [ci.stale_row(python, name, group, why) for name in tests]}))
+    _write_json(out, {"rows": rows + [ci.stale_row(python, name, group, why) for name in tests]})
     return 0
 
 
 def epochs_first(python: str, tests: list[str], group: str, common: str, network: bool, ends: float,
-                 recording: bool) -> Mapping[str, str | None] | None:
+                 recording: bool, held_class: str | None = None) -> Mapping[str, str | None] | None:
     """A recording run's rows' epochs (`epochs_of`) within EPOCH_SECONDS and its task's end (`ends`)."""
     if not recording:
         return None
+    held = ci.run_keys.device_class(network) if held_class is None else held_class
     return ci.epochs_of(python, [ci.row(python, name, group) for name in tests], common,
-                        ci.run_keys.device_class(network), min(time.monotonic() + ci.EPOCH_SECONDS, ends))
+                        held, min(time.monotonic() + ci.EPOCH_SECONDS, ends))
 
 
 @dataclasses.dataclass
@@ -638,7 +679,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
            network: bool = False, kept: Mapping[str, tuple[str, str]] | None = None, recorded: bool = True,
            variant: str = "", judged: Callable[[list[dict]], list[dict]] | None = None,
            written: list[set[str]] | None = None, recycle_at: int | None = None,
-           publish_by: float | None = None) -> int:
+           publish_by: float | None = None, held_class: str | None = None,
+           on_local_verdict: Callable[[], None] | None = None) -> int:
     """`task` on the inputs `common` hashes, its pytest under `environ` beside this process's, a green row
     reused as the cache's policy (`policy`) allows. With `network`, the network-marked tests alone, with the
     Hub open, recorded on the network lane's class (`device_class`). A check-1 site's map task
@@ -653,9 +695,9 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     site, group = ci.split_site(ci.varied(split, variant))
     recycle_at = None if site is not None else recycle_at  # A site's task: one test, its draws its artifacts.
     rows, tests = ci.unrun(python, tests, group, site, cache, common, network, kept, judged, deadline,
-                           publish_by=publish_by)
+                           publish_by=publish_by, held_class=held_class)
     if not tests:
-        out.write_text(json.dumps({"rows": rows}))
+        _emit_verdict(out, rows, on_local_verdict)
         return 0
     log, collection, report, unrecorded, pid = ci.task_files(out)
     # coverage.py follows the processes the tests start (pyproject.toml's patch), into COVERAGE_FILE.
@@ -673,7 +715,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     # whose earlier attempt's opens no record holds; no other read their epochs (`epochs_first`).
     recording = (recorded and coverage is None and not (environ and ci.check1_wire().CENSUS in environ)
                  and not done_before and os.environ.get(ci.RECORDS) != "off")
-    began_in = ci.epochs_first(python, tests, group, common, network, ends, recording)
+    began_in = ci.epochs_first(python, tests, group, common, network, ends, recording, held_class=held_class)
     chosen, beside = cell_selected(tests, split, site)
     with ci.temp_roots.temp_root() as root:
         processes = ci.ran_in_processes(
@@ -683,7 +725,10 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
             recycle_at, Path(root), ends, grace, (report, pid, collection), (python, tests, group), began,
             aside, done_before, out)
     if processes is None:
-        return ci.unstarted(out, rows, python, tests, group)
+        code = ci.unstarted(out, rows, python, tests, group)
+        if on_local_verdict:
+            on_local_verdict()
+        return code
     returncode, output, expired, dump, opened, wrote, evidence = processes.last
     # This attempt's isolated peak (progress.task_peak returns None on shared cgroups), plus any task-scoped
     # peak carried from a recalled earlier attempt (`progress.resumed`).
@@ -735,18 +780,21 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                         ci.prepares.PREPARE) else ""), seconds), **cause, **ci.asked(site),
                     **ci.stopped(site)})
     ran = judged(ran) if judged else ran
-    out.write_text(json.dumps({"rows": rows + ran}))
+    _write_json(out, {"rows": rows + ran})
     if resumes:  # Sealed once graded: a recall sets a whole file's passes aside where it graded green alone.
         ci.progress.ended(ci.read_text(pid), int(any(found["exitCode"] for found in ran)))
-    ci.kept_records(python, rows, ran, out, (log, unrecorded), common, network, began_in, recording,
-                    (opened if processes.segments == 1 else None, set(wrote), written), publish_by)
+    _record_and_flush(
+        python, rows, ran, out, (log, unrecorded), common, network, began_in, recording,
+        (opened if processes.segments == 1 else None, set(wrote), written), publish_by,
+        held_class, on_local_verdict,
+    )
     return 0
 
 
 def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, files: tuple[Path, Path],
                  common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
                  reads: tuple[set[str] | None, set[str], list[set[str]] | None],
-                 until: float | None = None) -> None:
+                 until: float | None = None, held_class: str | None = None) -> bool:
     """A task's graded rows `ran`, where it is `recording`, recorded (`run_keys.record`) with what its pytest
     read (`files`: its executed log and its unrecorded files' list; `reads`: what it opened, what it wrote,
     and each earlier process's checkout writes, `written`, which it adds its own to whether it records or
@@ -754,7 +802,7 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
     than one process (what it opened None, as a blind watch's) keeps no key, what each read being no one
     record's; its red still begins its next epoch and its green still writes its baseline. Its records'
     reads and writes within `until` where one is given. Not recording, it writes only the baselines the land
-    queue's stale-row pass asks of this commit (`run_keys.BASELINES`)."""
+    queue's stale-row pass asks of this commit (`run_keys.BASELINES`). Returns whether `out` changed."""
     opened, wrote, written = reads
     carried = wrote.union(*(written or []))
     if written is not None:
@@ -763,14 +811,21 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
         log, unrecorded = files
         unlisted = set(json.loads(unrecorded.read_text())) if unrecorded.is_file() else set()
         unnamed = ci.run_keys.record(python, ran, log, common, network, opened, unlisted, carried, began_in,
-                                     until, ci.pinned_classes())
+                                     until, ci.pinned_classes(), held_class=held_class)
     else:
         # No record kept (a suspect's run, `RECORDS`), but the baselines the land queue's stale-row pass
-        # asks of the commit it tests (`run_keys.BASELINES`).
-        unnamed = (ci.run_keys.baselines(python, ran, ci.run_keys.device_class(network))
-                   if ci.run_keys.baselines_asked() else set())
+        # asks of the commit it tests (`run_keys.BASELINES`). Resolve `device_class` only when needed.
+        unnamed = (
+            ci.run_keys.baselines(
+                python, ran, ci.run_keys.device_class(network) if held_class is None else held_class,
+            )
+            if ci.run_keys.baselines_asked()
+            else set()
+        )
     if unnamed or any("prepare_publication" in r or "result_pointer" in r for r in ran):
-        out.write_text(json.dumps({"rows": rows + ci.unbaselined(python, ran, unnamed)}))
+        _write_json(out, {"rows": rows + ci.unbaselined(python, ran, unnamed)})
+        return True
+    return False
 
 
 INTERRUPTED = 2
