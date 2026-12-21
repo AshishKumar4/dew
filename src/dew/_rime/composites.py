@@ -1443,6 +1443,16 @@ def _ragged_out_sharding(
     return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(row_ax, col_ax))
 
 
+def _row_groups(offsets: jax.Array, rows: int) -> tuple[jax.Array, jax.Array]:
+    """Each of `rows` rows' group under half-open bounds (`offsets[g] <= row < offsets[g + 1]`), a valid
+    index for every row, and whether a group holds it: a row before the first bound or past the last is
+    none's, as the native kernels never read it."""
+    row_ids = jnp.arange(rows, dtype=jnp.int32)
+    found = jnp.searchsorted(offsets[1:], row_ids, side="right")
+    routed = (row_ids >= offsets[0]) & (found < offsets.shape[0] - 1)
+    return jnp.minimum(found, offsets.shape[0] - 2), routed
+
+
 def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
                         accumulate: bool, tiled_scales: bool, persistent: bool, uses_clc: bool,
                         uses_pdl: bool, accurate: bool, output_dtype: str | None = None) -> jax.Array:
@@ -1459,10 +1469,8 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
         out_sharding=_ragged_out_sharding(a_eff, w, sizes),
     )
     if bias is not None:
-        row_ids = jnp.arange(a_eff.shape[0], dtype=jnp.int32)
-        in_range = (row_ids >= offsets[0]) & (row_ids < offsets[-1])
-        group_ids = jnp.clip(jnp.searchsorted(offsets[1:], row_ids, side="right"), 0, w.shape[0] - 1)
-        bias = jnp.where(in_range[:, None], bias[group_ids], jnp.zeros((), dtype=bias.dtype))
+        group_ids, routed = _row_groups(offsets, a_eff.shape[0])
+        bias = jnp.where(routed[:, None], bias[group_ids], jnp.zeros((), bias.dtype))
     if accum is not None:
         acc = acc + accum.astype(jnp.float32)
     return _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt)
@@ -1491,13 +1499,10 @@ def _grouped_tgmm_decomp(*operands: jax.Array, gather_mode: str, accumulate: boo
         operands, 3, gather_mode == "gathered_steps", accumulate)
     b_eff = b[gather_idx] if gather_idx is not None else b
     groups = offsets.shape[0] - 1
-    m_rows = a.shape[0]
-    row_ids = jnp.arange(m_rows, dtype=jnp.int32)
-    in_range = (row_ids >= offsets[0]) & (row_ids < offsets[-1])
-    group_ids = jnp.searchsorted(offsets[1:], row_ids, side="right")
-    # Weight gradient: dW[g, n, k] = sum_{m in [offsets[g], offsets[g+1])} A[m, n] * B_eff[m, k].
+    group_ids, routed = _row_groups(offsets, a.shape[0])
+    # Weight gradient: dW[g, n, k] = sum_{m in g} A[m, n] * B_eff[m, k], no row outside every group read.
     def group_grad(g: jax.Array) -> jax.Array:
-        mask = (in_range & (group_ids == g)).astype(jnp.float32)[:, None]
+        mask = ((group_ids == g) & routed).astype(jnp.float32)[:, None]
         am = a.astype(jnp.float32) * mask
         return lax.dot_general(am, b_eff.astype(jnp.float32), (((0,), (0,)), ((), ())))
 
