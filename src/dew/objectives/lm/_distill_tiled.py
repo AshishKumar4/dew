@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 
@@ -88,21 +89,68 @@ def _distill_gate(gate: TokenGate, losses, s_ms, extra, g_idx: int, k_top: int, 
     return jax.lax.stop_gradient(jnp.clip(ent.astype(work) * scale, 0.0, 1.0))
 
 
+@dataclasses.dataclass(frozen=True)
+class _DistillLayout:
+    """Shared position-major token layout, vocab-group exchange, and tile bounds for `_distill_run`
+    and `_distill_bwd`."""
+
+    rows: int
+    positions: int
+    own_tokens: int
+    local_vocab: int
+    global_vocab: int
+    features: int
+    t_features: int
+    total_tokens: int
+    token_tile: int
+    vocab_tile: int
+    v_offset: jax.Array
+    vocab_group: tuple[str, ...]
+    vocab_group_size: int
+
+    @classmethod
+    def of(cls, targets, s_table, reference, tile: tuple[int, int],
+           vocab_group: tuple[str, ...], vocab_group_size: int) -> _DistillLayout:
+        rows, positions = targets.shape
+        own_tokens = rows * positions
+        local_vocab, features, t_features = s_table.shape[0], s_table.shape[1], reference.shape[-1]
+        total_tokens = own_tokens * vocab_group_size
+        v_offset = jax.lax.axis_index(vocab_group) * local_vocab if vocab_group else jnp.int32(0)
+        return cls(
+            rows=rows, positions=positions, own_tokens=own_tokens, local_vocab=local_vocab,
+            global_vocab=local_vocab * vocab_group_size, features=features, t_features=t_features,
+            total_tokens=total_tokens, token_tile=max(1, min(total_tokens, tile[0])),
+            vocab_tile=max(1, min(local_vocab, tile[1])), v_offset=v_offset, vocab_group=vocab_group,
+            vocab_group_size=vocab_group_size,
+        )
+
+    def flatten(self, arr: jax.Array, trailing: tuple[int, ...] = ()) -> jax.Array:
+        flat = jnp.swapaxes(arr, 0, 1).reshape(self.own_tokens, *trailing)
+        return jax.lax.all_gather(flat, self.vocab_group, axis=0, tiled=True) if self.vocab_group else flat
+
+    def unflatten(self, flat: jax.Array, trailing: tuple[int, ...] = ()) -> jax.Array:
+        if self.vocab_group:
+            start = jax.lax.axis_index(self.vocab_group) * self.own_tokens
+            flat = jax.lax.dynamic_slice_in_dim(flat, start, self.own_tokens, axis=0)
+        return jnp.swapaxes(flat.reshape(self.positions, self.rows, *trailing), 0, 1)
+
+
 def _merge_distill_group(summary, vocab_group: tuple[str, ...], group_size: int, k_top: int,
                          work, kl_work, *, predict: bool, use_top20: bool, use_full_ent: bool):
-    """Associatively combine per-vocab-shard distillation summaries across `vocab_group`."""
+    """Associatively combine per-vocab-shard distillation summaries across `vocab_group`. Global log-sum-exp
+    shifts are detached (`stop_gradient`) because log-sum-exp is shift-invariant and JAX has no `pmax` JVP."""
     (s_tgt, s_pk, s_ms, s_rs, t_tgt, t_pk, t_ms, t_fin,
      st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, extra) = summary
-    g_s_pk = jax.lax.pmax(s_pk, vocab_group)
+    g_s_pk = jax.lax.stop_gradient(jax.lax.pmax(s_pk, vocab_group))
     g_s_ms = jax.lax.psum(rescaled(s_pk, s_ms, g_s_pk), vocab_group)
     g_s_rs = jax.lax.psum(rescaled(s_pk, s_rs, g_s_pk), vocab_group)
     g_s_tgt = jax.lax.psum(s_tgt, vocab_group)
     g_t_fin = jax.lax.pmin(t_fin.astype(jnp.int32), vocab_group).astype(bool)
-    g_t_pk = jax.lax.pmax(t_pk, vocab_group)
+    g_t_pk = jax.lax.stop_gradient(jax.lax.pmax(t_pk, vocab_group))
     g_t_ms = jax.lax.psum(rescaled(t_pk, t_ms, g_t_pk), vocab_group)
     g_t_tgt = jax.lax.psum(t_tgt, vocab_group)
-    g_st_pk = jax.lax.pmax(st_pk, vocab_group)
-    g_tt_pk = jax.lax.pmax(tt_pk, vocab_group)
+    g_st_pk = jax.lax.stop_gradient(jax.lax.pmax(st_pk, vocab_group))
+    g_tt_pk = jax.lax.stop_gradient(jax.lax.pmax(tt_pk, vocab_group))
     g_st_ms = jax.lax.psum(rescaled(st_pk, st_ms, g_st_pk), vocab_group)
     g_tt_ms = jax.lax.psum(rescaled(tt_pk, tt_ms, g_tt_pk), vocab_group)
     zero_k = jnp.zeros((), kl_work)
@@ -138,17 +186,15 @@ def _merge_distill_group(summary, vocab_group: tuple[str, ...], group_size: int,
 
 
 def _distill_slice_fwd(s_h, t_h, labels, kept_h, tau, s_table, t_table, excluded, cap, columns,
-                       ref_cap, ref_columns, products: tuple, vocab_tile: int, work, t_work,
+                       ref_cap, ref_columns, products: tuple, layout: _DistillLayout, work, t_work,
                        kl_work, *, predict: bool, gate: TokenGate, unit_temp: bool,
-                       vocab_group: tuple[str, ...] = (), vocab_group_size: int = 1,
                        differentiable: bool = False):
-    """Score one flattened token slice over local vocabulary tiles, merging across `vocab_group` when
+    """Score one flattened token slice over local vocabulary tiles, merging across `layout.vocab_group` when
     tables remain vocabulary-sharded, returning `(outs, norms)`."""
     from .chunked import _over_tiles
 
-    n, local_vocab = labels.shape[0], s_table.shape[0]
-    global_vocab = local_vocab * vocab_group_size
-    v_offset = jax.lax.axis_index(vocab_group) * local_vocab if vocab_group else jnp.int32(0)
+    n = labels.shape[0]
+    local_vocab, global_vocab, v_offset = layout.local_vocab, layout.global_vocab, layout.v_offset
     k_top = min(20, global_vocab)
     use_top20, use_full_ent = gate == "entropy_top20" and k_top > 1, gate == "entropy_full" and k_top > 1
     tau_used = jax.lax.stop_gradient(tau) if differentiable else tau
@@ -222,10 +268,11 @@ def _distill_slice_fwd(s_h, t_h, labels, kept_h, tau, s_table, t_table, excluded
               jnp.full((n,), -jnp.inf, kl_work), jnp.zeros((n,), kl_work),
               jnp.full((n,), -jnp.inf, kl_work), jnp.zeros((n,), kl_work),
               jnp.zeros((n,), kl_work), jnp.zeros((n,), kl_work), tuple(extra_init))
-    summary = _over_tiles(init_v, local_vocab, vocab_tile, vocab_step)
-    if vocab_group:
-        summary = _merge_distill_group(summary, vocab_group, vocab_group_size, k_top, work, kl_work,
-                                       predict=predict, use_top20=use_top20, use_full_ent=use_full_ent)
+    summary = _over_tiles(init_v, local_vocab, layout.vocab_tile, vocab_step)
+    if layout.vocab_group:
+        summary = _merge_distill_group(summary, layout.vocab_group, layout.vocab_group_size, k_top, work,
+                                       kl_work, predict=predict, use_top20=use_top20,
+                                       use_full_ent=use_full_ent)
     (s_tgt, s_pk, s_ms, s_rs, t_tgt, t_pk, t_ms, t_fin,
      st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, extra) = summary
     log_z, losses = s_pk + jnp.log(s_ms), target_loss(s_pk, s_ms, s_tgt)
@@ -263,27 +310,13 @@ def _distill_run(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     t_gather = t_op if narrower(jnp.dtype(t_op), ref_table.dtype) else ref_table.dtype
     s_table = _gather_axes(table.astype(s_gather), table_axes).astype(s_op)
     t_table = _gather_axes(ref_table.astype(t_gather), ref_axes).astype(t_op)
-    rows, positions = targets.shape
-    own_tokens = rows * positions
-    features, t_features = s_table.shape[1], reference.shape[-1]
+    layout = _DistillLayout.of(targets, s_table, reference, tile, vocab_group, vocab_group_size)
     # Flatten position-major `(positions, rows)` so all-masked prompt positions stay contiguous and skippable
     # while still capping every tile strictly at `tile[0]` tokens even when `rows > tile[0]`.
-    h_flat = jnp.swapaxes(hidden, 0, 1).reshape(own_tokens, features)
-    r_flat = jnp.swapaxes(reference, 0, 1).reshape(own_tokens, t_features)
-    t_flat = jnp.swapaxes(targets, 0, 1).reshape(own_tokens)
-    w_flat = jnp.swapaxes(weights, 0, 1).reshape(own_tokens)
-    k_flat = jnp.swapaxes(kept, 0, 1).reshape(own_tokens)
-    tau_flat = jnp.swapaxes(temperatures, 0, 1).reshape(own_tokens)
-    if vocab_group:
-        h_flat = jax.lax.all_gather(h_flat, vocab_group, axis=0, tiled=True)
-        r_flat = jax.lax.all_gather(r_flat, vocab_group, axis=0, tiled=True)
-        t_flat = jax.lax.all_gather(t_flat, vocab_group, axis=0, tiled=True)
-        w_flat = jax.lax.all_gather(w_flat, vocab_group, axis=0, tiled=True)
-        k_flat = jax.lax.all_gather(k_flat, vocab_group, axis=0, tiled=True)
-        tau_flat = jax.lax.all_gather(tau_flat, vocab_group, axis=0, tiled=True)
-    total_tokens = h_flat.shape[0]
-    token_tile = max(1, min(total_tokens, tile[0]))
-    vocab_tile = max(1, min(s_table.shape[0], tile[1]))
+    h_flat = layout.flatten(hidden, (layout.features,))
+    r_flat = layout.flatten(reference, (layout.t_features,))
+    t_flat, w_flat, k_flat, tau_flat = (layout.flatten(arr) for arr in (targets, weights, kept, temperatures))
+    total_tokens, token_tile = layout.total_tokens, layout.token_tile
     n_outs = 6 if gate == "none" else 7
     out_init = (jnp.zeros((total_tokens,), work), jnp.zeros_like(t_flat),
                 jnp.zeros((total_tokens,), work), jnp.zeros((total_tokens,), t_work),
@@ -310,9 +343,8 @@ def _distill_run(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
             tau = jax.lax.dynamic_slice_in_dim(tau_flat, t_start, t_size, axis=0)
             outs, norms = _distill_slice_fwd(
                 s_h, t_h, labels, kept_h, tau, s_table, t_table, excluded, cap, columns, ref_cap,
-                ref_columns, products, vocab_tile, work, t_work, kl_work,
-                predict=predict, gate=gate, unit_temp=unit_temp, vocab_group=vocab_group,
-                vocab_group_size=vocab_group_size, differentiable=differentiable)
+                ref_columns, products, layout, work, t_work, kl_work,
+                predict=predict, gate=gate, unit_temp=unit_temp, differentiable=differentiable)
             return (*outs, *norms)
 
         def skipped(_):
@@ -331,10 +363,7 @@ def _distill_run(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
                      for acc, val in zip(carry, part, strict=True))
 
     done = _over_tiles((*out_init, *norm_init), total_tokens, token_tile, tok_step)
-    if vocab_group:
-        start = jax.lax.axis_index(vocab_group) * own_tokens
-        done = tuple(jax.lax.dynamic_slice_in_dim(v, start, own_tokens, axis=0) for v in done)
-    shaped = tuple(jnp.swapaxes(v.reshape(positions, rows), 0, 1) for v in done)
+    shaped = tuple(layout.unflatten(v) for v in done)
     return shaped[:n_outs], shaped[n_outs:]
 
 
@@ -427,11 +456,11 @@ def _distill_bwd_tok_step(t_start, carry, t_size, *, h_flat, w_flat, t_flat, r_f
 
 
 def _distill_bwd_vocab_tile(
-    v_first, gradients, v_width, *, s_table, t_table, table_dtype, table_live: bool, features: int,
-    total_tokens: int, token_tile: int, h_flat, w_flat, t_flat, r_flat, tau_flat,
+    v_first, gradients, v_width, *, layout: _DistillLayout, s_table, t_table, table_dtype,
+    table_live: bool, h_flat, w_flat, t_flat, r_flat, tau_flat,
     s_peaks, s_masses, s_rests, st_peaks, st_masses, tt_peaks, tt_masses, finites,
-    d_loss, d_part, d_div, has_div: bool, columns, ref_columns, cap, ref_cap, v_offset, excluded,
-    global_vocab: int, s_prec, t_prec, s_op, t_op, work, t_work, kl_work, unit_temp: bool,
+    d_loss, d_part, d_div, has_div: bool, columns, ref_columns, cap, ref_cap, excluded,
+    s_prec, t_prec, s_op, t_op, work, t_work, kl_work, unit_temp: bool,
 ):
     from .chunked import BF16, _over_tiles, _token_sum, running_total
 
@@ -447,15 +476,17 @@ def _distill_bwd_vocab_tile(
         d_part=d_part, d_div=d_div, has_div=has_div, s_mat=s_mat, s_prod_mat=s_prod_mat,
         s_cols_tile=columns.sliced(v_first, v_width), t_mat=t_mat,
         t_cols_tile=ref_columns.sliced(v_first, v_width), cap=cap, ref_cap=ref_cap,
-        v_global=v_offset + v_first, excluded=excluded, global_vocab=global_vocab,
+        v_global=layout.v_offset + v_first, excluded=excluded, global_vocab=layout.global_vocab,
         s_prec=s_prec, t_prec=t_prec, s_op=s_op, t_op=t_op, work=work, t_work=t_work, kl_work=kl_work,
         unit_temp=unit_temp)
     d_states, d_matrix, d_cap, d_tile = _over_tiles(
-        (d_states, tuple(_token_sum((v_width, features), work, total_tokens, token_tile))
+        (d_states, tuple(_token_sum((v_width, layout.features), work, layout.total_tokens,
+                                    layout.token_tile))
          if table_live else None,
-         d_cap, jax.tree.map(lambda terms: _token_sum((v_width,), work, total_tokens, token_tile),
+         d_cap, jax.tree.map(lambda terms: _token_sum((v_width,), work, layout.total_tokens,
+                                                      layout.token_tile),
                              columns)),
-        total_tokens, token_tile, tok_step)
+        layout.total_tokens, layout.token_tile, tok_step)
     if d_table is not None and d_matrix is not None:
         d_table = jax.lax.dynamic_update_slice_in_dim(
             d_table, running_total(d_matrix).astype(table_dtype), v_first, axis=0)
@@ -491,70 +522,51 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     s_op, t_op = _operand_dtype(s_prec, work), _operand_dtype(t_prec, t_work)
     s_gather = s_op if narrower(jnp.dtype(s_op), table.dtype) else table.dtype
     s_table = _gather_axes(table.astype(s_gather), table_axes)
-    rows, positions = targets.shape
-    own_tokens = rows * positions
-    local_vocab, features, t_features = s_table.shape[0], s_table.shape[1], reference.shape[-1]
-    global_vocab = local_vocab * vocab_group_size
-    v_offset = jax.lax.axis_index(vocab_group) * local_vocab if vocab_group else jnp.int32(0)
+    layout = _DistillLayout.of(targets, s_table, reference, tile, vocab_group, vocab_group_size)
     d_loss_c, _, d_part_c, _, d_div_c, *_ = cotangents
     has_div = d_div_c is not None
     table_live = 1 in live
-    d_loss = jnp.swapaxes(
-        jnp.zeros((rows, positions), work) if d_loss_c is None else d_loss_c, 0, 1).reshape(own_tokens)
-    d_part = jnp.swapaxes(
-        jnp.zeros((rows, positions), work) if d_part_c is None else d_part_c, 0, 1).reshape(own_tokens)
-    d_div = jnp.swapaxes(
-        jnp.zeros((rows, positions), kl_work) if not has_div else d_div_c, 0, 1).reshape(own_tokens)
+    zero_r = jnp.zeros((layout.rows, layout.positions), work)
+    d_loss = layout.flatten(zero_r if d_loss_c is None else d_loss_c)
+    d_part = layout.flatten(zero_r if d_part_c is None else d_part_c)
+    d_div = layout.flatten(
+        jnp.zeros((layout.rows, layout.positions), kl_work) if not has_div else d_div_c)
     if unit_temp:
-        s_peaks, s_masses, s_rests, tt_peaks, tt_masses, finites = (
-            jnp.swapaxes(v, 0, 1).reshape(own_tokens) for v in saved)
+        s_peaks, s_masses, s_rests, tt_peaks, tt_masses, finites = (layout.flatten(v) for v in saved)
         st_peaks, st_masses = s_peaks, s_masses
     else:
         (s_peaks, s_masses, s_rests, st_peaks, st_masses, tt_peaks, tt_masses,
-         finites) = (jnp.swapaxes(v, 0, 1).reshape(own_tokens) for v in saved)
-    h_flat = jnp.swapaxes(hidden, 0, 1).reshape(own_tokens, features)
-    r_flat = jnp.swapaxes(reference, 0, 1).reshape(own_tokens, t_features)
-    t_flat = jnp.swapaxes(targets, 0, 1).reshape(own_tokens)
-    w_flat = jnp.swapaxes(weights, 0, 1).reshape(own_tokens)
-    tau_flat = jnp.swapaxes(temperatures, 0, 1).reshape(own_tokens)
-    if vocab_group:
-        gathered = tuple(
-            jax.lax.all_gather(arr, vocab_group, axis=0, tiled=True)
-            for arr in (h_flat, r_flat, t_flat, w_flat, tau_flat, s_peaks, s_masses, s_rests,
-                        st_peaks, st_masses, tt_peaks, tt_masses, finites, d_loss, d_part, d_div)
-        )
-        (h_flat, r_flat, t_flat, w_flat, tau_flat, s_peaks, s_masses, s_rests,
-         st_peaks, st_masses, tt_peaks, tt_masses, finites, d_loss, d_part, d_div) = gathered
-    total_tokens = h_flat.shape[0]
-    token_tile = max(1, min(total_tokens, tile[0]))
-    vocab_tile = max(1, min(local_vocab, tile[1]))
+         finites) = (layout.flatten(v) for v in saved)
+    h_flat = layout.flatten(hidden, (layout.features,))
+    r_flat = layout.flatten(reference, (layout.t_features,))
+    t_flat, w_flat, tau_flat = (layout.flatten(arr) for arr in (targets, weights, temperatures))
     t_gather = t_op if narrower(jnp.dtype(t_op), ref_table.dtype) else ref_table.dtype
     t_table = _gather_axes(ref_table.astype(t_gather), ref_axes).astype(t_op) if has_div else None
     vocabulary = functools.partial(
-        _distill_bwd_vocab_tile, s_table=s_table, t_table=t_table, table_dtype=table.dtype,
-        table_live=table_live, features=features, total_tokens=total_tokens, token_tile=token_tile,
-        h_flat=h_flat, w_flat=w_flat, t_flat=t_flat, r_flat=r_flat, tau_flat=tau_flat, s_peaks=s_peaks,
-        s_masses=s_masses, s_rests=s_rests, st_peaks=st_peaks, st_masses=st_masses, tt_peaks=tt_peaks,
-        tt_masses=tt_masses, finites=finites, d_loss=d_loss, d_part=d_part, d_div=d_div, has_div=has_div,
-        columns=columns, ref_columns=ref_columns, cap=cap, ref_cap=ref_cap, v_offset=v_offset,
-        excluded=excluded, global_vocab=global_vocab, s_prec=s_prec, t_prec=t_prec, s_op=s_op, t_op=t_op,
-        work=work, t_work=t_work, kl_work=kl_work, unit_temp=unit_temp)
+        _distill_bwd_vocab_tile, layout=layout, s_table=s_table, t_table=t_table, table_dtype=table.dtype,
+        table_live=table_live, h_flat=h_flat, w_flat=w_flat, t_flat=t_flat, r_flat=r_flat,
+        tau_flat=tau_flat, s_peaks=s_peaks, s_masses=s_masses, s_rests=s_rests, st_peaks=st_peaks,
+        st_masses=st_masses, tt_peaks=tt_peaks, tt_masses=tt_masses, finites=finites, d_loss=d_loss,
+        d_part=d_part, d_div=d_div, has_div=has_div, columns=columns, ref_columns=ref_columns, cap=cap,
+        ref_cap=ref_cap, excluded=excluded, s_prec=s_prec, t_prec=t_prec, s_op=s_op, t_op=t_op, work=work,
+        t_work=t_work, kl_work=kl_work, unit_temp=unit_temp)
 
     d_states, d_table, d_cap, d_columns = _over_tiles(
-        (tuple(_token_sum((total_tokens, features), work, local_vocab, vocab_tile)),
+        (tuple(_token_sum((layout.total_tokens, layout.features), work,
+                          layout.local_vocab, layout.vocab_tile)),
          jnp.zeros(s_table.shape, table.dtype) if table_live else None,
          None if cap is None else running_sum(jnp.shape(cap), work),
          jax.tree.map(lambda terms: jnp.zeros(terms.shape, work), columns)),
-        local_vocab, vocab_tile, vocabulary)
+        layout.local_vocab, layout.vocab_tile, vocabulary)
     d_table_out = _scatter_axes(d_table, table_axes) if d_table is not None else zero_from_primal(table)
     d_columns = jax.tree.map(lambda g, t: g.astype(t.dtype), d_columns, columns)
     d_states = running_total(d_states)
     if vocab_group:
         d_states = jax.lax.psum_scatter(d_states, vocab_group, scatter_dimension=0, tiled=True)
-    d_states = jnp.swapaxes(d_states.reshape(positions, rows, features), 0, 1)
+    d_states = jnp.swapaxes(d_states.reshape(layout.positions, layout.rows, layout.features), 0, 1)
+    # `cap` is a replicated `P()` operand of enclosing `manual_map`, whose unchecked transpose already psums
+    # per-shard `d_cap` across `vocab_group`; return the local shard's contribution directly.
     d_cap = None if d_cap is None else running_total(d_cap).astype(jnp.asarray(cap).dtype)
-    if d_cap is not None and vocab_group:
-        d_cap = jax.lax.psum(d_cap, vocab_group)
     if table_live:
         d_states, (d_table_out, d_cap, d_columns) = with_gradients_formed(
             d_states.astype(hidden.dtype), (d_table_out, d_cap, d_columns))

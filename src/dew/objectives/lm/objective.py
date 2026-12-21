@@ -1854,13 +1854,13 @@ class LMObjective(TokenScorer):
         self.val_passes = tuple(val_passes)
         self.val_primary_pass = val_primary_pass
         if self.val_passes or self.val_primary_pass is not None:
-            from dew.nn.backbones.looping import count_refusal
+            from dew.nn.backbones.looping import model_count_refusal
 
             model_obj: object = self.model
             loop = model_obj.loop if isinstance(model_obj, Looped) else None
             if loop is None:
                 raise ValueError("val_passes and val_primary_pass require a looped model")
-            if (refused := count_refusal(loop)) is not None:
+            if (refused := model_count_refusal(model_obj)) is not None:
                 raise ValueError(refused)
             if adaptation is not None and adaptation.layers:
                 raise ValueError("val_passes and val_primary_pass cannot be combined with "

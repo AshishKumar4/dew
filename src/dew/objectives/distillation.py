@@ -632,6 +632,49 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             return optax.cosine_distance(student, teacher, epsilon=1e-6)
         return jnp.mean(jnp.square(student - teacher), axis=-1)
 
+    def _gated_student_terms(
+        self, student: Prediction, statistics: Ratio, aux: Aux[Effects], batch: Batch,
+        weights: jax.Array, counted: jax.Array, dtype: jnp.dtype,
+    ) -> tuple[jax.Array, jax.Array, tuple[Ratio, ...], dict[str, jax.Array | Pooled]]:
+        """Apply detached `ce_gate` to student CE while keeping non-CE terms (`z_loss`, MTP) on their
+        original ungated mass."""
+        if self.ce_gate == "none":
+            return statistics.total, statistics.mass, (), {}
+        if student.distilled is not None and student.distilled.gate is not None:
+            gate = student.distilled.gate.astype(dtype)
+        elif self.ce_gate == "probability":
+            gate = categorical.token_gate(student.losses[..., None], student.losses, self.ce_gate)
+        else:
+            assert student.logits is not None
+            gate = categorical.token_gate(student.logits, student.losses, self.ce_gate)
+        gated_weights = weights * gate
+        student_lm = self._student_lm()
+        student_mass = statistics.mass
+        retained_non_ce: tuple[Ratio, ...] = ()
+        if student_lm is not None and student_lm.token_weights is not None:
+            orig_held, _, _, normalized_tw = student_lm._targets_weighed(weights, batch, dtype)
+            orig_ce_total = self.row_mean(orig_held(student.losses), batch, weights=weights).total
+            gated_held, _, gated_mass_of, _ = student_lm._targets_weighed(gated_weights, batch, dtype)
+            gated_ce = self.row_mean(gated_held(student.losses), batch, weights=gated_weights).total
+            non_ce_total = statistics.total - orig_ce_total
+            if normalized_tw:
+                _, student_mass = gated_mass_of(lambda weigh: weigh(student.losses))
+                student_total = gated_ce
+                retained_non_ce = (Ratio(non_ce_total, statistics.mass),)
+            else:
+                student_total = gated_ce + non_ce_total
+        else:
+            raw_ce = aux.pooled.get("ce")
+            orig_ce_total = (raw_ce.total if isinstance(raw_ce, Ratio)
+                             else self.row_mean(student.losses, batch, weights=weights).total)
+            gated_ce = self.row_mean(student.losses, batch, weights=gated_weights).total
+            student_total = gated_ce + (statistics.total - orig_ce_total)
+        gate_metrics: dict[str, jax.Array | Pooled] = {
+            "distill/gate_mean": Ratio(self.row_mean(gate, batch, weights=weights).total, counted),
+            "distill/gated_ce": Ratio(gated_ce, student_mass),
+        }
+        return student_total, student_mass, retained_non_ce, gate_metrics
+
     def loss(self, variables: Variables, batch: Batch, step: Step) -> tuple[Loss, Aux[Effects]]:
         """The student's own loss mixed with the teacher's soft targets over the student's token mass, the
         student's router terms (a mixture's balance and z-loss, `RoutedStatistics`) kept beside it as its own
@@ -679,37 +722,8 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
                                  weights=scored).total
             estimate = self.row_mean(jax.lax.stop_gradient(ratio), batch, weights=scored).total
         anchored = alpha * temperature ** 2 * soft
-        student_total = statistics.total
-        student_mass = statistics.mass
-        gate_metrics: dict[str, jax.Array | Pooled] = {}
-        if self.ce_gate != "none":
-            from dew.objectives.lm.objective import LMObjective
-
-            if student.distilled is not None and student.distilled.gate is not None:
-                gate = student.distilled.gate.astype(dtype)
-            elif self.ce_gate == "probability":
-                gate = categorical.token_gate(student.losses[..., None], student.losses, self.ce_gate)
-            else:
-                assert student.logits is not None
-                gate = categorical.token_gate(student.logits, student.losses, self.ce_gate)
-            gated_weights = weights * gate
-            student_obj: object = self.student
-            if isinstance(student_obj, LMObjective) and student_obj.token_weights is not None:
-                orig_held, _, _, _ = student_obj._targets_weighed(weights, batch, dtype)
-                orig_ce_total = self.row_mean(orig_held(student.losses), batch, weights=weights).total
-                gated_held, _, gated_mass_of, _ = student_obj._targets_weighed(gated_weights, batch, dtype)
-                gated_ce = self.row_mean(gated_held(student.losses), batch, weights=gated_weights).total
-                _, student_mass = gated_mass_of(lambda weigh: weigh(student.losses))
-            else:
-                raw_ce = aux.pooled.get("ce")
-                orig_ce_total = (raw_ce.total if isinstance(raw_ce, Ratio)
-                                 else self.row_mean(student.losses, batch, weights=weights).total)
-                gated_ce = self.row_mean(student.losses, batch, weights=gated_weights).total
-            student_total = gated_ce + (statistics.total - orig_ce_total)
-            gate_metrics = {
-                "distill/gate_mean": Ratio(self.row_mean(gate, batch, weights=weights).total, counted),
-                "distill/gated_ce": Ratio(gated_ce, student_mass),
-            }
+        student_total, student_mass, retained_non_ce, gate_metrics = self._gated_student_terms(
+            student, statistics, aux, batch, weights, counted, dtype)
         # The student's own metrics with their statistics, and each term the ratio its mean is over the
         # student's targets, which a split step pools.
         reported: dict[str, jax.Array | Pooled] = {
@@ -734,11 +748,16 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             anchored = anchored + beta * feature
             reported.update({"distill/beta": beta, "distill/feature": Ratio(feature, counted)})
         student_scale = 1 if self.additive else (1 - alpha)
+        scaled_non_ce = tuple(replace(term, total=student_scale * term.total) for term in retained_non_ce)
         if isinstance(routed, RoutedStatistics):
             # The teacher's terms a term of their own over the student's targets' count, beside its loss of
             # its own mass, whatever that is (its targets' probability weights: `ProbabilityWeights`).
             own = replace(statistics, total=student_scale * student_total, mass=student_mass)
-            mixed = replace(routed, prediction=own, auxiliary=(*routed.auxiliary, Ratio(anchored, counted)))
+            mixed = replace(routed, prediction=own,
+                            auxiliary=(*routed.auxiliary, *scaled_non_ce, Ratio(anchored, counted)))
+        elif scaled_non_ce:
+            own = replace(routed, total=student_scale * student_total, mass=student_mass)
+            mixed = RoutedStatistics(own, auxiliary=(*scaled_non_ce, Ratio(anchored, counted)))
         else:
             # One mass, the student's targets' count, for its own loss and the teacher's terms.
             mixed = replace(routed, total=student_scale * student_total + anchored, mass=student_mass)
@@ -757,26 +776,58 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         own = self.student_variables({"params": params})["params"]
         return {**params, **self.student.projected(own, updated=updated)}
 
-    def _validation_batch(self, batch: Batch) -> Batch:
-        """Align mixed validation loss with the student's configured primary pass depth."""
+    def _student_lm(self):
         from dew.objectives.lm.objective import LMObjective
 
         student_obj: object = self.student
-        return student_obj._with_primary_pass(batch) if isinstance(student_obj, LMObjective) else batch
+        return student_obj if isinstance(student_obj, LMObjective) else None
+
+    def _validation_pass_losses(self, params, batch: Batch, step: Step):
+        from dew.batch import LOOP_PASSES
+        from dew.objectives.passes import PassReports
+
+        student_lm = self._student_lm()
+        assert student_lm is not None
+
+        def score_depth(depth: jax.Array):
+            res = self.loss(params, {**batch, LOOP_PASSES: depth}, replace(step, training=False))
+            return res[0] if isinstance(res, tuple) else res
+
+        main, by_depth, depths = student_lm._map_val_passes(score_depth)
+        return main, PassReports(tuple((by_depth[d], None) for d in depths), depths=depths)
 
     def validation_loss(self, variables: Variables, batch: Batch, step: Step):
         if self.student_validation:
             return self.student.validation_loss(self.student_variables(variables), batch,
                                                 self._student_step(step))
-        return super().validation_loss(variables, self._validation_batch(batch), step)
+        student_lm = self._student_lm()
+        dated = batch if student_lm is None else student_lm._with_primary_pass(batch)
+        return super().validation_loss(variables, dated, step)
 
     def _validation_report(self, variables: Variables, batch: Batch, step: Step, *, loss: bool,
                            evaluate: bool):
         if self.student_validation:
             return self.student._validation_report(self.student_variables(variables), batch,
                                                    self._student_step(step), loss=loss, evaluate=evaluate)
-        return super()._validation_report(variables, self._validation_batch(batch), step,
-                                          loss=loss, evaluate=evaluate)
+        student_lm = self._student_lm()
+        if loss and student_lm is not None and student_lm.val_passes:
+            from dew.objectives.passes import PassReports
+
+            main, loss_passes = self.program('val_pass_losses', self._validation_pass_losses)(
+                self.evaluation_variables(variables, step), batch, step)
+            if not evaluate:
+                return main, loss_passes
+            evaluated = self.evaluate(variables, batch, step)
+            if (isinstance(evaluated, tuple) and len(evaluated) == 2
+                    and isinstance(evaluated[1], PassReports)):
+                eval_passes = evaluated[1]
+                merged = PassReports(
+                    tuple((l_stat, e_art) for (l_stat, _), (_, e_art)
+                          in zip(loss_passes.passes, eval_passes.passes, strict=True)),
+                    depths=loss_passes.depths)
+                return main, (evaluated[0], merged)
+            return main, (evaluated, loss_passes)
+        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
     def _reports_by_program(self, *, loss: bool, evaluate: bool) -> bool:
         if self.student_validation:

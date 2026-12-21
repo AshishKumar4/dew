@@ -970,6 +970,17 @@ def count_refusal(loop: Loop, *, known: bool = False) -> str | None:
     return None
 
 
+def model_count_refusal(model, *, decode: bool = False, known: bool = False) -> str | None:
+    """Why `model` cannot run a caller-supplied pass count (`_refuse_count`, validation setup):
+    either `count_refusal(model.loop)` or a coda reading publications of the looped block."""
+    if (refusal := count_refusal(model.loop, known=known)) is not None:
+        return refusal
+    if not decode and model.loop.walk.latest and _coda_reads_block(model):
+        return ("a count of passes given per call runs its passes under one scan, which leaves no "
+                "publication of its last pass for the layers after the block, which read one")
+    return None
+
+
 def _refuse_count(model, passes, *, decode: bool):
     """A count of passes given per call (`run_loop`'s `passes`, a `CheckedPasses`' own), refused where one
     scan of every pass cannot run it (`_Passes.counted_step`), or a cached call's first passes (a draft's)."""
@@ -990,9 +1001,8 @@ def _refuse_count(model, passes, *, decode: bool):
         raise ValueError("a count of passes given per call switches each pass on it, which returns no "
                          "method's non-array: capture the modules' calls (capture_intermediates=True)")
     # A cached call and a sampled walk carry the last counted pass's publications (`counted_passes`).
-    if not decode and loop.walk.latest and _coda_reads_block(model):
-        raise ValueError("a count of passes given per call runs its passes under one scan, which leaves no "
-                         "publication of its last pass for the layers after the block, which read one")
+    if (refusal := model_count_refusal(model, decode=decode, known=known)) is not None:
+        raise ValueError(refusal)
     return passes
 
 
