@@ -415,8 +415,10 @@ def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pin
         for rows in (x[:1], x):
             found = gemm.gemm(rows, w, None, out_dtype=dtype, interpret_on_cpu=True)
             np.testing.assert_array_equal(found, rows @ w)
-        found = gemm.gemm(x[:1], w.T, None, transpose_rhs=True, out_dtype=dtype, interpret_on_cpu=True)
-        np.testing.assert_array_equal(found, x[:1] @ w)
+        with inference_exchanges(), generation.routes() as routes:
+            found = gemm.gemm(x[:1], w.T, None, transpose_rhs=True, out_dtype=dtype, interpret_on_cpu=True)
+    assert {route.kernel for route in routes if route.choice is generation.Choice.GROUPED_MATMUL} == {'vector'}
+    np.testing.assert_array_equal(found, x[:1] @ w)
 
 
 @pytest.mark.parametrize("mode", ["shared", "banked", "pullback"])
