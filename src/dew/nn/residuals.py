@@ -37,7 +37,10 @@ class Residual(enum.StrEnum):
     (`dew.nn.memory.CARRY`), `memory_chunk` the values a chunk of its scan
     computes for its backward (each token's inner gradients and steps), which a
     rung recomputing it has the chunk recompute from its carry. `gated_product` is the rounded activation
-    between gate/up and down; only a rung naming it retains it. `log_linear_levels` is log-linear
+    between gate/up and down; only a rung naming it retains it. `mx_codes` an MX projection's rows coded
+    transposed and its matrix coded along its width, which its forward codes in one read with the ones it
+    reads itself and a rung naming them keeps for the backward's products, none coded again there
+    (`dew.nn.kernels.projections`' held codes), each a byte a value beside what the rung keeps. `log_linear_levels` is log-linear
     attention's reads of its levels above a block, each level's held memory, its readers and their read
     (`dew.nn.kernels.log_linear._levels_above`), a right half's whole of every chunk a level, which a rung
     that saves names and not it recomputes with its block, and a rung recomputing it (`RECOMPUTED`) a level
@@ -66,6 +69,7 @@ class Residual(enum.StrEnum):
     GATE_PROJ = 'gate_proj'
     UP_PROJ = 'up_proj'
     GATED_PRODUCT = 'gated_product'
+    MX_CODES = 'mx_codes'
     DOWN_PROJ = 'down_proj'
     LOG_LINEAR_LEVELS = 'log_linear_levels'
 
