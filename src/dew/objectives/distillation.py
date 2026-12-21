@@ -37,7 +37,7 @@ import copy
 import functools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Self
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -65,7 +65,7 @@ from dew.objectives.base import (
     Step,
     head_tile_of,
 )
-from dew.objectives.routing import RoutedStatistics
+from dew.objectives.routing import ExpertBalance, RoutedStatistics, reduce_routed
 
 Loss = TypeVar("Loss", bound=Ratio | RoutedStatistics, default=Ratio | RoutedStatistics)
 """What a distilled student's loss computes (`Objective.predict`'s statistics): its token statistics, or those
@@ -163,7 +163,15 @@ def prediction_of(statistics: Ratio | RoutedStatistics) -> Ratio:
     return statistics.prediction if isinstance(statistics, RoutedStatistics) else statistics
 
 
-class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
+@runtime_checkable
+class _Balanced(Protocol):
+    """Student objective carrying an `ExpertBalance` for routed statistics reduction."""
+
+    @property
+    def balance(self) -> ExpertBalance | None: ...
+
+
+class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generic[Loss, Effects]):
     """Mixes the student's own loss with a frozen teacher's soft targets."""
 
     resumable: ClassVar[tuple[str, ...]] = ("student_validation",)
@@ -675,7 +683,8 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         }
         return student_total, student_mass, retained_non_ce, gate_metrics
 
-    def loss(self, variables: Variables, batch: Batch, step: Step) -> tuple[Loss, Aux[Effects]]:
+    def loss(self, variables: Variables, batch: Batch, step: Step
+             ) -> tuple[Ratio | RoutedStatistics, Aux[Effects]]:
         """The student's own loss mixed with the teacher's soft targets over the student's token mass, the
         student's router terms (a mixture's balance and z-loss, `RoutedStatistics`) kept beside it as its own
         loss keeps them, each over its own count (`reduce_loss`; row 9071: refused)."""
@@ -763,10 +772,16 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             mixed = replace(routed, total=student_scale * student_total + anchored, mass=student_mass)
         return mixed, replace(aux, metrics=reported)
 
-    def reduce_loss(self, stats: Loss) -> tuple[jax.Array, jax.Array]:
+    def reduce_loss(self, stats: Ratio | RoutedStatistics) -> tuple[jax.Array, jax.Array]:
         """The objective value of the mixed statistics: the student's own reduction, which adds its router
         terms to the mixed token loss where it has any (`RoutedStatistics`)."""
-        return self.student.reduce_loss(stats)
+        if isinstance(stats, RoutedStatistics):
+            if not stats.routed:
+                return reduce_routed(None, stats)
+            if isinstance(self.student, _Balanced):
+                return reduce_routed(self.student.balance, stats)
+            return reduce_routed(None, stats)
+        return super().reduce_loss(stats)
 
     def apply_effects(self, variables: Variables, effects: Effects) -> Variables:
         return self.student.apply_effects(self.student_variables(variables), effects)
@@ -790,13 +805,13 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         assert student_lm is not None
 
         def score_depth(depth: jax.Array):
-            res = self.loss(params, {**batch, LOOP_PASSES: depth}, replace(step, training=False))
-            return res[0] if isinstance(res, tuple) else res
+            loss_result = self.loss(params, {**batch, LOOP_PASSES: depth}, replace(step, training=False))
+            return loss_result[0] if isinstance(loss_result, tuple) else loss_result
 
         main, by_depth, depths = student_lm._map_val_passes(score_depth)
         return main, PassReports(tuple((by_depth[d], None) for d in depths), depths=depths)
 
-    def validation_loss(self, variables: Variables, batch: Batch, step: Step):
+    def validation_loss(self, variables: Variables, batch: Batch, step: Step) -> Ratio | RoutedStatistics:
         if self.student_validation:
             return self.student.validation_loss(self.student_variables(variables), batch,
                                                 self._student_step(step))
@@ -805,7 +820,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         return super().validation_loss(variables, dated, step)
 
     def _validation_report(self, variables: Variables, batch: Batch, step: Step, *, loss: bool,
-                           evaluate: bool):
+                           evaluate: bool) -> tuple[Ratio | RoutedStatistics | None, Artifacts | None]:
         if self.student_validation:
             return self.student._validation_report(self.student_variables(variables), batch,
                                                    self._student_step(step), loss=loss, evaluate=evaluate)
@@ -818,14 +833,25 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             if not evaluate:
                 return main, loss_passes
             evaluated = self.evaluate(variables, batch, step)
-            if (isinstance(evaluated, tuple) and len(evaluated) == 2
-                    and isinstance(evaluated[1], PassReports)):
-                eval_passes = evaluated[1]
+            if evaluated is None:
+                return main, loss_passes
+            if isinstance(evaluated, tuple):
+                merged_items = tuple(
+                    PassReports(tuple((l_stat, e_art) for (l_stat, _), (_, e_art)
+                                      in zip(loss_passes.passes, item.passes, strict=True)),
+                                depths=loss_passes.depths)
+                    if isinstance(item, PassReports) else item
+                    for item in evaluated
+                )
+                if any(isinstance(item, PassReports) for item in evaluated):
+                    return main, merged_items
+                return main, (*evaluated, loss_passes)
+            if isinstance(evaluated, PassReports):
                 merged = PassReports(
                     tuple((l_stat, e_art) for (l_stat, _), (_, e_art)
-                          in zip(loss_passes.passes, eval_passes.passes, strict=True)),
+                          in zip(loss_passes.passes, evaluated.passes, strict=True)),
                     depths=loss_passes.depths)
-                return main, (evaluated[0], merged)
+                return main, merged
             return main, (evaluated, loss_passes)
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 

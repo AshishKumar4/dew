@@ -722,6 +722,27 @@ def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, *
     return coda(model, x)
 
 
+@runtime_checkable
+class _LayerSpecProvider(Protocol):
+    """Unbound backbone exposing layer specs and KV sharing without requiring a Flax scope."""
+
+    @property
+    def per_layer_types(self): ...
+
+    @property
+    def layer_mixer(self): ...
+
+    @property
+    def kv_sharing(self): ...
+
+    @property
+    def num_layers(self) -> int: ...
+
+    def layer_kinds(self, types): ...
+
+    def layer_specs(self, types, kinds, mixer): ...
+
+
 def _coda_reads_block(model, span: tuple[int, int] | None = None) -> bool:
     """Whether a layer after a loop's block reads what a layer of the block publishes (`kv_store`): a
     sharing layer after it whose provider (`kv_sharing`) lies in the block, or a layer after it reading a key
@@ -731,7 +752,7 @@ def _coda_reads_block(model, span: tuple[int, int] | None = None) -> bool:
     (`_Passes.fixed` traces that pass unrolled); a coda reading none, or only what it writes itself, drops
     them across the passes' scan."""
     if model.scope is None:
-        if not hasattr(model, "layer_specs"):
+        if not isinstance(model, _LayerSpecProvider):
             return False
         types = model.per_layer_types
         specs = model.layer_specs(types, model.layer_kinds(types), model.layer_mixer)

@@ -124,8 +124,8 @@ class _DistillLayout:
             vocab_group_size=vocab_group_size,
         )
 
-    def flatten(self, arr: jax.Array, trailing: tuple[int, ...] = ()) -> jax.Array:
-        flat = jnp.swapaxes(arr, 0, 1).reshape(self.own_tokens, *trailing)
+    def flatten(self, values: jax.Array, trailing: tuple[int, ...] = ()) -> jax.Array:
+        flat = jnp.swapaxes(values, 0, 1).reshape(self.own_tokens, *trailing)
         return jax.lax.all_gather(flat, self.vocab_group, axis=0, tiled=True) if self.vocab_group else flat
 
     def unflatten(self, flat: jax.Array, trailing: tuple[int, ...] = ()) -> jax.Array:
