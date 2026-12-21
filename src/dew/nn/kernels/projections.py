@@ -1002,9 +1002,10 @@ class _MxPlan(NamedTuple):
     tiled: bool
 
 
-def _mx_planned(x: jax.Array | MxFp8, matrices: tuple[jax.Array, ...], group_blocks, *, transpose: bool,
-                out_dtype, interpret, decoded) -> _MxPlan:
-    """`_mx_quantized_product`'s plan of its call, decided once from its operands' shapes."""
+def _mx_planned(x: jax.Array | MxFp8 | jax.ShapeDtypeStruct, matrices: tuple[jax.Array, ...], group_blocks, *,
+                transpose: bool, out_dtype, interpret, decoded) -> _MxPlan:
+    """`_mx_quantized_product`'s plan of its call, decided once from its operands' shapes (an operand's
+    spec where its forward plans its backward's, `_held_codes`)."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     lead = matrices[0].shape[:-1]

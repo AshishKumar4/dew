@@ -40,12 +40,12 @@ class Residual(enum.StrEnum):
     between gate/up and down; only a rung naming it retains it. `mx_codes` an MX projection's rows coded
     transposed and its matrix coded along its width, which its forward codes in one read with the ones it
     reads itself and a rung naming them keeps for the backward's products, none coded again there
-    (`dew.nn.kernels.projections`' held codes), each a byte a value beside what the rung keeps. `log_linear_levels` is log-linear
-    attention's reads of its levels above a block, each level's held memory, its readers and their read
-    (`dew.nn.kernels.log_linear._levels_above`), a right half's whole of every chunk a level, which a rung
-    that saves names and not it recomputes with its block, and a rung recomputing it (`RECOMPUTED`) a level
-    at a time. A remat policy picks from these; a name off the list is a typo that would otherwise
-    recompute silently."""
+    (`dew.nn.kernels.projections`' held codes), each a byte a value beside what the rung keeps.
+    `log_linear_levels` is log-linear attention's reads of its levels above a block, each level's held
+    memory, its readers and their read (`dew.nn.kernels.log_linear._levels_above`), a right half's whole
+    of every chunk a level, which a rung that saves names and not it recomputes with its block, and a rung
+    recomputing it (`RECOMPUTED`) a level at a time. A remat policy picks from these; a name off the list is
+    a typo that would otherwise recompute silently."""
 
     NORMED = 'normed'
     MIXER_NORMED = 'mixer_normed'
