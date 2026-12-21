@@ -18,6 +18,7 @@ A cached call's traced count, and a sampled walk's, runs each later pass it may 
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping
@@ -530,10 +531,29 @@ def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, 
     return (final_carry, sows_all), (init_ep, x_ins, b_no_ep_ins, bf_ins, out_eps, extras)
 
 
+def _leaf_mesh_ctx(leaf):
+    """Enter `leaf`'s abstract mesh only when it differs from the current context mesh (e.g., an `Auto`
+    caller-mesh exit-coda leaf inside an `Explicit` gathered loop window)."""
+    from jax._src import mesh as mesh_lib
+
+    mesh = jax.typeof(leaf).sharding.mesh
+    if mesh.empty or mesh == mesh_lib.get_abstract_mesh():
+        return contextlib.nullcontext()
+    return jax.sharding.use_abstract_mesh(mesh)
+
+
 def _ct_zeros(leaf):
-    """Cotangent-typed zeros for `leaf`, keeping Explicit `unreduced`/`reduced` sharding and Manual varying
-    axes via `to_ct_aval` and `zero_like`."""
-    return zero_like(jax.typeof(leaf).to_ct_aval())
+    """Cotangent-typed zeros for `leaf`, keeping Explicit `unreduced`/`reduced` sharding, Manual varying
+    axes, and caller-mesh residency via `to_ct_aval`, `_leaf_mesh_ctx`, and `zero_like`."""
+    with _leaf_mesh_ctx(leaf):
+        return zero_like(jax.typeof(leaf).to_ct_aval())
+
+
+def _ct_add(acc, grad):
+    """Accumulate `grad` into `acc` under `acc`'s own abstract mesh so caller-mesh leaves on `Auto` never
+    collide with an enclosing `Explicit` region context."""
+    with _leaf_mesh_ctx(acc):
+        return jnp.add(acc, grad)
 
 
 def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, cotangent, live):
@@ -578,9 +598,9 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
             _, pull = jax.vjp(step_diff, w, s_diff, o_diff, x_in, b_in, bf_in, r_i, op_diff, h_diff)
             d_w, d_s, d_o, d_x, d_b, d_bf, d_r, d_op, d_h = pull((dc, d_sow_restored))
             return (
-                ((d_x, d_b, d_bf), jax.tree.map(jnp.add, dw_a, d_w), jax.tree.map(jnp.add, ds_a, d_s),
-                 jax.tree.map(jnp.add, do_a, d_o), jax.tree.map(jnp.add, dop_a, d_op),
-                 jax.tree.map(jnp.add, dh_a, d_h)),
+                ((d_x, d_b, d_bf), jax.tree.map(_ct_add, dw_a, d_w), jax.tree.map(_ct_add, ds_a, d_s),
+                 jax.tree.map(_ct_add, do_a, d_o), jax.tree.map(_ct_add, dop_a, d_op),
+                 jax.tree.map(_ct_add, dh_a, d_h)),
                 d_r,
             )
 

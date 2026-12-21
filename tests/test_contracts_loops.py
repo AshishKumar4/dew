@@ -412,7 +412,7 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     """With `Loop.remat=False` and a saving `RematPolicy`, later residual-read passes retain their sub-block
     pullbacks via `jax.vjp(..., saveable_args=False)` without duplicating `finished`/`fixed` across
     sub-blocks, matching an independent unrolled (`layer_scan='plain'`) reference on both VJP and JVP."""
-    from reference_error import assert_as_exact, dew_path
+    from reference_error import as_given, assert_as_exact, dew_path
     from test_loop import VOCAB, tiny
     from test_residual_reads import moved_reads
 
@@ -463,7 +463,7 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
 
     run_saved = _eval(m_saved, scan_mode="scanned", forward_jvp=True)
     run_ref = dew_path(_eval(m_ref, scan_mode="plain", forward_jvp=False))
-    run_f64 = _eval(m_f64, scan_mode="plain", wide=True, forward_jvp=False)
+    run_f64 = as_given(_eval(m_f64, scan_mode="plain", wide=True, forward_jvp=False))
     for k_passes in (2, 6):
         k_arr = jnp.int32(k_passes)
         assert_as_exact(
@@ -495,7 +495,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     MoE sows), non-window `counted_step` with dropout + post-loop RNG draws, `shard_map(check_vma=True)`, and
     off-GPU `sm103` XLA GPU compilation (zero `HostOffloader` errors, no outer `window_passes` while)."""
     import numpy as np
-    from reference_error import assert_as_exact, dew_path
+    from reference_error import as_given, assert_as_exact, dew_path
     from test_loop import VOCAB, tiny
     from test_residual_reads import moved_reads
 
@@ -546,7 +546,9 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
 
         return jax.jit(_run)
 
-    run_off, run_save, run_f64 = _eval_win(m_off), dew_path(_eval_win(m_save)), _eval_win(m_f64, wide=True)
+    run_off = _eval_win(m_off)
+    run_save = dew_path(_eval_win(m_save))
+    run_f64 = as_given(_eval_win(m_f64, wide=True))
     for k_val in (2, 6):
         assert_as_exact(run_off, run_save, lambda s, _k=k_val: _draw_win(s, _k),
                         f"unrolled offloaded window K={k_val}", seeds=8, truth_fn=run_f64)
@@ -590,7 +592,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
 
     assert_as_exact(_eval_drop(md_off), dew_path(_eval_drop(md_save)), _draw_drop,
                     "unrolled offloaded counted_step dropout", seeds=8,
-                    truth_fn=_eval_drop(md_f64, wide=True))
+                    truth_fn=as_given(_eval_drop(md_f64, wide=True)))
 
     v0, tok0, cot0, _ = _draw_win(0, 4)
     _check_offloaded_manual_and_sm103(m_off, v0, tok0, cot0)
