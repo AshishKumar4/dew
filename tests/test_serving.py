@@ -1416,9 +1416,9 @@ def _check_pooled_tuning_dispatch(
     seen_counted_args: list[tuple[bool, bool]] = []
     real_dispatched = serving_kernel.dispatched
 
-    def spy_dispatched(prog, *, read_picks: bool = False, pooled: bool = False, bindings=None):
+    def spy_dispatched(prog, *, read_picks: bool = False, pooled: bool = False, **held):
         seen_counted_args.append((read_picks, pooled))
-        return real_dispatched(prog, read_picks=read_picks, pooled=pooled, bindings=bindings)
+        return real_dispatched(prog, read_picks=read_picks, pooled=pooled, **held)
 
     mp.setattr(serving_mod, "dispatched", spy_dispatched)
     mp.setattr(small_server, "pooled", True)

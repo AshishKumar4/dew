@@ -408,7 +408,7 @@ def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
 
     from dew.inference.engine import reloaded
 
-    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
     laid = Format(Layout(major_to_minor=(0, 1)), sharding)
     served = {"kernel": jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), sharding),
               "bias": jax.device_put(jnp.zeros((8,), jnp.float32), sharding)}
