@@ -134,11 +134,11 @@ def _kernel(name: str, shape: tuple, dtype) -> PartitionSpec:
     return LAYOUT.leaf_spec(jax.sharding.get_abstract_mesh(), path, jax.ShapeDtypeStruct(shape, dtype))
 
 
-def _placed(axis, shapes, *, memory=2**30):
+def _placed(axis, shapes, *, memory=2**30, target="sm90"):
     """The compiled Dense step's operands, with whole bias and the kernel at its declared placement."""
     from kernel_compile import _device
 
-    mesh = _device("sm90", ((axis, 2),), memory=memory)
+    mesh = _device(target, ((axis, 2),), memory=memory)
     with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
           _declared()):
         weight = _kernel("first", shapes[1], jnp.bfloat16)
@@ -319,6 +319,54 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
                for op, found in moved), moved
     partitioner = compiled(with_gradients(partitioned), placed).memory_analysis().temp_size_in_bytes
     assert step.memory_analysis().temp_size_in_bytes <= partitioner
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_gathered_bf16_projection_prices_the_dots_its_shards_run(monkeypatch):
+    """Each local contraction can store BF16, including the per-device partial before reduce-scatter."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.sharding import tied_at_layer
+
+    shapes = ((4, 1024, 256), (256, 12), (12,), (4, 1024, 12))
+    mesh, (x, w, _, dy) = _placed("fsdp", shapes, target="sm103")
+    layer = Dense(12, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, kernel_axes=KERNEL_AXES)
+
+    def project(x, w):
+        return layer.apply({"params": {"kernel": w}}, x)
+
+    quotes = {}
+    price = grouped_matmul._padded_region
+
+    def observed(case, **kwargs):
+        result = price(case, **kwargs)
+        if result is not None:
+            quotes.setdefault(case.kind.made, result[0])
+        return result
+
+    monkeypatch.setattr(grouped_matmul, "_padded_region", observed)
+    with (jax.set_mesh(mesh), generation.assumed("sm103"), nn.logical_axis_rules(DEFAULT_RULES),
+          placing(LAYOUT), boxed({("params", "kernel"): KERNEL_AXES}),
+          jax.default_matmul_precision("default")):
+        compiled = jax.jit(with_gradients(project)).lower(x, w, dy).compile()
+    assert len(quotes) == 3
+    assert all(q.result == jnp.bfloat16 and q.consumers is None for q in quotes.values())
+    assert {kind for kind, _ in _transfers(compiled)} == {"all-gather", "reduce-scatter"}
+    assert compiled.memory_analysis().temp_size_in_bytes < x.size * jnp.dtype(jnp.float32).itemsize // 2
+
+    # Execute the same row split with exact integer sums on both shards.
+    host = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
+    rng = np.random.default_rng(19170)
+    rows, weight, cot = (rng.integers(-1, 2, shape).astype(np.float32)
+                         for shape in ((4, 8, 256), (256, 12), (4, 8, 12)))
+    with (jax.set_mesh(host), placing(LAYOUT), boxed({("params", "kernel"): KERNEL_AXES}),
+          nn.logical_axis_rules(DEFAULT_RULES), tied_at_layer(), generation.chosen(grouped_matmul="xla")):
+        operands = [jax.device_put(jnp.asarray(value, jnp.bfloat16), jax.sharding.NamedSharding(host, spec))
+                    for value, spec in ((rows, PartitionSpec("fsdp")), (weight, w.sharding.spec),
+                                        (cot, PartitionSpec("fsdp")))]
+        actual = jax.jit(with_gradients(project))(*operands)
+    expected = rows @ weight, cot @ weight.T, rows.reshape(-1, 256).T @ cot.reshape(-1, 12)
+    for result, reference in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(result, reference)
 
 
 def test_a_projection_on_an_explicit_data_axis_beside_an_auto_fsdp_one_runs_per_shard():

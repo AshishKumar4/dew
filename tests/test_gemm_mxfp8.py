@@ -471,11 +471,19 @@ def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():
         return gemm.block_scaled_gradient(lhs, rhs, sizes, gemm.MXFP8)
 
     spec = jax.ShapeDtypeStruct
-    with generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]):
-        lowered = jax.jit(gradient).lower(spec((896, 32), jnp.bfloat16), spec((896, 64), jnp.bfloat16),
-                                          spec((4,), jnp.int32))
-    launch, = [call for call, _ in kernel_launches(lowered) if call.name.startswith("dew_tgmm")]
-    assert launch.signature[1][0][0][:2] == (4, 32)
+    for depth in (32, 576):
+        with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
+              tuning.seen() as seen):
+            lowered = jax.jit(gradient).lower(spec((896, depth), jnp.bfloat16), spec((896, 64), jnp.bfloat16),
+                                              spec((4,), jnp.int32))
+            quoted, = [c.op._priced(c.arguments, c.config, generation.gpu_target()) for c in seen
+                       if isinstance(c.op, grouped_quantized.MosaicMxTgmm)
+                       and isinstance(c.config, tiling.Tiles)]
+        launch, = [call for call, _ in kernel_launches(lowered) if call.name.startswith("dew_tgmm")]
+        shape, dtype = launch.signature[1][0]
+        assert shape[:2] == (4, depth) and dtype == "f32"
+        assert quoted is not None
+        assert quoted.stored * quoted.step_seconds * quoted.bandwidth == pytest.approx(np.prod(shape) * 4)
 
 
 @INTERPRETS
