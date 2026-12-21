@@ -1317,10 +1317,10 @@ def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
     2026-10-05; here a file stands where its local directory was) raises at
     its next save, and the pool ends with it, rather than the two processes
     waiting for ever in barriers the other will not reach: that shard's pool
-    hung until its 600 s timeout. The pool hears it at that save's agreement
-    (row 19281: the others went on into a collective, ended only past the
-    failure watch's grace, which raced this test's bound), so no grace ends it
-    here."""
+    hung until its 600 s timeout. The pool hears it at that save's agreement,
+    none going on into the next step's collective with a peer that left (row
+    19281: a stuck pool's peer stayed blocked past an abort), and no failure
+    watch's grace ends it here."""
     directory = tmp_path
     coordinator = f"127.0.0.1:{coordinator_port()}"
     (directory / "out").mkdir()
@@ -1335,7 +1335,8 @@ def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
         except subprocess.TimeoutExpired as late:
             raise stuck(pool, "end after a failed local save") from late
     assert pool[1].returncode != 0 and "NotADirectoryError" in outputs[1], outputs[1][-4000:]
-    assert pool[0].returncode != 0, outputs[0][-4000:]
+    # Its peer ends on the failure it heard at that save's agreement (`dew._coordination.PeerFailure`).
+    assert pool[0].returncode != 0 and "PeerFailure" in outputs[0], outputs[0][-4000:]
 
 
 @pytest.mark.distributed
