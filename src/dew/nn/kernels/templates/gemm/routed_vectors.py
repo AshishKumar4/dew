@@ -183,7 +183,11 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
         sums = tuple(jnp.sum(value, axis=1) for value in products)
         if activation is not None:
             return (_activate(sums, dtype, activation, limit, tile=False),)
-        return tuple(value.astype(dtype) for value in sums)
+        # The combine widens these rows. Keep the intermediate rounding
+        # even when XLA places the multiply in the reduction's fusion.
+        if dtype != jnp.float32:
+            return tuple(rounded_to(value, dtype).astype(dtype) for value in sums)
+        return sums
     return products
 
 

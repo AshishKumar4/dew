@@ -580,20 +580,22 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _spanned(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` at the scale span its block-scale copies take least time at (`Tiles.scale_span`, row 16429,
         `_scale_traffic`, a step a slot among them): of the spans its tiles' walks' steps take
-        (`_spanned_steps`, `_scale_spans`: each a tensor map's box), one whose launch plans as deep a ring
-        (`resources.plan`, its slots' shared memory counted) and the call takes (`_admits`), where it
-        balances no tail (`_balancing`, which a span forgoes: `pricing.merges`). Each of its block-scale rings
-        then copies a slot of the span's steps at once, at the same depth and producer lead
-        (`mosaic_sm100.spanned_slots`), as many tcgen05.cp issues a step (a stream of several tiles of rows
-        unspanned, `Tcgen05Rings.spanned`), a ragged walk's last box read whole past its steps (priced); none
-        where the target measures no copy's seconds (`copy_latency`)."""
+        (`_spanned_steps`, `_scale_spans`: each a tensor map's box), compare each one's depth with
+        its slots allocated. At equal step time minimize copy work including a ragged walk's
+        partly used last box, then prefer the deeper ring. A balanced tail needs unspanned rings."""
         from .templates import resources
 
         steps = self._spanned_steps(ba, tile, target)
         if steps is None or target.copy_latency is None or self._balancing(ba, tile, target) is not None:
             return tile
         walks = self._span_walks(ba, tile, steps, target)
-        best, least = tile, self._scale_traffic(ba, tile, target, walks).work
+
+        def price(at):
+            scales = self._scale_traffic(ba, at, target, walks)
+            _, step = self._priced_step(ba, at, target, scales=scales)
+            return step, scales.work, -at.stages
+
+        best, least = tile, price(tile)
         for span in (span for span in self._scale_spans(ba, walks) if span > 1):
             spanned = dataclasses.replace(tile, scale_span=span)
             if not self._admits(ba, spanned, target):  # its span the launch's (`_span_refuses`) among them
@@ -601,9 +603,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             family = self.launch_family(ba, spanned, target)
             planned = resources.plan([self.launch_of(ba, spanned, target)], family, target,
                                      programs=spanned.programs)
-            if (planned is not None and planned[0].stages >= tile.stages
-                    and (seconds := self._scale_traffic(ba, spanned, target, walks).work) < least):
-                best, least = spanned, seconds
+            if planned is None:
+                continue
+            offered = dataclasses.replace(spanned, stages=planned[0].stages)
+            if ((offered == spanned or self._admits(ba, offered, target))
+                    and not self._refused(ba, offered, target) and (rank := price(offered)) < least):
+                best, least = offered, rank
         return best
 
     def _spanned_steps(self, ba, tile: tiling.Tiles, target) -> int | None:
@@ -883,24 +888,26 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             return (left, 2 * counts[1]), (pricing.Decoded(0, 1), None)
         return ((right, left) if tile.swapped else (left, right)), (None, None)
 
-    def _priced_step(self, ba, tile, target, operands=None, *, placed=True):
+    def _priced_step(self, ba, tile, target, operands=None, *, placed=True, scales=None):
         """Operand bytes and step time for both tile selection and the emitted walk."""
         from .templates.gemm import mosaic_gpu, pricing
         from .templates.product import block_format
 
         sizes, decoded = self._operand_bytes(ba, tile) if operands is None else operands(tile)
         issued = self._operand_dtype(ba)
-        scales = pricing.ScaleTraffic()
-        if self.BLOCK_SCALED:
-            walks = None
-            if placed:
-                steps = self._spanned_steps(ba, tile, target)
-                walks = (SpanWalks((1,), 1, 1) if steps is None else
-                         self._span_walks(ba, tile, steps, target))
-            scales = self._scale_traffic(ba, tile, target, walks)
+        if scales is None:
+            scales = pricing.ScaleTraffic()
+            if self.BLOCK_SCALED:
+                # With unspanned loads every step pays for one box.
+                walks = SpanWalks((1,), 1, 1) if placed else None
+                if placed and tile.scale_span > 1:
+                    steps = self._spanned_steps(ba, tile, target)
+                    walks = self._span_walks(ba, tile, steps, target)
+                scales = self._scale_traffic(ba, tile, target, walks)
         step = pricing.step_seconds(
             dataclasses.replace(tile, swapped=False) if tile.swapped else tile, target, sizes, decoded,
-            issued=issued, terms=mosaic_gpu.formed_terms(self._formed(ba)), scales=scales,
+            issued=issued, terms=mosaic_gpu.formed_terms(self._formed(ba)),
+            scales=scales,
             gathered_dtypes=self._gathered_dtypes(ba), gathered_steps=self.STAGED_ROWS)
         if self.BLOCK_SCALED:
             # Device traffic counts each scale once. Shared traffic follows
@@ -1165,11 +1172,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 'scale_loads': allocated.scale_loads}
 
     def launch_of(self, ba, config: tiling.Tiles, target=None) -> resources.Launch:
-        """The launch the planner sizes at `config`'s shape (`resources.plan`): its allocations at a ring
-        depth (`_allocations`), its consumers, its registers a consumer thread (`registers`), and at most
-        the stages its program's share of the GPU's block (`targets.shared_budget`) holds of a step's
-        two operand blocks at an element a byte and its contraction has steps, at least two: the call's a
-        launch at `config` runs (`_ran`)."""
+        """The launch as it runs, with its actual allocations at every ring depth.
+        A stated contraction needs no more slots than steps beyond the pipeline minimum."""
         target = generation.gpu_target() if target is None else target
         ran, tile = self._ran(ba, config, target)
         # Its registers and its balanced tail one plan's (`_tail`), as its kernel states them (`_stated`).
@@ -1187,13 +1191,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         family = self.launch_family(ba, config, target)
         steps = self._steps(ba, config, family, tailed=tailed)
         scope = self._scope(ba, config, family, steps, target)
-        shared = resources.program_shared(targets.shared_budget(target), config.programs)
-        most = shared // ((config.block_m + config.block_n) * config.block_k)
-        if steps is not None:
-            # A ring deeper than its contraction's steps holds no more of them.
-            most = min(most, max(2, steps))
-        # A family fixing its rings' slots streams them whatever the stages (`mosaic.Transport.ring_slots`).
-        most = family.ring_slots or most
+        # The planner stops at the first scope the program cannot hold.
+        # A traced loop's every additional slot needs at least one copy.
+        # Counting each code as a byte ruled out legal packed FP4 slots.
+        if steps is None:
+            shared = resources.program_shared(targets.shared_budget(target), config.programs)
+            steps = shared // copies.ROW_BYTES
+        most = family.ring_slots or max(2, steps)
         # A family rewriting the staged rows in a role of its own runs it beside the consumers
         # (`mosaic_tgmm.tgmm`'s `roles`); its producer at the registers its tile states, as its kernel lowers
         # it: a derived tile's its ladder's first rung (`producers.started`), a pin's as pinned, no fewer than

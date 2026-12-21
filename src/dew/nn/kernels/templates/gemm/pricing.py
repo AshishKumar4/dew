@@ -485,7 +485,7 @@ def scale_traffic(tiles: "Tiles", family: mosaic.Family, dtype, target, walks) -
             elapsed = fixed + box * per_byte
             work += count * elapsed
             lead = (spanned_slots(tiles.stages, span) - 1) * span
-            latency = max(latency, elapsed / max(1, lead))
+            latency = max(latency, elapsed / lead)
     return ScaleTraffic(shared + copied, max(latency, copied * per_byte), work)
 
 
