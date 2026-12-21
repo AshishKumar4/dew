@@ -81,13 +81,32 @@ def packed(query: jax.Array, spans: KeySpans, kv_heads: int, initial: Initial | 
 
 
 @dataclasses.dataclass(frozen=True)
+class Finish:
+    """Explicit finish action owned by `Plan` and shared by admission and execution: direct ungrouped output
+    (`direct`), single-slice unfinished algebra merge (`algebra_state`, never launching `MergedPadded`),
+    native/padded unfinished merge (`merged_state`), or finished merge with optional output hook
+    (`merged_finished`)."""
+
+    kind: Literal["direct", "algebra_state", "merged_state", "merged_finished"]
+    spec: algebra.Forward | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class Plan:
-    """The certified walk. A partial walk writes fp32 rows for merging outside the walk."""
+    """The certified walk and its single explicit `finish` action shared between admission and execution."""
 
     config: attention_mosaic.Tiles
     slices: int
     decides: bool
     partial: bool
+    finish: Finish = Finish("direct")
+
+
+class _ExhaustedMerge:
+    """Sentinel returned by `_priced_slices` when every candidate walk+merge had its native merge refused."""
+
+
+_EXHAUSTED_MERGE = _ExhaustedMerge()
 
 
 class Walk(NamedTuple):
@@ -130,6 +149,55 @@ def _split_deciding_feasible(op: attention_mosaic.MosaicForward, ba, config: att
         for tile in probe_op.streamings(probe_ba, probe_derived, target))
 
 
+def _admitted_plan(
+    query: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,
+    cfg: attention_mosaic.Tiles, run_op: attention_mosaic.MosaicForward, run_ba, slices: int, *,
+    scale: float | None, target: targets.GpuTarget, finished: tuple[Hook, int] | None,
+) -> Plan | None:
+    """Build `Plan` with its explicit `Finish` action, probing `MergedPadded` only when that action actually
+    launches a native merge (never rejecting single-slice unfinished `algebra.merged_state`)."""
+    partial = run_ba.arguments["residuals"] is Kept.OUTPUT
+    if not partial:
+        return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target),
+                    partial=False, finish=Finish("direct"))
+    spec = merge_spec(query, spans, hooks, scale=scale)
+    if slices == 1 and finished is None:
+        return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target),
+                    partial=True, finish=Finish("algebra_state", spec))
+    launch = merge_launch_for(query, value, spans, hooks, cfg, slices,
+                              staged=run_ba.arguments["query"].dtype, scale=scale, target=target,
+                              finished=finished, spec=spec)
+    if launch.native and merged.priced_launch(launch, target, calibrated=False) is None:
+        return None
+    kind: Literal["merged_finished", "merged_state"] = (
+        "merged_finished" if finished is not None else "merged_state")
+    return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target),
+                partial=True, finish=Finish(kind, spec))
+
+
+def _unpriced_split_plan(
+    *, bound: Callable, chosen_by_caller: bool, streamed: Callable, planned: Callable,
+    single: Callable, target: targets.GpuTarget, processors: int, programs: int,
+    longest: int, counts: list[int],
+) -> Plan | None:
+    """Unpriced decode fallback: size preferred slices by `MosaicForward.streamed`, trying alternate legal
+    split counts when a specific split's merge is refused before falling back to `single()`."""
+    sizing_op, sizing_ba = bound(splits=1)
+    sizing = None if chosen_by_caller else sizing_op.remaining(sizing_ba)
+    found = (streamed() if sizing is None
+             else (sizing_op.streaming(sizing_ba, sizing, target), sizing_op, sizing_ba))
+    slices = 1 if found is None else max(1, min(
+        processors * found[1].streamed(found[2], found[0], target) // programs, longest))
+    if slices > 1:
+        order = [slices, *(c for c in sorted(counts, key=lambda c: (abs(c - slices), -c))
+                           if c != slices)]
+        for count in order:
+            candidate = streamed(splits=count)
+            if candidate is not None and (done := planned(*candidate, count)) is not None:
+                return done
+    return single()
+
+
 def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None, *,
          scale: float | None, target: targets.GpuTarget, table: jax.Array | None = None,
          sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
@@ -157,9 +225,9 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
         if config is None:
             return None
 
-        def planned(cfg, run_op, run_ba, slices: int) -> Plan:
-            return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target),
-                        run_ba.arguments["residuals"] is Kept.OUTPUT)
+        def planned(cfg, run_op, run_ba, slices: int) -> Plan | None:
+            return _admitted_plan(query, value, spans, hooks, cfg, run_op, run_ba, slices,
+                                  scale=scale, target=target, finished=finished)
 
         def single() -> Plan | None:
             if require_decides and not chosen_by_caller and not op.deciding(ba, config, target=target):
@@ -217,7 +285,9 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
                 query, value, every, hooks, config, filling or counts, scale=scale, target=target,
                 bound=bound, proxy=proxy,
                 single_launch=single_call, finished=finished, alone=not filling)
-        if priced is not None:
+        if priced is _EXHAUSTED_MERGE:
+            return single()
+        if isinstance(priced, tuple):
             slices, tile = priced
             if slices == 1:
                 return single()
@@ -231,27 +301,28 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
                     certified = sliced_op._certified(sliced_ba, launched)
                     if (isinstance(certified, attention_mosaic.Tiles)
                             and sliced_op.takes(sliced_ba, certified, target)
-                            and sliced_op.pinnable(sliced_ba, certified)):
-                        return planned(certified, sliced_op, sliced_ba, slices)
+                            and sliced_op.pinnable(sliced_ba, certified)
+                            and (done := planned(certified, sliced_op, sliced_ba, slices)) is not None):
+                        return done
         else:
-            # Unpriced fallback: size slices by `MosaicForward.streamed` at the stateless walk's tile.
-            sizing_op, sizing_ba = bound(splits=1)
-            sizing = None if chosen_by_caller else sizing_op.remaining(sizing_ba)
-            found = (streamed() if sizing is None
-                     else (sizing_op.streaming(sizing_ba, sizing, target), sizing_op, sizing_ba))
-            slices = 1 if found is None else max(1, min(
-                processors * found[1].streamed(found[2], found[0], target) // programs, longest))
+            return _unpriced_split_plan(
+                bound=bound, chosen_by_caller=chosen_by_caller, streamed=streamed, planned=planned,
+                single=single, target=target, processors=processors, programs=programs,
+                longest=longest, counts=counts)
         found = None if slices == 1 else streamed(splits=slices)
-        return single() if found is None else planned(*found, slices)
+        if found is not None and (done := planned(*found, slices)) is not None:
+            return done
+        return single()
 
 
 def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: attention_mosaic.Tiles,
                    counts: list[int], *, scale: float | None, target: targets.GpuTarget,
                    bound: Callable, proxy: Callable | None, single_launch: tuple,
                    finished: tuple[Hook, int] | None, alone: bool = True
-                   ) -> tuple[int, attention_mosaic.Tiles] | None:
+                   ) -> tuple[int, attention_mosaic.Tiles] | _ExhaustedMerge | None:
     """Rank `counts` slices with their streaming key tiles by walk and merge cost, and one slice where
-    `alone`."""
+    `alone`. Returns `None` only when walk pricing is unavailable for `target`, and `_EXHAUSTED_MERGE` when
+    every candidate walk had its native merge refused (row 19119)."""
     merge_cache: dict[tuple, float | None] = {}
     merge_calibrated = cost.calibration_active(target, "attention")
 
@@ -273,23 +344,29 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
     # of 148 multiprocessors).
     multiprocessor = target.architecture.multiprocessor
     issued = multiprocessor is not None and multiprocessor.issue_interval is not None
-    prices = {}
-    if alone:
+    prices: dict[tuple[int, attention_mosaic.Tiles], float] = {}
+    merge_refused = False
+
+    def price_single() -> bool:
+        nonlocal merge_refused
         op, ba = single_launch
-        one = None if op._launchable(ba, single, target) is None else op.price_config(ba, single, target,
-                                                                                       issued=issued)
+        one = (None if op._launchable(ba, single, target) is None
+               else op.price_config(ba, single, target, issued=issued))
         if one is None:
-            return None
+            return False
         # A deferred one-slice finish uses the same merge as a split walk; exhausted native merges are
         # unavailable and must never be ranked at 0.0 s (row 19119).
         if finished is not None and ba.arguments["residuals"] is Kept.OUTPUT:
             merge_cost = merge_seconds(single, 1, ba.arguments["query"].dtype)
             if merge_cost is None:
-                one = None
-            else:
-                one += merge_cost
-        if one is not None:
-            prices[1, single] = one
+                merge_refused = True
+                return True
+            one += merge_cost
+        prices[1, single] = one
+        return True
+
+    if alone and not price_single():
+        return None
     for count in counts:
         sliced_op, sliced_ba = bound(splits=count)
         # Resolve candidates on the call as launched. The full-key proxy
@@ -309,9 +386,16 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
                 return None
             merge_cost = merge_seconds(tile, count, staged)
             if merge_cost is None:
+                merge_refused = True
                 continue
             prices[count, tile] = walk + merge_cost
-    return least_plan(prices) if prices else None
+    if prices:
+        return least_plan(prices)
+    if merge_refused:
+        if not alone and price_single() and prices:
+            return least_plan(prices)
+        return _EXHAUSTED_MERGE
+    return None
 
 
 def least_plan(prices: Mapping[tuple[int, attention_mosaic.Tiles], float]
@@ -344,9 +428,10 @@ def merge_spec(query, spans: KeySpans, hooks: Hooks | None, *, scale: float | No
 
 def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config: attention_mosaic.Tiles,
                      slices: int, *, staged, scale: float | None, target: targets.GpuTarget,
-                     finished: tuple[Hook, int] | None) -> merged.MergeLaunch:
+                     finished: tuple[Hook, int] | None,
+                     spec: algebra.Forward | None = None) -> merged.MergeLaunch:
     """Price the merge at the same padded extents and output hook as its walk."""
-    spec = merge_spec(query, spans, hooks, scale=scale)
+    spec = merge_spec(query, spans, hooks, scale=scale) if spec is None else spec
     batch, queries, heads = query.shape[:3]
     if slices == 1:
         rows, width = queries, value.shape[-1]
@@ -477,9 +562,10 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                             interpret=interpret, partial=at.partial, accurate=accurate)
         with tuning.pinned({attention_mosaic.MosaicForward: at.config}):
             walked_out = op.run_bound(ba)
-        if not at.partial:
+        if at.finish.kind == "direct":
             return ungrouped_rows(walked_out, heads)
-        spec = merge_spec(rows, row_spans, whole, scale=scale)
+        spec = at.finish.spec
+        assert spec is not None
         queries, width = rows.shape[1], value.shape[-1]
         if at.slices == 1:
             # One slice's outputs `[B, Q, KV, Dv]` and rows `[B, KV, Q]`, a slice axis of one.
@@ -490,13 +576,13 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
             # The slices where the launch wrote them, padded, any output hook fused into the merge's store.
             assert isinstance(walked_out, attention_mosaic.SplitOutput)
             padded, stacked = walked_out.padded, walked_out.stacked
-        if finished:
+        if at.finish.kind == "merged_finished":
             # A row of no mass NaN where the call reads it so, before the hook the merge fuses
             # (`merged.merge_launch`'s `massless`).
             return merged.merged_finished(spec, padded, stacked, queries=queries, width=width,
                                           out_dtype=query.dtype, out_heads=heads, initial=initial,
                                           output=hooks.output)
-        if at.slices == 1:
+        if at.finish.kind == "algebra_state":
             state = algebra.merged_state(spec, padded, stacked[:, 0], stacked[:, 1], initial)
         else:
             state = merged.merged_padded(spec, padded, stacked, queries=queries, width=width,

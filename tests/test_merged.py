@@ -515,29 +515,14 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
                 assert merged.launch_work(eq, mosaic) == alt_work
                 assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
         # Exhausting every candidate block keeps exhaustion explicit (`None`) rather than resurrecting argmin,
-        # and `attention_decode._priced_slices` excludes unavailable native merges rather than pricing at 0.0.
+        # and `attention_decode._priced_slices` / `plan` exclude unavailable native merges across both priced
+        # and unpriced selection (including deferred one-slice output).
         with refusals.scope():
             for blk in merged._candidate_blocks(launch.call.width, launch.slices, mosaic=True):
                 refusals.refuse_launch(op, ba, merged.MergeConfig(blk), ("merged_padded",))
             assert merged.launch_work(eq, mosaic) is None
             assert merged.priced_launch(launch, mosaic) is None
-            from dew.nn.kernels.templates import attention as template, attention_decode
-
-            q_s = jax.ShapeDtypeStruct((1, 1, 8, 128), jnp.bfloat16)
-            k_s = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
-            sp_s = template.spans(1, 4096, 1)
-            bind_s = functools.partial(attention_decode._stream_op, q_s, k_s, k_s, scale=None, table=None,
-                                       sources=None, scales=None, in_key=False, accurate=False)
-            op1, ba1 = bind_s(sp_s, None, partial=False)
-            t1 = op1.streaming(ba1, op1.remaining(ba1), mosaic)
-            bound_s = functools.partial(bind_s, sp_s, None, partial=True)
-            with pytest.MonkeyPatch.context() as mp:
-                mp.setattr(merged, "priced_launch",
-                           lambda cur, tgt, **_kw: None if cur.slices == 2 else 1e-4)
-                picked = attention_decode._priced_slices(
-                    q_s, k_s, sp_s, None, t1, [2, 4], scale=None, target=mosaic,
-                    bound=bound_s, proxy=None, single_launch=(op1, ba1), finished=None, alone=False)
-            assert picked is not None and picked[0] == 4, picked
+            _check_exhausted_decode_merges(mosaic)
     assert split.operations > single.operations
     # A tail of several chunks in both families, each walk a chunk of its family's width.
     tail = _state_launch(SPECS["fold"], 40, 80, physical=128)
@@ -739,23 +724,96 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
         target = generation.gpu_target(target_name)
         merged._PLANNED.clear()
         merged._MERGE_ROLES.clear()
-        def priced(slices, target=target, family=family):
+        def launch_of(slices):
             padded = jax.ShapeDtypeStruct((1, slices, 16, 2, 128), jnp.float32)
             stacked = jax.ShapeDtypeStruct((1, 2, 2, slices, 16), jnp.float32)
-            launch = merged.merge_launch(spec, padded, stacked, queries=4, width=128,
-                                         out_dtype=jnp.bfloat16, out_heads=8)
-            return merged._block_work(launch, 64, target, family, None)[:2]
+            return merged.merge_launch(spec, padded, stacked, queries=4, width=128,
+                                       out_dtype=jnp.bfloat16, out_heads=8)
+
+        def priced(slices, target=target, family=family):
+            return merged._block_work(launch_of(slices), 64, target, family, None)[:2]
 
         cached = {slices: priced(slices) for slices in (2, 4, 8, 16, 32, 64, 128)}
+        quotes: dict[int, float] = {}
         for slices, expected in cached.items():
             merged._MERGE_ROLES.clear()
             fresh = priced(slices)
             assert fresh == expected, (target_name, slices, fresh, expected)
             chunks = -(-slices // merged_mosaic.chunk_slices(slices, mosaic=family is not None))
             pass_count = 2 if chunks > 1 else 1
-            work = fresh[0]
+            work, launched = fresh
             assert work.span == float(pass_count * chunks), (target_name, slices, work.span)
-            assert work.device_bytes > 0, (target_name, slices, work)
+            launch = launch_of(slices)
+            quoted = merged.priced_launch(launch, target, calibrated=False)
+            assert quoted is not None and quoted > 0.0, (target_name, slices, quoted)
+            quotes[slices] = quoted
+            # Dependent waited-copy / slot-path chains must actively contribute to `launch_seconds`
+            # whenever multi-chunk / waited latency chains are priced (row 19187).
+            with_chains = cost.launch_seconds(work, launched, target)
+            no_chains = cost.launch_seconds(work.replace(chains=()), launched, target)
+            assert with_chains > no_chains, (target_name, slices, with_chains, no_chains)
+        if family is not None:
+            assert quotes[128] > quotes[64] > quotes[32] > quotes[16], (target_name, quotes)
+        else:
+            assert quotes[128] > quotes[64], (target_name, quotes)
+
+
+def _check_exhausted_decode_merges(mosaic: targets.GpuTarget) -> None:
+    """Verify `_priced_slices` and `plan` exclude exhausted merges in both priced and unpriced selection,
+    falling back to single-slice non-merging or `None` when even deferred one-slice output is refused."""
+    from dew.nn.kernels.templates import attention_decode
+
+    q_s = jax.ShapeDtypeStruct((1, 1, 8, 128), jnp.bfloat16)
+    k_s = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
+    sp_s = template.spans(1, 4096, 1)
+    bind_s = functools.partial(attention_decode._stream_op, q_s, k_s, k_s, scale=None, table=None,
+                               sources=None, scales=None, in_key=False, accurate=False)
+    op1, ba1 = bind_s(sp_s, None, partial=False)
+    t1 = op1.streaming(ba1, op1.remaining(ba1), mosaic)
+    bound_s = functools.partial(bind_s, sp_s, None, partial=True)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(merged, "priced_launch",
+                   lambda cur, tgt, **_kw: None if cur.slices == 2 else 1e-4)
+        picked = attention_decode._priced_slices(
+            q_s, k_s, sp_s, None, t1, [2, 4], scale=None, target=mosaic,
+            bound=bound_s, proxy=None, single_launch=(op1, ba1), finished=None, alone=False)
+    assert isinstance(picked, tuple) and picked[0] == 4, picked
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(merged, "priced_launch", lambda *_a, **_kw: None)
+        picked_all = attention_decode._priced_slices(
+            q_s, k_s, sp_s, None, t1, [2, 4], scale=None, target=mosaic,
+            bound=bound_s, proxy=None, single_launch=(op1, ba1), finished=None, alone=False)
+        assert isinstance(picked_all, tuple) and picked_all[0] == 1, picked_all
+        q_d = jax.ShapeDtypeStruct((1, 4, 2, 128), jnp.bfloat16)
+        k_d = jax.ShapeDtypeStruct((1, 4096, 2, 128), jnp.bfloat16)
+        sp_d = template.spans(4, 4096, 1)
+        plan_plain = attention_decode.plan(q_d, k_d, k_d, sp_d, None, scale=None, target=mosaic)
+        assert plan_plain is not None and plan_plain.slices == 1 and plan_plain.finish.kind == "direct"
+        # Unfinished 1-slice decode uses `algebra.merged_state` (never `MergedPadded`), so refusing native
+        # merges must keep the 1-slice resumable state plan instead of rejecting it.
+        plan_unfin = attention_decode.plan(
+            q_d, k_d, k_d, sp_d, None, scale=None, target=mosaic, defer_output=True, finished=None)
+        assert plan_unfin is not None and plan_unfin.slices == 1
+        assert plan_unfin.finish.kind == "algebra_state", plan_unfin
+        out_hook = Hook(lambda y: y * 1.5, ())
+        plan_def = attention_decode.plan(
+            q_d, k_d, k_d, sp_d, None, scale=None, target=mosaic,
+            defer_output=True, finished=(out_hook, 8))
+        assert plan_def is None, plan_def
+    # Unpriced dispatch with a refusal on only the preferred split count reselects an alternate legal split
+    # instead of dropping straight to `slices == 1`.
+    from dew.nn.kernels.templates import attention_mosaic
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(attention_mosaic.MosaicForward, "price_config", lambda *_a, **_kw: None)
+        base_unpriced = attention_decode.plan(q_d, k_d, k_d, sp_d, None, scale=None, target=mosaic)
+        assert base_unpriced is not None and base_unpriced.slices > 1, base_unpriced
+        blocked = base_unpriced.slices
+        mp.setattr(merged, "priced_launch",
+                   lambda launch, *_a, **_kw: None if launch.slices == blocked else 1e-6)
+        alt_unpriced = attention_decode.plan(q_d, k_d, k_d, sp_d, None, scale=None, target=mosaic)
+        assert alt_unpriced is not None and alt_unpriced.slices > 1 and alt_unpriced.slices != blocked, (
+            blocked, alt_unpriced)
 
 
 def test_a_chunked_merge_is_on_par_with_the_plain_merge():
