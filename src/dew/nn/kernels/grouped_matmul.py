@@ -407,10 +407,33 @@ def _padded_region(case: GroupedCase, *, checked=None):
     return region, temporary + library <= staged
 
 
+def _decode_dot(case: GroupedCase) -> bool:
+    """A decode vector occupying at most one warp's share of the smallest
+    tensor-memory tile. XLA can contract it without padding or split stores."""
+    from .templates import scan
+
+    target = case.call.target
+    if (not _cache.EXPERT_WIRE.value or not target.tmem_columns or not case.kind.dense
+            or case.kind.made not in (Made.FORWARD, Made.INPUT_GRADIENT)
+            or case.kind.fp8 or case.kind.promoted or not case.whole):
+        return False
+    binding = case.call.bound.get(MosaicGmm.name)
+    if binding is None:
+        return False
+    op, ba = binding
+    warps = scan.THREADS // target.multiprocessor.warp_threads
+    if not isinstance(op, MosaicGmm) or op._scaled or op.chosen(ba) is not None:
+        return False
+    heights = (family.rows for family in op._families(ba, target) if family.gathers_four_rows)
+    return case.extents[0] * warps <= min(heights, default=0)
+
+
 def _preferred_grouped(case: GroupedCase) -> str | None:
     """Compare the selected padded walk with the unpadded dot for dense projections and gradients.
     Receipts qualify the hardware and arithmetic. The current operands determine the cost. Raw
     hooks are traced only on automatic selection and only at their actual matrix shape."""
+    if _decode_dot(case):
+        return APART.name if case.paired else XLA.name
     checked = _side_free_dense(case)
     if checked is None:
         return None

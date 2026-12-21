@@ -1523,17 +1523,15 @@ def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...],
 
 
 def _stored(run, x, indices, parameters, input_weights, initial):
-    """`run` over the parameters as handed in, and differentiated over them as
-    its products read them: an expert's gradient takes the dtype its dispatch
-    reads the matrix in (the compute dtype's, read before the dispatch,
-    `narrowed_before_dispatch`) and sums across devices in it, as a dense
-    kernel's does. Widened to fp32 for its derivative, a bf16 read's gradient
-    was reduce-scattered in fp32, twice a dense one's bytes (row 16705). A
-    kernel's glue (`_stored_primal`, `dew.nn.derivatives.bind`), the whole
-    expert layer, which the algebra pass rewrites as any other math around its
-    launches (a protected span would hold every MoE layer out of the pass), its
-    experts' gradients formed before its input's (`_formed`)."""
+    """Read the banks in the dispatch's dtype (`narrowed_before_dispatch`).
+    The transpose sums gradients over devices in that same dtype."""
     return run(x, indices, parameters, input_weights, initial)
+
+
+def _stored_meaning(*operands):
+    """Even inside generation, differentiate the grouped program at every order."""
+    with _cache.EXPERT_WIRE(new_value=False):
+        return _stored(*operands)
 
 
 def expert_compute_dtype(x: jax.Array, *parameters: "jax.Array | formats.NvFp4",
@@ -1567,9 +1565,9 @@ def _formed(dx, d_indices, dparameters, dweights, dinitial) -> tuple:
     return dx, d_indices, dparameters, dweights, dinitial
 
 
-_stored_primal = bind(Statement("test_a_stored_expert_primal_holds_every_order", meaning=_stored,
+_stored_primal = bind(Statement("test_a_stored_expert_primal_holds_every_order", meaning=_stored_meaning,
                                 nondiff_argnums=(0,)),
-                      Realization(_stored, kind=KernelGlue(), schedule=_formed))
+                      Realization(_stored, kind=KernelGlue(), schedule=_formed, differentiated_meaning=True))
 
 
 def expert_bank(axes: LogicalAxes | None) -> bool:
@@ -1775,6 +1773,12 @@ def _sorted_locally[Parameters](
     own store could not write whole)."""
     top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
+    if (combined and input_weights is not None and isinstance(gathered_project, ExpertProjection)
+            and _cache.EXPERT_WIRE.value):
+        vector = gathered_project.decode(tokens, indices.reshape(-1, top_k), parameters,
+                                          input_weights.reshape(-1, top_k), initial, dropped=dropped)
+        if vector is not None:
+            return vector.reshape(*x.shape[:-1], vector.shape[-1]), ()
     experts = indices.ravel()
     order = expert_order(experts, num_experts)
 
@@ -2114,6 +2118,28 @@ class ExpertProjection:
     dtype: Dtype
     delayed: tuple[bool, ...]
     accepts_mxfp8: ClassVar[bool] = True
+
+    def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool):
+        """Local active routes, before forming a sort or any group tables."""
+        from dew.nn.kernels.templates.gemm import routed_vectors
+
+        if (self.implementation != 'auto' or any(self.delayed) or separate_activation(self.activation)
+                or self.activation not in ('swiglu', 'geglu', 'relu2')):
+            return None
+        kernels = _one_layer(parameters)
+        stacked = isinstance(kernels[0], Layered)
+        if any(isinstance(w, Layered) != stacked for w in kernels):
+            return None
+        layer = kernels[0].layer if stacked else None
+        banks = tuple(w.stack if stacked else w for w in kernels)
+        if any(isinstance(w, formats.NvFp4) or _recipe_takes_experts(w) for w in banks):
+            return None
+        activation = relu2 if self.activation == "relu2" else gated_hook(self.activation, self.swiglu_limit)
+        if initial is not None:
+            initial = initial.reshape(tokens.shape[0], -1)
+        return routed_vectors.projected(tokens, banks, ids, weights, initial, layer,
+                                        activation=activation, dropped=dropped, precision=self.precision,
+                                        dtype=jnp.dtype(self.dtype))
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  _expert_ids: jax.Array, parameters: tuple) -> Projected:
