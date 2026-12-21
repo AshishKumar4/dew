@@ -245,7 +245,7 @@ a page of four tokens' keys (512 bytes, beside their values' bounds), so a host 
 pages."""
 
 
-@pytest.mark.parametrize(("target", "slots"), [("sm90", 2), ("sm103", 1)])
+@pytest.mark.parametrize(("target", "slots"), [("sm90", 2), ("sm103", 1), ("sm100", 1)])
 def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     """A server's decode step through the real serving compilation
     path (`resident_formats` -> `decode_programs` with real layouts/donation -> `settled_executable`, rows
@@ -256,6 +256,7 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
+    from dew.batch import unboxed
     from dew.inference import serving_kernel
     from dew.nn.kernels import generation
     from dew.nn.kernels.options import compiler_options
@@ -301,7 +302,8 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
         decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options(), weights=weights)
         compiled, settled = serving_kernel.settled_executable(decode_program.executable, arguments)
         if slots == 1:
-            kernels = [fmt for path, fmt in jax.tree_util.tree_leaves_with_path(compiled.input_formats[0][0])
+            inputs = unboxed(compiled.input_formats[0][0])
+            kernels = [fmt for path, fmt in jax.tree_util.tree_leaves_with_path(inputs)
                        if leaf_name(path) == "kernel"]
             assert kernels and all(fmt.layout.major_to_minor == (1, 0) for fmt in kernels)
             # Even one transpose of a dense kernel would fill this workspace.

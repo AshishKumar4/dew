@@ -26,7 +26,7 @@ from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 
 from dew import _cache
-from dew.batch import Variables
+from dew.batch import Variables, unboxed
 from dew.inference.tasks import merge_sized
 from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
@@ -726,7 +726,9 @@ def parameter_formats(params: Variables, rows: int) -> Variables | None:
     A stacked bank keeps its expert or layer stride. A named matrix kernel
     keeps the layout it consumes. Each physical format preserves sharding."""
     if (rows != 1 or generation.backend() != 'gpu'
-            or generation.kernel_named(generation.Choice.GROUPED_MATMUL) not in (None, 'xla')):
+            or generation.kernel_named(generation.Choice.GROUPED_MATMUL) not in (None, 'xla')
+            or any(generation.kernel_named(choice) == "fused" for choice in
+                   (generation.Choice.GEMM_EPILOGUE, generation.Choice.GEMM_PROLOGUE))):
         return None
 
     def order(path, value):
@@ -736,8 +738,10 @@ def parameter_formats(params: Variables, rows: int) -> Variables | None:
             return Format(Layout(major_to_minor=_cache.K_MINOR), value.sharding)
         return None
 
-    formats = jax.tree_util.tree_map_with_path(order, params)
-    return formats if jax.tree.leaves(formats) else None
+    # Read each parameter's own path through any Flax axis metadata.
+    # The compiled argument keeps the original boxes around its formats.
+    formats = [order(path, value) for path, value in jax.tree_util.tree_leaves_with_path(unboxed(params))]
+    return jax.tree.unflatten(jax.tree.structure(params), formats) if any(formats) else None
 
 
 def layout_parameters(params: Variables, formats: Variables | None) -> Variables:

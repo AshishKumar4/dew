@@ -447,8 +447,7 @@ def _decode_dot(case: GroupedCase) -> bool:
     from .templates.mosaic_sm80 import MmaIssuer
 
     target = case.call.target
-    if (not _cache.EXPERT_WIRE.value or not target.tmem_columns or not case.kind.dense
-            or case.kind.made is not Made.FORWARD or case.extents[0] > MmaIssuer.rows
+    if (not _cache.EXPERT_WIRE.value or not case.kind.dense or case.kind.made is not Made.FORWARD
             or case.kind.fp8 or case.kind.promoted or not case.whole or case.product.refusal
             or case.product.compute not in (jnp.float16, jnp.bfloat16)):
         return False
@@ -457,6 +456,10 @@ def _decode_dot(case: GroupedCase) -> bool:
         return False
     op, ba = binding
     if not isinstance(op, MosaicGmm) or op._scaled or op.chosen(ba) is not None:
+        return False
+    if _cache.EXPERT_WIRE.value == _cache.K_MINOR:
+        return not case.required
+    if not target.tmem_columns or case.extents[0] > MmaIssuer.rows:
         return False
     if ba.arguments.get("joined") is not None or ba.arguments.get("chained"):
         return False
@@ -469,13 +472,14 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     Receipts qualify the hardware and arithmetic. The current operands determine the cost. Raw
     hooks are traced only on automatic selection and only at their actual matrix shape."""
     if _decode_dot(case):
+        # A consumer attached during rewriting must preserve the matrix
+        # layout too. Both a vector load and a Mosaic epilogue would
+        # transpose the resident weight for every token.
+        if _cache.EXPERT_WIRE.value == _cache.K_MINOR:
+            return XLA.name
         if case.paired:
             return APART.name
         if _vector(case):
-            # Vector loads require contiguous columns. A serving matrix
-            # with contiguous depth instead admits one XLA row reduction.
-            if _cache.EXPERT_WIRE.value == _cache.K_MINOR:
-                return XLA.name
             return VECTOR.name
     checked = _side_free_dense(case)
     if checked is None:
