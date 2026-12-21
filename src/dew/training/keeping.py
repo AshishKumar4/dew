@@ -273,6 +273,8 @@ class _Provenance:
         self.rowed: dict[Value, int] = {}
         # Each value alike along its leading axis, a fill of it the rows do not lead (`_rows_out`).
         self.filled: set[Value] = set()
+        # Each value the rows reach, led by them or not: what a coded name's values scale with (`CODED`).
+        self.reached: set[Value] = set()
         # Each value the rows lead only as a fill of their extent beside them does (`_rows_out`), its bytes
         # charged whole at another split: a fill's leading extent may be the rows' or a fixed one, alike in a
         # trace.
@@ -310,20 +312,25 @@ class _Provenance:
 
     def named(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value], times: int, *, local: bool,
               pricing: bool) -> None:
-        """A name on a value: the microbatch's seeds the rows; any other prices it where the rows lead it."""
+        """A name on a value: the microbatch's seeds the rows; any other prices it where the rows lead it, and
+        a coded name's (`CODED`) where they reach it, at the rows' scale, or where they do not, whole at every
+        split (a matrix's codes)."""
         held = _token(values, equation.invars[0])
         values[equation.outvars[0]] = held
         aval, named = equation.invars[0].aval, equation.params["name"]
+        coded = named in CODED and held not in self.rowed
         if named == MICROBATCH_ROWS:
             self.rowed[held] = 1
-        elif pricing and (not isinstance(aval, ShapedArray) or held not in self.rowed):
+        elif pricing and (not isinstance(aval, ShapedArray) or (held not in self.rowed and not coded)):
             self.unproven.add(named)
         elif pricing and held not in self.seen and isinstance(aval, ShapedArray):
             self.seen.add(held)
             maker = self.makers.get(held)
             total = self.found.get(named, (0, 0))
-            held_bytes = int(math.prod(aval.shape) * aval.dtype.itemsize * (1 if local else self.share)
-                             * (1 if held in self.tainted else self.ratio))
+            scaled = held in self.reached if coded else held not in self.tainted
+            shared = 1 if local or (coded and not scaled) else self.share
+            held_bytes = int(math.prod(aval.shape) * aval.dtype.itemsize * shared
+                             * (self.ratio if scaled else 1))
             self.found[named] = (total[0] + times * held_bytes,
                                  total[1] + times * (0 if maker is None else _made(maker)))
 
@@ -382,9 +389,12 @@ class _Provenance:
             returns.append([None if each is None else self.rowed.get(each) for each in returned])
             leaning.update(index for index, each in enumerate(returned) if each in self.tainted)
             alike = [fill and each in self.filled for fill, each in zip(alike, returned, strict=True)]
+        reaches = self.reaches(equation.invars[1:], values)
         for index, out in enumerate(equation.outvars):
             values[out] = made = Value()
             self.makers[made] = equation
+            if reaches:
+                self.reached.add(made)
             led = {each[index] for each in returns} - {None}
             if len(led) == 1:
                 self.rowed[made] = led.pop()
@@ -419,9 +429,12 @@ class _Provenance:
             if kept == carried:
                 break
             carried = kept
+        reaches = self.reaches(operands, values)
         for index, (out, led) in enumerate(zip(equation.outvars, carried, strict=True)):
             values[out] = made = Value()
             self.makers[made] = equation
+            if reaches:
+                self.reached.add(made)
             if led is not None:
                 self.rowed[made] = led
                 if index in leaning:
@@ -436,10 +449,17 @@ class _Provenance:
         if led is not None:
             self.rowed[given] = led
         held = values.get(operand) if isinstance(operand, jcore.Var) else None
+        if held in self.reached or held in self.rowed:
+            self.reached.add(given)
         if held in self.tainted:
             self.tainted.add(given)
         if invariant and held in self.filled:
             self.filled.add(given)
+
+    def reaches(self, operands: Sequence, values: dict[jcore.Var, Value]) -> bool:
+        """Whether the rows reach any of `operands` (`reached`), led by them or not."""
+        return any(isinstance(var, jcore.Var) and (values.get(var) in self.reached
+                                                   or values.get(var) in self.rowed) for var in operands)
 
     def made(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value],
              leaning: frozenset[int] = frozenset()) -> None:
@@ -451,11 +471,14 @@ class _Provenance:
         fills = [isinstance(var, jcore.Var) and values.get(var) in self.filled for var in equation.invars]
         # A result of a value the rows lead only beside a fill (`tainted`), or of one beside such a fill.
         leans = any(isinstance(var, jcore.Var) and values.get(var) in self.tainted for var in equation.invars)
+        reaches = self.reaches(equation.invars, values)
         for index, out in enumerate(equation.outvars):
             if out in values:
                 continue
             values[out] = made = Value()
             self.makers[made] = equation
+            if reaches:
+                self.reached.add(made)
             if any(each is not None for each in operands) and (
                     led := _rows_out(equation, operands, index, fills)) is not None:
                 self.rowed[made] = led
@@ -528,6 +551,12 @@ class MarksResiduals(Protocol):
     """A model that names the values its layers can mark for their backward (`dew.nn.residuals.Residual`)."""
 
     def marked_residuals(self) -> frozenset[str]: ...
+
+
+CODED: frozenset[str] = frozenset({Residual.MX_CODES})
+"""The names whose values recode an operand element for element (`dew.nn.residuals`: an MX projection's codes
+and their scales), whose bytes scale with the rows where the rows reach the operand, led by them or not (a
+projection's rows coded transposed), and are whole at every split where they do not (its matrix's)."""
 
 
 RECURRENT: frozenset[str] = frozenset({Residual.SCAN, Residual.CONV, Residual.DELTA_PROJ, *DELTA_RESIDUALS,
