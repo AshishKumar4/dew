@@ -239,11 +239,8 @@ def executable_only() -> Iterator[None]:
     its step ends, so this stops a run, not the step itself; that no compile ran anywhere in a run, children
     included, is its compilers' own dumps left empty (`dew.training.ahead.dumps`, `compiled_in`)."""
     _listening()
-    _cache._set_executable_only(1)
-    try:
+    with _cache.enter_executable_only():
         yield
-    finally:
-        _cache._set_executable_only(-1)
 
 
 class Compiles:

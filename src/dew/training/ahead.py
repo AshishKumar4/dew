@@ -550,7 +550,12 @@ class AheadOfTime:
         """Whether this artifact's local pre-trace key, target, and build facts match `live_key` and
         `devices` without deserializing executables (checked across ranks before loading, rows 18790,
         18876, 18939)."""
-        if (self.pretrace_key is None or live_key is None or live_key != self.pretrace_key
+        if self.pretrace_key is None or live_key is None:
+            return False
+        # Normalize legacy version-1 keys that recorded redundant `"tpu_compiler"` (BuildTarget owns it).
+        stored_key = {k: v for k, v in self.pretrace_key.items() if k != "tpu_compiler"}
+        current_key = {k: v for k, v in live_key.items() if k != "tpu_compiler"}
+        if (current_key != stored_key
                 or self.built is None or (has_sampled and self.sampled is None)
                 or (has_prepare != (self.prepare is not None))):
             return False

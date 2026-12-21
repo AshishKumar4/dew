@@ -1108,7 +1108,64 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
         long_state = long_tr.fit(batch, steps=20, log_every=2, stop=Pause(0.1))
     assert long_tr.executable is short_tr.executable
     assert int(long_state.step) == 2 and read_b1(long_state.opt_state) > 0.9, read_b1(long_state.opt_state)
+    _check_bt11_migration_and_context_contracts(
+        make_b1_trainer, fresh_done, b1_ahead, b1_key, cpu_devices, batch, tmp_path)
     _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path)
+
+
+def _check_bt11_migration_and_context_contracts(
+    make_b1_trainer, fresh_done, b1_ahead, b1_key, cpu_devices, batch, tmp_path,
+) -> None:
+    """Verify (1) pre-change Optax `WrappedScheduleState(count)` b1 checkpoints migrate cleanly into
+    `RateState` preserving Adam moments and resumed `b1` schedule; (2) `executable_only()` is untraced and
+    resets its ContextVar token without poisoning `trace_context`/`price_context`; (3) legacy v1 GPU
+    `pretrace_key` entries carrying `"tpu_compiler": None` remain admissible."""
+    from reference_error import assert_rows_near
+
+    from dew.checkpoints import Checkpoints
+    from dew.nn.kernels import options as kernel_options
+    from dew.optim_schedules import RateState, injected_edited
+    from dew.telemetry.compiles import executable_only
+
+    # 1. Pre-change `WrappedScheduleState(count)` checkpoint migration through public `Trainer.fit`.
+    legacy_dir = tmp_path / "b1_legacy_wrapped"
+    base_state = make_b1_trainer().fit(batch, steps=2, log_every=2)
+
+    def to_legacy_b1(_path, node):
+        if isinstance(node.hyperparams_states.get("b1"), RateState):
+            wrapped = optax.WrappedScheduleState(count=node.hyperparams_states["b1"].updates)
+            return node._replace(hyperparams_states={**node.hyperparams_states, "b1": wrapped})
+        return node
+
+    legacy_state = dataclasses.replace(base_state, opt_state=injected_edited(base_state.opt_state, to_legacy_b1))
+    with Checkpoints(str(legacy_dir)) as writer:
+        writer.save(2, legacy_state)
+        writer.wait()
+    resumed_done = make_b1_trainer(checkpoints=Checkpoints(str(legacy_dir))).fit(batch, steps=4, log_every=4)
+    for fresh_leaf, resumed_leaf in zip(
+        jax.tree.leaves(fresh_done.variables), jax.tree.leaves(resumed_done.variables), strict=True,
+    ):
+        a = np.asarray(resumed_leaf, np.float64)
+        b = np.asarray(fresh_leaf, np.float64)
+        assert_rows_near(a.reshape(-1, a.shape[-1] if a.ndim else 1),
+                         b.reshape(-1, b.shape[-1] if b.ndim else 1),
+                         "wrapped b1 checkpoint migration", scaled=1e-6)
+
+    # 2. `executable_only()` never leaks into `trace_context()` or invalidates `price_context()`.
+    tc_before = kernel_options.trace_context()
+    pc_before = kernel_options.price_context()
+    assert pc_before is not None
+    with executable_only():
+        assert kernel_options.trace_context() == tc_before
+        assert kernel_options.price_context() == pc_before
+    assert kernel_options.trace_context() == tc_before
+    assert kernel_options.price_context() == pc_before
+
+    # 3. Legacy v1 GPU pretrace keys with redundant `"tpu_compiler": None` stay admissible.
+    legacy_ahead = dataclasses.replace(b1_ahead, pretrace_key={**b1_key, "tpu_compiler": None})
+    assert legacy_ahead.pretrace_admits(b1_key, devices=cpu_devices, has_sampled=False)
+    wrong_dev = dataclasses.replace(legacy_ahead, built=dataclasses.replace(legacy_ahead.built, devices=999))
+    assert not wrong_dev.pretrace_admits(b1_key, devices=cpu_devices, has_sampled=False)
 
 
 def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) -> None:

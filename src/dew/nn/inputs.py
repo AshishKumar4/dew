@@ -1129,31 +1129,6 @@ def local_rows(leaf: jax.typing.ArrayLike, *, host: Literal[True] = True) -> np.
 def local_rows(leaf: jax.typing.ArrayLike, *, host: bool) -> jax.Array | np.ndarray: ...
 
 
-def local_rows(leaf: jax.typing.ArrayLike, *, host: bool = True) -> jax.Array | np.ndarray:
-    """This process's rows in global order, optionally kept on device.
-
-    With ``host=False``, fully addressable JAX arrays retain their placement.
-    Partial global arrays still gather local shards on the host, reassembling
-    a sequence-split second dimension.
-    """
-    if isinstance(leaf, jax.Array) and leaf.is_fully_addressable and not host:
-        return leaf
-    if not isinstance(leaf, jax.Array) or leaf.is_fully_addressable:
-        return np.asarray(jax.device_get(leaf))
-    if leaf.ndim == 0:
-        return np.asarray(jax.device_get(leaf.addressable_shards[0].data))
-    pieces: dict[tuple[int, ...], np.ndarray] = {}
-    for shard in leaf.addressable_shards:
-        pieces.setdefault(tuple(part.start or 0 for part in shard.index),
-                          np.asarray(jax.device_get(shard.data)))
-    blocks = []
-    for start in sorted({key[0] for key in pieces}):
-        columns = sorted(key for key in pieces if key[0] == start)
-        blocks.append(np.concatenate([pieces[key] for key in columns], axis=1)
-                      if len(columns) > 1 else pieces[columns[0]])
-    return np.concatenate(blocks, axis=0)
-
-
 @runtime_checkable
 class _ShardedArray(Protocol):
     """Multi-process sharded array exposing global shape and process-local addressable shards."""
@@ -1176,8 +1151,10 @@ def _is_partial_array(value) -> bool:
     return isinstance(value, jax.Array) and not value.is_fully_addressable
 
 
-def _local_pieces(leaf: _ShardedArray) -> tuple[np.ndarray, list[slice], list[slice] | None]:
-    """Assemble `leaf`'s process-local shards in global order alongside its global row and column slices."""
+def _assembled_local_shards(leaf: _ShardedArray
+                            ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Assemble `leaf`'s process-local shards in global order alongside exact global row and column index
+    arrays (recording axis-1 indices even when a process owns a single partial sequence shard)."""
     pieces: dict[tuple[int, ...], tuple[tuple[slice, ...], np.ndarray]] = {}
     for shard in leaf.addressable_shards:
         key = tuple(part.start or 0 for part in shard.index)
@@ -1190,11 +1167,40 @@ def _local_pieces(leaf: _ShardedArray) -> tuple[np.ndarray, list[slice], list[sl
     for start in row_starts:
         columns = sorted(key for key in pieces if key[0] == start)
         row_slices.append(pieces[columns[0]][0][0])
-        if col_slices is None and leaf.ndim >= 2 and len(columns) > 1:
+        if col_slices is None and leaf.ndim >= 2:
             col_slices = [pieces[key][0][1] for key in columns]
         blocks.append(np.concatenate([pieces[key][1] for key in columns], axis=1)
                       if len(columns) > 1 else pieces[columns[0]][1])
-    return np.concatenate(blocks, axis=0), row_slices, col_slices
+    row_idx = np.concatenate([np.arange(*s.indices(leaf.shape[0])) for s in row_slices])
+    col_idx = (None if col_slices is None
+               else np.concatenate([np.arange(*s.indices(leaf.shape[1])) for s in col_slices]))
+    return np.concatenate(blocks, axis=0), row_idx, col_idx
+
+
+def local_rows(leaf: jax.typing.ArrayLike, *, host: bool = True) -> jax.Array | np.ndarray:
+    """This process's rows in global order, optionally kept on device.
+
+    With ``host=False``, fully addressable JAX arrays retain their placement.
+    Partial global arrays still gather local shards on the host, reassembling
+    a sequence-split second dimension.
+    """
+    if isinstance(leaf, jax.Array) and leaf.is_fully_addressable and not host:
+        return leaf
+    if not isinstance(leaf, jax.Array) or leaf.is_fully_addressable:
+        return np.asarray(jax.device_get(leaf))
+    if leaf.ndim == 0:
+        return np.asarray(jax.device_get(leaf.addressable_shards[0].data))
+    return _assembled_local_shards(leaf)[0]
+
+
+def _align_axis(arr: np.ndarray, axis: int, held_idx: np.ndarray, want_idx: np.ndarray) -> np.ndarray:
+    """Slice `arr` along `axis` from global coordinates `held_idx` to the requested `want_idx`."""
+    if np.array_equal(held_idx, want_idx):
+        return arr
+    pos = np.searchsorted(held_idx, want_idx)
+    if np.any(pos >= held_idx.size) or not np.array_equal(held_idx[pos], want_idx):
+        raise ValueError("partially sharded companion does not cover the anchor shard's global slice")
+    return np.take(arr, pos, axis=axis)
 
 
 def aligned_local_rows(
@@ -1202,8 +1208,8 @@ def aligned_local_rows(
     companions: Mapping[str, object],
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     """Host rows of `reference` aligned with every array in `companions` on the same global row/column
-    slices: when `reference` is sharded across processes and a companion is replicated or host-resident,
-    slice the companion to `reference`'s exact global shard slices (rows 19088, 19089)."""
+    slices: handles replicated, host-resident, and partially sharded companions (including single local
+    sequence shards with nonzero origins; rows 19088, 19089)."""
     if not _is_partial_array(reference):
         ref_host = np.asarray(jax.device_get(reference))
         return ref_host, {k: np.asarray(jax.device_get(v)) if isinstance(v, jax.Array) else np.asarray(v)
@@ -1213,17 +1219,18 @@ def aligned_local_rows(
         ref_host = np.asarray(jax.device_get(reference.addressable_shards[0].data))
         return ref_host, {k: local_rows(v) if isinstance(v, jax.Array) else np.asarray(v)
                           for k, v in companions.items()}
-    ref_host, row_slices, col_slices = _local_pieces(reference)
+    ref_host, row_idx, col_idx = _assembled_local_shards(reference)
     ref_shape = reference.shape
-    row_idx = np.concatenate([np.arange(s.start or 0, ref_shape[0] if s.stop is None else s.stop)
-                              for s in row_slices])
-    col_idx = (None if col_slices is None else np.concatenate(
-        [np.arange(s.start or 0, ref_shape[1] if s.stop is None else s.stop) for s in col_slices]))
     aligned: dict[str, np.ndarray] = {}
     for k, v in companions.items():
         if _is_partial_array(v):
             assert isinstance(v, _ShardedArray)
-            aligned[k] = _local_pieces(v)[0]
+            host_leaf, v_rows, v_cols = _assembled_local_shards(v)
+            if v.ndim >= 1 and v.shape[0] == ref_shape[0]:
+                host_leaf = _align_axis(host_leaf, 0, v_rows, row_idx)
+            if col_idx is not None and v.ndim >= 2 and v.shape[1] == ref_shape[1] and v_cols is not None:
+                host_leaf = _align_axis(host_leaf, 1, v_cols, col_idx)
+            aligned[k] = host_leaf
         else:
             host_leaf = np.asarray(jax.device_get(v)) if isinstance(v, jax.Array) else np.asarray(v)
             if host_leaf.ndim >= 1 and host_leaf.shape[0] == ref_shape[0]:

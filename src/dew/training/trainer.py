@@ -2092,8 +2092,9 @@ class Trainer(Generic[Loss, Effects]):
                                          (self._shape.split or 1) * self.accumulation)
         branch_due = next((b for b in plan.branches if b.due(current, {**counts, "examples": crossed})), None)
         branch = None if branch_due is None else branch_due.pending(current, self.accumulation)
+        observe_due = plan.observe is not None and (plan.observe.due(current) or ending)
         if (bool(self.phase_passes.device)
-                and (branch is not None or evaluation_due or scored or saving or plan.observe)):
+                and (branch is not None or evaluation_due or scored or saving or observe_due)):
             read_taken(self, run)
             interval.check_finite(current, self._display)
         if branch is not None and checkpoints is not None:

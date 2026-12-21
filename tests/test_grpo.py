@@ -600,17 +600,55 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
     fake_tok = SimpleNamespace(
         shape=tok_arr.shape, ndim=tok_arr.ndim, size=tok_arr.size, dtype=tok_arr.dtype,
         is_fully_addressable=False,
-        addressable_shards=[SimpleNamespace(index=(slice(0, 2), slice(0, 3)), data=tok_arr[:2])],
+        addressable_shards=[SimpleNamespace(index=(slice(0, 2), slice(1, 3)), data=tok_arr[:2, 1:3])],
+    )
+    fake_partial_media = SimpleNamespace(
+        shape=img_idx.shape, ndim=img_idx.ndim, size=img_idx.size, dtype=img_idx.dtype,
+        is_fully_addressable=False,
+        addressable_shards=[SimpleNamespace(index=(slice(0, 2), slice(0, 3)), data=img_idx[:2])],
     )
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(inputs_mod, "_is_partial_array", lambda obj: obj is fake_tok)
-        local_tok, local_comp = aligned_local_rows(fake_tok, {img_key: img_idx})
-    assert local_tok.shape == (2, 3) and np.asarray(local_comp[img_key]).shape == (2, 3)
+        mp.setattr(inputs_mod, "_is_partial_array", lambda obj: obj in (fake_tok, fake_partial_media))
+        local_tok, local_comp = aligned_local_rows(
+            fake_tok, {img_key: img_idx, "partial": fake_partial_media})
+    assert local_tok.shape == (2, 2)
+    np.testing.assert_array_equal(local_comp[img_key], img_idx[:2, 1:3])
+    np.testing.assert_array_equal(local_comp["partial"], img_idx[:2, 1:3])
     field_mm = Field("text", (3,), table=TokenTable(rows=20, replaced=frozenset(), media=True))
     mi = ModelInputs(tok_arr, {img_key: jnp.asarray(img_idx)})
     field_mm.bounded(mi)
     with executable_only():
         field_mm.bounded(mi)
+
+    # Sparse `Observe(1000, ...)` with `DeviceStep` does not drain `read_taken` on non-due steps.
+    from dew.data.pipeline import Dataset, DeviceStep
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.lm import LMObjective
+    from dew.training import Observe, Trainer, trainer as trainer_mod
+
+    class _NoopDeviceStep(DeviceStep):
+        def apply(self, batch, state, key):
+            del state, key
+            return batch
+
+    lm_model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=2,
+                                 mlp_features=16, max_seq_len=8, dtype="float32")
+    lm_tr = Trainer(LMObjective(lm_model, 7), optax.sgd(0.01), key=jax.random.key(0))
+    drains = [0]
+    real_read_taken = trainer_mod.read_taken
+
+    def count_drains(*args, **kwargs):
+        drains[0] += 1
+        return real_read_taken(*args, **kwargs)
+
+    obs = Observe(1000, lambda st: int(st.step))
+    lm_ds = Dataset.from_iterable(
+        [{"text": np.ones((8,), np.int32)} for _ in range(12)]).batch(2).map(_NoopDeviceStep())
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(trainer_mod, "read_taken", count_drains)
+        lm_tr.fit(lm_ds, steps=3, log_every=100, observe=obs)
+    assert drains[0] == 1, drains
+    assert obs.values == [(3, 3)], obs.values
 
 
 def _score_selected_table(h, mat, sc, bi, t_arg, hi_arg, hl_arg, lp_arg, as_arg, *,

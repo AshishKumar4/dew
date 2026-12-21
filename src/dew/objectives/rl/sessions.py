@@ -1155,12 +1155,20 @@ def centered_heads(packed: Mapping[str, object], *, require_columns: bool = True
     at a nonnegative id (legitimate `-inf` absence is allowed), or indexes past `vocab_size` (the policy's
     declared scored logits width; rows 17775, 17793, 17838, 18750). Shared by `pack(..., centered=True)` and
     learner admission (`GRPOObjective.admit`)."""
+    from dew.batch import VALID_ROWS
+
     if not centered_heads_schema(packed, require_columns=require_columns):
         return
-    anchor = next((v for k in (HEAD_IDS_KEY, RESPONSE_MASK_KEY, *packed)
-                   if isinstance(v := packed.get(k), jax.Array) and not v.is_fully_addressable), None)
-    if anchor is not None:
-        _, packed = aligned_local_rows(anchor, packed)
+    needed = (HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY, RESPONSE_MASK_KEY, VALID_ROWS,
+              SESSION_INDEX_KEY, CALL_INDEX_KEY)
+    anchor_key = next((k for k in needed
+                       if isinstance(v := packed.get(k), jax.Array) and not v.is_fully_addressable), None)
+    if anchor_key is not None:
+        anchor_val = packed[anchor_key]
+        assert isinstance(anchor_val, jax.Array)
+        other = {k: packed[k] for k in needed if k in packed and k != anchor_key}
+        anchor_host, aligned = aligned_local_rows(anchor_val, other)
+        packed = {anchor_key: anchor_host, **aligned}
     rows, columns = np.nonzero(_centered_head_invalid(np, packed, vocab_size))
     if rows.size:
         named = SESSION_INDEX_KEY in packed and CALL_INDEX_KEY in packed

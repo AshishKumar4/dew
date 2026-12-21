@@ -697,19 +697,26 @@ def _check_modern_and_remote_preservation(tmp_path, rows_path, monkeypatch, unra
     assert preserve_reads == 1, f"expected 1 outgoing run.json read in preservation, got {preserve_reads}"
     assert (once_dir / "run" / "legacy_ramp.json").exists()
 
-    # Row 19090: a modern durable header (`ramp_stated=True`) does not skip freezing a coexisting legacy
-    # local tier referenced by the outgoing `run.json`.
+    # Row 19090: public `RunConfig.train` resuming from a modern durable header (`admitted_modern=True`)
+    # still freezes a coexisting legacy local tier referenced by outgoing `run.json` before overwriting
+    # `run.json` with a moved `local_dir`.
     import json
 
-    mixed_dur, mixed_loc = tmp_path / "mixed_dur", tmp_path / "mixed_loc"
+    mixed_dur, mixed_loc, mixed_loc_moved = (
+        tmp_path / "mixed_dur", tmp_path / "mixed_loc", tmp_path / "mixed_loc_moved")
     _configured_ramped_train(mixed_dur, rows_path, "run", (8, 24, 8), 1, "relaxed",
                              local_dir=mixed_loc, checkpoint_every=1, local_every=1, eval_every=None)
     loc_meta_p = mixed_loc / "run" / "process0" / "1" / "_CHECKPOINT_METADATA"
     loc_meta = json.loads(loc_meta_p.read_text())
+    loc_save = loc_meta["custom_metadata"]["save"]
     loc_meta["custom_metadata"].pop("ramp_stated", None)
     loc_meta_p.write_text(json.dumps(loc_meta))
-    step_records.preserve_legacy_ramp(str(mixed_dur / "run"))
-    assert (mixed_dur / "run" / "legacy_ramp.json").exists()
+    _configured_ramped_train(mixed_dur, rows_path, "run", (8, 24, 8), 2, "relaxed",
+                             local_dir=mixed_loc_moved, checkpoint_every=1, local_every=1, eval_every=None)
+    legacy_ramp_p = mixed_dur / "run" / "legacy_ramp.json"
+    assert legacy_ramp_p.exists()
+    frozen_saves = {entry["save"] for entry in json.loads(legacy_ramp_p.read_text())["steps"]["1"]}
+    assert loc_save in frozen_saves, (loc_save, frozen_saves)
 
 
 def _check_save_override_and_moved_local(tmp_path, rows_path, monkeypatch) -> None:

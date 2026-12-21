@@ -553,20 +553,6 @@ CONTEXT_LABEL = "dew context "
 states alike, Dew's contexts registered in its modules' order."""
 
 
-_EXECUTABLE_ONLY: contextvars.ContextVar[int] = contextvars.ContextVar("executable_only", default=0)
-
-
-def in_executable_only() -> bool:
-    """Whether the current thread is inside an `executable_only` block forbidding new JAX traces."""
-    return _EXECUTABLE_ONLY.get() > 0
-
-
-def _set_executable_only(delta: int) -> int:
-    depth = _EXECUTABLE_ONLY.get() + delta
-    _EXECUTABLE_ONLY.set(depth)
-    return depth
-
-
 def _context(default_value=None, *, priced: bool = True):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
     registered (`_registered`)."""
@@ -1151,6 +1137,25 @@ def untraced[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
     (`dew.nn.kernels.options.trace_context`), as JAX's trace context leaves out `RECORDING`."""
     UNTRACED.add(variable)
     return variable
+
+
+_EXECUTABLE_ONLY: contextvars.ContextVar[int] = untraced(
+    contextvars.ContextVar("executable_only", default=0))
+
+
+def in_executable_only() -> bool:
+    """Whether the current context is inside an `executable_only` block forbidding new JAX traces."""
+    return _EXECUTABLE_ONLY.get() > 0
+
+
+@contextlib.contextmanager
+def enter_executable_only() -> Iterator[None]:
+    """Increment `executable_only` nesting depth with scoped ContextVar token restoration."""
+    token = _EXECUTABLE_ONLY.set(_EXECUTABLE_ONLY.get() + 1)
+    try:
+        yield
+    finally:
+        _EXECUTABLE_ONLY.reset(token)
 
 
 class Same:

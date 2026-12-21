@@ -396,16 +396,21 @@ def reclocked(opt_state: optax.OptState, made: optax.OptState) -> optax.OptState
     """`opt_state`, a state supplied to a run, with each schedule's state in the form the run's own
     optimizer makes (`made`, its init's shapes and its schedules' states, `schedule_states`): a schedule
     over a run's progress (`ProgressState`) that the run counts in updates keeps its updates and rates
-    alone (`RateState`), and one the run reads over its progress starts its marks at none, as the run's
-    clock starts afresh (`Trainer.fit`'s `state`). A schedule in its own form is kept as it is."""
+    alone (`RateState`), a legacy `optax.WrappedScheduleState(count)` carries its `count` into `updates`
+    while taking the run's own rates and horizons, and one the run reads over its progress starts its marks
+    at none, as the run's clock starts afresh (`Trainer.fit`'s `state`)."""
     def converted(own, held):
         if not _scheduled(own) or type(own) is type(held):
             return held
+        if isinstance(held, optax.WrappedScheduleState):
+            updates, rates = held.count, own.rates
+        else:
+            updates, rates = held.updates, held.rates
         if isinstance(own, RateState):
             # Its step horizons the destination's own: a stated run's none, which it states (`with_rates`).
-            return RateState(held.updates, held.rates, own.horizons)
+            return RateState(updates, rates, own.horizons)
         marks = {name: jnp.zeros([], jnp.float32) for name in own.marks}
-        return ProgressState(held.updates, held.rates, marks, jnp.zeros([], jnp.float32))
+        return ProgressState(updates, rates, marks, jnp.zeros([], jnp.float32))
 
     return jax.tree.map(converted, made, opt_state, is_leaf=_scheduled)
 
