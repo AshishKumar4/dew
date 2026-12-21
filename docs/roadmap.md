@@ -73,7 +73,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17555, 19175, 19176]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17555, 19175, 19176, 19303, 19304]
 - algebra.md and the engine agree. [17929]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Attention tests to the testing spec's rules and native qualification. [5250, 19172, 19173]
