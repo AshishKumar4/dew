@@ -80,7 +80,7 @@ from dew.scores import Summary
 from dew.state import TrainState, occupied
 from dew.telemetry.profile import Profiler, region
 from dew.training.budget import Pause, Plateau, every_step, recorded
-from dew.training.cadence import Cadence, Counted
+from dew.training.cadence import AtSteps, Cadence, Counted
 from dew.training.cooldown import Branch, Cooldowns
 from dew.training.diloco import regrouped
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
@@ -282,6 +282,8 @@ class FitPlan:
         """Whether the cadence `every` falls before the run's end."""
         if every == EVAL_AT_CHECKPOINT:
             return self._before_end(self.checkpoint_every)
+        if isinstance(every, AtSteps):
+            return every.before(self.steps)
         if isinstance(every, Counted):
             length = {"tokens": self.tokens, "examples": self.dataset.examples}[every.clock]
             return length is None or every.every < length
@@ -291,10 +293,12 @@ class FitPlan:
     def falls(every: Cadence | str | datetime.timedelta, step: int,
               counts: Mapping[str, tuple[int, int]] | None = None, *,
               checkpoint_due: bool = False) -> bool:
-        """Whether a cadence of steps (`int`), a counted clock (`Counted`), or `eval_every='checkpoint'`
-        falls on `step`; a duration or none never does here."""
+        """Whether a cadence of steps (`int`), explicit step list (`AtSteps`), a counted clock (`Counted`),
+        or `eval_every='checkpoint'` falls on `step`; a duration or none never does here."""
         if every == EVAL_AT_CHECKPOINT:
             return checkpoint_due
+        if isinstance(every, AtSteps):
+            return every.due(step)
         if isinstance(every, Counted):
             return every.due(counts or {})
         return isinstance(every, int) and bool(every) and step % every == 0
@@ -321,10 +325,12 @@ class FitPlan:
 
         log_every, eval_every, checkpoint_every = written
         logged = cadence(log_every, "log_every")
-        if not logged:
+        if not logged or isinstance(logged, AtSteps):
             raise ValueError(f"log_every must be a positive cadence, got {log_every!r}")
         saved = checkpoint_every if isinstance(checkpoint_every, datetime.timedelta) else cadence(
             checkpoint_every, "checkpoint_every")
+        if isinstance(saved, AtSteps):
+            raise ValueError(f"checkpoint_every does not accept step lists, got {checkpoint_every!r}")
         evaluated = eval_cadence(eval_every, "eval_every", saved)
         suites = {
             name: dataclasses.replace(suite, every=eval_cadence(suite.every, f"{name}'s every", saved))
@@ -396,12 +402,16 @@ class FitPlan:
 
     def scores_at_save(self, *, paused: bool) -> bool:
         """Whether a checkpoint written between evaluations is scored (`saved_suites`; rows 15980, 15993,
-        18907): a deliberate pause scores wherever the run validates; a periodic cadence save scores only
-        when a `best` or `stop` ranks the run and no separate `eval_every` cadence already owns evaluation
-        (pass `eval_every='checkpoint'` to evaluate on every checkpoint save)."""
+        18907, 19145): a deliberate pause scores wherever the run validates; a periodic cadence save scores
+        whenever a `best` or `stop` policy depends on at least one validation suite without its own cadence
+        (unrelated cadenced suites never silence an uncadenced policy suite)."""
         if paused:
             return bool(self.best or self.stop or self.validation)
-        return not self.cadenced and bool(self.best or self.stop)
+        if not (self.best or self.stop):
+            return False
+        needed = self.saved_suites(paused=False)
+        target_suites = tuple(self.suites) if needed is None else needed
+        return any(self.suites[name].every is None for name in target_suites)
 
     def saved_suites(self, *, paused: bool) -> tuple[str, ...] | None:
         """The suites a checkpoint written between evaluations scores where it is scored (`scores_at_save`):

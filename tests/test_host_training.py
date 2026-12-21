@@ -1166,6 +1166,56 @@ def test_a_frozen_embeddings_host_steps_run_on_its_startups_programs_alone():
     state = three_steps(trainer, 16)
     assert "embed_tokens" in state.variables[FROZEN] and int(state.updates) == 3
 
+    # Rows 19177, 19178: (a) `Layout(host=('variables',))` + `split=2` + `DeviceStep` without `admit_device`
+    # keeps transforms inline (no `host_prepare` compile or batch round-trip); (b) when `admit_device` is
+    # active, `streaming.streamed` and `HostRun` share one admitted `HostExecution`/`host_prepare` executable
+    # and keep prepared microbatches on the accelerator without re-uploading in `inputs`.
+    from dew.data import Memory
+    from dew.data.pipeline import DeviceStep, Pipeline
+    from dew.distributed.batches import placed_abstract
+    from dew.training import streaming
+    from dew.training.compiler import HostRun
+
+    class _NoopAug(DeviceStep):
+        def __call__(self, batch):
+            return {**batch, "text": batch["text"]}
+
+    class _AdmittedLM(LMObjective):
+        def admit_device(self, batch):
+            return jnp.all(batch["text"] >= 0)
+
+    n_rows = max(2, 2 * jax.device_count())
+    tok_rows = np.stack([np.arange(r, r + 9) % 16 for r in range(n_rows)]).astype(np.int32)
+    aug_step = _NoopAug()
+    # (a) Inline LM + DeviceStep + split=2: `_pre_transformed=False` and zero `host_prepare` compile.
+    inline_tr = Trainer(LMObjective(model, 8, head_chunks=1, ema_decay=None), optax.adam(0.01),
+                        key=jax.random.key(4), split=2, advanced=TrainerAdvanced(layout=HOST))
+    inline_state = inline_tr.fit(Pipeline(Memory({"text": tok_rows})).repeat().batch(n_rows).map(aug_step),
+                                 steps=1, log_every=10)
+    assert int(inline_state.updates) == 1
+    assert inline_tr._compiler.host_startup is not None
+    assert not any("host_prepare" in n for n in inline_tr._compiler.host_startup.names)
+    # (b) Admitted LM + DeviceStep + split=2: `streaming.streamed` and `HostRun` share one `HostExecution`
+    # and keep prepared microbatches on accelerator without re-uploading in `HostExecution.inputs`.
+    adm_tr = Trainer(_AdmittedLM(model, 8, head_chunks=1, ema_decay=None), optax.adam(0.01),
+                     key=jax.random.key(5), split=2, advanced=TrainerAdvanced(layout=HOST))
+    adm_tr._laid_out(HOST)
+    adm_start = adm_tr._started("never")
+    adm_abs = placed_abstract(adm_tr.device_mesh, {"text": tok_rows})
+    fits, _, _ = streaming.streamed(adm_tr, adm_start, adm_abs, jnp.float32, (aug_step,), 0.0)
+    assert fits and adm_tr._compiler._host_plan is not None
+    admitted_exec = adm_tr._compiler._host_plan.execution
+    assert admitted_exec._pre_transformed
+    adm_tr.phase_passes.read(((aug_step,),))
+    adm_state, _, _ = adm_tr.place()
+    adm_batch = placed_batch(adm_tr, {"text": jnp.asarray(tok_rows)})
+    host_run = adm_tr.compile(adm_state, adm_batch)
+    assert isinstance(host_run, HostRun) and host_run.execution is admitted_exec
+    assert adm_tr._compiler.host_startup is not None
+    assert not any("host_prepare" in n for n in adm_tr._compiler.host_startup.names)
+    adm_next, *_ = host_run(adm_state, adm_batch)
+    assert int(adm_next.updates) == 1
+
 
 def test_an_evaluation_of_a_host_kept_average_holds_one_copy_of_its_weights_on_the_devices():
     """A run keeping its average in the host's memory (`Layout(host=("ema",))`) scores it at each

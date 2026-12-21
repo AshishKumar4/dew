@@ -645,25 +645,38 @@ def _gather_columns(columns, group: tuple[str, ...]):
     return jax.tree.map(lambda terms: jax.lax.all_gather(terms, group, axis=0, tiled=True), columns)
 
 
-class _NarrowGather(NamedTuple):
-    """Gather a stored head shard in `narrow` dtype (avoiding full-table FP32 widening via
-    `wrapped_convert`) while accumulating `d_table` in the stored master dtype (FP32) and reduce-scattering
-    back to the shard (row 18904)."""
+class _TableGather(NamedTuple):
+    """Single ordered table-movement plan for sharded LM heads (`chunked._distributed`, rows 18904, 19149):
+    gathers along `steps` (`(axis, axes)` pairs, columns then vocabulary) in `narrow` dtype when given, and
+    derives its reverse `scatter` directly as the reversed `psum_scatter` sequence."""
 
-    group: tuple[str, ...]
-    widths: tuple[str, ...]
-    narrow: jnp.dtype
-    group_size: int
-    widths_size: int
+    steps: tuple[tuple[int, tuple[str, ...]], ...]
+    narrow: jnp.dtype | None
+    factors: tuple[int, int]
+
+    @classmethod
+    def of(cls, group: tuple[str, ...], widths: tuple[str, ...], mesh, *,
+           narrow: jnp.dtype | None = None) -> "_TableGather":
+        steps = tuple((axis, axes) for axis, axes in ((1, widths), (0, group)) if axes)
+        factors = (math.prod(mesh.shape[a] for a in group), math.prod(mesh.shape[a] for a in widths))
+        return cls(steps, narrow, factors)
 
     def full_shape(self, shard: jax.Array) -> tuple[int, int]:
-        return shard.shape[0] * self.group_size, shard.shape[1] * self.widths_size
+        return shard.shape[0] * self.factors[0], shard.shape[1] * self.factors[1]
 
     def gather(self, shard: jax.Array) -> jax.Array:
-        return _gather_axes(shard.astype(self.narrow), (self.group, self.widths))
+        table = shard if self.narrow is None else shard.astype(self.narrow)
+        for axis, axes in self.steps:
+            table = jax.lax.all_gather(table, axes, axis=axis, tiled=True)
+        return table
 
     def scatter(self, grad: jax.Array) -> jax.Array:
-        return _scatter_axes(grad, (self.group, self.widths))
+        for axis, axes in reversed(self.steps):
+            grad = jax.lax.psum_scatter(grad, axes, scatter_dimension=axis, tiled=True)
+        return grad
+
+
+_NarrowGather = _TableGather
 
 
 def _bounded_head(hidden, table, targets, excluded, chunks: int, tile: tuple[int, int], softcap,
@@ -1721,10 +1734,11 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
         return group, widths
 
     def whole(table, columns, kept: tuple[tuple[str, ...], tuple[str, ...]], narrow=None):
-        """A table and its per-column terms gathered over the token axes that split them, the table's bits
-        in `narrow` where given (`narrowly`)."""
-        return narrowly(functools.partial(_gather_axes, axes=kept), table, narrow), _gather_columns(
-            columns, kept[0])
+        """A table and its per-column terms gathered over the token axes that split them via the shared
+        ordered `_TableGather` movement plan, the table's bits in `narrow` where given (`narrowly`)."""
+        group, widths = kept
+        plan = _TableGather.of(group, widths, mesh)
+        return narrowly(plan.gather, table, narrow), _gather_columns(columns, group)
 
     group, widths = split_by(table)
     other = None if reference is None else split_by(reference[0])
@@ -1744,7 +1758,7 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
     if moved:
         operands = (hidden, table, *operands[2:])
     narrow_gather = (
-        _NarrowGather(group, widths, jnp.dtype(narrow), size, math.prod(mesh.shape[a] for a in widths))
+        _TableGather.of(group, widths, mesh, narrow=jnp.dtype(narrow))
         if (not split and reference is None and narrow is not None
             and narrower(jnp.dtype(narrow), table.dtype) and (group or widths))
         else None)

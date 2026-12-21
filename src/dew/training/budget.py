@@ -16,7 +16,7 @@ from dew._records import JSON, is_share, recorded_duration, share
 from dew.data.dataset import Loader
 from dew.objectives.base import Metric, TrainingScalar
 from dew.scores import Summary
-from dew.training.cadence import Cadence, Counted
+from dew.training.cadence import AtSteps, Cadence, Counted, parse_step_list
 
 
 @dataclasses.dataclass(frozen=True)
@@ -128,6 +128,8 @@ def every_step(value: Cadence | str, steps: int | None, tokens: int | None, accu
     `name`."""
     if not isinstance(value, str):
         return value
+    if (explicit := parse_step_list(value)) is not None:
+        return explicit
     if not is_share(value):
         raise ValueError(f"{name}={value!r} is no cadence: give steps or a share of the run, such as 5%")
     fraction = share(value)
@@ -142,7 +144,9 @@ def every_step(value: Cadence | str, steps: int | None, tokens: int | None, accu
 
 
 def recorded(cadence: Cadence | str | datetime.timedelta) -> JSON:
-    """`cadence` as a run's plan records it: its steps, its committed tokens or its duration."""
+    """`cadence` as a run's plan records it: its steps, explicit step list, committed tokens or duration."""
+    if isinstance(cadence, AtSteps):
+        return {"steps": list(cadence.steps)}
     if isinstance(cadence, Counted):
         return {cadence.clock: cadence.every}
     if isinstance(cadence, datetime.timedelta):

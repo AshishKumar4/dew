@@ -817,13 +817,10 @@ class _RankedSteps(preservation.PreservationPolicy):
                  if key.startswith('checkpoint/rank/')}
         for rank in ranks:
             name = rank.removeprefix('checkpoint/rank/')
-            # `Keep(ranked=False)` disables implicit fallback ranking while keeping explicit `Best` winners.
             scored = sorted(
                 (checkpoint for checkpoint in checkpoints
                  if rank in (checkpoint.metrics or {})
-                 and (keep.ranked or not (
-                     (custom(checkpoint.step).get('rankings') or {}).get(name) or {}
-                 ).get('implicit', False))),
+                 and owner._rank_active((custom(checkpoint.step).get('rankings') or {}).get(name))),
                 key=lambda checkpoint: -checkpoint.step,
             )
             if not scored:
@@ -984,14 +981,16 @@ class Checkpoints:
         # The digests the save still in flight records, which no kept step lists yet.
         self._frozen_pending: set[str] = set()
 
+    def _rank_active(self, rule: Mapping[str, object] | None) -> bool:
+        """Single ranking eligibility rule for retention, candidates, and `best` (row 19146)."""
+        return self.keep.ranked or (bool(rule) and rule.get("implicit") is False)
+
     def _candidates(self, rankings: Sequence[Ranking]) -> tuple[Ranking, ...]:
-        eligible = [rank for rank in rankings if rank.score is not None]
+        eligible = [rank for rank in rankings if rank.score is not None
+                    and (self.keep.ranked or not rank.implicit)]
         if not eligible:
             return ()
         store = self._open()
-        # A save can commit while kept() reads the directory. Its published ranking takes precedence. A save
-        # in flight's failure is read where the run waits for it (`_room.settled`), not here: Orbax raises it
-        # once, and its own wait, read without it, would finalize the failed save as landed.
         if self._pending is not None and not store.is_saving_in_progress():
             self._pending = None
         retained = {checkpoint.step: checkpoint.metrics for checkpoint in self.kept()}
@@ -999,11 +998,10 @@ class Checkpoints:
             retained.setdefault(self._pending, Metrics(entry.metrics))
         candidates = []
         for rank in eligible:
-            score = rank.score
-            assert score is not None
+            assert rank.score is not None
             key = f'checkpoint/rank/{rank.metric}'
             held = sorted(scores[key] for scores in retained.values() if key in scores)
-            if len(held) < rank.top or score < held[rank.top - 1]:
+            if len(held) < rank.top or rank.score < held[rank.top - 1]:
                 candidates.append(rank)
         return tuple(candidates)
 
@@ -1173,12 +1171,16 @@ class Checkpoints:
 
     def _best_step(self, name: str | None) -> int | None:
         retained = self.kept()
-        name = name or next((kept.ranked_by for kept in reversed(retained) if kept.ranked_by), None)
+        if name is None:
+            name = next((rname for kept in reversed(retained)
+                         for rname in ([kept.ranked_by] if kept.ranked_by else list(kept.rankings))
+                         if self._rank_active(kept.rankings.get(rname))), None)
         if name is None:
             return None
         key = f'checkpoint/rank/{name}'
         candidates = [(checkpoint.metrics[key], checkpoint.step)
-                      for checkpoint in retained if key in checkpoint.metrics]
+                      for checkpoint in retained
+                      if key in checkpoint.metrics and self._rank_active(checkpoint.rankings.get(name))]
         return min(candidates)[1] if candidates else None
 
     def pinned(self, step: int | str | None = None) -> int:

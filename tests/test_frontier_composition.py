@@ -560,8 +560,6 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
     gated hyper-connections, and 4-pass adapted `ResidualReads` compiled on `sm103` (`MeshSpec(fsdp=8)`)
     emits zero singleton-group `scatter-add` (`axes.at_rows`) kernels over wide `[T, 2048]` rows, zero slow
     scalar `mixed_anchored_adapted*` row/column walks, and zero register spills."""
-    import math
-
     from jax.sharding import NamedSharding, PartitionSpec as P
     from kernel_compile import compiling_for, kernel_calls, lowered_for
 
@@ -651,10 +649,35 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         jax.default_matmul_precision("tensorfloat32"),
     ):
         lowered = jax.jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids, seg, pos).lower()
-        calls = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)}
+        launched_calls = kernel_calls(lowered, unrun=True)
+        calls = {call.name.split("__")[0] for call in launched_calls}
         compiled = lowered.compile()
         bins = assembled.binaries(compiled)
-    assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
+    _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, batch=batch, seq_len=seq_len)
+
+
+def _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, *,
+                                          batch: int, seq_len: int) -> None:
+    """Verify row 18758/18759/19006 contracts on compiled hybrid `sm103` HLO and binaries."""
+    import math
+
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    # Row 19006: positive forward+reverse evidence at the adapted anchored-read site (typed BF16 operands,
+    # FSDP per-shard placement rather than replicated batch, and bounded zero-spill compiled kernels).
+    adapted_fwd = [c for c in launched_calls if c.name.split("__")[0] == "mixed_anchored_shift"]
+    adapted_bwd = [c for c in launched_calls if c.name.split("__")[0] == "mixed_anchored_shift_reverse"]
+    assert adapted_fwd and adapted_bwd, sorted(calls)
+    local_stream_rows = (batch // 8) * seq_len * 4
+    for adapted_call in (*adapted_fwd, *adapted_bwd):
+        assert adapted_call.kind == "mosaic_gpu", adapted_call
+        in_shapes, out_shapes = adapted_call.signature
+        typed_io = (*in_shapes, *out_shapes)
+        assert any(dtype == "bf16" and shape[-1] == 2048 and shape[0] <= local_stream_rows
+                   for shape, dtype in typed_io if len(shape) >= 2), (adapted_call.name, typed_io)
+        assert all(shape[0] <= local_stream_rows
+                   for shape, _ in typed_io if len(shape) >= 2 and shape[-1] == 2048), (
+            adapted_call.name, typed_io)
     insts = list(hlo_instructions(compiled).values())
     singleton_scatters = [inst for inst in insts
                           if ("scatter" in inst.op or "scatter" in inst.fused)

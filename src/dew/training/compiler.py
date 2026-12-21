@@ -130,7 +130,7 @@ if TYPE_CHECKING:
 
     from dew.nn.kernels.options import Compiling
     from dew.training.ahead import AheadOfTime
-    from dew.training.execution import HostExecution
+    from dew.training.execution import HostExecution, HostPlan
     from dew.training.interval import Interval
     from dew.training.transaction import Committed
 
@@ -522,18 +522,21 @@ class HostRun:
         has_batch_stats = (split > 1 and current.window is not None
                            and current.window.batch_statistics is not None)
         pooled = model_inputs(self.stepping.device, batch) if has_batch_stats else None
+        keeps_batches = current.window is not None and current.window.batches is not None
         prepared_micros = step_admitted = None
-        if self.execution is not None and self.stepping.device and split > 1:
-            prepared_micros, step_admitted = self.execution.prepare_split(batch)
+        if self.execution is not None and self.execution._pre_transformed:
+            prepared_micros, step_admitted = self.execution.prepare_split(
+                batch, keep_on_device=not keeps_batches)
         outputs = []
         # Each microbatch an attempt of its own, its device work the accelerator's forward
         # (`HostExecution`), the step counted at its last.
         for part in range(split):
             at = np.int32(part)
             micro, tokens, closes, consumed = _microbatch_of(self.opened, batch, part, split)
-            step_micro = micro if prepared_micros is None else prepared_micros[part]
+            host_micro = micro if (prepared_micros is None or not keeps_batches) else prepared_micros[part]
+            dev_micro = None if (prepared_micros is None or keeps_batches) else prepared_micros[part]
             advanced, loss, aux, committed = body(
-                current, step_micro, at, tokens, closes, pooled, step_admitted)
+                current, host_micro, at, tokens, closes, pooled, step_admitted, device_batch=dev_micro)
             count, clock, *output = self.ended(current.step, current.consumed, current.microstep,
                                                advanced.microstep, loss, aux, committed, batch,
                                                np.int32(part == split - 1), consumed)
@@ -904,6 +907,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         # row 18880), and any pre-trace AOT plan admitted during `Trainer._opened` before state placement.
         self._last_pretrace: _PretraceInfo | None = None
         self._recording_pretrace = False
+        self._host_plan: HostPlan | None = None
 
     @contextlib.contextmanager
     def recording_pretrace(self) -> Iterator[None]:
@@ -2119,14 +2123,20 @@ class StepCompiler[L, E](Ladder[L, E]):
         cpu = settings.state_mesh
         sites = stack_sites(self.objective, state.variables)
         split = stepping.shape.split or 1
-        execution = HostExecution(self.objective, settings.layout, accelerator, cpu, sites,
-                                  device=stepping.device,
-                                  gathered=layer_gathers(self.objective, state.variables, accelerator.size),
-                                  split=split)
+        cpu_batch = moved(batch, batch_shardings(cpu, batch))
+        plan_key = (self.objective, settings.layout, accelerator, cpu, sites, stepping.device, split)
+        if self._host_plan is not None and self._host_plan.key == plan_key:
+            execution = self._host_plan.execution
+        else:
+            execution = HostExecution(
+                self.objective, settings.layout, accelerator, cpu, sites,
+                device=stepping.device,
+                gathered=layer_gathers(self.objective, state.variables, accelerator.size),
+                split=split)
+            execution.admits_split_batch(cpu_batch)
         # The batch read in the split the run states (no plan chooses one: the step is the host's), its window
         # that many microbatches an update times the run's accumulation, as a device step's (`step_program`).
         window = split * settings.accumulation
-        cpu_batch = moved(batch, batch_shardings(cpu, batch))
         with stepping.traced_on(cpu) as schedule:
             micro = microbatch_shapes(cpu_batch, split)
             _, shapes, records, _ = stepping.loss_shape(state, micro, window, split)

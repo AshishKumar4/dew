@@ -151,7 +151,7 @@ from dew.training._fit import (
 )
 from dew.training._written import read_taken, reported_outcome, saved_checkpoint
 from dew.training.budget import Horizon, Pause, Plateau
-from dew.training.cadence import Counted
+from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
 from dew.training.cooldown import Cooldowns, check_branches
 from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
@@ -1354,7 +1354,7 @@ class Trainer(Generic[Loss, Effects]):
         examples: int | None = None,
         max_tokens: int | None = None,
         log_every: int | str | Counted = 100,
-        eval_every: int | str | Counted | None = None,
+        eval_every: int | str | Counted | AtSteps | None = None,
         checkpoint_every: int | str | Counted | datetime.timedelta | None = None,
         checkpoint_final: bool = True,
         metrics: Sequence[Metric] = (),
@@ -2269,8 +2269,6 @@ class Trainer(Generic[Loss, Effects]):
                 and all(rank.weights_only for rank in winners) and not run.ends_here(interval))
         if persistent:
             run.last_checkpoint, run.saved = time.perf_counter(), (current, frozenset(scores))
-        elif run.checkpoint_due and isinstance(plan.checkpoint_every, datetime.timedelta):
-            run.last_checkpoint = time.perf_counter()
 
     def _wind_down(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                    shardings: Placement[TrainState], position, profiler: Profiler | None) -> TrainState:

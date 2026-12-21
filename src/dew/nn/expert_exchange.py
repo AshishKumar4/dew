@@ -376,6 +376,13 @@ def round_exchange(projected: Callable, send: jax.Array, leaves: list, wide: lis
     return returned, observed
 
 
+def _is_differentiated(tree) -> bool:
+    """Whether any leaf in `tree` is actively differentiated (`JVPTracer` or `LinearizeTracer`)."""
+    from jax._src.interpreters import ad
+
+    return any(isinstance(leaf, (ad.JVPTracer, ad.LinearizeTracer)) for leaf in jax.tree.leaves(tree))
+
+
 def _stage_projected(projected: Callable, arrived_aval, leaves, wide, runs_aval):
     """Stage `projected` via JAX's `make_jaxpr` so every closed-over array or tracer read by this arm
     (closures, defaults, callable objects, or `ContextVar` bindings) is lifted into explicit `consts`
@@ -387,29 +394,53 @@ def _stage_projected(projected: Callable, arrived_aval, leaves, wide, runs_aval)
                    jax.tree.map(_aval, wide), jax.tree.map(_aval, runs_aval))
 
 
+def _stage_active_arm(projected: Callable, plain_aval, wired_aval, leaves, wide, runs_aval, *,
+                      wire_mxfp8: bool, differentiated: bool):
+    """Stage captures for the active binder arm only (row 19144): when `wire_mxfp8` runs forward-only,
+    stage only the typed `MxFp8` arm so typed-only `AcceptsMxFp8` inference callbacks never trace plain
+    rows; stage the plain arm eagerly beside it only if the wired arm captured live enclosing tracers
+    (preserving warmed `jax.grad(jax.jit(...))` over consistent dual-arm projections, row 18922)."""
+    from jax._src import core as jax_core
+
+    if not wire_mxfp8 or differentiated:
+        return _stage_projected(projected, plain_aval, leaves, wide, runs_aval), None
+    staged_wired = _stage_projected(projected, wired_aval, leaves, wide, runs_aval)
+    if any(isinstance(leaf, jax_core.Tracer) for leaf in staged_wired[1]):
+        return _stage_projected(projected, plain_aval, leaves, wide, runs_aval), staged_wired
+    return None, staged_wired
+
+
 def wired_round(projected: Callable, send: jax.Array,
                 leaves: list, wide: list, sent: Runs, received: Runs, held_runs, *,
                 landing_rows: int, slots: int, updates: int | None,
                 wire: str, wire_dtype: Dtype | None = None, wire_mxfp8: bool = False
                 ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
-    """Single-round wired exchange and projection (`moe._rounds`, rows 17821, 17855, 18808, 18922): stages
-    `projected`'s actual JAX captures once at the derivative boundary via `make_jaxpr` so warmed
-    `jax.grad(jax.jit(...))` differentiates every closed-over or context-bound gain cleanly."""
+    """Single-round wired exchange and projection (`moe._rounds`, rows 17821, 17855, 18808, 18922, 19144):
+    stages captures for the active binder arm via `make_jaxpr` without tracing plain rows during typed-only
+    MXFP8 inference."""
     send_aval = jax.typeof(send)
     plain_aval = send_aval.update(shape=(landing_rows, send.shape[-1]))
-    staged_plain = _stage_projected(projected, plain_aval, leaves, wide, held_runs)
-    plain_consts = staged_plain[1]
+    wired_aval = _mx_landed_aval(landing_rows, send.shape[-1], send_aval) if wire_mxfp8 else None
+    staged_plain, staged_wired = _stage_active_arm(
+        projected, plain_aval, wired_aval, leaves, wide, held_runs,
+        wire_mxfp8=wire_mxfp8, differentiated=_is_differentiated((send, leaves, wide)))
+    plain_consts = [] if staged_plain is None else staged_plain[1]
 
     def value(send, leaves, wide, sent, received, held_runs, cur_plain):
         wired_send = wired_rows(wire, send if wire_dtype is None else send.astype(wire_dtype))
-        cur_proj = projected if wire_mxfp8 else functools.partial(staged_plain[0], cur_plain)
+        if wire_mxfp8:
+            cur_proj = (projected if staged_wired is None
+                        else functools.partial(staged_wired[0], staged_wired[1]))
+        else:
+            assert staged_plain is not None
+            cur_proj = functools.partial(staged_plain[0], cur_plain)
         return round_exchange(
             cur_proj, send, leaves, wide, sent, received, held_runs,
             landing_rows=landing_rows, updates=updates, slots=slots,
             wired_send=wired_send, wire_mxfp8=wire_mxfp8)
 
     def meaning(send, leaves, wide, sent, received, held_runs, cur_plain):
-        cur_proj = functools.partial(staged_plain[0], cur_plain)
+        cur_proj = projected if staged_plain is None else functools.partial(staged_plain[0], cur_plain)
         return round_exchange(
             cur_proj, send, leaves, wide, sent, received, held_runs,
             landing_rows=landing_rows, updates=updates, slots=slots)
@@ -426,10 +457,9 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
                     wire_mxfp8: bool = False
                     ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """An exchange's rounds (`moe._rounds`) folded into one total and largest magnitudes, as one bound loop
-    over every round the routing takes (`0 .. rounds - 1`, of `most_rounds` it may take): stages
-    `projected`'s actual JAX captures once at the derivative boundary via `make_jaxpr` so warmed
-    `jax.grad(jax.jit(...))` differentiates every closed-over or context-bound gain without inspecting
-    Python object graphs (rows 17855, 17915, 18801, 18808, 18922)."""
+    over every round the routing takes (`0 .. rounds - 1`, of `most_rounds` it may take): stages captures
+    for the active binder arm via `make_jaxpr` without tracing plain rows during typed-only MXFP8 inference
+    (rows 17855, 17915, 18801, 18808, 18922, 19144)."""
     rebuilt, rebuilt_held, send_avals, _ = _staged(routed)
     runs, runs_held, runs_avals, runs_tree = _staged(runs_of, jax.ShapeDtypeStruct((), jnp.int32))
     runs_out = jax.tree.unflatten(runs_tree, runs_avals)
@@ -437,7 +467,14 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
     assert isinstance(send_aval, ShapedArray)
     arrived_aval = send_aval.update(shape=(landing_rows, send_aval.shape[-1]))
     use_mxfp8 = wire == 'mxfp8' and wire_mxfp8
+    wired_aval = _mx_landed_aval(landing_rows, send_aval.shape[-1], send_aval) if use_mxfp8 else None
+    pre_staged_plain, pre_staged_wired = _stage_active_arm(
+        projected, arrived_aval, wired_aval, leaves, wide, runs_out[2],
+        wire_mxfp8=use_mxfp8, differentiated=_is_differentiated((rebuilt_held, leaves, wide)))
     plain_box: list = []
+    if pre_staged_plain is not None:
+        p_call, p_consts, p_out_avals, p_out_tree = pre_staged_plain
+        plain_box.append((p_call, p_consts, *jax.tree.unflatten(p_out_tree, p_out_avals)))
 
     def get_plain():
         if not plain_box:
@@ -446,8 +483,8 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
             plain_box.append((call, consts, *jax.tree.unflatten(out_tree, out_avals)))
         return plain_box[0]
 
-    pre_plain = get_plain()
-    plain_consts = pre_plain[1]
+    pre_plain = plain_box[0] if plain_box else None
+    plain_consts = [] if pre_plain is None else pre_plain[1]
 
     def initial_carry(send: jax.Array, rows_aval, observed_avals):
         total = varying_like(jnp.zeros((slots, rows_aval.shape[-1]), rows_aval.dtype), send)
@@ -467,14 +504,14 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
 
     def looped(rounds, leaves, wide, runs_held, cur_plain, rebuilt_held, *, use_wire: bool):
         if use_wire and use_mxfp8:
-            wired_aval = _mx_landed_aval(landing_rows, send_aval.shape[-1], send_aval)
-            w_call, w_consts, w_out_avals, w_out_tree = _stage_projected(
-                projected, wired_aval, leaves, wide, runs_out[2])
+            staged_w = (pre_staged_wired if pre_staged_wired is not None
+                        else _stage_projected(projected, wired_aval, leaves, wide, runs_out[2]))
+            w_call, w_consts, w_out_avals, w_out_tree = staged_w
             cur_proj = functools.partial(w_call, w_consts)
             rows_aval, obs_avals = jax.tree.unflatten(w_out_tree, w_out_avals)
         else:
-            p_call, _, rows_aval, obs_avals = get_plain()
-            cur_proj = functools.partial(p_call, cur_plain)
+            p_call, p_consts, rows_aval, obs_avals = get_plain()
+            cur_proj = functools.partial(p_call, p_consts if pre_plain is None else cur_plain)
         send = rebuilt(rebuilt_held)
         wired_send = None if not use_wire or wire is None else wired_rows(
             wire, send if wire_dtype is None else send.astype(wire_dtype))
