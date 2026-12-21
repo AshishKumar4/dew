@@ -502,7 +502,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     from test_residual_reads import moved_reads
 
     from dew.nn.backbones.decoder_block import Mixture, RematPolicy
-    from dew.nn.kernels import generation, options
+    from dew.nn.kernels import generation
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.nn.residuals import Residual
 
