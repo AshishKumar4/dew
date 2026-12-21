@@ -1,5 +1,6 @@
 """MXFP8 projection arithmetic, device selection and epilogue identity."""
 
+import contextlib
 import functools
 import itertools
 
@@ -862,11 +863,17 @@ def test_expert_gate_and_up_share_a_checkpoint_only_when_their_destinations_agre
 
     with generation.run_precision(preset), projection_role("experts"):
         reference = jax.jit(with_gradients(chain))(rows, gate, up, down, dy)
-        # No rung keeps either: one destination, the packed product saved whole, never split and repacked.
-        saved = saved_residuals(chain, rows, gate, up, down)
-        products = [a.shape for a, source in saved if isinstance(a, ShapedArray)
-                    and any(label in source for label in pair)]
-        assert len(products) == 1 and products[0][-1] == 2 * gate.shape[-1], saved
+        # A block of no rung keeps neither: one destination, the packed product saved whole, never split and
+        # joined again; a caller's own policy, outside any block's, keeps the one it names.
+        for policy, scope, widths in ((None, recomputing((), retained=()), [2 * gate.shape[-1]]),
+                                      (jax.checkpoint_policies.save_only_these_names(Residual.UP_PROJ),
+                                       contextlib.nullcontext(), [up.shape[-1]])):
+            with scope:
+                step = chain if policy is None else jax.checkpoint(chain, policy=policy)
+                saved = saved_residuals(step, rows, gate, up, down)
+            products = [a.shape[-1] for a, source in saved if isinstance(a, ShapedArray)
+                        and any(label in source for label in pair)]
+            assert products == widths, saved
         for keep in (pair, pair[:1], pair[1:]):
             policy = RematPolicy(save=keep)
             with recomputing((), retained=keep):

@@ -151,9 +151,12 @@ def _retained_together(left: Residual, right: Residual) -> bool:
 
 
 def _one_destination(left: Residual, right: Residual) -> bool:
-    """Both names kept alike by the rung traced: both retained in the same memory, on device or on host, or
-    neither retained (no rung's policy keeps either, a step with no remat saving whatever its backward
-    reads)."""
+    """Both names kept alike by the rung a block traces under (`recomputing`'s scope, `RECOMPUTED` set): both
+    retained in the same memory, on device or on host, or neither retained (a block of no remat saving
+    whatever its backward reads, or recomputing both). Outside any such scope a caller's own policy keeps
+    what it names (`jax.checkpoint`'s `save_only_these_names`), its destinations unknown: none shared."""
+    if RECOMPUTED.value is None:
+        return False
     retained = RETAINED.value
     return (left in retained) == (right in retained) and (
         left not in retained or _retained_together(left, right))
