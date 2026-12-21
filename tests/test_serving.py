@@ -1296,14 +1296,28 @@ def _check_pooled_tuning_dispatch(
     mp.setattr(_coordination, "agreed_values", lambda _phase, fn, _said: (v := fn(), [v, v]))
     mp.setattr(_coordination, "from_every_process", lambda val: [val, val])
     planned_calls.clear()
+    raw_planned_entries: list[tuple[bool, object]] = []
+    orig_spy = attention_decode.planned
+
+    def track_planned(*args, **kwargs):
+        out = orig_spy(*args, **kwargs)
+        raw_planned_entries.append((tuning.reads_picks(), None if out[0] is None else tuple(out[0])))
+        return out
+
+    mp.setattr(attention_decode, "planned", track_planned)
+    lower_count = [0]
+
+    def tracked_lower():
+        lower_count[0] += 1
+        return decode_program.lower(*arguments)
+
     tunes_before = _cache.KERNEL_TUNES.get_global()
-    res = tuning_run.tuned(lambda: decode_program.lower(*arguments), collective=True)
+    res = tuning_run.tuned(tracked_lower, collective=True)
     tunes_after = _cache.KERNEL_TUNES.get_global()
     assert len(planned_calls) >= 2, (
-        len(planned_calls), tunes_before, tunes_after,
-        None if res.reached is None else [(type(o.op).__name__, o.placed.device_kind()) for o in res.reached.observed],
-        {k[1]: len(v) for k, v in tuning._SETTLED_PICKS.items()},
-        {k[1]: len(v) for k, v in tuning._PICKS.items()},
+        lower_count[0], len(planned_calls), raw_planned_entries, tunes_before, tunes_after,
+        [(type(k[0]).__name__, k[1], len(v)) for k, v in tuning._SETTLED_PICKS.items() if v],
+        [(type(k[0]).__name__, k[1], len(v)) for k, v in tuning._PICKS.items() if v],
     )
     assert planned_calls[0][1].config == walk.config
     assert planned_calls[-1][1].config == expected_tile
