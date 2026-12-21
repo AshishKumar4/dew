@@ -87,7 +87,13 @@ from dew._files import is_uri, write_atomically
 from dew._records import JSON, duration, json_value, record, share
 from dew.batch import PARAMETER_ROOTS, Variables, under_roots
 from dew.checkpoints import _host
-from dew.checkpoints._handlers import CODEC, ORDERED_DIRECTORIES, CompressionSpec, PlaneCodec, _handler
+from dew.checkpoints._handlers import (
+    CODEC,
+    ORDERED_DIRECTORIES,
+    CompressionSpec,
+    PlaneCodec as PlaneCodec,
+    _handler,
+)
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
 from dew.checkpoints._legacy import Migration, asked, asked_fields, migrated, migrated_fields, migration
@@ -911,13 +917,13 @@ class Checkpoints:
     SIGUSR1 to process 0 or on Enter. `faults="raise"` ends the run at the first such failure.
     """
 
-    codec: ClassVar[CompressionSpec | PlaneCodec] = CODEC
+    codec: CompressionSpec | PlaneCodec = CODEC
     """The codec its saves store each array in (`CODEC`); a step written under another reads as written."""
 
     def __init__(self, directory: str, *, keep: int | Keep = Keep.latest,
                  local_directory: str | None = None, local_every: int | str | None = None,
                  faults: Literal["continue", "raise"] = "continue", wait: float = 3600.0,
-                 room: Room | None = None):
+                 room: Room | None = None, codec: CompressionSpec | PlaneCodec | None = None):
         if (local_directory is None) != (local_every is None):
             raise ValueError(
                 "local checkpoints take both local_directory and local_every: where "
@@ -930,6 +936,7 @@ class Checkpoints:
             raise ValueError(f"local_every must be at least 1, got {local_every}")
         self.directory = str(location(directory))
         self.keep = Keep(latest=keep) if isinstance(keep, int) else keep
+        self.codec: CompressionSpec | PlaneCodec = type(self).codec if codec is None else codec
         # A save its directory has no room for (`dew.checkpoints._room`): "continue" recovers it, a step
         # mid-run skipped and a run's last waited for up to `wait` seconds; "raise" ends the run. `room`
         # reads the directory's room; `skipped` holds the steps whose saves were skipped, in order.
@@ -1273,11 +1280,15 @@ class Checkpoints:
             me = jax.process_index()
             multiprocessing = MultiprocessingOptions(primary_host=me, active_processes={me},
                                                      barrier_sync_key_prefix=f'local{me}')
+            from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import DEFAULT_CONCURRENT_GB
+
             pcodec = self.codec if isinstance(self.codec, PlaneCodec) else None
+            budget = DEFAULT_CONCURRENT_GB * 10**9
             registry = ocp.type_handlers.create_type_handler_registry(
                 (jax.Array, SubmeshArrays(primary_host=None, replica_id=None,
-                                          use_replica_parallel=False, plane_codec=pcodec)),
-                (np.ndarray, PlaneNumpyArrays()))
+                                          use_replica_parallel=False, plane_codec=pcodec,
+                                          concurrent_bytes=budget)),
+                (np.ndarray, PlaneNumpyArrays(concurrent_bytes=budget)))
             # orbax creates no directory for a manager over a subset of the pool.
             epath.Path(self.local_path).mkdir(parents=True, exist_ok=True)
             options = ocp.CheckpointManagerOptions(
@@ -2262,7 +2273,7 @@ class Checkpoints:
         placement = (snapshot.custom_metadata or {}).get("placement", {})
         if from_local:
             self._check_placement(step, state_tree, snapshot, recovery)
-        state_tree, targets, p_targets, p_base_targets = _plane_templates(
+        state_tree, targets, p_plan = _plane_templates(
             state_tree, deltas, p_path, p_deltas)
         _refuse_reshaped(state_tree, metadata, where)
         positioned = 'position' in stored and not mapping and share is not None
@@ -2304,8 +2315,7 @@ class Checkpoints:
             restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                             deltas[path], local=from_local,
                                                             encoding=encoding))
-        return _decode_profile_averages_device(
-            restored, p_path, p_targets, p_deltas, p_base_targets, encoding), held, legacy
+        return _decode_profile_averages_device(restored, p_plan, encoding), held, legacy
 
     def _host_restored(self, step: int, snapshot, metadata, *, local: bool, asked=None) -> dict:
         """Restore every leaf (or `asked`) as host arrays, decoding EMA and chained profile deltas."""

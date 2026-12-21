@@ -29,7 +29,7 @@ def _types(plane_codec: PlaneCodec | None = None,
     implementation itself (`key_record`), which a restore types the key's data by (`_keyed`)."""
     arrays = SubmeshArrays(min_slice_bytes_for_replica_parallel=REPLICA_SLICE_BYTES,
                            plane_codec=plane_codec, concurrent_bytes=concurrent_bytes)
-    host_arrays = PlaneNumpyArrays()
+    host_arrays = PlaneNumpyArrays(concurrent_bytes=concurrent_bytes)
     return ocp.type_handlers.create_type_handler_registry(*(
         (kind, arrays if kind is jax.Array else host_arrays if kind is np.ndarray
          else ocp.type_handlers.get_type_handler(kind))

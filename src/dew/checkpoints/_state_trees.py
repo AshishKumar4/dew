@@ -510,43 +510,83 @@ def _cast_and_place(value: jax.Array, target) -> jax.Array:
     return value if sharding is None else jax.device_put(value, sharding)
 
 
+@dataclasses.dataclass(frozen=True)
+class _ProfileRestorePlan:
+    """Chained profile restore plan carrying caller-requested leaves, injected ancestor leaves needed for
+    selective later-slot restores, and original caller templates for post-decode pruning."""
+
+    path: TreePath
+    deltas: Mapping[int, Mapping]
+    targets: Mapping[int, Mapping]
+    base_targets: Mapping
+    original_avgs: tuple
+    decode_keys: Mapping[int, frozenset]
+    injected_base: frozenset
+
+
+def _insert_keypath(tree, path: jax.tree_util.KeyPath, leaf):
+    """Return a copy of `tree` with `leaf` inserted at `path` (creating nested dicts where missing)."""
+    if not path:
+        return leaf
+    head, rest = path[0], path[1:]
+    if isinstance(head, jax.tree_util.DictKey):
+        cur = dict(tree) if isinstance(tree, Mapping) else {}
+        cur[head.key] = _insert_keypath(cur.get(head.key), rest, leaf)
+        return cur
+    if isinstance(head, jax.tree_util.SequenceKey):
+        seq = list(tree) if isinstance(tree, (list, tuple)) else []
+        if len(seq) <= head.idx:
+            seq.extend([None] * (head.idx + 1 - len(seq)))
+        seq[head.idx] = _insert_keypath(seq[head.idx], rest, leaf)
+        return tuple(seq) if isinstance(tree, tuple) else seq
+    raise ValueError(f"cannot expand selective profile ancestor path through {type(head).__name__}")
+
+
 def _decode_profile_averages_device(
-    restored: Mapping[str, object], profiles_path: TreePath | None,
-    profile_targets: Mapping[int, Mapping], profile_deltas: Mapping[int, Mapping],
-    base_targets: Mapping, encoding: str,
+    restored: Mapping[str, object], plan: _ProfileRestorePlan | None, encoding: str,
 ) -> dict:
     """Decode chained delta-encoded device profile averages (`averages[1:]`) in their stored dtypes before
-    casting and placing each returned leaf onto the template's dtype and memory kind."""
+    casting and placing each caller-requested leaf and pruning any injected predecessor leaves."""
     out = dict(restored)
-    if profiles_path is None or not profile_targets:
+    if plan is None:
         return out
-    opt = _at(out, profiles_path)
+    opt = _at(out, plan.path)
     found = None if opt is None else _power_profiles(opt)
     if found is None:
         return out
     avgs = list(_averages_of(found))
     stored_prev = _by_path(avgs[0])
-    if base_targets:
-        avgs[0] = jax.tree_util.tree_map_with_path(
-            lambda keys, leaf: _cast_and_place(leaf, base_targets[keys]) if keys in base_targets else leaf,
-            avgs[0],
-        )
-    for slot in sorted(profile_targets):
-        slot_targets = profile_targets[slot]
-        slot_stored = profile_deltas[slot]
+    decoded_by_slot: dict[int, dict] = {
+        0: {keys: _cast_and_place(val, plan.base_targets[keys]) if keys in plan.base_targets else val
+            for keys, val in stored_prev.items() if keys not in plan.injected_base},
+    }
+    for slot in range(1, len(avgs)):
+        slot_targets = plan.targets.get(slot, {})
+        slot_decode = plan.decode_keys.get(slot, frozenset())
+        slot_stored = plan.deltas.get(slot, {})
+        loaded = _by_path(avgs[slot])
         next_prev = dict(stored_prev)
-
-        def decode_one(keys, planes, slot_targets=slot_targets, slot_stored=slot_stored,
-                       prev=stored_prev, next_prev=next_prev):
-            if keys not in slot_targets:
-                return planes
-            stored_val = _decode_delta(planes, prev[keys], np.dtype(slot_stored[keys].dtype), encoding)
-            next_prev[keys] = stored_val
-            return _cast_and_place(stored_val, slot_targets[keys])
-
-        avgs[slot] = jax.tree_util.tree_map_with_path(decode_one, avgs[slot])
+        slot_out: dict = {}
+        for keys, val in loaded.items():
+            if keys in slot_decode and keys in slot_stored:
+                stored_val = _decode_delta(val, stored_prev[keys], np.dtype(slot_stored[keys].dtype),
+                                           encoding)
+                next_prev[keys] = stored_val
+                if keys in slot_targets:
+                    slot_out[keys] = _cast_and_place(stored_val, slot_targets[keys])
+            else:
+                slot_out[keys] = val
+                next_prev[keys] = val
+        decoded_by_slot[slot] = slot_out
         stored_prev = next_prev
-    return _with(out, profiles_path, _with_averages(opt, tuple(avgs)))
+    rebuilt = tuple(
+        jax.tree_util.tree_map_with_path(
+            lambda keys, leaf, slot_out=decoded_by_slot[slot]: slot_out.get(keys, leaf),
+            orig,
+        )
+        for slot, orig in enumerate(plan.original_avgs)
+    )
+    return _with(out, plan.path, _with_averages(opt, rebuilt))
 
 
 def _ema_deltas(metadata: _StepFacts) -> dict[TreePath, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]:
@@ -615,29 +655,68 @@ def _stored_base_template(keys, leaf, stored_base: Mapping, recorded: dict):
 def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
                      profile_deltas: Mapping[int, Mapping] | None = None):
     """`state_tree` (a restore's template) with each average and chained post-hoc profile stored as byte
-    planes asked as its planes (`_plane_template`), plus the leaves each decodes into."""
+    planes asked as its planes (`_plane_template`), expanding selective later-slot profile requests to
+    include missing predecessor leaves in stored dtype so the chain decodes cleanly."""
     targets = {}
     for path, planes in deltas.items():
         if _at(state_tree, path) is not None:
             templated, targets[path] = _plane_template(_at(state_tree, path), planes)
             state_tree = _with(state_tree, path, templated)
-    profile_targets: dict[int, dict] = {}
-    profile_base_targets: dict = {}
+    profile_plan: _ProfileRestorePlan | None = None
     if profiles_path is not None and profile_deltas:
         opt = _at(state_tree, profiles_path)
         found = None if opt is None else _power_profiles(opt)
         if found is not None:
-            avgs = list(_averages_of(found))
+            original_avgs = tuple(_averages_of(found))
+            avgs = list(original_avgs)
             stored_base = next(iter(profile_deltas.values()))
+            profile_targets: dict[int, dict] = {}
+            profile_base_targets: dict = {}
+            for slot, planes in profile_deltas.items():
+                if slot < len(avgs):
+                    avgs[slot], profile_targets[slot] = _plane_template(avgs[slot], planes)
+            # Expand selective later-slot requests to read any omitted predecessor leaves in stored dtype.
+            needed_by_slot: dict[int, dict[jax.tree_util.KeyPath, object]] = {}
+            for slot, req_targets in profile_targets.items():
+                for keys, target_leaf in req_targets.items():
+                    for prev_slot in range(slot):
+                        needed_by_slot.setdefault(prev_slot, {}).setdefault(keys, target_leaf)
             avgs[0] = jax.tree_util.tree_map_with_path(
                 lambda keys, leaf: _stored_base_template(keys, leaf, stored_base, profile_base_targets),
                 avgs[0],
             )
-            for slot, planes in profile_deltas.items():
-                if slot < len(avgs):
-                    avgs[slot], profile_targets[slot] = _plane_template(avgs[slot], planes)
-            state_tree = _with(state_tree, profiles_path, _with_averages(opt, tuple(avgs)))
-    return state_tree, targets, profile_targets, profile_base_targets
+            decode_keys: dict[int, set] = {slot: set(req) for slot, req in profile_targets.items()}
+            injected_base: set = set()
+            for prev_slot, req_map in needed_by_slot.items():
+                present = _by_path(avgs[prev_slot])
+                for keys, target_leaf in req_map.items():
+                    if keys in present and present[keys] is not ocp.PLACEHOLDER:
+                        continue
+                    sh = getattr(target_leaf, "sharding", None)
+                    dev_sh = None if sh is None else sh.with_memory_kind("device")
+                    if prev_slot == 0:
+                        want = stored_base[keys]
+                        ancestor = jax.ShapeDtypeStruct(want.shape, want.dtype, sharding=dev_sh)
+                        injected_base.add(keys)
+                    else:
+                        want = profile_deltas[prev_slot][keys]
+                        ancestor = jax.ShapeDtypeStruct(
+                            (np.dtype(want.dtype).itemsize, *want.shape), np.uint8,
+                            sharding=_planes_sharding(dev_sh))
+                        decode_keys.setdefault(prev_slot, set()).add(keys)
+                    avgs[prev_slot] = _insert_keypath(avgs[prev_slot], keys, ancestor)
+            if any(profile_targets.values()):
+                state_tree = _with(state_tree, profiles_path, _with_averages(opt, tuple(avgs)))
+                profile_plan = _ProfileRestorePlan(
+                    path=profiles_path,
+                    deltas=profile_deltas,
+                    targets=profile_targets,
+                    base_targets=profile_base_targets,
+                    original_avgs=original_avgs,
+                    decode_keys={slot: frozenset(ks) for slot, ks in decode_keys.items()},
+                    injected_base=frozenset(injected_base),
+                )
+    return state_tree, targets, profile_plan
 
 
 def _fields_of(template, fields: Mapping[str, object]) -> dict | None:

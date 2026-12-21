@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import json
-from collections.abc import Callable, Mapping, Sequence
-from typing import Protocol
+import math
+from collections.abc import Awaitable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -165,15 +166,21 @@ def _manifest_kvstore(param: ocp.type_handlers.ParamInfo, filename: str) -> dict
         param.replace(name=filename), use_ocdbt=False)["kvstore"]
 
 
+class CorruptPlanesManifest(ValueError):
+    """Raised when a checkpoint's `_planes` manifest exists on disk but cannot be parsed or validated."""
+
+
 def _validate_planes_manifest(parsed: Mapping[str, object]) -> Mapping[str, object]:
     """Validate `_planes` manifest version and per-entry schema so corruption never falls back silently."""
     out: dict[str, object] = {}
     for key, desc in parsed.items():
         if not isinstance(desc, Mapping) or desc.get("format") != "zipnn_v1":
-            raise ValueError(f"invalid _planes manifest entry for {key!r}: unsupported or corrupt format")
+            raise CorruptPlanesManifest(
+                f"invalid _planes manifest entry for {key!r}: unsupported or corrupt format")
         for req in ("dtype", "shape", "planes", "compressed"):
             if req not in desc:
-                raise ValueError(f"invalid _planes manifest entry for {key!r}: missing {req!r}")
+                raise CorruptPlanesManifest(
+                    f"invalid _planes manifest entry for {key!r}: missing {req!r}")
         out[str(key)] = desc
     return out
 
@@ -181,7 +188,7 @@ def _validate_planes_manifest(parsed: Mapping[str, object]) -> Mapping[str, obje
 async def read_json_manifest(param: ocp.type_handlers.ParamInfo, filename: str, *,
                              validate_planes: bool = False) -> Mapping[str, object]:
     """Read a step-level JSON object (`_planes` or `_sharding`), returning `{}` only when the file is absent
-    and propagating I/O, JSON, or schema errors when present."""
+    and propagating `CorruptPlanesManifest` (for `_planes`) or I/O/JSON errors when present."""
     parent = param.parent_dir if param.parent_dir is not None else (
         None if param.path is None else param.path.parent)
     if parent is not None and not (epath.Path(parent) / filename).exists():
@@ -193,11 +200,22 @@ async def read_json_manifest(param: ocp.type_handlers.ParamInfo, filename: str, 
         raw = await store.read()
     except FileNotFoundError:
         return {}
-    unwrapped = raw.item() if isinstance(raw, np.ndarray) else raw
-    parsed = json.loads(unwrapped) if isinstance(unwrapped, str) else unwrapped
-    if not isinstance(parsed, Mapping):
-        raise ValueError(f"{filename} manifest must be a JSON object, got {type(parsed).__name__}")
-    return _validate_planes_manifest(parsed) if validate_planes else dict(parsed)
+    except Exception as err:
+        if validate_planes:
+            raise CorruptPlanesManifest(f"unreadable {filename} manifest: {err}") from err
+        raise
+    try:
+        unwrapped = raw.item() if isinstance(raw, np.ndarray) else raw
+        parsed = json.loads(unwrapped) if isinstance(unwrapped, str) else unwrapped
+        if not isinstance(parsed, Mapping):
+            raise ValueError(f"{filename} manifest must be a JSON object, got {type(parsed).__name__}")
+        return _validate_planes_manifest(parsed) if validate_planes else dict(parsed)
+    except CorruptPlanesManifest:
+        raise
+    except Exception as err:
+        if validate_planes:
+            raise CorruptPlanesManifest(f"corrupt {filename} manifest: {err}") from err
+        raise
 
 
 async def write_planes_manifest(entries: Sequence[tuple[ocp.type_handlers.ParamInfo, dict]]) -> None:
@@ -225,53 +243,77 @@ def _set_plane_compressor(spec: dict, compressed: bool, level: int) -> None:
         spec["metadata"]["compressor"] = {"id": "zstd", "level": level} if compressed else None
 
 
-def _split_slices(slices: Sequence[tuple[tuple[slice, ...], np.ndarray]]
-                  ) -> list[tuple[tuple[slice, ...], dict[str, np.ndarray]]]:
-    return [(index, dict(split_planes(piece))) for index, piece in slices]
+def _limiter_cap(limiter, fallback_bytes: int | None) -> int:
+    """Maximum in-flight byte ceiling of Orbax's `LimitInFlightBytes` (or `fallback_bytes`, 0 if unbounded)."""
+    for attr in ("max_bytes", "_max_bytes"):
+        limit = getattr(limiter, attr, None)
+        if isinstance(limit, int) and limit > 0:
+            return limit
+    return int(fallback_bytes) if fallback_bytes is not None and fallback_bytes > 0 else 0
 
 
-class _HostedArray(Protocol):
-    @property
-    def dtype(self) -> np.dtype: ...
-    @property
-    def shape(self) -> tuple[int, ...]: ...
-    @property
-    def shard_shape(self) -> tuple[int, ...]: ...
-    @property
-    def slices(self) -> Sequence[tuple[tuple[slice, ...], np.ndarray]]: ...
+@contextlib.asynccontextmanager
+async def _reserved_bytes(limiter, needed: int, fallback_bytes: int | None = None):
+    """Reserve `needed` bytes (clamped to the limiter's max ceiling) on Orbax's `ParamInfo.byte_limiter`."""
+    if limiter is None:
+        yield
+        return
+    cap = _limiter_cap(limiter, fallback_bytes)
+    charge = max(1, min(int(needed), cap) if cap > 0 else int(needed))
+    await limiter.wait_for_bytes(charge)
+    try:
+        yield
+    finally:
+        await limiter.release_bytes(charge)
 
 
-class _ByteBudget:
-    """Async byte budget bounding simultaneous host + split-plane buffers when no Orbax limiter is bound."""
+def _slice_bounds(index: tuple[slice, ...], global_shape: tuple[int, ...]
+                  ) -> tuple[tuple[int, int], ...]:
+    return tuple((s.indices(dim)[0], s.indices(dim)[1])
+                 for s, dim in zip(index, global_shape, strict=True))
 
-    def __init__(self, limit_bytes: int):
-        self._limit = max(1, int(limit_bytes))
-        self._used = 0
-        self._cond = asyncio.Condition()
 
-    async def acquire(self, needed: int) -> int:
-        grant = min(max(1, int(needed)), self._limit)
-        async with self._cond:
-            while self._used + grant > self._limit:
-                await self._cond.wait()
-            self._used += grant
-        return grant
-
-    async def release(self, grant: int) -> None:
-        async with self._cond:
-            self._used = max(0, self._used - grant)
-            self._cond.notify_all()
+def _slice_chunks(
+    global_index: tuple[slice, ...], global_shape: tuple[int, ...], itemsize: int, max_raw_bytes: int,
+) -> list[tuple[tuple[slice, ...], tuple[slice, ...], int]]:
+    """Split a shard slice into contiguous sub-chunks whose raw size fits within `max_raw_bytes`."""
+    bounds = _slice_bounds(global_index, global_shape)
+    shape = tuple(stop - start for start, stop in bounds)
+    total_bytes = math.prod(shape) * itemsize
+    full_local = tuple(slice(0, dim) for dim in shape)
+    if max_raw_bytes <= 0 or total_bytes <= max_raw_bytes or not shape or total_bytes == 0:
+        return [(global_index, full_local, total_bytes)]
+    split_axis = 0
+    for axis, dim in enumerate(shape):
+        if dim > 1 and (total_bytes // dim) <= max_raw_bytes:
+            split_axis = axis
+            break
+    else:
+        split_axis = max(range(len(shape)), key=lambda ax: shape[ax])
+    unit_bytes = max(1, total_bytes // max(1, shape[split_axis]))
+    step = max(1, max_raw_bytes // unit_bytes)
+    start0, stop0 = bounds[split_axis]
+    out: list[tuple[tuple[slice, ...], tuple[slice, ...], int]] = []
+    for offset in range(0, shape[split_axis], step):
+        width = min(step, shape[split_axis] - offset)
+        g_idx = tuple(
+            slice(start0 + offset, start0 + offset + width) if ax == split_axis else s
+            for ax, s in enumerate(global_index))
+        l_idx = tuple(
+            slice(offset, offset + width) if ax == split_axis else s
+            for ax, s in enumerate(full_local))
+        out.append((g_idx, l_idx, width * unit_bytes))
+    return out
 
 
 @dataclasses.dataclass(frozen=True)
 class PlaneWriteEntry:
-    """One lazy plane-encoded tensor write scheduled under the step's in-flight byte budget."""
+    """One plane-encoded tensor write scheduled chunk-by-chunk under Orbax's single-loop `byte_limiter`."""
 
-    host_fn: Callable[[], _HostedArray]
+    shards: tuple[tuple[tuple[slice, ...], jax.Array], ...]
     shape: tuple[int, ...]
     shard_shape: tuple[int, ...]
     dtype: np.dtype
-    local_bytes: int
     param: ocp.type_handlers.ParamInfo
     arg: ocp.SaveArgs
     compress_map: Mapping[str, bool]
@@ -283,76 +325,84 @@ async def write_plane_arrays(
     codec: PlaneCodec,
     *,
     concurrent_bytes: int | None = None,
-) -> None:
-    """Write every plane-encoded array's Zarr planes under Orbax's in-flight byte limiter (or a fallback
-    byte budget), hosting and splitting each tensor lazily and releasing raw shards promptly."""
+) -> Awaitable[None] | None:
+    """Transfer, rotate/split, and stage every plane-encoded shard chunk-by-chunk on the `serialize` loop
+    under Orbax's `ParamInfo.byte_limiter` (bounding raw + rotation scratch + plane buffers to `3x` chunk
+    size and completing all D2H copies before `async_save` returns so subsequent donated steps never race
+    live buffers). Returns an async transaction commit coroutine when OCDBT is active."""
     if not entries:
-        return
+        return None
     ocdbt = bool(entries[0].param.is_ocdbt_checkpoint)
     transaction = ts.Transaction(atomic=True) if ocdbt else None
     proc = jax.process_index() if ocdbt else None
-    fallback_budget = _ByteBudget(concurrent_bytes) if concurrent_bytes is not None else None
 
     async def write_one(entry: PlaneWriteEntry) -> None:
         param = entry.param
         await param.await_path_creation()
-        if not entry.write_meta and entry.local_bytes == 0:
+        if not entry.write_meta and not entry.shards:
             return
-        # Charge both raw hosted shard and split-plane buffers (`2x`) to the active byte limiter.
-        charge = max(1, 2 * entry.local_bytes)
+        pnames = plane_names_for(entry.dtype)
+
+        async def open_plane(pname: str):
+            pdt = plane_dtype_for(pname)
+            spec = ocp.type_handlers.get_json_tspec_write(
+                param.replace(name=f"{param.name}/{pname}"), use_ocdbt=ocdbt,
+                global_shape=entry.shape, local_shape=entry.shard_shape,
+                dtype=pdt, process_index=proc, arg=entry.arg)
+            _set_plane_compressor(spec, bool(entry.compress_map[pname]), codec.level)
+            if entry.write_meta:
+                return await ts.open(spec, create=True, open=True, context=param.ts_context,
+                                     transaction=transaction)
+            spec["assume_metadata"] = True
+            return await ts.open(spec, open=True, context=param.ts_context, transaction=transaction)
+
+        stores = dict(zip(pnames, await asyncio.gather(*(open_plane(p) for p in pnames)), strict=True))
         limiter = param.byte_limiter
-        grant = 0
-        if limiter is not None:
-            await limiter.wait_for_bytes(charge)
-        elif fallback_budget is not None:
-            grant = await fallback_budget.acquire(charge)
-        try:
-            array = await asyncio.to_thread(entry.host_fn)
-            pnames = plane_names_for(entry.dtype)
-            plane_slices = await asyncio.to_thread(_split_slices, array.slices) if array.slices else []
-            del array
+        cap = _limiter_cap(limiter, concurrent_bytes)
+        max_raw = cap // 3 if cap > 0 else 0
+        itemsize = int(entry.dtype.itemsize)
 
-            async def write_plane(
-                pname: str,
-                chunks: list[tuple[tuple[slice, ...], dict[str, np.ndarray]]],
-            ) -> None:
-                pdt = plane_dtype_for(pname)
-                spec = ocp.type_handlers.get_json_tspec_write(
-                    param.replace(name=f"{param.name}/{pname}"), use_ocdbt=ocdbt,
-                    global_shape=entry.shape, local_shape=entry.shard_shape,
-                    dtype=pdt, process_index=proc, arg=entry.arg)
-                _set_plane_compressor(spec, bool(entry.compress_map[pname]), codec.level)
-                if entry.write_meta:
-                    store = await ts.open(spec, create=True, open=True, context=param.ts_context,
-                                          transaction=transaction)
-                else:
-                    spec["assume_metadata"] = True
-                    store = await ts.open(spec, open=True, context=param.ts_context, transaction=transaction)
-                if chunks:
-                    await asyncio.gather(*(
-                        store[index].write(planes[pname]) for index, planes in chunks))
+        async def write_chunk(shard_arr: jax.Array, g_idx: tuple[slice, ...], l_idx: tuple[slice, ...],
+                              chunk_bytes: int) -> None:
+            # Reserve 3x chunk bytes: raw host chunk + `rotl1` rotation scratch + output byte planes.
+            async with _reserved_bytes(limiter, 3 * chunk_bytes, concurrent_bytes):
+                raw_chunk = await asyncio.to_thread(
+                    lambda arr=shard_arr, sl=l_idx: np.asarray(jax.device_get(arr[sl])))
+                planes = dict(await asyncio.to_thread(split_planes, raw_chunk))
+                del raw_chunk
+                await asyncio.gather(*(stores[pname][g_idx].write(planes[pname]) for pname in pnames))
+                planes.clear()
 
-            await asyncio.gather(*(write_plane(pname, plane_slices) for pname in pnames))
-            plane_slices.clear()
-        finally:
-            if limiter is not None:
-                await limiter.release_bytes(charge)
-            elif fallback_budget is not None:
-                await fallback_budget.release(grant)
+        chunk_tasks = [
+            write_chunk(shard_arr, g_idx, l_idx, chunk_bytes)
+            for global_index, shard_arr in entry.shards
+            for g_idx, l_idx, chunk_bytes in _slice_chunks(global_index, entry.shape, itemsize, max_raw)
+        ]
+        if chunk_tasks:
+            await asyncio.gather(*chunk_tasks)
 
     await asyncio.gather(*(write_one(entry) for entry in entries))
-    if transaction is not None:
-        await transaction.commit_async()
+    return None if transaction is None else transaction.commit_async()
 
 
-async def read_plane_slice(param: ocp.type_handlers.ParamInfo, desc: Mapping[str, object],
-                           slices: Sequence[tuple[slice, ...]] | None = None) -> list[np.ndarray]:
-    """Read index slices (or the full array when `slices is None`) from a plane-encoded array."""
+async def read_plane_slice(
+    param: ocp.type_handlers.ParamInfo, desc: Mapping[str, object],
+    slices: Sequence[tuple[slice, ...]] | None = None, *,
+    target_dtype: np.dtype | None = None,
+    concurrent_bytes: int | None = None,
+) -> list[np.ndarray]:
+    """Read index slices (or the full array when `slices is None`) from a plane-encoded array under
+    Orbax's restore `ParamInfo.byte_limiter`, bounding planes + joined buffer + optional cast."""
     ocdbt = bool(param.is_ocdbt_checkpoint)
     planes_field = desc["planes"]
     assert isinstance(planes_field, Sequence) and not isinstance(planes_field, str)
     pnames = tuple(str(p) for p in planes_field)
     dtype = dtype_from_name(str(desc["dtype"]))
+    out_dtype = dtype if target_dtype is None else np.dtype(target_dtype)
+    casting = out_dtype != dtype
+    shape_field = desc["shape"]
+    assert isinstance(shape_field, Sequence) and not isinstance(shape_field, str)
+    global_shape = tuple(int(dim) for dim in shape_field)
 
     async def open_plane(pname: str):
         spec = ocp.type_handlers.get_json_tspec_read(
@@ -360,13 +410,36 @@ async def read_plane_slice(param: ocp.type_handlers.ParamInfo, desc: Mapping[str
         return await ts.open(spec, open=True, context=param.ts_context)
 
     stores = dict(zip(pnames, await asyncio.gather(*(open_plane(p) for p in pnames)), strict=True))
-    if slices is None:
-        raw = dict(zip(pnames, await asyncio.gather(*(stores[p].read() for p in pnames)), strict=True))
-        return [await asyncio.to_thread(join_planes, raw, dtype)]
+    limiter = param.byte_limiter
+    cap = _limiter_cap(limiter, concurrent_bytes)
+    multiplier = 3 if casting else 2
+    max_raw = cap // multiplier if cap > 0 else 0
+    itemsize = int(dtype.itemsize)
+    req_slices = [tuple(slice(0, dim) for dim in global_shape)] if slices is None else list(slices)
 
     async def read_one(index: tuple[slice, ...]) -> np.ndarray:
-        raw = dict(zip(pnames, await asyncio.gather(*(stores[p][index].read() for p in pnames)),
-                       strict=True))
-        return await asyncio.to_thread(join_planes, raw, dtype)
+        bounds = _slice_bounds(index, global_shape)
+        slice_shape = tuple(stop - start for start, stop in bounds)
+        chunks = _slice_chunks(index, global_shape, itemsize, max_raw)
+        if len(chunks) == 1:
+            g_idx, _, raw_bytes = chunks[0]
+            need = 2 * raw_bytes + (math.prod(slice_shape) * int(out_dtype.itemsize) if casting else 0)
+            async with _reserved_bytes(limiter, need, concurrent_bytes):
+                raw = dict(zip(pnames, await asyncio.gather(*(stores[p][g_idx].read() for p in pnames)),
+                               strict=True))
+                joined = await asyncio.to_thread(join_planes, raw, dtype)
+                raw.clear()
+                return joined.astype(out_dtype) if casting else joined
+        out = np.empty(slice_shape, dtype=out_dtype)
+        for g_idx, l_idx, raw_bytes in chunks:
+            need = 2 * raw_bytes + (raw_bytes * int(out_dtype.itemsize) // max(1, itemsize)
+                                    if casting else 0)
+            async with _reserved_bytes(limiter, need, concurrent_bytes):
+                raw = dict(zip(pnames, await asyncio.gather(*(stores[p][g_idx].read() for p in pnames)),
+                               strict=True))
+                joined = await asyncio.to_thread(join_planes, raw, dtype)
+                raw.clear()
+                out[l_idx] = joined.astype(out_dtype) if casting else joined
+        return out
 
-    return list(await asyncio.gather(*(read_one(index) for index in slices)))
+    return list(await asyncio.gather(*(read_one(index) for index in req_slices)))

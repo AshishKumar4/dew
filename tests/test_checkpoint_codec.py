@@ -213,16 +213,8 @@ def test_zigzag_deltas_rl_frozen_reference_and_chained_profiles_roundtrip_bit_ex
 
 def _check_codec_review_contracts(tmp_path, model, mesh1, lm_batch, prof_state, p_open, same) -> None:
     """Verify Row 17534 review fixes: BF16 template decoding FP32 profile chains, local-tier profile
-    reopen, pinned-host `PlaneCodec` restore, multi-process JSON key round-trip, corrupt `_planes`
-    rejection, bounded in-flight write budget, and stock-Orbax `BloscCompression` single-array path."""
-    import json
-
-    import orbax.checkpoint as ocp
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from orbax.checkpoint._src.serialization.types import BloscCompression
-
-    from dew.checkpoints import Checkpoints, Keep, PlaneCodec, _planes, submesh
-    from dew.checkpoints._handlers import _handler
+    reopen, and selective later-slot profile ancestor expansion."""
+    from dew.checkpoints import Checkpoints, Keep
     from dew.objectives.lm import LMObjective
     from dew.optim import AdamW, OptimConfig, PowerProfilesState
     from dew.training import Trainer
@@ -254,21 +246,70 @@ def _check_codec_review_contracts(tmp_path, model, mesh1, lm_batch, prof_state, 
     same(loc_reopened.restore(loc_state, 2)[0].opt_state, loc_state.opt_state)
     same(loc_reopened.restore(None, 2)[0]["opt_state"]["averages"], loc_state.opt_state.averages)
 
-    # 3. `PlaneCodec` restores >=64 KiB tensors directly onto `pinned_host` shardings, honors bounded
-    # in-flight byte limits, and round-trips string leaf keys through JSON `from_every_process`.
+    # 3. Selective restore of ONLY a later profile slot (`averages[2]`, omitting earlier slots and casting
+    # FP32 -> BF16) expands its predecessor chain in stored dtype, decodes, and returns only requested keys.
+    avg2_leaf_key, avg2_ref = next(iter(jax.tree_util.tree_flatten_with_path(
+        prof_state.opt_state.averages[2])[0]))
+    selective_avg2: dict = {}
+    cur_slot = selective_avg2
+    for kp in avg2_leaf_key[:-1]:
+        assert isinstance(kp, jax.tree_util.DictKey)
+        cur_slot[kp.key] = {}
+        cur_slot = cur_slot[kp.key]
+    last_kp = avg2_leaf_key[-1]
+    assert isinstance(last_kp, jax.tree_util.DictKey)
+    cur_slot[last_kp.key] = jax.ShapeDtypeStruct(
+        avg2_ref.shape, jnp.bfloat16, sharding=avg2_ref.sharding)
+    sel_tpl = {"opt_state": {"averages": ({}, {}, selective_avg2)}}
+    sel_got, _ = p_open.restore(sel_tpl, 3)
+    assert sel_got["opt_state"]["averages"][0] == {} and sel_got["opt_state"]["averages"][1] == {}
+    sel_leaf = jax.tree.leaves(sel_got["opt_state"]["averages"][2])[0]
+    np.testing.assert_array_equal(np.asarray(sel_leaf), np.asarray(avg2_ref.astype(jnp.bfloat16)))
+    _check_plane_codec_limits_and_public_api(tmp_path, model, mesh1, lm_batch, same)
+
+
+def _check_plane_codec_limits_and_public_api(tmp_path, model, mesh1, lm_batch, same) -> None:
+    """Verify chunked `byte_limiter` save/restore bounds, pinned-host placement, multi-process JSON keys,
+    `CorruptPlanesManifest`, donated `checkpoint_every=1` safety, and public `Checkpoints(codec=...)`."""
+    import json
+
+    import orbax.checkpoint as ocp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from orbax.checkpoint._src.serialization.types import BloscCompression
+
+    from dew.checkpoints import Checkpoints, Keep, PlaneCodec, _planes, submesh
+    from dew.checkpoints._handlers import _handler
+    from dew.objectives.lm import LMObjective
+    from dew.optim import AdamW, OptimConfig
+    from dew.training import Trainer
+
+    # 4. `PlaneCodec` saves & restores >=64 KiB tensors directly onto `pinned_host` under a tight byte
+    # limiter smaller than 1x tensor size (proving chunked write+read reservations and single-loop safety),
+    # round-trips string leaf keys across JSON `from_every_process`, and runs donated `checkpoint_every=1`.
     big = jax.device_put(
         jnp.asarray(np.random.default_rng(77).normal(size=(128, 256)).astype(np.float32)),
         NamedSharding(mesh1, P()),
     )
+    tight_bytes = 64 * 1024  # smaller than `big`'s 128 KiB (and 3x = 384 KiB), forcing chunked transfers
+    tight_types = ocp.type_handlers.create_type_handler_registry(*(
+        (kind, submesh.SubmeshArrays(plane_codec=PlaneCodec(min_bytes=16384), concurrent_bytes=tight_bytes)
+         if kind is jax.Array
+         else submesh.PlaneNumpyArrays(concurrent_bytes=tight_bytes) if kind is np.ndarray
+         else ocp.type_handlers.get_type_handler(kind))
+        for kind in ocp.type_handlers.supported_types()))
+    tight_handler = ocp.PyTreeCheckpointHandler(
+        type_handler_registry=tight_types,
+        handler_impl=ocp.BasePyTreeCheckpointHandler(
+            save_concurrent_bytes=tight_bytes, restore_concurrent_bytes=tight_bytes,
+            type_handler_registry=tight_types))
     big_dir = tmp_path / "big_planes"
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(submesh, "pool_size", lambda: 2)
         mp.setattr(submesh, "from_every_process", lambda val: [json.loads(json.dumps(val)), {}])
-        handler = _handler(PlaneCodec(min_bytes=16384))
-        with ocp.Checkpointer(handler) as ckpt:
+        with ocp.Checkpointer(tight_handler) as ckpt:
             ckpt.save(str(big_dir / "s1"), args=ocp.args.PyTreeSave({"a": big, "b": big * 2.0}))
     host_sh = NamedSharding(mesh1, P(), memory_kind="pinned_host")
-    with ocp.Checkpointer(_handler(PlaneCodec(min_bytes=16384))) as ckpt:
+    with ocp.Checkpointer(tight_handler) as ckpt:
         got_host = ckpt.restore(
             str(big_dir / "s1"),
             args=ocp.args.PyTreeRestore(restore_args={
@@ -281,17 +322,28 @@ def _check_codec_review_contracts(tmp_path, model, mesh1, lm_batch, prof_state, 
     np.testing.assert_array_equal(np.asarray(got_host["a"]), np.asarray(big))
     np.testing.assert_array_equal(np.asarray(got_host["b"]), np.asarray(big * 2.0))
 
-    # 4. Corrupt `_planes` manifest raises instead of silently falling back to legacy restore.
+    # 5. Corrupt `_planes` manifest raises `CorruptPlanesManifest` (never silent legacy fallback).
     (big_dir / "s1" / _planes.PLANES_MANIFEST).write_text("{not valid json")
     with ocp.Checkpointer(_handler(PlaneCodec(min_bytes=16384))) as ckpt, pytest.raises(
-            (ValueError, OSError)):
+            _planes.CorruptPlanesManifest):
         ckpt.restore(str(big_dir / "s1"))
 
-    # 5. Explicit `BloscCompression` keeps >=64 KiB tensors readable directly by stock Orbax.
+    # 6. Public `Checkpoints(..., codec=PlaneCodec(min_bytes=16384))` finishes D2H before returning so
+    # consecutive donated LM steps with `checkpoint_every=1` succeed, and `codec=BloscCompression(...)`
+    # keeps >=64 KiB tensors readable directly by stock Orbax.
+    donated_dir = tmp_path / "donated_planes"
+    donated_ckpt = Checkpoints(str(donated_dir), keep=Keep(latest=2), codec=PlaneCodec(min_bytes=16384))
+    donated_state = Trainer(
+        LMObjective(model, 7), OptimConfig(optimizer=AdamW(), lr=1e-3),
+        key=jax.random.key(3), mesh=mesh1, checkpoints=donated_ckpt,
+    ).fit(lm_batch, steps=3, checkpoint_every=1, log_every=1)
+    same(Checkpoints(str(donated_dir)).restore(donated_state, 3)[0].variables, donated_state.variables)
+
     stock_dir = tmp_path / "stock_blosc"
-    with ocp.Checkpointer(_handler(BloscCompression(cname="zstd", clevel=1))) as ckpt:
-        ckpt.save(str(stock_dir / "s1"), args=ocp.args.PyTreeSave({"a": big}))
-    assert not (stock_dir / "s1" / _planes.PLANES_MANIFEST).exists()
+    stock_ckpt = Checkpoints(str(stock_dir), codec=BloscCompression(cname="zstd", clevel=1))
+    stock_ckpt.save(1, {"a": big})
+    stock_ckpt.wait()
+    assert not (stock_dir / "1" / "state" / _planes.PLANES_MANIFEST).exists()
     with ocp.Checkpointer(ocp.PyTreeCheckpointHandler()) as stock:
-        read_stock = stock.restore(str(stock_dir / "s1"))
+        read_stock = stock.restore(str(stock_dir / "1" / "state"))
     np.testing.assert_array_equal(np.asarray(read_stock["a"]), np.asarray(big))
