@@ -18,7 +18,7 @@ import optax
 import pytest
 import torch
 from flax import linen as nn
-from model_support import attending
+from model_support import attending, decode_steps, decode_with
 from peft import LoraConfig, inject_adapter_in_model
 from reference_error import (
     GateFailure,
@@ -34,8 +34,9 @@ from sampling_gate import assert_draws_as_declared
 from tool_support import run_from
 
 from dew import lora
-from dew.batch import merge, thaw
+from dew.batch import FROZEN, merge, thaw
 from dew.interop.pretrained import Pretrained
+from dew.nn.backbones.layer_names import Deferred
 from dew.lora import Adapter, LoRA, Target
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
@@ -483,6 +484,59 @@ def test_an_adapter_training_one_expert_of_a_bank_whole_moves_that_expert_alone_
     adapter.save(stepped, tmp_path)
     written = load_file(tmp_path / lora.PEFT_WEIGHTS)
     np.testing.assert_array_equal(written[lora.PEFT_PREFIX + name], after[3].T)
+
+
+def _kept_moved(params):
+    """`params` with each bank's trained experts (`lora.KEPT_EXPERTS`) moved off the bank's own rows."""
+    def moved(path, leaf):
+        return leaf + 0.25 if any(getattr(key, "key", None) == lora.KEPT_EXPERTS for key in path) else leaf
+    return jax.tree_util.tree_map_with_path(moved, params)
+
+
+@attending("reference")
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_scanned_decode_reads_each_layers_trained_expert_as_its_merge_holds_it():
+    """A scanned decode of an adapter training expert 3 of each layer's bank whole (`...experts.3.w1`, both
+    layers'): the bank, read in place a layer at a time (`dew.nn.moe.Layered`), reads each layer's trained
+    expert at its row, so the decode's logits are the merged weights' bit for bit (row 19322: the banked read
+    refused the trained experts)."""
+    decoder = Pretrained.load(MIXTRAL, dtype="float32")
+    tokens = jnp.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
+    spec = LoRA(rank=2, modules=("w2",), trained=("experts.3.w1",))
+    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
+    assert len(adapter.trained) == 2
+    variables = {**adapter.variables, "params": _kept_moved(adapter.variables["params"])}
+    adapted = decode_with(decode_steps(adapter.model), variables, tokens[:, :5], tokens[:, 5:])
+    merged = decode_with(decode_steps(decoder.model), adapter.merge(variables), tokens[:, :5], tokens[:, 5:])
+    np.testing.assert_array_equal(adapted, merged)
+
+
+@attending("reference")
+def test_a_save_writes_a_banks_trained_expert_off_its_own_leaf_building_no_bank(tmp_path):
+    """A save of an adapter training one expert of each layer's bank whole writes each expert off its own
+    leaf (`lora.KEPT_EXPERTS`): the frozen banks, held as leaves an export builds as it reads them
+    (`Deferred`), are never built (row 19323: a save composed every layer's bank anew, a second bank resident
+    beside the first, to write one row)."""
+    decoder = Pretrained.load(MIXTRAL, dtype="float32")
+    spec = LoRA(rank=2, modules=("w2",), trained=("experts.3.w1",))
+    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
+    params = _kept_moved(adapter.variables["params"])
+    built: list[tuple] = []
+
+    def held(path, leaf):
+        keys = tuple(getattr(key, "key", None) for key in path)
+        if keys[-2:] != ("gate_proj", "kernel"):
+            return leaf
+        return Deferred(leaf.shape, leaf.dtype, lambda: built.append(keys) or leaf)
+
+    frozen = jax.tree_util.tree_map_with_path(held, adapter.variables[FROZEN])
+    adapter.save({**adapter.variables, "params": params, FROZEN: frozen}, tmp_path)
+    assert not built
+    written = load_file(tmp_path / lora.PEFT_WEIGHTS)
+    for name, layout in adapter.trained.items():
+        kept = functools.reduce(lambda node, key: node[key], (*layout.paths[0][:-1], lora.KEPT_EXPERTS),
+                                params)
+        np.testing.assert_array_equal(written[lora.PEFT_PREFIX + name], np.asarray(kept)[0].T)
 
 
 def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_experts_own(tmp_path):

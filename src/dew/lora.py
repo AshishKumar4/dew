@@ -97,6 +97,7 @@ from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.projections import recipe_takes
 from dew.nn.kernels.templates.gemm import launched_whole
+from dew.nn.expert_parameters import Layered
 from dew.nn.moe import expert_kernel
 from dew.nn.precision import accumulated, at_least_fp32, biased, exact_float32, float32_dot_general
 from dew.nn.projections import model_tree, split_held_groups, targeted_groups, unpacked
@@ -645,8 +646,8 @@ class Adapter:
         # (`layer_shapes`).
         base = unadapted(self.model)
         shapes = layer_shapes(base, variables, banks=True)
-        variables = self._binding.composed(thaw(stored_layers(base, variables, banks=True, lazily=True,
-                                                              planned_from=_bare(variables))))
+        variables = thaw(stored_layers(base, variables, banks=True, lazily=True,
+                                       planned_from=_bare(variables)))
         components = _components({**self.layouts, **self.trained})
         unbound = set(self.targets) - {layout.paths[0][:-1] for layout in self.layouts.values()}
         if unbound:
@@ -666,7 +667,7 @@ class Adapter:
         saved: dict[str, set[str]] = {}
         for name, layout in self.trained.items():
             component, relative = _component(components, name)
-            tensors[name] = layout.export(variables)
+            tensors[name] = self._binding.exported(layout, variables)
             entries = self._binding.saved
             saved.setdefault(component, set()).update(_saved_by(entries, relative) if entries
                                                        else {_saved_module(relative) or relative})
@@ -929,11 +930,10 @@ class _Bound:
         experts alone (`WeightLayout.expert_index`), with those experts in order: trained as their own leaf
         (`KEPT_EXPERTS`), the bank frozen, so no other expert moves (row 19306: the bank trained whole);
         none of a bank a tensor `trained` names trains whole."""
-        whole = {path for layout in self.trained.values() if layout.expert_index is None
-                 for path in layout.paths}
+        whole = {path for layout in self.trained.values() if not _one_expert(layout) for path in layout.paths}
         experts: dict[Path, set[int]] = {}
         for layout in self.trained.values():
-            if layout.expert_index is not None and layout.paths[0] not in whole:
+            if _one_expert(layout) and layout.paths[0] not in whole:
                 experts.setdefault(layout.paths[0], set()).add(layout.expert_index)
         return {path: tuple(sorted(held)) for path, held in experts.items()}
 
@@ -955,10 +955,20 @@ class _Bound:
                 _insert(added, (*path[:-1], KEPT_EXPERTS), jnp.take(bank, jnp.asarray(experts), axis=0))
         return overlay(variables, added) if added else variables
 
+    def exported(self, layout: WeightLayout, variables: Variables) -> np.ndarray:
+        """The tensor `trained`'s `layout` writes out of `variables` (the model's own tree): an expert a bank
+        trains alone (`slices`) off its own leaf (`KEPT_EXPERTS`), no bank built around it (row 19323: a save
+        composed every layer's bank anew, a second bank resident beside the first, to write one row)."""
+        experts = self.slices.get(layout.paths[0]) if _one_expert(layout) else None
+        if experts is None:
+            return layout.export(variables)
+        held: dict = {}
+        _insert(held, layout.paths[0], _node(variables, (*layout.paths[0][:-1], KEPT_EXPERTS)))
+        return dataclasses.replace(layout, expert_index=experts.index(layout.expert_index)).export(held)
+
     def composed(self, variables: Variables) -> Variables:
         """`variables` (one `params` collection, the model's own tree) with each bank's trained experts
-        (`KEPT_EXPERTS`) set into its kernel and their leaf gone: the bank as a save writes it and a merge
-        keeps it."""
+        (`KEPT_EXPERTS`) set into its kernel and their leaf gone: the bank a merge keeps."""
         if not self.slices:
             return variables
         written = {path: _with_experts(_node(variables, path), _node(variables, (*path[:-1], KEPT_EXPERTS)),
@@ -1166,10 +1176,22 @@ def _expert_factors(module: nn.Module, shape: tuple[int, int, int], axes: Logica
                      FACTOR_DTYPE)
 
 
+def _one_expert(layout: WeightLayout) -> bool:
+    """Whether `layout` is one expert of one bank (`WeightLayout.expert_index` over a single leaf), which a
+    bank trains as its own rows (`_Bound.slices`); an expert's tensor built of several banks' leaves trains
+    them whole."""
+    return layout.expert_index is not None and len(layout.paths) == 1
+
+
 def _trained_experts(module: nn.Module, bank: ExpertBank, experts: tuple[int, ...]) -> None:
     """Set a bank's trained `experts` (`KEPT_EXPERTS`, `[selected, in, out]` over the bank's axes, its own
-    rows where a draw makes it) into the kernel its products multiply by, in its setup."""
+    rows where a draw makes it) into the kernel its products multiply by, in its setup. A scanned decode's
+    bank, read in place a layer at a time (`Layered`), composes the layer it reads alone: that layer's
+    matrices with the trained rows set, the run's stack as it lies and no merge asked of the adapter (row
+    19322: the banked read refused the trained experts)."""
     kernel = module.kernel
+    if isinstance(kernel, Layered) and isinstance(kernel.stack, jax.Array):
+        kernel = jax.lax.dynamic_index_in_dim(kernel.stack, kernel.layer, keepdims=False)
     if not isinstance(kernel, jax.Array):
         raise TypeError(f"{'/'.join(module.path)} holds its bank as {type(kernel).__name__}, of which no "
                         f"expert trains whole; merge the adapter into its weights first")
