@@ -206,21 +206,29 @@ def _weight_gradient(x, dy):
     return jax.lax.dot_general(x, dy, ((rows, rows), ((), ()))).astype(jnp.float32)
 
 
-def test_an_accumulated_gradient_stores_its_cast_before_the_side_update():
+@pytest.mark.parametrize("grouped", [False, True])
+def test_an_accumulated_gradient_stores_its_cast_before_the_side_update(grouped):
+    from test_algebra_fusion import grouped_kernel_gradient
+
     from dew import algebra
     from dew.nn.kernels import grouped_matmul, tuning
 
     def update(x, dy, prior):
+        if grouped:
+            return grouped_kernel_gradient(x, None, None, dy) + prior
         return _weight_gradient(x, dy) + prior
 
     rng = np.random.default_rng(19232)
-    x, dy = (jnp.asarray(rng.integers(-8, 9, (2, 128, 128)), jnp.bfloat16) for _ in range(2))
-    prior = jnp.full((128, 128), 0.25, jnp.float32)
+    shape = (256, 128) if grouped else (2, 128, 128)
+    x, dy = (jnp.asarray(rng.integers(-8, 9, shape), jnp.bfloat16) for _ in range(2))
+    prior = jnp.asarray(rng.integers(-8, 9, (2, 128, 128) if grouped else (128, 128)), jnp.float32) / 4
     with (generation.assumed("sm90", interpreted=True), generation.chosen(gemm_epilogue="fused"),
           tuning.seen() as seen):
         result = jax.jit(algebra.rewritten(update, kernels=True))(x, dy, prior)
     store, = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicTgmm)]
     assert store["hooks"].epilogue is not None and jnp.dtype(store["out_dtype"]) == jnp.float32
+    side, = store["epilogue_operands"]
+    assert side.shape == prior.shape
     np.testing.assert_array_equal(result, update(x, dy, prior))
 
 
