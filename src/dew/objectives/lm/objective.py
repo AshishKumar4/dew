@@ -2218,9 +2218,9 @@ class LMObjective(TokenScorer):
 
         gate = ce_gate_values(ce_gate, losses, scores.logits, scores.distilled, width)
         ce_weights = weights if gate is None else weights * gate
-        held, counted, mass_of, normalized = self._targets_weighed(weights, batch, width)
+        _, counted, mass_of, normalized = self._targets_weighed(weights, batch, width)
         gated = gate is not None and normalized  # its gated CE of its gated mass, the rest apart (row 19305)
-        ce_held, _, ce_mass_of, _ = self._targets_weighed(ce_weights if gated else weights, batch, width)
+        held, _, ce_mass_of, _ = self._targets_weighed(ce_weights if gated else weights, batch, width)
         ce = Ratio(self.row_mean(losses, batch, weights=weights).total, counted)
         reported: dict[str, jax.Array | Pooled] = {"ce": ce, "perplexity": Exponentiated(ce.total, ce.mass)}
         if correct is not None:
@@ -2228,7 +2228,7 @@ class LMObjective(TokenScorer):
         prediction, mass, mass_weights, units, non_ce, ce_reported = combine_ce_terms(
             losses, weights, ce_weights, batch, passes=passes, exit_entropy=self.exit_entropy,
             pass_over=lambda count, ran: self._weights_over(self.model, count, ran, width),
-            held=ce_held, mass_of=mass_of, row_mean=self.row_mean,
+            held=held, mass_of=mass_of, row_mean=self.row_mean,
             shares=shares, gate=gate, width=width, counted=counted, ce_mass_of=ce_mass_of)
         reported.update(ce_reported)
         if self.z_loss:

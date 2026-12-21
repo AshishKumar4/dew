@@ -234,7 +234,9 @@ def test_a_one_cycle_state_an_earlier_dew_stepped_resumes_on_the_fall_it_stepped
     horizons = {name: jnp.float32(value) for name, value in schedule.horizons(101).items()}
     template = {"schedule": RateState(jnp.int32(7), rates, horizons)}
     stored = {"schedule": RateState(jnp.int32(7), rates, {name: horizons[name] for name in ("rise", "last")})}
-    fall = migrated(stored, migration(template, stored))["schedule"].horizons["fall"]
+    restored = migrated(stored, migration(template, stored))["schedule"]
+    assert isinstance(restored, RateState)
+    fall = restored.horizons["fall"]
     stepped = horizons["last"] - horizons["rise"]
     assert fall == stepped != horizons["fall"], (fall, stepped, horizons["fall"])
 
