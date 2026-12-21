@@ -437,7 +437,7 @@ def _check_fsdp_sequence_dpo_and_cross_axis_moments(seq_mesh, moe, assert_vg_nea
     assert w_sh.sharding.spec == P("fsdp", None)
     assert_vg_near(got_p2v, got_p2g, ref_p2v, ref_p2g, "packed 2-pair FSDP x sequence DPO row-local")
 
-    for width in (5, 6):
+    for width in (5, 9):
         halved_batch = {**windows(held4, width, segments=1, count=4),
                         VALID_ROWS: np.asarray([1, 1, 1, 0], np.int32)}
         sh_hb = shard_batch(fsdp_seq, halved_batch)
