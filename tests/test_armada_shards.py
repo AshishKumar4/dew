@@ -850,21 +850,33 @@ def _assert_unrecorded_deadlines(ci, tmp_path) -> None:
             {"rows": {f"3.12:{uf}#1/2": 45.0, f"3.12:{uf}#2/2": 45.0},
              "unproven_rows": [f"3.12:{uf}#1/2", f"3.12:{uf}#2/2"]},
         ):
-            res = _planned_file(ci, 480.0, unp_in, file=uf)
-            assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in res] == [("", 480.0, None)]
+            got = [(e["split"], e["weight"], e.get("unresolved_deadline"))
+                   for e in _planned_file(ci, 480.0, unp_in, file=uf)]
+            assert got == [("", 480.0, None)]
         for dl_whole in (
             {"rows": {f"3.12:{uf}": 900.0}, "deadline_rows": [f"3.12:{uf}"]},
             {"files": {f"3.12:{uf}": 900.0}, "deadline_files": [f"3.12:{uf}"]},
         ):
-            res = _planned_file(ci, 480.0, dl_whole, file=uf)
-            assert [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
-                    for e in res] == [("", 480.0, 900.0, None)]
-        node_work_dl = _planned_file(ci, 480.0, {
-            "files": {f"3.12:{uf}": 900.0}, "deadline_files": [f"3.12:{uf}"],
-            "pytest_work": {f"3.12:0:{uf}::test_a": 70.0, f"3.12:0:{uf}::test_b": 80.0}}, file=uf)
-        assert node_work_dl[0].get("work_seconds") == 150.0
+            got = [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
+                   for e in _planned_file(ci, 480.0, dl_whole, file=uf)]
+            assert got == [("", 480.0, 900.0, None)]
     finally:
         (tmp_path / uf).unlink(missing_ok=True)
+    # One-unit file with 900 s deadline keeps additive weight 150 s and never exports 900 s `work_seconds`.
+    of = "tests/test_one_unit_dl.py"
+    written(tmp_path, {"test_one_unit_dl.py": "def test_only(): pass\n"})
+    old_dur = (tmp_path / "tests/test_durations.json").read_text()
+    try:
+        (tmp_path / "tests/test_durations.json").write_text(json.dumps({f"{of}::test_only": [150.0, None, 0]}))
+        for work_in, want_work in (({}, None), ({f"3.12:0:{of}::test_only": 140.0}, 140.0)):
+            got = _planned_file(ci, 480.0, {
+                "files": {f"3.12:{of}": 900.0}, "deadline_files": [f"3.12:{of}"],
+                **({"pytest_work": work_in} if work_in else {})}, file=of)
+            assert [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
+                    for e in got] == [("", 150.0, 900.0, want_work)]
+    finally:
+        (tmp_path / "tests/test_durations.json").write_text(old_dur)
+        (tmp_path / of).unlink(missing_ok=True)
 
 
 def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> None:
