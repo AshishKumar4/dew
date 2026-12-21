@@ -421,7 +421,7 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
         def rows(self, tasks: int, samples: int) -> int:
             return tasks * samples
 
-        def collect(self, tasks, samples: int, snapshot):
+        def collect(self, snapshot, tasks, samples: int):
             del snapshot
             out = []
             for task in tasks:

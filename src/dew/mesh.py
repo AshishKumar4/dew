@@ -308,7 +308,17 @@ def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None
     width = max(0, hi - lo)
     shards = math.prod(placed.mesh.shape[a] for a in seq_axes)
     if width % shards == 0 and not placed.spec.unreduced:
-        return values.at[:, lo:hi].get(out_sharding=placed)
+        if not placed.spec.reduced:
+            return values.at[:, lo:hi].get(out_sharding=placed)
+        plain_spec = jax.sharding.PartitionSpec(*entries)
+        plain_sharding = jax.sharding.NamedSharding(placed.mesh, plain_spec)
+        unmarked = jax.shard_map(
+            lambda x: x, mesh=placed.mesh, in_specs=placed.spec, out_specs=plain_spec,
+            check_vma=False)(values)
+        sliced_plain = unmarked.at[:, lo:hi].get(out_sharding=plain_sharding)
+        return jax.shard_map(
+            lambda x: x, mesh=placed.mesh, in_specs=plain_spec, out_specs=placed.spec,
+            check_vma=False)(sliced_plain)
     sliced = whole_along(values, 1)[:, lo:hi]
     return jax.sharding.reshard(sliced, placed) if width % shards == 0 else sliced
 

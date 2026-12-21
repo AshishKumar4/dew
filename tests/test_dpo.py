@@ -430,13 +430,17 @@ def _check_fsdp_sequence_dpo_and_cross_axis_moments(seq_mesh, moe, assert_vg_nea
     ref_p2v, ref_p2g = dpo_loss_vg(dpo_p2, packed2_batch)(dpo_p, dpo_r)
     with jax.set_mesh(fsdp_seq):
         got_p2v, got_p2g = dpo_loss_vg(dpo_p2, sh_p2)(sh_p, sh_r)
-        # Target width = `inputs = 10` (divisible by `sequence=2`): pass genuinely sequence-sharded values
+        # Target width = `14` (divisible by `sequence=2`): pass genuinely sequence-sharded values
         # `P("fsdp", "sequence")` and verify compiled fwd+bwd collectives stay pair-scale (`<= 2 * pairs`),
-        # never gathering token-width arrays (`width >= 10`).
+        # never gathering token-width arrays (`width >= 14`).
+        packed2_h = windows(held4 * 2, 12, share=True, pairs_a_window=2, count=4, inputs=11)
+        sh_p2_h = shard_batch(fsdp_seq, packed2_h)
         seq_spec = NamedSharding(fsdp_seq, P("fsdp", "sequence"))
-        vals_sh = jax.device_put(jnp.ones((4, 10), jnp.float32), seq_spec)
+        tgt_w = sh_p2_h[IDS_KEY].shape[1] - 1
+        assert tgt_w % 2 == 0 and tgt_w >= 8, tgt_w
+        vals_sh = jax.device_put(jnp.ones((4, tgt_w), jnp.float32), seq_spec)
         sh_p2_seq = {k: (jax.device_put(v, seq_spec) if isinstance(v, jax.Array) and v.ndim == 2
-                         and v.shape[1] % 2 == 0 else v) for k, v in sh_p2.items()}
+                         and v.shape[1] == tgt_w else v) for k, v in sh_p2_h.items()}
         def halves_fn(v, b):
             return _halves(v, b, jnp.ones_like(v), halved=False, pairs=2)
         c_sh, r_sh, w_sh = jax.jit(halves_fn)(vals_sh, sh_p2_seq)
