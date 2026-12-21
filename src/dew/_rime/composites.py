@@ -74,7 +74,10 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
 """All 36 `rime.*` StableHLO composite names lowered by `librime_xla.a`."""
 
 
-def _normalize_attr(value: object) -> bool | int | float | str | tuple[int, ...] | None:
+type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None
+
+
+def _normalize_attr(value: AttrInput) -> bool | int | float | str | tuple[int, ...] | None:
     """Coerce a Python attribute value to an MLIR-supported `ParseCompositeAttrs` type."""
     if value is None:
         return None
@@ -94,7 +97,7 @@ def _normalize_attr(value: object) -> bool | int | float | str | tuple[int, ...]
 _FALLBACK_TRACERS: frozenset[str] = frozenset({"BatchTracer", "JVPTracer", "LinearizeTracer"})
 
 
-def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **attrs: object) -> T:
+def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **attrs: AttrInput) -> T:
     """Emit a version-1 `stablehlo.composite` op with normalized attributes."""
     clean = {k: v for k, raw in attrs.items() if (v := _normalize_attr(raw)) is not None}
     if any(isinstance(a, jax.core.Tracer) and type(a).__name__ in _FALLBACK_TRACERS for a in args):
@@ -108,8 +111,8 @@ def _take_optional(
     """Pull optional positional operands in order starting at `start`."""
     cursor = start
     taken: list[jax.Array | None] = []
-    for flag in present:
-        if flag:
+    for is_present in present:
+        if is_present:
             taken.append(operands[cursor])
             cursor += 1
         else:
@@ -1239,6 +1242,10 @@ def _reduction_decomp(*operands: jax.Array, kind: str, epilogue: str, has_weight
     xf = x.astype(jnp.float32)
     if residual_in is not None:
         xf = xf + residual_in.astype(jnp.float32)
+    if kind in ("row_sum", "rowsum"):
+        return jnp.sum(xf, axis=-1)
+    if kind in ("row_max", "rowmax"):
+        return jnp.max(xf, axis=-1)
     if kind == "rmsnorm":
         out_f32 = xf * lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(eps or 1e-6))
         if w is not None:
@@ -1253,10 +1260,6 @@ def _reduction_decomp(*operands: jax.Array, kind: str, epilogue: str, has_weight
             out_f32 = out_f32 + b.astype(jnp.float32)[None, :]
     elif kind in ("softmax", "row_softmax"):
         out_f32 = jax.nn.softmax(xf * jnp.float32(scale if scale is not None else 1.0), axis=-1)
-    elif kind in ("row_sum", "rowsum"):
-        return jnp.sum(xf, axis=-1)
-    elif kind in ("row_max", "rowmax"):
-        return jnp.max(xf, axis=-1)
     else:
         raise ValueError(f"Unsupported reduction kind: {kind!r}")
     if epilogue in ("fp8_e4m3", "row_quantize_fp8_e4m3"):
@@ -2282,7 +2285,8 @@ def recurrence_chunk_bwd_dq_dh(
     return _emit(
         "rime.recurrence_chunk_bwd_dq_dh", _chunk_bwd_dq_dh_decomp, q, k, dout, *rest,
         decay=decay, delta_rule=delta_rule, has_state_out=has_state_out,
-        requested_chunk_size=requested_chunk_size, requested_value_block=requested_value_block,
+        requested_chunk_size=int(requested_chunk_size),
+        requested_value_block=int(requested_value_block),
         accurate=accurate, uses_pdl=uses_pdl,
     )
 
@@ -2434,10 +2438,10 @@ __all__ = [
     "recurrence_step",
     "recurrence_step_pool",
     "reduction",
+    "router",
     "row_chain",
     "row_norm_bwd",
     "row_norm_fwd",
-    "router",
     "sinkhorn",
     "splitk_gemv",
     "splitk_gemv_merge",
