@@ -883,18 +883,18 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
         written(tmp_path, {
             "test_sixteen_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(15)),
         })
-        kept_after_delete = _planned_file(ci, 480.0, {"rows": coarse_rows}, file="tests/test_sixteen_units.py")
+        sixteen_f = "tests/test_sixteen_units.py"
+        kept_after_delete = _planned_file(ci, 480.0, {"rows": coarse_rows}, file=sixteen_f)
         assert len(kept_after_delete) == 15
         assert all(e.get("unresolved_deadline") == 900.0 for e in kept_after_delete)
         tail_rows = {
-            f"3.12:tests/test_sixteen_units.py#{idx}/16": (900.0 if idx == 16 else 5.0)
+            f"3.12:{sixteen_f}#{idx}/16": (900.0 if idx == 16 else 5.0)
             for idx in range(1, 17)
         }
-        kept_tail = _planned_file(ci, 480.0, {"rows": tail_rows}, file="tests/test_sixteen_units.py")
+        kept_tail = _planned_file(ci, 480.0, {"rows": tail_rows}, file=sixteen_f)
         assert len(kept_tail) == 15 and all(e.get("unresolved_deadline") == 900.0 for e in kept_tail)
         assert all(e["weight"] < 50.0 for e in kept_tail)
         # Sixteen unproven 40 s shards over 150 s recorded work never inflate coarsening to 2x320 s.
-        sixteen_f = "tests/test_sixteen_units.py"
         unp_16 = {
             "rows": {f"3.12:{sixteen_f}#{idx}/16": 40.0 for idx in range(1, 17)},
             "unproven_rows": [f"3.12:{sixteen_f}#{idx}/16" for idx in range(1, 17)],
