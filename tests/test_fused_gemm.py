@@ -69,6 +69,22 @@ def test_a_named_gated_prologue_runs_even_when_the_separate_activation_is_cheape
             assert (hooks.prologue is not None) == (stage == "fused")
 
 
+def test_a_named_stage_can_select_its_launch_without_overriding_a_named_product():
+    from test_algebra_fusion import converted_gradient
+
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    rows = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
+    matrix = jax.ShapeDtypeStruct((2560, 4096), jnp.bfloat16)
+    for choices, fused in (({}, False), ({"gemm_epilogue": "fused"}, True),
+                           ({"gemm_epilogue": "fused", "grouped_matmul": "xla"}, False)):
+        with generation.assumed("sm90"), generation.chosen(**choices), tuning.seen() as launched:
+            jax.jit(algebra.rewritten(converted_gradient, kernels=True)).trace(rows, matrix)
+        assert any(isinstance(c.op, grouped_matmul.MosaicGmm)
+                   and c.arguments.arguments["hooks"].epilogue is not None for c in launched) == fused
+
+
 def _gated(x, w, up):
     """A gated product's region: the product's logistic gate times its side's rows."""
     product = fused_gemm.product(x, w, out_dtype=jnp.float32)
