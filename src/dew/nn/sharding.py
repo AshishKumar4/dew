@@ -43,7 +43,7 @@ import functools
 import math
 import types
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -77,6 +77,7 @@ from dew.mesh import (
     spec_partitions,
     summed_over as _summed_over,
     sums_taken,
+    whole_along as whole_along,
     with_partitions,
 )
 from dew.nn.derivative_kinds import KernelGlue
@@ -539,6 +540,13 @@ def split_positions(x: jax.Array, head_shape: tuple[int, int],
     return jax.tree.map(lambda out: out[:, :length], project(keyed, valued))
 
 
+def _newly_manual_axes(mesh: jax.sharding.AbstractMesh) -> frozenset[str]:
+    """Mesh axes not already manual or owned by an enclosing Explicit `vmap` (`explicit_mesh_axis_names`),
+    matching JAX's `shard_map` axis legality (row 19016)."""
+    owned = jax_core.get_axis_env().explicit_mesh_axis_names
+    return frozenset(axis for axis in mesh.axis_names if axis not in mesh.manual_axes and axis not in owned)
+
+
 def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs,
                                      out_specs) -> Callable[Arguments, Result]:
     """`local` in a `shard_map` over every axis the context leaves automatic.
@@ -572,7 +580,7 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
     against its replicated type).
     """
     mesh = jax.sharding.get_abstract_mesh()
-    manual = {axis for axis in mesh.axis_names if axis not in mesh.manual_axes}
+    manual = _newly_manual_axes(mesh)
     if not manual:
         return local
     mapped = jax.shard_map(local, in_specs=in_specs, out_specs=out_specs, axis_names=manual,
@@ -683,7 +691,8 @@ def shard_shapes(operands: Sequence[jax.Array | jax.ShapeDtypeStruct], specs
     the axes its spec names (`jax.sharding.NamedSharding.shard_shape`), whole off a mesh or where the
     context holds every axis manual already."""
     mesh = jax.sharding.get_abstract_mesh()
-    manual = [axis for axis in mesh.axis_names if axis not in mesh.manual_axes]
+    newly = _newly_manual_axes(mesh)
+    manual = [axis for axis in mesh.axis_names if axis in newly]
     if not manual:
         return tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in operands)
     # The axes the map holds manual alone: an axis an outer map holds manual already is no shard here, and a
@@ -1268,12 +1277,73 @@ def drop_leading(sharding: jax.sharding.NamedSharding, count: int = 1, *,
                                       memory_kind=kind)
 
 
+def _broadcast_owned_bits(row: jax.Array, owns: jax.Array,
+                          lead_axes: tuple[str, ...]) -> jax.Array:
+    """Broadcast `row` from the single shard along `lead_axes` where `owns` is True without floating-point
+    arithmetic, preserving exact bit patterns including `-0.0`, subnormals, and NaN payloads."""
+    dt = row.dtype
+    if dt == jnp.bool_:
+        contrib = jnp.where(owns, row.astype(jnp.uint8), jnp.uint8(0))
+        return jax.lax.psum(contrib, lead_axes) != 0
+    if jnp.issubdtype(dt, jnp.complexfloating):
+        real = _broadcast_owned_bits(row.real, owns, lead_axes)
+        imag = _broadcast_owned_bits(row.imag, owns, lead_axes)
+        return jax.lax.complex(real, imag)
+    itemsize = int(dt.itemsize)
+    uint_dtype = {1: jnp.uint8, 2: jnp.uint8, 4: jnp.uint32, 8: jnp.uint64}.get(itemsize)
+    if uint_dtype is None:
+        contrib = jnp.where(owns, row.astype(jnp.uint8), jnp.uint8(0))
+        return jax.lax.psum(contrib, lead_axes).astype(dt)
+    bits = jax.lax.bitcast_convert_type(row, uint_dtype)
+    contrib = jnp.where(owns, bits, uint_dtype(0))
+    return jax.lax.bitcast_convert_type(jax.lax.psum(contrib, lead_axes), dt)
+
+
+class _StageRowPlan(NamedTuple):
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh
+    lead_shape: tuple[int, ...]
+    lead_parts_exp: tuple[tuple[str, ...], ...]
+    lead_spec: jax.sharding.PartitionSpec
+    out_spec: jax.sharding.PartitionSpec
+    lead_axes: tuple[str, ...]
+
+
+def _take_stage_row(stacked: jax.Array, indices: jax.Array, plan: _StageRowPlan) -> jax.Array:
+    """Select a single indexed row across Explicit split leading axes inside one option-aware
+    `options.program`, passing normalized indices as a dynamic operand so repeated row reads compile once."""
+    def take_one(local, positions):
+        owns = jnp.ones((), dtype=bool)
+        local_offsets: list[jax.Array] = []
+        for dim, dim_axes in enumerate(plan.lead_parts_exp):
+            pos = positions[dim]
+            if not dim_axes:
+                local_offsets.append(pos)
+                continue
+            shards = math.prod(plan.mesh.shape[a] for a in dim_axes)
+            local_dim = plan.lead_shape[dim] // shards
+            rank = jax.lax.axis_index(dim_axes[0] if len(dim_axes) == 1 else dim_axes)
+            start = rank * local_dim
+            owns = owns & (pos >= start) & (pos < start + local_dim)
+            local_offsets.append(jnp.clip(pos - start, 0, local_dim - 1))
+        inner_mesh = jax.sharding.get_abstract_mesh()
+        inner_out = jax.sharding.NamedSharding(inner_mesh, plan.out_spec)
+        row = local.at[tuple(local_offsets)].get(out_sharding=inner_out)
+        return _broadcast_owned_bits(row, owns, plan.lead_axes)
+
+    return jax.shard_map(
+        take_one, mesh=plan.mesh, axis_names=frozenset(plan.lead_axes),
+        in_specs=(plan.lead_spec, jax.sharding.PartitionSpec()),
+        out_specs=jax.sharding.PartitionSpec(), check_vma=False,
+    )(stacked, indices)
+
+
 def leading_row(stacked, index: tuple[int, ...]):
     """`stacked`'s row at `index`, the indices of its leading (stacked) axes, taken where it lies: a JAX array
     an Explicit axis splits (a stage-local store's leaf on its `stage` axis, `StageLocal`) placed as its own
-    spec past those axes, as JAX's gather of an Explicit dimension needs stated (`out_sharding`); any other
-    array, a host array or a leaf read as it is read (`quantization.PackedDecode`, `StoredRow`) among them,
-    by its own indexing."""
+    spec past those axes (`drop_leading`), selecting the indexed row on its owning shard before communicating
+    only that single row across split leading axes instead of gathering the whole bank; any other array, a
+    host array or a leaf read as it is read (`quantization.PackedDecode`, `StoredRow`) among them, by its own
+    indexing."""
     if not index:
         return stacked
     placed = explicit_spec(stacked) if isinstance(stacked, jax.Array) else None
@@ -1281,8 +1351,27 @@ def leading_row(stacked, index: tuple[int, ...]):
         return stacked[index]
     raw = explicit_placement(jax.typeof(stacked))
     assert raw is not None
-    past = raw.spec.update(partitions=spec_partitions(placed.spec)[len(index):])
-    return stacked.at[index].get(out_sharding=jax.sharding.NamedSharding(placed.mesh, past))
+    out_sharding = drop_leading(raw, len(index))
+    parts = spec_partitions(raw.spec, stacked.ndim)
+    lead_parts = parts[:len(index)]
+    exp = frozenset(raw.mesh.explicit_axes) - frozenset(raw.mesh.manual_axes)
+    lead_parts_exp = tuple(tuple(a for a in mesh_axes(entry) if a in exp) for entry in lead_parts)
+    lead_axes = tuple(a for axes in lead_parts_exp for a in axes)
+    if not lead_axes:
+        return stacked.at[index].get(out_sharding=out_sharding)
+    lead_spec = jax.sharding.PartitionSpec(
+        *(axes if axes else None for axes in lead_parts_exp),
+        *(None,) * (stacked.ndim - len(index)),
+    )
+    normalized = jnp.asarray([pos % stacked.shape[dim] for dim, pos in enumerate(index)], dtype=jnp.int32)
+    plan = _StageRowPlan(
+        raw.mesh, tuple(stacked.shape[:len(index)]), lead_parts_exp, lead_spec,
+        out_sharding.spec, lead_axes,
+    )
+    from dew.nn.kernels.options import program
+
+    with typed_mesh(stacked):
+        return program(_take_stage_row, static_argnums=(2,))(stacked, normalized, plan)
 
 
 def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding | None:
@@ -1299,30 +1388,6 @@ def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding
         return None
     padded = spec_partitions(sharding.spec, x.ndim + trailing)
     return jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(*padded))
-
-
-def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
-    """`x` with its dimension `axis` whole on each device where an Explicit axis splits it, its other
-    dimensions placed as they were: the one reshard that makes a dimension whole, a local attention's
-    sequence (`dew.nn.local_attention`) and a packed projection's gate-and-up pair
-    (`dew.nn.activations.packed_gated_product`) alike (row 12224). The mesh axes that split `axis` move onto
-    dimension `onto`, after those splitting it already, where together they divide it (one all-to-all, each
-    device keeping its share of the work, row 12225), else are gathered."""
-    placed = explicit_spec(x)
-    if placed is None:
-        return x
-    entries = list(spec_partitions(placed.spec))
-    if entries[axis] is None:
-        return x
-    moved, entries[axis] = mesh_axes(entries[axis]), None
-    if onto is not None:
-        joined = (*mesh_axes(entries[onto]), *moved)
-        if x.shape[onto] % math.prod(placed.mesh.shape[name] for name in joined) == 0:
-            entries[onto] = joined[0] if len(joined) == 1 else joined
-    raw = explicit_placement(jax.typeof(x))
-    assert raw is not None
-    return jax.sharding.reshard(x, jax.sharding.NamedSharding(
-        placed.mesh, raw.spec.update(partitions=tuple(entries))))
 
 
 def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = (), *,
@@ -1789,11 +1854,12 @@ def computed_from(struct: jax.ShapeDtypeStruct, *operands) -> jax.ShapeDtypeStru
 
 
 def automatic_axes() -> tuple[str, ...]:
-    """The axes of the context's mesh larger than one device that no
-    `shard_map` holds manual: those over which XLA's partitioner, not a
-    kernel, would split an operand."""
+    """The axes of the context's mesh larger than one device that neither a
+    `shard_map` nor an enclosing Explicit `vmap` holds: those over which XLA's
+    partitioner, not a kernel, would split an operand (row 19016)."""
     mesh = jax.sharding.get_abstract_mesh()
-    return tuple(name for name in mesh.axis_names if mesh.shape[name] > 1 and name not in mesh.manual_axes)
+    newly = _newly_manual_axes(mesh)
+    return tuple(name for name in mesh.axis_names if mesh.shape[name] > 1 and name in newly)
 
 
 def per_shard(kernel: str) -> None:

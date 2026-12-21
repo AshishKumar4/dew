@@ -140,7 +140,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -168,6 +168,7 @@ from .sessions import (
     ADVANTAGES_KEY,
     OLD_LOG_PROBS_KEY,
     RESPONSE_MASK_KEY,
+    SUPPORT_KEY,
     TOKEN_REWARDS_KEY,
     Collector,
     Moments,
@@ -342,14 +343,16 @@ class Synchronous:
     lag = 0
 
     def __init__(self, collector: Collector, rescores: bool = False):
-        """`rescores` where the step's objective reads its proximal policy elsewhere than the collected
-        calls' raw likelihoods (its ratio at another `sampling_temperature`), so the packed rows are
-        rescored under it at the step's weights (`scored_rows`); False where those likelihoods are the
-        proximal policy's, drawn from the variables and the objective the step trains, so
-        `old_log_probs` are those and no rescoring forward runs."""
+        """Synchronous collection draws from the step's live variables; whether packed rows are rescored
+        is resolved per call from explicit `rescores`, recorded top-p support, or the live actor objective
+        (`rescores_for`; row 18991)."""
         self.collector = collector
-        self.rescores = rescores
+        self._rescores = rescores
         self._serial = 0
+
+    def rescores_for(self, actor: GRPOObjective | None, *, support: bool = False) -> bool:
+        """Whether `actor` reads its proximal policy elsewhere than the collected raw likelihoods."""
+        return bool(self._rescores or support or (actor is not None and _rescores(actor)))
 
     @property
     def width(self) -> int:
@@ -575,6 +578,11 @@ class Asynchronous:
         while live := pending():
             wait(live, return_when=FIRST_COMPLETED)
 
+    def rescores_for(self, actor: GRPOObjective | None, *, support: bool = False) -> bool:
+        """Asynchronous lagged draws always rescore under the trainer's current policy."""
+        del actor, support
+        return True
+
     rescores = True
     """The packed rows are rescored under the step's objective at its weights (`scored_rows`): a lagged
     collection's calls drew from earlier weights, so their likelihoods are the behavior policy's."""
@@ -611,11 +619,17 @@ def _rollout_actor[L, E](objective: Scorer | Objective[L, E]) -> tuple[GRPOObjec
     return None, None
 
 
+@runtime_checkable
 class Scorer(Protocol):
     """The objective a rollout's packed rows train (`RolloutScheduler.scorer`): whether its model computes a
     prefix rows share as each row's own, in a training step (`TokenScorer.shares_prefixes`)."""
 
     def shares_prefixes(self, train: bool = False) -> bool: ...
+
+
+def _objective_shares[L, E](objective: Scorer | Objective[L, E], fallback: bool) -> bool:
+    """Resolve prefix sharing from the complete live objective (honoring both actor and critic on PPO)."""
+    return objective.shares_prefixes(train=True) if isinstance(objective, Scorer) else fallback
 
 
 def reads_reference[L, E](objective: Scorer | Objective[L, E]) -> bool:
@@ -681,7 +695,7 @@ class RolloutScheduler:
                  credit: str = "session", support_capacity: int | None = None,
                  log: Callable[[SchedulerRecord], None] | None = None, varied: bool = False,
                  overlong: tuple[int, int] | None = None, generation_batches: int = 1,
-                 scorer: Scorer | None = None):
+                 scorer: Scorer | None = None, estimates_advantages: bool = True):
         for name, value, least in (("groups", groups, 2), ("oversample", oversample, 0),
                                    ("generation_batches", generation_batches, 1)):
             if type(value) is not int or value < least:
@@ -709,6 +723,7 @@ class RolloutScheduler:
                              "refused against, or collect through a PolicyCollector, which draws from each "
                              "step's own")
         self.scorer = scorer
+        self.estimates_advantages = estimates_advantages
         self.metrics: dict[str, float] = {}
         self._branch: str | None = None
         self._owned: tuple[Callable[[], None], ...] = ()
@@ -751,7 +766,7 @@ class RolloutScheduler:
         collection's are, so its unchanged weights give a ratio of 1."""
         collector = PolicyCollector(objective, reward, decode, max_new_tokens,
                                     Sampling() if sampling is None else sampling)
-        return cls(Synchronous(collector, rescores=_rescores(objective)),
+        return cls(Synchronous(collector),
                    tasks=prompt_tasks, groups=groups, estimator=estimator, truncation=truncation, log=log,
                    varied=varied, overlong=overlong, admit=admit, generation_batches=generation_batches,
                    scorer=objective)
@@ -839,7 +854,7 @@ class RolloutScheduler:
         cache = PagedKV(layout=layout) if layout is not None and layout.page_size is not None else None
         collector = EpisodeCollector(policy, environment, verifier, max_prompt_tokens, max_new_tokens,
                                      max_turns, sampling, record, journal, cache=cache)
-        return cls(Synchronous(collector, rescores=_rescores(objective)), groups=groups, credit=credit,
+        return cls(Synchronous(collector), groups=groups, credit=credit,
                    log=log, scorer=objective)
 
     @property
@@ -903,7 +918,8 @@ class RolloutScheduler:
         tally.resubmitted[cause] += 1
         redraw()
 
-    def _harvest(self, entry: _Entry, group: _Group, updates: int, tally: _Tally) -> None:
+    def _harvest(self, entry: _Entry, group: _Group, updates: int, tally: _Tally, *,
+                 share: bool) -> None:
         """Move one group's finished rollouts into it, replacing what cannot be admitted.
 
         A group stops taking rollouts once it is full or abandoned; its
@@ -926,10 +942,10 @@ class RolloutScheduler:
             if sample.future.cancelled():
                 self._replace(group, sample, "cancelled", tally)
             else:
-                self._settle(entry, group, sample, sample.future.result(), updates, tally)
+                self._settle(entry, group, sample, sample.future.result(), updates, tally, share=share)
 
     def _settle(self, entry: _Entry, group: _Group, sample: _Sample, rollout: Session, updates: int,
-                tally: _Tally) -> None:
+                tally: _Tally, *, share: bool) -> None:
         """Admit one finished rollout into its group, or replace it."""
         if rollout.status in (Status.INFRA_ERROR, Status.CANCELLED):
             self._replace(group, sample, rollout.status.value, tally)
@@ -947,9 +963,9 @@ class RolloutScheduler:
         finished = sample.finished[0] if sample.finished else time.perf_counter()
         group.latencies.append(finished - sample.started)
         if len(group.done) == self.groups:
-            self._fit(entry, group, tally)
+            self._fit(entry, group, tally, share=share)
 
-    def _fit(self, entry: _Entry, group: _Group, tally: _Tally) -> None:
+    def _fit(self, entry: _Entry, group: _Group, tally: _Tally, *, share: bool) -> None:
         """Admit a complete group when its chains fit the batch's rows beside those admitted before
         it; cut it otherwise.
 
@@ -962,7 +978,7 @@ class RolloutScheduler:
         home = entry.packs or entry
         width, rows = self.acquisition.width, self.acquisition.rows(len(home.tasks), self.groups)
         # Read once: each admission plans the rows from the groups' plans, never their chains again.
-        plan = planned(group.done, width, truncation=self.truncation, share=self.share,
+        plan = planned(group.done, width, truncation=self.truncation, share=share,
                        first=sum(len(held.lengths) for held in home.plans))
         alone = planned_rows([plan], width)
         if alone > rows:
@@ -989,7 +1005,7 @@ class RolloutScheduler:
         real = sum(group.real for group in home.groups)
         return real if self.admit is None else min(self.admit, real)
 
-    def _admit(self, entry: _Entry, updates: int, tally: _Tally) -> None:
+    def _admit(self, entry: _Entry, updates: int, tally: _Tally, *, share: bool) -> None:
         """Wait until the call's first entry holds its `_target` complete groups that fit, or `entry`
         has none left to complete, then cancel the rest of `entry`'s."""
         home = entry.packs or entry
@@ -1000,7 +1016,7 @@ class RolloutScheduler:
             pending = [group for group in entry.groups
                        if group.real and not group.abandoned and len(group.done) < self.groups]
             for group in pending:
-                self._harvest(entry, group, updates, tally)
+                self._harvest(entry, group, updates, tally, share=share)
             pending = [group for group in pending if not group.abandoned and len(group.done) < self.groups]
             if len(home.complete) >= target or not pending:
                 return []
@@ -1075,9 +1091,7 @@ class RolloutScheduler:
                              "its stream (further=), and this call was handed none")
         self._own_policy(objective)
         actor, subtree = _rollout_actor(objective)
-        if self.acquisition.rescores and actor is None:
-            raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
-                            f"{type(objective).__name__}")
+        share = _objective_shares(objective, self.share)
         # The reward pays the step's objective's reference penalty where it states one: the rule the trainer
         # reads to copy the reference onto the devices the call samples on (`reads_reference`).
         penalized = reads_reference(objective)
@@ -1091,21 +1105,37 @@ class RolloutScheduler:
         self._counted(entries, snapshot.step)
         acquiring = self.acquisition.acquires(partition)
         rollouts, latencies, groups, tally, waited, drawn = self._admitted(
-            mesh, entries, snapshot, partition, acquiring, further)
+            mesh, entries, snapshot, partition, acquiring, further, share=share)
         sampling = partition.reader == 0
         mine = rollouts if sampling else []
-        # Rewards that pay the reference penalty are known once the packed rows are scored (`_penalized`).
+        # Estimate advantages once: skip during pack when `_penalized` or an outer estimator (PPO GAE)
+        # owns the final advantages (row 19005).
+        estimate_at_pack = self.estimates_advantages and not penalized
         whitening = (self._whitening(mesh, mine, None)
-                     if self.estimator == "global" and not penalized else None)
+                     if self.estimator == "global" and estimate_at_pack else None)
         # A share's packing that fails (a support past its capacity) fails every process, not one.
         packed = _within(mesh, "rollout packing",
-                         lambda: self._packed(entries[0], rollouts, whitening=whitening) if sampling else {})
+                         lambda: self._packed(entries[0], rollouts, whitening=whitening,
+                                              share=share, estimate=estimate_at_pack) if sampling else {})
         if mesh is not None:
             packed = first_reader_batch(mesh, agreed_records(packed, self.support_capacity))
-        if self.acquisition.rescores and actor is not None:
+        # Decide proximal scoring once at the agreed packed-batch boundary so mixed multi-share batches
+        # (e.g. one share with top-p support and one without) keep identical schemas across every rank.
+        rescores = self.acquisition.rescores_for(actor, support=SUPPORT_KEY in packed)
+        if rescores and actor is None:
+            raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
+                            f"{type(objective).__name__}")
+        if rescores and actor is not None:
             # At the updates the step's loss reads its policy at (`Objective.progress`).
             packed[OLD_LOG_PROBS_KEY] = scored_rows(actor, state.variables, packed, Progress(state.updates),
                                                     subtree=subtree)
+        else:
+            packed = _within(mesh, "rollout packing", lambda: (
+                {**packed, OLD_LOG_PROBS_KEY: sampled_values(
+                    packed, lambda index, call: _recorded(rollouts[index], call))}
+                if sampling else packed))
+            if mesh is not None:
+                packed = first_reader_batch(mesh, packed)
         if penalized and actor is not None:
             packed = self._penalized(state, mesh, mine if sampling else None, packed, actor, subtree=subtree)
         if sampling:
@@ -1125,7 +1155,7 @@ class RolloutScheduler:
         return packed
 
     def _admitted(self, mesh, entries: Sequence[_Entry], snapshot: Snapshot, partition: DataPartition,
-                  acquiring: bool, further: Callable[[], Batch | None] | None
+                  acquiring: bool, further: Callable[[], Batch | None] | None, *, share: bool
                   ) -> tuple[list[Session], list[float], int, _Tally, float, int]:
         """This process's admitted rollouts for the call, their latencies, the group count, the tally,
         the wait and the data batches drawn. The call's first entry is its step's batch, whose rows
@@ -1145,7 +1175,7 @@ class RolloutScheduler:
             for pending in opened:
                 self.acquisition.open(pending, self.groups + self.oversample, keyed)
             if admitting:
-                self._admit(opened[0], snapshot.updates, tally)
+                self._admit(opened[0], snapshot.updates, tally, share=share)
             else:
                 self.acquisition.waited(list)
 
@@ -1208,21 +1238,24 @@ class RolloutScheduler:
         # At the progress the proximal column is read at, so the penalty is nil where the weights are alike.
         reference = scored_rows(objective, frozen, packed, Progress(state.updates), subtree=subtree)
         calls = None if rollouts is None else SampledCalls(packed)
-        shaping = None if calls is None else calls.penalties(rollouts or (), reference, objective.reward_kl)
-        whitening = self._whitening(mesh, rollouts or [], shaping) if self.estimator == "global" else None
+        ratios = None if calls is None else calls.sampled_ratios(reference)
+        shaping = (None if calls is None or not self.estimates_advantages
+                   else calls.penalties(rollouts or (), reference, objective.reward_kl, ratios=ratios))
+        whitening = (self._whitening(mesh, rollouts or [], shaping)
+                     if self.estimates_advantages and self.estimator == "global" else None)
 
         def priced() -> dict[str, np.ndarray]:
-            if calls is None or rollouts is None:
+            if calls is None or rollouts is None or ratios is None:
                 return packed
-            values = advantages(rollouts, self.estimator, truncation=self.truncation, credit=self.credit,
-                                overlong=self.overlong, shaping=shaping, whitening=whitening)
-            updated = {**packed, ADVANTAGES_KEY: calls.placed(values)}
+            updated = dict(packed)
+            if self.estimates_advantages:
+                values = advantages(rollouts, self.estimator, truncation=self.truncation,
+                                    credit=self.credit, overlong=self.overlong, shaping=shaping,
+                                    whitening=whitening)
+                updated[ADVANTAGES_KEY] = calls.placed(values)
             if TOKEN_REWARDS_KEY in packed:
                 rewards = np.array(packed[TOKEN_REWARDS_KEY], np.float32, copy=True)
-                old = np.asarray(packed[OLD_LOG_PROBS_KEY], np.float64)
-                ref = np.asarray(reference, np.float64)
-                rewards[calls.sampled] -= (objective.reward_kl * (old[calls.sampled] - ref[calls.sampled])
-                                           ).astype(np.float32)
+                rewards[calls.sampled] -= (objective.reward_kl * ratios).astype(np.float32)
                 updated[TOKEN_REWARDS_KEY] = rewards
             return updated
 
@@ -1230,20 +1263,19 @@ class RolloutScheduler:
         return packed if mesh is None else first_reader_batch(mesh, packed)
 
     def _packed(self, entry: _Entry, rollouts: Sequence[Session], *,
-                whitening: tuple[float, float] | None = None) -> dict[str, np.ndarray]:
-        """The admitted rollouts packed into this call's rows, with the proximal likelihoods the
-        calls recorded where the acquisition drew them from the step's variables."""
+                whitening: tuple[float, float] | None = None,
+                share: bool | None = None,
+                estimate: bool = True) -> dict[str, np.ndarray]:
+        """The admitted rollouts packed into this call's rows; proximal likelihoods are attached
+        uniformly after cross-rank schema agreement (`sampled`)."""
         packed = pack(rollouts, self.acquisition.width,
                       rows=self.acquisition.rows(len(entry.tasks), self.groups),
                       estimator=self.estimator, truncation=self.truncation, credit=self.credit,
                       support_capacity=self.support_capacity, overlong=self.overlong, whitening=whitening,
-                      share=self.share)
+                      share=self.share if share is None else share, estimate=estimate)
         if entry.passes is not None:
             # Every row at the count its groups drew at, which its scoring and its step's microbatches read.
             packed[LOOP_PASSES] = np.full(rows_of(packed), entry.passes, np.int32)
-        if not self.acquisition.rescores:
-            packed[OLD_LOG_PROBS_KEY] = sampled_values(
-                packed, lambda index, call: _recorded(rollouts[index], call))
         return packed
 
 

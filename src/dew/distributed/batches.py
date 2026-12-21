@@ -40,6 +40,7 @@ from dew.data.dataset import (
     row_field,
     typed,
 )
+from dew.data.preferences import IDS_KEY
 from dew.distributed.placement import Placement, allocated_bytes, placeable, placed_shapes
 from dew.mesh import SEQUENCE_AXIS, batch_axes, bound_rules, held_rules
 from dew.nn.inputs import filled_validity
@@ -128,11 +129,18 @@ def batch_shardings(mesh: Mesh | AbstractMesh, batch: Batch) -> Placement[Batch]
     rows = batch_axes(mesh) or None
     sequence_size = mesh.shape.get(SEQUENCE_AXIS, 1)
     sequence = SEQUENCE_AXIS if sequence_size > 1 else None
+    # A halved preference batch holds `(rows, 2, width)` per pair: axis 1 is the pair halves and axis 2 is
+    # the sequence, never axis 1.
+    halved_shape = (np.shape(batch[IDS_KEY]) if isinstance(batch, Mapping) and IDS_KEY in batch
+                    and len(np.shape(batch[IDS_KEY])) == 3 and np.shape(batch[IDS_KEY])[1] == 2 else None)
 
     def leaf_sharding(path, leaf):
         shape = np.shape(leaf)
         if not shape:
             return NamedSharding(mesh, P())
+        if halved_shape is not None and shape == halved_shape:
+            return NamedSharding(mesh, P(rows, None, sequence) if sequence is not None
+                                 and shape[2] % sequence_size == 0 else P(rows))
         counts = bool(path) and isinstance(path[0], jax.tree_util.DictKey) and path[0].key in ROW_COUNTS
         if sequence is not None and not counts and len(shape) in (2, 3) and shape[1] % sequence_size == 0:
             return NamedSharding(mesh, P(rows, sequence))

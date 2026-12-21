@@ -280,13 +280,64 @@ def test_a_synchronous_collection_rescores_a_ratio_read_at_another_temperature()
     for proximal, scored in seen:
         np.testing.assert_array_equal(proximal, scored)
 
-    # Row 17805: PPOObjective's actor sampling_temperature and reward_kl flow through PPORollout /
-    # RolloutScheduler: PPORollout rescores old_log_probs at the actor's temperature and wires the reference
-    # KL penalty into token_rewards before GAE.
+    # Row 18991: `Synchronous` resolves rescoring dynamically from the live actor objective rather than
+    # freezing construction-time `sampling_temperature` (so a collector built at 1.0 still rescores when
+    # invoked under a 0.7 live objective, and vice versa).
+    from dew.objectives.rl import scheduler as sched_mod, sessions as sessions_mod
+
+    plain_obj = GRPOObjective(TinyHead(vocab_size=vocab), 8 + 4 - 1, sampling_temperature=1.0)
+    plain_sched = collected(plain_obj)
+    tr_temp = Trainer(tempered, optax.sgd(0.0), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+    st_temp, _, _ = tr_temp.place()
+    first_prompt = next(iter(data))
+    live_packed = plain_sched(st_temp, first_prompt, jax.random.key(11), objective=tempered)
+    np.testing.assert_array_equal(
+        np.asarray(live_packed[OLD_LOG_PROBS_KEY]),
+        scored_rows(tempered, st_temp.variables, live_packed, Progress(st_temp.updates)))
+
+    # Row 19005: penalized GRPO runs `advantages` once (never discarding a pre-penalty pack estimate), and
+    # PPO runs `advantages` zero times (GAE alone owns PPO advantages) while keeping exact float64 parity.
+    kl_grpo = GRPOObjective(TinyHead(vocab_size=vocab), 8 + 4 - 1, sampling_temperature=0.7, reward_kl=0.5)
+    tr_kl = Trainer(kl_grpo, optax.sgd(0.0), key=jax.random.key(0),
+                    advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+    st_kl, _, _ = tr_kl.place()
+    kl_sched = collected(kl_grpo)
+    adv_calls = 0
+    real_adv = sessions_mod.advantages
+
+    def count_adv(*args, **kwargs):
+        nonlocal adv_calls
+        adv_calls += 1
+        return real_adv(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sessions_mod, "advantages", count_adv)
+        mp.setattr(sched_mod, "advantages", count_adv)
+        kl_sched(st_kl, first_prompt, jax.random.key(12), objective=kl_grpo)
+    assert adv_calls == 1, adv_calls
+    _check_ppo_rescoring_and_kl_advantage_skip(sched_mod, sessions_mod)
+
+
+def _check_ppo_rescoring_and_kl_advantage_skip(sched_mod, sessions_mod) -> None:
+    """Row 17805 + 19005: PPOObjective's actor sampling_temperature and reward_kl flow through PPORollout /
+    RolloutScheduler without running GRPO advantage estimation (`adv_calls == 0`)."""
+    import dataclasses
+
     from episode_support import build_ppo
 
+    from dew.nn.progress import Progress
     from dew.objectives.rl.ppo import RETURNS_KEY, PPOObjective
+    from dew.objectives.rl.scheduler import scored_rows
     from dew.objectives.rl.sessions import RESPONSE_MASK_KEY, TOKEN_REWARDS_KEY
+
+    adv_calls = 0
+    real_adv = sessions_mod.advantages
+
+    def count_adv(*args, **kwargs):
+        nonlocal adv_calls
+        adv_calls += 1
+        return real_adv(*args, **kwargs)
 
     ppo_plain, plain_rollout = build_ppo(sampling_temperature=0.7)
     ppo_kl, kl_rollout = build_ppo(sampling_temperature=0.7, reward_kl=0.5)
@@ -295,22 +346,28 @@ def test_a_synchronous_collection_rescores_a_ratio_read_at_another_temperature()
     assert kl_rollout.reads_reference(ppo_kl.objective)
     plain_state, _, _ = ppo_plain.place()
     task_batch = {"task_id": np.asarray([31, 32], np.int32)}
-    ppo_packed = plain_rollout(plain_state, task_batch, jax.random.key(5), objective=ppo_plain.objective)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sessions_mod, "advantages", count_adv)
+        mp.setattr(sched_mod, "advantages", count_adv)
+        ppo_packed = plain_rollout(plain_state, task_batch, jax.random.key(5), objective=ppo_plain.objective)
+    assert adv_calls == 0, adv_calls
     rescored = scored_rows(ppo_plain.objective.actor, plain_state.variables, ppo_packed,
                            Progress(plain_state.updates), subtree="policy")
     np.testing.assert_array_equal(np.asarray(ppo_packed[OLD_LOG_PROBS_KEY]), rescored)
 
-    import dataclasses
-
     kl_state, _, _ = ppo_kl.place()
-    # Perturb live policy away from frozen EMA reference so old_log_probs != ref_log_probs.
     shifted_policy = jax.tree.map(
         lambda a: a + jnp.asarray(0.25, a.dtype) if jnp.issubdtype(a.dtype, jnp.floating) else a,
         kl_state.variables["params"]["policy"])
     diverged_params = {**kl_state.variables["params"], "policy": shifted_policy}
     diverged = dataclasses.replace(kl_state, variables={**kl_state.variables, "params": diverged_params})
     unpenalized_batch = plain_rollout(diverged, task_batch, jax.random.key(5), objective=ppo_plain.objective)
-    penalized_batch = kl_rollout(diverged, task_batch, jax.random.key(5), objective=ppo_kl.objective)
+    adv_calls = 0
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sessions_mod, "advantages", count_adv)
+        mp.setattr(sched_mod, "advantages", count_adv)
+        penalized_batch = kl_rollout(diverged, task_batch, jax.random.key(5), objective=ppo_kl.objective)
+    assert adv_calls == 0, adv_calls
     ref_lp = scored_rows(ppo_kl.objective.actor, diverged.averaged, penalized_batch,
                          Progress(diverged.updates), subtree="policy")
     sampled_mask = np.asarray(penalized_batch[RESPONSE_MASK_KEY]) > 0
@@ -321,6 +378,145 @@ def test_a_synchronous_collection_rescores_a_ratio_read_at_another_temperature()
     np.testing.assert_array_equal(np.asarray(penalized_batch[TOKEN_REWARDS_KEY]), expected_rewards)
     assert not np.array_equal(np.asarray(penalized_batch[RETURNS_KEY]),
                               np.asarray(unpenalized_batch[RETURNS_KEY]))
+    _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch)
+
+
+def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
+    """Verify PPO critic `ForkedCalls` contract on live `share`, unified admission+pack share policy on phase
+    switch, and unit-temperature synchronous rescoring when rollouts carry recorded top-p support."""
+    import dataclasses
+
+    import optax
+    from flax import linen as nn
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.progress import Progress
+    from dew.objectives.rl.ppo import PPOObjective
+    from dew.objectives.rl.scheduler import RolloutScheduler, Synchronous, scored_rows
+    from dew.objectives.rl.sessions import FORK_PARENTS_KEY, SUPPORT_KEY, Call, Session, Status
+    from dew.training import Layout, MeshSpec, Trainer
+
+    class _NoForkCritic(nn.Module):
+        @nn.compact
+        def __call__(self, ids, *, segment_ids=None, positions=None, train: bool = False):
+            del segment_ids, positions, train
+            return jnp.zeros(ids.shape, jnp.float32)
+
+    fork_actor = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=2,
+                                   mlp_features=16, max_seq_len=16)
+    ppo_nofork = PPOObjective(fork_actor, 12, critic=_NoForkCritic())
+    assert ppo_nofork.actor.shares_prefixes(train=True) and not ppo_nofork.shares_prefixes(train=True)
+    assert sched_mod._objective_shares(ppo_nofork, fallback=True) is False
+    assert sched_mod._objective_shares(ppo_nofork.actor, fallback=False) is True
+
+    class _SupportCollector:
+        width = 12
+
+        def __init__(self, *, record_support: bool = True):
+            self.record_support = record_support
+
+        def rows(self, tasks: int, samples: int) -> int:
+            return tasks * samples
+
+        def collect(self, snapshot, tasks, samples: int):
+            del snapshot
+            out = []
+            for task in tasks:
+                group = []
+                for idx in range(samples):
+                    call = Call(
+                        (1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0,
+                        raw_log_probs=(-1.25, -1.75),
+                        support=((4, 5, 6), (5, 6, 7)) if self.record_support else None,
+                    )
+                    group.append(Session(task=str(task.id), group=str(task.id), sample=idx, attempt=0,
+                                         calls=(call,), reward=float(idx), status=Status.COMPLETED))
+                out.append(group)
+            return out
+
+    actor_unit = GRPOObjective(fork_actor, 11, sampling_temperature=1.0)
+    one_mesh = MeshSpec().build(jax.devices()[:1])
+    unit_state, _, _ = Trainer(
+        actor_unit, optax.sgd(0.0), mesh=one_mesh, key=jax.random.key(0),
+        advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
+    ).place()
+    seen_shares: list[bool] = []
+    real_planned = sched_mod.planned
+
+    def spy_planned(*args, **kwargs):
+        seen_shares.append(bool(kwargs.get("share")))
+        return real_planned(*args, **kwargs)
+
+    # Construction scorer refuses sharing (`ppo_nofork`), while live objective enables it (`actor_unit`).
+    sched = RolloutScheduler(Synchronous(_SupportCollector()), groups=2, scorer=ppo_nofork,
+                             support_capacity=24)
+    rescores_pos = True
+    assert sched.share is False and Synchronous(_SupportCollector(), rescores_pos).rescores_for(None)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sched_mod, "planned", spy_planned)
+        packed = sched(unit_state, task_batch, jax.random.key(9), objective=actor_unit)
+    assert seen_shares and all(seen_shares)
+    assert FORK_PARENTS_KEY in packed and SUPPORT_KEY in packed
+    expected_lp = scored_rows(actor_unit, unit_state.variables, packed, Progress(unit_state.updates))
+    np.testing.assert_array_equal(np.asarray(packed[OLD_LOG_PROBS_KEY]), expected_lp)
+    # Configuring `support_capacity` when the collected batch records no support must NOT trigger a
+    # redundant policy forward; recorded `raw_log_probs` are reused directly.
+    no_support_sched = RolloutScheduler(Synchronous(_SupportCollector(record_support=False)), groups=2,
+                                        scorer=actor_unit, support_capacity=24)
+    score_calls = 0
+
+    def forbid_scored_rows(*_args, **_kwargs):
+        nonlocal score_calls
+        score_calls += 1
+        raise AssertionError("unit-temperature synchronous rollout without support must not rescore")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sched_mod, "scored_rows", forbid_scored_rows)
+        packed_plain = no_support_sched(unit_state, task_batch, jax.random.key(11), objective=actor_unit)
+    assert score_calls == 0 and SUPPORT_KEY not in packed_plain
+    _check_mixed_share_support_agreement(sched_mod, no_support_sched, unit_state, task_batch, actor_unit)
+    # Invoking the same scheduler under `ppo_nofork` keeps `share=False` in both admission and pack.
+    seen_shares.clear()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sched_mod, "planned", spy_planned)
+        packed_nf = sched(
+            dataclasses.replace(unit_state, variables={"params": {"policy": unit_state.variables["params"]}}),
+            task_batch, jax.random.key(10), objective=ppo_nofork,
+        )
+    assert seen_shares and not any(seen_shares)
+    assert FORK_PARENTS_KEY not in packed_nf
+
+
+def _check_mixed_share_support_agreement(sched_mod, no_support_sched, unit_state, task_batch,
+                                         actor_unit) -> None:
+    """Mixed multi-share batch: peer share records support while local share records none; `_packed` must
+    not inject `OLD_LOG_PROBS_KEY` before `agreed_records`, and the agreed batch rescores uniformly."""
+    from dew import _coordination
+    from dew.nn.progress import Progress
+    from dew.objectives.rl.scheduler import scored_rows
+    from dew.objectives.rl.sessions import SUPPORT_KEY
+
+    real_first_reader = sched_mod.first_reader_batch
+    seen_before_rescore: list[bool] = []
+
+    def spy_first_reader(mesh_in, batch_in):
+        seen_before_rescore.append(OLD_LOG_PROBS_KEY in batch_in)
+        return real_first_reader(mesh_in, batch_in)
+
+    def peer_with_support(val):
+        if isinstance(val, dict) and "support" in val:
+            return [{"routing": None, "support": True, "documents": None, "head": None}, val]
+        return [val]
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_coordination, "from_every_process", peer_with_support)
+        mp.setattr(sched_mod, "first_reader_batch", spy_first_reader)
+        packed_mixed = no_support_sched(unit_state, task_batch, jax.random.key(12), objective=actor_unit)
+    assert seen_before_rescore == [False], seen_before_rescore
+    assert SUPPORT_KEY in packed_mixed and OLD_LOG_PROBS_KEY in packed_mixed
+    expected_mixed_lp = scored_rows(actor_unit, unit_state.variables, packed_mixed,
+                                    Progress(unit_state.updates))
+    np.testing.assert_array_equal(np.asarray(packed_mixed[OLD_LOG_PROBS_KEY]), expected_mixed_lp)
 
 
 COUNT_HIGH = 11

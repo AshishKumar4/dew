@@ -268,15 +268,37 @@ def anchor_mesh_scope(
     return jax.sharding.use_abstract_mesh(abstract), abstract
 
 
+def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
+    """`x` with its dimension `axis` whole on each device where an Explicit axis splits it, its other
+    dimensions placed as they were: the one reshard that makes a dimension whole, a local attention's
+    sequence (`dew.nn.local_attention`), a packed projection's gate-and-up pair
+    (`dew.nn.activations.packed_gated_product`), and an indivisible sequence slice (`slice_sequence`) alike
+    (rows 12224, 19014). The mesh axes that split `axis` move onto dimension `onto`, after those splitting
+    it already, where together they divide it (one all-to-all, each device keeping its share of the work,
+    row 12225), else are gathered."""
+    placed = explicit_placement(jax.typeof(x))
+    if placed is None or not (spec_axes(placed.spec) & set(placed.mesh.explicit_axes)):
+        return x
+    entries = list(spec_partitions(placed.spec, x.ndim))
+    if entries[axis] is None:
+        return x
+    moved, entries[axis] = mesh_axes(entries[axis]), None
+    if onto is not None:
+        joined = (*mesh_axes(entries[onto]), *moved)
+        if x.shape[onto] % math.prod(placed.mesh.shape[name] for name in joined) == 0:
+            entries[onto] = joined[0] if len(joined) == 1 else joined
+    return jax.sharding.reshard(x, jax.sharding.NamedSharding(
+        placed.mesh, with_partitions(placed.spec, tuple(entries))))
+
+
 def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None = None) -> jax.Array:
-    """Slice `values[:, start:stop]` along axis 1 while handling Explicit sequence splits: gathers axis 1
-    when slicing shifts across shard boundaries (`start % shards != 0`) or yields a width indivisible by
-    axis 1's shard count, restoring the Explicit sequence split whenever the result width divides it
-    (rows 18806, 18981)."""
+    """Slice `values[:, start:stop]` along axis 1 while handling Explicit sequence splits: slices directly
+    whenever the sliced width divides axis 1's Explicit shard count (preserving the split without gathering),
+    and shares the indivisible-width gather with `whole_along` (rows 18806, 18981, 19014)."""
     placed = explicit_placement(jax.typeof(values))
     if placed is None or values.ndim < 2:
         return values[:, start:stop]
-    entries = list(spec_partitions(placed.spec, values.ndim))
+    entries = spec_partitions(placed.spec, values.ndim)
     seq_axes = tuple(a for a in mesh_axes(entries[1]) if a in placed.mesh.explicit_axes)
     if not seq_axes:
         return values[:, start:stop]
@@ -285,10 +307,9 @@ def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None
         return values
     width = max(0, hi - lo)
     shards = math.prod(placed.mesh.shape[a] for a in seq_axes)
-    entries[1] = None
-    whole = jax.sharding.reshard(values, jax.sharding.NamedSharding(
-        placed.mesh, with_partitions(placed.spec, tuple(entries))))
-    sliced = whole[:, lo:hi]
+    if width % shards == 0 and not placed.spec.unreduced:
+        return values.at[:, lo:hi].get(out_sharding=placed)
+    sliced = whole_along(values, 1)[:, lo:hi]
     return jax.sharding.reshard(sliced, placed) if width % shards == 0 else sliced
 
 
@@ -332,37 +353,14 @@ def sums_taken[T](tree: T, *, axes: Collection[str] | None = None) -> T:
     return jax.tree.map(taken, tree)
 
 
-def _strip_explicit_reduced(arrays: tuple[jax.Array, ...],
-                            mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
-                            exp_axes: frozenset[str]) -> tuple[jax.Array, ...]:
-    """Strip Explicit `reduced` metadata once per unique operand before entering `auto_axes`."""
-    stripped: dict[int, jax.Array] = {}
-    out: list[jax.Array] = []
-    for leaf in arrays:
-        lp = explicit_placement(jax.typeof(leaf))
-        if lp is not None and (red := lp.spec.reduced & exp_axes):
-            if id(leaf) not in stripped:
-                parts = spec_partitions(kept_axes(lp.spec, exp_axes.__contains__), leaf.ndim)
-                full_in = with_partitions(lp.spec, parts, over=exp_axes)
-                plain = jax.sharding.PartitionSpec(*parts)
-                stripped[id(leaf)] = jax.shard_map(
-                    lambda y: y, mesh=mesh, axis_names=frozenset(spec_axes(full_in)) | red,
-                    in_specs=(full_in,), out_specs=plain, check_vma=False,
-                )(leaf)
-            out.append(stripped[id(leaf)])
-        else:
-            out.append(leaf)
-    return tuple(out)
-
-
 def inferred_like[**Given, Out](function: Callable[Given, Out],
                                 like: jax.Array | jax.sharding.PartitionSpec) -> Callable[Given, Out]:
     """`function` traced with the mesh's Explicit axes automatic (`jax.sharding.auto_axes`), each of its
     results placed as `like` is on its leading dimensions, the rest whole, where an Explicit axis splits
     `like` or any array leaf in the call's arguments (positional or keyword, marshalled positionally so
     `auto_axes` converts every array argument while keeping non-array values static); `function` itself
-    otherwise. When no ambient mesh is active, binds the chosen split anchor's concrete or abstract mesh via
-    `anchor_mesh_scope` so both come from the same anchor (row 18822)."""
+    otherwise. Resolves partial sums once and relies on JAX's `auto_axes`/`reshard` boundary to strip and
+    restore `reduced` metadata without identity `shard_map`s (rows 18822, 19017)."""
     target: Callable[..., Out] = function
 
     def call(*args: Given.args, **kwargs: Given.kwargs) -> Out:
@@ -384,7 +382,7 @@ def inferred_like[**Given, Out](function: Callable[Given, Out],
         if effective is None or not effective.explicit_axes:
             return function(*args, **kwargs)
         # One spec for every result, preserving `reduced` metadata on `like` while never stamping
-        # `unreduced` onto `auto_axes` replicas (rows 18807, 18819, 18979).
+        # `unreduced` onto `auto_axes` replicas (rows 18807, 18819, 18979, 19017).
         if isinstance(like, jax.sharding.PartitionSpec):
             out_spec = like
         else:
@@ -400,42 +398,25 @@ def inferred_like[**Given, Out](function: Callable[Given, Out],
             re_args, re_kwargs = jax.tree_util.tree_unflatten(treedef, filled)
             return target(*re_args, **re_kwargs)
 
-        plain_spec = jax.sharding.PartitionSpec(*out_spec.partitions)
-        out_sharding: jax.sharding.NamedSharding | jax.sharding.PartitionSpec = (
-            jax.sharding.NamedSharding(effective, plain_spec) if ambient_empty else plain_spec
-        )
         exp_axes = frozenset(effective.explicit_axes)
-        meta_axes = frozenset(out_spec.reduced) & exp_axes
+        out_meta = with_partitions(out_spec, out_spec.partitions, over=out_spec.reduced & exp_axes)
+        out_sharding: jax.sharding.NamedSharding | jax.sharding.PartitionSpec = (
+            jax.sharding.NamedSharding(effective, out_meta) if ambient_empty else out_meta
+        )
 
         with scope:
             # Consume partial sums once across all operands before deciding whether Auto placement is needed.
             resolved_dynamic = sums_taken(dynamic, axes=exp_axes)
             needs_auto = bool(
-                (spec_axes(out_spec) | out_spec.reduced) & exp_axes
+                (spec_axes(out_meta) | out_meta.reduced) & exp_axes
                 or any((lp := explicit_placement(jax.typeof(leaf))) is not None
                        and ((spec_axes(lp.spec) | lp.spec.reduced) & exp_axes)
                        for leaf in resolved_dynamic)
             )
             if not needs_auto:
                 return rebuilt(*resolved_dynamic)
-            plain_dynamic = _strip_explicit_reduced(resolved_dynamic, effective, exp_axes)
-            placed_out = jax.sharding.auto_axes(axes=effective.explicit_axes,
-                                                out_sharding=out_sharding)(rebuilt)(*plain_dynamic)
-            if not meta_axes:
-                return placed_out
-
-            def _attach_meta(leaf):
-                if not isinstance(leaf, jax.Array):
-                    return leaf
-                parts = spec_partitions(kept_axes(out_spec, exp_axes.__contains__), leaf.ndim)
-                full_plain = jax.sharding.PartitionSpec(*parts)
-                full_meta = with_partitions(out_spec, parts, over=meta_axes)
-                return jax.shard_map(
-                    lambda y: y, mesh=effective, axis_names=frozenset(spec_axes(full_meta)) | meta_axes,
-                    in_specs=(full_plain,), out_specs=full_meta, check_vma=False,
-                )(leaf)
-
-            return jax.tree_util.tree_map(_attach_meta, placed_out)
+            return jax.sharding.auto_axes(axes=effective.explicit_axes,
+                                          out_sharding=out_sharding)(rebuilt)(*resolved_dynamic)
 
     return call
 
