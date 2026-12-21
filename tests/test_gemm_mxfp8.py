@@ -162,6 +162,61 @@ def test_a_cotangent_both_gradients_read_is_coded_by_one_launch_reading_it_once(
     assert len(readers) == 1, readers
 
 
+def test_a_rung_keeping_an_mx_projections_codes_codes_each_operand_once():
+    """A rung keeping an MX projection's codes (`RematPolicy(save=("mx_codes",))`, as a memory plan with the
+    room for them asks), its projection checkpointed under the rung's policy as a block's is: its forward
+    codes its rows and its matrix each in one launch reading it once, in both orientations, and its backward
+    reads the codes the policy kept, its replay coding neither again; a rung keeping none codes each in each
+    pass. Its gradients those of the projection's own. A B200's step, lowered; interpreted, its sums (with
+    the codes kept as the rung keeps them, no checkpoint: an interpreted launch's callbacks are effects a
+    checkpoint's derivative refuses)."""
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.kernels import lowered as lowered_ops
+    from dew.nn.residuals import Residual, recomputing
+
+    blocks = jnp.asarray([3], jnp.int32)
+    shapes = ((384, 256), (1, 256, 128), (384, 128))
+
+    def rung_step(kept: tuple, *, interpret: bool = False):
+        project = functools.partial(projections.mxfp8_projection, group_blocks=blocks, out_dtype=jnp.bfloat16,
+                                    interpret_on_cpu=interpret)
+        if not interpret:
+            project = jax.checkpoint(project, policy=RematPolicy(save=kept).checkpoint_policy())
+
+        def step(x, w, cotangent):
+            out, pull = jax.vjp(project, x, w)
+            return out, pull(cotangent)
+
+        return step
+
+    def readers(kept: tuple) -> list[int]:
+        with (recomputing((), retained=kept), generation.assumed("sm100"),
+              jax.default_device(generation.compile_only_gpus("sm100")[0])):
+            lowered = jax.jit(rung_step(kept)).lower(
+                *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+        calls = lowered_ops.custom_calls(lowered)
+        # The matrix a launch reads as its one group's (`[depth, width]`) or the bank's.
+        read = ({shapes[0]}, {shapes[1], shapes[1][1:]})
+        return [sum(any(each in laid and kind == "bf16"
+                        for each, kind in zip(call.operands, call.operand_types, strict=True))
+                    for call in calls) for laid in read]
+
+    assert readers((Residual.MX_CODES,)) == [1, 1]
+    assert readers(()) == [2, 2]
+
+    rng = np.random.default_rng(19301)
+    operands = [jnp.asarray(rng.standard_normal(shape) / 4, jnp.bfloat16) for shape in shapes]
+
+    def pulled(kept: tuple):
+        with (recomputing((), retained=kept), generation.assumed("sm100", interpreted=True),
+              generation.chosen(mxfp8="mosaic")):
+            return jax.jit(rung_step(kept, interpret=True))(*operands)
+
+    for got, want in zip(jax.tree.leaves(pulled((Residual.MX_CODES,))), jax.tree.leaves(pulled(())),
+                         strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])
 def test_an_mxfp8_projections_training_step_is_on_par(blocks):
     """Check both gradients and the output against sums of decoded values; one group's kernel gradient is the
@@ -655,11 +710,11 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
 
 
 def _mx_step(blocks):
-    """An MX projection's reverse step over groups of `blocks` 128-row blocks: the input's and the matrices'
-    cotangents of a cotangent."""
+    """An MX projection's step over groups of `blocks` 128-row blocks: its output, and the input's and the
+    matrices' cotangents of a cotangent."""
     def step(x, w, cotangent):
-        return jax.vjp(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype), x, w)[1](
-            cotangent)
+        out, pull = jax.vjp(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype), x, w)
+        return out, pull(cotangent)
 
     return step
 
