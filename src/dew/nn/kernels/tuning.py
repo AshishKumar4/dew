@@ -669,16 +669,6 @@ class KernelOp(tokamax.Op):
         return refusals.Exhausted(f"no config of {type(self).__name__} holds this call: none fits, or "
                                 f"certification refused each that did (refusals.misses names them)")
 
-    def chosen(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
-               admission: tuning_evidence.Admission | None = None) -> Hashable | None:
-        """An explicit pin or an active measured pick for `ba`, or None when derivation chooses."""
-        if (pin := self.pinned(ba)) is not None:
-            return self._checked(ba, pin)
-        if _READING.get():
-            pick = _pick(self, self.keyed(ba) if keyed is None else keyed, admission)
-            return self._measured_pick(ba, pick)
-        return None
-
     def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
               admission: tuning_evidence.Admission | None = None) -> Hashable | None:
         """An explicit pin precedes a measured pick. Only a derivation is certified here."""
@@ -686,6 +676,16 @@ class KernelOp(tokamax.Op):
             return selected
         derived = self.remaining(ba)
         return None if derived is None else self._certified(ba, derived)
+
+    def chosen(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
+               admission: tuning_evidence.Admission | None = None) -> Hashable | None:
+        """The caller's pin or a measured pick admitted at this call. A cache
+        miss leaves the derived tile and competing routes to their usual price."""
+        if (pin := self.pinned(ba)) is not None:
+            return self._checked(ba, pin)
+        if not reads_picks():
+            return None
+        return self._measured_pick(ba, _pick(self, self.keyed(ba) if keyed is None else keyed, admission))
 
     def _checked(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
         if not self.pinnable(ba, config):

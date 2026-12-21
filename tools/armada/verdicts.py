@@ -55,7 +55,7 @@ def folded_entries(record: dict[str, "Entry"], verdict: dict, target: float,
         node in row_.get("cold", ()) or (row_["exitCode"] == 0 and not ci.fold.evidence(row_))) else seconds
         for node, seconds in row_.get("tests", {}).items()}} for row_ in held] for name, held in rows.items()}
     return ci.fold.entries(ci.session, record, ci.folded(warm, verdict, target, calm, marks), rows,
-                           ci.grading.owning)
+                           ci.grading.owning, target=target, cuts=ci.cuts)
 
 
 def folded(record: dict[str, float], verdict: dict, target: float, rows: dict[str, list[dict]] | None = None,

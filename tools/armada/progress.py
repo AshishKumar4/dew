@@ -72,16 +72,22 @@ def pytest_runtest_logreport(report) -> None:
                 peak = task_peak(host)
                 progress.write(json.dumps({"node": report.nodeid, "seconds": seconds, "pid": str(os.getpid()),
                                            **({"cold": True} if cold else {}),
-                                           **({"peak": peak} if peak is not None else {})}) + "\n")
+                                           **({"peak": peak, "peak_scope": "task"}
+                                              if peak is not None else {})}) + "\n")
+
+
+def task_scoped() -> bool:
+    """Whether this process runs inside an isolated per-task cgroup (never a shared runner VM such as
+    GitHub Actions running concurrent shard workers inside one shared cgroup)."""
+    return os.environ.get("GITHUB_ACTIONS") != "true" and os.environ.get("DEW_SHARED_CGROUP") != "1"
 
 
 def task_peak(host: types.ModuleType) -> int | None:
-    """This task's resident peak in bytes so far: its cgroup's (cgroup v2's memory.peak, which every process
-    the task started counts in, a test's ranks with it), each of its tests' bound above (row 6003: a test's
-    four ranks peaked at 7.17 GiB, packed beside another on a medium), read by Dew's one cgroup reader
-    through `host` (tools/armada/host.py: src/dew/_cgroups.py, its root DEW_CGROUP_ROOT's where set),
-    which a task's pytest imports (tools/armada on its path) and ci.py loads. None where the task's cgroup
-    states no peak."""
+    """This task's resident peak in bytes so far: its isolated cgroup's (cgroup v2's memory.peak), read by
+    Dew's one cgroup reader through `host`. None on shared runner cgroups (`task_scoped`) or where the
+    cgroup states no peak."""
+    if not task_scoped():
+        return None
     reader = host.cgroups()
     return reader.memory_peak(reader.own(host.cgroup_root()))
 
@@ -142,14 +148,14 @@ def resumed(tests: list[str], owning: Callable[[str], str],
             passed[found["node"]] = float(found["seconds"])
             if found.get("cold"):
                 cold.add(found["node"])
-            if found.get("peak") is not None:
+            if found.get("peak") is not None and found.get("peak_scope") == "task":
                 peaks.append(int(found["peak"]))
-    peak = max(peaks, default=None)
+    peak = max(peaks, default=None) if task_scoped() else None
     artifacts = os.environ.get("ARMADA_ARTIFACTS")
     if artifacts and passed:
         Path(artifacts).mkdir(parents=True, exist_ok=True)
         lines = ({"node": node, "seconds": seconds, SEALED: True, **({"cold": True} if node in cold else {}),
-                  **({"peak": peak} if peak is not None else {})}
+                  **({"peak": peak, "peak_scope": "task"} if peak is not None else {})}
                  for node, seconds in passed.items())
         with (Path(artifacts) / PROGRESS).open("a") as carried:
             carried.writelines(json.dumps(line) + "\n" for line in lines)

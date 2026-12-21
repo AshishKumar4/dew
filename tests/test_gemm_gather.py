@@ -1282,6 +1282,37 @@ def test_a_gathered_kernel_gradient_keeps_its_cluster_and_walks_a_column_tile_a_
     assert tile is not None and (tile.cluster, tile.grid_block_n) == (2, 1), tile
 
 
+@COMPILES_ON_CPU
+def test_a_gathered_down_gradient_reads_the_two_halves_of_its_cotangent():
+    from kernel_compile import compiling_for
+
+    from dew.nn.kernels.templates import assembled
+
+    def gradient(hidden, dy, sizes, order):
+        slots = Gather(order, slots=2, in_range=True)
+        return gemm.gemm_t(hidden, dy, sizes, out_dtype=hidden.dtype, gather=(None, slots),
+                           interpret_on_cpu=True)
+
+    spec = jax.ShapeDtypeStruct
+    args = (spec((512, 32), jnp.bfloat16), spec((256, 64), jnp.bfloat16),
+            spec((4,), jnp.int32), spec((512,), jnp.int32))
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm100", 1), ("data",))
+    with compiling_for("sm100", mesh), generation.chosen(grouped_matmul="mosaic"):
+        executable = jax.jit(gradient).trace(*args).lower().compile()
+    kernel, = [b for b in assembled.binaries(executable, spills=True) if b.kernel == "dew_tgmm"]
+    assert not kernel.spills
+
+    rng = np.random.default_rng(1376)
+    x, dy = (jnp.asarray(rng.integers(-2, 3, size=a.shape), a.dtype) for a in args[:2])
+    order = jnp.asarray(rng.permutation(512), jnp.int32)
+    sizes = jnp.array([127, 0, 68, 317], jnp.int32)
+    with generation.assumed("sm100", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        actual = jax.jit(gradient)(x, dy, sizes, order)
+    with generation.chosen(grouped_matmul="xla"):
+        expected = gemm.gemm_t(x, dy[order // 2], sizes, out_dtype=x.dtype)
+    np.testing.assert_array_equal(actual, expected)
+
+
 def _routed(rows, matrix, *, routes=2, **options):
     """`rows`' first token read by `routes` routes of one group of a gathered projection by `matrix`."""
     return gemm.gemm(rows, matrix, jnp.asarray([routes], jnp.int32),

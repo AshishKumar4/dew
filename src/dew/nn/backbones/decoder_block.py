@@ -78,6 +78,7 @@ from ..norms import (
     NormSite,
     OffsetLayerNorm,
     RMSNorm,
+    Squared,
     residual_rmsnorm,
 )
 from ..numerics import projection_role, recipe_role
@@ -223,7 +224,39 @@ def residual_normed(norm: Callable[..., jax.Array], x: jax.Array) -> jax.Array:
     """`norm` of the residual-shaped `x`: a seam norm's input placed as a residual is (`residual_axes`, a
     token's stack of them too), which its fused kernel reads to run on each shard of an automatic mesh, where
     an unplaced call is XLA's (row 822); another norm, which has no kernel to place, as it is."""
-    return norm(x, axes=residual_axes(x)) if isinstance(norm, SeamNorm) else norm(x)
+    rows = x.rows if isinstance(x, Squared) else x
+    return norm(x, axes=residual_axes(rows)) if isinstance(norm, SeamNorm) else norm(x)
+
+
+@runtime_checkable
+class WritesSquares(Protocol):
+    """A sublayer accepting `_squares` to emit its projection's row statistic."""
+
+    @property
+    def writes_squares(self) -> bool: ...
+
+
+@runtime_checkable
+class ReadsSquares(Protocol):
+    """A norm accepting `Squared` in place of its rows."""
+
+    @property
+    def reads_squares(self) -> bool: ...
+
+
+def _output_statistics(producer: nn.Module, norm: nn.Module) -> dict:
+    """Request a sum of squares only across an unobserved, direct edge.
+    Capturing or modifying either module must see its original array."""
+    from ..dense import intercepting, observed
+    from ..kernels import generation
+
+    if (not producer.is_initializing() and generation.kernel_named(generation.Choice.RMS_NORM) is None
+            and 'tcgen05' in generation.gpu_target().architecture.issuers
+            and not any(intercepting(module) or observed(module) for module in (producer, norm))
+            and isinstance(producer, WritesSquares) and isinstance(norm, ReadsSquares)
+            and producer.writes_squares and norm.reads_squares):
+        return {"_squares": True}
+    return {}
 
 
 def prenormed(normed: jax.Array) -> jax.Array:
@@ -1490,19 +1523,7 @@ class DecoderBlock(nn.Module):
                     mlp_input = _read_prenormed(self.post_attention_layernorm, read)
                 if self.wiring.normed_residual:
                     state = state._replace(x=mlp_input)
-            with projection_role("mlp"):  # The feed-forward's projections, as a recipe takes them by role.
-                hidden = self.mlp(mlp_input,
-                                  **self._feedforward_inputs(attention_metadata, mlp_input.shape),
-                                  **({} if self.parallel is not None else routes),
-                                  **({"train": train} if isinstance(self.mlp, ReadsTrain)
-                                     and self.mlp.reads_train else {}))
-                if self.parallel is not None:
-                    hidden = self.moe(read, hidden, **routes)
-            if self.feedforward_conv is not None:
-                # Convolved over the call's tokens behind its own history, before it joins the residual.
-                hidden = self.mlp_conv(hidden, MixerCall(attention_metadata, decode))
-            if self.wiring.output_norms:
-                hidden = residual_normed(self.mlp_output_norm, hidden)
+            hidden = self._feedforward(mlp_input, read, routes, train, attention_metadata, decode)
             mlp_branch = self._branch(hidden, train, "mlp")
             if self.wiring.parallel_residual:
                 # GPT-NeoX adds the two branches first, then the residual;
@@ -1859,6 +1880,8 @@ class DecoderBlock(nn.Module):
             return self.self_attn(
                 x,
                 call,
+                **(_output_statistics(self.self_attn, self.attention_output_norm)
+                   if self.wiring.output_norms and self.mixer_conv is None else {}),
                 **routes,
                 **(
                     {"train": train}
@@ -1867,6 +1890,22 @@ class DecoderBlock(nn.Module):
                 ),
                 **({} if prediction_phase == "ordinary" else {"prediction_phase": prediction_phase}),
             )
+
+    def _feedforward(self, rows, read, routes, train, attention_metadata, decode):
+        """The MLP branch through its output norm. A parallel mixture or a
+        convolution changes the rows before the norm can take their statistic."""
+        with projection_role("mlp"):
+            direct = self.wiring.output_norms and self.parallel is None and self.feedforward_conv is None
+            hidden = self.mlp(rows, **self._feedforward_inputs(attention_metadata, rows.shape),
+                              **(_output_statistics(self.mlp, self.mlp_output_norm) if direct else {}),
+                              **({} if self.parallel is not None else routes),
+                              **({"train": train} if isinstance(self.mlp, ReadsTrain)
+                                 and self.mlp.reads_train else {}))
+            if self.parallel is not None:
+                hidden = self.moe(read, hidden, **routes)
+        if self.feedforward_conv is not None:
+            hidden = self.mlp_conv(hidden, MixerCall(attention_metadata, decode))
+        return residual_normed(self.mlp_output_norm, hidden) if self.wiring.output_norms else hidden
 
     def _feedforward_inputs(self, attention_metadata, shape: tuple[int, ...]) -> dict:
         """The token ids for a hash-routed feed-forward, the media mask, when
