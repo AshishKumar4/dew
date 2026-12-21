@@ -282,6 +282,9 @@ def _check_rl_fork_and_head_capabilities(model) -> None:
 
     # Full-only `CountedLogits` models stay valid for language-model and policy objectives.
     class _FullOnlyHead(nn.Module):
+        def __call__(self, x, **_):
+            return x
+
         @nn.nowrap
         def model_flops(self, lengths) -> float:
             return float(16 * np.sum(lengths))
