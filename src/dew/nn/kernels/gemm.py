@@ -921,8 +921,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         split = partial if counts and (prologue is None or counts[0] == 1) else None
         forms, plan = parts_route(own, counts, whole, split, stages=stages)
         if plan is not None:
-            def part(left, right, term, *, final):
-                del final
+            def part(left, right, term):
                 store = term.gradient()
                 out = _gemm_t(left, right, None if dense else group_sizes, prologue, prologue_arrays,
                               prologue_axes, out_dtype=store.outputs[0],

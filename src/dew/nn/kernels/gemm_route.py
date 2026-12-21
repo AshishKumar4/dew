@@ -890,13 +890,14 @@ class TermPlan:
 
     def forward(self, lhs, rhs, sizes, finish, arrays, axes, outputs, *, several, first, gather, scatter,
                 stages, dense, precision, transpose_rhs, interpret_on_cpu, visible_epilogue, paired=None):
-        def product(left, right, term, *, final):
+        def product(left, right, term):
             matrix, other = right if isinstance(right, tuple) else (right, None)
             return _gemm(left, matrix, sizes, None, (), (), term.hook, term.sides, term.axes, term.outputs,
-                         several=several if final else other is not None, paired=other,
+                         several=several if term.final else other is not None, paired=other,
                          transpose_rhs=transpose_rhs, precision=precision, interpret_on_cpu=interpret_on_cpu,
-                         dense=dense, first=first, gather=gather, scatter=scatter if final else None,
-                         summed_as=_FP32, visible_epilogue=final and visible_epilogue, stages=term.stages)
+                         dense=dense, first=first, gather=gather, scatter=scatter if term.final else None,
+                         summed_as=_FP32, visible_epilogue=term.final and visible_epilogue,
+                         stages=term.stages)
 
         if self.direct and generation.Choice.GEMM_EPILOGUE in grouped_matmul.required(stages):
             # A direct read bypasses the ordinary formation probe. Check
@@ -926,19 +927,22 @@ class TermPlan:
         if depth_axis is not None:
             return product(jnp.concatenate([left[a] for a, _ in self.pairs], axis=1),
                            jnp.concatenate([right[0][b] for _, b in self.pairs], axis=depth_axis),
-                           Term(epilogue, epilogue_arrays, epilogue_axes, dtypes, stages), final=True)
+                           Term(epilogue, epilogue_arrays, epilogue_axes, dtypes, stages))
         totals = [None] * len(matrices)
-        for position, (a, b, active) in enumerate(self.steps):
-            final = position == len(self.steps) - 1
+
+        def issue_one(a, b, active, *, final):
             prior = tuple(totals[i] for i in active)
             operands = tuple(right[i][b] for i in active)
             binding = _term(prior, prior_axes, epilogue, epilogue_arrays, epilogue_axes, dtypes, stages,
                             final=final)
-            value = product(left[a], operands[0] if len(active) == 1 else operands, binding, final=final)
-            if final:
-                return value
-            for i, result in zip(active, (value,) if len(active) == 1 else value, strict=True):
-                totals[i] = result
+            return product(left[a], operands[0] if len(active) == 1 else operands, binding)
+
+        *earlier, last = self.steps
+        for a, b, active in earlier:
+            partial = issue_one(a, b, active, final=False)
+            for i, summed in zip(active, (partial,) if len(active) == 1 else partial, strict=True):
+                totals[i] = summed
+        return issue_one(*last, final=True)
 
 
 class Term(NamedTuple):
@@ -1027,7 +1031,7 @@ def parts_route(own: Callable, counts: tuple[int, int] | None, whole: bool,
 def _terms_admitted(probes, whole):
     for call, product, stages in probes:
         case = grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages)
-        if grouped_matmul._chosen(case, selected=None).kernel not in case.call.bound:
+        if not grouped_matmul.takes_launch(case):
             return False
     return True
 

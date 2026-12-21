@@ -500,8 +500,8 @@ def test_a_split_fp32_weight_gradient_finishes_in_the_last_product():
 
 
 @pytest.mark.parametrize("gradient", [False, True])
-def test_a_refused_gradient_store_does_not_issue_partial_products(gradient, monkeypatch):
-    from dew.nn.kernels import grouped_matmul
+def test_a_refused_gradient_store_does_not_issue_partial_products(gradient):
+    from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook
 
@@ -512,27 +512,26 @@ def test_a_refused_gradient_store_does_not_issue_partial_products(gradient, monk
             return product(x, w, sizes, out_dtype=jnp.float32, precision=jax.lax.Precision.HIGHEST,
                            epilogue=Hook(hook), stages=(generation.Choice.GEMM_EPILOGUE,))
 
-        rows = jax.ShapeDtypeStruct((256, 128), jnp.float32)
-        return jax.eval_shape(update, rows, rows if gradient else rows.update(shape=(2, 128, 128)))
+        rows = jax.ShapeDtypeStruct((256, 1024), jnp.float32)
+        other = (256, 128) if gradient else (2, 1024, 128)
+        return jax.eval_shape(update, rows, rows.update(shape=other))
 
-    # A failed trace rolls back tuning.seen(). Observe actual launch construction
-    # through the real binding, including products discarded by a later refusal.
-    launches = 0
-    bind = grouped_matmul._bound_launch
+    def whole(s):
+        return s + s[:1]
 
-    def observe(*args, **kwargs):
-        nonlocal launches
-        launches += 1
-        return bind(*args, **kwargs)
-
-    monkeypatch.setattr(grouped_matmul, "_bound_launch", observe)
-    with generation.assumed("sm100"), generation.chosen(gemm_epilogue="fused"):
-        with pytest.raises(KernelRefused) as failure:
-            evaluate(lambda s: s + s[:1])
+    # Each intermediate is cheaper to store than repeating these deep operands.
+    # An optional whole-output consumer must switch the complete product to XLA.
+    with generation.assumed("sm100"):
+        with tuning.seen() as rejected:
+            evaluate(whole)
+        with tuning.seen() as taken:
+            evaluate(jnp.negative)
+        kind = grouped_matmul.MosaicTgmm if gradient else grouped_matmul.MosaicGmm
+        assert not any(isinstance(c.op, kind) for c in rejected)
+        assert sum(isinstance(c.op, kind) for c in taken) > 1
+        with generation.chosen(gemm_epilogue="fused"), pytest.raises(KernelRefused) as failure:
+            evaluate(whole)
         assert failure.value.choice == generation.Choice.GEMM_EPILOGUE
-        assert launches == 0
-        evaluate(jnp.negative)
-        assert launches > 0
 
 
 def test_a_weight_gradient_can_request_its_store_on_a_measured_xla_cell():
