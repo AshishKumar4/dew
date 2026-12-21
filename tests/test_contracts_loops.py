@@ -325,6 +325,72 @@ def test_a_cut_residual_read_window_deduplicates_on_fsdp_mesh():
     v_m = nn.unbox(m_m.init(jax.random.key(3), toks[:, :12], train=True))
     manual_out = _run_manual_moe_step(m_m, v_m, toks[:, :12], passes=2)
     assert np.isfinite(np.asarray(manual_out)).all(), manual_out
+    _check_dedup_coda_grads_and_offload_spanned(tiny, VOCAB, rule, toks[:, :12])
+
+
+def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids) -> None:
+    """Verify `_dedup_window_passes` differentiates trainable exit-coda leaves in `static_params` and
+    `RematPolicy(spanned_local=True, offload=(Residual.Q_PROJ,))` preserves host offload on `sm103`."""
+    import numpy as np
+    from reference_error import assert_rows_near
+
+    from dew.nn.backbones import loop_window
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.kernels import generation, options
+    from dew.nn.residuals import Residual
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    loop_ex = Loop(steps=4, layers=(1, 7), gathered=True, step_norm=False, remat=True,
+                   backprop_steps=2, sampler="exp", exits=True, rule=rule)
+    pol_ex = RematPolicy(save=(Residual.Q_PROJ, Residual.K_PROJ, Residual.V_PROJ), spanned_local=True)
+    m_ex = tiny(num_layers=8, dtype="float32", remat=pol_ex, loop=loop_ex)
+    v_ex = nn.unbox(m_ex.init(jax.random.key(41), ids, train=True))
+    cot = jax.random.normal(jax.random.key(42), (*ids.shape, vocab), jnp.float32) * 0.1
+
+    def run_grad(*, dedup: bool):
+        orig = loop_window._dedup_window_passes
+        if not dedup:
+            loop_window._dedup_window_passes = lambda *a, **kw: None
+        try:
+            def loss(p):
+                y, st = m_ex.apply({**v_ex, "params": p}, ids, train=True, mutable=["exits"],
+                                   loop_passes=jnp.int32(4))
+                ex = sum((jnp.sum(a ** 2) for a in jax.tree.leaves(st)
+                          if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float32))
+                return jnp.sum(y * cot) + 0.1 * ex
+
+            with generation.chosen(layer_scan="scanned"):
+                return jax.jit(jax.grad(loss))(v_ex["params"])
+        finally:
+            loop_window._dedup_window_passes = orig
+
+    g_dedup = run_grad(dedup=True)
+    g_ref = run_grad(dedup=False)
+    for a, b in zip(jax.tree.leaves(g_dedup), jax.tree.leaves(g_ref), strict=True):
+        arr_a, arr_b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+        a2 = arr_a.reshape(-1, arr_a.shape[-1]) if arr_a.ndim else arr_a.reshape(1, 1)
+        b2 = arr_b.reshape(-1, arr_b.shape[-1]) if arr_b.ndim else arr_b.reshape(1, 1)
+        assert_rows_near(a2, b2, "dedup exit-coda grad", scaled=1e-4)
+
+    # `spanned_local=True` with `offload=(Residual.Q_PROJ,)` preserves host offload on `sm103`.
+    pol_sp_off = RematPolicy(save=(Residual.K_PROJ, Residual.V_PROJ), offload=(Residual.Q_PROJ,),
+                             spanned_local=True)
+    m_sp_off = tiny(num_layers=8, dtype="float32", remat=pol_sp_off,
+                    loop=Loop(steps=4, layers=(1, 7), step_norm=False, remat=True,
+                              backprop_steps=2, sampler="exp", exits=False, rule=rule))
+    gpu_mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 1)), ("data",))
+    spec = jax.sharding.NamedSharding(gpu_mesh, jax.sharding.PartitionSpec())
+    abs_p = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=spec), v_ex["params"])
+    with generation.assumed("sm103"), generation.chosen(layer_scan="scanned"), jax.set_mesh(gpu_mesh):
+        compiled = options.jit(lambda p, x, c, k: jax.value_and_grad(
+            lambda w: jnp.sum(m_sp_off.apply({"params": w}, x, train=True, loop_passes=k) * c))(p)
+        ).lower(abs_p, jax.ShapeDtypeStruct(ids.shape, ids.dtype, sharding=spec),
+                jax.ShapeDtypeStruct(cot.shape, cot.dtype, sharding=spec),
+                jax.ShapeDtypeStruct((), jnp.int32, sharding=spec)).compile()
+    analysis = compiled.memory_analysis()
+    assert analysis is not None and analysis.host_temp_size_in_bytes > 0, analysis
+    assert any(i.op == "custom-call" and i.target == "AllocateBuffer"
+               for i in hlo_instructions(compiled).values())
 
 
 def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
@@ -520,7 +586,7 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
     with no outer `window_passes` while loop while keeping inner `spanned_run` rolled."""
     import numpy as np
 
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, options
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.telemetry.instrumentation import hlo_instructions
 
@@ -544,7 +610,7 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
         return jax.value_and_grad(loss)(params)
 
     with generation.assumed("sm103"), generation.chosen(layer_scan="scanned"), jax.set_mesh(gpu_mesh):
-        compiled = jax.jit(_gpu_step).lower(
+        compiled = options.jit(_gpu_step).lower(
             abs_p, jax.ShapeDtypeStruct(tok.shape, tok.dtype, sharding=spec_all),
             jax.ShapeDtypeStruct(cot.shape, cot.dtype, sharding=spec_all),
             jax.ShapeDtypeStruct((), jnp.int32, sharding=spec_all)).compile()
@@ -553,3 +619,6 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
                     if inst.op == "while" and any("window_passes" in t for t in inst.traced)]
     assert not outer_whiles, outer_whiles
     assert any(inst.op == "while" for inst in instrs.values())
+    assert any(inst.op == "custom-call" and inst.target == "AllocateBuffer" for inst in instrs.values())
+    analysis = compiled.memory_analysis()
+    assert analysis is not None and analysis.host_temp_size_in_bytes > 0, analysis

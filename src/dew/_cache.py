@@ -698,10 +698,6 @@ RETAINED = _context((), priced=False)
 """The names a block's remat rung saves or offloads (`dew.nn.residuals.recomputing`), keyed on as
 `RECOMPUTED` is."""
 
-OFFLOADED = _context((), priced=False)
-"""The names a block's remat rung offloads to pinned host memory (`dew.nn.residuals.recomputing`), keyed on
-as `RECOMPUTED` and `RETAINED` are."""
-
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them
 (`dew.nn.kernels.tuning.seen`): JAX keys its trace caches on its identity, so a
@@ -1232,6 +1228,11 @@ naming the decision that left it (`dew.algebra.region_names.named_decisions`), k
 program traced naming them is never run, nor a body rewritten under it reused, where none is named, nor the
 other way; no kernel's price or name states it (a name of no launch's). Made after every other context, so
 none's label (`STATE_LABELS`, by its order) moves and no price kept under one is named anew."""
+
+OFFLOADED = _context((), priced=False)
+"""The names a block's remat rung offloads to pinned host memory (`dew.nn.residuals.recomputing`), keyed on
+as `RECOMPUTED` and `RETAINED` are; registered after `NAMED_DECISIONS` so existing context labels never
+shift."""
 
 
 def keeps_picks() -> bool:

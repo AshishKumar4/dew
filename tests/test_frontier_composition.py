@@ -759,17 +759,20 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
 
 
 def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot) -> None:
-    """All-Manual `shard_map(check_vma=True)` MoE + GPU pipelined host-offload compiler options +
-    derived host-memory environment defaults (rows 19027, 19028)."""
+    """All-Manual `shard_map(check_vma=True)` offloaded MoE parity + compiled `sm103` HLO offload witness
+    + GPU pipelined host-offload compiler options + derived multi-rank/low-cgroup host-memory defaults
+    + stable `_cache.OFFLOADED` registration order (rows 19027, 19028)."""
     import functools
     import os
 
     from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
 
-    from dew import _devices
-    from dew.nn.kernels import generation
+    from dew import _cache, _devices
+    from dew.nn.kernels import generation, options
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.objectives.lm.objective import LMObjective
+    from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import memory as memory_mod
 
     def run_step(model, v_in, ids_in, c_in):
@@ -785,21 +788,54 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
 
     manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
 
-    @functools.partial(jax.shard_map, mesh=manual_mesh,
-                       in_specs=(P(), P("fsdp"), P("fsdp", None, None)),
-                       out_specs=P("fsdp"), check_vma=True)
-    def manual_step(v_in, ids_in, c_in):
-        y, g = run_step(m_save, v_in, ids_in, c_in)
-        return jnp.sum(y, axis=(-1, -2)) + sum((jnp.sum(a) for a in jax.tree.leaves(g)),
-                                               jnp.asarray(0.0, jnp.float32))
+    def make_manual(model):
+        @functools.partial(jax.shard_map, mesh=manual_mesh,
+                           in_specs=(P(), P("fsdp"), P("fsdp", None, None)),
+                           out_specs=(P("fsdp", None, None), P()), check_vma=True)
+        def manual_step(v_in, ids_in, c_in):
+            y, g = run_step(model, v_in, ids_in, c_in)
+            return y, jax.lax.psum(g, "fsdp")
 
+        return manual_step
+
+    tok_m = jax.device_put(tok, NamedSharding(manual_mesh, P("fsdp", None)))
+    cot_m = jax.device_put(cot, NamedSharding(manual_mesh, P("fsdp", None, None)))
     with generation.chosen(layer_scan="scanned"):
-        manual_out = manual_step(
-            variables,
-            jax.device_put(tok, NamedSharding(manual_mesh, P("fsdp", None))),
-            jax.device_put(cot, NamedSharding(manual_mesh, P("fsdp", None, None))),
-        )
-    assert np.isfinite(np.asarray(manual_out)).all()
+        off_y, off_g = options.jit(make_manual(m_off))(variables, tok_m, cot_m)
+        save_y, save_g = options.jit(make_manual(m_save))(variables, tok_m, cot_m)
+    assert_rows_near(np.asarray(off_y, np.float64).reshape(-1, 32),
+                     np.asarray(save_y, np.float64).reshape(-1, 32),
+                     "all-Manual offloaded MoE output", scaled=1e-4)
+    for a, b in zip(jax.tree.leaves(off_g), jax.tree.leaves(save_g), strict=True):
+        arr_a, arr_b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+        a2 = arr_a.reshape(-1, arr_a.shape[-1]) if arr_a.ndim else arr_a.reshape(1, 1)
+        b2 = arr_b.reshape(-1, arr_b.shape[-1]) if arr_b.ndim else arr_b.reshape(1, 1)
+        assert_rows_near(a2, b2, "all-Manual offloaded MoE grad", scaled=1e-3)
+
+    # Compile `options.jit(make_manual(m_off))` on `sm103` and verify pinned-host allocation & unrolled scan.
+    gpu_mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 2)), ("fsdp",))
+    spec_rep = NamedSharding(gpu_mesh, P())
+    spec_row = NamedSharding(gpu_mesh, P("fsdp", None))
+    spec_cot = NamedSharding(gpu_mesh, P("fsdp", None, None))
+    abs_v = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=spec_rep), variables)
+
+    @functools.partial(jax.shard_map, mesh=gpu_mesh,
+                       in_specs=(P(), P("fsdp"), P("fsdp", None, None)),
+                       out_specs=(P("fsdp", None, None), P()), check_vma=True)
+    def gpu_manual(v_in, ids_in, c_in):
+        y, g = run_step(m_off, v_in, ids_in, c_in)
+        return y, jax.lax.psum(g, "fsdp")
+
+    with generation.assumed("sm103"), generation.chosen(layer_scan="scanned"), jax.set_mesh(gpu_mesh):
+        compiled = options.jit(gpu_manual).lower(
+            abs_v, jax.ShapeDtypeStruct(tok.shape, tok.dtype, sharding=spec_row),
+            jax.ShapeDtypeStruct(cot.shape, cot.dtype, sharding=spec_cot)).compile()
+    instrs = hlo_instructions(compiled)
+    assert any(i.op == "custom-call" and i.target == "AllocateBuffer" for i in instrs.values())
+    assert not [n for n, i in instrs.items()
+                if i.op == "while" and any("window_passes" in t for t in i.traced)]
+    analysis = compiled.memory_analysis()
+    assert analysis is not None and analysis.host_temp_size_in_bytes > 0, analysis
 
     off_obj = LMObjective(m_off, 7, head_chunks=1, ema_decay=None)
     save_obj = LMObjective(m_save, 7, head_chunks=1, ema_decay=None)
@@ -810,13 +846,24 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
     assert "xla_gpu_pipeline_all_gather" not in off_opts
     assert save_opts is None or "xla_gpu_enable_pipelined_host_offloading" not in save_opts
 
+    # `_cache.OFFLOADED` is appended after `NAMED_DECISIONS` so existing context IDs never shift.
+    assert _cache._CONTEXTS.index(_cache.OFFLOADED) > _cache._CONTEXTS.index(_cache.NAMED_DECISIONS)
+
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(_devices, "backend_open", lambda: False)
         mp.setattr(_devices, "cuda_plugin", lambda: True)
+        for env_key in ("LOCAL_WORLD_SIZE", "SLURM_NTASKS_PER_NODE", "OMPI_COMM_WORLD_LOCAL_SIZE",
+                        "MV2_COMM_WORLD_LOCAL_SIZE", "MPI_LOCALNRANKS", "PALS_LOCAL_SIZE",
+                        "PMI_LOCAL_SIZE", "SLURM_NNODES", "SLURM_STEP_NUM_NODES", "SLURM_NTASKS",
+                        _devices.HOST_PREALLOCATE, _devices.HOST_LIMIT_MB):
+            mp.delenv(env_key, raising=False)
         mp.setattr(_devices, "host_memory_bytes", lambda: 64 * 1024 ** 3)
-        mp.delenv(_devices.HOST_PREALLOCATE, raising=False)
-        mp.delenv(_devices.HOST_LIMIT_MB, raising=False)
-        mp.setenv("LOCAL_WORLD_SIZE", "2")
+        mp.setenv("SLURM_NTASKS_PER_NODE", "8(x2)")
         _devices.preallocate_gpu_pool()
         assert os.environ[_devices.HOST_PREALLOCATE] == "false"
-        assert int(os.environ[_devices.HOST_LIMIT_MB]) == int(64 * 1024 * 0.75 // 2)
+        assert int(os.environ[_devices.HOST_LIMIT_MB]) == int(64 * 1024 * 0.75 // 8)
+        mp.delenv(_devices.HOST_LIMIT_MB, raising=False)
+        mp.delenv("SLURM_NTASKS_PER_NODE", raising=False)
+        mp.setattr(_devices, "host_memory_bytes", lambda: 512 * 1024 ** 2)
+        _devices.preallocate_gpu_pool()
+        assert int(os.environ[_devices.HOST_LIMIT_MB]) == int(512 * 0.75)
