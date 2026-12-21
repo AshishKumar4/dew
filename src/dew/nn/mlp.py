@@ -28,6 +28,7 @@ from .activations import (
     GatedActivation,
     Situ,
     Xielu,
+    gated_hook,
     gated_product,
     packed_gated_product,
     swiglu_clamped,
@@ -264,7 +265,7 @@ class GatedMLP(nn.Module):
         if isinstance(activation, str) and self._fusable() and kernel_named(Choice.GATE_UP) is None:
             projections = self.gate_proj, self.up_proj, self.down_proj
             if self.swiglu_limit is None and not separate_activation(activation):
-                chained = self._chained(x, projections, gated_product(activation), train)
+                chained = self._chained(x, projections, gated_hook(activation), train)
                 if chained is not None:
                     return scaled(chained, self.down_multiplier)
             fused = gated_mlp(x, projections, activation, limit=self.swiglu_limit,

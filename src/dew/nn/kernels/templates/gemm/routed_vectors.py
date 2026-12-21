@@ -15,6 +15,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton
 from jax.sharding import PartitionSpec as P
 
+from dew import _cache
 from dew.mesh import TENSOR_AXIS, kept_axes, logical_spec
 from dew.nn.kernels import combined, generation, launches, routed
 from dew.nn.kernels.templates import copies, outputs
@@ -43,10 +44,10 @@ def direct(target, tokens: int, slots: int, banks: tuple, shards: int) -> bool:
     return repeated <= 2 * max(dependency, target.launch_seconds or 0.0) * target.memory_rate
 
 
-def _schedule(target, strips, depth, width, dtype, height, count, products):
+def _schedule(target, strips, depth, width, dtype, height, count, products, contiguous):
     """One column sector per vector and a pair of warps reducing depth.
-    Keep two vector loads per thread across the banks, then split only
-    enough to fill the machine. Several rows can share an MMA fragment."""
+    Split only far enough to fill the machine. Several rows can share
+    an MMA fragment."""
     warp = target.multiprocessor.warp_threads
     elements = copies.ROW_BYTES // dtype.itemsize
     if height > 1:
@@ -57,7 +58,10 @@ def _schedule(target, strips, depth, width, dtype, height, count, products):
         return step, columns, 1, 1
     columns = min(pl.next_power_of_2(width), SECTOR // dtype.itemsize)
     warps = SECTOR // copies.ROW_BYTES
-    step = min(pl.next_power_of_2(depth), warps * warp * elements * 2 // (columns * products))
+    # Contiguous depth fragments reduce in their own lanes, without
+    # transposing a tile. Each lane can accumulate a warp's worth of terms.
+    values = warp if contiguous else 2 * elements
+    step = min(pl.next_power_of_2(depth), warps * warp * values // (columns * products))
     blocks = strips * pl.cdiv(width, columns)
     wanted = pl.cdiv(target.multiprocessors, blocks)
     steps = pl.cdiv(depth, step)
@@ -105,12 +109,17 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
     per_strip = pl.cdiv(per_group, height)
     strips = groups * per_strip
     copies_per_row = count // x.shape[0]
+    contiguous = ids is not None and _cache.EXPERT_WIRE.value == _cache.K_MINOR
     step, columns, warps, splits = _schedule(
-        generation.gpu_target(), strips, depth, width, matrices[0].dtype, height, count, len(matrices))
+        generation.gpu_target(), strips, depth, width, matrices[0].dtype, height, count, len(matrices),
+        contiguous)
     tiles, steps = pl.cdiv(width, columns), pl.cdiv(depth, step)
     partial = splits > 1
     stored = jnp.dtype(jnp.float32 if partial else dtype)
     fused = activation is not None and not partial
+    if contiguous:
+        # A view of the resident [expert, column, depth] bank.
+        matrices = tuple(jnp.swapaxes(matrix, -2, -1) for matrix in matrices)
 
     def kernel(rows, banks, routes, index, *outputs_):
         group = pl.program_id(0) // per_strip
@@ -137,16 +146,21 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
                         triton.load(rows.at[source, k], mask=valid, other=0)).astype(jnp.float32)
 
             def update(total, matrix):
-                position = (*stack, expert, k, tile)
-                block = (matrix[position] if depth % step == width % columns == 0 else
-                         triton.load(matrix.at[position], mask=valid[:, None] & live[None, :], other=0))
+                position = (*stack, expert, tile, k) if contiguous else (*stack, expert, k, tile)
+                if depth % step == width % columns == 0:
+                    block = matrix[position]
+                else:
+                    mask = valid[:, None] & live[None, :]
+                    block = triton.load(matrix.at[position], mask=mask.T if contiguous else mask, other=0)
                 if batch:
                     return total + triton_dot(left, block)
-                return total + left[:, None] * block.astype(jnp.float32)
+                vector = left[None, :] if contiguous else left[:, None]
+                return total + vector * block.astype(jnp.float32)
 
             return tuple(update(total, matrix) for total, matrix in zip(totals, banks, strict=True))
 
-        zero = jnp.zeros((height if batch else step, columns), jnp.float32)
+        held = (columns, step) if contiguous else (height if batch else step, columns)
+        zero = jnp.zeros(held, jnp.float32)
         start = split * steps // splits
         end = (split + 1) * steps // splits
         if dropped:
@@ -155,7 +169,7 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
             end = jnp.where(expert < experts, end, start)
         totals = jax.lax.fori_loop(start, end, accumulate, (zero,) * len(banks))
         if not batch:
-            totals = tuple(jnp.sum(value, axis=0) for value in totals)
+            totals = tuple(jnp.sum(value, axis=1 if contiguous else 0) for value in totals)
         if fused:
             totals = (_activate(totals, dtype, activation, limit, tile=True),)
         at = pl.ds(row, height) if batch else row
@@ -208,9 +222,9 @@ def plan(tokens, banks, indices, weights, initial, layer, *, activation, limit, 
     from dew.nn.kernels.generation import Choice
 
     # A named projection owns its product and the sort feeding it.
-    if (any(generation.kernel_named(choice) is not None for choice in (
+    if any(generation.kernel_named(choice) is not None for choice in (
             Choice.GROUPED_MATMUL, Choice.GATE_UP, Choice.GEMM_EPILOGUE, Choice.GEMM_PROLOGUE,
-            Choice.ROUTED_SUM)) or generation.kernel_named(Choice.GATED_MLP) not in (None, "fused")):
+            Choice.ROUTED_SUM, Choice.GATED_MLP)):
         return None
     if dtype not in (jnp.bfloat16, jnp.float16) or any(bank.dtype != dtype for bank in banks):
         return None

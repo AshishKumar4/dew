@@ -99,6 +99,7 @@ from dew.inference.engine import Timed, Waiting, normalized, reloaded, settled
 from dew.inference.pages import Pages, States, prefix_hashes
 from dew.inference.serving_kernel import (
     Admission,
+    Bindings,
     Dense,
     Draws,
     Paged,
@@ -164,7 +165,7 @@ from dew.nn.protocols import (
     cache_ceiling,
 )
 from dew.nn.scatter import DROPPED
-from dew.nn.sharding import FORWARD, placing, whole
+from dew.nn.sharding import FORWARD, held_by_stage, placing, whole
 from dew.nn.visibility import with_served_blocks
 from dew.sampling.decoding import Finishing, LogitsTransform, StopStrings
 from dew.sampling.guided import Grammar
@@ -876,12 +877,15 @@ class Server:
 
         offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
         self._tuned_picks = kernel_generation.triton_runs() or tuning_run._on_its_tpu()
-        self._weight_formats = parameter_formats(self.variables, self.slots // self.groups)
+        self._bindings: Bindings = {}
+        with held_by_stage(self._scanned[0]):
+            self._weight_formats = parameter_formats(self.variables, self.slots // self.groups)
         self.variables = layout_parameters(self.variables, self._weight_formats)
         formats, chosen = resident_formats(
             model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
             state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
-            stopping, grammar, progress, self.sampling.head, pooled=self.pooled, weights=self._weight_formats)
+            stopping, grammar, progress, self.sampling.head, pooled=self.pooled, weights=self._weight_formats,
+            bindings=self._bindings)
         step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options(),
                                                    weights=self._weight_formats)
         self._step = self._dispatch(step_prog)
@@ -894,7 +898,7 @@ class Server:
 
     def _dispatch(self, program: OuterProgram) -> Step:
         """Build a step dispatcher honoring this server's tuning-pick and pooled-collective policy."""
-        return dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled)
+        return dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled, bindings=self._bindings)
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -937,6 +941,7 @@ class Server:
                              "any process it spans; settle them (run) first")
         # Each array's shape, dtype and placement alone: the weights' are what `reload` places the next
         # weights by.
+        self._bindings.clear()
         self.variables = _abstract(self.variables)
         if self.prefill_mesh is not None:
             self._prefill_variables = _abstract(self._prefill_variables)
@@ -1260,6 +1265,7 @@ class Server:
         if self.prefill_mesh is not None:
             self._prefill_variables = _on_mesh(incoming, self.prefill_mesh)
         self.variables = layout_parameters(incoming, self._weight_formats)
+        self._bindings.clear()
         if progress is not None:
             self.progress = progress
         self.rows.reloaded()

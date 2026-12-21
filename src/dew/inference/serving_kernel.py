@@ -731,11 +731,18 @@ def parameter_formats(params: Variables, rows: int) -> Variables | None:
                    (generation.Choice.GEMM_EPILOGUE, generation.Choice.GEMM_PROLOGUE))):
         return None
 
+    from dew.nn.moe import EXPERT_AXES
+    from dew.nn.sharding import layers_of
+
     def order(path, value):
-        if (isinstance(value, jax.Array | jax.ShapeDtypeStruct) and value.ndim == 2
+        if (isinstance(value, jax.Array | jax.ShapeDtypeStruct) and value.ndim >= 2
                 and value.dtype in (jnp.bfloat16, jnp.float16) and leaf_name(path) == 'kernel'
-                and value.sharding is not None and min(value.sharding.shard_shape(value.shape)) > 1):
-            return Format(Layout(major_to_minor=_cache.K_MINOR), value.sharding)
+                and value.sharding is not None and min(value.sharding.shard_shape(value.shape)[-2:]) > 1):
+            _, stacked = layers_of(path)
+            rank = value.ndim - stacked
+            if rank == 2 or (rank == 3 and leaf_name(path[:-1]) in EXPERT_AXES):
+                layout = (*range(value.ndim - 2), value.ndim - 1, value.ndim - 2)
+                return Format(Layout(major_to_minor=layout), value.sharding)
         return None
 
     # Read each parameter's own path through any Flax axis metadata.
@@ -759,6 +766,39 @@ def layout_parameters(params: Variables, formats: Variables | None) -> Variables
 
 _DECODE = inference_exchanges()(_stepped)
 _CONTIGUOUS_DEPTH = inference_exchanges(k_minor=True)(_stepped)
+
+
+def _bound_weights(compiled: jax.stages.Compiled, params: Variables) -> jax.stages.Compiled:
+    """Bind a server's immutable parameter prefix in JAX's compiled-call ABI.
+
+    JAX places constant arguments against the physical layouts once, then
+    validates the full call on the first invocation. Subsequent C++ dispatch
+    needs layout checks only on dynamic inputs. The original executable and
+    its cache entry remain available to other servers and snapshots.
+    """
+    call = compiled._params
+    prefix = [*call.const_args, *jax.tree.leaves(params)]
+    descriptor = call.executable._unloaded_executable
+    dynamic = descriptor.dispatch_in_layouts[len(prefix):]
+    dispatch = dataclasses.replace(descriptor, dispatch_in_layouts=(None,) * len(prefix) + tuple(dynamic))
+    args, kwargs = compiled.args_info
+    return jax.stages.Compiled(dispatch.load(), prefix, (args[1:], kwargs), compiled.out_tree,
+                               call.no_kwargs, in_types=call.in_types, out_types=call.out_types)
+
+
+type Bindings = dict[jax.stages.Compiled, jax.stages.Compiled]
+
+
+def _invoke(program: OuterProgram, compiled: jax.stages.Compiled, bindings: Bindings | None,
+            arguments: tuple, settled: bool):
+    """Share one bound call per executable across steps using this snapshot."""
+    _, params, _, _, _, *dynamic, _ = arguments
+    given = (*arguments, settled)
+    if bindings is None:
+        return program.invoked(compiled, given, {}, params, *dynamic)
+    if (bound := bindings.get(compiled)) is None:
+        bound = bindings[compiled] = _bound_weights(compiled, params)
+    return program.invoke_with(compiled, given, {}, lambda: bound(*dynamic))
 
 
 def state_shardings(mesh: Mesh | None, state: Slots, *, offloaded: bool = False) -> Slots:
@@ -835,7 +875,10 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
     defaults. See docs/performance.md for the measurements.
     """
     run = _DECODE if weights is None else _CONTIGUOUS_DEPTH
+    # JAX places constants as a contiguous prefix. Keep unused weights in
+    # the ABI even when one branch reads only some of a model's matrices.
     return outer_program(run, step=options, static_argnums=(0, 2, 3, 4, 12, 13), donate_argnums=(5,),
+                         keep_unused=True,
                          in_shardings=(weights, resident, carried, rows, None, None, None, None),
                          out_shardings=(None, (resident, carried, None)))
 
@@ -844,7 +887,7 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                       state: Slots, shardings: Slots, rows: NamedSharding | None,
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
                       grammar: Grammar | None, progress: Progress, head: int = 0, *,
-                      pooled: bool = False, weights: Variables | None = None
+                      pooled: bool = False, weights: Variables | None = None, bindings: Bindings | None = None
                       ) -> tuple[Formats, Step | None]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, and the decode-only
     step that chose it where it takes the state in that layout.
@@ -880,17 +923,18 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     # Compile the settled tuned lowering directly at the agreed boundary (`collective=pooled` so single-
     # process servers under jax.distributed never enter a pool-wide collective; row 18968).
     compiled, settled = settled_executable(
-        functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments)
+        functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments,
+        k_minor=weights is not None)
     formats = joined(*compiled.output_formats[1][:2])
-    return formats, _reusable(program, compiled, settled, formats)
+    return formats, _reusable(program, compiled, settled, formats, bindings)
 
 
 type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Draws]]]
 """A step program as a server calls it: `_stepped`'s arguments, the static ones among them."""
 
 
-def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: bool, formats: Formats
-              ) -> Step | None:
+def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: bool, formats: Formats,
+              bindings: Bindings | None = None) -> Step | None:
     """`compiled`, `program`'s layout-choosing decode step, as a `Step`, where it reads every leaf of the
     state in `formats` (an input left at the default layout reads a row-major leaf as one), so it takes the
     state its own outputs leave; else None. An executable takes its jit's dynamic arguments alone, so
@@ -918,12 +962,12 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
              grammar, progress, head=0):
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
                      stopping, grammar, progress, head)
-        return program.invoked(compiled, (*arguments, settled), {}, params, resident, carried,
-                               admission, transforms, stopping, grammar, progress)
+        return _invoke(program, compiled, bindings, arguments, settled)
     return step
 
 
-def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple
+def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple, *,
+                       k_minor: bool = False
                        ) -> tuple[jax.stages.Compiled, bool]:
     """The executable `compiled_by` compiles of a server's step (`OuterProgram.executable`, `compiled`) at
     `arguments` (`_stepped`'s), stating its weights settled
@@ -934,13 +978,16 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
     them."""
     # `_stepped`'s last static argument, whether its weights are stated settled.
     stated, unstated = (*arguments, True), (*arguments, False)
-    compiled = compiled_by(*stated)
-    try:
-        compiling.settled_reads(compiled)
-    except compiling.SettledWritten as written:
-        _log.warning("a serving step reads its weights after each launch's wait: %s", written)
-        return compiled_by(*unstated), False
-    return compiled, True
+    # The compiler's consumer rewrites run after the model returns.
+    # Keep the weight order in scope for both the trace and those rewrites.
+    with inference_exchanges(k_minor=k_minor):
+        compiled = compiled_by(*stated)
+        try:
+            compiling.settled_reads(compiled)
+        except compiling.SettledWritten as written:
+            _log.warning("a serving step reads its weights after each launch's wait: %s", written)
+            return compiled_by(*unstated), False
+        return compiled, True
 
 
 def row_state(path) -> bool:
@@ -1101,7 +1148,8 @@ def opened_in(formats: Formats) -> OuterProgram:
     return outer_program(opened, static_argnums=(0, 2, 3, 4, 5, 6, 7), out_shardings=formats)
 
 
-def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool = False) -> Step:
+def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool = False,
+               bindings: Bindings | None = None) -> Step:
     """`program`, a server's step, as a `Step` that runs its executables (`settled_executable`), one
     for each size of admission its bucketing pads to and each trace context it runs in (`Fetched`'s), called
     with the dynamic arguments alone: a server's weights, cache and policies keep their shapes and placements
@@ -1123,17 +1171,19 @@ def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool 
                      stopping, grammar, progress, head)
         held = executables.get(key)
         if held is None:
+            k_minor = program.function is _CONTIGUOUS_DEPTH
             if read_picks and pooled:
                 from dew.nn.kernels import tuning_run
 
                 held = executables[key] = settled_executable(
-                    functools.partial(tuning_run.tuned_compiled, program, collective=True), arguments)
+                    functools.partial(tuning_run.tuned_compiled, program, collective=True), arguments,
+                    k_minor=k_minor)
             else:
                 with tuning.reading() if read_picks else contextlib.nullcontext():
-                    held = executables[key] = settled_executable(program.executable, arguments)
+                    held = executables[key] = settled_executable(program.executable, arguments,
+                                                                k_minor=k_minor)
         executable, settled = held
-        return program.invoked(executable, (*arguments, settled), {}, params, resident, carried,
-                               admission, transforms, stopping, grammar, progress)
+        return _invoke(program, executable, bindings, arguments, settled)
     return step
 
 
