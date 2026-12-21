@@ -697,6 +697,18 @@ def _check_modern_and_remote_preservation(tmp_path, rows_path, monkeypatch, unra
     assert preserve_reads == 1, f"expected 1 outgoing run.json read in preservation, got {preserve_reads}"
     assert (once_dir / "run" / "legacy_ramp.json").exists()
 
+    # Row 19090: a modern durable header (`ramp_stated=True`) does not skip freezing a coexisting legacy
+    # local tier referenced by the outgoing `run.json`.
+    mixed_dur, mixed_loc = tmp_path / "mixed_dur", tmp_path / "mixed_loc"
+    _configured_ramped_train(mixed_dur, rows_path, "run", (8, 24, 8), 1, "relaxed",
+                             local_dir=mixed_loc, checkpoint_every=1, local_every=1, eval_every=None)
+    loc_meta_p = mixed_loc / "run" / "process0" / "1" / "_CHECKPOINT_METADATA"
+    loc_meta = json.loads(loc_meta_p.read_text())
+    loc_meta["custom_metadata"].pop("ramp_stated", None)
+    loc_meta_p.write_text(json.dumps(loc_meta))
+    step_records.preserve_legacy_ramp(str(mixed_dur / "run"))
+    assert (mixed_dur / "run" / "legacy_ramp.json").exists()
+
 
 def _check_save_override_and_moved_local(tmp_path, rows_path, monkeypatch) -> None:
     """Verify `RunConfig` subclasses overriding `save` run on fresh and resumed `RunConfig.train` while

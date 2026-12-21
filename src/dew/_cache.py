@@ -553,6 +553,20 @@ CONTEXT_LABEL = "dew context "
 states alike, Dew's contexts registered in its modules' order."""
 
 
+_EXECUTABLE_ONLY = threading.local()
+
+
+def in_executable_only() -> bool:
+    """Whether the current thread is inside an `executable_only` block forbidding new JAX traces."""
+    return bool(getattr(_EXECUTABLE_ONLY, "depth", 0))
+
+
+def _set_executable_only(delta: int) -> int:
+    depth = getattr(_EXECUTABLE_ONLY, "depth", 0) + delta
+    _EXECUTABLE_ONLY.depth = depth
+    return depth
+
+
 def _context(default_value=None, *, priced: bool = True):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
     registered (`_registered`)."""

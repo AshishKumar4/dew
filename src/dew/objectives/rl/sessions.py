@@ -53,7 +53,7 @@ from dew.batch import Variables
 from dew.data.forked_rows import ForkedRows, token_keys, windows_needed
 from dew.inference.rollouts import Draw, Routing, routing_rows
 from dew.layout import Coordinates, Forks, coordinates
-from dew.nn.inputs import local_rows
+from dew.nn.inputs import aligned_local_rows
 from dew.objectives.base import joined_moments
 from dew.rl import group_advantage, rloo_advantage
 
@@ -1155,11 +1155,12 @@ def centered_heads(packed: Mapping[str, object], *, require_columns: bool = True
     at a nonnegative id (legitimate `-inf` absence is allowed), or indexes past `vocab_size` (the policy's
     declared scored logits width; rows 17775, 17793, 17838, 18750). Shared by `pack(..., centered=True)` and
     learner admission (`GRPOObjective.admit`)."""
-    if any(isinstance(v, jax.Array) and not v.is_fully_addressable for v in packed.values()):
-        packed = {k: local_rows(v) if isinstance(v, jax.Array) and not v.is_fully_addressable else v
-                  for k, v in packed.items()}
     if not centered_heads_schema(packed, require_columns=require_columns):
         return
+    anchor = next((v for k in (HEAD_IDS_KEY, RESPONSE_MASK_KEY, *packed)
+                   if isinstance(v := packed.get(k), jax.Array) and not v.is_fully_addressable), None)
+    if anchor is not None:
+        _, packed = aligned_local_rows(anchor, packed)
     rows, columns = np.nonzero(_centered_head_invalid(np, packed, vocab_size))
     if rows.size:
         named = SESSION_INDEX_KEY in packed and CALL_INDEX_KEY in packed

@@ -584,6 +584,33 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         centered_heads_valid(float_heads)
     with pytest.raises(ValueError):
         centering.admit(float_heads)
+    # Rows 19088, 19089: `aligned_local_rows` slices replicated companions to match sharded token/head rows,
+    # and `Field.bounded` uses a compact 2-scalar device reduction outside `executable_only`.
+    from types import SimpleNamespace
+
+    from dew.inputs.spec import Field
+    from dew.nn import inputs as inputs_mod
+    from dew.nn.blocks import TokenTable
+    from dew.nn.inputs import IMAGE_INDICES, ModelInputs, aligned_local_rows
+    from dew.telemetry.compiles import executable_only
+
+    tok_arr = jnp.asarray([[1, 2, 99], [3, 4, 5], [6, 7, 8], [9, 10, 11]], jnp.int32)
+    img_idx = np.asarray([[-1, -1, 0], [-1, -1, -1], [-1, -1, -1], [-1, -1, -1]], np.int32)
+    fake_tok = SimpleNamespace(
+        shape=tok_arr.shape, ndim=tok_arr.ndim, size=tok_arr.size, dtype=tok_arr.dtype,
+        is_fully_addressable=False,
+        addressable_shards=[SimpleNamespace(index=(slice(0, 2), slice(0, 3)), data=tok_arr[:2])],
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(inputs_mod, "_is_partial_array", lambda obj: obj is fake_tok)
+        local_tok, local_comp = aligned_local_rows(
+            fake_tok, {IMAGE_INDICES: img_idx})  # type: ignore[arg-type]
+    assert local_tok.shape == (2, 3) and np.asarray(local_comp[IMAGE_INDICES]).shape == (2, 3)
+    field_mm = Field("text", (3,), table=TokenTable(rows=20, media=True))
+    mi = ModelInputs(tok_arr, {IMAGE_INDICES: jnp.asarray(img_idx)})
+    field_mm.bounded(mi)
+    with executable_only():
+        field_mm.bounded(mi)
 
 
 def _score_selected_table(h, mat, sc, bi, t_arg, hi_arg, hl_arg, lp_arg, as_arg, *,
@@ -1445,6 +1472,22 @@ def _check_device_step_transaction_and_cooldown(
     assert any(step == 1 for step, _ in tracker.scalars), tracker.scalars
     assert not any(name.startswith("cooldown/") for _, scalars in tracker.scalars
                    for name in scalars), tracker.scalars
+
+    # Row 19092: rejected DeviceStep raises before externally visible boundary work (`Observe.at`)
+    # even when `log_every=100` and no checkpointer is configured.
+    from dew.data import Memory
+    from dew.data.pipeline import Pipeline
+    from dew.training.observe import Observe
+
+    observed: list[int] = []
+    cols = {k: np.concatenate([np.asarray(v), np.asarray(v)], axis=0) for k, v in valid.items()}
+    obs_chain = Pipeline(Memory(cols)).repeat().batch(rows).map(corrupt_cls("oob_vocab"))
+    obs_tr = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                     key=jax.random.key(0), advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    with pytest.raises(ValueError):
+        obs_tr.fit(obs_chain, steps=2, log_every=100, eval_every=100,
+                   observe=Observe(1, lambda st: observed.append(int(st.step))))
+    assert observed == [], observed
 
 
 def _check_split_and_separate_commit_admission(

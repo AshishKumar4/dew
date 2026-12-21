@@ -32,13 +32,8 @@ from typing_extensions import TypeVar as DefaultTypeVar
 
 from dew import _cache, _faults
 from dew._cleanup import attempted, exited
-from dew._coordination import (
-    agree_process_phase,
-    agreed,
-    agreed_same,
-    agreed_values,
-    broadcast_from_process_zero,
-)
+from dew import _coordination
+from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
 from dew.batch import (
     TOKENS,
@@ -111,8 +106,8 @@ from dew.objectives.base import (
 )
 from dew.objectives.drawn import Held, OwnedDraws, drawn_once, traced_draw
 from dew.objectives.lm.chunked import templated_heads
-from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise, with_bounds
-from dew.optim_schedules import ScheduleBase, schedule_states, settable_rates, with_rates
+from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise
+from dew.optim_schedules import schedule_states, settable_rates, with_config_rates
 from dew.registry import Unrecordable
 from dew.scores import Summary
 from dew.state import MODEL_STATE, TrainState, drawn_in, occupied, refuse_unreplayed, rolled_back
@@ -889,12 +884,8 @@ class Trainer(Generic[Loss, Effects]):
             return
         ready_process()
         handed, devices = self._ahead_handed, list(self.device_mesh.devices.flat)
-        # Held until it is taken: a step refused here is refused again at the next fit or compile.
-        admitted, verdicts = agreed_values(
-            "ahead-of-time target admission",
-            lambda: handed.runnable(devices),
-            lambda step: step is not None,
-        )
+        admitted, verdicts = _coordination.agreed_values(
+            "ahead-of-time target admission", lambda: handed.runnable(devices), lambda s: s is not None)
         self._compiler.ahead = admitted if all(verdicts) else None
         self._ahead_handed = None
 
@@ -952,19 +943,9 @@ class Trainer(Generic[Loss, Effects]):
         config = self._config
         if config is None:
             return state
-        steps = self._shape.updates
         clocked = self._shape.examples is not None
-        horizons = config.horizons(steps, clocked=clocked)
-        schedules = {group: rate for group, (rate, _) in config.grouped_rates().items()
-                     if isinstance(rate, ScheduleBase)}
-        b1_schedules = config.grouped_b1()
-        rates, bounds = config.rates(), config.bounds()
-        b1_rates = config.b1_rates()
-        b1_horizons = config.b1_horizons(steps, clocked=clocked)
-        return rates_set(state, lambda held: with_bounds(
-            with_rates(held, rates, horizons, schedules, steps,
-                       b1_rates=b1_rates, b1_horizons=b1_horizons, b1_schedules=b1_schedules),
-            bounds))
+        return rates_set(state, lambda held: with_config_rates(held, config, self._shape.updates,
+                                                               clocked=clocked))
 
     def _placing(self, start: Start, *, positioned: bool
                  ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
@@ -2112,6 +2093,10 @@ class Trainer(Generic[Loss, Effects]):
                                          (self._shape.split or 1) * self.accumulation)
         branch_due = next((b for b in plan.branches if b.due(current, {**counts, "examples": crossed})), None)
         branch = None if branch_due is None else branch_due.pending(current, self.accumulation)
+        if (bool(self.phase_passes.device)
+                and (branch is not None or evaluation_due or scored or saving or plan.observe)):
+            read_taken(self, run)
+            interval.check_finite(current, self._display)
         if branch is not None and checkpoints is not None:
             # Kept once at the step boundary, agreed across processes before any due save, midway evaluation,
             # or cooldown wait makes the step look complete without its pending branch (rows 17837, 18747).

@@ -439,6 +439,21 @@ def _stated_schedule(node: optax.InjectStatefulHyperparamsState, param: str, sch
                          hyperparams={**node.hyperparams, param: placed_like(value, reported)})
 
 
+def with_config_rates(opt_state: optax.OptState, config, steps: int | None, *,
+                      clocked: bool) -> optax.OptState:
+    """Apply `config`'s learning rates, scheduled `b1` horizons, and parameter bounds to `opt_state`."""
+    from dew.optim import with_bounds
+
+    schedules = {group: rate for group, (rate, _) in config.grouped_rates().items()
+                 if isinstance(rate, ScheduleBase)}
+    return with_bounds(
+        with_rates(opt_state, config.rates(), config.horizons(steps, clocked=clocked), schedules, steps,
+                   b1_rates=config.b1_rates(), b1_horizons=config.b1_horizons(steps, clocked=clocked),
+                   b1_schedules=config.grouped_b1()),
+        config.bounds(),
+    )
+
+
 def with_rates(opt_state: optax.OptState, rates: Mapping[str | None, Mapping[str, float]],
                horizons: Mapping[str | None, Mapping[str, int | float]],
                schedules: Mapping[str | None, ScheduleBase], steps: int | None, *,

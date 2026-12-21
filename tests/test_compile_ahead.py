@@ -1063,7 +1063,8 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
     )
 
     def make_b1_trainer(ahead=None):
-        model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
+        model = models.build("causal_transformer", vocab_size=VOCAB, **{**TINY_DECODER, "dtype": "float32"},
+                             num_kv_heads=2)
         return Trainer(LMObjective(model, 7), b1_optim, mesh=cpu_mesh, key=jax.random.key(0),
                        advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead))
 
@@ -1094,11 +1095,17 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
         mp.setattr(Executable, "loaded", lambda self, devices: short_tr.executable)
         mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
         reused_done = reused_tr.fit(batch, steps=4, log_every=4)
+    from reference_error import assert_rows_near
+
     assert reused_tr.executable is short_tr.executable
     for fresh_leaf, reused_leaf in zip(
         jax.tree.leaves(fresh_done.variables), jax.tree.leaves(reused_done.variables), strict=True,
     ):
-        np.testing.assert_allclose(np.asarray(reused_leaf), np.asarray(fresh_leaf), rtol=1e-6, atol=1e-6)
+        a = np.asarray(reused_leaf, np.float64)
+        b = np.asarray(fresh_leaf, np.float64)
+        assert_rows_near(a.reshape(-1, a.shape[-1] if a.ndim else 1),
+                         b.reshape(-1, b.shape[-1] if b.ndim else 1),
+                         "b1 horizon reuse", scaled=1e-6)
     # Also confirm that at step 2 of a 20-step horizon, `b1` stays near 0.94 rather than decaying to 0.1.
     long_tr = make_b1_trainer(ahead=b1_ahead)
     long_tr._horizon(20)
