@@ -10,7 +10,6 @@ from __future__ import annotations
 import dataclasses
 import enum
 import functools
-import itertools
 import math
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple
@@ -45,11 +44,13 @@ from dew.nn.kernels.templates.gemm.hooks import (
     PulledPrologue,
     StatedEpilogue,
     column_local,
+    formation_pairs,
+    given_hook,
     launch_parts,
     stated_forms,
 )
 from dew.nn.kernels.templates.gemm.locality import RowProgram
-from dew.nn.kernels.templates.product import bf16_part_count, declared, terms
+from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.precision import exact_products, stated_algorithm
 from dew.nn.precision_values import asks_default_precision, dtype_lossless_in, half
 
@@ -510,12 +511,16 @@ def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict) 
               'gather': options['gather'], 'scatter': None, 'summed_as': summed_as}
     dtypes = hooks[-1]
     whole = launched_whole(lhs, rhs, group_sizes, hooks[1], options['first'], options['gather'])
+    counts = product_parts(lhs, rhs, options["precision"])
     own = functools.partial(_gemm_call, lhs, rhs, group_sizes, None, (), (), *hooks, several=len(dtypes) > 1,
-                            **called)
+                            formation=counts, **called)
     parts = None if len(dtypes) > 1 else functools.partial(
         in_bf16, lhs, rhs, group_sizes, None, (), (), *hooks, several=False, **called)
-    formed, plan = parts_route(own, product_parts(lhs, rhs, options['precision']), whole, parts)
-    call, product = own(formed=formed) if plan is None or parts is None else parts(plan=plan)
+    formed, plan = parts_route(own, counts, whole, parts)
+    if plan is None or parts is None:
+        call, product = own(formed=formed)
+    else:
+        call, product, _ = tuple(parts(plan=plan))[-1]
     case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
     return selection.selected(grouped_matmul.GROUPED, case).name, case
 
@@ -838,11 +843,7 @@ class TermPlan:
 
     @functools.cached_property
     def pairs(self):
-        # An asymmetric product has fewer terms than a pair of FP32
-        # expansions. Its last cross term can still change a rounded product.
-        if min(self.counts) < bf16_part_count():
-            return sorted(itertools.product(*map(range, self.counts)), key=sum, reverse=True)
-        return terms(*self.counts)
+        return formation_pairs(self.counts)
 
     def layout(self, lhs, rhs, transpose_rhs, gather):
         """Result shape and, if repeating BF16 inputs saves traffic, the join axis."""
@@ -855,53 +856,94 @@ class TermPlan:
         join = not self.direct and 2 * copies < 8 * (count - 1) * rows * width
         return (rows, width), depth if join else None
 
+    def previews(self, shape, hook, arrays, axes, dtypes, stages, *, join=None,
+                 prior_axes=('rows', 'columns')):
+        """Distinct launch contracts in the order issued. Intermediate sums share a binding."""
+        count = len(self.pairs) if join is None else 1
+        prior = None
+        if count > 1:
+            yield _term(False, None, prior_axes, hook, arrays, axes, dtypes, stages)
+            prior = jax.ShapeDtypeStruct(shape, jnp.float32)
+            if count > 2:
+                yield _term(False, prior, prior_axes, hook, arrays, axes, dtypes, stages)
+        yield _term(True, prior, prior_axes, hook, arrays, axes, dtypes, stages)
+
     def forward(self, lhs, rhs, sizes, finish, arrays, axes, outputs, *, several, first, gather, scatter,
-                stages, dense, precision, transpose_rhs, interpret_on_cpu, visible_epilogue):
-        def product(left, right, hook, sides, layout, dtypes, *, final, stages):
-            return _gemm(left, right, sizes, None, (), (), hook, sides, layout, dtypes,
-                         several=final and several, transpose_rhs=transpose_rhs, precision=precision,
-                         interpret_on_cpu=interpret_on_cpu, dense=dense, first=first, gather=gather,
-                         scatter=scatter if final else None, summed_as=_FP32,
-                         visible_epilogue=final and visible_epilogue, stages=stages)
+                stages, dense, precision, transpose_rhs, interpret_on_cpu, visible_epilogue, paired=None):
+        def product(left, right, term, *, final):
+            matrix, other = (right, None) if paired is None else right
+            return _gemm(left, matrix, sizes, None, (), (), term.hook, term.sides, term.axes, term.outputs,
+                         several=several if final else paired is not None, paired=other,
+                         transpose_rhs=transpose_rhs, precision=precision, interpret_on_cpu=interpret_on_cpu,
+                         dense=dense, first=first, gather=gather, scatter=scatter if final else None,
+                         summed_as=_FP32, visible_epilogue=final and visible_epilogue, stages=term.stages)
 
         _, join = self.layout(lhs, rhs, transpose_rhs, gather)
         return self.issue(product, lhs, rhs, finish, arrays, axes, outputs, stages=stages,
-                          depth_axis=join)
+                          depth_axis=join, paired=paired)
 
     def issue(self, product, lhs, rhs, epilogue, epilogue_arrays, epilogue_axes, dtypes, *, stages,
-              depth_axis=None, prior_axes=('rows', 'columns')):
-        """Issue smaller terms first, adding prior sums before applying the final consumer."""
-        counts = self.counts
-        left = _bf16_parts(lhs, counts[0])
-        right = _bf16_parts(_tf32(rhs) if self.tf32 else rhs, counts[1])
+              depth_axis=None, prior_axes=('rows', 'columns'), paired=None):
+        """Issue smaller terms first. Keep both accumulators of a paired product until the final store."""
+        left = _bf16_parts(lhs, self.counts[0])
+
+        def matrix_parts(matrix):
+            value = _tf32(matrix) if self.tf32 and matrix.dtype == jnp.float32 else matrix
+            return _bf16_parts(value, self.counts[1])
+
+        right = matrix_parts(rhs)
         pairs = self.pairs
-        producers = tuple(stage for stage in stages if stage == generation.Choice.GEMM_PROLOGUE)
         if depth_axis is not None:
             return product(jnp.concatenate([left[a] for a, _ in pairs], axis=1),
                            jnp.concatenate([right[b] for _, b in pairs], axis=depth_axis),
-                           epilogue, epilogue_arrays, epilogue_axes, dtypes, final=True, stages=stages)
-        *earlier, (i, j) = pairs
+                           Term(epilogue, epilogue_arrays, epilogue_axes, dtypes, stages), final=True)
+        if paired is not None:
+            right = tuple(zip(right, matrix_parts(paired), strict=True))
         total = None
-        for a, b in earlier:
-            summed = () if total is None else (total,)
-            total = product(left[a], right[b], _added if summed else None, summed,
-                            (prior_axes,) * len(summed), _FP32, final=False, stages=producers)
-        hook = _with_prior(epilogue, epilogue_arrays, epilogue_axes, total, prior_axes)
-        return product(left[i], right[j], *hook, dtypes, final=True, stages=stages)
+        for position, (a, b) in enumerate(pairs):
+            final = position == len(pairs) - 1
+            binding = _term(final, total, prior_axes, epilogue, epilogue_arrays, epilogue_axes, dtypes,
+                            stages, paired=paired is not None)
+            total = product(left[a], right[b], binding, final=final)
+        return total
 
 
-def _with_prior(epilogue, arrays, axes, prior, prior_axes):
+class Term(NamedTuple):
+    hook: Callable | None
+    sides: tuple
+    axes: tuple
+    outputs: tuple
+    stages: tuple
+
+    def gradient(self):
+        """Only a gradient's requested store belongs inside its final launch."""
+        return self if self.stages else Term(None, (), (), _FP32, ())
+
+
+def _term(final, prior, prior_axes, hook, arrays, axes, dtypes, stages, *, paired=False):
+    """The consumer and operands of one term, shared by admission and emission."""
+    if not final:
+        stages = tuple(stage for stage in stages if stage == generation.Choice.GEMM_PROLOGUE)
+        hook, arrays, axes, dtypes = None, (), (), _FP32 * (1 + paired)
     if prior is None:
-        return epilogue, arrays, axes
-    # A different consumer program, but the original output layout.
-    hook = (_added if epilogue is None else
-            StatedEpilogue(functools.partial(_summed_then, epilogue), (), stated_forms(epilogue)))
-    return hook, (prior, *arrays), (prior_axes, *axes)
+        return Term(hook, arrays, axes, dtypes, stages)
+    previous = tuple(prior) if paired else (prior,)
+    source = given_hook(hook)
+    if hook is None and not paired:
+        finish = ColumnLocal(_added, rows_local=True)
+    else:
+        finish = StatedEpilogue(functools.partial(_summed_then, hook, len(previous)), (), stated_forms(hook))
+        if hook is None:
+            finish = ColumnLocal(finish, rows_local=True)
+        elif isinstance(source, ColumnLocal):
+            finish = dataclasses.replace(source, hook=finish)
+    return Term(finish, (*previous, *arrays), (prior_axes,) * len(previous) + axes, dtypes, stages)
 
 
-def _summed_then(epilogue, acc, prior, *sides):
-    """Apply the consumer once to the full sum."""
-    return epilogue(acc + prior, *sides)
+def _summed_then(epilogue, count, *values):
+    """Add the corresponding prior to each accumulator before applying the consumer once."""
+    sums = tuple(x + y for x, y in zip(values[:count], values[count:2 * count], strict=True))
+    return sums if epilogue is None else epilogue(*sums, *values[2 * count:])
 
 
 def _tf32(value):
@@ -913,48 +955,49 @@ def _tf32(value):
     return jnp.where(jnp.isfinite(value), jax.lax.bitcast_convert_type(rounded, jnp.float32), value)
 
 
-def widened_read(lhs, rhs, compute, precision) -> tuple[jnp.dtype, TermPlan | None]:
+def widened_read(lhs, rhs, compute, precision, *, paired=None) -> tuple[jnp.dtype, TermPlan | None]:
     """Use matched native operands directly, otherwise form terms for each significand."""
     if compute == jnp.float32 and stated_algorithm(precision) is None:
-        if lhs.dtype == rhs.dtype and half(lhs.dtype):
+        matrix = rhs.dtype if paired is None else product_dtype(rhs.dtype, paired.dtype)
+        if lhs.dtype == matrix and half(lhs.dtype):
             return lhs.dtype, None
         if half(lhs.dtype):
-            counts = part_counts(lhs.dtype, rhs.dtype, precision)
-            tf32 = counts is None and rhs.dtype == jnp.float32
+            counts = part_counts(lhs.dtype, matrix, precision)
+            tf32 = counts is None and matrix == jnp.float32
             if counts is None:
-                counts = bf16_part_count(lhs.dtype), bf16_part_count(jnp.float16 if tf32 else rhs.dtype)
+                counts = bf16_part_count(lhs.dtype), bf16_part_count(jnp.float16 if tf32 else matrix)
             return lhs.dtype, TermPlan(counts, tf32=tf32, direct=True)
     reason = selection.Refusal('widened_load', f"no {compute} product reads {lhs.dtype} rows at {precision}")
     raise selection.KernelRefused(generation.Choice.GEMM_PROLOGUE, 'fused', reason, iter(()))
 
 
 def parts_route(own: Callable, counts: tuple[int, int] | None, whole: bool,
-                parts: Callable | None, *, parts_whole: bool | None = None) -> tuple[bool, TermPlan | None]:
+                parts: Callable | None, *, stages=()) -> tuple[bool, TermPlan | None]:
     """Use the same formation and partial-launch probes in discovery and both product directions."""
     if counts is not None:
-        if _parts_launched(*own(formed=True), whole=whole):
+        if _parts_launched(*own(formed=True), whole=whole, stages=stages):
             return True, None
-        partial = whole if parts_whole is None else parts_whole
         plan = TermPlan(counts)
-        if parts is not None and _parts_launched(*parts(plan=plan), whole=partial):
+        if parts is not None and all(_parts_launched(call, product, whole=whole, stages=required)
+                                     for call, product, required in parts(plan=plan)):
             return False, plan
     return False, None
 
 
-def in_bf16(lhs, rhs, groups, before, sides, layout, finish, arrays, axes, dtypes, *, plan, **options):
-    """Bind the same final term that emission uses, without allocating inputs or partials."""
+def in_bf16(lhs, rhs, groups, before, sides, layout, finish, arrays, axes, dtypes, *, plan, stages=(),
+            **options):
+    """Bind every distinct term that emission uses, without allocating inputs or partials."""
     shape, join = plan.layout(lhs, rhs, options['transpose_rhs'], options['gather'])
     left, right = list(lhs.shape), list(rhs.shape)
-    prior = None
     if join is not None:
         left[1] *= len(plan.pairs)
         right[join] *= len(plan.pairs)
-    elif len(plan.pairs) > 1:
-        prior = jax.ShapeDtypeStruct(shape, jnp.float32)
-    hook, operands, dims = _with_prior(finish, arrays, axes, prior, ('rows', 'columns'))
     rows, matrix = plan.operands(left, right)
     options['summed_as'] = _FP32
-    return _gemm_call(rows, matrix, groups, before, sides, layout, hook, operands, dims, dtypes, **options)
+    for term in plan.previews(shape, finish, arrays, axes, dtypes, stages, join=join):
+        call, product = _gemm_call(rows, matrix, groups, before, sides, layout, term.hook, term.sides,
+                                   term.axes, term.outputs, **options)
+        yield call, product, term.stages
 
 
 def product_parts(lhs, rhs, precision, arrived=None) -> tuple[int, int] | None:
@@ -991,15 +1034,15 @@ def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
     return bf16_part_count(lhs_dtype), bf16_part_count(rhs_dtype)
 
 
-def _parts_launched(call: tuple, product, *, whole: bool) -> bool:
+def _parts_launched(call: tuple, product, *, whole: bool, stages=()) -> bool:
     """Whether a launch (the template's, CUTLASS's) takes a call of an fp32 product's bf16 parts (`call`, a
     part's or the whole product's its launch forms them of, and its `product`) as the grouped selector
     chooses (`selection.selected`, unreported: each part's own call reports its route): where XLA's program
     would run it instead, or a chosen kernel refuses it (a B200's, which forms none), the fp32 product runs
     otherwise."""
-    case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
+    case = grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages)
     try:
-        return selection.selected(grouped_matmul.GROUPED, case).name not in ('xla', grouped_matmul.APART.name)
+        return grouped_matmul.takes_launch(case)
     except selection.KernelRefused:
         return False
 

@@ -551,7 +551,7 @@ class MosaicTgmm(_Mosaic):
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
             whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), outputs=outputs,
             output_rows=depth if self.BLOCK_SCALED else None,
-            ranges=hooks.ranges,
+            ranges=hooks.ranges, formation=hooks.formation,
             epilogue=None if hooks.epilogue is None else hooks.after(),
             epilogue_operands=tuple(call.get('epilogue_operands') or ()), epilogue_axes=hooks.epilogue_axes,
             **self._stated(bound, config, target))

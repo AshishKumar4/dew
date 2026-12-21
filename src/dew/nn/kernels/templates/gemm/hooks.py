@@ -3,6 +3,7 @@ its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace
 
 import dataclasses
 import functools
+import itertools
 from collections.abc import Callable, Mapping
 from typing import NamedTuple, Protocol, runtime_checkable
 
@@ -15,6 +16,15 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.hooks import lowers
 from dew.nn.programs import held_bytes, on_first_read
+
+
+def formation_pairs(counts: tuple[int, int]):
+    """BF16 products in accumulation order, both for in-kernel and explicit formation."""
+    from dew.nn.kernels.templates.product import parts, terms
+
+    if min(counts) < parts(jnp.float32):
+        return sorted(itertools.product(*map(range, counts)), key=sum, reverse=True)
+    return terms(*counts)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,6 +77,8 @@ class Hooks:
     store_required: bool = False
     """The gradient launch must store the epilogue result itself. A split that only writes
     partials and applies the hook after a separate reduction cannot implement this binding."""
+    formation: tuple[int, int] | None = None
+    """Parts needed by each original operand, before FP32 staging widens either of them."""
 
     @functools.cached_property
     def sides_in_order(self) -> bool:
@@ -114,6 +126,7 @@ class Hooks:
         return {'prologue': self.before(), 'prologue_axes': self.prologue_axes, 'epilogue': self.after(),
                 'epilogue_axes': self.epilogue_axes, 'out_dtypes': self.out_dtypes,
                 **({'out_forms': self.out_forms} if self.out_forms else {}),
+                **({'formation': self.formation} if self.formation else {}),
                 **({'ranges': self.ranges} if self.ranges > 1 else {})}
 
 
