@@ -2391,7 +2391,6 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
     for p_u, p_s in zip(jax.tree.leaves(g_un), jax.tree.leaves(g_sh), strict=True):
         np.testing.assert_array_equal(np.asarray(p_s), np.asarray(p_u))
 
-    _check_shared_frozen_hosted_and_featured(model, base_vars, student_obj, teacher_obj, shared_paths, batch)
     # Deterministic identical pytree across AOT (`ShapeDtypeStruct`), live host-backed, and resumed runs.
     def _to_abstract(tree):
         return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), tree)
@@ -2436,6 +2435,7 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
     assert training_differs(sh_rec, def_rec)
 
     _check_shared_frozen_refused(model, student_obj, teacher_obj, base_vars, shared_paths)
+    _check_shared_frozen_hosted_and_featured(model, base_vars, student_obj, teacher_obj, shared_paths, batch)
 
 
 def _check_shared_frozen_refused(model, student_obj, teacher_obj, base_vars, shared_paths) -> None:
@@ -2466,6 +2466,12 @@ def _check_shared_frozen_hosted_and_featured(model, base_vars, student_obj, teac
 
     outside = freeze(base_vars, lambda path: path[1].startswith("layers_"))
     unstacked = tuple(sorted(leaves_by_path(outside[FROZEN])))
+    featured = DistillationObjective(student_obj, teacher_obj, alpha=0.25, beta=0.5, features=((1, 1),),
+                                     shared_frozen=shared_paths)
+    assert featured.parameter_axes
+    v_featured = featured.init(jax.random.key(0))
+    assert set(shared_paths).isdisjoint(flatten_dict(dict(v_featured[TEACHER]["params"])))
+
     with generation.chosen(layer_scan="scanned"):
         hosted = Trainer(
             DistillationObjective(LMObjective(model, 8, ema_decay=None, variables=outside), teacher_obj,
@@ -2473,8 +2479,3 @@ def _check_shared_frozen_hosted_and_featured(model, base_vars, student_obj, teac
             optax.sgd(0.01), key=jax.random.key(7), mesh=MeshSpec().build(jax.devices()[:1]),
             advanced=TrainerAdvanced(layout=Layout(host=("variables",), min_shard=1, tolerance=1.)))
         assert int(hosted.fit(batch, steps=1, log_every=100).step) == 1
-    featured = DistillationObjective(student_obj, teacher_obj, alpha=0.25, beta=0.5, features=((1, 1),),
-                                     shared_frozen=shared_paths)
-    assert featured.parameter_axes
-    v_featured = featured.init(jax.random.key(0))
-    assert set(shared_paths).isdisjoint(flatten_dict(dict(v_featured[TEACHER]["params"])))
