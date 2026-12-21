@@ -322,9 +322,9 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_gathered_bf16_projection_prices_the_dots_its_shards_run(monkeypatch):
+def test_a_gathered_bf16_projection_prices_the_dots_its_shards_run():
     """Each local contraction can store BF16, including the per-device partial before reduce-scatter."""
-    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels import gemm_xla, projections
     from dew.nn.sharding import tied_at_layer
 
     shapes = ((4, 1024, 256), (256, 12), (12,), (4, 1024, 12))
@@ -334,22 +334,19 @@ def test_a_gathered_bf16_projection_prices_the_dots_its_shards_run(monkeypatch):
     def project(x, w):
         return layer.apply({"params": {"kernel": w}}, x)
 
-    quotes = {}
-    price = grouped_matmul._padded_region
-
-    def observed(case, **kwargs):
-        result = price(case, **kwargs)
-        if result is not None:
-            quotes.setdefault(case.kind.made, result[0])
-        return result
-
-    monkeypatch.setattr(grouped_matmul, "_padded_region", observed)
     with (jax.set_mesh(mesh), generation.assumed("sm103"), nn.logical_axis_rules(DEFAULT_RULES),
           placing(LAYOUT), boxed({("params", "kernel"): KERNEL_AXES}),
           jax.default_matmul_precision("default")):
-        compiled = jax.jit(with_gradients(project)).lower(x, w, dy).compile()
-    assert len(quotes) == 3
-    assert all(q.result == jnp.bfloat16 and q.consumers is None for q in quotes.values())
+        # Outside the gather, Auto may still split the contraction. The
+        # gathered preview should agree with all three dots in the map.
+        local = jax.ShapeDtypeStruct((2048, 256), x.dtype)
+        assert gemm_xla.direct_dtype(local, 1, w, 0, x.dtype, None, jnp.float32) == jnp.float32
+        preview = projections._gathered_projection(local, (w,), x.dtype, None)
+        step = jax.jit(with_gradients(project)).trace(x, w, dy)
+        compiled = step.lower().compile()
+    assert preview is projections._Placement.LOCAL_DOT
+    dots = [eq.outvars[0].aval for eq in equations(step.jaxpr.jaxpr) if eq.primitive is jax.lax.dot_general_p]
+    assert len(dots) == 3 and all(dot.dtype == jnp.bfloat16 for dot in dots)
     assert {kind for kind, _ in _transfers(compiled)} == {"all-gather", "reduce-scatter"}
     assert compiled.memory_analysis().temp_size_in_bytes < x.size * jnp.dtype(jnp.float32).itemsize // 2
 

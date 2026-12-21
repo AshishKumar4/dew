@@ -541,12 +541,12 @@ class RMSNorm(nn.Module):
         weight = self.weight(rows.shape[-1])
         scale = None if weight is None else jax.ShapeDtypeStruct(
             weight.shape, weight.dtype, sharding=jax.typeof(weight).sharding)
-        dtype = self._output_dtype(weight)
+        dtype = self._norm_result_dtype(weight)
         return RmsRead(self._epsilon(jnp.float32), None if dtype is None else jnp.dtype(dtype).name,
                        self.scale_offset, self.scale_after_cast, scale,
                        norm_swiglu.shard_spec(residual_axes(rows), rows))
 
-    def _output_dtype(self, scale):
+    def _norm_result_dtype(self, scale):
         if self.dtype is not None:
             return self.dtype
         return scale.dtype if self.weight_dtype_reads and scale is not None else None
@@ -617,7 +617,7 @@ class RMSNorm(nn.Module):
         stream_dtype = x.dtype if branch is None or injected else jnp.result_type(x, branch)
         epsilon = self._epsilon(stream_dtype)
         scale = self.weight(x.shape[-1])
-        dtype = self._output_dtype(scale) or x.dtype
+        dtype = self._norm_result_dtype(scale) or x.dtype
         shape = None
         if self.groups != 1 or injected:
             # A plain residual summed first, as it broadcasts; then the groups' own last axis, which the one
@@ -649,7 +649,7 @@ class RMSNorm(nn.Module):
             return read, self(read, axes=axes)
         epsilon = self._epsilon(streams.dtype)
         scale = self.weight(streams.shape[-1])
-        dtype = self._output_dtype(scale) or streams.dtype
+        dtype = self._norm_result_dtype(scale) or streams.dtype
         return collapsed_rms_normalized(streams, pre, scale, epsilon, dtype, self.scale_offset,
                                         self.scale_after_cast, self.fp32_statistics,
                                         implementation=self.implementation, axes=axes,

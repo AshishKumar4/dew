@@ -143,7 +143,7 @@ def test_a_scanned_block_saves_the_output_projection_with_its_rms_statistic():
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("depth", "emitted", "bias"), [(2048, 0, False), (6656, 0, False),
                                                          (12352, 2, False), (12352, 2, True)])
-def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, emitted, bias, monkeypatch):
+def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, emitted, bias):
     from flax import linen as nn
     from kernel_compile import lowered_for
 
@@ -164,15 +164,6 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, em
         y, pull = jax.vjp(lambda p, rows: block.apply(p, rows, train=True), params, x)
         return y, pull(dy)
 
-    quoted = []
-    price = fused_gemm.priced
-
-    def observed(region, target):
-        if region.after_finish and region.native_rows is not None:
-            quoted.append(region)
-        return price(region, target)
-
-    monkeypatch.setattr(fused_gemm, "priced", observed)
     with jax.default_matmul_precision("tensorfloat32"):
         lowered = lowered_for(train, (params, x, x), "sm103")
         compiled = lowered.compile()
@@ -184,16 +175,6 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, em
     partials = [op for op in hlo.instructions(module) if op.entry and op.opcode == "get-tuple-element"
                 and tuple(op.proto.shape.dimensions) == blocks]
     assert len(partials) == emitted
-    if emitted:
-        from dew._rime import facts as cost
-
-        # The projected pass reads BF16 rows, their FP32 total and the
-        # learned scale, and returns BF16 rows and the saved statistic.
-        assert quoted
-        for region in quoted:
-            traffic = sum(cost.stored(*(v.aval for v in (*step.invars, *step.outvars)))
-                          for step in region.after_finish)
-            assert traffic == 2 * tokens * (2 * depth + 4) + depth * 4
     assert sum(count for call, count in kernel_launches(lowered)
                if ((tokens, depth), "bf16") in call.signature[0]
                and ((tokens,), "f32") in call.signature[1]) == 4 - emitted
@@ -218,6 +199,9 @@ def _read_for(x):
 
 
 def test_priced_sandwich_norm_uses_the_layers_weight_cast_and_epsilon():
+    from jax.core import eval_jaxpr
+
+    from dew._rime import facts as cost
     from dew.nn.norms import rms_normalized
 
     x = (jnp.arange(4 * 128, dtype=jnp.float32).reshape(4, 128) % 11 - 5).astype(jnp.bfloat16)
@@ -228,13 +212,16 @@ def test_priced_sandwich_norm_uses_the_layers_weight_cast_and_epsilon():
 
     def quoted(weight):
         total = jnp.square(x.astype(jnp.float32)).sum(-1, keepdims=True)
-        return jax.core.eval_jaxpr(projected, (), x, total, weight)[0]
+        return eval_jaxpr(projected, (), x, total, weight)[0]
 
     def actual(weight):
-        return rms_normalized(x, weight, 0.125, x.dtype, True, True, True, implementation="xla")
+        return rms_normalized(x, weight, 0.125, x.dtype, scale_offset=True, scale_after_cast=True,
+                              fp32_statistics=True, implementation="xla")
 
     expected = with_gradients(actual)(scale, x)
-    np.testing.assert_array_equal(jax.core.eval_jaxpr(ordinary, (), x, scale)[0], expected[0])
+    traffic = cost.stored(*(v.aval for v in (*projected.invars, *projected.outvars)))
+    assert traffic == 2 * x.nbytes + scale.nbytes + 2 * x.shape[0] * 4
+    np.testing.assert_array_equal(eval_jaxpr(ordinary, (), x, scale)[0], expected[0])
     for value, reference in zip(with_gradients(quoted)(scale, x), expected, strict=True):
         np.testing.assert_array_equal(value, reference)
 

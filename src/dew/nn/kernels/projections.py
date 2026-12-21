@@ -1726,22 +1726,28 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     placement = shard_placement(lhs, matrices, paths)
     if placement is None:
         return None
-    from dew.nn.programs import within_map
-
     split, gathered, rows = placement
-    # Preview all three products inside the map that gathers the weights.
-    # choice_context keys this same manual mesh when the layer runs there.
     mesh = jax.sharding.get_abstract_mesh()
-    with within_map(mesh, (*mesh.auto_axes, *mesh.explicit_axes), check_vma=False):
-        width = sum(each.shape[1] for each in matrices)
-        matrix = jax.ShapeDtypeStruct((lhs.shape[-1], width), matrices[0].dtype)
-        product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
-        decision, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
+    decision = _gathered_projection(rows, matrices, out_dtype, precision)
     # In a tied layer, a matrix the layout places apart, whose gather's transpose the boundary defers; a
     # replicated one has none to defer and stays the partitioner's (row 15908).
     apart = _cache.TIED_AT_LAYER.value and any(spread_apart(spec, mesh, matrices[index - 1])
                                                for index, spec in gathered.items())
     return (split, gathered) if decision is not _Placement.PARTITIONED or apart else None
+
+
+def _gathered_projection(rows, matrices, out_dtype, precision):
+    """Price forward, dX and dW inside the map that gathers the weights.
+    The decision key includes this same manual mesh when the layer runs there."""
+    from dew.nn.programs import within_map
+
+    mesh = jax.sharding.get_abstract_mesh()
+    with within_map(mesh, (*mesh.auto_axes, *mesh.explicit_axes), check_vma=False):
+        width = sum(each.shape[1] for each in matrices)
+        matrix = jax.ShapeDtypeStruct((rows.shape[-1], width), matrices[0].dtype)
+        product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
+        decision, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
+        return decision
 
 
 def held_whole(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple) -> tuple[jax.Array, ...]:

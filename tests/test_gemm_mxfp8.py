@@ -483,7 +483,7 @@ def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():
         shape, dtype = launch.signature[1][0]
         assert shape[:2] == (4, depth) and dtype == "f32"
         assert quoted is not None
-        assert quoted.stored * quoted.step_seconds * quoted.bandwidth == pytest.approx(np.prod(shape) * 4)
+        assert round(quoted.stored * quoted.step_seconds * quoted.bandwidth) == np.prod(shape) * 4
 
 
 @INTERPRETS
