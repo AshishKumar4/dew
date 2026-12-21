@@ -221,7 +221,7 @@ def _check_codec_review_contracts(tmp_path, model, mesh1, lm_batch, prof_state, 
     from jax.sharding import NamedSharding, PartitionSpec as P
     from orbax.checkpoint._src.serialization.types import BloscCompression
 
-    from dew.checkpoints import Checkpoints, Keep, _planes, submesh
+    from dew.checkpoints import Checkpoints, Keep, PlaneCodec, _planes, submesh
     from dew.checkpoints._handlers import _handler
     from dew.objectives.lm import LMObjective
     from dew.optim import AdamW, OptimConfig
