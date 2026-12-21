@@ -15,9 +15,12 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, Self
 
 import jax
 import jax.numpy as jnp
-from jax._src.pallas.mosaic_gpu import core as plgpu_core
+from jax._src import core as jax_core
+from jax._src.pallas import mpmd
+from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as plgpu_lowering
+from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.experimental.pallas import mosaic_gpu as plgpu, triton as pltriton
 
 from dew._rime.facts import Multiprocessor, itemsize_bits, stored_bytes
 from dew.nn.kernels import generation, targets
@@ -635,6 +638,58 @@ def scratch_bytes(family: "Family", scope: Scope) -> int:
 def shared_bytes(family: "Family", scope: Scope) -> int:
     """Total shared memory required per program, including barriers and tensor memory addresses."""
     return sum(_storage(family, scope))
+
+
+def shared_bytes_of(kernel: jax_core.JaxprEqn) -> int | None:
+    """Exact per-CTA shared memory bytes via Mosaic GPU's own `lowering._estimate_resources` (handling
+    barrier multisets, both `while` regions, TMEM pooling, `RefUnion`s, and `reduction_scratch_bytes`;
+    `None` for Triton or non-Mosaic backends whose SMEM is compiler-internal; row 19242)."""
+    params = kernel.params.get("compiler_params")
+    triton_params = (
+        None
+        if kernel.primitive is mpmd.mpmd_map_p
+        else (params.get("triton") if isinstance(params, Mapping) else params)
+    )
+    if isinstance(triton_params, pltriton.CompilerParams):
+        return None
+    mosaic_params = params.get("mosaic_gpu") if isinstance(params, Mapping) else params
+    if kernel.primitive is mpmd.mpmd_map_p:
+        resolved_params = (
+            mosaic_params
+            if isinstance(mosaic_params, plgpu_core.CompilerParams)
+            else plgpu_core.CompilerParams()
+        )
+        (mesh,) = kernel.params["meshes"]
+        axis_names = plgpu_lowering._AxisNames(
+            mesh.grid_names, mesh.cluster_names, mesh.thread_name
+        ).reverse()
+        body = kernel.params["jaxprs"][0]
+    elif isinstance(mosaic_params, plgpu_core.CompilerParams):
+        resolved_params = mosaic_params
+        grid = kernel.params["grid_mapping"].grid
+        axis_names = plgpu_lowering._AxisNames(
+            tuple(f"grid_{index}" for index in range(len(grid)))
+        ).reverse()
+        body = kernel.params["jaxpr"]
+    else:
+        return None
+    estimator_context = plgpu_lowering.ResourceEstimatorContext(
+        reduction_scratch_bytes=resolved_params.reduction_scratch_bytes,
+        axis_names=axis_names,
+        lowering_semantics=resolved_params.lowering_semantics,
+    )
+    estimated = plgpu_lowering._estimate_resources(estimator_context, body)
+    barrier_bytes = sum(
+        barrier.num_barriers * BARRIER_BYTES
+        for barrier in estimated.barriers
+        if isinstance(barrier, mgpu.Barrier | mgpu.ClusterBarrier)
+    )
+    tmem_bytes = (
+        TMEM_ADDRESS_BYTES
+        if (estimated.tmem_scratch_cols + estimated.tmem_collective_scratch_cols) > 0
+        else 0
+    )
+    return estimated.smem_scratch_bytes + barrier_bytes + tmem_bytes
 
 
 MOST_STAGES = 8

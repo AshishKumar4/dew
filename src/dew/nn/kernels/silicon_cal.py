@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import pickle
+import shutil
 import statistics
 import subprocess
 import sys
@@ -24,7 +25,7 @@ import jax.export
 import jax.numpy as jnp
 import numpy as np
 
-from dew import _cache, _devices
+from dew import _cache, _cleanup, _devices
 from dew._files import write_atomically
 from dew._rime import facts as cost
 from dew.nn import programs
@@ -424,6 +425,84 @@ def _draw_worker_operands(
     return tuning.KernelOp.operands(object.__new__(tuning.KernelOp), specs, 0)
 
 
+def _parse_oracle_timings(
+    stdout: str, valid_chosen: Sequence[Hashable]
+) -> dict[Hashable, tuple[int, float, float]] | None:
+    """Parse the final `NVGPU_ORACLE` JSON payload emitted by the simulator worker."""
+    for line in reversed(stdout.splitlines()):
+        if not line.startswith("NVGPU_ORACLE "):
+            continue
+        try:
+            parsed = json.loads(line[len("NVGPU_ORACLE "):])
+        except json.JSONDecodeError:
+            continue
+        out: dict[Hashable, tuple[int, float, float]] = {}
+        for row in parsed.get("timings", ()):
+            candidate_pos, cycles = int(row[0]), int(row[1])
+            sim_clk, log_sig = float(row[2]), float(row[3])
+            if (
+                0 <= candidate_pos < len(valid_chosen)
+                and cycles > 0
+                and sim_clk > 0.0
+                and log_sig > 0.0
+            ):
+                out[valid_chosen[candidate_pos]] = (cycles, sim_clk, log_sig)
+        return out or None
+    return None
+
+
+def _run_oracle_subprocess(
+    cmd: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    budget: float,
+    sku: str,
+    work_root: Path,
+) -> tuple[bool, str | None]:
+    """Run the oracle worker inside a managed `_cleanup` process group, stopping all descendants
+    on every exit and returning `(retain_dir, stdout_on_success)` (row 19238)."""
+    proc: subprocess.Popen | None = None
+    retain_dir = False
+    stdout: str | None = None
+    stderr = ""
+    try:
+        proc = _cleanup.start(
+            cmd,
+            env=dict(env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        stdout, stderr = proc.communicate(timeout=budget)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        _log.warning("nvgpu-lean finalist oracle failed for %s (%s)", sku, err)
+        stdout = None
+    finally:
+        if proc is not None:
+            survivors = _cleanup.stop([proc], grace=2.0)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            if survivors:
+                retain_dir = True
+                _log.warning(
+                    "nvgpu-lean finalist oracle left surviving processes %s; retaining %s",
+                    survivors,
+                    work_root,
+                )
+    if stdout is None or proc is None:
+        return retain_dir, None
+    if proc.returncode != 0:
+        _log.warning(
+            "nvgpu-lean finalist oracle exited %d for %s: %s",
+            proc.returncode,
+            sku,
+            (stderr or stdout).strip()[-400:],
+        )
+        return retain_dir, None
+    return retain_dir, stdout
+
+
 def oracle_time_finalists(
     timed_by_cfg: Mapping[Hashable, Callable | None],
     specs: Sequence[jax.ShapeDtypeStruct],
@@ -455,8 +534,9 @@ def oracle_time_finalists(
     if len(chosen) < 2:
         return None
     budget = float(os.environ.get("DEW_NVGPU_ORACLE_TIMEOUT", "180")) if timeout_s is None else timeout_s
-    with tempfile.TemporaryDirectory(prefix="dew-nvgpu-oracle-") as workdir:
-        work_root = Path(workdir)
+    work_root = Path(tempfile.mkdtemp(prefix="dew-nvgpu-oracle-"))
+    retain_dir = False
+    try:
         program_files: list[str] = []
         valid_chosen: list[Hashable] = []
         counts: list[int] = []
@@ -465,11 +545,7 @@ def oracle_time_finalists(
             assert timed is not None
             try:
                 raw = _export_candidate(
-                    timed,
-                    specs,
-                    export_platforms=export_platforms,
-                    target=resolved_target,
-                    placed=placed,
+                    timed, specs, export_platforms=export_platforms, target=resolved_target, placed=placed,
                 )
             except (TypeError, ValueError, RuntimeError, NotImplementedError) as err:
                 _log.debug("skipping unexportable nvgpu-lean finalist %r (%s)", cfg, err)
@@ -507,38 +583,13 @@ def oracle_time_finalists(
             sys.executable,
             str(spec_path),
         ]
-        try:
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=budget, check=False)
-        except (OSError, subprocess.TimeoutExpired) as err:
-            _log.warning("nvgpu-lean finalist oracle failed for %s (%s)", sku, err)
-            return None
-        if proc.returncode != 0:
-            _log.warning(
-                "nvgpu-lean finalist oracle exited %d for %s: %s",
-                proc.returncode,
-                sku,
-                (proc.stderr or proc.stdout).strip()[-400:],
-            )
-            return None
-        for line in reversed(proc.stdout.splitlines()):
-            if line.startswith("NVGPU_ORACLE "):
-                try:
-                    parsed = json.loads(line[len("NVGPU_ORACLE "):])
-                except json.JSONDecodeError:
-                    continue
-                out: dict[Hashable, tuple[int, float, float]] = {}
-                for row in parsed.get("timings", ()):
-                    candidate_pos, cycles = int(row[0]), int(row[1])
-                    sim_clk, log_sig = float(row[2]), float(row[3])
-                    if (
-                        0 <= candidate_pos < len(valid_chosen)
-                        and cycles > 0
-                        and sim_clk > 0.0
-                        and log_sig > 0.0
-                    ):
-                        out[valid_chosen[candidate_pos]] = (cycles, sim_clk, log_sig)
-                return out or None
-    return None
+        retain_dir, stdout = _run_oracle_subprocess(
+            cmd, env, budget=budget, sku=sku, work_root=work_root,
+        )
+        return None if stdout is None else _parse_oracle_timings(stdout, valid_chosen)
+    finally:
+        if not retain_dir:
+            shutil.rmtree(work_root, ignore_errors=True)
 
 
 def _run_oracle_worker(
