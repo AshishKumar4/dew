@@ -263,7 +263,8 @@ def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, fami
                              grid_names=("rows", "heads", "columns"), warpgroups=halves,
                              compiled=mosaic.compiler_params(resident=resident),
                              interpret=interpret, family=family.name,
-                             name="recurrence_steps" if tokens else "recurrence_step",
+                             # A state-only launch (a fold's) is a program of its own, named so.
+                             name=f"recurrence_step{'s' if tokens else ''}{'' if outputs else '_state'}",
                              scratch=_scratch(hooks, state.shape, halves, state.dtype if tokens else None))
     if not in_place:
         state_out, *moved = launched(active, *given.values())
