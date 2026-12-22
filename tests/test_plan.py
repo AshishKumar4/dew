@@ -640,6 +640,8 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
 
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.numerics import MXFP8, LowPrecision
     from dew.nn.residuals import Residual, offered
     from dew.training.keeping import named_saves
     from dew.training.ladder import Rung
@@ -670,9 +672,12 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     assert list(held_for) == [(1, (Residual.MX_CODES,))]
     # Priced and not kept, its room short of them: its lowering is let go.
     assert kept(lambda value: [value], 1, [], priced=held_for) == [] and held_for == {}
-    # A step no producer offered a name of (row 19329): no step is lowered to price one.
+    # A step no producer offered a name of (row 19329), a dense model's under a recipe coding its experts
+    # alone: no step is lowered to price one.
     unasked: list = []
-    assert kept(lambda value: [value], 1 << 40, unasked, offering=frozenset()) == [] and unasked == []
+    experts = dataclasses.replace(MXFP8, low_precision=LowPrecision(recipe="mxfp8", roles=("experts",)))
+    with run_precision(experts):
+        assert kept(lambda value: [value], 1 << 40, unasked, offering=frozenset()) == [] and unasked == []
 
     meeting, said, rooms, lowered = threading.Barrier(2), [None, None], (1 << 40, 0), ([], [])
 
