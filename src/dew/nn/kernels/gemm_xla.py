@@ -171,12 +171,6 @@ def as_tuple(outs) -> tuple:
     return outs if isinstance(outs, tuple) else (outs,)
 
 
-CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(
-    dot_dimension_numbers=(([0], [0]), ([], [])), lhs_ragged_dimensions=[0], rhs_group_dimensions=[])
-"""A ragged dot over its rows, each group's rows of both operands contracted into the group's matrix: a
-grouped GEMM's weight gradient, `[rows, depth]` and `[rows, width]` to `[groups, depth, width]`."""
-
-
 def gathered(operands: tuple, tables: tuple) -> tuple:
     """Each of `operands`' rows at its table's entries (`gemm._gemm_t`'s `gather`; None, the operand as it
     is), by XLA."""
@@ -250,7 +244,8 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
     rows, columns, multiplied = xla_products.as_multiplied(lhs.astype(compute), rhs.astype(compute),
                                                            precision)
     product = functools.partial(
-        jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS, precision=multiplied,
-        out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1)), group_sizes))
+        jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=xla_products.CONTRACTED_ROWS,
+        precision=multiplied, out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1)),
+                                                                          group_sizes))
     return stored_through(call.epilogue, accumulated(product, rows, columns, group_sizes,
                                                      preferred_element_type=wide), call.out_dtype, stored)

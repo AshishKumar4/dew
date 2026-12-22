@@ -204,6 +204,38 @@ PLACEMENTS = {"split": "a two-device explicit mesh, the bank split by its width"
 """Where a case puts its operands (`_placed`)."""
 
 
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("compute", [None, jnp.bfloat16], ids=["as given", "compute-typed"])
+def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_lies(compute):
+    """A grouped GEMM over a `[groups, width, depth]` stack an Explicit axis splits along its width, its
+    reference route's reverse derivative of its forward one (`xla_products.xla_ragged_dot`'s transposed read,
+    alone or in its protected projection, `portable_projection`): the stack's gradient placed as the stack is,
+    each bit the swapped stack's read gives. JAX's own transpose of the ragged dot gave the stack's placement
+    to its `[groups, depth, width]` before swapping it, the width's axis on a depth of 3 it does not divide
+    (row 19496)."""
+    mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
+    sizes = jnp.asarray([5, 0, 7], jnp.int32)
+    rng = np.random.default_rng(19496)
+    rows, stack = (jnp.asarray(rng.normal(size=shape), jnp.float32) for shape in ((12, 3), (3, 6, 3)))
+    by_width = PartitionSpec(None, "tensor", None)
+
+    def second(x, matrix, *, transposed: bool):
+        def product(x, matrix):
+            with generation.chosen(grouped_matmul="xla"):
+                return gemm.gemm(x, matrix, sizes, transpose_rhs=transposed, out_dtype=jnp.float32,
+                                 compute=compute)
+
+        return jax.jit(jax.grad(lambda x, matrix: jnp.sum(jax.jvp(product, (x, matrix), (x, matrix))[1] ** 2),
+                                argnums=(0, 1)))(x, matrix)
+
+    with jax.set_mesh(mesh):
+        d_rows, d_stack = second(rows, jax.device_put(stack, NamedSharding(mesh, by_width)), transposed=True)
+        assert jax.typeof(d_stack).sharding.spec == by_width, jax.typeof(d_stack)
+    d_swapped_rows, d_swapped = second(rows, jnp.swapaxes(stack, 1, 2), transposed=False)
+    np.testing.assert_array_equal(d_rows, d_swapped_rows)
+    np.testing.assert_array_equal(d_stack, jnp.swapaxes(d_swapped, 1, 2))
+
 def _placed(placement: str, operands: tuple) -> tuple[tuple, object, set]:
     """`operands` put as `placement` (`PLACEMENTS`) puts them, the mesh a program of them runs within (None:
     none), and the devices their product takes."""
@@ -526,6 +558,17 @@ def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
         forward = jax.jit(lambda x, matrix: jax.jvp(computed, (x, matrix), (x, matrix))).trace(*given).lower(
             lowering_platforms=("tpu",))
     swapped = read_operations(forward, stack_transposed)
+    assert not swapped, swapped
+
+    # Its reverse derivative of that forward one: each transpose of the transposed read forms its operand's
+    # cotangent as the operand is stored (`xla_products.xla_ragged_dot`, row 19496).
+    def second(x, matrix):
+        return jax.grad(lambda x, matrix: jnp.sum(jax.jvp(computed, (x, matrix), (x, matrix))[1] ** 2),
+                        argnums=(0, 1))(x, matrix)
+
+    with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
+        reversed_forward = jax.jit(second).trace(*given).lower(lowering_platforms=("tpu",))
+    swapped = read_operations(reversed_forward, stack_transposed)
     assert not swapped, swapped
 
     # The reference route's transposed read of a grouped matrix stack equals its read of the stack swapped.

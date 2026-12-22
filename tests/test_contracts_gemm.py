@@ -938,6 +938,26 @@ def test_a_portable_grouped_projection_holds_every_order():
                     truth_fn=masked_grouped_product, plain_fn=masked_grouped_product, taking=BOUND_ORDERS)
 
 
+def test_a_transposed_ragged_dot_holds_every_order():
+    """`xla_products.xla_ragged_dot` over matrices held `[groups, width, depth]` (its custom derivative, a
+    bilinear map whose transposes form each operand's cotangent as it is stored): every order finite wherever
+    float64 is a normal float32 and the masked grouped product over the matrices swapped is."""
+    from dew.nn.kernels import xla_products
+
+    primals = normal_draw(19496, (8, 16), (3, 4, 16))
+    direction = normal_draw(19497, (8, 16), (3, 4, 16))
+    (cotangent,) = normal_draw(19498, (8, 4))
+
+    def product(rows, matrices):
+        return xla_products.xla_ragged_dot(rows, matrices, jnp.asarray(GROUPS), transposed=True)
+
+    def swapped(rows, matrices):
+        return masked_grouped_product(rows, jnp.swapaxes(matrices, 1, 2))
+
+    assert_contract(product, primals, direction, cotangent, "a transposed ragged dot", truth_fn=swapped,
+                    plain_fn=swapped, taking=BOUND_ORDERS)
+
+
 def test_a_portable_grouped_projections_tangent_takes_its_primals_promotion():
     """`xla_products.portable_projection` over weak float32 rows: a bound meaning promoting dtypes alone,
     not the operands as flax does, made the tangent float32, which JAX refuses of a custom derivative."""
