@@ -98,8 +98,8 @@ def open_latent_cache(module: nn.Module, store: KVSpec, index: Opened | None, ke
     indexer's keys beside them where `index` states them (None on a layer that owns no indexer and reads
     another layer's selection), one compact row each, which a paged server keeps as a row's state.
     Returns the [B, S] slots of `key`'s tokens, an `append` that writes the new rows and returns the
-    whole cache, the index keys last or None, and the attention cache's own append, whose `query` puts a
-    query in the basis the stored keys are in."""
+    cache, the index keys last or None, each of the slots its keys are read at (`kv_cache.reaching`), and
+    the attention cache's own append, whose `query` puts a query in the basis the stored keys are in."""
     positions, written = open_kv_cache(module, store, key, valid=valid)
     cached_index = None if index is None else cache_variables(module, {INDEX_KEYS: index})[INDEX_KEYS]
 
@@ -109,7 +109,8 @@ def open_latent_cache(module: nn.Module, store: KVSpec, index: Opened | None, ke
             written_as(INDEX_KEYS, cached_index.value.dtype, new_index_keys.dtype)
             kept(cached_index, write_cache(cached_index.value, new_index_keys, written.positions), INDEX_KEYS,
                  positioned=True)
-        return full_key, full_value, None if cached_index is None else cached_index.value
+        index_keys = None if cached_index is None else cached_index.value[:, :full_key.shape[1]]
+        return full_key, full_value, index_keys
 
     return positions, append, written
 

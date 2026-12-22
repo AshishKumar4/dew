@@ -30,6 +30,7 @@ from jax._src import config as jax_config
 from jax.sharding import AbstractMesh, Mesh, NamedSharding
 
 from dew import communicators
+from dew._cache import outside_pricing
 from dew._devices import (
     device_memory,
     gpu_free_bytes,
@@ -1607,8 +1608,8 @@ def host_update_seconds(updated: int, host_rate: float) -> float:
     return 2 * updated / host_rate
 
 
-_HOST_RATE: contextvars.ContextVar[float | None] = contextvars.ContextVar("dew_host_memory_rate",
-                                                                         default=None)
+_HOST_RATE: contextvars.ContextVar[float | None] = outside_pricing(
+    contextvars.ContextVar("dew_host_memory_rate", default=None))
 
 
 def host_memory_rate() -> float:

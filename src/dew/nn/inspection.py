@@ -21,6 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.custom_derivatives import zero_from_primal
 
+from dew._cache import outside_pricing
 from dew._records import scoped
 from dew.batch import PARTS, PROBES
 from dew.mesh import explicit_placement, spec_partitions
@@ -84,8 +85,9 @@ SOWN = "__summary__"
 variable, so it never collides with a module's own (a DiT's `output` head)."""
 
 
-_POSITIONS: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("watched_positions",
-                                                                              default=None)
+# What a watched run's modules read of their caller, no kernel (`_cache.outside_pricing`).
+_POSITIONS: contextvars.ContextVar[jax.Array | None] = outside_pricing(
+    contextvars.ContextVar("watched_positions", default=None))
 
 
 def watched_positions(positions: jax.Array | None) -> contextlib.AbstractContextManager[None]:
@@ -101,7 +103,8 @@ def current_positions() -> jax.Array | None:
     return _POSITIONS.get()
 
 
-_COMPONENT: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("watched_component", default=())
+_COMPONENT: contextvars.ContextVar[tuple[str, ...]] = outside_pricing(
+    contextvars.ContextVar("watched_component", default=()))
 
 
 def current_component() -> tuple[str, ...]:
@@ -155,14 +158,17 @@ and how many are not finite and how many exactly zero; its histogram's counts (`
 where the step asks for one. Each adds over whatever a gradient adds over (the microbatches of a pipeline,
 the devices of a data axis), so the statistics follow from the total (`summarized`)."""
 
-_DISCOVERING: contextvars.ContextVar[bool] = contextvars.ContextVar("discovering_probes", default=False)
+_DISCOVERING: contextvars.ContextVar[bool] = outside_pricing(
+    contextvars.ContextVar("discovering_probes", default=False))
 
 BY_PATH = "__by_path__"
 """The mark a stacked run's module sows where a glob takes it for one of its layers alone: the log keeps
 the entries of the layers the glob names (`kept`)."""
 
-_LIVE: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("live_rows", default=None)
-_SCALE: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("loss_scale", default=None)
+_LIVE: contextvars.ContextVar[jax.Array | None] = outside_pricing(
+    contextvars.ContextVar("live_rows", default=None))
+_SCALE: contextvars.ContextVar[jax.Array | None] = outside_pricing(
+    contextvars.ContextVar("loss_scale", default=None))
 
 
 def unscaling() -> jax.Array | None:

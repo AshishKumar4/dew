@@ -27,6 +27,80 @@ COUNTED_LOOPS = {
 at, its loop's every pass first, a tuple a prompt's own."""
 
 
+LATENT = {"q_lora_rank": 8, "kv_lora_rank": 8, "qk_nope_head_dim": 8, "v_head_dim": 8, "index_n_heads": 2,
+          "index_head_dim": 8}
+SELECTING = {
+    "latent": ("mla", {**LATENT, "qk_rope_head_dim": 4, "index_topk": 5}, {}),
+    "k-pool": ("kpool_sparse_attention", {**LATENT, "index_topk": 56, "index_kpool": 4,
+                                          "index_kpool_always_select_tail": True},
+               {"index_share_for_mtp_iteration": True}),
+    "qsa": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 16,
+                              "indexer_compress_ratio": 2}, {}),
+}
+"""Each mixer that selects among its cached keys by an indexer's own: its fields, and its decoder's. The
+k-pool keeps more pools than 40 slots hold, and six of QSA's queries more keys than a cache of 96."""
+
+
+@attending("reference")
+@pytest.mark.parametrize("block", [None, 6], ids=["sampled", "speculative"])
+@pytest.mark.parametrize("page_size", [None, 4], ids=["dense", "paged"])
+@pytest.mark.parametrize("kind", list(SELECTING))
+def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot(kind, page_size, block):
+    """A decoder whose layers select among their cached keys by an indexer's, over a cache of 96 slots, its
+    prefill, its steps and its blocks of six candidates reading its rows' first 40 (`kv_cache.reaching`, a
+    server's step's reach): its greedy draws are those of the same calls reading every slot, each selection
+    formed over the slots its keys are read at, whichever of the two the cache's layout cuts. One formed
+    over more or fewer keys than its attention reads had no trace."""
+    from jax.experimental import checkify
+
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.kv_cache import reaching
+    from dew.registry import mixers
+    from dew.sampling import Sampling, Speculative, decoding
+    from dew.sampling.decoding import StepState
+    from dew.sampling.strategies import block_step
+    from dew.sampling.text import decode_ops, drafting_depths, prefill_state
+
+    name, fields, overrides = SELECTING[kind]
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "max_seq_len": 96}, dtype="float32",
+                              mixer=mixers.build(name, **fields), num_nextn_predict_layers=1,
+                              kv_cache=KVCache(page_size=page_size), **overrides)
+    params = model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32))
+    policy = Sampling(temperature=0.0, strategy=None if block is None else Speculative(block=block))
+    transforms, finishing, plan = policy.components()
+    ops = decode_ops(model, params, 0, drafting_depths(model, plan))
+    width, budget = 16, 12
+    prompts = 1 + (7 * jnp.arange(2 * width).reshape(2, width)) % (PACKED_VOCAB - 1)
+
+    def walked(prompts):
+        state, real = prefill_state(model, params, ModelInputs(prompts), ops)
+        if block is None:
+            def step(state, _):
+                token = jnp.argmax(state.logits, axis=-1).astype(prompts.dtype)
+                return ops.advance(state, token, real), token
+
+            return jnp.moveaxis(jax.lax.scan(step, state, None, length=budget)[1], 0, 1)
+        row = StepState(tokens=jnp.pad(prompts, ((0, 0), (0, budget))),
+                        valid=jnp.pad(jnp.ones(prompts.shape, bool), ((0, 0), (0, budget))),
+                        step=jnp.zeros(2, jnp.int32), active=real,
+                        keys=jax.random.split(jax.random.key(0), 2), prompt_width=width,
+                        budget=jnp.full(2, budget, jnp.int32))
+        for _ in range(3):
+            drawn = block_step(state, row, jnp.zeros(2, bool), plan, ops, decoding.chain(transforms),
+                               decoding.finish(finishing), budget)
+            state, row = drawn.state, drawn.step
+        return jnp.where(row.valid, row.tokens, -1)
+
+    def drawn_at(slots: int | None) -> np.ndarray:
+        with reaching(slots):
+            error, tokens = jax.jit(checkify.checkify(lambda prompts: walked(prompts),
+                                                      errors=checkify.user_checks))(prompts)
+        error.throw()
+        return np.asarray(tokens)
+
+    np.testing.assert_array_equal(drawn_at(40), drawn_at(None))
+
+
 def packed_decoder(kind: str) -> CausalTransformer:
     """A tiny decoder of `kind`'s attention: a window of 12, QSA keeping two windows of two keys, or full."""
     kinds = {"window": {"sliding_attention": {"window": 12}},

@@ -55,7 +55,7 @@ from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.linen.module import Interceptor
 from flax.nnx import bridge
 
-from dew._cache import INTERCEPTED
+from dew._cache import INTERCEPTED, outside_pricing
 from dew._records import ADDED, JSON, finite, scoped
 from dew.batch import (
     FROZEN,
@@ -1438,8 +1438,8 @@ def _fp8_packed(model: nn.Module, variables: Variables) -> dict:
     return {**variables, FROZEN: frozen, QUANTIZATION: overlay(variables.get(QUANTIZATION, {}), packed)}
 
 
-_PLANNING: contextvars.ContextVar[frozenset[_View]] = contextvars.ContextVar("lora_planning",
-                                                                          default=frozenset())
+_PLANNING: contextvars.ContextVar[frozenset[_View]] = outside_pricing(
+    contextvars.ContextVar("lora_planning", default=frozenset()))
 """The views whose plan the calling context is making (`_View.plan`): each thread and task its own, so a
 view's discovery of its adapted stack's runs, which calls the adapted model again, reads the store as it is
 there and nowhere else."""
