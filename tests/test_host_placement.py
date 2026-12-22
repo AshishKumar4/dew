@@ -756,20 +756,13 @@ def test_a_host_table_two_processes_hold_parts_of_is_padded_with_every_row_it_ho
     assert [report["held"] for report in reports] == [True, True]
 
 
-def trained_engram_run(nudged: bool = False):
+def trained_engram_run():
     """`looked_up_model`'s engram decoder trained whole, its n-gram table of 168 rows among the parameters
-    the run trains (with `nudged`, each of its values one float32 ulp up), and the layout that keeps that
-    table in host memory, by its path."""
-    from flax.traverse_util import flatten_dict, unflatten_dict
-
+    the run trains, and the layout that keeps that table in host memory, by its path."""
     from dew.objectives.lm import LMObjective
 
     model, variables, _, tables = looked_up_model("engram")
     table = ("params", *tables[0])
-    if nudged:
-        flat = flatten_dict(variables)
-        flat[table] = jnp.nextafter(flat[table], jnp.inf)
-        variables = unflatten_dict(flat)
     layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
     return LMObjective(model, 7, variables=variables, ema_decay=None), layout, table
 
@@ -791,32 +784,50 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
     AdamW updates the table, each update of one microbatch or two: its table's gradient added into its rows
     on the host, pooled over the window there, and its update taken there, clipped by the whole gradient's
     norm (row 19525: a trained table in host memory was refused), it trains as the run with the table on
-    the device does, to within what that run moves by from a table one float32 ulp apart (the host's sums,
-    the clip's norm leaf by leaf and each row's cotangents, are float32's in another order, which three
-    steps carry into every leaf: Muon's Newton-Schulz parts a nudged run by 0.018, AdamW's by 1.2e-4); the
-    table and its moments lie in host memory, split 34 rows a device, the rows past its own zero."""
-    from flax.traverse_util import flatten_dict
+    the device does, by check 1 over three updates of drawn batches from one start, the device run in float64
+    the truth; the table and its moments lie in host memory, split 34 rows a device, the rows past its own
+    zero."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+    from placement_parity import widened_start
+    from token_support import token_rows
 
+    from dew.distributed.batches import shard_batch
+    from dew.objectives.lm import LMObjective
     from dew.optim import AdamW, Muon, OptimConfig
 
     objective, layout, table = trained_engram_run()
     made = {"adamw": AdamW(weight_decay=0.1), "muon": Muon(weight_decay=0.1, adam_weight_decay=0.1)}[spec]
-    config = OptimConfig(optimizer=made, lr=0.05, clip=0.5)
-    runs = ((objective, DEVICE), (trained_engram_run(nudged=True)[0], DEVICE), (objective, layout))
-    resident, nudged, hosted = (fit_three_steps(run, placed, devices=5, rows=40, optimizer=config,
-                                                accumulation=accumulation) for run, placed in runs)
+    mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
 
-    def leaves(run) -> list:
-        # Its variables and its table's moments, in order.
-        return [*flatten_dict(run.variables).values(), *table_copies(run.opt_state, table)]
+    @functools.cache
+    def trainer(placed: str, wide: bool) -> Trainer:
+        model = float64_twin(objective.model) if wide else objective.model
+        return Trainer(LMObjective(model, 7, variables=objective.held_variables(), ema_decay=None),
+                       OptimConfig(optimizer=made, lr=0.05, clip=0.5), key=jax.random.key(3), mesh=mesh,
+                       accumulation=accumulation, checkpoints=None, tracker=None,
+                       advanced=TrainerAdvanced(layout={"host": layout, "device": DEVICE}[placed],
+                                                param_dtype="float64" if wide else None))
 
-    def apart(run) -> list[float]:
-        # Each leaf's largest difference from the device run's, a table's (or moment's) own rows alone.
-        return [float(np.max(np.abs(np.asarray(mine)[:np.shape(want)[0]] - np.asarray(want))))
-                for mine, want in zip(leaves(run), leaves(resident), strict=True)]
+    steps, last = {}, {}
 
-    floor, held = apart(nudged), apart(hosted)
-    assert max(held.values()) <= 2 * max(floor.values()), (held, floor)
+    def run(placed: str, seed):
+        wide = x64()
+        stepping = trainer(placed, wide)
+        state = widened_start(trainer(placed, False) if wide else stepping)
+        for update in range(3):
+            batch = shard_batch(mesh, token_rows(VOCAB, 40, 8, seed=3 * int(seed) + update))
+            if (placed, wide) not in steps:
+                steps[placed, wide] = stepping.compile(state, batch)
+            state, *_ = steps[placed, wide](state, batch)
+        last[placed] = state
+        # The table and its moments at its own rows, as the device run holds them.
+        held = flatten_dict(state.variables["params"])
+        copies = [copy[:168] for copy in table_copies(state.opt_state, table)]
+        return unflatten_dict({**held, table[1:]: held[table[1:]][:168]}), copies
+
+    layouts_agree(run, lambda seed: (np.int32(seed),), f"three {spec} updates of a host table, a window of "
+                  f"{accumulation}", "host", "device")
+    hosted = last["host"]
     copies = [flatten_dict(hosted.variables)[table], *table_copies(hosted.opt_state, table)]
     assert len(copies) >= 3, copies
     for copy in copies:
