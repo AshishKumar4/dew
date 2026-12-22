@@ -52,6 +52,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16109, 16222, 16230, 16551]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
+- P1 findings. [19525]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
 - Diffusion solvers on par with their sources under check 1. [13657]
@@ -66,7 +67,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
-- P0 findings. [16709]
+- P0 findings. [16709, 19522]
+- P1 findings. [19523, 19524]
 - Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
