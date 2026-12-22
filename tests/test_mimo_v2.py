@@ -7,6 +7,7 @@ head, each holding its query, key and value rows in turn."""
 
 import json
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -323,8 +324,12 @@ def test_a_source_dew_runs_the_processor_of_reads_one_image_alike_however_it_is_
     path = tmp_path / "image.png"
     Image.fromarray(pixels).save(path)
 
-    texts = [f"one image {held} here", "a longer row of text that holds no image at all, to be padded against"]
-    fields = processor(text=texts, images=pixels)
+    texts = [f"one image {held} here", "a longer row of text that holds no image, for the other's padding"]
+
+    def read(images, text=texts):
+        return {name: np.asarray(value) for name, value in processor(text=text, images=images).items()}
+
+    fields = read(pixels)
     first, second = (list(tokenizer.encode(text)) for text in texts)
     at = first.index(image)
     first = first[:at] + [image] * 6 + first[at + 1:]
@@ -339,16 +344,37 @@ def test_a_source_dew_runs_the_processor_of_reads_one_image_alike_however_it_is_
         np.testing.assert_array_equal(fields["pixel_values"][1],
                                       (pixels[:28, 28:56].astype(np.float32) - 127.5) / np.float32(127.5))
     for given in (Image.open(path), path, str(path), path.read_bytes(), [str(path)]):
-        again = processor(text=texts, images=given)
+        again = read(given)
         assert again.keys() == fields.keys()
         for name, value in fields.items():
             np.testing.assert_array_equal(again[name], value)
 
+    # A photo stored on its side, as a camera's orientation tag (8, a quarter turn) says, reads upright; and
+    # a transparent pixel shows what each source lays an image over, white or a checkerboard, never its own
+    # colour.
+    sideways, tag = Image.fromarray(np.rot90(pixels, -1)), Image.Exif()
+    tag[0x0112] = 8
+    sideways.save(tmp_path / "sideways.png", exif=tag)
+    clear = Image.fromarray(np.dstack([pixels, np.zeros(pixels.shape[:2], np.uint8)]))
+    clear.save(tmp_path / "clear.png")
+    tiles = (np.arange(56)[:, None] // 8 + np.arange(84)[None, :] // 8) % 2
+    under = np.where(tiles == 0, 204, 153)[..., None] if not mimo else np.full((56, 84, 1), 255)
+    laid = np.repeat(under, 3, axis=2).astype(np.uint8)
+    for name, shown in (("sideways.png", pixels), ("clear.png", laid)):
+        np.testing.assert_array_equal(read(tmp_path / name)["pixel_values"], read(shown)["pixel_values"])
+
+    if mimo:
+        # An EXIF block that cannot be read states no orientation, as the reference's loader takes one.
+        for name, stated in (("whole.jpg", b""), ("broken.jpg", b"Exif\0\0no TIFF header")):
+            Image.fromarray(pixels).save(tmp_path / name, dpi=(72, 72), exif=stated)
+        np.testing.assert_array_equal(read(tmp_path / "broken.jpg")["pixel_values"],
+                                      read(tmp_path / "whole.jpg")["pixel_values"])
+
     chat = [{"role": "user", "content": [{"type": "image", "image": str(path)},
                                          {"type": "text", "text": "what?"}]}]
     asked = processor.apply_chat_template(chat, tokenize=True, return_dict=True)
-    direct = processor(text=f"{held}what?", images=[pixels])
-    assert asked.keys() == direct.keys()
+    direct = read([pixels], text=f"{held}what?")
+    assert isinstance(asked, Mapping) and asked.keys() == direct.keys()
     for name, value in direct.items():
         np.testing.assert_array_equal(asked[name], value)
     with pytest.raises(ValueError):
