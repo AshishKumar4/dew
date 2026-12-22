@@ -600,17 +600,19 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
 
     if supported:
         cpu_mesh = MeshSpec(stage=2).build(jax.devices("cpu")[:2])
+        tokens = jnp.asarray(batch["text"][:, :-1])
 
         def step_loss(variables):
-            logits = model.apply(variables, batch["input_ids"], train=False)
+            logits = model.apply(variables, tokens, train=False)
             assert isinstance(logits, jax.Array)
             return jnp.mean(logits.astype(jnp.float32) ** 2)
 
         with jax.set_mesh(cpu_mesh), generation.assumed("sm103"), generation.chosen(layer_scan="scanned"):
-            params = model.init(jax.random.key(0), batch["input_ids"], train=False)
+            params = model.init(jax.random.key(0), tokens, train=False)
             vg = jax.jit(jax.value_and_grad(step_loss))
-            emitted = {call.name for call in kernel_calls(vg.lower(params))}
-            assert {"swiglu_fwd", "swiglu_bwd"} <= emitted, emitted
+            rime_swiglu = [call for call in kernel_calls(vg.lower(params))
+                           if call.kind == "rime" and call.name == "swiglu"]
+            assert len(rime_swiglu) >= 2, rime_swiglu
             rime_loss, rime_grads = vg(params)
         with jax.set_mesh(cpu_mesh), generation.assumed("sm103"), generation.chosen(
             layer_scan="scanned", rms_norm="xla", swiglu="xla",
