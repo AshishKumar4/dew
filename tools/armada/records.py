@@ -368,6 +368,37 @@ def written(key: str, token: str, body: bytes, tries: int = RECORD_TRIES, until:
     return False
 
 
+def spooled(key: str) -> Path | None:
+    """Where this task leaves record `key` for its node's agent, which publishes what it finds there once the
+    task has ended, however it ended, and never over one already kept (dew-ops' compile_spool.py); None where
+    no agent publishes to the store this process writes, as outside a train's task: a GPU session has
+    artifacts of its own and no such agent."""
+    artifacts, published = os.environ.get("ARMADA_ARTIFACTS"), os.environ.get("DEW_COMPILE_OUTBOX_STORE")
+    if not artifacts or not published or published != os.environ.get("DEW_XLA_CACHE_URL"):
+        return None
+    return Path(artifacts, "compile-cache-outbox", key)
+
+
+def left(key: str, body: bytes) -> bool:
+    """Leave record `key`, whose content is `body`, for the agent (`spooled`), whether one publishes it: whole
+    or not at all, and the first writer's where the name is taken. An OSError where it cannot be written."""
+    path = spooled(key)
+    if path is None:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(f".new-{uuid.uuid4().hex}")
+    try:
+        with part.open("xb") as written_:
+            written_.write(body)
+            written_.flush()
+            os.fsync(written_.fileno())
+        with contextlib.suppress(FileExistsError):
+            os.link(part, path)
+    finally:
+        part.unlink(missing_ok=True)
+    return True
+
+
 def listed(prefix: str, token: str) -> list[str]:
     """The names of the Worker's records under `prefix`, without it, a page of a thousand at a time; an
     `r2.R2Error` where the Worker did not list them, its caller's to answer."""
