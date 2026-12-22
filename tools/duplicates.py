@@ -352,11 +352,6 @@ def named(hits: list[Hit]) -> list[Hit]:
     return [hit for index, hit in enumerate(copies) if not inside(index, hit)]
 
 
-def structural(sources: dict[str, str]) -> list[Hit]:
-    """The copies `sources` (file to text) write, named."""
-    return named(found(sources))
-
-
 def python_files(paths: Sequence[str]) -> list[Path]:
     files: set[Path] = set()
     for path in map(Path, paths):

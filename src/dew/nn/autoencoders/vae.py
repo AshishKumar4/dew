@@ -5,7 +5,6 @@ src/diffusers/models/vae_flax.py (Apache-2.0). The loader below reads source
 configuration and checkpoint files; no external model implementation runs.
 """
 
-import logging
 from collections.abc import Sequence
 from functools import partial
 from typing import Literal
@@ -19,8 +18,6 @@ from dew.nn.attention_blocks import NormalAttention
 from dew.nn.blocks import ResidualBlock, Upsample
 from dew.nn.conv import Conv
 from dew.nn.norms import GroupNorm
-
-_log = logging.getLogger(__name__)
 
 
 def _conv(features: int, dtype, name: str) -> Conv:

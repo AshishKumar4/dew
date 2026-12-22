@@ -66,10 +66,6 @@ def _integer(config: Mapping[str, object], name: str, default: int | None = None
     return _records.integer(config.get(name, default), name)
 
 
-def _number(config: Mapping[str, object], name: str, default: float) -> float:
-    return _records.number(config.get(name, default), name)
-
-
 def text_config(config: Mapping[str, object]) -> Mapping[str, object]:
     if config.get("model_type") != "diffusion_gemma":
         raise ValueError("the DiffusionGemma assembly requires a diffusion_gemma wrapper")

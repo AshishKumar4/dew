@@ -67,7 +67,7 @@ def sources(root: Path) -> dict[str, str]:
 
 def copies(root: Path) -> list:
     """The copies the gate names in `root`'s files."""
-    return duplicates.structural(sources(root))
+    return duplicates.named(duplicates.found(sources(root)))
 
 
 def added(root: Path, base: str = "main") -> list:

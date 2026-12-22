@@ -475,12 +475,6 @@ def own_tests(name: str, tests: dict[str, float]) -> dict[str, float]:
     return session.own(session.standing(name, tests), sites(name))
 
 
-def durations_record(path: Path = invocation.DURATIONS) -> dict[str, float]:
-    """The durations record (`invocation.DURATIONS`, or the one at `path`): each test's node id and its cost
-    (`session.cost`)."""
-    return session.costs(path)
-
-
 def members(name: str, split: str, reading: Reading | None = None, *, evenly: bool = False) -> list[str]:
     """The node ids split.py cuts into group `split` ("G/N") of test file `name`'s recorded tests but its
     sites' (`own_tests`), once a reading (`Reading.cut`): as the task's groups are cut, by their record's
