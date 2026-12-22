@@ -322,7 +322,10 @@ def opened(model: nn.Module, params: Variables, pad_id: int, slots: int, capacit
     free = types.zeros(slots)
     # A free slot holds no token unfed (`DecoderState.pending`), where its rows draw speculative blocks.
     pending = None if free.pending is None else jnp.full((slots,), -1, jnp.int32)
-    return Slots(dataclasses.replace(free, cache=cache, adapters=adapters, pending=pending),
+    # A row's tokens, which a rebuild of its cache reads (`rebuild_position`), reach as far as the cache does,
+    # whatever prompt's width `types` were read at.
+    tokens = None if free.tokens is None else jnp.zeros((slots, capacity), free.tokens.dtype)
+    return Slots(dataclasses.replace(free, cache=cache, adapters=adapters, pending=pending, tokens=tokens),
                  jnp.zeros((slots, 2 * capacity), jnp.int32),
                  jnp.zeros((slots, 2 * capacity), bool),
                  jnp.zeros((slots,), jnp.int32), jnp.zeros((slots,), jnp.int32),
