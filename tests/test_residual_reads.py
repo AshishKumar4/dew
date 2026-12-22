@@ -2231,6 +2231,30 @@ def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
     np.testing.assert_array_equal(np.asarray(ran), np.full(3, 2.0))
 
 
+def test_a_bf16_loops_tied_head_takes_its_products_operands_as_its_output_table_does():
+    """A bf16 decoder over a residual-read loop, its head tied to its embeddings, given final states in
+    float32 no bf16 holds (as a looped decode step hands its head wide states): its logits
+    (`logits_from_hidden`) multiply the states by the table in the model's compute dtype, bf16 operands, as
+    its output table (`OutputTable.logits`, the chunked loss's head) and an untied head do, bit for bit (row:
+    the tied head took the states' float32, a float32 product of the whole vocabulary beside its loss's
+    bf16 one)."""
+    from test_loop import tiny
+
+    model = tiny(num_layers=4, dtype="bfloat16", tie_embeddings=True,
+                 loop=Loop(2, layers=(0, 4), step_norm=False, rule=ResidualReads(2, TimeReads(2))))
+    tokens = ids(length=8, seed=1)
+    variables = jax.jit(model.init)(jax.random.key(0), tokens)
+    states = jax.eval_shape(functools.partial(model.apply, method="hidden_states"), variables, tokens)
+    hidden = jax.random.normal(jax.random.key(1), states.shape, jnp.float32)
+    # At the default precision a bf16 run's products take (`operand_precision`), as a GPU run's do.
+    with jax.default_matmul_precision("default"):
+        logits = jax.jit(functools.partial(model.apply, method="logits_from_hidden"))(variables, hidden)
+        table = model.bind(variables).output_table()
+        assert table is not None
+        tabled = jax.jit(table.logits)(hidden)
+    np.testing.assert_array_equal(logits, tabled.astype(logits.dtype))
+
+
 def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptors():
     """`RematPolicy.spanned_chunk` splits a periodic `spanned_local` sub-block into physical replay chunks
     (both even and uneven), preserving `SPANNED_ENDPOINTS`, auxiliary sows, Flax interceptors, and Check 1

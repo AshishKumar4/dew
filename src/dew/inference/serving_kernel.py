@@ -778,7 +778,7 @@ def parameter_formats(params: Variables, rows: int) -> Variables | None:
             or any(generation.kernel_named(choice) not in (None, 'apart') for choice in joint)):
         return None
 
-    from dew.nn.moe import EXPERT_AXES
+    from dew.nn.expert_parameters import EXPERT_AXES
     from dew.nn.sharding import layers_of
 
     def order(path, value):
