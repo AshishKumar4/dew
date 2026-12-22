@@ -548,10 +548,13 @@ def _batched_fixed_scores(tables, fixed: tuple, weights, *, eps: float, scaled: 
 
 
 def _scan_reads(module) -> bool:
-    """Only resident banks with no stochastic layer or intercepted read can scan the same body."""
+    """Only resident banks with no stochastic layer or intercepted read can scan the same body. A decoder
+    whose layers publish keys, values or selections (`provides`) scans its pass's sub-blocks too: a
+    provider runs alone, and a scanned run's layers read what the layers before it left
+    (`decoder_stack._run_store`)."""
     from .decoder_stages import scanned
 
-    return (scanned() and not module.is_initializing() and not module.provides
+    return (scanned() and not module.is_initializing()
             and not module.drops_masks and not adapter_dropout()
             and not weights_on_host(module.variables)
             and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
