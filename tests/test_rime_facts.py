@@ -1,5 +1,5 @@
-"""Stage 2a verification: unified Rust `rime-facts` TargetCatalog, provenance reconciliation,
-zero-JAX import path, native Work/Chain/Rates/pricing engine, and persistence seams."""
+"""Dew's side of the pinned rime wheel (`dew._rime`): the catalog and prices Dew reads from it, without JAX,
+the calibration it fits through it, and the codecs, statements and digests that keep them."""
 
 from __future__ import annotations
 
@@ -724,8 +724,8 @@ def test_a_code_digest_covers_rimes_source_and_the_packaged_calibration(monkeypa
 
 def test_a_target_is_a_view_of_its_rime_handle() -> None:
     """A `GpuTarget` reads its facts from its handle, is frozen, and equals itself through a pickle, the
-    tuner's codec and a statement; a replaced fact changes its key and drops that fact's provenance alone, and one put
-    back restores the target but not its source."""
+    tuner's codec and a statement; a replaced fact changes its key and drops that fact's provenance alone, and
+    one put back restores the target but not its source."""
     from dew import _code
 
     h100 = targets.TARGETS["sm90"]
