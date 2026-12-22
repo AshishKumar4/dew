@@ -18,16 +18,18 @@ a private method there.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import os
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import IO, TYPE_CHECKING, Literal
 
 import ml_dtypes
 import numpy as np
 
 from dew import _records
+from dew.interop.unread import Stored, Unread
 
 if TYPE_CHECKING:
     from gguf import GGUFReader, ReaderTensor
@@ -197,21 +199,40 @@ def _mapped(reader: GGUFReader, section: str,
     return mapped
 
 
-def tokenizer(path: str | os.PathLike[str]) -> PreTrainedTokenizerFast:
-    """The tokenizer a GGUF file carries, built as transformers builds it
-    (`TokenizersBackend` with `gguf_file`) from the same metadata, without
-    torch: transformers' own route reads it through `load_gguf_checkpoint`,
-    which refuses to run without torch."""
-    from gguf import GGUFReader
-    from transformers import PreTrainedTokenizerFast
-    from transformers.integrations.ggml import convert_gguf_tokenizer
+@dataclasses.dataclass(frozen=True)
+class Header:
+    """What a GGUF file states before its tensors' values: its HF config, its tensors' shapes and dtypes, and
+    the tokenizer it carries."""
 
-    reader = GGUFReader(path)
-    architecture, _ = _config(reader)
-    # transformers' converters go by model_type; a Mixtral file's vocabulary is Llama's.
-    converter = "llama" if architecture == MIXTRAL else _model_type(architecture)
-    backend, extra = convert_gguf_tokenizer(converter, _mapped(reader, "tokenizer"))
-    return PreTrainedTokenizerFast(tokenizer_object=backend, **_mapped(reader, "tokenizer_config"), **extra)
+    reader: GGUFReader
+    architecture: str
+    config: Mapping[str, object]
+
+    def shapes(self) -> dict[str, Stored]:
+        """Each tensor's shape and dtype (`Unread`) as `File.tensors` holds it, none of its values read."""
+        return _tensors(self.reader, self.architecture, self.config, values=False)
+
+    def tokenizer(self) -> PreTrainedTokenizerFast:
+        """The file's tokenizer, built as transformers builds it (`TokenizersBackend` with `gguf_file`) from
+        the same metadata, without torch: transformers' own route reads it through `load_gguf_checkpoint`,
+        which refuses to run without torch."""
+        from transformers import PreTrainedTokenizerFast
+        from transformers.integrations.ggml import convert_gguf_tokenizer
+
+        # transformers' converters go by model_type; a Mixtral file's vocabulary is Llama's.
+        converter = "llama" if self.architecture == MIXTRAL else _model_type(self.architecture)
+        backend, extra = convert_gguf_tokenizer(converter, _mapped(self.reader, "tokenizer"))
+        return PreTrainedTokenizerFast(tokenizer_object=backend, **_mapped(self.reader, "tokenizer_config"),
+                                       **extra)
+
+
+class File(Header):
+    """A GGUF file held whole, its tensors' values among what it states."""
+
+    def tensors(self) -> dict[str, Stored]:
+        """The tensors under their HF names (`_tensors`), dequantized as this is called, so a load the
+        file's config refuses dequantizes none."""
+        return _tensors(self.reader, self.architecture, self.config, values=True)
 
 
 def _hf_names(architecture: str, layers: int) -> dict[str, str]:
@@ -242,7 +263,7 @@ def _hf_names(architecture: str, layers: int) -> dict[str, str]:
     return {stem: name for name in modules if (stem := table.get_name(name)) is not None}
 
 
-def unpermute(weight: np.ndarray, heads: int) -> np.ndarray:
+def unpermute(weight: Stored, heads: int) -> Stored:
     """Undo llama.cpp's rotary row order on a Llama q_proj or k_proj weight.
 
     llama.cpp's converter reorders each head's rows from the HF half-split
@@ -256,16 +277,20 @@ def unpermute(weight: np.ndarray, heads: int) -> np.ndarray:
     return pairs.swapaxes(2, 1).reshape(weight.shape)
 
 
-def _values(tensor: ReaderTensor) -> np.ndarray:
-    """One tensor's values in HF layout: float storage as stored, a block format dequantized to float32."""
-    from gguf import GGMLQuantizationType, dequantize
+def _held(tensor: ReaderTensor, *, values: bool) -> Stored:
+    """One tensor in HF layout, its `values` or its shape and dtype alone (`Unread`), none of its bytes read:
+    float storage as stored, a block format as gguf-py dequantizes it, refused either way where it cannot."""
+    from gguf import GGML_QUANT_SIZES, GGMLQuantizationType, dequantize
 
-    shape = tuple(reversed(tensor.shape.tolist()))
-    if tensor.tensor_type in (GGMLQuantizationType.F32, GGMLQuantizationType.F16):
-        return tensor.data.reshape(shape)
-    if tensor.tensor_type == GGMLQuantizationType.BF16:
-        return tensor.data.view(ml_dtypes.bfloat16).reshape(shape)
-    return dequantize(tensor.data, tensor.tensor_type).reshape(shape)
+    kind, shape = tensor.tensor_type, tuple(reversed(tensor.shape.tolist()))
+    if kind in (GGMLQuantizationType.F32, GGMLQuantizationType.F16):
+        stored = tensor.data
+    elif kind == GGMLQuantizationType.BF16:
+        stored = tensor.data.view(ml_dtypes.bfloat16)
+    else:
+        # Without values, one block of zeros in the tensor's place.
+        stored = dequantize(tensor.data if values else np.zeros(GGML_QUANT_SIZES[kind][1], np.uint8), kind)
+    return stored.reshape(shape) if values else Unread(shape, stored.dtype)
 
 
 def _refuse_uninstalled() -> None:
@@ -274,20 +299,19 @@ def _refuse_uninstalled() -> None:
         raise ImportError("reading a GGUF file needs the gguf extra: pip install 'dewml[gguf]'")
 
 
-def read(path: str | os.PathLike[str]) -> tuple[Mapping[str, object], Callable[[], dict[str, np.ndarray]]]:
-    """One GGUF file's HF config, and its tensors under HF names read where they are asked for (`_tensors`):
-    a load its config refuses dequantizes none."""
+def read(path: str | os.PathLike[str]) -> File:
+    """The GGUF file at `path`."""
     _refuse_uninstalled()
     from gguf import GGUFReader
 
     reader = GGUFReader(path)
-    architecture, config = _config(reader)
-    return config, lambda: _tensors(reader, architecture, config)
+    return File(reader, *_config(reader))
 
 
-def described(stream: IO[bytes]) -> Mapping[str, object]:
-    """The HF config of the GGUF file a seekable `stream` holds, as `read` reads it, no byte of a tensor's
-    values fetched: gguf-py maps a file, so its header (`_header`) is laid in a sparse one of its size."""
+def described(stream: IO[bytes]) -> Header:
+    """What the GGUF file a seekable `stream` holds states, as `read` reads it, no byte of a tensor's values
+    fetched: gguf-py maps a file, so its header (`_header`) is laid in a sparse one of its size, which the
+    reader's mapping outlives."""
     _refuse_uninstalled()
     from gguf import GGUFReader
 
@@ -297,7 +321,8 @@ def described(stream: IO[bytes]) -> Mapping[str, object]:
         with open(path, "wb") as file:
             file.write(header)
             file.truncate(size)
-        return _config(GGUFReader(path))[1]
+        reader = GGUFReader(path)
+        return Header(reader, *_config(reader))
 
 
 def _header(stream: IO[bytes]) -> bytes:
@@ -344,8 +369,9 @@ def _header(stream: IO[bytes]) -> bytes:
     return bytes(held)
 
 
-def _tensors(reader: GGUFReader, architecture: str, config: Mapping[str, object]) -> dict[str, np.ndarray]:
-    """The tensors of `reader`'s file under HF names.
+def _tensors(reader: GGUFReader, architecture: str, config: Mapping[str, object], *,
+             values: bool) -> dict[str, Stored]:
+    """The tensors of `reader`'s file under HF names, their `values` or their shapes and dtypes alone.
 
     F32, F16 and BF16 tensors stay memory mapped in their stored dtype, but
     for Llama's reordered Q/K rows and Gemma's shifted norms; every block
@@ -360,7 +386,7 @@ def _tensors(reader: GGUFReader, architecture: str, config: Mapping[str, object]
     stems = _hf_names(architecture, layers)
     heads = {"attn_q": config.get("num_attention_heads"), "attn_k": config.get("num_key_value_heads")}
     experts = _EXPERTS.get(architecture, ("", ()))[0]
-    tensors: dict[str, np.ndarray] = {}
+    tensors: dict[str, Stored] = {}
     for tensor in reader.tensors:
         stem, _, suffix = tensor.name.rpartition(".")
         if stem not in stems:
@@ -368,25 +394,25 @@ def _tensors(reader: GGUFReader, architecture: str, config: Mapping[str, object]
                 f"GGUF tensor {tensor.name!r} has no counterpart among the {architecture} "
                 "HF tensor names; load the safetensors repo the file was quantized from "
                 "(the model card's base_model)")
-        values = _values(tensor)
+        held = _held(tensor, values=values)
         projection = stem.rpartition(".")[2]
         if architecture in ("llama", MIXTRAL) and projection in heads:
             count = heads[projection]
             if not isinstance(count, int):
                 raise ValueError(f"this GGUF file states no head counts, so its {projection} rows cannot be "
                                  "reordered")
-            values = unpermute(values, count)
+            held = unpermute(held, count)
         if architecture in _NORM_SHIFT and tensor.name.endswith("norm.weight"):
-            values = values - np.ones((), values.dtype)
+            held = held - np.ones((), held.dtype)
         if projection == "ffn_gate_inp_shexp":
             # Qwen2-MoE's shared expert gate is a [1, hidden] Linear; older converters store its one
             # row flat, the current one keeps the Linear's shape.
-            values = values.reshape(1, -1)
+            held = held.reshape(1, -1)
         name = stems[stem]
         prefix, stacked, module = name.rpartition(f".{experts}.")
         if experts and stacked:
-            for expert, rows in enumerate(values):
+            for expert, rows in enumerate(held):
                 tensors[f"{prefix}.{experts}.{expert}.{module}.{suffix}"] = rows
         else:
-            tensors[f"{name}.{suffix}"] = values
+            tensors[f"{name}.{suffix}"] = held
     return tensors

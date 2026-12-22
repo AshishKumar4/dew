@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from dew.inference.tasks import ResumedStep
     from dew.interop.layouts import Unwritable
     from dew.interop.releases import ReleasePlan
+    from dew.interop.saved_sources import SavedSource
     from dew.nn.backbones.decoder_block import RematPolicy
 
 TASK_FILE = "decide.json"
@@ -789,11 +790,13 @@ class Decide(SavedRunTask, InItsForm):
         return format_unstated(head.release_format, backbone)
 
     @classmethod
-    def source_kind(cls, run: SavedRun) -> "type[PretrainedDecision]":
-        """A decision run's bundle, the source a run that names its native release starts from."""
+    def source(cls, run: SavedRun, dtype: DTypeLike | None) -> "SavedSource[PretrainedDecision]":
+        """A decision run's bundle, the source a run that names its native release starts from, which builds
+        this task (`from_saved`)."""
         from dew.decision.sources import PretrainedDecision
+        from dew.interop.saved_sources import SavedSource
 
-        return PretrainedDecision
+        return SavedSource(PretrainedDecision, None)
 
     @classmethod
     def from_saved(cls, run: SavedRun, *, ema: bool | None = None, mesh: "MeshSpec | Mesh | None" = None,
