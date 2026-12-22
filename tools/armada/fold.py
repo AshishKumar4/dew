@@ -72,20 +72,9 @@ def _moved_cold(session, held: float | None, measured: float, target: float | No
 
 
 def row_setup(row_: Mapping) -> float:
-    """Inferred setup seconds for one row comparing attempt-matched wall and test work (row 19084)."""
-    work = (
-        float(row_["attempt_test_seconds"])
-        if "attempt_test_seconds" in row_
-        else sum(float(sec) for sec in row_.get("tests", {}).values())
-    )
+    """Inferred setup seconds for one row: its wall time past its tests' own."""
+    work = sum(float(sec) for sec in row_.get("tests", {}).values())
     return max(float(row_.get("seconds", 0.0)) - work, 0.0)
-
-
-def measured_wall(row_: Mapping) -> float:
-    """Effective full-row wall time combining all reported test durations with attempt-matched setup."""
-    if "attempt_test_seconds" in row_:
-        return sum(float(sec) for sec in row_.get("tests", {}).values()) + row_setup(row_)
-    return float(row_.get("seconds", 0.0))
 
 
 def _cold_cut_stale(session, cuts, kept: Mapping[str, float], cold: Mapping[str, float],
@@ -93,7 +82,7 @@ def _cold_cut_stale(session, cuts, kept: Mapping[str, float], cold: Mapping[str,
                     complete_rows: list[dict] | None, target: float) -> bool:
     """Whether redistributing cold times inside a complete green file makes the current cut exceed its
     keep limit while recutting on the observed cold/mixed timings reduces the heaviest group. Preserves
-    real per-group setup inferred from attempt-matched wall and test work (rows 19074, 19084)."""
+    real per-group setup inferred from wall and test work (row 19074)."""
     if not complete_rows:
         return False
     nodes = [node for row_ in complete_rows for node in row_.get("tests", {}) if node in kept]
