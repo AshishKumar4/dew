@@ -13,6 +13,7 @@ from dew.nn.autoencoders.qwen_image import QwenImageAutoencoder, QwenImageVAE
 
 from .common import PublishedAutoencoder
 
+
 def qwen_image_vae_fields(config: Mapping[str, object]) -> NativeFields[QwenImageVAE]:
     """Read an `AutoencoderKLQwenImage21` config into `QwenImageVAE` fields.
 
