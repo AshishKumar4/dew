@@ -846,6 +846,9 @@ class Server:
                                                 leaf.dtype), leaf.sharding) if row_state(path) else None
 
             self._states = jax.tree_util.tree_map_with_path(store, self.cache)
+        self._state_shapes = None if self._states is None else shapes_of(self._states)
+        """The store's shapes, which its programs are made and compiled for: a step donates the store itself,
+        which a compile beside it could read as it goes."""
         self._host_states: dict[int, list[np.ndarray]] | None = None
         """The row state store's host tier: each of this process's host slots, by the slot's global index,
         its entry of each state leaf (`dew.inference.pages.States`); None without one."""
@@ -865,15 +868,17 @@ class Server:
         `page_programs`) and a drawing row's grown pages into its table (`table_program`), by name: made by
         the placements alone, which every opening of its cache (`_open`) keeps."""
         movers: dict[str, OuterProgram] = {}
-        if self._states is not None:
-            movers["restored"], movers["captured"] = state_programs(formats, self._states)
-            if self._host_states is not None:
+        if not isinstance(self.rows, PagedRows):
+            return movers
+        part = self.rows.pages[0]
+        if self._state_shapes is not None:
+            movers["restored"], movers["captured"] = state_programs(formats, self._state_shapes)
+            if part.states is not None and part.states.host.slots:
                 movers["read_entries"], movers["written_entries"] = entry_programs(
-                    self._states, self._admitted)
-        if self._host is not None:
+                    self._state_shapes, self._admitted)
+        if part.host:
             movers["read_pages"], movers["written_pages"] = page_programs(formats, self._admitted)
-        if isinstance(self.rows, PagedRows):
-            movers["written_tables"] = table_program(formats, self._admitted, self.groups)
+        movers["written_tables"] = table_program(formats, self._admitted, self.groups)
         return movers
 
     def _mover_calls(self, resident: Slots, carried: Slots) -> dict[str, tuple]:
@@ -883,12 +888,11 @@ class Server:
             return jax.ShapeDtypeStruct(shape, jnp.int32, sharding=placed)
 
         calls: dict[str, tuple] = {}
-        if self._states is not None:
-            states = shapes_of(self._states)
+        if (states := self._state_shapes) is not None:
             calls["restored"] = (resident, carried, states, places(self.slots), places(self.slots))
             calls["captured"] = (states, resident, carried, places(self.admission), places(self.admission))
         assert isinstance(self.rows, PagedRows)
-        if self._host is not None:
+        if self.rows.pages[0].host:
             width = self.admission * self.rows.width
             share = width // self.groups
             held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
