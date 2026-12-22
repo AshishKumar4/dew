@@ -478,7 +478,9 @@ class ShardedTable(nn.Module):
     (`decoder_parts.expert_slot`); a lookup reads the rows in order. The rows are gathered in the
     table's storage dtype and cast after, so the table itself is never cast whole, and where its layout keeps
     it on the host, there (`blocks.host_rows`); those of the parts an adapter trains whole are its own
-    (`Embedded.kept`)."""
+    (`Embedded.kept`), gathered from the adapter's master and rounded to the table's dtype as a merge holds
+    them, so each row's gradient sums its lookups at the master's width (a bf16 table's sums stopped moving
+    past 256 equal ones)."""
 
     parts: int
     rows: int
@@ -487,9 +489,9 @@ class ShardedTable(nn.Module):
     @nn.compact
     def __call__(self, ids, dtype: Dtype | None = None):
         embed = Embedded(self.parts, self.rows // self.parts, self.features, name='embed')
-        table, _ = embed.stacked()
+        table = embed.stacked()
         read_in: DTypeLike = table.dtype if dtype is None else dtype
-        looked = (host_rows(table, ids, read_in, embed._axes) if on_host(table)
+        looked = (host_rows(table, ids, read_in, embed.slice_axes()) if on_host(table)
                   else table_rows(table.reshape(self.rows, self.features), ids, read_in))
         if (held := embed.kept()) is None:
             return looked
@@ -497,7 +499,7 @@ class ShardedTable(nn.Module):
         part, row = jnp.divmod(ids, kept.shape[1])
         own = part[..., None] == jnp.asarray(parts, part.dtype)
         trained = table_rows(kept.reshape(-1, self.features), jnp.argmax(own, axis=-1) * kept.shape[1] + row,
-                             looked.dtype)
+                             table.dtype).astype(looked.dtype)
         return jnp.where(jnp.any(own, axis=-1, keepdims=True), trained, looked)
 
 
@@ -517,9 +519,15 @@ class Embedded(nn.Module):
         self.embedding = self.param('embedding', declared(nn.initializers.normal(1.0), self._axes),
                                     (self.parts, self.rows, self.features), jnp.float32)
 
-    def stacked(self) -> tuple[jax.Array, LogicalAxes]:
-        """The table's shards and their logical axes (`kept_slices.StackedLeaf`)."""
-        return self.embedding, self._axes
+    def stacked(self) -> jax.Array:
+        """The table's shards (`kept_slices.StackedLeaf`)."""
+        return self.embedding
+
+    def slice_axes(self) -> LogicalAxes:
+        """The axes of the shards an adapter trains whole (`kept_slices.StackedLeaf`): the table's own, a
+        vocabulary's rows an optimizer steps as a lookup's (AdamW) and a gathered region reads where they
+        lie, laid as the table's so a lookup reads them as one table of their rows."""
+        return self._axes
 
     def kept(self) -> Kept | None:
         """The shards an adapter trains whole (`dew.lora`, `kept_slices`); None for none."""

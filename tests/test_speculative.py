@@ -466,7 +466,8 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
                                linear_value_head_dim=128)
     model = decoder().clone(mixer=mixer, max_seq_len=16)
-    rows, block = 4, 3
+    # Two tokens, one fewer than its conv holds, so no operand of the history's stands for the tokens'.
+    rows, block = 4, 2
     ids = jnp.ones((rows, 8), jnp.int32)
     params = jax.eval_shape(model.init, jax.random.key(0), ids)
     state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(ids),

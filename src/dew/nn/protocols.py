@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from dew.nn.dex import DifferentialExtension
     from dew.nn.dit import TextContext
     from dew.nn.expert_low_rank import LowRank
+    from dew.nn.expert_routes import Variants
     from dew.nn.flops import ConditionWork
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.inputs import DenoisingCondition
@@ -1767,8 +1768,8 @@ class TimeScaled(Protocol):
 class ExpertBank(Protocol):
     """A bank of one matrix an expert (`dew.nn.moe.ExpertLinear`), `[num_experts, in_features, features]`
     over its `kernel_axes`, whose layer's dispatch adds an adapter's update to each of its grouped products:
-    its `low_rank`, which an adapter over the bank answers with its factors (`dew.lora`) and which is None
-    where none does."""
+    its `low_rank`, which an adapter over the bank answers with its factors (`dew.lora`), each row's own
+    adapter's over a set (`variants`), and which are None where none does."""
 
     num_experts: int
     in_features: int
@@ -1776,6 +1777,8 @@ class ExpertBank(Protocol):
     kernel_axes: LogicalAxes | None
 
     def low_rank(self) -> LowRank | None: ...
+
+    def variants(self) -> Variants | None: ...
 
 
 @runtime_checkable
