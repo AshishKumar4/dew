@@ -2060,6 +2060,7 @@ def test_a_search_moves_an_auto_loops_passes_on_its_stated_rung_and_settles_wher
     first compile; then each pass recomputed with its sub-blocks spanned, then whole, its layers' rung as
     stated at each (`FitSearch.ladder`, `keeping.same_rungs`), a step fitting only where the passes recompute
     settling at the first of them it fits (row 17771)."""
+    from dew.nn.backbones import decoder_recompute
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.backbones.decoder_stack import Loop
     from dew.training.planning import FitSearch
@@ -2076,7 +2077,8 @@ def test_a_search_moves_an_auto_loops_passes_on_its_stated_rung_and_settles_wher
 
         def fits_here(self, split: int) -> bool:
             (decoder,) = self.rung_now().modules
-            self.witnessed.append((decoder.loop.planned_remat, named.get(decoder.remat, decoder.remat)))
+            layers = decoder_recompute.layer_policy(decoder)
+            self.witnessed.append((decoder.loop.planned_remat, named.get(layers, layers)))
             if fits(decoder.loop):
                 self.fits_at[self.rung()] = (split, (self.rung(), None, None), None, None, None)
                 return True

@@ -1383,7 +1383,8 @@ def _uses_host_offload[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
 
     rec = recompute_record(objective)
-    entries = rec if isinstance(rec, list) else [rec]
+    # Each module's rung, an `auto` loop's resolved passes beside it set aside (`rung_of`).
+    entries = [rung_of(entry) for entry in (rec if isinstance(rec, list) else [rec])]
     for entry in entries:
         if isinstance(entry, Mapping) and entry.get("offload"):
             return True

@@ -586,14 +586,20 @@ def test_a_local_save_list_restores_as_itself_and_keeps_its_field_through_a_fits
 def test_an_auto_loops_ladder_keeps_its_passes_whole_then_spans_then_recomputes_them_before_its_rungs():
     """A looped decoder whose loop leaves its passes' recomputation to its run's search (`Loop(remat="auto")`)
     climbs from its passes kept whole, its start, to each pass recomputed with its sub-blocks spanned where
-    its layers recompute by a save list (`RematPolicy.spanned_local`), to each pass recomputed whole, its
-    layers' rung as it stood, then up its rungs (`decoder_recompute.more`); each place records apart, a resume
-    moving a decoder below a recorded place up to it (`restore_recompute`); a loop that states its remat, or
-    none, climbs its rungs alone, recording them as every record before (row 17771)."""
+    its layers recompute by a save list (their policy's `spanned_local`, derived from the loop's place alone,
+    `decoder_recompute.layer_policy`), to each pass recomputed whole, its layers' rung as it stood, then up
+    its rungs (`decoder_recompute.more`); each place records apart, a resume moving a decoder below a recorded
+    place up to it from any place (`restore_recompute`), an offloading rung still told apart where its passes
+    moved (`memory._uses_host_offload`); a pin of the passes' remat clears the place the search resolved
+    (`with_passes`); a loop that states its remat, or none, climbs its rungs alone, recording them as every
+    record before (row 17771)."""
+    from dew.nn.backbones import decoder_recompute
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.lm import LMObjective
     from dew.registry import from_record, to_record
     from dew.training.keeping import same_rungs
+    from dew.training.memory import _uses_host_offload
 
     minimal = REMAT_POLICIES["minimal"]
     plain = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, mlp_features=16, max_seq_len=8,
@@ -609,12 +615,20 @@ def test_an_auto_loops_ladder_keeps_its_passes_whole_then_spans_then_recomputes_
 
     start, spanned, whole, rung = climbed(auto, 3)
     assert (start.loop.checkpoints, spanned.loop.checkpoints, whole.loop.checkpoints) == (False, True, True)
-    assert spanned.remat == dataclasses.replace(minimal, spanned_local=True) and whole.remat == minimal
+    assert spanned.remat == whole.remat == minimal, (spanned.remat, whole.remat)
+    assert decoder_recompute.layer_policy(spanned) == dataclasses.replace(minimal, spanned_local=True)
+    assert decoder_recompute.layer_policy(whole) == minimal
     assert rung.loop.planned_remat == "whole" and rung.remat == plain.recompute_more().remat
     records = [place.recompute_record() for place in (start, spanned, whole, rung)]
     assert len({repr(record) for record in records}) == 4 and records[0] == plain.recompute_record(), records
-    assert start.restore_recompute(records[2]) == whole
-    assert start.restore_recompute(records[3]) == rung
+    places = (start, spanned, whole, rung)
+    for earlier, place in itertools.combinations(range(4), 2):
+        assert places[earlier].restore_recompute(records[place]) == places[place], (earlier, place)
+    offloading = auto.clone(remat=REMAT_POLICIES["minimal_offloaded"]).recompute_more()
+    assert offloading.loop.planned_remat is not None
+    assert _uses_host_offload(LMObjective(offloading, seq_len=8))
+    for pinned in (False, True):
+        assert rung.with_passes(remat=pinned) == rung.clone(loop=Loop(steps=2, remat=pinned)), pinned
     # A run stating its rung moves its passes alone, its layers' rung theirs.
     assert same_rungs([spanned], [start]) and same_rungs([whole], [start]) and not same_rungs([rung], [start])
     for stated in (plain, plain.clone(loop=Loop(steps=2, remat=True))):

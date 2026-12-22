@@ -43,24 +43,35 @@ def standing(policy: RematPolicy | None) -> RematPolicy | None:
 
 
 def passes_more[D: CausalTransformer](decoder: D) -> D | None:
-    """The place past the decoder's own its `auto` loop's passes move to (`Loop.planned_remat`), None where
-    its loop is no `auto` one or recomputes each pass whole already: from passes kept whole, each pass
-    recomputed with its sub-blocks spanned (`RematPolicy.spanned_local`, each replayed once outside its
-    layers' checkpoint, where a pass recomputed whole replays its layers twice: once to recover their inputs,
-    again in their backwards) where its layers recompute by a save list not spanned already, else each pass
-    recomputed whole; from spanned sub-blocks, each pass recomputed whole, its layers' rung as it stood
-    before them (row 17771). Its layers' rung stays theirs throughout (`record`'s)."""
-    loop, policy = decoder.loop, decoder.remat
+    """The place past the decoder's own its `auto` loop's passes move to (`Loop.planned_remat`, their one
+    owner), None where its loop is no `auto` one or recomputes each pass whole already: from passes kept
+    whole, each pass recomputed with its sub-blocks spanned (`layer_policy`'s `spanned_local`, each replayed
+    once outside its layers' checkpoint, where a pass recomputed whole replays its layers twice: once to
+    recover their inputs, again in their backwards) where its layers' rung spans them (`spans`), else each
+    pass recomputed whole; from spanned sub-blocks, each pass recomputed whole (row 17771). Its layers' rung
+    (`remat`) stays theirs throughout."""
+    loop = decoder.loop
     if loop is None or loop.remat != "auto" or loop.planned_remat == "whole":
         return None
-    if loop.planned_remat == "spanned":
+    planned = "spanned" if loop.planned_remat is None and spans(decoder.remat) else "whole"
+    return decoder.clone(loop=dataclasses.replace(loop, planned_remat=planned))
+
+
+def spans(policy: RematPolicy | None) -> bool:
+    """Whether a loop's passes recomputed under `policy` span their sub-blocks apart (`passes_more`): a save
+    list not spanned already (`RematPolicy.listed`), whose checkpoint each pass would replay a second time."""
+    return isinstance(policy, RematPolicy) and policy.listed
+
+
+def layer_policy(decoder: CausalTransformer) -> RematPolicy | None:
+    """The policy its layers recompute by: its rung (`remat`), its sub-blocks spanned
+    (`RematPolicy.spanned_local`) where its `auto` loop's passes are (`Loop.planned_remat`'s 'spanned'),
+    derived from that one owner of the passes' place, never stored beside it."""
+    policy, loop = decoder.remat, decoder.loop
+    if loop is not None and loop.remat == "auto" and loop.planned_remat == "spanned" and spans(policy):
         assert isinstance(policy, RematPolicy)
-        return decoder.clone(loop=dataclasses.replace(loop, planned_remat="whole"),
-                             remat=dataclasses.replace(policy, spanned_local=False))
-    if isinstance(policy, RematPolicy) and policy.listed and not policy.spanned_local:
-        return decoder.clone(loop=dataclasses.replace(loop, planned_remat="spanned"),
-                             remat=dataclasses.replace(policy, spanned_local=True))
-    return decoder.clone(loop=dataclasses.replace(loop, planned_remat="whole"))
+        return dataclasses.replace(policy, spanned_local=True)
+    return policy
 
 
 def more[D: CausalTransformer](decoder: D) -> D | None:
@@ -112,15 +123,11 @@ def offloaded[D: CausalTransformer](decoder: D) -> D | None:
 def record(decoder: CausalTransformer) -> JSON:
     """The decoder's place as a checkpoint records it: its rung's record (`remat_record`), beside its `auto`
     loop's resolved passes where a search resolved them (`Loop.planned_remat`), as `{"rung": ..., "passes":
-    ...}`, the rung its layers' apart from the sub-blocks the passes span (`passes_more`); its rung's alone
-    otherwise, as every record before them."""
-    policy, loop = decoder.remat, decoder.loop
+    ...}`; its rung's alone otherwise, as every record before them."""
+    rung, loop = remat_record(decoder.remat), decoder.loop
     if loop is None or loop.remat != "auto" or loop.planned_remat is None:
-        return remat_record(policy)
-    if loop.planned_remat == "spanned":
-        assert isinstance(policy, RematPolicy)
-        policy = dataclasses.replace(policy, spanned_local=False)
-    return {"rung": remat_record(policy), "passes": loop.planned_remat}
+        return rung
+    return {"rung": rung, "passes": loop.planned_remat}
 
 
 def rung_of(record: JSON) -> JSON:
