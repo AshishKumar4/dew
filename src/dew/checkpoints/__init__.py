@@ -986,9 +986,8 @@ class Checkpoints:
         return self.keep.ranked or (bool(rule) and rule.get("implicit") is False)
 
     def _candidates(self, rankings: Sequence[Ranking]) -> tuple[Ranking, ...]:
-        """The `rankings` whose scores enter their trackers' best-K sets, against each retained step and the
-        save in flight that the same ranking ranks (`_rank_active`, which retention and `best` read too): an
-        implicit score a run that opts out of ranked retention recorded competes with nothing (row 19331)."""
+        """The `rankings` whose scores enter their best-K sets against the retained steps and the save in
+        flight their ranking ranks alike (`_rank_active`, retention's and `best`'s rule too; row 19331)."""
         eligible = [rank for rank in rankings
                     if rank.score is not None and self._rank_active(dataclasses.asdict(rank))]
         if not eligible:
@@ -1177,10 +1176,9 @@ class Checkpoints:
 
     def _best_step(self, name: str | None) -> int | None:
         retained = self.kept()
-        if name is None:
-            name = next((rname for kept in reversed(retained)
-                         for rname in ([kept.ranked_by] if kept.ranked_by else list(kept.rankings))
-                         if self._rank_active(kept.rankings.get(rname))), None)
+        name = name or next((ranking for kept in reversed(retained)
+                             for ranking in ([kept.ranked_by] if kept.ranked_by else list(kept.rankings))
+                             if self._rank_active(kept.rankings.get(ranking))), None)
         if name is None:
             return None
         key = f'checkpoint/rank/{name}'
@@ -1648,9 +1646,7 @@ class Checkpoints:
                                if (name != 'params' or (frozen_ema and path[-1] == 'ema'))
                                and jax.tree.leaves(value)}
                 for path, collections in trees.items()}
-        from dew.checkpoints._planes import frozen_store_key
-
-        digests = {tree: {name: frozen_store_key(_digest(value), value, self.codec)
+        digests = {tree: {name: _planes.frozen_store_key(_digest(value), value, self.codec)
                           for name, value in values.items()} for tree, values in held.items()}
         root = epath.Path(self.directory) / FROZEN_STORE
         recorded = {digest for values in digests.values() for digest in values.values()}

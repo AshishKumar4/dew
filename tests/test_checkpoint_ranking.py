@@ -412,11 +412,15 @@ def _check_mixed_cadence_unranked_and_timed_drift(tmp_path) -> None:
     """Verify Train 2020 fix-forwards 19145 (mixed-cadence `Best` scoring), 19146 (unified
     `Keep(ranked=False)` across retention/candidates/best + legacy untagged), and 19147 (no timed-save
     clock drift after evaluation)."""
-    import datetime
-    import time
+    _check_mixed_cadence_scoring(tmp_path)
+    _check_unranked_keep(tmp_path)
+    _check_timed_save_clock(tmp_path)
 
-    from dew.checkpoints import Keep, Ranking
-    from dew.training import Observe
+
+def _check_mixed_cadence_scoring(tmp_path) -> None:
+    """Each policy is scored by the evaluations its own suites' cadences make, and by a save only where it
+    ranks nothing before the end otherwise (rows 19145, 19330)."""
+    from dew.checkpoints import Keep
     from dew.training.budget import Plateau
     from dew.training.cadence import AtSteps
     from dew.training.evaluation import EvalSuite
@@ -484,6 +488,10 @@ def _check_mixed_cadence_unranked_and_timed_drift(tmp_path) -> None:
         stop=Plateau("loss", evals=1, min_delta=100.0, split="near"))
     assert int(stopped.step) == 5, int(stopped.step)
 
+
+def _check_unranked_keep(tmp_path) -> None:
+    from dew.checkpoints import Keep, Ranking
+
     # Row 19146: `Keep(ranked=False)` filters implicit and legacy untagged ranks consistently across
     # retention, `_candidates`, and `best`.
     unranked_dir = tmp_path / "legacy_unranked"
@@ -499,8 +507,16 @@ def _check_mixed_cadence_unranked_and_timed_drift(tmp_path) -> None:
     with Checkpoints(str(unranked_dir), keep=Keep(latest=1, ranked=False)) as ck:
         assert ck.would_keep(Ranking("train/loss", 3.0))
 
-    # Row 19147: timed `last_checkpoint` advances only on persistent save attempts, not after evaluation.
+
+def _check_timed_save_clock(tmp_path) -> None:
+    import datetime
+    import time
+
+    from dew.checkpoints import Keep
+    from dew.training import Observe
     from dew.training.evaluation import Evaluation
+
+    # Row 19147: timed `last_checkpoint` advances only on persistent save attempts, not after evaluation.
 
     clock_t = [0.0]
     timed_tracker = RecordingTracker()

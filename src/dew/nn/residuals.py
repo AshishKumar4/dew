@@ -163,7 +163,8 @@ def retains(name: str) -> bool:
 
 def offering() -> bool:
     """Whether a trace's producers' offers are watched (`offered`): where a producer that keeps its value
-    only past a check of its own (an MX product's codes, on the template alone) asks that check to offer it."""
+    only past a check of its own (an MX product's codes, on the template alone) asks that check to offer
+    it."""
     return _OFFERED.get() is not None
 
 

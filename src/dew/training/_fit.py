@@ -161,14 +161,17 @@ EVAL_AT_CHECKPOINT = "checkpoint"
 
 class Scoring(NamedTuple):
     """What one step's evaluation scores and for whom (`FitPlan.scoring`), decided once at the step's
-    boundary and read unchanged by its evaluation (`suites`) and its save (`policies`)."""
+    boundary and read unchanged by its evaluation (`suites`) and its save (`ranks`, `stops`)."""
 
+    scored: bool
+    """Whether the step's save is scored (`FitPlan.scores_at_save`): its evaluation runs for it."""
     suites: tuple[str, ...] | None
-    """The suites the step's save asks its evaluation for beside those its cadences make due
-    (`FitPlan.saved_suites`): none where it is scored for no policy, every suite where None."""
-    policies: tuple[bool, ...]
-    """Whether each of the run's policies (its `best`, then its `stop`) ranks or counts the step's
-    evaluation."""
+    """The suites the step's evaluation runs, every suite where None: those its cadences make due and those
+    its save asks for (`FitPlan.saved_suites`), none where it is scored for no policy."""
+    ranks: tuple[bool, ...]
+    """Whether each of the run's `best` policies ranks the step's evaluation."""
+    stops: bool
+    """Whether the run's `stop` counts it."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -435,17 +438,19 @@ class FitPlan:
         named.update((next(iter(self.suites)),) if first else ())
         return tuple(name for name in self.suites if name in named)
 
-    def scoring(self, *, due: bool, scored: bool, paused: bool) -> Scoring:
-        """What a step's evaluation scores and for whom (`Scoring`), decided at its boundary: the suites its
-        save asks of it where the save is `scored` (`saved_suites`), and the policies that rank or count it,
-        every one where an evaluation is `due` by a cadence (or the end, `Trainer._saves`'s own), whose
-        scores a policy reads, a missing one read as missing (`MetricScores`), else those the save is scored
-        for (`_scorers`), a `paused` one's every policy: none ranks or stops on scores it never asked of a
-        save (row 19330)."""
+    def scoring(self, due: Sequence[str], evaluating: bool, *, saved: bool, paused: bool) -> Scoring:
+        """What a step's evaluation scores and for whom (`Scoring`), decided at its boundary: the suites `due`
+        and those a `saved` step's save asks of it where it is scored (`scores_at_save`, `saved_suites`), and
+        the policies that rank or count it, every one where it is `evaluating` by a cadence (or the end,
+        `Trainer._saves`'s own), whose scores a policy reads, a missing one read as missing
+        (`MetricScores`), else those the save is scored for (`_scorers`), a `paused` one's every policy: none
+        ranks or stops on scores it never asked of a save (row 19330)."""
+        scored = saved and self.scores_at_save(paused=paused)
         every = (True,) * len(self._policies)
-        if not scored:
-            return Scoring((), every)
-        return Scoring(self.saved_suites(paused=paused), every if due else self._scorers(paused=paused))
+        policies = self._scorers(paused=paused) if scored and not evaluating else every
+        asked = self.saved_suites(paused=paused) if scored else ()
+        return Scoring(scored, None if asked is None else tuple(dict.fromkeys((*due, *asked))),
+                       policies[:len(self.best)], all(policies[len(self.best):]))
 
     @property
     def _policies(self) -> tuple[Best | Plateau, ...]:
@@ -479,7 +484,8 @@ class FitPlan:
             summary = next(each for each in self.summaries if each.name == str(selection.metric))
             return tuple(dict.fromkeys(name for score in summary.weights
                                        if (name := score.rpartition("/")[0]) in self.suites))
-        return (selection.split,) if selection.split in self.suites else ()
+        split = selection.split
+        return (split,) if split is not None and split in self.suites else ()
 
 
 _FULL: list[int] = []
