@@ -7,7 +7,7 @@ import dataclasses
 import functools
 from collections.abc import Callable
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, overload
 
 import jax
 import jax.numpy as jnp
@@ -78,14 +78,19 @@ class RotarySpec:
     scale: float = 1.0
 
 
+    @classmethod
+    def from_tuple(cls, raw: tuple[int, int, float] | None) -> "RotarySpec | None":
+        return None if raw is None else cls(*raw)
+
+
 def rotary_spec(pullback: "RotaryPullback | None", width: int) -> RotarySpec | None:
     """Resolve `pullback` against logical head width `width`, or None when absent or out of range."""
-    if pullback is None or pullback.count <= 0:
+    if pullback is None or pullback.pairs <= 0:
         return None
-    start = 0 if pullback.span == "leading" else width - 2 * pullback.count
-    if start < 0 or start + 2 * pullback.count > width:
+    start = 0 if pullback.span == "leading" else width - 2 * pullback.pairs
+    if start < 0 or start + 2 * pullback.pairs > width:
         return None
-    return RotarySpec(start, pullback.count, pullback.scale)
+    return RotarySpec(start, pullback.pairs, pullback.scale)
 
 
 def pad_rotary(angles: tuple[jax.Array, jax.Array] | None, padded_tokens: int
@@ -175,7 +180,7 @@ def rotary_kept(family: mosaic.Family, kept: walks.Kept, spec: RotarySpec, cos_r
 
         def stage_transform(smem) -> None:
             unit = swizzling.swizzle_columns(smem.dtype, swizzling.SWIZZLE_BYTES)
-            if 0 <= local and local + 2 * count <= smem.shape[1]:
+            if local >= 0 and local + 2 * count <= smem.shape[1]:
                 for off in range(0, count, unit):
                     c_col = pl.ds(off, unit)
                     first = family.tile_of(smem.at[:, pl.ds(local + off, unit)],
@@ -197,8 +202,9 @@ def rotary_kept(family: mosaic.Family, kept: walks.Kept, spec: RotarySpec, cos_r
             if scale != 1.0:
                 for col in range(0, smem.shape[1], unit):
                     if not (local <= col < local + 2 * count):
-                        val = family.tile_of(smem.at[:, pl.ds(col, unit)], home.layout).astype(jnp.float32)
-                        smem[:, pl.ds(col, unit)] = (val * jnp.float32(scale)).astype(smem.dtype)
+                        unrotated = family.tile_of(smem.at[:, pl.ds(col, unit)],
+                                                   home.layout).astype(jnp.float32)
+                        smem[:, pl.ds(col, unit)] = (unrotated * jnp.float32(scale)).astype(smem.dtype)
 
         return kept.with_staged(stage_transform)
 
@@ -230,8 +236,19 @@ def rotary_kept(family: mosaic.Family, kept: walks.Kept, spec: RotarySpec, cos_r
     return kept.scaled(transform)
 
 
-def rotary_stored(family: mosaic.Family, value, spec: RotarySpec | None, rotary_refs: tuple | None,
-                  row, first_pos, *, share_first: int = 0):
+@overload
+def rotary_stored(family: mosaic.Family, value: walks.Kept, spec: RotarySpec | None,
+                  rotary_refs: tuple | None, row, first_pos, *, share_first: int = 0) -> walks.Kept: ...
+
+
+@overload
+def rotary_stored(family: mosaic.Family, value: jax.Array, spec: RotarySpec | None,
+                  rotary_refs: tuple | None, row, first_pos, *, share_first: int = 0) -> jax.Array: ...
+
+
+def rotary_stored(family: mosaic.Family, value: walks.Kept | jax.Array, spec: RotarySpec | None,
+                  rotary_refs: tuple | None, row, first_pos, *, share_first: int = 0
+                  ) -> walks.Kept | jax.Array:
     """Apply `spec` to a finalized backward sum (`walks.Kept` or register tile) when `spec` and
     `rotary_refs` are present."""
     if spec is None or rotary_refs is None:
@@ -241,6 +258,122 @@ def rotary_stored(family: mosaic.Family, value, spec: RotarySpec | None, rotary_
         return rotary_kept(family, value, spec, cos_ref, sin_ref, row, first_pos, share_first=share_first)
     return rotary_register_tile(family, value, spec, cos_ref, sin_ref, row, first_pos,
                                 share_first=share_first)
+
+
+def backward_rotary_ownership(op, ba, config: BackwardTiles, target,
+                              q_spec: RotarySpec | None, k_spec: RotarySpec | None) -> tuple[bool, bool]:
+    """Whether `config`'s backward stores legally own `dQ` (`q_spec`) and `dK` (`k_spec`) inverse-RoPE +
+    scale pullbacks without cross-share splitting."""
+    from dew.nn.kernels.templates import attention_mosaic_dkv as dkv_launch
+    from dew.nn.kernels.templates.attention_mosaic_program import _padded, _width, bundle_of, holders
+
+    if op.accurate:
+        return False, False
+    query, key, value = (ba.arguments[name] for name in ("query", "key", "value"))
+    dtype = jnp.dtype(query.dtype)
+    family = bundle_of(config, dtype, target=target)
+    width = _width(query.shape[-1], family, dtype)
+    owns_q = (not config.fused and q_spec is not None and all(
+        owns_rotary(q_spec, family, (c * (width // config.columns), width // config.columns),
+                    smem_dtype=jnp.float32)
+        for c in range(config.columns)))
+    owns_k = False
+    if not op.query_only and k_spec is not None:
+        if config.queries_first:
+            if config.shared_keys:
+                cols = width // config.consumers
+                owns_k = all(owns_rotary(k_spec, family, (i * cols, cols)) for i in range(config.consumers))
+            else:
+                owns_k = owns_rotary(k_spec, family, (0, width))
+        else:
+            dkv = config.dkv
+            dkv_family = bundle_of(dkv, dtype, target=target)
+            dkv_width = _width(query.shape[-1], dkv_family, dtype)
+            _, padded_k = _padded(query.shape[1], key.shape[1], config)
+            pair = holders(dkv_family, dkv.consumers) * dkv.block_k
+            by_key = dkv_launch.key_head_walks(
+                dkv_family, op.score_kinds, query.shape[2] // key.shape[2],
+                query.shape[0] * key.shape[2] * (padded_k // pair), fused=config.fused)[2]
+            dk_dtype = dkv_launch.dkv_output_dtype(
+                dkv_family, key.dtype, value.dtype, sole_writer=by_key or query.shape[2] == key.shape[2],
+                rounded=op.rounded, accurate=op.accurate)[0]
+            share_w = dkv_width // dkv.columns
+            owns_k = all(owns_rotary(k_spec, dkv_family, (c * share_w, share_w), smem_dtype=dk_dtype)
+                         for c in range(dkv.columns))
+    return owns_q, owns_k
+
+
+def with_rotary_pullback(op, ba, query_rotary=None, key_rotary=None):
+    """Attach `query_rotary`/`key_rotary` store pullbacks to `(op, ba)` when the derived schedule owns them
+    and certifies cleanly (preserving the plain schedule on any refusal)."""
+    import tokamax
+
+    if (query_rotary is None and key_rotary is None) or op.accurate:
+        return op, ba
+    target = generation.gpu_target()
+    config = op.pinned(ba) or op.derived(ba, target)
+    if not isinstance(config, BackwardTiles):
+        return op, ba
+    q_spec = rotary_spec(query_rotary, ba.arguments["query"].shape[-1])
+    k_spec = rotary_spec(key_rotary, ba.arguments["key"].shape[-1])
+    owns_q, owns_k = backward_rotary_ownership(op, ba, config, target, q_spec, k_spec)
+    if not (owns_q or owns_k):
+        return op, ba
+    interpret = bool(ba.arguments.get("interpret", False))
+    rot_op = dataclasses.replace(
+        op,
+        query_rotary=(q_spec.start, q_spec.count, q_spec.scale) if owns_q and q_spec is not None else None,
+        key_rotary=(k_spec.start, k_spec.count, k_spec.scale) if owns_k and k_spec is not None else None)
+    rot_args = dict(ba.arguments)
+    rot_args["query_rotary"] = ((query_rotary.cos, query_rotary.sin)
+                                if owns_q and query_rotary is not None else None)
+    rot_args["key_rotary"] = ((key_rotary.cos, key_rotary.sin)
+                              if owns_k and key_rotary is not None else None)
+    rot_ba = tokamax.BoundArguments(rot_op, rot_args)
+    if rot_op.declined(rot_ba, target) is not None:
+        return op, ba
+    if not interpret and rot_op.uncertified(rot_ba, target, checked=True) is not None:
+        return op, ba
+    return rot_op, rot_ba
+
+
+def tpu_backward_values(
+    layout: mosaic.Family, tiles: BackwardTiles, *, is_dq: bool, queries_first: bool, fused: bool,
+    width: int, value_width: int, dtype: jnp.dtype, accurate: bool, dropped: bool,
+    score_mod, score_types: tuple, spec: algebra.Forward, runs: int,
+) -> tuple[tuple[dict, tuple], tuple]:
+    """TPU backward launch value/held-value descriptors for `MosaicBackward._scopes_with_bytes`."""
+    from dew.nn.kernels.templates.attention_mosaic_dq import lane_partials
+
+    share_w, share_v = width // tiles.columns, value_width // tiles.columns
+    live = step_live_tiles(tiles.block_q, tiles.block_k, backward=True, accurate=accurate, dropped=dropped,
+                           dtype=dtype, score_mod=score_mod, score_types=score_types, spec=spec,
+                           keys_first=not (is_dq or queries_first), fused=fused, runs=runs)
+    if is_dq:
+        blocks = {"keys": ((tiles.block_k, width), dtype), "values": ((tiles.block_k, value_width), dtype)}
+        lanes = lane_partials(layout)
+        summed = () if lanes is None else (((tiles.block_q, lanes), jnp.float32),) * 2
+        held_values = (((tiles.block_q, share_w), jnp.float32),) * (2 if accurate else 1) + summed
+        return (blocks, live), held_values
+    blocks = {"queries": ((tiles.block_q, width), dtype), "douts": ((tiles.block_q, value_width), dtype)}
+    held_values = (((tiles.block_k, share_w), jnp.float32), ((tiles.block_k, share_v), jnp.float32))
+    outputs = ((((tiles.block_q, width), jnp.float32),) if fused else ()) + live
+    return (blocks, outputs), held_values
+
+
+def dkv_scope_dtypes(op, query, key, value, dkv_family: mosaic.Family, dkv: BackwardTiles,
+                     config: BackwardTiles, padded_k: int) -> tuple[jnp.dtype, jnp.dtype]:
+    """Resolved `(dk_dtype, dv_dtype)` for `MosaicBackward._scopes_with_bytes`."""
+    from dew.nn.kernels.templates import attention_mosaic_dkv as dkv_launch
+    from dew.nn.kernels.templates.attention_mosaic_program import holders
+
+    pair = holders(dkv_family, dkv.consumers) * dkv.block_k
+    dkv_by_key = dkv_launch.key_head_walks(
+        dkv_family, op.score_kinds, query.shape[2] // key.shape[2],
+        query.shape[0] * key.shape[2] * (padded_k // pair), fused=config.fused)[2]
+    return dkv_launch.dkv_output_dtype(
+        dkv_family, key.dtype, value.dtype, sole_writer=dkv_by_key or query.shape[2] == key.shape[2],
+        rounded=op.rounded, accurate=op.accurate)
 
 
 def column_launches(columns: int, widths: tuple[int, ...], name: str,

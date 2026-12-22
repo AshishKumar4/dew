@@ -1514,37 +1514,12 @@ def an_anchored_reads_multi_round_column_walk_sums_hold_on_gpu():
         assert_rows_near(np.asarray(g, np.float64), np.asarray(r), f"quad source {idx}", scaled=2e-2)
 
 
-def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
-    """Row 18901: `batched_fixed_scores` (1D, batch-row, and per-token weights), `whole_adapter_inputs` with
-    `fixed_scores` (partial and all-fixed), and unified single-pass L2-tiled `_adapted_shift`
-    (`adapted_read.adapted_shift_bound`) match float64 truth at 1st and 2nd order (HVP), across anchored,
-    mixture, `Partial` shifted state, and separate `state`, and compile unspilled on `sm103` without
-    retaining full-width `normed` or emitting duplicate full-width source cotangent joins."""
+def _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, starts_np, bias_np,
+                                           identities_np, keys_np, valid_np) -> None:
     from dew.nn import attention_residuals
-    from dew.nn.pass_rules import knot_weights
 
-    rng = np.random.default_rng(18901)
-    b, s, n, r, width, rank, layers = 2, 8, 4, 3, 64, 4, 4
-    vals_np = tuple(rng.normal(size=(b, s, width)).astype(np.float32) * 0.25 for _ in range(n))
-    anchor_np = rng.normal(size=(b, s, width)).astype(np.float32) * 0.2
-    queries_np = rng.normal(size=(r, width)).astype(np.float32) * 0.2
-    starts_np = np.array([1.0, 0.7, 0.5, 1.0], dtype=np.float32)
-    bias_np = rng.normal(size=(r, n, width)).astype(np.float32) * 0.2
-    identities_np = rng.normal(size=(r, width)).astype(np.float32) * 0.15
-    keys_np = rng.normal(size=(n, width)).astype(np.float32) * 0.15
-    a_np = rng.normal(size=(r, width, rank)).astype(np.float32) * 0.1
-    b_np = rng.normal(size=(r, rank, width)).astype(np.float32) * 0.1
-    valid_np = np.array([1.0, 0.0, 1.0, 1.0], dtype=np.float32)
-
-    at_forms = {
-        "scalar": np.asarray(knot_weights(jnp.float32(0.35), r), dtype=np.float32),
-        "batch": np.asarray(knot_weights(rng.uniform(0.0, 1.0, size=(b, 1)).astype(np.float32), r),
-                            dtype=np.float32),
-        "token": np.asarray(knot_weights(rng.uniform(0.0, 1.0, size=(b, s)).astype(np.float32), r),
-                            dtype=np.float32),
-    }
-
-    # 1. `batched_fixed_scores` across 1D, batch-row, and per-token weights matches per-layer scoring.
+    b, s, width = vals_np[0].shape
+    n, r, rank, layers = len(vals_np), queries_np.shape[0], 4, 4
     q_stack = jnp.asarray(rng.normal(size=(layers, r, width)).astype(np.float32) * 0.2)
     a_stack = jnp.asarray(rng.normal(size=(layers, r, width, rank)).astype(np.float32) * 0.1)
     b_stack = jnp.asarray(rng.normal(size=(layers, r, rank, width)).astype(np.float32) * 0.1)
@@ -1564,7 +1539,7 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
                              np.asarray(ref_layer, np.float64).reshape(-1, 2),
                              f"batched_fixed_scores {mode} layer={layer_idx}", scaled=1e-5)
 
-    # 2. `whole_adapter_inputs` with partial and all-fixed `fixed_scores`, forward + reverse vs float64.
+    kn_np = np.einsum("rd,nd->rn", identities_np, keys_np)
     for pre in (2, n):
         fx_np = rng.normal(size=(b, s, pre)).astype(np.float32) * 0.3
 
@@ -1574,7 +1549,6 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
                 dtype=vals[0].dtype, fixed_scores=fx)
             return jnp.sum(jnp.sin(sh)) + jnp.sum(jnp.cos(nm.astype(jnp.float32)))
 
-        kn_np = np.einsum("rd,nd->rn", identities_np, keys_np)
         with generation.assumed("sm103", interpreted=True):
             got = jax.value_and_grad(inputs_loss, argnums=(0, 1, 2, 3, 5, 6))(
                 tuple(jnp.asarray(v) for v in vals_np), jnp.asarray(at_forms["token"]),
@@ -1591,7 +1565,12 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
                              ta.reshape(-1, ta.shape[-1] if ta.ndim else 1),
                              f"adapter_inputs fixed_scores pre={pre}", scaled=5e-5)
 
-    # 3. Unified `_adapted_shift` forward, 1st-order reverse, and 2nd-order HVP vs float64 across regimes.
+
+def _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, starts_np, queries_np,
+                                        bias_np, identities_np, keys_np, a_np, b_np, valid_np) -> None:
+    from dew.nn import attention_residuals
+
+    b, s, _ = vals_np[0].shape
     fx_2 = rng.normal(size=(b, s, 2)).astype(np.float32) * 0.3
     cases = (
         ("scalar_anchored_partial_fx", at_forms["scalar"], True, True, True),
@@ -1640,11 +1619,9 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
                              ta.reshape(-1, ta.shape[-1] if ta.ndim else 1),
                              f"unified _adapted_shift {cname}", scaled=5e-5)
 
-    # 2nd-order HVP through unified `_adapted_shift` (verifying Statement meaning binds higher orders).
     def scalar_obj(st, anc, a_m, b_m, *, interpret):
         values = (*(jnp.asarray(v) for v in vals_np[:-1]), mixed_sources.Partial(st, anc))
-        tables = attention_residuals.ReadTables(
-            jnp.asarray(queries_np), jnp.asarray(bias_np), a_m, b_m)
+        tables = attention_residuals.ReadTables(jnp.asarray(queries_np), jnp.asarray(bias_np), a_m, b_m)
         if interpret:
             out = attention_residuals._adapted_shift(
                 values, jnp.asarray(at_forms["scalar"]), None, jnp.asarray(starts_np), tables, None,
@@ -1669,17 +1646,18 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
         assert_rows_near(ga.reshape(-1, ga.shape[-1]), ta.reshape(-1, ta.shape[-1]),
                          "unified _adapted_shift HVP", scaled=5e-5)
 
-    # 4. sm103 AOT compile check: unified `_adapted_shift` with `fixed_scores` on 6 bf16 sources (4096 rows,
-    # width 2048) compiles unspilled with `dew_gmm` + `dew_tgmm` and bounded temp memory.
+
+def _check_unified_adapted_shift_sm103_compile() -> None:
+    from dew.nn import attention_residuals
+
     lead_t, w_t, n_t, r_t, rk_t = (1, 1024, 4), 2048, 6, 2, 32
     s_specs = tuple(jax.ShapeDtypeStruct((*lead_t, w_t), jnp.bfloat16) for _ in range(n_t + 1))
-    at_spec = jax.ShapeDtypeStruct((r_t,), jnp.float32)
-    q_spec = jax.ShapeDtypeStruct((r_t, w_t), jnp.float32)
-    st_spec = jax.ShapeDtypeStruct((n_t,), jnp.float32)
-    b_spec = jax.ShapeDtypeStruct((r_t, n_t, w_t), jnp.float32)
-    a_spec = jax.ShapeDtypeStruct((r_t, w_t, rk_t), jnp.bfloat16)
-    bm_spec = jax.ShapeDtypeStruct((r_t, rk_t, w_t), jnp.bfloat16)
-    fx_spec = jax.ShapeDtypeStruct((*lead_t, 3), jnp.float32)
+    specs = (s_specs, jax.ShapeDtypeStruct((r_t,), jnp.float32),
+             jax.ShapeDtypeStruct((r_t, w_t), jnp.float32),
+             jax.ShapeDtypeStruct((n_t,), jnp.float32), jax.ShapeDtypeStruct((r_t, n_t, w_t), jnp.float32),
+             jax.ShapeDtypeStruct((r_t, w_t, rk_t), jnp.bfloat16),
+             jax.ShapeDtypeStruct((r_t, rk_t, w_t), jnp.bfloat16),
+             jax.ShapeDtypeStruct((*lead_t, 3), jnp.float32))
 
     def compiled_step(leaves, at, q, st, bi, a_m, b_m, fx):
         def loss(*xs):
@@ -1695,10 +1673,8 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
             leaves, at, q, st, bi, a_m, b_m, fx)
 
     with (generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), refusals.scope()):
-        lowered = lowered_for(compiled_step, (s_specs, at_spec, q_spec, st_spec, b_spec, a_spec, bm_spec,
-                                              fx_spec), "sm103")
-        raw_calls = kernel_calls(lowered, unrun=True)
-        names = {c.name.split("__")[0] for c in raw_calls}
+        lowered = lowered_for(compiled_step, specs, "sm103")
+        names = {c.name.split("__")[0] for c in kernel_calls(lowered, unrun=True)}
         exe = lowered.compile()
         assert not refusals.misses()
         bins = assembled.binaries(exe)
@@ -1706,6 +1682,39 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
     assert not any(name.startswith("mixed_anchored_adapted") for name in names), names
     assert bins and not any(b.spills or b.frame for b in bins), [
         (b.kernel, b.registers, b.spills, b.frame) for b in bins if b.spills or b.frame]
-    # Single-pass L2-tiled pullback eliminates saved `normed` and duplicate source cotangent buffers.
     assert exe.memory_analysis().temp_size_in_bytes < 240 * 1024 * 1024, (
         exe.memory_analysis().temp_size_in_bytes)
+
+
+def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
+    """Row 18901: `batched_fixed_scores` (1D, batch-row, and per-token weights), `whole_adapter_inputs` with
+    `fixed_scores` (partial and all-fixed), and unified single-pass L2-tiled `_adapted_shift`
+    (`adapted_read.adapted_shift_bound`) match float64 truth at 1st and 2nd order (HVP), across anchored,
+    mixture, `Partial` shifted state, and separate `state`, and compile unspilled on `sm103` without
+    retaining full-width `normed` or emitting duplicate full-width source cotangent joins."""
+    from dew.nn.pass_rules import knot_weights
+
+    rng = np.random.default_rng(18901)
+    b, s, n, r, width, rank = 2, 8, 4, 3, 64, 4
+    vals_np = tuple(rng.normal(size=(b, s, width)).astype(np.float32) * 0.25 for _ in range(n))
+    anchor_np = rng.normal(size=(b, s, width)).astype(np.float32) * 0.2
+    queries_np = rng.normal(size=(r, width)).astype(np.float32) * 0.2
+    starts_np = np.array([1.0, 0.7, 0.5, 1.0], dtype=np.float32)
+    bias_np = rng.normal(size=(r, n, width)).astype(np.float32) * 0.2
+    identities_np = rng.normal(size=(r, width)).astype(np.float32) * 0.15
+    keys_np = rng.normal(size=(n, width)).astype(np.float32) * 0.15
+    a_np = rng.normal(size=(r, width, rank)).astype(np.float32) * 0.1
+    b_np = rng.normal(size=(r, rank, width)).astype(np.float32) * 0.1
+    valid_np = np.array([1.0, 0.0, 1.0, 1.0], dtype=np.float32)
+    at_forms = {
+        "scalar": np.asarray(knot_weights(jnp.float32(0.35), r), dtype=np.float32),
+        "batch": np.asarray(knot_weights(rng.uniform(0.0, 1.0, size=(b, 1)).astype(np.float32), r),
+                            dtype=np.float32),
+        "token": np.asarray(knot_weights(rng.uniform(0.0, 1.0, size=(b, s)).astype(np.float32), r),
+                            dtype=np.float32),
+    }
+    _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, starts_np, bias_np,
+                                           identities_np, keys_np, valid_np)
+    _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, starts_np, queries_np,
+                                        bias_np, identities_np, keys_np, a_np, b_np, valid_np)
+    _check_unified_adapted_shift_sm103_compile()

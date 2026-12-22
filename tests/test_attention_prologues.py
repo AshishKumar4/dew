@@ -696,7 +696,6 @@ def test_backward_rotary_pullback_fused_interpreted_matches_float64():
     cos_part, sin_part = rotary_freqs(jnp.arange(tokens), width, 10_000.0, rot_dim=64,
                                       partial_rotary_type="default", dtype=jnp.float32)
     norm_bf16 = RowNorm(epsilon=EPSILON, dtype="bfloat16", scale_offset=False, scale_after_cast=True)
-    norm_f64 = RowNorm(epsilon=EPSILON, dtype="float64", scale_offset=False, scale_after_cast=True)
 
     def make_hooks(qw, kw, cos, sin, *, with_norm: bool, span: str, scale: float | None,
                    after: float | None, norm):
@@ -724,42 +723,37 @@ def test_backward_rotary_pullback_fused_interpreted_matches_float64():
                 out[name] = with_gradients(fwd)(q, k, v, qw, kw, dout)
         # Query-only pullback and differentiated-angles (`angles_live=True`) fallback on sm103.
         with _device(interpret=True, target=generation.gpu_target("sm103")):
-            def q_only(q):
-                hk = make_hooks(qw, kw, cos_part, sin_part, with_norm=False, span="leading", scale=None,
-                                after=None, norm=norm_bf16)
-                return jnp.sum(attention_route.attend(q, k, v, spans, hk).astype(jnp.float32)
-                               * dout.astype(jnp.float32))
-            out["query_only"] = jax.grad(q_only)(q)
-
-            def live_angles(q, k, cos, sin):
+            def attended_loss(q, k, cos, sin):
                 hk = make_hooks(qw, kw, cos, sin, with_norm=False, span="leading", scale=None, after=None,
                                 norm=norm_bf16)
                 return jnp.sum(attention_route.attend(q, k, v, spans, hk).astype(jnp.float32)
                                * dout.astype(jnp.float32))
-            out["angles_live"] = jax.grad(live_angles, argnums=(0, 1, 2, 3))(q, k, cos_part, sin_part)
+
+            out["query_only"] = jax.grad(attended_loss, argnums=0)(q, k, cos_part, sin_part)
+            out["angles_live"] = jax.grad(attended_loss, argnums=(0, 1, 2, 3))(q, k, cos_part, sin_part)
         return out
 
     def truth(q, k, v, qw, kw, dout):
+        wide = jnp.promote_types(q.dtype, jnp.float32)
+        ref_norm = RowNorm(epsilon=EPSILON, dtype=jnp.dtype(q.dtype).name, scale_offset=False,
+                           scale_after_cast=True)
         out = {}
         for name, _, cos, sin, with_norm, span, scale, after in cases:
             def ref_fwd(q, k, v, qw, kw, with_norm=with_norm, cos=cos, sin=sin, span=span, scale=scale,
                         after=after):
-                hk = make_hooks(qw, kw, cos.astype(jnp.float64), sin.astype(jnp.float64),
-                                with_norm=with_norm, span=span, scale=scale, after=after, norm=norm_f64)
+                hk = make_hooks(qw, kw, cos.astype(wide), sin.astype(wide),
+                                with_norm=with_norm, span=span, scale=scale, after=after, norm=ref_norm)
                 return template.reference(q, k, v, spans, hk)
             out[name] = with_gradients(ref_fwd)(q, k, v, qw, kw, dout)
-        def ref_q_only(q):
-            hk = make_hooks(qw, kw, cos_part.astype(jnp.float64), sin_part.astype(jnp.float64),
-                            with_norm=False, span="leading", scale=None, after=None, norm=norm_f64)
-            return jnp.sum(template.reference(q, k, v, spans, hk) * dout)
-        out["query_only"] = jax.grad(ref_q_only)(q)
 
-        def ref_live(q, k, cos, sin):
+        def ref_loss(q, k, cos, sin):
             hk = make_hooks(qw, kw, cos, sin, with_norm=False, span="leading", scale=None, after=None,
-                            norm=norm_f64)
-            return jnp.sum(template.reference(q, k, v, spans, hk) * dout)
-        out["angles_live"] = jax.grad(ref_live, argnums=(0, 1, 2, 3))(
-            q, k, cos_part.astype(jnp.float64), sin_part.astype(jnp.float64))
+                            norm=ref_norm)
+            return jnp.sum(template.reference(q, k, v, spans, hk).astype(wide) * dout.astype(wide))
+
+        cos_w, sin_w = cos_part.astype(wide), sin_part.astype(wide)
+        out["query_only"] = jax.grad(ref_loss, argnums=0)(q, k, cos_w, sin_w)
+        out["angles_live"] = jax.grad(ref_loss, argnums=(0, 1, 2, 3))(q, k, cos_w, sin_w)
         return out
 
     assert_as_exact(jax.jit(ours), jax.jit(truth), drawing(jnp.bfloat16, width, tokens),
@@ -778,20 +772,23 @@ def test_sm103_backward_absorbs_rotary_pullback_with_zero_spills():
 
     tokens = 256
     configs = (
-        (128, None, 64, ("attention_dkv_fused",)),
-        (256, 0.25, 32, ("attention_dq", "attention_dkv")),
+        (128, 8, None, 64, ("attention_dkv_fused",)),
+        (256, 2, 0.25, 32, ("attention_dq", "attention_dkv")),
     )
-    for head_dim, partial, pairs, expected in configs:
+    for head_dim, kv_heads, partial, pairs, expected in configs:
         layer = CausalSelfAttention(MixerContext(
-            emb_features=256, num_heads=8, num_kv_heads=2, head_dim=head_dim, max_seq_len=tokens,
+            emb_features=256, num_heads=8, num_kv_heads=kv_heads, head_dim=head_dim, max_seq_len=tokens,
             dtype=jnp.bfloat16, qk_norm=False, partial_rotary_factor=partial,
             partial_rotary_type="default"))
         x = jax.ShapeDtypeStruct((1, tokens, 256), jnp.bfloat16)
-        params = jax.eval_shape(lambda: nn.unbox(layer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype))))
+        params = jax.eval_shape(
+            lambda layer=layer, x=x: nn.unbox(layer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype))))
 
         def loss(p, inp, layer=layer):
             with generation.chosen(attention="template", attention_mainloop="mosaic"):
-                return jnp.sum(layer.apply(p, inp).astype(jnp.float32) ** 2)
+                out = layer.apply(p, inp)
+                assert isinstance(out, jax.Array)
+                return jnp.sum(out.astype(jnp.float32) ** 2)
 
         lowered = lowered_for(jax.value_and_grad(loss), (params, x), "sm103")
         calls = kernel_calls(lowered, unrun=True)

@@ -163,15 +163,73 @@ def laid_window(region: Region, shards: Shards | None, inputs: Sequence[jcore.Va
         return jax.make_jaxpr(made)(*typed).jaxpr
 
 
+def settled_vars(jaxpr: jcore.Jaxpr) -> frozenset[jcore.Var]:
+    """Outer `jcore.Var`s of `jaxpr` recorded as settled (`derivatives.marked` -> `settled`) on any marked
+    span or nested rule/jit call reading them directly without an intervening op (row 17550)."""
+    from dew.nn import derivative_kinds
+    from dew.nn.programs import called
+
+    ruled = (jcore.primitives.custom_jvp_call_p, jcore.primitives.custom_vjp_call_p,
+             jcore.primitives.jit_p, derivative_kinds.marked_call_p)
+    found: set[jcore.Var] = set()
+
+    def collect(equation: jcore.JaxprEqn, operands: Sequence[jcore.Var | None]) -> None:
+        if equation.primitive is derivative_kinds.marked_call_p:
+            for place in equation.params.get("settled", ()):
+                if place < len(operands) and (var := operands[place]) is not None:
+                    found.add(var)
+        if equation.primitive not in ruled or (body := called(equation)) is None or body.constvars:
+            return
+        mapping = {id(var): atom for var, atom in zip(body.invars, operands, strict=True)
+                   if atom is not None}
+        if not mapping:
+            return
+        for inner in body.eqns:
+            mapped_ops = [None if isinstance(atom, jcore.Literal) else mapping.get(id(atom))
+                          for atom in inner.invars]
+            if any(op is not None for op in mapped_ops):
+                collect(inner, mapped_ops)
+
+    for equation in jaxpr.eqns:
+        collect(equation, [None if isinstance(atom, jcore.Literal) else atom for atom in equation.invars])
+    return frozenset(found)
+
+
+def settled_call(call: Callable, places: tuple[int, ...]) -> Callable:
+    """Wrap `call` so fresh tracers at `places` re-enter `bodies.settled` inside a nested replay trace."""
+    if not places:
+        return call
+    from dew.nn import derivatives
+
+    def wrapped(*args):
+        with derivatives.settled_again(args, places):
+            return call(*args)
+
+    return wrapped
+
+
 def mapped(shards: Shards | None, call: Callable) -> Callable:
     """`call`, a region's over its inputs as held (`called`), run as each device's own call over its rows
     (`sharding.manual_map`: each input placed as `shards.specs` states, each output split as the rows)
-    where `shards` maps it; `call` itself elsewhere."""
+    where `shards` maps it; `call` itself elsewhere. Preserves `bodies.settled` across the map for inputs
+    held whole (`PartitionSpec()`) on every device."""
     if shards is None:
         return call
+    from dew.nn import derivatives
     from dew.nn.sharding import manual_map
 
-    return manual_map(lambda *own: tuple(call(*own)), shards.specs, shards.spec)
+    whole = jax.sharding.PartitionSpec()
+
+    def mapped_call(*inputs):
+        places = tuple(index for index in derivatives.settled_places(inputs) if shards.specs[index] == whole)
+
+        def body(*own):
+            with derivatives.settled_again(own, places):
+                return tuple(call(*own))
+
+        return manual_map(body, shards.specs, shards.spec)(*inputs)
+
+    return mapped_call
 
 
 def plan_of(region: Region, shards: Shards | None) -> LaidRows | None:

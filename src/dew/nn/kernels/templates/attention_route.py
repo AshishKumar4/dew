@@ -684,6 +684,18 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     return found
 
 
+@overload
+def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate, rounded,
+              interpret, query_only, offset=None, query_rotary=None, key_rotary=None,
+              return_rotary: Literal[True]) -> tuple[Gradients | jax.Array, tuple[bool, bool]]: ...
+
+
+@overload
+def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate, rounded,
+              interpret, query_only, offset=None, query_rotary=None, key_rotary=None,
+              return_rotary: Literal[False] = False) -> Gradients | jax.Array: ...
+
+
 @tuning.one_call
 def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate, rounded,
               interpret, query_only, offset=None, query_rotary=None, key_rotary=None,
@@ -722,10 +734,10 @@ def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natura
 
     mainloop = _mainloop(mosaic, spans, hooks, lambda **check: triton()[0](**check), interpret=interpret)
     if mainloop == "mosaic":
-        from dew.nn.kernels.templates import attention_mosaic
+        from dew.nn.kernels.templates import attention_mosaic_scores
 
         op, ba, _ = admitted()
-        op, ba = attention_mosaic.with_rotary_pullback(
+        op, ba = attention_mosaic_scores.with_rotary_pullback(
             op, ba, query_rotary=query_rotary, key_rotary=None if query_only else key_rotary)
         out = op.run_bound(ba)
         absorbed = (op.query_rotary is not None, op.key_rotary is not None)

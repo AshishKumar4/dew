@@ -121,8 +121,6 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
     program = _Program(family, tiles if tiles.fused else tiles.dq, steps, min(tiles.stages, steps),
                        spec.keys, spec.form == "causal", spec.queries)
     hooks = Hooks(score=Hook(score_mod, tuple(map(Side, score_params, score_kinds))))
-    # The accurate form's exponentials exact: hardware `ex2.approx` flushes subnormal weights to zero,
-    # whose product with a large score cotangent the reference keeps.
     approx_math = not accurate and approximate(hooks, (tiles.block_q, tiles.block_k), value_width,
                                                differentiated=True)
     walk = _Backward(program, spec, accurate, tiles.consumers, interpret, tiles.fused, score_kinds,
@@ -133,25 +131,18 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
     spans = _spans_of(spec, padded, tiles.block_q, tiles.block_k, family, readers=not query_only,
                       pair=tiles.consumers * tiles.block_q)
     def key_gradient_walk():
-        # The full result alone reads the dK/dV program's backward spans and layout.
         dkv = tiles.dkv
         layout = backward_family(bundles.named(dkv.family, query.dtype, generation.gpu_target()), dkv)
         key_walk = dataclasses.replace(walk, program=dataclasses.replace(program, family=layout, tiles=dkv),
                                        consumers=dkv.consumers)
-        same = (dkv.block_q, dkv.block_k) == (tiles.block_q, tiles.block_k)
-        found = spans if same else _spans_of(spec, padded, dkv.block_q, dkv.block_k, layout, readers=True)
-        # Its programs walk their blocks' reading query tiles alone where the call is read by its bits
-        # (`indexed_readers`): a tile no query of which sees their keys none.
+        found = (spans if (dkv.block_q, dkv.block_k) == (tiles.block_q, tiles.block_k)
+                 else _spans_of(spec, padded, dkv.block_q, dkv.block_k, layout, readers=True))
         return indexed_readers(found, dkv.block_q, dkv.block_k, padded.key_rows,
                                holders(layout, dkv.consumers)), key_walk
     if walk.fused:
         if tiles.dkv_apart:
             dkv_spans, dkv_walk = key_gradient_walk()
             row_peak, inv_total, dkv_walk = _row_stats(dkv_walk, maximum, forward_total)
-            # The fused launch keys first on its own layout (`BackwardTiles.dkv`): its consumers' shares of a
-            # slot's queries each a warpgroup MMA's rows, dQ added a tile at a time; in the folded fast form
-            # where its walk takes it (`_fused_launch`'s), its logits its queries as the call took them, the
-            # power in each score's multiplier (`unscaled_logits`), no stream of them by the power beside.
             folded = _folded_rows(dkv_walk, query.dtype, maximum, forward_total, anchor, delta)
             if folded is None:
                 rows, logits = (row_peak, inv_total, anchor, delta), by_power(query, prescale)
@@ -162,8 +153,6 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                                      logits, walk=dkv_walk, key_rotary=key_angles)
         else:
             row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
-            # The folded fast form where its walk takes it, on the queries as the call took them, the power in
-            # each score's scaling.
             folded = (None if tiles.shared_keys
                       else _folded_rows(fused_walk, query.dtype, maximum, forward_total, anchor, delta))
             prescaled_q = folded is None and not accurate and MIN_FUSED_PRESCALE <= prescale < 1.0
@@ -179,7 +168,6 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                                            key_rotary=key_angles)
         mass = (jnp.ones_like(delta) if anchor_value is None
                 else gradient.split_mass(own, others_total, forward_total, shift))
-        # The forward's D, no refinement of it, so nothing a rounding lost (`gradient.dq_finish`).
         return (dq[..., :width], delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen,
                 dk[..., :width], dv[..., :value_width], *((delta,) if certify else ()))
     # The queries taken by the call's power: the logits' operand of the two launches (`_dkv_step`); the dQ

@@ -1423,6 +1423,41 @@ def _heads_walked(walk: _Backward, streams, views: tuple, step_of: Callable, hea
     return key_sums, outputs(sums)
 
 
+def _dk_rotary_transform(
+    family: mosaic.Family, walk: _Backward, k_rotary_refs: tuple | None, *,
+    heads: int, grid: tuple[int, ...], grid_names: tuple[str, ...], block_k: int, share_first: int,
+) -> Callable[[jax.Array], jax.Array] | None:
+    if walk.key_rotary is None or k_rotary_refs is None:
+        return None
+    row, _ = batch_head(family, heads, grid, grid_names)
+    k_first = family.program_index("k_tiles") * block_k
+
+    def rotate_dk(tile: jax.Array) -> jax.Array:
+        return rotary_stored(family, tile, walk.key_rotary, k_rotary_refs, row, k_first,
+                             share_first=share_first)
+
+    return rotate_dk
+
+
+def _dkv_entry(family: mosaic.Family, walk: _Backward, body: Callable, scoped, allocated, after, products, *,
+               stats: _StatisticsLayout, leaves_n: int, treedef, groups: tuple, graded: list[Kind],
+               dkv_heads: int, grid: tuple[int, ...], grid_names: tuple[str, ...], block_k: int,
+               consumers: int, share_first: int):
+    def entry(*refs):
+        summed = family.scoped(functools.partial(body, *refs), *scoped, streams=allocated,
+                               after_walks=tuple(after), **products)
+        if summed is not None:
+            _, leaf_refs, _, grads, outputs, _ = _dkv_ref_boundary(
+                refs, stats=stats, leaves=leaves_n, fused=walk.fused, groups=groups)
+            dk_transform = _dk_rotary_transform(
+                family, walk, treedef.unflatten(leaf_refs)[-1], heads=dkv_heads, grid=grid,
+                grid_names=grid_names, block_k=block_k, share_first=share_first)
+            _summed_stored(family, summed, _shared_views(
+                family, outputs, grads, graded, block_k, heads=dkv_heads, grid=grid,
+                grid_names=grid_names), consumers, dk_transform=dk_transform)
+    return entry
+
+
 @tuning.lowered_once(("walk", "shares", "name", "stats"))
 def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | None, score_params: tuple,
                  drop: Dropout | None, scaled: jax.Array | None, key_rotary: tuple | None, *, walk: _Backward,
@@ -1439,24 +1474,24 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
     query_first, group = _query_first_grad(family, kinds), heads // kv_heads
     graded, buffers, groups = _graded(kinds, shares, query.shape, key.shape[1], score_params,
                                       query_first=query_first, copies=key_copies(family, walk.consumers))
-    # Call-wide `kinds` (not share-local `graded`) so multi-column shares agree on output head rank.
     grid_shape = query.shape[0], key.shape[1] // pair
     group_dkv, walked, by_key = key_head_walks(family, kinds, group, grid_shape[0] * kv_heads * grid_shape[1],
                                                fused=walk.fused)
+    dkv_heads = kv_heads if by_key else heads
     out_dtypes = dkv_output_dtype(family, key.dtype, value.dtype, sole_writer=by_key or heads == kv_heads,
                                   rounded=walk.rounded, accurate=walk.accurate)
+    same_out = value_width == width and out_dtypes[0] == out_dtypes[1]
     scaled_in = None if program.tiles.staged_logits or scaled is None else head_layout(family, scaled)
     stored = _keys_last(score_params, kinds, transpose_kinds=keys_first_sides(family))
     leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in, key_rotary))
     tiled = any(kind in TILED for kind in graded)
     working = k_working_bytes(queries, width, value_width, query.dtype, dout.dtype, fused=walk.fused)
-    grid, grid_names = launch_grid(family, kv_heads if by_key else heads, *grid_shape,
+    grid, grid_names = launch_grid(family, dkv_heads, *grid_shape,
                                    "k_tiles", causal=walk.spec.form == "causal", working_bytes=working)
     def body(*refs, streams, after=None):
         inputs, unflattened, outputs, held, (key_refs, tile_refs, band_refs) = _dkv_refs(
-            refs, treedef, len(leaves), graded, groups, stats=stats, split=split,
-            widths=value_width == width and out_dtypes[0] == out_dtypes[1], fused=walk.fused,
-            after=after is not None, vectors=family.stages_vectors,
+            refs, treedef, len(leaves), graded, groups, stats=stats, split=split, widths=same_out,
+            fused=walk.fused, after=after is not None, vectors=family.stages_vectors,
             unioned=_stores_whole(family) and not split and after is None)
         spans_of, score_refs, drop_of, l_ref, k_rotary_refs = unflattened
         banded = tuple(zip(band_refs, [origins for origins, kind in zip(band_paired(score_refs, kinds), kinds,
@@ -1469,7 +1504,7 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
         tile_stage, rest = (rest[-1], rest[:-1]) if tiled else (None, rest)
         fused_n = ((6 if family.pairs_product else 4) if placing else 2) if walk.fused else 0
         fused_stages, logits_stages = rest[:fused_n], rest[fused_n:]
-        row, head = batch_head(family, kv_heads if by_key else heads, grid, grid_names)
+        row, head = batch_head(family, dkv_heads, grid, grid_names)
         pair_first = family.program_index("k_tiles") * pair
         streamed, tile = _program_walk(walk, spans_of, row, pair_first, q_steps)
         named = {"queries": q_ref, "douts": do_ref, **_logits_named(family, q_ref, l_ref)}
@@ -1482,7 +1517,6 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
                 if placing and walk.fused else None)
         def consumer(index):
             holder, kv_head = 0 if split or placing else index, head if by_key else lax.div(head, group)
-            # Its keys: a pair's CTA's own block of the pair's, the slot of `holder` (`_query_tile_loaded`).
             own = mosaic.cluster_index(family.cluster) if family.pairs_product else holder
             k_first, loads = pair_first + own * block_k, index == 0 if split or placing else True
             _resident_loaded(walk, (k_ref, v_ref), (k_smem, v_smem, k_loaded, v_loaded), (row, kv_head),
@@ -1522,8 +1556,7 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
                                    share_first=shares[0][0])
             _consumer_stored(family, (dk, dv, *key_sums), (dk_ref, dv_ref, key_refs), (row, head, k_first),
                              (out_smem, dv_smem, rows_smem), after, index=index, shares=shares,
-                             widths=value_width == width and out_dtypes[0] == out_dtypes[1],
-                             keys=key.shape[1], block_k=block_k)
+                             widths=same_out, keys=key.shape[1], block_k=block_k)
             return None
         return _keys_first_roles(walk, consumer, streams_opened, (views, viewed), (head * walked, passes),
                                  streamed, ring, resident=(k_smem, v_smem, k_loaded, v_loaded),
@@ -1535,29 +1568,15 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
         stats=stats, reduces=walk.reduces, out_dtypes=out_dtypes, key_rotary=walk.key_rotary)
     products = placed_scratch(family, block_q, query.dtype, dq_widths(family, width, block_q) if walk.fused
                               else (), tuple(share for _, share in shares))
-    def entry(*refs):
-        summed = family.scoped(functools.partial(body, *refs), *scoped, streams=allocated,
-                               after_walks=tuple(after), **products)
-        if summed is not None:
-            _, leaf_refs, _, grads, outputs, _ = _dkv_ref_boundary(
-                refs, stats=stats, leaves=len(leaves), fused=walk.fused, groups=groups)
-            k_rotary_refs = treedef.unflatten(leaf_refs)[-1]
-            dk_transform = None
-            if walk.key_rotary is not None and k_rotary_refs is not None:
-                row, _ = batch_head(family, kv_heads if by_key else heads, grid, grid_names)
-                k_first = family.program_index("k_tiles") * block_k
-
-                def dk_transform(val, r=row, k0=k_first, kr=k_rotary_refs):
-                    return rotary_stored(family, val, walk.key_rotary, kr, r, k0, share_first=shares[0][0])
-            _summed_stored(family, summed, _shared_views(
-                family, outputs, grads, graded, block_k, heads=kv_heads if by_key else heads, grid=grid,
-                grid_names=grid_names), consumers, dk_transform=dk_transform)
+    entry = _dkv_entry(
+        family, walk, body, scoped, allocated, after, products, stats=stats, leaves_n=len(leaves),
+        treedef=treedef, groups=groups, graded=graded, dkv_heads=dkv_heads, grid=grid,
+        grid_names=grid_names, block_k=block_k, consumers=consumers, share_first=shares[0][0])
     launch = _dkv_kernel(walk, entry, query, key, value, dout, shares, name, grid=grid, grid_names=grid_names,
                          by_key=by_key, asymmetric=group_dkv,
                          tmem=family.product_columns(products.get("products")), out_dtypes=out_dtypes)
     return _dkv_launched(walk, launch, (query, key, value, dout, *statistics, *leaves), graded, buffers,
-                         groups, query_first=query_first, dq_shape=query.shape,
-                         dkv_heads=kv_heads if by_key else heads)
+                         groups, query_first=query_first, dq_shape=query.shape, dkv_heads=dkv_heads)
 
 
 def _program_walk(walk: _Backward, spans_of: _Spans | None, row, pair_first, q_steps: int

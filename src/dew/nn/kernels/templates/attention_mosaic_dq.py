@@ -17,7 +17,6 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
-    stores,
     swizzling,
 )
 from dew.nn.kernels.templates.attention import Dropout

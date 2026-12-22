@@ -18,7 +18,7 @@ transformers' float32 `pow`.
 import dataclasses
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal
 
 import jax
 import jax.numpy as jnp
@@ -480,11 +480,12 @@ class _RotatedRows:
         return turned if self.after is None else turned * self.after
 
 
-class RotaryPullback(NamedTuple):
+@dataclasses.dataclass(frozen=True)
+class RotaryPullback:
     """Linear inverse-rotary and scale pullback extracted from a `_RotatedRows` prologue hook
     (`rotary_pullback`) for fusion into an attention backward store."""
 
-    count: int
+    pairs: int
     span: Literal['leading', 'trailing']
     scale: float
     cos: jax.Array

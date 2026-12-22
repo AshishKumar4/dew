@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from contract_support import BOUND_ORDERS, ORDER_SETS, SCALES, assert_contract, bound_launch, normal_draw
+from generation_support import COMPILES_ON_CPU
 from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import _generated, format_cases, means, scan, windows
@@ -397,6 +398,48 @@ def test_a_declared_tangents_statics_named_out_of_order_read_their_own_settled_p
 
     jax.jit(step).lower(w, x)
     assert seen and set(seen) == {(True, None)}, seen
+
+
+@COMPILES_ON_CPU
+def test_a_rewritten_product_region_keeps_its_settled_weights():
+    """Row 17550: when `algebra.rewritten_program` opens a bound projection launch and replays its fused
+    product + epilogue region (`fusion._held_trace` / `shards.called`), settled weights (`bodies.settled`)
+    stay marked settled (`compiling.SETTLED`) on the replayed `mosaic_gpu` launch and pass
+    `compiling.settled_reads`, while an unsettled compile keeps zero settled launches."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.nn.kernels import gemm, generation, options
+    from dew.nn.kernels.templates import bodies, compiling
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+
+    def projected(x, w, residual, *, is_settled: bool):
+        with bodies.settled(*((w,) if is_settled else ())):
+            y = gemm.gemm(x.reshape(-1, x.shape[-1]), w, None, out_dtype=jnp.bfloat16)
+            return y.reshape(x.shape) + residual
+
+    program = options.program(projected, static_argnames=("is_settled",))
+    x = jax.ShapeDtypeStruct((1, 128, 2048), jnp.bfloat16, sharding=on_gpu)
+    w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16, sharding=on_gpu)
+    res = jax.ShapeDtypeStruct((1, 128, 2048), jnp.bfloat16, sharding=on_gpu)
+
+    def settled_count(is_settled: bool) -> int:
+        with (compiling_for("sm90", mesh), generation.chosen(grouped_matmul="mosaic"),
+              generation.routes() as routes):
+            compiled = program.executable(x, w, res, is_settled=is_settled)
+        assert any(r.choice == generation.Choice.GEMM_EPILOGUE and r.kernel == "fused" for r in routes), (
+            routes)
+        compiling.settled_reads(compiled)
+        (module,) = hlo.compiled_modules(compiled)
+        return sum(bool(dict(each.frontend_attributes.map).get(compiling.SETTLED))
+                   for comp in hlo.walk(module).computations for each in comp.instructions
+                   if each.opcode == "custom-call")
+
+    assert settled_count(True) > 0
+    assert settled_count(False) == 0
 
 
 PLACED = ("called in a block", "in none", "pulled back in a block",
