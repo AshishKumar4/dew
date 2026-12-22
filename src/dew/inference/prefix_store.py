@@ -32,19 +32,21 @@ import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 from weakref import WeakValueDictionary
 
 import jax
 import numpy as np
 from filelock import FileLock
 from flax import linen as nn
-from jaxlib._jax import Device
 
 from dew._files import Unlocking, locked, replacing, reserved, write_atomically
 from dew.batch import Variables
 from dew.nn.progress import Progress
 from dew.nn.protocols import Layered
+
+if TYPE_CHECKING:
+    from jaxlib._jax import Device
 
 _log = logging.getLogger(__name__)
 
