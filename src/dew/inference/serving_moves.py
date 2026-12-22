@@ -10,7 +10,6 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.experimental import multihost_utils
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 
 from dew.batch import Variables
@@ -196,14 +195,6 @@ class Places:
                             row[self.local.index(group), index] = leaf
             write(indices, jax.tree.unflatten(jax.tree.structure(shapes), placed(rows)))
         self._owed = {}
-
-
-def spread(rows: jax.Array, placed: NamedSharding) -> jax.Array:
-    """This process's `rows`, which lie on one of its devices, as its part of an array over every process of
-    `placed`'s mesh: split over its own devices, each one's part that array's shard there, so the host waits
-    for none of them to be computed."""
-    split = jax.device_put(rows, NamedSharding(placed.mesh.local_mesh, placed.spec))
-    return multihost_utils.host_local_array_to_global_array(split, placed.mesh, placed.spec)
 
 
 def abstract(tree):

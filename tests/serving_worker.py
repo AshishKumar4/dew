@@ -38,9 +38,13 @@ def mode_pooled_server(args) -> dict:
     else:
         bound = serving_task()
         bound = bound.bind(initialized(bound.model, key=3))
+    # Each process's devices together in the mesh, or in turn with the others'.
+    devices = sorted(jax.devices(), key=lambda device: (
+        (device.id % jax.local_device_count(), device.process_index) if args.interleaved
+        else (device.process_index, device.id)))
     if args.fsdp_size > 1:
         with boxed(decoder_axes(bound.model)):
-            bound = bound.bind(place(bound.variables, MeshSpec(fsdp=args.fsdp_size),
+            bound = bound.bind(place(bound.variables, MeshSpec(fsdp=args.fsdp_size).build(devices),
                                      Layout(min_shard=1, tolerance=1.0)))
     paged = {"cache": PagedKV(page_size=4, pages=128, prefix_cache=True)} if args.paged else {}
     server = Server.from_task(bound, slots=4 * args.fsdp_size, capacity=128, admission=2 * args.fsdp_size,
@@ -109,4 +113,5 @@ MODES = {"pooled_server": mode_pooled_server, "lone_store": mode_lone_store}
 if __name__ == "__main__":
     parser = worker_parser(MODES, __doc__)
     parser.add_argument("--paged", action="store_true")
+    parser.add_argument("--interleaved", action="store_true")
     serve_mode(MODES, parser.parse_args())
