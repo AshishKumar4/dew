@@ -446,9 +446,9 @@ def test_a_red_whose_inputs_are_not_kept_still_asks_for_its_epoch_and_revokes(
                       here + "BROKEN = 1\n")
 
     def unreadable(*args) -> None:
-        raise OSError("an input is gone")
+        raise FileNotFoundError(module)
 
-    fails = pytest.raises(OSError, match="gone") if kept == "unreadable" else contextlib.nullcontext()
+    fails = pytest.raises(FileNotFoundError) if kept == "unreadable" else contextlib.nullcontext()
     with monkeypatch.context() as red, fails:
         red.setenv("FAIL", "1")
         red.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
