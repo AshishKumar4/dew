@@ -206,20 +206,23 @@ PLACEMENTS = {"split": "a two-device explicit mesh, the bank split by its width"
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("compute", [None, jnp.bfloat16], ids=["as given", "compute-typed"])
-def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_lies(compute):
+def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_lies():
     """A grouped GEMM over a `[groups, width, depth]` stack an Explicit axis splits along its width, its
     reference route's reverse derivative of its forward one (`xla_products.xla_ragged_dot`'s transposed read,
     alone or in its protected projection, `portable_projection`): the stack's gradient, which its transpose
     forms in the stack's own order (row 19496), placed as the stack is, a depth of 3 its axis does not divide,
-    each bit the swapped stack's read gives."""
+    each bit the whole stack's read gives (each device's width its own sum over the rows); the read alone's,
+    each bit of both gradients the swapped stack's read gives. The protected projection's rounds apart from
+    the swapped read's on a CPU summing wide: the swapped read's forward derivative is one float64 sum of both
+    directions' products (`precision.accumulated`), the transposed read's two, each its bilinear map's
+    (`generation.bilinear_map`)."""
     mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
     sizes = jnp.asarray([5, 0, 7], jnp.int32)
     rng = np.random.default_rng(19496)
     rows, stack = (jnp.asarray(rng.normal(size=shape), jnp.float32) for shape in ((12, 3), (3, 6, 3)))
     by_width = PartitionSpec(None, "tensor", None)
 
-    def second(x, matrix, *, transposed: bool):
+    def second(x, matrix, compute, *, transposed: bool = True):
         def product(x, matrix):
             with generation.chosen(grouped_matmul="xla"):
                 return gemm.gemm(x, matrix, sizes, transpose_rhs=transposed, out_dtype=jnp.float32,
@@ -228,12 +231,16 @@ def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_l
         return jax.jit(jax.grad(lambda x, matrix: jnp.sum(jax.jvp(product, (x, matrix), (x, matrix))[1] ** 2),
                                 argnums=(0, 1)))(x, matrix)
 
-    with jax.set_mesh(mesh):
-        d_rows, d_stack = second(rows, jax.device_put(stack, NamedSharding(mesh, by_width)), transposed=True)
-        assert jax.typeof(d_stack).sharding.spec == by_width, jax.typeof(d_stack)
-    d_swapped_rows, d_swapped = second(rows, jnp.swapaxes(stack, 1, 2), transposed=False)
+    for compute in (None, jnp.bfloat16):
+        with jax.set_mesh(mesh):
+            split = second(rows, jax.device_put(stack, NamedSharding(mesh, by_width)), compute)
+            assert jax.typeof(split[1]).sharding.spec == by_width, (compute, jax.typeof(split[1]))
+        np.testing.assert_array_equal(split[1], second(rows, stack, compute)[1])
+    d_rows, d_stack = second(rows, stack, None)
+    d_swapped_rows, d_swapped = second(rows, jnp.swapaxes(stack, 1, 2), None, transposed=False)
     np.testing.assert_array_equal(d_rows, d_swapped_rows)
     np.testing.assert_array_equal(d_stack, jnp.swapaxes(d_swapped, 1, 2))
+
 
 def _placed(placement: str, operands: tuple) -> tuple[tuple, object, set]:
     """`operands` put as `placement` (`PLACEMENTS`) puts them, the mesh a program of them runs within (None:
