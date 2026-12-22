@@ -456,6 +456,56 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
 
 
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class _Counted:
+    """Kept steps (`staged_steps.FoldsSteps`) whose fold adds ten a kept token to the state it starts from,
+    recording each run of it, and whose rows fed their `valid` tokens."""
+
+    valid: jax.Array
+
+    @property
+    def fed(self) -> jax.Array:
+        return jnp.sum(self.valid, axis=-1)
+
+    def folded(self, leaves, kept):
+        jax.debug.callback(lambda kept: _FOLDS.append(np.asarray(kept)), kept)
+        (state,) = leaves
+        return (state + 10.0 * kept[:, None],)
+
+
+_FOLDS: list = []
+
+
+def test_a_commit_folds_the_rows_that_keep_a_part_of_what_they_fed():
+    """A commit of a staged call's kept steps (`kv_cache.committed`, `staged_steps.folded_leaves`): a row
+    keeping none of its tokens holds what it held, one keeping every token it fed (a budget-limited row's
+    two of a three-wide block among them) or rebuilt (`whole`) what the call left, and the rest their fold,
+    which runs over theirs alone (every other row's count none) and not at all where no row keeps a part
+    (row 19341's review: a row's extent was read off the block's width, the fold handed every row's count
+    and run for every block)."""
+    from dew.nn.kv_cache import STEPS, committed
+    from dew.nn.staged_steps import Folding
+
+    valid = jnp.asarray([[1, 1, 1], [1, 1, 0], [1, 1, 1], [1, 1, 1], [1, 1, 1]], bool)
+    before, after = ({"layer": {"state": jnp.full((5, 2), value)}} for value in (0.0, 99.0))
+    steps = {"layer": {STEPS: Folding(_Counted(valid), ("state",))}}
+    whole = jnp.asarray([False, False, False, False, True])
+
+    def kept(*counts):
+        _FOLDS.clear()
+        state = committed(before, after, steps, jnp.asarray(counts), whole)["layer"]["state"]
+        jax.effects_barrier()
+        return np.asarray(state[:, 0]), [list(each) for each in _FOLDS]
+
+    state, folds = kept(0, 2, 1, 3, 1)
+    np.testing.assert_array_equal(state, [0.0, 99.0, 10.0, 99.0, 99.0])
+    assert folds == [[0, 0, 1, 0, 0]], folds
+    state, folds = kept(0, 2, 3, 3, 1)
+    np.testing.assert_array_equal(state, [0.0, 99.0, 99.0, 99.0, 99.0])
+    assert folds == [], folds
+
 def test_a_staged_verify_takes_the_fused_token_where_a_lone_tokens_wave_would_not():
     """On a B300 (148 SMs), a gated delta net's state of 8 rows by 32 value heads 128 wide fills more than
     a wave: a decode call's one token runs the step alone, and a staged call's tokens (a verify's) the fused

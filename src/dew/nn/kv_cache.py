@@ -380,7 +380,11 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
         if leaf_name(path) in ROW_CURSORS:
             left = held + jnp.minimum(kept_tokens.reshape(rows).astype(held.dtype), wrote - held)
         elif path in folded:
-            left = folded[path].astype(held.dtype)
+            # A row keeping none of its tokens holds what it held, one keeping all it fed what the call
+            # left, the rest their fold (`folded_leaves`).
+            part, full = folded[path]
+            left = jnp.where((kept_tokens == 0).reshape(rows), held,
+                             jnp.where(full.reshape(rows), wrote, part.astype(held.dtype)))
         elif each is not None:
             index = jnp.clip(kept_tokens - 1, 0, each.shape[axis] - 1)
             index = index.reshape((1,) * (axis + 1) + rows[axis:])

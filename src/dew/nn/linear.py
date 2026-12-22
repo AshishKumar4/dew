@@ -1264,9 +1264,11 @@ class FusedSteps:
     mixed: jax.Array
 
     @property
-    def tokens(self) -> int:
-        """The call's tokens, `mixed`'s `[..., B, S, C]`."""
-        return self.mixed.shape[-2]
+    def fed(self) -> jax.Array:
+        """Each row's count of the tokens it fed the call (`[..., B]`), its valid ones."""
+        if self.token.valid is None:
+            return jnp.asarray(self.mixed.shape[-2])
+        return jnp.sum(self.token.valid, axis=-1)
 
     def folded(self, leaves: tuple[jax.Array, ...], kept: jax.Array) -> tuple[jax.Array, ...]:
         """The history and the state (`leaves`, in that order) each row holds after its first `kept` `[rows]`

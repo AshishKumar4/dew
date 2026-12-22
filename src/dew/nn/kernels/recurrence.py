@@ -884,7 +884,8 @@ def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outpu
             return portable(rows, parameters)
         if _held_whole(hooks, given):
             return _launched(hooks, given, dtype=dtype, tokens=True, last=last, outputs=outputs)
-        return _in_turn(functools.partial(_launched, hooks, dtype=dtype), given, last=last, outputs=outputs)
+        return _in_turn(functools.partial(_launched, hooks, dtype=dtype, outputs=outputs), given, last=last,
+                        outputs=outputs)
 
     stepped = bind(Statement("test_the_decode_step_holds_every_order", meaning=portable),
                    Realization(launched, launch=True))
@@ -957,8 +958,8 @@ def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last
     if hooks.conv is not None and given['held'].shape[1] == 0:
         return _one_tap(hooks, hooks.conv, operands, given, dtype)
     family, interpret = mainloop.issued(jnp.float32)
-    launch = functools.partial(functools.partial(template.steps, last=last, outputs=outputs) if tokens
-                               else template.step, hooks, dtype=dtype, family=family, interpret=interpret)
+    launch = functools.partial(functools.partial(template.steps, last=last) if tokens else template.step,
+                               hooks, dtype=dtype, family=family, interpret=interpret, outputs=outputs)
     batch, heads, _, width = operands.state.shape
     rows, _ = grouped_heads((batch, 1, heads, width), 1)
     names = [field.name for field in dataclasses.fields(Step) if getattr(operands, field.name) is not None]

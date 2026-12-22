@@ -14,13 +14,13 @@ import jax.numpy as jnp
 
 
 class FoldsSteps(Protocol):
-    """A staged call's record of what each of its `tokens` steps, in place of some leaves after each token:
-    those a row keeps after its first accepted tokens are folded from the leaves before the call, in the
-    order the call wrote them (`kv_cache.kept_steps`; `dew.nn.linear.FusedSteps`: one launch, its state
-    written once and no output)."""
+    """A staged call's record of what each token it fed steps (`fed`, each row's count of them), in place of
+    some leaves after each token: those a row keeps after its first accepted tokens are folded from the
+    leaves before the call, in the order the call wrote them (`kv_cache.kept_steps`;
+    `dew.nn.linear.FusedSteps`: one launch, its state written once and no output)."""
 
     @property
-    def tokens(self) -> int: ...
+    def fed(self) -> jax.Array: ...
 
     def folded(self, leaves: tuple[jax.Array, ...], kept: jax.Array) -> tuple[jax.Array, ...]: ...
 
@@ -36,12 +36,14 @@ class Folding:
 
 
 def folded_leaves(before: Mapping[str, object], after: Mapping[str, object], steps: Mapping[str, object],
-                  kept_tokens: jax.Array, whole: jax.Array | None) -> dict[tuple, jax.Array]:
-    """Each leaf a module's kept steps (`kv_cache.STEPS`, `Folding`) fold, by its path in `before`: a row's
-    `before`'s where it keeps none of the call's tokens, `after`'s where it keeps them all or `whole` names
-    it, and otherwise folded from `before`'s over its `kept_tokens`, a launch run only where some row keeps
-    a part (a block whose rows accept all their tokens or none runs none), a scanned run's a layer at a
-    time."""
+                  kept_tokens: jax.Array, whole: jax.Array | None
+                  ) -> dict[tuple, tuple[jax.Array, jax.Array]]:
+    """Each leaf a module's kept steps (`kv_cache.STEPS`, `Folding`) fold, by its path in `before`: its value
+    after each row's first `kept_tokens` `[rows]`, folded from `before`'s for the rows that keep a part of
+    the tokens they fed (none of them, or all, or a row `whole` names, idle in it), beside whether each row
+    kept all it fed (`FoldsSteps.fed`), whose value is `after`'s, which `kv_cache.committed` selects. The
+    fold launches only where some row keeps a part (a block whose rows accept all their tokens or none runs
+    none), a scanned run's a layer at a time."""
     from dew.nn.kv_cache import row_axis
 
     befores, afters = (dict(jax.tree_util.tree_flatten_with_path(tree)[0]) for tree in (before, after))
@@ -53,17 +55,17 @@ def folded_leaves(before: Mapping[str, object], after: Mapping[str, object], ste
         paths = [(*path[:-1], jax.tree_util.DictKey(name)) for name in record.names]
         held, left = (tuple(leaves[place] for place in paths) for leaves in (befores, afters))
         axis = row_axis(paths[-1])
-        full = kept_tokens >= record.steps.tokens
-        full = full if whole is None else full | whole
+        # Every layer of a scanned run fed its rows alike.
+        fed = record.steps.fed
+        full = kept_tokens >= (fed if jnp.ndim(fed) < 2 else fed.reshape(-1, fed.shape[-1])[0])
+        partial = (kept_tokens > 0) & ~full & (True if whole is None else ~whole)
+        kept = jnp.where(partial, kept_tokens, 0)
 
-        def fold(record=record, held=held, axis=axis):
+        def fold(record=record, held=held, axis=axis, kept=kept):
             if axis:
-                return jax.lax.map(lambda layer: layer[0].folded(layer[1], kept_tokens), (record.steps, held))
-            return record.steps.folded(held, kept_tokens)
+                return jax.lax.map(lambda layer: layer[0].folded(layer[1], kept), (record.steps, held))
+            return record.steps.folded(held, kept)
 
-        partial = jax.lax.cond(jnp.any((kept_tokens > 0) & ~full), fold, lambda left=left: left)
-        for place, was, wrote, part in zip(paths, held, left, partial, strict=True):
-            rows = (1,) * axis + (-1,) + (1,) * (jnp.ndim(was) - axis - 1)
-            folded[place] = jnp.where((kept_tokens == 0).reshape(rows), was,
-                                      jnp.where(full.reshape(rows), wrote, part.astype(was.dtype)))
+        parts = jax.lax.cond(jnp.any(partial), fold, lambda left=left: left)
+        folded.update({place: (part, full) for place, part in zip(paths, parts, strict=True)})
     return folded

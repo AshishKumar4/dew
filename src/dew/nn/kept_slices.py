@@ -24,7 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew import _cache
-from dew.mesh import LogicalAxes
+from dew.mesh import EXPERT_AXIS, LogicalAxes
 
 from .expert_low_rank import LowRank, LowRankSite
 from .expert_parameters import Layered, recipe_takes_experts
@@ -246,10 +246,13 @@ def beside_kept(project: KeepsExperts, kept: KeptSite, tokens: jax.Array | Gathe
             return held[0] + out, tuple(map(jnp.maximum, held[1], observed))
 
         # Only a variant some row routes to runs (a request's adapter alone, not every adapter the set
-        # loads), every device of the map taking the same branch, its collectives among them.
-        manual = tuple(jax.sharding.get_abstract_mesh().manual_axes)
+        # loads), every device that reaches the call with this one taking the same branch: an exchange's
+        # group (`EXPERT_AXIS`), whose rounds it agrees on alone, each group running its own count of them
+        # (`expert_exchange`); else every device of the map.
+        manual = jax.sharding.get_abstract_mesh().manual_axes
+        voters = (EXPERT_AXIS,) if EXPERT_AXIS in manual else tuple(manual)
         routed = (sizes.reshape(-1, kept.variants) > 0).any(0).astype(jnp.int32)
-        routed = jax.lax.pmax(routed, manual) if manual else routed
+        routed = jax.lax.pmax(routed, voters) if voters else routed
         held = jax.tree.map(lambda shape: jnp.zeros(shape.shape, shape.dtype), jax.eval_shape(lambda: run(0)))
         for variant in range(kept.variants):
             held = jax.lax.cond(routed[variant] > 0, functools.partial(added, variant), lambda held: held,
