@@ -114,7 +114,7 @@ from dew.inference.engine import (
     settled,
 )
 from dew.inference.pages import laid
-from dew.inference.prefix_store import Kind, Opening, Settings, next_read, store_identity
+from dew.inference.prefix_store import Kind, Opening, next_read, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
     SHARED_PAGES_FROM,
@@ -501,9 +501,8 @@ class Server:
         shapes: dict[Kind, Variables] = {"page": page_shapes(self._resident, self._carried, 1)}
         if self._state_shapes is not None:
             shapes["state"] = entry_shapes(self._state_shapes, 1)
-        identity = store_identity(Settings(
-            self.model, self.precision, collective_host(progress, phase="the served progress"),
-            self.prng if self.keyed else None, rows.pages[0].lookahead), variables, shapes)
+        identity = store_identity(self.model, variables, shapes, progress=progress, alone=not self.pooled,
+                                  prng=self.prng if self.keyed else None, lookahead=rows.pages[0].lookahead)
         return self._agreed("the prefix store", lambda: store.opening(identity, shapes), lambda _: None)[0]
 
     def _use_store(self, opening: Opening | None) -> None:

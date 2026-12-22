@@ -7,6 +7,7 @@ import functools
 import os
 import shutil
 from collections.abc import Callable
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -17,8 +18,9 @@ from serving_support import assert_same_draws, assert_same_generation
 from test_serving import paged_rows
 
 from dew.inference import PagedKV, Server, TextGeneration
-from dew.inference.prefix_store import PrefixStore, Settings, store_identity
+from dew.inference.prefix_store import PrefixStore, store_identity
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.kernels.generation import run_precision
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.sampling import Sampling, Speculative
@@ -235,22 +237,64 @@ def test_a_stores_directory_is_named_by_all_that_its_keys_depend_on():
     task = served("attention")
     shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.float32)}}
     wider = {"page": {"key": jax.ShapeDtypeStruct((1, 8, 4), np.float32)}}
-    settings = Settings(task.model, None, END, None, 0)
-    named = functools.partial(store_identity, variables=task.variables, shapes=shapes)
+    named = functools.partial(store_identity, task.model, task.variables, shapes, progress=END, prng=None,
+                              lookahead=0, alone=True)
+    of = functools.partial(store_identity, shapes=shapes, progress=END, prng=None, lookahead=0, alone=True)
     nudged = jax.tree.map(lambda leaf: leaf.at[(0,) * leaf.ndim].add(1e-3), task.variables)
     pooled = served("attention").model
     pooled = pooled.with_kv_cache(dataclasses.replace(pooled.kv_cache, page_size=4, pages=80, groups=2))
     paged = task.model.with_kv_cache(dataclasses.replace(task.model.kv_cache, page_size=4, pages=40))
-    assert named(settings._replace(model=paged)) == store_identity(
-        settings._replace(model=pooled), jax.tree.map(jnp.copy, task.variables), shapes)
-    names = [named(settings), *(named(settings._replace(**changed)) for changed in (
-        {"model": task.model.clone(rope_theta=5000.0)}, {"model": task.model.clone(dtype=jnp.bfloat16)},
-        *({"model": Scaled(vocab_size=16, scale=scale)} for scale in (
-            jnp.negative, scaled(2.0), scaled(3.0))),
-        {"precision": Numerics()}, {"progress": Progress(np.int32(1))}, {"progress": Progress(np.int32(2))},
-        {"prng": "threefry2x32"}, {"lookahead": 2})),
-        named(settings, variables=nudged), named(settings, shapes=wider)]
+    assert of(paged, task.variables) == of(pooled, jax.tree.map(jnp.copy, task.variables))
+    names = [named(), *(of(model, task.variables) for model in (
+        task.model.clone(rope_theta=5000.0), task.model.clone(dtype=jnp.bfloat16),
+        *(Scaled(vocab_size=16, scale=scale) for scale in (jnp.negative, scaled(2.0), scaled(3.0))))),
+        named(progress=Progress(jnp.int32(1))), named(progress=Progress(jnp.int32(2))),
+        named(prng="threefry2x32"), named(lookahead=2), of(
+            task.model, task.variables, shapes=wider), of(task.model, nudged)]
+    with run_precision(Numerics(forms="accurate")):
+        names.append(named())
+    with jax.default_matmul_precision("highest"):
+        names.append(named())
     assert len(set(names)) == len(names), names
+
+
+def test_a_quantized_models_directory_is_its_recipes():
+    """A model whose weights alone Qwix quantizes, and one whose activations it quantizes too, over the same
+    weights: each names a directory of its own, and neither the plain model's."""
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    task = served("attention")
+    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.float32)}}
+    models = [task.model, *(Quantization(weight_only=only).apply(task.model) for only in (True, False))]
+    names = {store_identity(model, task.variables, shapes, progress=END, prng=None, lookahead=0, alone=True)
+             for model in models}
+    assert len(names) == 3
+
+
+@attending("reference")
+def test_servers_built_under_other_numerics_share_no_directory(tmp_path):
+    """Two servers of one task, which states no precision, over one store, the second built inside a run's
+    accurate forms: each keeps a directory of its own, since its steps trace under what was in effect as it
+    was built."""
+    task = served("attention")
+    opened(task, tmp_path)
+    with run_precision(Numerics(forms="accurate")):
+        opened(task, tmp_path)
+    assert len([path for path in tmp_path.iterdir() if path.is_dir()]) == 2
+
+
+@pytest.mark.distributed
+def test_a_server_of_one_process_opens_its_store_asking_no_other(tmp_path):
+    """In a job of two processes the first alone serves over its own devices, with a store: it opens it,
+    reloads and draws, while the second takes part in nothing."""
+    from process_support import run_pools
+
+    (served_alone, idle), = run_pools(
+        ("lone_store", tmp_path / "pool", 2,
+         {"script": Path(__file__).with_name("serving_worker.py"), "devices": 1}), timeout=300)
+    assert served_alone["directories"] == 2 and served_alone["shared"] > 0
+    assert idle == {}
 
 
 def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
