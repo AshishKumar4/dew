@@ -606,6 +606,9 @@ def test_an_auto_loops_ladder_keeps_its_passes_whole_then_spans_then_recomputes_
                               num_layers=2, remat=minimal)
     auto = plain.clone(loop=Loop(steps=2, remat="auto"))
     assert from_record(CausalTransformer, to_record(auto, CausalTransformer)) == auto
+    # The planner's field takes no place among a loop's positional fields: a call's seventh is `reinject`.
+    positional = (2, True, None, False, None, False, True)
+    assert Loop(*positional).reinject
 
     def climbed(model, count):
         places = [model]
