@@ -165,11 +165,6 @@ class TensorView:
         """Axis order for XLA HLO / `jax.ffi.ffi_lowering` (minor-to-major)."""
         return tuple(reversed(self.major_to_minor))
 
-    def is_transposed_2d(self) -> bool:
-        if len(self.shape) != 2:
-            raise ValueError(f"expected rank-2 TensorView, got rank {len(self.shape)}")
-        return self.major_to_minor == (1, 0)
-
     def leading_dim(self) -> int:
         if len(self.shape) != 2:
             raise ValueError(f"expected rank-2 TensorView, got rank {len(self.shape)}")

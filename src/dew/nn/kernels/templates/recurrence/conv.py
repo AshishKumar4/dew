@@ -68,7 +68,7 @@ def _unrolled(steps: int) -> int:
 WALK_SCALARS = 12
 """The registers a backward walk's thread holds beside its values (`backward_unrolled`): its loop indices,
 its stages' addresses and its predicates, as ptxas allocates the walk on sm80, sm90 and sm103 at four programs
-a multiprocessor (`test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least`'s plans). A
+a multiprocessor (`test_a_convs_training_step_compiles_spill_free` compiles its plans). A
 mainloop family's scalars (`mosaic.Family.scalar_registers`: its products' addresses and barriers, which an
 sm80 or a Blackwell family states whole) are none of a walk's: charged them, an sm103's plan held two programs
 a multiprocessor where four held their walk unspilled."""

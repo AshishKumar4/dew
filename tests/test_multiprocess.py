@@ -9,7 +9,6 @@ import re
 import select
 import shutil
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -28,6 +27,7 @@ from process_support import (
     Worker,
     coordinator_port,
     output,
+    pool_outputs,
     report_of,
     run_pool,
     run_pools,
@@ -1218,21 +1218,21 @@ def local_committed(directory: Path, process: int, step: int) -> Path:
     return committed(directory / "local" / f"process{process}", step)
 
 
-def killed_pool(directory: Path, **flags) -> Path:
-    """`directory`'s killed pool run (`local_flags`, with `flags`): two processes, both SIGKILLed once every
-    process has committed local step eight, with persistent steps three and six."""
-    channels = [channel(directory / f"blocked{index}") for index in range(2)]
+def killed_pool(directory: Path, processes: int = 2, **flags) -> Path:
+    """`directory`'s killed pool run (`local_flags`, with `flags`): `processes` processes, each SIGKILLed once
+    every process has committed local step eight, with persistent steps three and six."""
+    channels = [channel(directory / f"blocked{index}") for index in range(processes)]
     coordinator = f"127.0.0.1:{coordinator_port()}"
     (directory / "killed").mkdir()
-    pool = [spawn("fit", directory / "killed" / f"process{index}.json", processes=2,
+    pool = [spawn("fit", directory / "killed" / f"process{index}.json", processes=processes,
                   process_id=index, coordinator=coordinator,
                   **local_flags(directory, block_after=LOCAL_KILL_AFTER, notify=path, **flags))
             for index, path in enumerate(channels)]
     handed = told(list(zip(pool, channels, strict=True)))
     assert all(process.returncode == -signal.SIGKILL for process in pool)
-    assert handed == [LOCAL_KILL_AFTER] * 2
+    assert handed == [LOCAL_KILL_AFTER] * processes
     # Each process waited on its writes before it told: local step eight on each, persistent six.
-    assert all(local_committed(directory, index, LOCAL_KILL_AFTER).exists() for index in range(2))
+    assert all(local_committed(directory, index, LOCAL_KILL_AFTER).exists() for index in range(processes))
     assert committed(worker.checkpoint_dir(directory / "run", "local"), 2 * SAVE_EVERY).exists()
     return directory
 
@@ -1317,21 +1317,57 @@ def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
     2026-10-05; here a file stands where its local directory was) raises at
     its next save, and the pool ends with it, rather than the two processes
     waiting for ever in barriers the other will not reach: that shard's pool
-    hung until its 600 s timeout."""
+    hung until its 600 s timeout. Its peer ends on the failure at the next
+    agreement it reaches, with no failure watch's grace to end it here. The
+    pool is waited on as every pool is (`pool_outputs`), each rank by its own
+    milestones: a fixed bound on the whole run counted its start against the
+    ending it judges, and a runner five times slower than the suite's nodes
+    ran out of it with one rank still importing and the other waiting for it
+    to join (row 19281)."""
     directory = tmp_path
     coordinator = f"127.0.0.1:{coordinator_port()}"
     (directory / "out").mkdir()
-    pool = [spawn("fit", directory / "out" / f"process{index}.json", processes=2, process_id=index,
-                  coordinator=coordinator, **local_flags(directory), fail_local_save=LOCAL_EVERY * 2)
-            for index in range(2)]
-    outputs = []
-    for process in pool:
-        try:
-            outputs.append(output(process, 120))
-        except subprocess.TimeoutExpired as late:
-            raise stuck(pool, "end after a failed local save") from late
+    outs = [directory / "out" / f"process{index}.json" for index in range(2)]
+    pool = [spawn("fit", out, processes=2, process_id=index, coordinator=coordinator,
+                  **local_flags(directory), fail_local_save=LOCAL_EVERY * 2, failure_grace=3600)
+            for index, out in enumerate(outs)]
+    outputs = pool_outputs(pool, outs)
     assert pool[1].returncode != 0 and "NotADirectoryError" in outputs[1], outputs[1][-4000:]
-    assert pool[0].returncode != 0, outputs[0][-4000:]
+    # Its peer ends on the failure it heard at an agreement (`dew._coordination.PeerFailure`).
+    assert pool[0].returncode != 0 and "PeerFailure" in outputs[0], outputs[0][-4000:]
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("processes, corrupt", [(2, 0), (4, 1)], ids=["first-holder", "second-holder"])
+def test_a_pool_reading_a_lost_replica_from_a_corrupt_planes_manifest_ends_together(tmp_path, processes,
+                                                                                   corrupt):
+    """A pool resuming its local checkpoints coded in planes (`PlaneCodec`), its last process's copy lost and
+    a surviving holder's `_planes` manifest disagreeing with the planes it stores, the first holder's, whose
+    read every process takes, or the second's, which restores from its own copy: every surviving copy is
+    validated under one agreement before any restores from it (`agreed`; row 19176's validation of a pooled
+    cold read, row 19321's of each holder's), so the pool ends together, the corrupt holder refused and its
+    peers at the agreement, with no failure watch's grace to end it."""
+    from dew.checkpoints._planes import PLANES_MANIFEST
+
+    directory = killed_pool(tmp_path, processes, plane_codec=True)
+    shutil.rmtree(directory / "local" / f"process{processes - 1}")
+    copy = directory / "local" / f"process{corrupt}" / str(LOCAL_KILL_AFTER)
+    manifest = next(copy.rglob(PLANES_MANIFEST))
+    described = json.loads(manifest.read_text())
+    entry = next(iter(described.values()))
+    entry["shape"] = [2 * dim for dim in entry["shape"]]
+    manifest.write_text(json.dumps(described))
+    coordinator = f"127.0.0.1:{coordinator_port()}"
+    (tmp_path / "resumed").mkdir()
+    outs = [tmp_path / "resumed" / f"process{index}.json" for index in range(processes)]
+    pool = [spawn("fit", out, processes=processes, process_id=index, coordinator=coordinator,
+                  **local_flags(directory, plane_codec=True), failure_grace=3600)
+            for index, out in enumerate(outs)]
+    outputs = pool_outputs(pool, outs)
+    refused = outputs[corrupt]
+    assert pool[corrupt].returncode != 0 and "CorruptPlanesManifest" in refused, refused[-4000:]
+    for index, process in enumerate(pool):
+        assert process.returncode != 0, outputs[index][-4000:]
 
 
 @pytest.mark.distributed

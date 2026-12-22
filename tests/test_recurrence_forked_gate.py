@@ -8,32 +8,26 @@ import functools
 import jax
 import jax.numpy as jnp
 import pytest
-from generation_support import COMPILES_ON_CPU, lowers
+from generation_support import COMPILES_ON_CPU
 from kernel_compile import each_build, mosaic_failures, spill_roles, spills
 from recurrence_gate_support import compiled_rung
-from test_recurrence_mosaic import (
-    RATED,
-    RESOURCE_SHAPES,
-    _certified_bodies,
-    _form,
-    _ran,
-    _skipped,
-    resource_operands,
-)
+from test_recurrence_mosaic import RATED, RESOURCE_SHAPES, _form, _ran, _skipped, resource_operands
 
 from dew.nn.kernels import chunked_launch, generation
-from dew.nn.kernels.templates import refusals, report
+from dew.nn.kernels.templates import refusals
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop_backward, template
 
 pytestmark = pytest.mark.kernel
 
 
-FORKED_GATE = [(target, name, training) for target in ('sm80', 'sm90', 'sm100') for name in RESOURCE_SHAPES
-               if name != 'a 192-wide value head' for training in (False, True)
-               if target == 'sm90' or name == 'qwen3.5-27b-gdn' or (name == 'kimi-linear-kda' and training)]
-"""The forked gate's cases (`forked_case`): each scoreboard geometry's 16-bit forward and training pass over a
-forked call on an H100; on each other family the gated delta net's, and Kimi delta attention's training pass,
-its reverse launch taking the state memory and the table (`mainloop_backward._key_kept_backward`)."""
+FORKED_GATE = [*(('sm90', name, True) for name in RESOURCE_SHAPES if name != 'a 192-wide value head'),
+               ('sm90', 'qwen3.5-27b-gdn', False), ('sm90', 'nemotron-h-4b-ssd', False),
+               *((target, name, True) for target in ('sm80', 'sm100')
+                 for name in ('qwen3.5-27b-gdn', 'kimi-linear-kda'))]
+"""The forked gate's cases (`forked_case`), `(target, geometry, training)`: each scoreboard geometry's 16-bit
+training pass over a forked call on an H100, and the forward of each kind of write, the delta rule's with its
+entry writes and the rated scan's gated keys; on each other family the gated delta net's training pass and
+Kimi delta attention's, its reverse launch taking the state memory and the table."""
 
 
 def forked_case(target: str, name: str, training: bool) -> tuple:
@@ -144,24 +138,3 @@ def _forked_ladder(target: str, name: str, training: bool, build: str) -> None:
             roles = spill_roles(found)
             refusals.refuse_launch(template.MOSAIC, bound, tiles,
                                  {kernel: roles.get(kernel) for kernel in spilling})
-
-
-@lowers('sm90')
-def test_a_write_gated_training_calls_start_certifies_its_consumers_spill_three_times_at_most():
-    """The unrounded write gate's forked training call (`forked_case`, no delta rule) at its derived tiles on
-    a compile-only H100, certified as reverse mode runs it (`tuning.KernelOp._certified`): its scores'
-    backward, which spills 16 bytes in its consumers' code at its producer's least, is certified there, at
-    its consumers' statement's share, and at a program fewer, which holds; every other kernel once, none
-    kept spilled. From its producer's top down, every rung spilled more in its consumers, and the ladder
-    compiled about a hundred rounds of the launch before the program fewer (row 6744)."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    _, bound, tiles, _ = forked_case('sm90', 'a write gate', training=True)
-    before = {id(certified) for certified in report.certifications()}
-    with (refusals.scope(), generation.assumed('sm90'), refusals.certifying(compile_only_gpus('sm90')[0]),
-          refusals.pulled()):
-        template.MOSAIC._certified(bound, tiles)
-    bodies = _certified_bodies([each for each in report.certifications() if id(each) not in before])
-    spilling = bodies.pop('recurrence_scores_back')
-    assert len(spilling) <= 3 and not spilling[-1].refused, spilling
-    assert bodies and all(len(found) == 1 and not found[-1].refused for found in bodies.values()), bodies

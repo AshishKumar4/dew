@@ -14,7 +14,7 @@ from typing import Literal
 
 from dew import _records
 from dew._records import JSON, is_share, share
-from dew.training.budget import every_step, recorded
+from dew.training.budget import every_point, recorded
 from dew.training.cadence import Counted
 
 
@@ -23,7 +23,7 @@ class Cooldowns:
     """Where a run branches into cooldowns, and how each decays.
 
     Each of `at` is a step, or a share of the run such as `20%`, resolved as a cadence's is
-    (`dew.training.budget.every_step`): the whole updates nearest that share of its planned steps, or on
+    (`dew.training.budget.every_point`): the whole updates nearest that share of its planned steps, or on
     a token budget alone the step whose commit passes that share of its tokens. A branch trains `length`
     more steps, or a share of the steps the run has taken, such as `20%`, the whole updates nearest it:
     the run's own batches from where it stands, at its own rate times a decay from 1 to 0 over the
@@ -51,15 +51,14 @@ class Cooldowns:
     def branches(self, steps: int | None, tokens: int | None, accumulation: int, examples: int | None = None
                  ) -> tuple[Branch, ...]:
         """Each point resolved against a run of `steps` microsteps, a budget of `tokens` alone, or a bound
-        of `examples` no pass counts steps ahead of, `accumulation` microsteps an update (`every_step`); a
+        of `examples` no pass counts steps ahead of, `accumulation` microsteps an update (`every_point`); a
         point of steps inside an update, whose branch would begin with that update's window part filled,
         is refused."""
         inside = [at for at in self.at if isinstance(at, int) and at % accumulation]
         if inside:
             raise ValueError(f"cooldowns at steps {inside} branch inside an update of {accumulation} steps")
-        points = [every_step(at, steps, tokens, accumulation, name="cooldowns.at", examples=examples)
-                  for at in self.at]
-        return tuple(Branch(point, self) for point in points if point is not None)
+        return tuple(Branch(every_point(at, steps, tokens, accumulation, name="cooldowns.at",
+                                        examples=examples), self) for at in self.at)
 
     def factor(self, update: int, updates: int) -> float:
         """The share of the run's rate a branch of `updates` updates trains its `update`th at."""

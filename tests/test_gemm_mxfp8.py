@@ -388,6 +388,47 @@ def test_an_mxfp8_bank_rounded_where_its_quantize_reads_it_projects_as_its_round
     assert not narrowed, narrowed
 
 
+def test_a_mapped_mxfp8_recipe_rounds_each_master_bank_as_each_devices_quantize_reads_it():
+    """`rounded_to` on rows a data axis splits over two compile-only B200s, each device's rows its own
+    product (`projections._projected_apart`) or gated chain (`recipe_chain`'s map): fp32 expert masters
+    taken in bf16 are rounded as each device's quantize launch reads them, as an unmapped product's are, no
+    bf16 copy of a bank made before the map."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import programs
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec().build(generation.compile_only_gpus("sm100", 2))
+    whole, split = NamedSharding(mesh, P()), NamedSharding(mesh, P("data"))
+    banks = {"gate": (4, 128, 256), "up": (4, 128, 256), "down": (4, 256, 128)}
+    rows = jax.ShapeDtypeStruct((512, 128), jnp.bfloat16, sharding=split)
+    masters = [jax.ShapeDtypeStruct(shape, jnp.float32, sharding=whole) for shape in banks.values()]
+    sizes = jnp.asarray((100, 0, 200, 37), jnp.int32)
+
+    def projected(rows, _gate, up, _down):
+        return projections.recipe_projection(rows, up, sizes, out_dtype=jnp.bfloat16, rounded_to=jnp.bfloat16)
+
+    def chained(rows, gate, up, down):
+        return projections.recipe_chain(rows, up, down, lambda gate, up: jax.nn.silu(gate) * up,
+                                        out_dtype=jnp.bfloat16, gate=gate, group_sizes=sizes,
+                                        rounded_to=jnp.bfloat16)
+
+    for form, width in ((projected, 256), (chained, 128)):
+        cotangent = jax.ShapeDtypeStruct((512, width), jnp.bfloat16, sharding=split)
+        with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm100"),
+              generation.run_precision(MXFP8), projection_role("experts"),
+              generation.chosen(mx_quantize="pallas")):
+            program = jax.jit(with_gradients(form)).trace(rows, *masters, cotangent).jaxpr
+        equations = list(programs.equations(program.jaxpr))
+        assert any(eqn.primitive.name == "shard_map" for eqn in equations), form
+        narrowed = [eqn for eqn in equations if eqn.primitive is jax.lax.convert_element_type_p
+                    and programs.shape_of(eqn.invars[0]) in banks.values()
+                    and jnp.dtype(eqn.params["new_dtype"]) == jnp.dtype(jnp.bfloat16)]
+        assert not narrowed, (form, narrowed)
+
+
 def test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_tile():
     """`gemm.MXFP8`'s and `NVFP4_BLOCK_OP`'s preference: on a Blackwell every call it plans a tile for the
     template's, one it plans none for XLA's. `dew.jit`'s algebra pass, rewriting a recipe's body, keeps the

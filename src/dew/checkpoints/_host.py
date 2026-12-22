@@ -46,11 +46,12 @@ def host_variables(checkpoints: Checkpoints, step: int, template: Mapping[str, V
     metadata = dict(_item_metadata(snapshot))
     frozen = (snapshot.custom_metadata or {}).get('frozen') or {}
     # The step's own leaves the template asks, as its files hold them, the store's collections apart.
-    files = {name: without(dict(metadata[name]), unread) for name in template}
+    files = {name: without(dict(metadata[name]), unread) for name in template if name in metadata}
     _held_apart(files, frozen)
     held = _held_apart({name: dict(tree) for name, tree in template.items()}, frozen)
     asked = stored_shapes(files)
-    restored = checkpoints._host_restored(step, snapshot, metadata, local=False, asked=asked)
+    restored = (checkpoints._host_restored(step, snapshot, metadata, local=False, asked=asked)
+                if jax.tree.leaves(asked) else {})
     # Each tree the template asks, one whose every leaf the store holds or `unread` names among them.
     restored = checkpoints._with_frozen({name: restored.get(name, {}) for name in template}, frozen, held,
                                         on_host=True)

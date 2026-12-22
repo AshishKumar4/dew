@@ -92,6 +92,14 @@ class Supervised(Objective[Ratio]):
         self.work = work
         self.refinement = refinement.require_scores() if refinement is not None else None
 
+    def model_flops(self, model, batch: Batch) -> float:
+        """One forward's FLOPs on the batch: a third of the training `work` declares, its forward and backward
+        (`Objective.training_flops`' count of them), or the model's own count where it declares none. An
+        objective training by forwards alone (`NodePerturbation`) counts its passes of it."""
+        if self.work is not None:
+            return float(self.work(batch)) / 3
+        return super().model_flops(model, batch)
+
     def training_flops(self, model, batch: Batch) -> float:
         """The batch's training FLOPs as `work` declares them, or the model's own count and the refinement
         term's one query, thrice, where the objective states one (`refinement`)."""

@@ -331,9 +331,10 @@ def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies
         def added(local: jax.Array, shard: jax.Array) -> jax.Array:
             # The shard's window of the device's copy (`local`, the stack's one place): each dimension
             # split by `handed.axes` at the device's index along those axes; non-handed shards match in place.
-            starts = [jax.lax.axis_index(axes) * size if axes else 0
-                      for (_, axes), size in zip(layout.handed_splits, shard.shape, strict=False)]
-            starts = [0, *starts, *[0] * (shard.ndim - len(starts))]
+            starts: list[int | jax.Array] = [0] * (shard.ndim + 1)
+            for dim, axes in layout.handed_splits:
+                if axes:
+                    starts[dim + 1] = jax.lax.axis_index(axes) * shard.shape[dim]
             share = shard.astype(local.dtype)[None]
             if layout.replicas:
                 # The first replica of the shard adds it; every other adds nothing.
@@ -2223,7 +2224,7 @@ class Transaction:
         # The variables a host step's forward reads, their projection's arithmetic a program (`Read`).
         reading = Read(self.read) if host else self.read
 
-        def run(state, batch, part, tokens, closes=None, whole=None, admitted=None):
+        def run(state, batch, part, tokens, closes=None, whole=None, admitted=None, *, device_batch=None):
             # The `part`th microbatch of the step's batch is attempt step *
             # split + part, with a draw of its own; the objective's schedules
             # count steps, however many microbatches each is read in. `tokens`
@@ -2241,7 +2242,9 @@ class Transaction:
             step_info = dataclasses.replace(step_info, ema=with_ema(state.variables, self.fetched(state).ema))
             # The runs a one-stage scanned state holds update in their backward where the step's update
             # reads each gradient alone (`planned`); a host step, or one realized otherwise, as before.
-            realized, planned = self._realized_in(state, realize, read, batch, step_info, factor, host=host)
+            realized_batch = batch if device_batch is None else device_batch
+            realized, planned = self._realized_in(
+                state, realize, read, realized_batch, step_info, factor, host=host)
             loss, cotangent = reduce(realized.stats, factor)
             # Probes' gradient from this backward where the microbatch is its whole window, else the pooled.
             probing = realized.probed
@@ -2271,7 +2274,8 @@ class Transaction:
 
             def replay(_):
                 cot = pooled(pending.pooled, realized.stats, factor)
-                current = self._realized(realize, read, batch, step_info, factor) if lean else realized
+                current = (self._realized(realize, read, realized_batch, step_info, factor)
+                           if lean else realized)
                 combined = unscale(current.pullback(cot), factor)
                 def one(index, carried):
                     accumulated, kept = carried

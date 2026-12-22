@@ -560,8 +560,6 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
     gated hyper-connections, and 4-pass adapted `ResidualReads` compiled on `sm103` (`MeshSpec(fsdp=8)`)
     emits zero singleton-group `scatter-add` (`axes.at_rows`) kernels over wide `[T, 2048]` rows, zero slow
     scalar `mixed_anchored_adapted*` row/column walks, and zero register spills."""
-    import math
-
     from jax.sharding import NamedSharding, PartitionSpec as P
     from kernel_compile import compiling_for, kernel_calls, lowered_for
 
@@ -596,9 +594,10 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         "linear_attention": {"mixer": {"class": "gated_delta_net", "fields": gdn}},
         "full_attention": {"mixer": {"class": "qsa_attention", "fields": qsa}},
     }
+    read_at = TimeReads(knots=2, anchor_shift=True, shortcut=False)
     rule = ResidualReads(
         block_size=2,
-        read_at=TimeReads(knots=2, anchor_shift=True, shortcut=False),
+        read_at=read_at,
         previous_weight=0.0,
         adapter_rank=32,
         step_gate=False,
@@ -651,10 +650,41 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         jax.default_matmul_precision("tensorfloat32"),
     ):
         lowered = jax.jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids, seg, pos).lower()
-        calls = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)}
+        launched_calls = kernel_calls(lowered, unrun=True)
+        calls = {call.name.split("__")[0] for call in launched_calls}
         compiled = lowered.compile()
         bins = assembled.binaries(compiled)
     assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
+    _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, batch=batch,
+                                          seq_len=seq_len, product=read_at.knots * rule.adapter_rank)
+
+
+def _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, *,
+                                          batch: int, seq_len: int, product: int) -> None:
+    """Verify row 18758/18759/19006 contracts on compiled hybrid `sm103` HLO and binaries."""
+    import math
+
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    # Row 19006: positive forward and reverse evidence at the adapted anchored-read site, whichever route its
+    # price takes (`adapted_read.packed_shifted`: the shift in its product's store epilogue, or the sparse
+    # walk beside the product): the product `low [T, knots * rank] @ adapter_b [knots * rank, 2048]`
+    # launches on a shard's stream rows (FSDP's per-shard placement, never the replicated batch), and its
+    # reverse forms the adapter's gradient `[knots * rank, 2048]` in a launch of its own.
+    local_stream_rows = (batch // 8) * seq_len * 4
+
+    def adapter(shape) -> bool:
+        return len(shape) >= 2 and tuple(shape[-2:]) == (product, 2048)
+
+    adapted_fwd = [call for call in launched_calls if any(adapter(shape) for shape, _ in call.signature[0])
+                   and any(len(shape) >= 2 and shape[-1] == 2048 for shape, _ in call.signature[1])]
+    adapted_bwd = [call for call in launched_calls if any(adapter(shape) for shape, _ in call.signature[1])]
+    assert adapted_fwd and adapted_bwd, sorted(calls)
+    for adapted_call in adapted_fwd:
+        assert adapted_call.kind == "mosaic_gpu", adapted_call
+        rowed = [(shape, dtype) for shape, dtype in (*adapted_call.signature[0], *adapted_call.signature[1])
+                 if len(shape) >= 2 and shape[-1] == 2048 and not adapter(shape)]
+        assert rowed and all(shape[0] <= local_stream_rows for shape, _ in rowed), (adapted_call.name, rowed)
     insts = list(hlo_instructions(compiled).values())
     singleton_scatters = [inst for inst in insts
                           if ("scatter" in inst.op or "scatter" in inst.fused)

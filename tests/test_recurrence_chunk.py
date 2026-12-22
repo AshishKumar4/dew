@@ -405,19 +405,6 @@ and angles to bf16 (mamba_ssm/ops/triton/mamba3/mamba3_siso_combined.py:384-392)
 layer sites are held to it recorded (row 7923)."""
 
 
-VANISHED = (5, 9, 30, 33)
-"""The tokens whose decays vanish in `vanishing`'s draws: two in one chunk of each row's first two
-documents (`PACKED_DOCUMENTS`, `CHUNK`)."""
-
-
-def vanishing(operands):
-    """`operands` with the decays at `VANISHED` vanishing, -2^127 each (a zero decay; two summed are past
-    fp32's range)."""
-    log_decay = np.asarray(operands.log_decay, np.float64).copy()
-    log_decay[:, list(VANISHED)] = -2.0 ** 127
-    return dataclasses.replace(operands, log_decay=hosted(log_decay))
-
-
 OJA = recurrence.Hooks(decay='vector', erase='values', scale=KEY_WIDTH ** -0.5)
 """Oja's rule with a gate a value dimension (`Hooks.erase` 'values', fla's gated_oja_rule), row 9028."""
 

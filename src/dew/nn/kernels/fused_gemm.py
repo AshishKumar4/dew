@@ -93,6 +93,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import at_least_fp32
 from dew.nn.precision_values import dtype_lossless_in
+from dew.nn.residuals import offered_p
 from dew.nn.sharding import computed_from
 
 FUSION_ROW = 'ledger 1295'
@@ -1260,6 +1261,10 @@ def _named(consumer, values, acc, traced: tuple | None = None):
             aliases[eqn.outvars[0]] = invars[0]
             names.append(eqn.params['name'])
             kept.append(invars[0])
+            continue
+        if eqn.primitive is offered_p:
+            # A residual its producer offers beside a value (`dew.nn.residuals.offer`) is the value itself.
+            aliases[eqn.outvars[0]] = invars[0]
             continue
         eqns.append(eqn.replace(invars=invars))
     if not names:

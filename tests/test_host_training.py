@@ -24,7 +24,7 @@ from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
 from dew.inference.banks import spread
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.layer_names import group_layers
+from dew.nn.backbones.layer_names import StoredRow, group_layers
 from dew.nn.inputs import ModelInputs
 from dew.objectives.base import Aux, EMASpec, Objective
 from dew.objectives.distillation import DistillationObjective
@@ -505,10 +505,11 @@ def _named_leaves(tree):
 
 @pytest.mark.usefixtures("scanned_stacks")
 def test_place_streams_the_held_tree_and_releases_each_source():
-    """The objective's held leaves become the placed arrays as they land, so
-    the state and the objective share one array per leaf and no numpy copy
-    stays beside it; a run so streamed, its root leaves frozen too, updates
-    on par with the resident stack (`assert_banked_as_resident`)."""
+    """The objective's held leaves become the placed arrays as they land, a
+    banked row the bank's row (`StoredRow`, its layer's shape), so the state
+    and the objective share one array per leaf and no numpy copy stays beside
+    it; a run so streamed, its root leaves frozen too, updates on par with the
+    resident stack (`assert_banked_as_resident`)."""
     model = decoder()
     drawn = nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32)))
     held = freeze(jax.tree.map(np.asarray, drawn),
@@ -518,12 +519,15 @@ def test_place_streams_the_held_tree_and_releases_each_source():
                       advanced=TrainerAdvanced(layout=HOST))
     state, _, _ = trainer.place()
     for path, leaf in _named_leaves(held):
-        assert isinstance(leaf, jax.Array), path
+        assert isinstance(leaf, jax.Array | StoredRow), path
     # A leaf every row froze lives once, as the run's bank; the held tree
-    # holds that bank where each row was, so no row copy stays beside it.
+    # holds that bank's row where each row was, so no row copy stays beside it
+    # and the tree keeps its layers' shapes (row 19303).
     bank = state.variables[FROZEN]["layers_0_1"]["mlp"]["gate_proj"]["kernel"]
-    assert held[FROZEN]["layers_1"]["mlp"]["gate_proj"]["kernel"] is bank
-    assert held[FROZEN]["layers_0"]["mlp"]["gate_proj"]["kernel"] is bank
+    for row in (0, 1):
+        held_row = held[FROZEN][f"layers_{row}"]["mlp"]["gate_proj"]["kernel"]
+        assert isinstance(held_row, StoredRow) and held_row.bank is bank and held_row.index == (row,)
+        assert held_row.shape == bank.shape[1:]
     assert (
         state.variables["params"]["layers_0"]["self_attn"]["q_proj"]["kernel"]
         is held["params"]["layers_0"]["self_attn"]["q_proj"]["kernel"]
@@ -545,7 +549,9 @@ def test_place_streams_the_held_tree_and_releases_each_source():
 def test_a_tree_of_frozen_dicts_is_placed_as_a_tree_of_dicts_is():
     """An objective given its tree as Flax `FrozenDict`s, as a loaded task holds one, holds it as
     dicts: the placed arrays stream into it as they land and its frozen rows become the run's bank,
-    as a dict tree's do."""
+    as a dict tree's do, each layer's leaf its row of that bank at its layer's shape (row 19303)."""
+    from dew.nn.backbones.layer_names import StoredRow
+
     model = decoder()
     given = frozen_dict(freeze(
         jax.tree.map(np.asarray, nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32)))),
@@ -556,10 +562,12 @@ def test_a_tree_of_frozen_dicts_is_placed_as_a_tree_of_dicts_is():
     held = objective.held_variables()
     assert held is not None
     for path, leaf in _named_leaves(held):
-        assert isinstance(leaf, jax.Array), path
+        assert isinstance(leaf, jax.Array | StoredRow), path
     bank = state.variables[FROZEN]["layers_0_1"]["mlp"]["gate_proj"]["kernel"]
-    assert held[FROZEN]["layers_0"]["mlp"]["gate_proj"]["kernel"] is bank
-    assert held[FROZEN]["layers_1"]["mlp"]["gate_proj"]["kernel"] is bank
+    for index in range(2):
+        row = held[FROZEN][f"layers_{index}"]["mlp"]["gate_proj"]["kernel"]
+        assert isinstance(row, StoredRow) and row.bank is bank and row.index == (index,), row
+        assert row.shape == bank.shape[1:]
 
 
 def streaming_model(dtype=None) -> CausalTransformer:
@@ -1165,6 +1173,56 @@ def test_a_frozen_embeddings_host_steps_run_on_its_startups_programs_alone():
                       optax.adam(.01), key=jax.random.key(3), advanced=TrainerAdvanced(layout=HOST))
     state = three_steps(trainer, 16)
     assert "embed_tokens" in state.variables[FROZEN] and int(state.updates) == 3
+
+    # Rows 19177, 19178: (a) `Layout(host=('variables',))` + `split=2` + `DeviceStep` without `admit_device`
+    # keeps transforms inline (no `host_prepare` compile or batch round-trip); (b) when `admit_device` is
+    # active, `streaming.streamed` and `HostRun` share one admitted `HostExecution`/`host_prepare` executable
+    # and keep prepared microbatches on the accelerator without re-uploading in `inputs`.
+    from dew.data import Memory
+    from dew.data.pipeline import DeviceStep, Pipeline
+    from dew.distributed.batches import placed_abstract
+    from dew.training import streaming
+    from dew.training.compiler import HostRun
+
+    class _NoopAug(DeviceStep):
+        def __call__(self, batch):
+            return {**batch, "text": batch["text"]}
+
+    class _AdmittedLM(LMObjective):
+        def admit_device(self, batch):
+            return jnp.all(batch["text"] >= 0)
+
+    n_rows = max(2, 2 * jax.device_count())
+    tok_rows = np.stack([np.arange(r, r + 9) % 16 for r in range(n_rows)]).astype(np.int32)
+    aug_step = _NoopAug()
+    # (a) Inline LM + DeviceStep + split=2: `_pre_transformed=False` and zero `host_prepare` compile.
+    inline_tr = Trainer(LMObjective(model, 8, head_chunks=1, ema_decay=None), optax.adam(0.01),
+                        key=jax.random.key(4), split=2, advanced=TrainerAdvanced(layout=HOST))
+    inline_state = inline_tr.fit(Pipeline(Memory({"text": tok_rows})).repeat().batch(n_rows).map(aug_step),
+                                 steps=1, log_every=10)
+    assert int(inline_state.updates) == 1
+    assert inline_tr._compiler.host_startup is not None
+    assert not any("host_prepare" in n for n in inline_tr._compiler.host_startup.names)
+    # (b) Admitted LM + DeviceStep + split=2: `streaming.streamed` and `HostRun` share one `HostExecution`
+    # and keep prepared microbatches on accelerator without re-uploading in `HostExecution.inputs`.
+    adm_tr = Trainer(_AdmittedLM(model, 8, head_chunks=1, ema_decay=None), optax.adam(0.01),
+                     key=jax.random.key(5), split=2, advanced=TrainerAdvanced(layout=HOST))
+    adm_tr._laid_out(HOST)
+    adm_start = adm_tr._started("never")
+    adm_abs = placed_abstract(adm_tr.device_mesh, {"text": tok_rows})
+    fits, _, _ = streaming.streamed(adm_tr, adm_start, adm_abs, jnp.float32, (aug_step,), 0.0)
+    assert fits and adm_tr._compiler._host_plan is not None
+    admitted_exec = adm_tr._compiler._host_plan.execution
+    assert admitted_exec._pre_transformed
+    adm_tr.phase_passes.read(((aug_step,),))
+    adm_state, _, _ = adm_tr.place()
+    adm_batch = placed_batch(adm_tr, {"text": jnp.asarray(tok_rows)})
+    host_run = adm_tr.compile(adm_state, adm_batch)
+    assert isinstance(host_run, HostRun) and host_run.execution is admitted_exec
+    assert adm_tr._compiler.host_startup is not None
+    assert not any("host_prepare" in n for n in adm_tr._compiler.host_startup.names)
+    adm_next, *_ = host_run(adm_state, adm_batch)
+    assert int(adm_next.updates) == 1
 
 
 def test_an_evaluation_of_a_host_kept_average_holds_one_copy_of_its_weights_on_the_devices():

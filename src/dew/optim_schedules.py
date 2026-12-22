@@ -208,6 +208,13 @@ class RateState(NamedTuple):
     horizons: Mapping[str, jax.Array]
 
 
+STEPPED_HORIZONS: Mapping[str, Callable[[Mapping[str, jax.Array]], jax.Array]] = {
+    "fall": lambda horizons: horizons["last"] - horizons["rise"]}
+"""The step horizons a schedule's `RateState` holds that an earlier Dew's held none of, each as that Dew's
+step derived it from the ones it held (`dew.optim.OneCycle.horizons`' fall: its last less its rise, in the
+state's float32), which a restore of such a state takes, so the run steps on as it stepped (row 19310)."""
+
+
 class ProgressState(NamedTuple):
     """A scheduled solver's schedule over a run's progress (`ScheduleBase.progressed`): its `RateState`'s
     `updates` and `rates`, the progress the run stood at as its updates reached each count its law
@@ -410,10 +417,14 @@ def reclocked(opt_state: optax.OptState, made: optax.OptState) -> optax.OptState
     optimizer makes (`made`, its init's shapes and its schedules' states, `schedule_states`): a schedule
     over a run's progress (`ProgressState`) that the run counts in updates keeps its updates and rates
     alone (`RateState`), a legacy `optax.WrappedScheduleState(count)` carries its `count` into `updates`
-    while taking the run's own rates and horizons, and one the run reads over its progress starts its marks
+    while taking the run's own rates and horizons, one holding fewer step horizons than the run states takes
+    the run's, and one the run reads over its progress starts its marks
     at none, as the run's clock starts afresh (`Trainer.fit`'s `state`)."""
     def converted(own, held):
-        if not _scheduled(own) or type(own) is type(held):
+        # A state of the run's own form keeps itself, but for step horizons the run states more of (a
+        # schedule's derived ones, `OneCycle.horizons`' fall), which it takes as the run's own.
+        if not _scheduled(own) or (type(own) is type(held) and (
+                not isinstance(own, RateState) or set(own.horizons) == set(held.horizons))):
             return held
         if isinstance(held, wrapped_schedule_state_type()):
             updates, rates = held.count, own.rates
@@ -444,8 +455,15 @@ def _stated_schedule(node: optax.InjectStatefulHyperparamsState, param: str, sch
     # A horizon of a reclocked state comes from a program of the optimizer's alone (`schedule_states`),
     # on one device: it is placed beside the update count instead.
     placed = state.updates.sharding if isinstance(state.updates, jax.Array) else None
-    state = state._replace(horizons={name: placed_like(horizons[name], like, placed)
-                                     for name, like in state.horizons.items()})
+    stated = {name: placed_like(horizons[name], like, placed) for name, like in state.horizons.items()}
+    held, derived = state.horizons, [name for name in stated if name in STEPPED_HORIZONS]
+    if derived and all(isinstance(like, jax.Array) for like in held.values()):
+        # A horizon its step derives (`STEPPED_HORIZONS`) kept as the state holds it where those it derives
+        # from are unchanged: an exact resume steps on as its state stepped, a reclocked run on its own (row
+        # 19310). An abstract state holds none to keep.
+        unchanged = jnp.all(jnp.stack([stated[name] == held[name] for name in stated if name not in derived]))
+        stated.update({name: jnp.where(unchanged, held[name], stated[name]) for name in derived})
+    state = state._replace(horizons=stated)
     states = {**node.hyperparams_states, param: state}
     reported = node.hyperparams[param]
     if not isinstance(reported, jax.Array):

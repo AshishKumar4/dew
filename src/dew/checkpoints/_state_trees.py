@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -57,6 +57,132 @@ def _power_profiles(opt_state, *, allow_partial: bool = False):
     if len(held) > 1:
         raise ValueError(f"the optimizer state holds {len(held)} power_profiles; wrap the solver once")
     return held[0] if held else None
+
+
+def _profiles_node_path(opt_state) -> TreePath | None:
+    """Path from `opt_state` to its `PowerProfilesState` node as string keys (matching Orbax metadata)."""
+    held = [
+        tuple(_path_segment(part) for part in path)
+        for path, node in jax.tree_util.tree_leaves_with_path(opt_state, is_leaf=_is_profiles)
+        if _is_profiles(node)
+    ]
+    if len(held) > 1:
+        raise ValueError(f"the optimizer state holds {len(held)} power_profiles; wrap the solver once")
+    return held[0] if held else None
+
+
+def _path_segment(key) -> str:
+    if isinstance(key, jax.tree_util.DictKey):
+        return str(key.key)
+    if isinstance(key, jax.tree_util.SequenceKey):
+        return str(key.idx)
+    if isinstance(key, jax.tree_util.GetAttrKey):
+        return key.name
+    return str(key)
+
+
+def _node_at(tree, node_path: TreePath):
+    """Subtree at string key path `node_path` across mappings, sequences, dataclasses, and NamedTuples."""
+    cur = tree
+    for seg in node_path:
+        if cur is None:
+            return None
+        if isinstance(cur, Mapping):
+            cur = cur.get(seg)
+        elif isinstance(cur, list) or type(cur) is tuple:
+            if not seg.isdigit():
+                return None
+            pos = int(seg)
+            cur = cur[pos] if 0 <= pos < len(cur) else None
+        else:
+            cur = getattr(cur, seg)
+    return cur
+
+
+@runtime_checkable
+class _NamedTupleLike(Protocol):
+    def _replace(self, **kwargs) -> Self: ...
+
+
+def _with_averages_at(tree, node_path: TreePath, averages):
+    """Replace or insert `averages` at `node_path` inside `tree` (supports partial restore mappings)."""
+    if not node_path:
+        if isinstance(tree, Mapping):
+            return {**tree, "averages": averages}
+        if dataclasses.is_dataclass(tree) and not isinstance(tree, type):
+            return dataclasses.replace(tree, averages=averages)
+        if isinstance(tree, tuple) and type(tree) is not tuple and isinstance(tree, _NamedTupleLike):
+            return tree._replace(averages=averages)
+        return {"averages": averages}
+    head, tail = node_path[0], node_path[1:]
+    if isinstance(tree, Mapping):
+        child = tree.get(head)
+        return {**tree, head: _with_averages_at({} if child is None else child, tail, averages)}
+    if (isinstance(tree, list) or type(tree) is tuple) and head.isdigit():
+        pos = int(head)
+        entries = list(tree)
+        if 0 <= pos < len(entries):
+            entries[pos] = _with_averages_at(entries[pos], tail, averages)
+            return type(tree)(entries)
+    if dataclasses.is_dataclass(tree) and not isinstance(tree, type):
+        return dataclasses.replace(tree, **{head: _with_averages_at(getattr(tree, head), tail, averages)})
+    if isinstance(tree, tuple) and type(tree) is not tuple and isinstance(tree, _NamedTupleLike):
+        return tree._replace(**{head: _with_averages_at(getattr(tree, head), tail, averages)})
+    return tree
+
+
+def _profile_location(custom: Mapping[str, object] | None
+                      ) -> tuple[TreePath | None, TreePath | None]:
+    """Shared `(at, node)` location of a step's post-hoc EMA profiles from its custom metadata."""
+    profiles = (custom or {}).get("profiles")
+    if not isinstance(profiles, Mapping):
+        return None, None
+    at = profiles.get("at")
+    at_path = None if at is None else tuple(_records.text(at, "profiles at").split("/"))
+    raw = profiles.get("node")
+    if raw is None:
+        node_path = None
+    elif isinstance(raw, str):
+        node_path = () if not raw else tuple(raw.split("/"))
+    else:
+        node_path = tuple(_records.strings(raw, "profiles node"))
+    return at_path, node_path
+
+
+def _resolve_profile_node(opt_state, node: TreePath | None = None, *, allow_partial: bool = True):
+    """Resolve the `PowerProfilesState` (or retained partial `averages` mapping) inside `opt_state`,
+    preferring the recorded `node` path before falling back to tree discovery."""
+    if opt_state is None:
+        return None
+    if node is not None:
+        located = _node_at(opt_state, node)
+        if located is not None and (
+                _is_profiles(located, allow_partial=allow_partial)
+                or (allow_partial and isinstance(located, Mapping) and "averages" in located)):
+            return located
+    return _power_profiles(opt_state, allow_partial=allow_partial)
+
+
+def _replace_profile_averages(opt_state, averages, node: TreePath | None = None, *,
+                              allow_partial: bool = True):
+    """Replace `averages` at the resolved profile node (`node` when present, else tree discovery)."""
+    if node is not None:
+        located = _node_at(opt_state, node)
+        if located is not None and (
+                _is_profiles(located, allow_partial=allow_partial)
+                or (allow_partial and isinstance(located, Mapping) and "averages" in located)):
+            return _with_averages_at(opt_state, node, averages)
+    return _with_averages(opt_state, averages, allow_partial=allow_partial)
+
+
+def _profile_metadata(tree, profiles: tuple[TreePath, object] | None) -> dict[str, JSON] | None:
+    """Shared `profiles` custom-metadata record for persistent and local saves (recording `at` + `node`)."""
+    if profiles is None:
+        return None
+    at_path, node = profiles
+    opt = _at(tree, at_path)
+    sub = () if opt is None else (_profiles_node_path(opt) or ())
+    return {**_profile_record(node), "at": _named(at_path), "node": list(sub)}
 
 
 def _profiles_at(tree) -> tuple[TreePath, object] | None:
@@ -429,24 +555,22 @@ def _delta_encoding(metadata: _StepFacts) -> str:
 
 def _profile_deltas(
     metadata: _StepFacts,
-) -> tuple[TreePath | None, dict[int, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]]:
+) -> tuple[TreePath | None, TreePath | None, dict[int, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]]:
     """Chained delta-encoded leaves of `PowerProfilesState.averages[1:]`, keyed by profile index."""
     custom = metadata.custom_metadata or {}
     recorded = custom.get("profile_deltas")
     if not recorded:
-        return None, {}
-    profiles = custom.get("profiles")
-    at = profiles.get("at") if isinstance(profiles, Mapping) else None
-    if at is None:
-        return None, {}
-    path = tuple(_records.text(at, "profiles at").split("/"))
+        return None, None, {}
+    path, node = _profile_location(custom)
+    if path is None:
+        return None, None, {}
     stored = _at(dict(_item_metadata(metadata)), path)
-    found = None if stored is None else _power_profiles(stored)
+    found = _resolve_profile_node(stored, node, allow_partial=True)
     if found is None:
-        return None, {}
+        return None, None, {}
     avgs = tuple(_averages_of(found))
     if len(avgs) < 2:
-        return None, {}
+        return None, None, {}
     base = _by_path(avgs[0])
     by_slot: dict[int, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]] = {}
     for slot_key, paths in record(recorded, "profile_deltas").items():
@@ -457,7 +581,7 @@ def _profile_deltas(
         by_slot[slot] = {keys: jax.ShapeDtypeStruct(tuple(base[keys].shape), base[keys].dtype)
                          for keys, _ in jax.tree_util.tree_flatten_with_path(dict(avgs[slot]))[0]
                          if jax.tree_util.keystr(keys) in wanted}
-    return path, by_slot
+    return path, node, by_slot
 
 
 def _decode_profile_averages_host(averages: Sequence, custom: Mapping[str, object]) -> tuple:
@@ -492,11 +616,12 @@ def _decode_host_deltas(restored: Mapping[str, object], snapshot: _StepFacts) ->
             lambda keys, leaf, deltas=deltas, weights=weights: _from_delta_planes(
                 leaf, weights[keys], encoding)
             if keys in deltas else leaf, _at(out, path)))
-    p_path, _ = _profile_deltas(snapshot)
-    if p_path is not None and (opt := _at(out, p_path)) is not None and (
-            found := _power_profiles(opt)) is not None:
+    p_path, p_node, p_deltas = _profile_deltas(snapshot)
+    if p_path is not None and p_deltas and (opt := _at(out, p_path)) is not None and (
+            found := _resolve_profile_node(opt, p_node, allow_partial=True)) is not None:
         decoded_avgs = _decode_profile_averages_host(_averages_of(found), snapshot.custom_metadata)
-        out = _with(out, p_path, _with_averages(opt, decoded_avgs))
+        out = _with(out, p_path, _replace_profile_averages(opt, decoded_avgs, p_node, allow_partial=True))
+    assert isinstance(out, dict)
     return out
 
 
@@ -527,6 +652,7 @@ class _ProfileRestorePlan:
     selective later-slot restores, and original caller templates for post-decode pruning."""
 
     path: TreePath
+    node: TreePath | None
     deltas: Mapping[int, Mapping]
     targets: Mapping[int, Mapping]
     base_targets: Mapping
@@ -562,7 +688,7 @@ def _decode_profile_averages_device(
     if plan is None:
         return out
     opt = _at(out, plan.path)
-    found = None if opt is None else _power_profiles(opt, allow_partial=True)
+    found = _resolve_profile_node(opt, plan.node, allow_partial=True)
     if found is None:
         return out
     avgs = list(_averages_of(found))
@@ -597,7 +723,9 @@ def _decode_profile_averages_device(
         )
         for slot, orig in enumerate(plan.original_avgs)
     )
-    return _with(out, plan.path, _with_averages(opt, rebuilt, allow_partial=True))
+    updated = _with(out, plan.path, _replace_profile_averages(opt, rebuilt, plan.node, allow_partial=True))
+    assert isinstance(updated, dict)
+    return updated
 
 
 def _ema_deltas(metadata: _StepFacts) -> dict[TreePath, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]:
@@ -629,6 +757,7 @@ def _logical_averages(
     tree, deltas: Mapping[TreePath, Mapping[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]],
     profiles_path: TreePath | None = None,
     profile_deltas: Mapping[int, Mapping[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]] | None = None,
+    profiles_node: TreePath | None = None,
 ):
     """`tree` (a step's shapes, or Orbax's metadata of it) with each leaf an average or chained post-hoc
     profile stores as byte planes (`_ema_deltas`, `_profile_deltas`) restored to logical shape and dtype."""
@@ -637,14 +766,15 @@ def _logical_averages(
             lambda keys, leaf, held=held: held.get(keys, leaf), _at(tree, path)))
     if profiles_path is not None and profile_deltas:
         opt = _at(tree, profiles_path)
-        found = None if opt is None else _power_profiles(opt)
+        found = _resolve_profile_node(opt, profiles_node, allow_partial=True)
         if found is not None:
             avgs = list(_averages_of(found))
             for slot, held in profile_deltas.items():
                 if slot < len(avgs):
                     avgs[slot] = jax.tree_util.tree_map_with_path(
                         lambda keys, leaf, held=held: held.get(keys, leaf), avgs[slot])
-            tree = _with(tree, profiles_path, _with_averages(opt, tuple(avgs)))
+            tree = _with(tree, profiles_path,
+                         _replace_profile_averages(opt, tuple(avgs), profiles_node, allow_partial=True))
     return tree
 
 
@@ -664,7 +794,8 @@ def _stored_base_template(keys, leaf, stored_base: Mapping, recorded: dict):
 
 
 def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
-                     profile_deltas: Mapping[int, Mapping] | None = None):
+                     profile_deltas: Mapping[int, Mapping] | None = None,
+                     profiles_node: TreePath | None = None):
     """`state_tree` (a restore's template) with each average and chained post-hoc profile stored as byte
     planes asked as its planes (`_plane_template`), expanding selective later-slot profile requests to
     include missing predecessor leaves in stored dtype so the chain decodes cleanly."""
@@ -676,7 +807,7 @@ def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
     profile_plan: _ProfileRestorePlan | None = None
     if profiles_path is not None and profile_deltas:
         opt = _at(state_tree, profiles_path)
-        found = None if opt is None else _power_profiles(opt, allow_partial=True)
+        found = _resolve_profile_node(opt, profiles_node, allow_partial=True)
         if found is not None:
             original_avgs = tuple(_averages_of(found))
             avgs = list(original_avgs)
@@ -718,9 +849,11 @@ def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
                     avgs[prev_slot] = _insert_keypath(avgs[prev_slot], keys, ancestor)
             if any(profile_targets.values()):
                 state_tree = _with(
-                    state_tree, profiles_path, _with_averages(opt, tuple(avgs), allow_partial=True))
+                    state_tree, profiles_path,
+                    _replace_profile_averages(opt, tuple(avgs), profiles_node, allow_partial=True))
                 profile_plan = _ProfileRestorePlan(
                     path=profiles_path,
+                    node=profiles_node,
                     deltas=profile_deltas,
                     targets=profile_targets,
                     base_targets=profile_base_targets,

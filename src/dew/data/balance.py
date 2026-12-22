@@ -27,7 +27,7 @@ import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import JSON, integer
+from dew._records import JSON, integer, record
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
@@ -170,6 +170,52 @@ def resolved_dealing(rules: Mapping[str, object]) -> str:
 def prior_dealings(phase: int, dealings: Mapping[int, str]) -> tuple[str, ...]:
     """Per-phase resolved balance dealing tuple for phases `[0, phase)` (row 19267)."""
     return tuple(dealings.get(index, WorkBalance.DEALING) for index in range(phase))
+
+
+def carried_dealings(saved: Mapping[str, object], phase: int, alike: Callable[[int, Mapping], bool]
+                     ) -> tuple[dict[str, list], dict[int, str]]:
+    """The plans and balance dealings of the phases before `phase` a restart carries (row 19276): each phase's
+    plan of a saved position's (`saved`, its plan record) that `alike` admits, dealt by the rule it was drawn
+    by (`resolved_dealing`), so a later phase continuing a corpus they share reads it as the run did; any
+    other phase none, dealt by the run's own rule. The plans ride the restart's position, its own phase
+    planless."""
+    plans = saved.get("phases") if "phases" in saved else [saved]
+    plans = plans if isinstance(plans, list) else []
+    carried: list[Mapping | None] = []
+    dealings: dict[int, str] = {}
+    for index in range(phase):
+        plan = plans[index] if index < len(plans) else None
+        if (isinstance(plan, Mapping) and isinstance(rules := plan.get("rules"), Mapping)
+                and alike(index, plan)):
+            dealings[index] = resolved_dealing(rules)
+            carried.append(plan)
+        else:
+            carried.append(None)
+    return {"phases": [*carried, None]}, dealings
+
+
+def plan_dealing(plan: Mapping[str, object]) -> str:
+    """The balance dealing a saved plan's rules state (`resolved_dealing`)."""
+    return resolved_dealing(record(plan.get("rules", {}), "saved data plan rules"))
+
+
+def matched_dealings(saved: bytes, phase: int,
+                     read_alike: Callable[[list[str], int, int | None, int | None], Mapping[int, str] | None]
+                     ) -> dict[int, str]:
+    """The dealings of the phases before `phase` a step-phases position `saved` completed, matched by their
+    identities there (`read_alike`, `StepPhases._read_alike`); none where they read otherwise (row 19276)."""
+    import json
+
+    from dew import _position
+    from dew._records import record
+    from dew.data.plan import saved_identity, saved_version
+
+    place = _position.phased(record(record(json.loads(saved), "saved phases' position").get(
+        _position.STEP_PHASES), "saved phases' position"))
+    own = None if place.position is None else _position.saved_plan(place.position)
+    matched = read_alike([saved_identity(held) for held in place.identities], min(phase, place.phase),
+                         None if own is None else saved_version(own), place.shares)
+    return {} if matched is None else dict(matched)
 
 
 def saved_phase_dealings(

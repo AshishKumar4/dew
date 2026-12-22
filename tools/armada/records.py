@@ -234,8 +234,7 @@ def epoch(python: str, row_name: str, held: str, common: str, token: str,
 
 EPOCH_SECONDS = 30.0
 """The longest a recording run reads its rows' epochs before its pytest (`epochs_of`): what is left past it is
-read as `UNREAD`, its rows published green by no run. And the longest its reds' evidence holds back its
-verdict (running.py's `_record_and_flush`): a red whose evidence is not kept by then revokes on every tree."""
+read as `UNREAD`, its rows published green by no run."""
 
 
 def epochs_of(python: str, names: list[str], common: str, held: str, until: float) -> dict[str, str | None]:

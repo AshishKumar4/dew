@@ -25,6 +25,8 @@ from dew._facts import replay, still
 from dew._records import JSON
 from dew._stated import tree_shape
 from dew.algebra.program import replaying
+from dew.nn.backbones.layer_names import StoredRow
+from dew.nn.host_memory import BankRow, bank_row, fetched_row
 from dew.nn.kernels.options import OuterProgram, abstract_signature, held_context, owned_program
 from dew.nn.kernels.templates import refusals
 
@@ -270,6 +272,20 @@ jax.tree_util.register_pytree_node(BoundDraw, lambda bound: ((bound.args, bound.
 def bound_draw[Owner](owner: Owner, function: Callable, **keywords) -> BoundDraw[Owner]:
     """`function` bound to `owner` as one value a JIT takes over `keywords` (`BoundDraw`)."""
     return BoundDraw(Weakly(owner, function), **keywords)
+
+
+def held_traced[Tree](held: Tree) -> Tree:
+    """A held tree as a trace takes it: each bank's row it holds (`StoredRow`, a placed run's of its
+    objective's rows, `dew.training.execution.placed_host`) a row the trace reads where it lies (`BankRow`),
+    the bank its argument whole and no row read before the trace reads it (row 19303): a check of a run's
+    state reads their shapes alone (`Trainer.validate`), a draw its rows (`held_read`)."""
+    return jax.tree.map(lambda leaf: BankRow(leaf.bank, leaf.index) if isinstance(leaf, StoredRow) else leaf,
+                        held)
+
+
+def held_read[Tree](held: Tree) -> Tree:
+    """`held_traced`'s tree with each row read in device memory (`fetched_row`) by the trace reading it."""
+    return jax.tree.map(lambda leaf: fetched_row(leaf) if bank_row(leaf) else leaf, held, is_leaf=bank_row)
 
 
 def _held_in(key: Hashable | None) -> Iterator[Held]:

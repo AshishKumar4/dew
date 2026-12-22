@@ -347,17 +347,20 @@ def test_normalized_probability_weights_keep_refinement_mass_and_distillation_we
                                    "pooled microbatch refinement loss", roundings=roundings)
 
         teacher = LMObjective(model.clone(), 12, pad_id=0, ema_decay=None)
-        dist_plain = DistillationObjective(plain, teacher, alpha=0.4)
-        dist_ref = DistillationObjective(ref_obj, teacher, alpha=0.4)
-        joint = widened(dist_ref.init(jax.random.key(2)))
+        joint = widened(DistillationObjective(ref_obj, teacher, alpha=0.4).init(jax.random.key(2)))
         joint = {**joint, "params": base_vars["params"]}
-        d_plain_loss, _ = dist_plain.scalar_loss(joint, {TEXT_KEY: rows}, step(4))
-        d_ref_stats, d_ref_aux = dist_ref.loss(joint, {TEXT_KEY: rows}, step(4))
-        d_ref_loss, _ = dist_ref.reduce_loss(d_ref_stats)
-        d_ref_mean, _ = reported(d_ref_aux).mean()
-        assert_computes_the_oracle(np.asarray(d_ref_loss - d_plain_loss),
-                                   np.asarray(0.6 * 0.5 * d_ref_mean),
-                                   "distillation refinement term", roundings=roundings)
+        # Gated by each target's probability too, the refinement term keeps its own mass, apart from the
+        # gated cross entropy's (row 19305: joined to it, a gate g scaled it by 1/g).
+        for gate in ("none", "probability"):
+            dist_plain = DistillationObjective(plain, teacher, alpha=0.4, ce_gate=gate)
+            dist_ref = DistillationObjective(ref_obj, teacher, alpha=0.4, ce_gate=gate)
+            d_plain_loss, _ = dist_plain.scalar_loss(joint, {TEXT_KEY: rows}, step(4))
+            d_ref_stats, d_ref_aux = dist_ref.loss(joint, {TEXT_KEY: rows}, step(4))
+            d_ref_loss, _ = dist_ref.reduce_loss(d_ref_stats)
+            d_ref_mean, _ = reported(d_ref_aux).mean()
+            assert_computes_the_oracle(np.asarray(d_ref_loss - d_plain_loss),
+                                       np.asarray(0.6 * 0.5 * d_ref_mean),
+                                       f"distillation refinement term, gate {gate}", roundings=roundings)
         if floor == 0.05:
             _check_best_pass_normalized_ranking(roundings)
 
