@@ -108,7 +108,7 @@ from dew.nn.flops import (
     parameter_flops,
     projection_flops,
 )
-from dew.nn.kept_slices import Kept, StackedLeaf, with_slices
+from dew.nn.kept_slices import ExpertBank, Kept, StackedLeaf, with_slices
 from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.projections import recipe_takes
@@ -134,7 +134,6 @@ from dew.nn.protocols import (
     CountedSpatial,
     CountedTraining,
     CountedVideo,
-    ExpertBank,
     ProjectionGroup,
     StagedStacks,
 )

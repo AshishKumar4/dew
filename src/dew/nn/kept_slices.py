@@ -61,10 +61,17 @@ class StackedLeaf(Protocol):
     def kept(self) -> Kept | None: ...
 
 
-class AdaptedBank(StackedLeaf, Protocol):
-    """An expert bank as its layer's dispatch reads what an adapter adds to it (`moe.ExpertLinear`): its
-    update (`low_rank`), the experts it trains whole (`StackedLeaf`) and the adapters a call's rows run under
-    (`variants`)."""
+@runtime_checkable
+class ExpertBank(StackedLeaf, Protocol):
+    """A bank of one matrix an expert (`moe.ExpertLinear`), `[num_experts, in_features, features]` over its
+    `kernel_axes`, as an adapter binds to it (`dew.lora`) and its layer's dispatch reads what the adapter adds
+    (`BankReads`): its update (`low_rank`), each row's own adapter's over a set (`variants`), None where none
+    does, and the experts it trains whole (`StackedLeaf`)."""
+
+    num_experts: int
+    in_features: int
+    features: int
+    kernel_axes: LogicalAxes | None
 
     def low_rank(self) -> LowRank | None: ...
 
@@ -250,14 +257,14 @@ def _scaled_whole(matrix: jax.Array | formats.NvFp4) -> bool:
             and recipe_takes_experts(matrix))
 
 
-def _bank_variants(banks: Iterable[AdaptedBank]) -> Variants | None:
+def _bank_variants(banks: Iterable[ExpertBank]) -> Variants | None:
     """The adapters a layer's rows run under, of an adapter set over any of its `banks`; None for none."""
     return next((found for bank in banks if (found := bank.variants()) is not None), None)
 
 
 @dataclasses.dataclass(frozen=True)
 class BankReads:
-    """What an expert layer's dispatch reads of its banks (`AdaptedBank`, its projections in order) past
+    """What an expert layer's dispatch reads of its banks (`ExpertBank`, its projections in order) past
     their kernels, `ExpertMLP`'s and `value_experts.RoutedValues`' one wiring of them: the `kernels` as it
     reads them (`_kept_apart`), each bank's adapter update (`ExpertLinear.low_rank`), the experts an adapter
     trains whole that run apart (`ExpertLinear.kept`) over their axes (`ExpertLinear.slice_axes`), and the
@@ -271,7 +278,7 @@ class BankReads:
     count: int
 
     @classmethod
-    def of(cls, banks: Sequence[AdaptedBank], kernels: tuple, count: int) -> Self:
+    def of(cls, banks: Sequence[ExpertBank], kernels: tuple, count: int) -> Self:
         """The reads of `banks`, `kernels` their kernels as the layer hands them to its dispatch."""
         updates = tuple(bank.low_rank() for bank in banks)
         variants = _bank_variants(banks)
@@ -310,5 +317,5 @@ class BankReads:
                   if own is not None))
 
 
-__all__ = ["AdaptedBank", "BankReads", "KeepsExperts", "Kept", "KeptSite", "StackedLeaf", "beside_kept",
+__all__ = ["BankReads", "ExpertBank", "KeepsExperts", "Kept", "KeptSite", "StackedLeaf", "beside_kept",
            "stated_updates", "with_slices"]
