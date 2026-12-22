@@ -104,7 +104,6 @@ from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
 from dew.inference.engine import Waiting, checked, normalized, reloaded, settled
-from dew.inference.pages import laid
 from dew.inference.prefix_store import Kind, Opening, next_read, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
@@ -1407,9 +1406,9 @@ class Server:
         def starts(row: Row) -> set[int]:
             shared = (len(part.shared(row.prompt, row.salt)) * part.size for part in parts)
             now = max(row.prefilled, *shared, 0)
-            later = [part.promised(row.prompt, row.salt) * part.size for part in parts]
-            read = [] if row.fetch is None else [row.fetch.pages * parts[0].size]
-            return {now, *(max(now, start) for start in (*later, *read))}
+            read = 0 if row.fetch is None else row.fetch.pages
+            later = (max(part.promised(row.prompt, row.salt), read) * part.size for part in parts)
+            return {now, max(now, *later, 0)}
 
         return [tuple(size) for size in self.sizes.admitted(
             [(row, self._pieces(row, start=start)) for row in waiting for start in sorted(starts(row))],
