@@ -15,7 +15,6 @@ import re
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -362,26 +361,11 @@ def cpu_class() -> str:
 
 
 def device_class(network: bool = False, *, timeout: float | None = None) -> str:
-    """The class a task's results belong to: on a CUDA lane (`JAX_PLATFORMS`, as tests/lane_environment.py
-    reads it) the models of the GPUs it sees as the driver names them, before the CPU's class, whose float32
-    the lane's CPU devices compute (`cpu_class`); else the CPU's class alone. A network lane's (`gpu_lane`) is
-    a class of its own, `network` after it: its records hold the network-marked tests alone, run with the Hub
-    open, apart from the same file's other tests and their peaks."""
-    if "cuda" not in os.environ.get("JAX_PLATFORMS", "").split(","):
-        held = cpu_class()
-    else:
-        models = gpu_query("name", timeout=timeout)
-        held = "-".join([*(re.sub(r"[^A-Za-z0-9.]+", "-", model) for model in sorted(set(models))),
-                         cpu_class()])
-    return f"{held}-network" if network else held
+    """The class a task's results belong to (host.py's `device_class`)."""
+    return digests.host().device_class(network, cpu=cpu_class(), timeout=timeout)
 
 
-def gpu_query(field: str, *, timeout: float | None = None) -> list[str]:
-    """`nvidia-smi`'s `field` of each GPU this process sees (`CUDA_VISIBLE_DEVICES`, when set)."""
-    given = os.environ.get("CUDA_VISIBLE_DEVICES")
-    return subprocess.run(["nvidia-smi", f"--query-gpu={field}", "--format=csv,noheader,nounits",
-                           *(["-i", given] if given else [])], capture_output=True, text=True,
-                          check=True, timeout=timeout).stdout.split("\n")[:-1]
+gpu_query = digests.host().gpu_query
 
 
 @functools.cache
@@ -491,12 +475,6 @@ def own_tests(name: str, tests: dict[str, float]) -> dict[str, float]:
     return session.own(session.standing(name, tests), sites(name))
 
 
-def durations_record(path: Path = invocation.DURATIONS) -> dict[str, float]:
-    """The durations record (`invocation.DURATIONS`, or the one at `path`): each test's node id and its cost
-    (`session.cost`)."""
-    return session.costs(path)
-
-
 def members(name: str, split: str, reading: Reading | None = None, *, evenly: bool = False) -> list[str]:
     """The node ids split.py cuts into group `split` ("G/N") of test file `name`'s recorded tests but its
     sites' (`own_tests`), once a reading (`Reading.cut`): as the task's groups are cut, by their record's
@@ -600,28 +578,34 @@ def looked_entry(path: str, looked: str) -> bool:
             or (parent == looked and entry.partition(".")[0] == "__init__"))
 
 
-def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[str] | None:
-    """What row `row_name` of a check-1 site's task ran on (`invocation.SITE`), given what its own run
-    executed and read (`depends`, None where that is not known): a map task's own, kept among its artifacts
-    for its judge, which reads every one of its map tasks' among its inputs and keys on them with its own
-    (`cache_key`), so the site's key covers what its draws ran, which the judge runs none of (an arm run as
-    given, a branch of a later seed): its first wave's map tasks', and its later waves' where they ran
-    (`costs.waves_of`), and each cell's drawn alone (`cell_task`), every draw its pool holds keyed; None where
-    one of those is not known or not found. Any other row's, as it is."""
+def drawn_inputs(python: str, row_name: str, depends: list[str] | None) -> None:
+    """Keep what check-1 map task `row_name` ran on (`depends`, None where that is not known) among its
+    artifacts, for its judge (`site_inputs`)."""
     _, name, group = parsed_row(row_name)
     site = invocation.SITE.fullmatch(group)
-    if site is None:
+    assert site is not None and site["start"] is not None, row_name
+    test, span = site["test"], (int(site["start"]), int(site["stop"]))
+    cell = drawn_cell(test, [name])
+    task = (site_task(python, name, test, span) if cell is None
+            else f"{cell_task(python, name, test.partition('[')[0], cell)}-draws-{span[0]}-{span[1]}")
+    kept = armada_dir("ARMADA_ARTIFACTS", ARTIFACTS) / f"{task}.inputs.json"
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_text(json.dumps(depends))
+
+
+def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[str] | None:
+    """What row `row_name` of a check-1 site's task ran on (`invocation.SITE`), given what its own run
+    executed and read (`depends`, None where that is not known): a judge's is its own and every one of its map
+    tasks' (`drawn_inputs`), which it keys on with its own (`cache_key`), so the site's key covers what its
+    draws ran, which the judge runs none of (an arm run as given, a branch of a later seed): its first wave's
+    map tasks', and its later waves' where they ran (`costs.waves_of`), and each cell's drawn alone
+    (`cell_task`), every draw its pool holds keyed; None where one of those is not known or not found. Any
+    other row's, a map task's among them, as it is."""
+    _, name, group = parsed_row(row_name)
+    site = invocation.SITE.fullmatch(group)
+    if site is None or site["start"] is not None:
         return depends
     test = site["test"]
-    if site["start"] is not None:
-        span = (int(site["start"]), int(site["stop"]))
-        cell = drawn_cell(test, [name])
-        task = (site_task(python, name, test, span) if cell is None
-                else f"{cell_task(python, name, test.partition('[')[0], cell)}-draws-{span[0]}-{span[1]}")
-        kept = armada_dir("ARMADA_ARTIFACTS", ARTIFACTS) / f"{task}.inputs.json"
-        kept.parent.mkdir(parents=True, exist_ok=True)
-        kept.write_text(json.dumps(depends))
-        return depends
     # Each map task's inputs, an attempt again's beside the first's, by the directory its artifacts are in,
     # the cell it drew alone ("" for the site whole, `cell_task`) and the span it drew, whatever cut the plan
     # made of its units (`cut_draws`).
@@ -919,10 +903,6 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
 
 MIRRORED = (
     "tools/armada/prepares.py",
-    "tools/armada/peaks.py",
-    "tools/armada/progress.py::_peaks",
-    "tools/armada/progress.py::task_scoped",
-    "tools/armada/progress.py::task_peak",
     "tools/armada/eligibility.py::pytest_collection_finish",
     "tools/armada/eligibility.py::pytest_sessionfinish",
     "tools/armada/eligibility.py::_write",
@@ -933,7 +913,7 @@ MIRRORED = (
         "moved_peak", "heavy_files", "sized",
     )),
 )
-"""Planner-only and peak-provenance helpers whose decisions do not change pass/fail test execution; kept
+"""Planner-only helpers whose decisions do not change pass/fail test execution; kept
 outside `invocation.WHOLE_HARNESS` so updating them never forces a shared result-cache rebuild."""
 
 
@@ -953,9 +933,9 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     row is written only within the epoch it began in (`began_in`, `epochs_of`): one a red run rotated while
     it ran is an older verdict, and is kept nowhere (row 12180). Every green row's read and write within
     `until` where one is given (a dry prepare's task's shared budget, row 13014), a write past it not made;
-    each red row's epoch ended first, whatever the time, on each class it revokes (`reds`, `revokers`), what
-    it ran on kept already (`evidenced`), and `Unread` raised where the Worker took a red's revocation
-    nowhere.
+    each red row's epoch ended first, whatever the time, on each class it revokes (`reds`, `revokers`), and
+    `Unread` raised where the Worker took a red's revocation nowhere; then what each red ran on sealed
+    (`sealed`) and kept by its epochs (`kept_evidence`), before any other record is made.
     Returns the green rows whose baseline the store did not take (`baselined`), which stand stale
     (`unbaselined`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
@@ -970,25 +950,36 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
              for row_ in rows]
     unrevoked = [f"{reds[row_['name']][0]} on {each}" for row_, began in
                  zip(rows, ended, strict=True) for each, name in began.items() if name == UNREAD]
-    executed, opened = watched_runs(python, log, opened)
+    executed = followed.recorded(log, installed(python), MIRRORED)
+    if opened is not None:
+        recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
+        opened = opened | native_inputs(opened, recorded)
+    # Each red's run first, what it ran on sealed, then sent, before the store is asked for anything else.
+    runs: dict[str, Run] = {}
+    for row_ in (each for each in rows if each["name"] in reds):
+        place, names = reds[row_["name"]]
+        runs[row_["name"]] = run_of(python, row_, place, executed, opened, changed)
+        sealed(python, runs[row_["name"]], names)
     for row_, began in zip(rows, ended, strict=True):
-        name = parsed_row(row_["name"])[1]
+        if row_["name"] in runs:
+            kept_evidence(python, runs[row_["name"]], began, token, until)
+    for row_, began in zip(rows, ended, strict=True):
+        run = runs.get(row_["name"]) or run_of(python, row_, row_["name"], executed, opened, changed)
         # A test node's row (`file::test`) keeps its file's record, the one its process's log holds.
-        file = grading.owning(name)
-        ran, why, read = run_of(python, row_, executed, opened, changed)
+        file = grading.owning(parsed_row(row_["name"])[1])
+        ran, why = run.ran, run.why
         # A check-1 site's map task is never reused (ci.py's `unrun`): its inputs are its judge's, kept among
-        # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day).
+        # its artifacts, and a record of it is read by none (2026-11-25: ~196,000 a day).
         site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
         if site is not None and site["start"] is not None:
+            drawn_inputs(python, row_["name"], ran["depends"])
             continue
         if ran["depends"] is not None and file in unkeyed:
             why.append("its dry prepare collected otherwise than the durations record (unkeyed)")
         if row_["exitCode"] == 0 and file not in executed:
             continue
         green = row_["exitCode"] == 0 and ran["depends"] is not None
-        # Its key's parts, kept by their digests, so a later lookup that misses names the part that changed.
-        split = parsed_row(row_["name"])[2]
-        parts = None if ran["depends"] is None else key_parts(name, split, ran["depends"])
+        parts = run.parts
         # A dry prepare's group of a file whose collection is not its record's (`unkeyed`, split.py) keeps no key:
         # the plan, which cuts by the record alone, cuts the file otherwise (`prepares.prepared_cut`).
         key = hashed(common, parts) if green and file not in unkeyed and parts is not None else None
@@ -998,17 +989,16 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             current = None
         elif (current := epoch_ran_in(python, row_["name"], held, common, token, began_in, until)) is None:
             continue
-        digests = None if parts is None else part_digests(parts)
         stated = (why or None) if key is None and row_["exitCode"] == 0 else None
         # A pending publication or outbox revocation belongs to this execution, not to a reusable stored row.
         kept_row = {k: v for k, v in row_.items() if k not in ("prepare_publication", "pending_revocations")}
         body = json.dumps({"key": key, "why": stated,
                            "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
-                           "parts": digests,
+                           "parts": run.digests,
                            **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
                               else {}),
                            "shared": SHARED_PARTS.get(common),
-                           **({"read": read} if ran["depends"] is None and read is not None else {}),
+                           **({"read": run.read} if ran["depends"] is None and run.read is not None else {}),
                            "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
                            "arena": ran.get("arena") if row_["exitCode"] == 0 else None,
                            "epoch": current}).encode()
@@ -1030,21 +1020,42 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     return unnamed
 
 
-def watched_runs(python: str, log: Path, opened: set[str] | None) -> tuple[dict[str, dict], set[str] | None]:
-    """What each file's process logged that it ran (`followed.recorded`), and what the task's watch saw
-    opened, with the native files those runs read (`native_inputs`)."""
-    executed = followed.recorded(log, installed(python), MIRRORED)
-    if opened is not None:
-        recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
-        opened = opened | native_inputs(opened, recorded)
-    return executed, opened
+@dataclasses.dataclass
+class Run:
+    """A row's run, resolved once (`run_of`) for its record and, where it is red, for its evidence."""
+
+    place: str
+    """The row whose key covers its inputs: its own, or the one it revokes (`revocation`)."""
+    ran: dict
+    """Its file's run as its process logged it, its `depends` every input that key covers, None if unknown."""
+    why: list[str]
+    """Each reason those are unknown."""
+    read: list[str] | None
+    """What the run read, for a row that keys on nothing."""
+
+    @functools.cached_property
+    def parts(self) -> list[tuple[str, bytes]] | None:
+        """Its key's parts, None where its inputs are unknown."""
+        _, name, split = parsed_row(self.place)
+        return None if self.ran["depends"] is None else key_parts(name, split, self.ran["depends"])
+
+    @functools.cached_property
+    def digests(self) -> dict[str, str] | None:
+        """Its parts' digests, by which a later lookup that misses names the part that changed."""
+        return None if self.parts is None else part_digests(self.parts)
+
+    @functools.cached_property
+    def evidence(self) -> bytes | None:
+        """What a red ran on, on its own tree: a later lookup lets an earlier green stand past it only where
+        some of it differs there (planning.py's `outlasts`); none kept, it revokes."""
+        return None if self.digests is None else json.dumps(
+            {"depends": self.ran["depends"], "parts": self.digests}).encode()
 
 
-def run_of(python: str, row_: Mapping, executed: Mapping[str, dict], opened: set[str] | None,
-           changed: Collection[str]) -> tuple[dict, list[str], list[str] | None]:
-    """Row `row_`'s run, from its task's `watched_runs` and what the task wrote (`changed`): its file's
-    run, whose `depends` is every input the row keys on (`site_inputs`), None where that is not known; each
-    reason it is not; and what the run read, for a row that keys on nothing."""
+def run_of(python: str, row_: Mapping, place: str, executed: Mapping[str, dict], opened: set[str] | None,
+           changed: Collection[str]) -> Run:
+    """Row `row_`'s run, whose inputs row `place`'s key covers: what its file's process logged that it ran
+    (`executed`), what the task's watch saw opened (`opened`) and what the task wrote (`changed`)."""
     _, name, split = parsed_row(row_["name"])
     file = grading.owning(name)
     ran = executed.get(file, {"depends": None, "reads": [], "peak": None, "shares": 0, "pools": 0})
@@ -1066,40 +1077,37 @@ def run_of(python: str, row_: Mapping, executed: Mapping[str, dict], opened: set
     judged = ran["depends"] if site is None else site_inputs(python, row_["name"], ran["depends"])
     if ran["depends"] is not None and judged is None:
         why.append("its check-1 site's judge ran over map tasks not drawn whole")
-    return {**ran, "depends": judged}, why, read
+    return Run(place, {**ran, "depends": judged}, why, read)
 
 
-def evidenced(python: str, rows: list[dict], reds: Reds, log: Path, opened: set[str] | None,
-              changed: Collection[str], until: float) -> None:
-    """Keep what each red of `rows` ran on (`kept_evidence`) by the names of the epochs it is to begin
-    (`reds`, `revocations`), before anything tells of one: a task ended in between has begun none, and every
-    epoch that begins finds its evidence kept, where it could be. No red's is begun past `until`: its verdict
-    waits on this, and one its task had no time left to write would revoke nothing."""
-    if not reds or time.monotonic() >= until:
+def sealed(python: str, run: Run, names: Mapping[str, str]) -> None:
+    """Leave red run `run`'s evidence for its node's agent (`records.left`) by each epoch it is to begin
+    (`names`, by class), which publishes it wherever the task ends from here on: cancelled, or out of time
+    before its own upload (`kept_evidence`). Left nowhere, it is that upload's alone."""
+    if run.evidence is None:
         return
-    token = os.environ["DEW_XLA_CACHE_TOKEN"]
-    read_tables(token, until)
-    executed, opened = watched_runs(python, log, opened)
-    for row_ in rows:
-        if row_["name"] in reds and time.monotonic() < until:
-            place, names = reds[row_["name"]]
-            depends = run_of(python, row_, executed, opened, changed)[0]["depends"]
-            kept_evidence(python, place, names, depends, token, until)
+    for each, name in names.items():
+        try:
+            records.left(red_key(python, run.place, each, name), run.evidence)
+        except OSError as error:
+            print(f"run_keys: what {run.place}'s red ran on was not left for its node to publish: {error}",
+                  file=sys.stderr)
 
 
-def kept_evidence(python: str, place: str, names: Mapping[str, str], depends: list[str] | None,
-                  token: str, until: float | None) -> None:
-    """What a red that revokes row `place` ran on, on its own tree, kept by the name of its epoch on each
-    class (`names`): a later lookup lets an earlier green stand past it only where some of it differs there
-    (planning.py's `outlasts`); none kept, it revokes. Its parts are `place`'s, whose lookups weigh them: by a
-    map task's own split, every judge would read as run on other inputs than it."""
-    if depends is None:
-        return
-    _, name, split = parsed_row(place)
-    digests = part_digests(key_parts(name, split, depends))
-    evidence = json.dumps({"depends": depends, "parts": digests}).encode()
-    for each, epoch_name in names.items():
-        written(red_key(python, place, each, epoch_name), token, evidence, until=until)
+def kept_evidence(python: str, run: Run, began: Mapping[str, str], token: str, until: float | None) -> None:
+    """Keep red run `run`'s evidence by each epoch it begins (`began`, by class, `revokers`), and take back
+    what `sealed` left for the node's agent where it is kept. Its parts are its `place`'s, whose lookups weigh
+    them: by a map task's own split, every judge would read as run on other inputs than it."""
+    for each, name in began.items():
+        if name == UNREAD or run.evidence is None:
+            continue
+        key = red_key(python, run.place, each, name)
+        if written(key, token, run.evidence, until=until) and (left := records.spooled(key)) is not None:
+            try:
+                left.unlink(missing_ok=True)
+            except OSError as error:
+                print(f"run_keys: {left} stays for the node's agent, which writes it again: {error}",
+                      file=sys.stderr)
 
 
 def epoch_ran_in(python: str, row_name: str, held: str, common: str, token: str,

@@ -234,8 +234,7 @@ def epoch(python: str, row_name: str, held: str, common: str, token: str,
 
 EPOCH_SECONDS = 30.0
 """The longest a recording run reads its rows' epochs before its pytest (`epochs_of`): what is left past it is
-read as `UNREAD`, its rows published green by no run. And the longest its reds' evidence holds back its
-verdict (running.py's `_record_and_flush`): a red whose evidence is not kept by then revokes on every tree."""
+read as `UNREAD`, its rows published green by no run."""
 
 
 def epochs_of(python: str, names: list[str], common: str, held: str, until: float) -> dict[str, str | None]:
@@ -367,6 +366,37 @@ def written(key: str, token: str, body: bytes, tries: int = RECORD_TRIES, until:
             print(f"the test cache refused {key}: {error}", file=sys.stderr)
             return False
     return False
+
+
+def spooled(key: str) -> Path | None:
+    """Where this task leaves record `key` for its node's agent, which publishes what it finds there once the
+    task has ended, however it ended, and never over one already kept (dew-ops' compile_spool.py); None where
+    no agent publishes to the store this process writes, as outside a train's task: a GPU session has
+    artifacts of its own and no such agent."""
+    artifacts, published = os.environ.get("ARMADA_ARTIFACTS"), os.environ.get("DEW_COMPILE_OUTBOX_STORE")
+    if not artifacts or not published or published != os.environ.get("DEW_XLA_CACHE_URL"):
+        return None
+    return Path(artifacts, "compile-cache-outbox", key)
+
+
+def left(key: str, body: bytes) -> bool:
+    """Leave record `key`, whose content is `body`, for the agent (`spooled`), whether one publishes it: whole
+    or not at all, and the first writer's where the name is taken. An OSError where it cannot be written."""
+    path = spooled(key)
+    if path is None:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(f".new-{uuid.uuid4().hex}")
+    try:
+        with part.open("xb") as written_:
+            written_.write(body)
+            written_.flush()
+            os.fsync(written_.fileno())
+        with contextlib.suppress(FileExistsError):
+            os.link(part, path)
+    finally:
+        part.unlink(missing_ok=True)
+    return True
 
 
 def listed(prefix: str, token: str) -> list[str]:

@@ -90,4 +90,3 @@ def audio_weights(
     check_shapes(((path, native_shape(path, tensors[name].shape)) for name, path in paths.items()),
                  _audio_template(config))
     return placed(tensors, paths.__getitem__, param_dtype)
-

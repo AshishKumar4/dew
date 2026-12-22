@@ -1172,12 +1172,6 @@ class Decide(SavedRunTask, InItsForm):
                                None if held is None else max(shape.length, held), trained=False),
                        bins=shape.rows)
 
-    def compile_scoring(self, variables: Variables | None = None, *,
-                        confidence_exit: ConfidenceExit | None = None) -> tuple[PassShape, ...]:
-        """Warm every text shape whose option width is known. A server of a known workload can
-        instead warm the exact passes its queue will run (`ScoringServer.compile_waiting`)."""
-        return self._compiled(variables, self._probes(), confidence_exit)
-
     def _probes(self) -> tuple[PlannedPass[Encoded], ...]:
         if self.budget.options is None:
             return ()

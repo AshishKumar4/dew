@@ -94,4 +94,3 @@ class Release:
             write_atomically(path, json.dumps(record, indent=2))
         else:
             path.unlink(missing_ok=True)
-

@@ -29,8 +29,6 @@ from interop_support import assert_transformer_exports, extract_fixture, fixture
 from model_support import attending
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 
-from dew.interop.diffusion import z_image_fields, z_image_path
-from dew.nn.backbones.z_image import ZImageTransformer
 from dew.nn.inputs import DenoisingCondition
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,7 +63,7 @@ def nhwc(latents):
 
 
 def load(source, name):
-    return source_transformer(source, name, ZImageTransformer, z_image_fields, z_image_path)
+    return source_transformer(source, name, "z_image")
 
 
 def z_image_walk(model, params, lengths):

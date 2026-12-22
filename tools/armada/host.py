@@ -95,3 +95,26 @@ def cpu_class(cpuinfo: str | None = None) -> str:
         return "-".join(fields.get(key, "unknown") for key in _ARM)
     named = "-".join((platform.system(), platform.machine(), platform.processor()))
     return re.sub(r"[^A-Za-z0-9.]+", "-", named)
+
+
+def gpu_query(field: str, *, timeout: float | None = None) -> list[str]:
+    """`nvidia-smi`'s `field` of each GPU this process sees (`CUDA_VISIBLE_DEVICES`, when set)."""
+    given = os.environ.get("CUDA_VISIBLE_DEVICES")
+    return subprocess.run(["nvidia-smi", f"--query-gpu={field}", "--format=csv,noheader,nounits",
+                           *(["-i", given] if given else [])], capture_output=True, text=True,
+                          check=True, timeout=timeout).stdout.split("\n")[:-1]
+
+
+def device_class(network: bool = False, *, cpu: str | None = None, timeout: float | None = None) -> str:
+    """The class a task's results belong to: on a CUDA lane (`JAX_PLATFORMS`, as tests/lane_environment.py
+    reads it) the models of the GPUs it sees as the driver names them, before the CPU's class (`cpu`, this
+    host's by default), whose float32 the lane's CPU devices compute (`cpu_class`); else the CPU's class
+    alone. A network lane's (`gpu_lane`) is a class of its own, `network` after it: its records hold the
+    network-marked tests alone, run with the Hub open, apart from the same file's other tests and their
+    peaks. Here, not among the CI's keys: every check-1 draw records its class (tests/map_judge.py), and
+    keys on each tool it loads to name it."""
+    held = cpu_class() if cpu is None else cpu
+    if "cuda" in os.environ.get("JAX_PLATFORMS", "").split(","):
+        models = gpu_query("name", timeout=timeout)
+        held = "-".join([*(re.sub(r"[^A-Za-z0-9.]+", "-", model) for model in sorted(set(models))), held])
+    return f"{held}-network" if network else held

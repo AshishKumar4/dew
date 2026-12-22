@@ -160,11 +160,6 @@ def _publishing():
         raise _NoRoom("scoring programs exceed device memory") from error
 
 
-def admitted_passes(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> list[bool]:
-    """Whether each candidate pass fits its devices (`admitted_shares`)."""
-    return [share is not None and share >= 1 for share in admitted_shares(mesh, attempts)]
-
-
 def admitted_shares(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> list[float | None]:
     """The share of each candidate pass's rows its devices hold room for, 1 where it fits, the least any
     process reads: compiled together, a refused group split to find which pass needs less room. A pass short

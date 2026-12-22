@@ -810,11 +810,11 @@ def _values_erased(hooks: Hooks, given: dict, state, query, key, value, work):
     return jnp.sum(transposed * query[..., None, :], axis=-1), jnp.swapaxes(transposed, -1, -2)
 
 
-def _one_tap(hooks: Hooks, conv: Conv, operands: Step, given: dict, dtype):
+def _one_tap(hooks: Hooks, conv: Conv, operands: Step, given: dict, dtype, *, outputs: bool = True):
     """`step` of a one-tap `conv`: its token scaled by the taps and activated in at least fp32, as the
     launch's prologue sums one term, kept in that precision as the prologue keeps it, then the launch
     without a conv, the output in the token's dtype unless `dtype` names another, the empty history
-    returned as it came."""
+    returned as it came; without `outputs` (a fold's), the state-only launch and no output."""
     token = given['token']
     value_heads, key_width, value_width = given['state'].shape[1:]
     key_heads = _pieces(value_heads, key_width, value_width, token.shape[-1])
@@ -825,8 +825,9 @@ def _one_tap(hooks: Hooks, conv: Conv, operands: Step, given: dict, dtype):
     query, key, value = _split(_activated(pre, conv), conv, key_heads, value_heads, key_width, value_width)
     unconvolved = dataclasses.replace(operands, token=None, held=None, taps=None, conv_bias=None,
                                       query=query, key=key, value=value)
-    out, _, state = step(dataclasses.replace(hooks, conv=None), unconvolved,
-                         dtype=token.dtype if dtype is None else dtype)
+    # The launch alone: the outer binding (`step`, `steps`) owns its meaning.
+    out, _, state = _launched(dataclasses.replace(hooks, conv=None), unconvolved,
+                              dtype=token.dtype if dtype is None else dtype, outputs=outputs)
     return out, given['held'], state
 
 
@@ -858,36 +859,44 @@ ENTERING = ('state', 'held')
 """The operands of a token that enter it from the ones before, not its own: its state and its history."""
 
 
-def steps(hooks: Hooks, operands: Step, *, dtype=None):
+def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outputs: bool = True):
     """`(output [rows, S, Hv, Dv], histories [S, rows, K - 1, C] or None, states [S, rows, Hv, Dk, Dv])` of
     `S` decode tokens in turn, a speculative block's one verify (`kv_cache.staged`): `step`'s operands, each
     token's own on an axis after the rows (its `active` `[rows, S]`) and the first's `ENTERING` as `step`
     takes them, the history and the state after each token as the cache holds them, which the next enters
-    with. One launch where a program of the template's step holds its block of the state in shared memory
-    (`templates.recurrence.step.steps`), the state read once whatever `S`, else a launch a token, each
-    token's bits `step`'s either way. Bound as `step` is, its meaning `step_reference` a token at a time."""
+    with; with `last`, those after the last token alone (`[rows, K - 1, C]`, `[rows, Hv, Dk, Dv]`), an idle
+    token's leaving them as they were: what a row keeps of its accepted tokens (`folded`). One launch where
+    a program of the template's step holds its block of the state in shared memory
+    (`templates.recurrence.step.steps`), the state read once whatever `S` and, with `last`, written once,
+    else a launch a token, each token's bits `step`'s either way; without `outputs` (a fold, `last`), the
+    output None, which the launch neither norms nor stores. Bound as `step` is, its meaning `step_reference`
+    a token at a time."""
     if hooks.ranks > 1:
         raise NotImplementedError(f"decode tokens of {hooks.ranks} ranks: a token's step takes one op token, "
                                   "its ranks the caller's (Mamba-3's `step_mamba3`)")
 
     def portable(rows, parameters):
-        return _in_turn(functools.partial(step_reference, hooks, dtype=dtype), _joined(rows, parameters))
+        return _in_turn(functools.partial(step_reference, hooks, dtype=dtype), _joined(rows, parameters),
+                        last=last, outputs=outputs)
 
     def launched(rows, parameters):
         given = _joined(rows, parameters)
         if _referenced(hooks):
             return portable(rows, parameters)
         if _held_whole(hooks, given):
-            return _launched(hooks, given, dtype=dtype, tokens=True)
-        return _in_turn(functools.partial(_launched, hooks, dtype=dtype), given)
+            return _launched(hooks, given, dtype=dtype, tokens=True, last=last, outputs=outputs)
+        return _in_turn(functools.partial(_launched, hooks, dtype=dtype, outputs=outputs), given, last=last,
+                        outputs=outputs)
 
     stepped = bind(Statement("test_the_decode_step_holds_every_order", meaning=portable),
                    Realization(launched, launch=True))
     return stepped(*_parted(operands))
 
 
-def _in_turn(stepped, operands: Step):
-    """`steps`' outputs of `operands`, `stepped` a token at a time from what the one before it left."""
+def _in_turn(stepped, operands: Step, *, last: bool = False, outputs: bool = True):
+    """`steps`' outputs of `operands`, `stepped` a token at a time from what the one before it left: the
+    history and the state after each token, or after the last alone (`last`), carried and not stacked; the
+    output None without `outputs`."""
     own = {field.name: jnp.moveaxis(operand, 1, 0) for field in dataclasses.fields(operands)
            if field.metadata == ROW and field.name not in ENTERING
            and (operand := getattr(operands, field.name)) is not None}
@@ -895,10 +904,12 @@ def _in_turn(stepped, operands: Step):
     def one(entering, token):
         state, held = entering
         out, held, state = stepped(dataclasses.replace(operands, state=state, held=held, **token))
-        return (state, held), (out, held, state)
+        each = {'out': out} if outputs else {}
+        return (state, held), (each if last else {**each, 'held': held, 'state': state})
 
-    out, histories, states = jax.lax.scan(one, (operands.state, operands.held), own)[1]
-    return jnp.moveaxis(out, 0, 1), histories, states
+    (state, held), stacked = jax.lax.scan(one, (operands.state, operands.held), own)
+    out = jnp.moveaxis(stacked['out'], 0, 1) if outputs else None
+    return (out, held, state) if last else (out, stacked['held'], stacked['state'])
 
 
 def _held_whole(hooks: Hooks, operands: Step) -> bool:
@@ -936,19 +947,75 @@ def _joined(rows: Step, parameters: Step) -> Step:
                                         if field.metadata != ROW})
 
 
-def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False):
-    """`step`'s launch on its operands, or over `tokens` `steps`': the recurrence template's decode step on
-    Mosaic GPU (`templates.recurrence.step`), interpreted off a GPU, on each shard of the rows
-    (`manual_map`): a launch left to the partitioner gathers its operands to every device; a one-tap conv's
-    token taken as a scale first."""
+def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
+    """Whether `step` maps directly onto `rime.recurrence_step`."""
+    from dew._rime import composites
+
+    return (composites.rime_composites_supported()
+            and hooks.conv is None and hooks.output is None
+            and hooks.reads == 'after' and not hooks.own_weight and hooks.erase == 'tied'
+            and not hooks.value_decay and hooks.ranks == 1 and hooks.turns == 0
+            and hooks.substeps == 1 and hooks.coupled is None
+            and hooks.decay in ('none', 'scalar', 'vector')
+            and (hooks.delta or not hooks.gated_write)
+            and operands.state.dtype == jnp.float32
+            and operands.value is not None
+            and operands.value.dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
+
+
+def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
+    """Run one shard's decode step through `rime.recurrence_step`."""
+    from dew._rime import composites
+
+    given = read(hooks, local_operands)
+    val_leaf = local_operands.value
+    assert val_leaf is not None
+    io_dtype = val_leaf.dtype
+    work = jnp.float32
+    query, key, value, _ = _prologue(hooks, given, work)
+    log_g, beta = log_gates(hooks, given, work, local_operands.active)
+    step_dtype = work if (hooks.l2norm or hooks.scale is not None) else io_dtype
+    decay_tag = ("none" if hooks.decay == "none"
+                 else "per_head" if hooks.decay == "scalar" else "per_key_dim")
+    extra: list[jax.Array] = []
+    if log_g is not None:
+        # `rime.recurrence_step` takes base-2 log decay (`ex2.approx.f32`).
+        extra.append((log_g * jnp.float32(1.0 / math.log(2.0))).astype(jnp.float32))
+    if hooks.delta and beta is not None:
+        extra.append(beta.astype(jnp.float32))
+    if hooks.skip:
+        extra.append(given["skip"].astype(jnp.float32))
+    accurate = generation.numerics().forms == "accurate"
+    out, state_out = composites.recurrence_step(
+        query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
+        local_operands.state, *extra, decay=decay_tag, delta_rule=hooks.delta,
+        has_skip=hooks.skip, has_state_in=True, has_state_out=True, accurate=accurate)
+    if local_operands.active is not None:
+        active = jnp.asarray(local_operands.active, bool)
+        state_out = jnp.where(active.reshape(-1, *([1] * (state_out.ndim - 1))), state_out,
+                              local_operands.state)
+        out = jnp.where(active[:, None, None], out, jnp.zeros((), out.dtype))
+    return out.astype(io_dtype if dtype is None else dtype), None, state_out
+
+
+def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last: bool = False,
+              outputs: bool = True):
+    """`step`'s launch on its operands, or over `tokens` `steps`' (what the last alone leaves, `last`):
+    `rime.recurrence_step` where eligible for a single token with its output (`outputs`), else the recurrence
+    template on Mosaic GPU (`templates.recurrence.step`, a state-only launch without `outputs`), interpreted
+    off a GPU, on each shard of the rows (`manual_map`): a launch left to the partitioner gathers its
+    operands to every device; a one-tap conv's token taken as a scale first."""
     from .templates.recurrence import mainloop, step as template
 
     given = read(hooks, operands)
     if hooks.conv is not None and given['held'].shape[1] == 0:
-        return _one_tap(hooks, hooks.conv, operands, given, dtype)
-    family, interpret = mainloop.issued(jnp.float32)
-    launch = functools.partial(template.steps if tokens else template.step, hooks, dtype=dtype,
-                               family=family, interpret=interpret)
+        return _one_tap(hooks, hooks.conv, operands, given, dtype, outputs=outputs)
+    if not tokens and outputs and _rime_step_eligible(hooks, operands):
+        launch = functools.partial(_rime_step_local, hooks, dtype=dtype)
+    else:
+        family, interpret = mainloop.issued(jnp.float32)
+        launch = functools.partial(functools.partial(template.steps, last=last) if tokens else template.step,
+                                   hooks, dtype=dtype, family=family, interpret=interpret, outputs=outputs)
     batch, heads, _, width = operands.state.shape
     rows, _ = grouped_heads((batch, 1, heads, width), 1)
     names = [field.name for field in dataclasses.fields(Step) if getattr(operands, field.name) is not None]
@@ -959,8 +1026,8 @@ def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False):
     def local(*arrays):
         return launch(dataclasses.replace(operands, **dict(zip(names, arrays, strict=True))))
 
-    # What each token leaves, the tokens leading where the launch takes several.
-    left = P(None, rows) if tokens else P(rows)
+    # What each token leaves, the tokens leading where the launch takes several and keeps each's.
+    left = P(None, rows) if tokens and not last else P(rows)
     moved = left if hooks.conv is not None else None
     return manual_map(local, specs, (P(rows), moved, left))(*(getattr(operands, name) for name in names))
 

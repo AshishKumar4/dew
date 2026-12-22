@@ -502,7 +502,7 @@ class Prefilling:
         """The executable a call with `arguments` runs, compiled where it is not yet, and whether it states
         its weights settled."""
         placement, admission = arguments[3], arguments[4]
-        key = (placement, _admitted_size(admission), jax_config.trace_context())
+        key = (placement, _admitted_signature(admission), jax_config.trace_context())
         if (held := self._executables.get(key)) is None:
             held = self._executables[key] = settled_executable(self.program.executable, arguments)
         return held
@@ -514,9 +514,12 @@ class Prefilling:
         return self.program.invoked(executable, (*arguments, settled), {}, params, admission, progress)
 
 
-def _admitted_size(admission: Admission | None) -> tuple[tuple[int, ...], ...] | None:
-    """Each of an admission's leaves' shapes, by which a server keeps its programs; None for no admission."""
-    return None if admission is None else tuple(jnp.shape(leaf) for leaf in jax.tree.leaves(admission))
+def _admitted_signature(admission: Admission | None) -> Hashable:
+    """An admission as a program reads it, by which a server keeps its programs: its tree (a prompt's
+    `image_groups` and another's `block_groups` alike shaped are two programs' admissions, row 19396) and
+    each leaf's shape and dtype."""
+    leaves, tree = jax.tree.flatten(admission)
+    return tree, tuple((jnp.shape(leaf), jnp.result_type(leaf)) for leaf in leaves)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1530,7 +1533,7 @@ class Dispatched:
         # A server's head (`Sampling.head`) is one for its life, and static: a program a head. Its placement
         # is static too, and varies (a decoding step's reach, `Dense.reach`; a count of passes a row runs).
         placement, admission, head = arguments[3], arguments[7], arguments[12]
-        key = (placement, _admitted_size(admission), jax_config.trace_context(), head)
+        key = (placement, _admitted_signature(admission), jax_config.trace_context(), head)
         if (held := self._executables.get(key)) is None:
             held = self._executables[key] = self._compiled(arguments)
         return held

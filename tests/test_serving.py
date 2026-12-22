@@ -118,6 +118,21 @@ def test_a_server_decoding_on_one_device_prefills_its_split_rows_through_each_de
         assert_same_draws(ticket.result(), lone)
 
 
+
+def test_a_servers_programs_are_kept_by_their_admissions_trees():
+    """A server keeps a prefill's and a step's programs by their admission as the program reads it: two
+    admissions whose leaves are shaped alike, one carrying a prompt's image groups and the other its block
+    groups, or alike but in a leaf's dtype, are two programs' (row 19396: kept by the leaves' shapes alone,
+    the second ran the first's executable, which takes the first's tree)."""
+    from dew.inference.serving_kernel import _admitted_signature
+
+    tokens = jnp.zeros((2, 4), jnp.int32)
+    images, blocks = ({"tokens": tokens, name: jnp.full((2, 4), -1, jnp.int32)}
+                      for name in ("image_groups", "block_groups"))
+    assert _admitted_signature(images) != _admitted_signature(blocks)
+    assert _admitted_signature(images) != _admitted_signature({**images, "tokens": tokens.astype(jnp.int16)})
+    assert _admitted_signature(images) == _admitted_signature({**images, "tokens": tokens + 1})
+
 PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8, "gated_streams": 8, "qkvz": 8}
 """Each case's declared draws of the packed layout against the plain one (check 1), sized by `seeds_for` on
 an EPYC 7713 (x86-64-v3, the level that needs most) and a 9684X, the decoder's heads 16 wide."""

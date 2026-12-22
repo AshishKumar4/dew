@@ -148,17 +148,15 @@ class DecisionInputs:
 
     @classmethod
     def collate(cls, rows: Sequence[Encoded], pad: int, *, questions: int | None = None,
-                options: int | None = None, option_slots: int | None = None,
-                context_length: int | None = None, width: int | None = None,
+                options: int | None = None, context_length: int | None = None, width: int | None = None,
                 attention: tuple[tuple[tuple[int, ...], ...], int] | None = None) -> DecisionInputs:
         """Right-pad `rows` into one batch (`pad_token_rows`), one row a window, its question
         and option slots to the widest.
 
         `questions` and `options` widen those slots further, and `width` the
         tokens (`pad_token_rows`, which no row may exceed), to shapes a caller
-        keeps fixed. `option_slots` is the real options a row may hold, a shape
-        a caller keeps fixed too (`compacted`); without it, the batch's most,
-        rounded up to `OPTION_TILE`, where that is fewer than the grid's slots.
+        keeps fixed. The real options a row holds take the batch's most, rounded
+        up to `OPTION_TILE`, where that is fewer than the grid's slots (`compacted`).
         With a `context_length`, each row's context (`Encoded.context`, none
         where it holds none) is padded to that many tokens. Rows in streams are read as their layout's
         `attention` says (`Layout.attention`).
@@ -204,13 +202,9 @@ class DecisionInputs:
         stacked = {name: np.stack([fields[name] for fields in laid]) for name in laid[0]}
         along: dict[str, Any] = {name: jnp.asarray(value) for name, value in stacked.items()}
         real_options = stacked["options"]
-        if option_slots is None:
-            most = int(real_options.reshape(len(rows), -1).sum(axis=1).max())
-            option_slots = -(-max(most, 1) // OPTION_TILE) * OPTION_TILE
-            compact = option_slots < count * width
-        else:
-            compact = True
-        indexed = [compacted(row, option_slots) for row in real_options] if compact else None
+        most = int(real_options.reshape(len(rows), -1).sum(axis=1).max())
+        held = -(-max(most, 1) // OPTION_TILE) * OPTION_TILE
+        indexed = [compacted(row, held) for row in real_options] if held < count * width else None
         slots_of, slotted = ((None, None) if indexed is None else
                              (jnp.asarray(np.stack([slot for slot, _ in indexed])),
                               jnp.asarray(np.stack([real for _, real in indexed]))))

@@ -6,24 +6,21 @@ from collections.abc import Mapping
 
 from dew import _records
 from dew.interop.config_records import NativeFields
-from dew.interop.layouts import ConfigLayout, ConfigPart, Table
+from dew.interop.layouts import ConfigLayout, ConfigPart, Table, block_routes, config_fields, tensor_routes
 from dew.nn.activations import HIDDEN_ACT
 from dew.nn.text_encoders import TOWER_ACTIVATIONS
-from dew.nn.vision.muse_glimmer import MuseGlimmerProjector, MuseGlimmerVision, default_layer_types
+from dew.nn.vision.muse_glimmer import MuseGlimmerVision, default_layer_types
 from dew.registry import Record
 
 from .common import (
+    BLOCK_NORMS,
     ProjectorLayout,
     TowerLayout,
     _vision_section,
     activation_field,
     activation_name,
     attention_maps,
-    block_routes,
-    integer_field,
-    number_field,
     rope_part,
-    tensor_routes,
 )
 
 _TENSORS = {
@@ -34,11 +31,10 @@ _TENSORS = {
 }
 
 
-_BLOCK_MAPS = {**attention_maps("attn", "proj"), ("mlp", "fc1"): ("mlp", "up_proj"),
-               ("mlp", "fc2"): ("mlp", "down_proj")}
+_BLOCK_MAPS = {**attention_maps("attn", "proj"), "mlp.fc1": "mlp/up_proj", "mlp.fc2": "mlp/down_proj"}
 
 
-_MUSE_ROUTES = Table(*tensor_routes(_TENSORS), block_routes(_BLOCK_MAPS, prefix="layers"))
+_MUSE_ROUTES = Table(*tensor_routes(_TENSORS), block_routes(_BLOCK_MAPS, BLOCK_NORMS, prefix="layers"))
 """A Muse Glimmer trunk's tensor names past `vision_tower.`, both ways."""
 
 
@@ -48,7 +44,7 @@ def translate_muse_glimmer_vision_config(hf_config: Mapping[str, object]) -> Rec
     vision = _vision_section(hf_config)
     if vision.get("model_type", "muse_glimmer_vision") != "muse_glimmer_vision":
         raise ValueError(f"vision model_type {vision.get('model_type')!r} is not Muse Glimmer's trunk")
-    fields = _MUSE_CONFIG.read(vision, set(), NativeFields(MuseGlimmerVision, {}))
+    fields = _MUSE_CONFIG.fields(MuseGlimmerVision, vision)
     unknown = sorted(set(_records.strings(fields["layer_types"], "layer_types"))
                      - {"full_attention", "window_attention"})
     if unknown:
@@ -67,12 +63,10 @@ def _read_kinds(vision: Mapping[str, object], used: set[str],
 
 
 _MUSE_CONFIG = ConfigLayout(
-    integer_field("num_hidden_layers", required=True), integer_field("hidden_size", required=True),
-    integer_field("intermediate_size", required=True), integer_field("num_attention_heads", required=True),
-    activation_field(TOWER_ACTIVATIONS, "gelu", "hidden_act"), integer_field("patch_size", required=True),
-    integer_field("patch_temporal", default=2), integer_field("merge_size", default=2),
-    integer_field("pos_emb_height", default=32), integer_field("pos_emb_width", default=32),
-    number_field("layer_norm_eps", default=1e-5),
+    config_fields(MuseGlimmerVision, "num_hidden_layers", "hidden_size", "intermediate_size",
+                  "num_attention_heads", "patch_size", patch_temporal=2, merge_size=2, pos_emb_height=32,
+                  pos_emb_width=32, layer_norm_eps=1e-5),
+    activation_field(TOWER_ACTIVATIONS, "gelu", "hidden_act"),
     # Transformers 5.17 names its grid rotary 'axial' (MuseGlimmerVisionConfig.default_rope_type).
     rope_part(10000.0, axial=True),
     ConfigPart(_read_kinds, lambda tower: {"layer_types": list(tower.layer_types)}))
@@ -110,11 +104,3 @@ MUSE_GLIMMER_PROJECTOR = ProjectorLayout(("vision_adapter.", "vision_projection.
     "fc1.weight": ("adapter", "fc1", "kernel"), "fc2.weight": ("adapter", "fc2", "kernel"),
     "weight": ("projection", "kernel"),
 })
-
-TOWERS = {MuseGlimmerVision: MUSE_GLIMMER_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {MuseGlimmerProjector: MUSE_GLIMMER_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

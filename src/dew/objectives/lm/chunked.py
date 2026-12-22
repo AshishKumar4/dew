@@ -49,6 +49,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew import _cache
 from dew._records import JSON
+from dew.batch import thaw
 from dew.mesh import logical_spec, mesh_axes, spec_axes
 from dew.nn.categorical import (
     TokenGate,
@@ -272,6 +273,8 @@ def model_logits(model, variables, read) -> jax.Array:
     its tokens gave them already."""
     if not reads_states(model):
         return read
+    # A run's frozen leaves are read among its parameters, as its head's are (`head_table`).
+    variables = thaw(variables)
     table = head_table(model, variables)
     if table is None:
         return model.apply(variables, read, method="logits_from_hidden")

@@ -527,7 +527,7 @@ def read_safetensors_slice(
     """Read one small metadata tensor by byte slice from a seekable safetensors `stream` at `offset`."""
     return stored_array(tensor_name, *stored_tensor(stream, tensor_name, offset=offset), filename)
 
-def stored_tensors(source: SourceReference, root: Path, *, folder: str = "") -> LazyTensors[Stored] | None:
+def stored_tensors(source: SourceReference, root: Path) -> LazyTensors[Stored] | None:
     """`source`'s weight tensors at the snapshot `root` (`snapshot(weights=False)`) as their shapes and
     dtypes alone, read from their safetensors headers (`StoredWeights.specs`, a Hub source's over HTTP
     and cached), what a load without its weights translates: each tensor an `Unread` array, its shape
@@ -535,9 +535,9 @@ def stored_tensors(source: SourceReference, root: Path, *, folder: str = "") -> 
     (`codecs.CT_PARTS`'s) read by byte slice alone (`StoredWeights.sidecar`). None for a checkpoint of
     PyTorch pickles alone."""
     stored = StoredWeights(source.name, root, source.subfolder or "")
-    if not stored.files(folder):
+    if not stored.files(""):
         return None
-    held = stored.specs(folder)
+    held = stored.specs("")
     if held is None:
         raise FileNotFoundError(f"{source.name} at {root.name}: its weights' headers were never read "
                                 "online, and offline they are read from the files alone; load it online "

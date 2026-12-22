@@ -383,22 +383,21 @@ def rope_part(spelling: RopeSpelling, *, ramps: tuple[str, ...] | None = None,
     return ConfigPart(read, lambda model: written_ropes(model, spelling))
 
 
-def partial_rope_part(spelling: RopeSpelling = PLAIN_SPELLING, *, default_factor: float,
-                      layout: tuple[str, ...] = (), kind: str = 'default',
+def partial_rope_part(*, default_factor: float, layout: tuple[str, ...] = (),
                       whole_is_none: bool = False) -> ConfigPart[CausalTransformer]:
     """A rotary turning a fraction of each head, both ways: read as its one record states it
     (`read_partial_rope`: the record's fraction, else the config's flat one, else `default_factor`, the
-    class's), the ramp over the rotated width under the `kind` convention; written as that one record, its
+    class's), the ramp over the rotated width; written as that one record, its
     base and fraction beside its ramp, as transformers 5 writes a config. `layout` names the record's
     fields that place the rotated pairs without changing their angles (Qwen 3.5's mRoPE sections), which
     its wrapper reads (`hf_decoders`)."""
     def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-        ropes, factor = read_partial_rope(hf_config, used, spelling, default_factor=default_factor,
+        ropes, factor = read_partial_rope(hf_config, used, PLAIN_SPELLING, default_factor=default_factor,
                                           layout=layout)
         place_ropes(record, ropes)
         # A family whose model turns whole heads by default holds the whole head as none.
         record['partial_rotary_factor'] = None if whole_is_none and factor == 1.0 else factor
-        record['partial_rotary_type'] = kind
+        record['partial_rotary_type'] = 'default'
         return record
 
     def write(model: CausalTransformer) -> Mapping[str, object]:
@@ -411,23 +410,20 @@ def partial_rope_part(spelling: RopeSpelling = PLAIN_SPELLING, *, default_factor
 
 
 def plain_rope_part(spelling: RopeSpelling | None = PLAIN_SPELLING, *, default_factor: float | None,
-                    reference: str, factor_field: str = 'partial_rotary_factor',
-                    theta_field: str = 'rope_theta', kind: str = 'default') -> ConfigPart[CausalTransformer]:
+                    reference: str) -> ConfigPart[CausalTransformer]:
     """A plain rotary turning a fraction of each head, both ways (`plain_partial_rope`): its base and
-    fraction under the family's flat fields (`theta_field`, `factor_field`; GPT-NeoX's `rotary_emb_base`
-    and `rotary_pct`) or its rope_parameters entry, the class's `default_factor` where unstated (None for
-    a class with none, whose config states it), the whole head none; written flat."""
+    fraction flat or in its rope_parameters entry, the class's `default_factor` where unstated (None for a
+    class with none, whose config states it), the whole head none; written flat."""
     def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-        used.update((theta_field, factor_field, *ROPE_SPELLINGS, 'partial_rotary_factor'))
+        used.update(('rope_theta', *ROPE_SPELLINGS, 'partial_rotary_factor'))
         theta, factor = plain_partial_rope(hf_config, spelling, default_factor=default_factor,
-                                           reference=reference, factor_field=factor_field,
-                                           theta_field=theta_field)
+                                           reference=reference)
         record['rope_theta'] = theta
         record['partial_rotary_factor'] = None if factor == 1 else factor
-        record['partial_rotary_type'] = kind
+        record['partial_rotary_type'] = 'default'
         return record
-    return ConfigPart(read, lambda model: {theta_field: model.rope_theta,
-                                           factor_field: model.partial_rotary_factor or 1.0})
+    return ConfigPart(read, lambda model: {'rope_theta': model.rope_theta,
+                                           'partial_rotary_factor': model.partial_rotary_factor or 1.0})
 
 
 def single_depth(key: str) -> ConfigField[CausalTransformer]:

@@ -108,7 +108,7 @@ from dew.nn.flops import (
     parameter_flops,
     projection_flops,
 )
-from dew.nn.kept_slices import Kept, StackedLeaf, with_slices
+from dew.nn.kept_slices import ExpertBank, Kept, StackedLeaf, with_slices
 from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.projections import recipe_takes
@@ -134,16 +134,15 @@ from dew.nn.protocols import (
     CountedSpatial,
     CountedTraining,
     CountedVideo,
-    ExpertBank,
     ProjectionGroup,
     StagedStacks,
 )
 from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, stored_paths
 from dew.quantization import (
-    FROZEN_FP8,
     QUANTIZATION,
     InputQuantization,
     decoded_frozen_fp8,
+    matrix_geometry,
     measured_fp8_sites,
 )
 from dew.registry import Wrapper, rebuilt, wrapper_layers
@@ -629,6 +628,10 @@ class Adapter:
             unadapted(self.model), variables, planned_from=_bare(variables)))))
         merged: dict = {}
         for path, target in self.targets.items():
+            if matrix_geometry(variables, path).held == "packed":
+                raise ValueError(f"{'/'.join(path)} is packed (codes served as they are, `packed_weights`), "
+                                 "which a merge would rewrite: serve the adapter beside them, or load the "
+                                 "source without packed_weights to merge it")
             node = _node(variables, path)
             kernel = _merged(node["kernel"], node["lora_A"], node["lora_B"], self.scale(target),
                              target.experts)
@@ -772,7 +775,8 @@ class AdapterSet:
         for path in paths:
             held = {name: adapter.targets[path] for name, adapter in adapters.items()
                     if path in adapter.targets}
-            rank, shape = max(target.rank for target in held.values()), _kernel_shape(weights, path)
+            rank, shape = (max(target.rank for target in held.values()),
+                           matrix_geometry(weights, path).shape)
             experts = None
             scales[path] = tuple(_scale(held[name], adapters[name].rslora) if name in held else 0.0
                                  for name in names)
@@ -1760,36 +1764,17 @@ def _binding(layouts: Sequence[WeightLayout]) -> AdapterBinding:
                                 for index in range(max(named) + 1)))
 
 
-def _site_codes(variables: Variables, path: Path) -> Mapping | None:
-    """A frozen FP8 site's packed leaves for the module at `path` (under
-    `params`), or None where the module holds its own kernel."""
-    leaves = variables.get(QUANTIZATION, {})
-    for name in path[1:]:
-        leaves = leaves.get(name, {})
-    return leaves if FROZEN_FP8[0] in leaves else None
-
-
-def _kernel_shape(variables: Variables, path: Path) -> tuple[int, ...]:
-    """The shape of the kernel of the module at `path`, its own or a frozen FP8 site's as its codes
-    decode (`decoded_frozen_fp8`), read without decoding them."""
-    codes = _site_codes(variables, path)
-    if codes is None:
-        return tuple(np.shape(_own_leaf(variables, (*path, "kernel"))))
-    # A frozen FP8 site's codes are [out, in], its kernel's transpose.
-    return tuple(reversed(np.shape(codes[FROZEN_FP8[0]])))
-
-
 def _own_leaf(variables: Variables, path: Path):
-    """The parameter at `path` (a module's kernel, a table), which an adapter's factors and the slices it
-    trains whole are drawn beside: refused where a load serves it packed (a checkpoint's NVFP4 codes,
-    `packed_weights`), as no parameter."""
+    """The parameter at `path` (a module's kernel, a table) whose slices an adapter trains whole: refused
+    where a load serves it packed (a checkpoint's NVFP4 codes, `packed_weights`,
+    `quantization.MatrixGeometry`), codes no step trains."""
     held: Mapping = variables
     for name in path[:-1]:
         held = held.get(name, {})
     if path[-1] not in held:
         raise ValueError(f"{'/'.join(map(str, path))} is packed (a checkpoint's NVFP4 codes served as they "
-                         "are, `packed_weights`), which an adapter does not wrap: load the source without "
-                         "packed_weights to adapt it")
+                         "are, `packed_weights`), whose codes no step trains: adapt it with factors, or load "
+                         "the source without packed_weights to train its slices whole")
     return held[path[-1]]
 
 
@@ -1870,7 +1855,7 @@ def _bound_experts(layouts: Mapping[str, WeightLayout], variables: Variables
     for layout in layouts.values():
         if layout.expert_index is not None:
             named.setdefault(layout.paths[0][:-1], set()).add(layout.expert_index)
-    banks = {module: _kernel_shape(variables, module)[0] for module in named}
+    banks = {module: matrix_geometry(variables, module).shape[0] for module in named}
     return {module: None if len(held) == banks[module] else Groups(tuple(sorted(held)), banks[module])
             for module, held in named.items()}
 
@@ -1886,7 +1871,7 @@ def _factors(name: str, layout: WeightLayout, variables: Variables, rank: int,
         raise ValueError(
             f"{name} is assembled from several leaves of the model, and a low-rank "
             "delta on the assembled tensor does not split into one per leaf")
-    kernel_shape = _kernel_shape(variables, layout.paths[0][:-1])
+    kernel_shape = matrix_geometry(variables, layout.paths[0][:-1]).shape
     experts = int(len(kernel_shape) == 3 and expert_kernel(layout.paths[0]))
     whole = experts and layout.expert_index is None
     if layout.expert_index is not None and not experts:

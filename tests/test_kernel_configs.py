@@ -704,12 +704,13 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
     monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "test")
     writer = compile_evidence.Publications()
     monkeypatch.setattr(compile_evidence, "WRITES", writer)
-    monkeypatch.setattr(compile_evidence.records, "recorded", lambda *_: None)
+    records = compile_evidence.records()
+    monkeypatch.setattr(records, "recorded", lambda *_: None)
 
     def never_write(*args, **kwargs):
         pytest.fail("a test waited for its optional store")
 
-    monkeypatch.setattr(compile_evidence.records, "written", never_write)
+    monkeypatch.setattr(records, "written", never_write)
     def produce(i):
         key = compile_evidence.PREFIX + f"{i:064x}"
         refused = compile_evidence.Evidence(None, None, (), str(i), None, None)
@@ -717,11 +718,11 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
 
     with ThreadPoolExecutor(8) as pool:
         values = list(pool.map(produce, range(128)))
-    files = tmp_path / "compile-cache-outbox" / compile_evidence.PREFIX
+    files = tmp_path / "compile-cache-outbox" / records.CACHE_PREFIX / compile_evidence.PREFIX
     kept = [json.loads((files / f"{i:064x}").read_bytes())["refusal"] for i in range(128)]
     assert kept == [x.refusal for x in values]
     assert (writer.queued, writer.skipped) == (128, 0)
-    # Re-publishing an existing key via written_once preserves the first writer's bytes with no stray temps.
+    # Re-publishing an existing key preserves the first writer's bytes with no stray temps.
     writer.put(compile_evidence.PREFIX + f"{0:064x}", "test", b'{"refusal":"overwrite"}')
     assert json.loads((files / f"{0:064x}").read_bytes())["refusal"] == "0"
     assert not [p for p in files.iterdir() if p.name.startswith(".")]
@@ -736,12 +737,13 @@ def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_p
     store = tmp_path / "objects"
     store.mkdir()
     monkeypatch.setenv("DEW_XLA_CACHE_URL", store.as_uri())
+    records = compile_evidence.records()
     writer = compile_evidence.Publications()
     writer.put("illegal:key", "test", b"failure")
     def publish(i):
         worker_key = compile_evidence.PREFIX + f"{i:064x}"
         writer.put(worker_key, "test", str(i).encode())
-        return compile_evidence.records.store("test").get(worker_key)
+        return records.store("test").get(f"{records.CACHE_PREFIX}/{worker_key}")
 
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(8) as pool:

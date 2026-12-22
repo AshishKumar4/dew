@@ -1009,8 +1009,6 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     """Green cold jitter within deadband does not churn durations, aggregate cold drift, stale cold
     cuts, and first/real changes do (idempotently), only task-scoped uncached rows update peaks, legacy
     un-scoped >LARGE_FROM peaks are purged, and shared-cgroup samplers omit peak everywhere."""
-    import xml.etree.ElementTree as ET
-
     f = "tests/test_setup_cold.py"
     record = {
         f"{f}::test_0": [10.0, 20.0, 600_000_000, "task"],
@@ -1020,16 +1018,8 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
         **{f"tests/test_drift.py::test_{i}": [2.0, 2.0, 400_000_000] for i in range(20)},
         **{f"tests/test_redist.py::test_{i}": [10.0, 140.0, 400_000_000] for i in range(8)},
         **{f"tests/test_mixed_cold.py::test_{i}": [100.0, 140.0, 4_800_000_000] for i in range(8)},
-        **{f"tests/test_recalled_cold.py::test_{i}": [100.0, 140.0, 4_000_000_000, "task"] for i in range(8)},
     }
     kept = {node: ci.session.warm_cold(val)[0] for node, val in record.items()}
-    recalled_own = [
-        ET.Element("testcase", classname="tests.test_recalled_cold", name=f"test_{i}", time="162.5")
-        for i in (2, 3)
-    ]
-    recalled_done = {f"tests/test_recalled_cold.py::test_{i}": 162.5 for i in (0, 1)}
-    recalled_payload = ci.running.row_tests("tests/test_recalled_cold.py", recalled_own, recalled_done)
-    assert recalled_payload["attempt_test_seconds"] == 325.0
     rows = {
         f: [
             {
@@ -1079,19 +1069,6 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
                 "peak": 4_000_000_000, "peak_scope": "task",
             },
         ],
-        "tests/test_recalled_cold.py": [
-            {
-                "name": "3.12:tests/test_recalled_cold.py#1/2", "exitCode": 0, "seconds": 375.0,
-                **recalled_payload,
-                "cold": [f"tests/test_recalled_cold.py::test_{i}" for i in range(4)],
-                "peak": 4_000_000_000, "peak_scope": "task",
-            },
-            {
-                "name": "3.12:tests/test_recalled_cold.py#2/2", "exitCode": 0, "seconds": 450.0,
-                "tests": {f"tests/test_recalled_cold.py::test_{i}": 100.0 for i in range(4, 8)},
-                "peak": 4_000_000_000, "peak_scope": "task",
-            },
-        ],
     }
     folded = ci.fold.entries(ci.session, record, kept, rows, ci.grading.owning, target=480.0, cuts=ci.cuts)
     assert ci.session.warm_cold(folded[f"{f}::test_0"])[1] == 20.0
@@ -1109,9 +1086,6 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     assert [ci.session.warm_cold(folded[f"tests/test_mixed_cold.py::test_{i}"])[1] for i in range(4)] == (
         [162.5] * 4
     )
-    assert [
-        ci.session.warm_cold(folded[f"tests/test_recalled_cold.py::test_{i}"])[1] for i in range(4)
-    ] == [162.5] * 4
     assert all(ci.session.warm_cold(folded[f"tests/test_drift.py::test_{i}"])[1] == 15.0 for i in range(20))
     # Equal-total cold redistribution (`140*8` -> `180*4 + 100*4`) refreshes stale 2-way cut idempotently.
     assert [ci.session.warm_cold(folded[f"tests/test_redist.py::test_{i}"])[1] for i in range(8)] == (
@@ -1136,10 +1110,10 @@ def _assert_task_peak_attestation(ci, tmp_path, monkeypatch) -> None:
         with monkeypatch.context() as mp:
             mp.setattr(ci.host, "cgroups", lambda: fake_cg)
             mp.delenv("DEW_TASK_CGROUP", raising=False)
-            assert ci.progress.task_peak(ci.host) is None
+            assert ci.peaks.task_peak(ci.host) is None
             ci.task("3.12", ["tests/test_shared_peak.py"], "", out_unattested, 120.0, cache="off")
             mp.setenv("DEW_TASK_CGROUP", "1")
-            assert ci.progress.task_peak(ci.host) == 15_800_000_000
+            assert ci.peaks.task_peak(ci.host) == 15_800_000_000
             ci.task("3.12", ["tests/test_shared_peak.py"], "", out_fleet, 120.0, cache="off")
         unattested_row = json.loads(out_unattested.read_text())["rows"][0]
         fleet_row = json.loads(out_fleet.read_text())["rows"][0]
@@ -2126,7 +2100,7 @@ def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_
 
     def draw(where: Path, group: str, cell: str | None, depends: list[str]) -> None:
         monkeypatch.setenv("ARMADA_ARTIFACTS", str(where))
-        ci.run_keys.site_inputs("3.12", ci.row("3.12", name, group), depends)
+        ci.run_keys.drawn_inputs("3.12", ci.row("3.12", name, group), depends)
         start, stop = (int(end) for end in group.rpartition(".draws-")[2].split("-"))
         record = {"site": f"3.12::{name}::test_cells[{cell or 'par'}]::a product", "task_start": start,
                   "task_stop": stop, **({"cell": cell} if cell else {})}

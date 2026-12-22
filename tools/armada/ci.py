@@ -172,7 +172,7 @@ child_groups = _loaded(HERE / "child_groups.py")
 coverage_report = _loaded(HERE / "coverage_report.py")
 r2 = records.r2
 watched = _loaded(HERE / "watched.py")
-progress = _loaded(HERE / "progress.py")
+progress, peaks = (_loaded(HERE / f"{name}.py") for name in ("progress", "peaks"))
 recycle = _loaded(HERE / "recycle.py")
 natives = _loaded(HERE / "natives.py")
 host, stalls, temp_roots = (_loaded(HERE / f"{name}.py") for name in ("host", "stalls", "temp_roots"))
@@ -619,15 +619,6 @@ def pinned(argv: list[str]) -> None:
                          str(Path(__file__).resolve()), *argv])
 
 
-def entry() -> int:
-    """`main` as armada's task process runs it: a task's (`task`) ends leaving its progress out of its
-    artifacts (`progress.finished`), as nothing reads it once the task has ended."""
-    code = main()
-    if sys.argv[1:2] == ["task"]:
-        progress.finished()
-    return code
-
-
 if __name__ == "__main__":
     pinned(sys.argv[1:])
-    raise SystemExit(entry())
+    raise SystemExit(main())

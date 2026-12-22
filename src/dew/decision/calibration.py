@@ -249,4 +249,3 @@ class Calibration:
             return False
         top = float(np.max(probabilities))
         return (top if self.binning is None else self.binning.apply(kind, count, top)) < threshold
-
