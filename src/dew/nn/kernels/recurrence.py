@@ -902,12 +902,12 @@ def _in_turn(stepped, operands: Step, *, last: bool = False, outputs: bool = Tru
     def one(entering, token):
         state, held = entering
         out, held, state = stepped(dataclasses.replace(operands, state=state, held=held, **token))
-        kept = (out,) if outputs else ()
-        return (state, held), (kept if last else (*kept, held, state))
+        each = {'out': out} if outputs else {}
+        return (state, held), (each if last else {**each, 'held': held, 'state': state})
 
     (state, held), stacked = jax.lax.scan(one, (operands.state, operands.held), own)
-    out = jnp.moveaxis(stacked[0], 0, 1) if outputs else None
-    return (out, held, state) if last else (out, *stacked[-2:])
+    out = jnp.moveaxis(stacked['out'], 0, 1) if outputs else None
+    return (out, held, state) if last else (out, stacked['held'], stacked['state'])
 
 
 def _held_whole(hooks: Hooks, operands: Step) -> bool:

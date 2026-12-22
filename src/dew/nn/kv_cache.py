@@ -65,6 +65,7 @@ from dew.nn.precision import correctly_rounded_divide, declares_fp32_products, e
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import manual_map, sequence_shards
+from dew.nn.staged_steps import Folding, FoldsSteps, folded_leaves
 
 if TYPE_CHECKING:
     from dew.nn.inputs import Admitted
@@ -339,27 +340,6 @@ STEPS = "staged_steps"
 each token."""
 
 
-class FoldsSteps(Protocol):
-    """A staged call's record of what each of its `tokens` steps, in place of some leaves after each token:
-    those a row keeps after its first accepted tokens are folded from the leaves before the call, in the
-    order the call wrote them (`kept_steps`; `dew.nn.linear.FusedSteps`: one launch, its state written once
-    and no output)."""
-
-    @property
-    def tokens(self) -> int: ...
-
-    def folded(self, leaves: tuple[jax.Array, ...], kept: jax.Array) -> tuple[jax.Array, ...]: ...
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class Folding:
-    """A module's kept steps (`STEPS`, `kept_steps`): `steps`, folding the leaves `names` in their order."""
-
-    steps: FoldsSteps
-    names: tuple[str, ...] = dataclasses.field(metadata={"static": True})
-
-
 def kept_steps(steps: FoldsSteps, finals: Mapping[str, tuple[nn.Variable | Opening, object]]) -> None:
     """Write each of a staged call's `finals` (by its leaf's name: its variable and its value after the call's
     last token alone) and keep `steps`, which fold them, in the `STAGED` collection of the module holding
@@ -391,7 +371,7 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
     its tokens' steps (`STEPS`, `FoldsSteps`) has the leaves they name folded from `before`'s, a scanned run's
     layer by layer."""
     stepped = dict(jax.tree_util.tree_flatten_with_path(steps)[0])
-    folded = _folded(before, after, steps, kept_tokens, whole)
+    folded = folded_leaves(before, after, steps, kept_tokens, whole)
 
     def keep(path: tuple[jax.tree_util.KeyEntry, ...], held, wrote):
         axis = row_axis(path)
@@ -411,37 +391,6 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
         return left if whole is None else jnp.where(whole.reshape(rows), wrote, left)
 
     return jax.tree_util.tree_map_with_path(keep, before, after)
-
-
-def _folded(before: Mapping[str, object], after: Mapping[str, object], steps: Mapping[str, object],
-            kept_tokens: jax.Array, whole: jax.Array | None) -> dict[tuple, jax.Array]:
-    """Each leaf a module's kept steps (`STEPS`, `Folding`) fold, by its path in `before`: a row's `before`'s
-    where it keeps none of the call's tokens, `after`'s where it keeps them all or `whole` names it, and
-    otherwise folded from `before`'s over its `kept_tokens`, a launch run only where some row keeps a part
-    (a block whose rows accept all their tokens or none runs none), a scanned run's a layer at a time."""
-    befores, afters = (dict(jax.tree_util.tree_flatten_with_path(tree)[0]) for tree in (before, after))
-    folded = {}
-    for path, record in jax.tree_util.tree_flatten_with_path(
-            steps, is_leaf=lambda node: isinstance(node, Folding))[0]:
-        if not isinstance(record, Folding):
-            continue
-        paths = [(*path[:-1], jax.tree_util.DictKey(name)) for name in record.names]
-        held, left = (tuple(leaves[place] for place in paths) for leaves in (befores, afters))
-        axis = row_axis(paths[-1])
-        full = kept_tokens >= record.steps.tokens
-        full = full if whole is None else full | whole
-
-        def fold(record=record, held=held):
-            if axis:
-                return jax.lax.map(lambda layer: layer[0].folded(layer[1], kept_tokens), (record.steps, held))
-            return record.steps.folded(held, kept_tokens)
-
-        partial = jax.lax.cond(jnp.any((kept_tokens > 0) & ~full), fold, lambda left=left: left)
-        for place, was, wrote, part in zip(paths, held, left, partial, strict=True):
-            rows = (1,) * axis + (-1,) + (1,) * (jnp.ndim(was) - axis - 1)
-            folded[place] = jnp.where((kept_tokens == 0).reshape(rows), was,
-                                      jnp.where(full.reshape(rows), wrote, part.astype(was.dtype)))
-    return folded
 
 
 def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = False) -> None:
