@@ -918,7 +918,6 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
 
 MIRRORED = (
     "tools/armada/prepares.py",
-    "tools/armada/peaks.py",
     "tools/armada/eligibility.py::pytest_collection_finish",
     "tools/armada/eligibility.py::pytest_sessionfinish",
     "tools/armada/eligibility.py::_write",
@@ -929,7 +928,7 @@ MIRRORED = (
         "moved_peak", "heavy_files", "sized",
     )),
 )
-"""Planner-only and peak-provenance helpers whose decisions do not change pass/fail test execution; kept
+"""Planner-only helpers whose decisions do not change pass/fail test execution; kept
 outside `invocation.WHOLE_HARNESS` so updating them never forces a shared result-cache rebuild."""
 
 
@@ -1095,34 +1094,27 @@ def run_of(python: str, row_: Mapping, place: str, executed: Mapping[str, dict],
     return Run(place, {**ran, "depends": judged}, why, read)
 
 
-def spooled(key: str) -> Path:
-    """Where a task leaves record `key` for its node's agent, which publishes what it finds there once the
-    task has ended, however it ended, and never over one already kept (dew-ops' compile_spool.py)."""
-    return armada_dir("ARMADA_ARTIFACTS", ARTIFACTS) / "compile-cache-outbox" / key
-
-
 def sealed(python: str, run: Run, names: Mapping[str, str]) -> None:
-    """Leave red run `run`'s evidence for the agent (`spooled`) by each epoch it asked the controller to begin
-    (`outboxed`; `names`, by class), which it does wherever the task ends from here on: cancelled, or out of
-    time before its own upload (`kept_evidence`)."""
-    if not outboxed() or run.evidence is None:
+    """Leave red run `run`'s evidence for its node's agent (`records.left`) by each epoch it is to begin
+    (`names`, by class), which publishes it wherever the task ends from here on: cancelled, or out of time
+    before its own upload (`kept_evidence`). Left nowhere, it is that upload's alone."""
+    if run.evidence is None:
         return
     for each, name in names.items():
-        path = spooled(red_key(python, run.place, each, name))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # The agent takes only whole files: a write cut short leaves one named as none it publishes.
-        (part := path.with_name(f".new-{name}")).write_bytes(run.evidence)
-        part.replace(path)
+        try:
+            records.left(red_key(python, run.place, each, name), run.evidence)
+        except OSError as error:
+            print(f"run_keys: what {run.place}'s red ran on was not left for its node to publish: {error}",
+                  file=sys.stderr)
 
 
 def kept_evidence(python: str, run: Run, began: Mapping[str, str], token: str, until: float | None) -> None:
-    """Keep red run `run`'s evidence by each epoch it begins (`began`, by class, `revokers`), and what was
-    left for the agent (`sealed`) no more. Its parts are its `place`'s, whose lookups weigh them: by a map
-    task's own split, every judge would read as run on other inputs than it."""
+    """Keep red run `run`'s evidence by each epoch it begins (`began`, by class, `revokers`). Its parts are its
+    `place`'s, whose lookups weigh them: by a map task's own split, every judge would read as run on other
+    inputs than it."""
     for each, name in began.items():
-        key = red_key(python, run.place, each, name)
-        if name != UNREAD and run.evidence is not None and written(key, token, run.evidence, until=until):
-            spooled(key).unlink(missing_ok=True)
+        if name != UNREAD and run.evidence is not None:
+            written(red_key(python, run.place, each, name), token, run.evidence, until=until)
 
 
 def epoch_ran_in(python: str, row_name: str, held: str, common: str, token: str,

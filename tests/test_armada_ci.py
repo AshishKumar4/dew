@@ -991,6 +991,18 @@ def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_
     assert sum(not group.endswith("-users") for _, group, _ in planned) == 1
 
 
+def test_a_case_that_missed_a_shared_store_is_cold_whether_it_compiled_or_only_derived(ci):
+    """The cases a row's `cold` names, whose times its file's durations take as cold: one that compiled what the
+    cache lacked, and one that only derived what the store lacked."""
+    cases = ET.fromstring("<testsuite>" + "".join(
+        f'<testcase classname="tests.test_t" name="{name}"><properties><property name="{held}" value="{count}"/>'
+        "</properties></testcase>" for name, held, count in (
+            ("test_warm", "compiled", 0), ("test_derived", "derived", 2), ("test_compiled", "compiled", 1))
+    ) + "</testsuite>")
+    assert ci.grading.compiled_cold(list(cases)) == ["tests/test_t.py::test_compiled",
+                                                     "tests/test_t.py::test_derived"]
+
+
 def test_structured_collection_grades_errors_and_skipped_imports_without_scraping_stdout(
     ci, tmp_path, monkeypatch,
 ):
