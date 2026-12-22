@@ -38,7 +38,7 @@ from jax.core import ShapedArray
 from model_support import attending, float64_twin
 from placement_parity import layouts_agree, x64
 from process_support import run_pool
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, assert_rows_near
 from selection_margins import MARGIN, top_margin
 
 from dew.data.dataset import Loader
@@ -541,8 +541,11 @@ def test_a_residual_read_training_pass_leaves_a_layers_lookup_table_in_host_memo
                and eq.outvars[0].aval.memory_space is jax.memory.Space.Device}
     # Its layers' other weights cross as each pass reads them; the table's rows alone.
     assert crossed and np.shape(flatten_dict(variables["params"])[table]) not in crossed, crossed
+    # Its gradient the resident one's, but for the order the fetched passes sum their rows in.
     mine, theirs = (gradient(held) for held in (hosted, variables["params"]))
-    assert identical(mine, theirs)
+    for got, want in zip(jax.tree.leaves(mine), jax.tree.leaves(theirs), strict=True):
+        assert_rows_near(np.reshape(got, (1, -1)), np.reshape(want, (1, -1)), "residual-read gradient",
+                         scaled=1e-5)
 
 
 def fit_three_steps(objective, layout: Layout):
