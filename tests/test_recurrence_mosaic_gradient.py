@@ -188,8 +188,8 @@ def _training_launches(common, target=None):
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=4)
-@pytest.mark.parametrize(('case', 'family'), [('one sequence', 'mma.sync'),
-                                              ('a decay a key dimension', 'wgmma')])
+@pytest.mark.parametrize('family', ['wgmma', 'mma.sync'])
+@pytest.mark.parametrize('case', ['one sequence', 'a decay a key dimension'])
 def test_a_128_token_chunk_trains_as_64_does_interpreted(case, family):
     """The template's forward and fast backward (`chunk_forward.kept_forward`,
     `mainloop_backward.kept_backward`) at 128 tokens a chunk (`Tiles.chunk`), interpreted on wgmma's and
@@ -467,7 +467,10 @@ def test_a_saved_fp32_gradient_under_the_highest_precision_runs_the_numbers_its_
 @INTERPRETS
 @pytest.mark.parametrize(("form", "packed"), [
     pytest.param("turned", False, id="turned-one sequence"),
+    pytest.param("turned", True, id="turned-packed", marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
+    pytest.param("scalar delta", False, id="scalar delta-one sequence"),
     pytest.param("scalar delta", True, id="scalar delta-packed"),
+    pytest.param("rated", False, id="rated-one sequence"),
     pytest.param("rated", True, id="rated-packed", marks=pytest.mark.check1_shards(seeds=128, per_task=64)),
 ])
 def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accurate_forms_interpreted(
@@ -511,6 +514,40 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
     shards = request.node.get_closest_marker("check1_shards")
     assert_packed_on_par(rule, recurred(hooks), drawn, f"{form} fp32 on the template", packed=packed,
                          documents=documents, length=LENGTH, seeds=marked_seeds(request) if shards else 8)
+
+
+@INTERPRETS
+@pytest.mark.parametrize("form", ["rated", "turned"])
+def test_an_fp32_calls_scores_cancelling_in_their_leading_parts_train_as_the_recurrence_interpreted(form):
+    """An fp32 call under the accurate forms whose queries are multiples of one direction and whose keys are
+    projected off it in fp32, so every query-key product (the scores', and the memory's through the keys it
+    holds) cancels to a residual of its roundings: the products' leading parts cancel and their lower orders,
+    each order's terms in one accumulator (`Family.apart`'s `grouped`, row 15347), carry the result. Output,
+    final memory and every operand's gradient on par with the recurrence a token at a time from float64
+    (check 1), as the drawn calls are (the test above)."""
+    from test_recurrence_chunk import assert_packed_on_par
+    from test_recurrence_mosaic import LENGTH, TURNED, hooked_draw
+    from test_recurrence_stability import SITES
+
+    hooks = TURNED if form == "turned" else SITES[form]
+
+    def on(operands, starts=None):
+        return chunk_on("mosaic_gpu", hooks, dataclasses.replace(operands, starts=starts))
+
+    def drawn(seed):
+        (operands,) = hooked_draw(hooks, packed=False, seed=seed)
+        query, key = operands.query, operands.key
+        # One direction: the first token's query of each head; every query a multiple of it, every key with
+        # its component along it removed in fp32 (a residual of the projection's roundings left).
+        direction = query[:, :1]
+        query = direction * jnp.linspace(0.5, 2.0, query.shape[1], dtype=query.dtype)[None, :, None, None]
+        along = jnp.sum(key * direction, axis=-1, keepdims=True) / jnp.sum(direction * direction, axis=-1,
+                                                                            keepdims=True)
+        operands = dataclasses.replace(operands, query=query, key=(key - along * direction).astype(key.dtype))
+        return operands, cotangents(operands, seed)
+
+    assert_packed_on_par(formed("accurate", on), recurred(hooks), drawn, f"{form} fp32 cancelling scores",
+                         packed=False, documents=(), length=LENGTH, seeds=8)
 
 
 @COMPILES_ON_CPU

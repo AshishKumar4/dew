@@ -328,7 +328,7 @@ def ssd_port_cells() -> list[Cell]:
         *(Cell(f"the SSD port stays finite and exact where chunked forms break: {regime}",
                functools.partial(stability.the_ssd_port_stays_finite_and_exact_where_chunked_forms_break,
                                  regime), fault=STRESS)
-          for regime in stability.held_under('rated')),
+          for regime in stability.REGIMES),
         Cell("the SSD on the template under the fast forms is as exact as mamba_ssm",
              mamba_ssd.the_template_is_as_exact_as_mamba_ssm, native={"launch": "ssd template"}),
         Cell("the SSD's training on the template at Nemotron-H 30B's widths is as exact natively as "
@@ -340,7 +340,7 @@ def ssd_port_cells() -> list[Cell]:
         *(Cell(f"the SSD port's gradient is as exact as the recurrence's: {regime}",
                functools.partial(stability.the_ssd_ports_gradient_is_as_exact_as_the_recurrences, regime),
                fault=STRESS)
-          for regime in stability.held_under('rated')),
+          for regime in stability.REGIMES),
     ]
 
 
@@ -387,6 +387,11 @@ def selective_cells() -> list[Cell]:
                f"{target}",
                selective_template.the_split_scan_walks_a_ragged_lengths_last_token,
                target, mosaic=True, at_run=BITWISE)
+          for target in ("sm90", "sm80")),
+        *(Cell(f"the selective scan's accurate forms hold the fast backward's least-normal states natively "
+               f"on an {target}",
+               selective_template.the_accurate_forms_hold_the_fast_backwards_least_normal_states,
+               target, at_run=BITWISE)
           for target in ("sm90", "sm80")),
     ]
 

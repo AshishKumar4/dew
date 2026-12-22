@@ -1,17 +1,18 @@
 """Mosaic attention's launches at pinned tiles: a column split, a rewalk and a shared key stream each compute
 what the plain walk does, a refused config steps down, and a packed step states its launches' cost to XLA."""
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
+from kernel_compile import lowered_for
 from test_attention_mosaic import WGMMA, _pinned, _sd
 
 from dew.nn import programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import attention as template, attention_mosaic, refusals
+from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, refusals
+from dew.nn.kernels.templates.hooks import Hook
 from dew.nn.numerics import Numerics
 
 pytestmark = pytest.mark.kernel
@@ -29,8 +30,6 @@ def test_a_column_split_forward_applies_an_output_hook_that_reads_a_whole_row():
     mean."""
     from reference_error import assert_as_exact
 
-    from dew.nn.kernels.templates.hooks import Hook
-
     spans = template.spans(256, 256, 1, causal=True)
     tiles = attention_mosaic.Tiles(64, 64, 2, 3, family="tcgen05.chunks", columns=64)
     hooks = template.Hooks(
@@ -38,7 +37,7 @@ def test_a_column_split_forward_applies_an_output_hook_that_reads_a_whole_row():
         output=Hook(lambda out: jnp.tanh(out - jnp.mean(out, axis=-1, keepdims=True)), ()))
 
     def draw(seed):
-        rng = np.random.default_rng([18772, seed])
+        rng = np.random.default_rng([0x18772, seed])
         return tuple(jnp.asarray(rng.normal(size=(1, 256, heads, 128)) * 0.5, jnp.bfloat16)
                      for heads in (8, 2, 2))
 
@@ -49,6 +48,32 @@ def test_a_column_split_forward_applies_an_output_hook_that_reads_a_whole_row():
 
     assert_as_exact(jax.jit(split), jax.jit(lambda q, k, v: template.reference(q, k, v, spans, hooks)), draw,
                     "a column-split forward under a whole row's output hook", seeds=8)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("approximate", [True, False], ids=["a tanh after the split", "a tanh in the score"])
+@pytest.mark.parametrize("target", [pytest.param(chip, marks=lowers(chip)) for chip in ("sm100", "sm103")])
+def test_a_hooks_transcendental_in_a_split_walk_runs_exactly_and_spills_none(target, approximate):
+    """The column-split forward under the fast forms, compiled for a Blackwell: two launches, none spilling,
+    whose own exponentials the hardware approximates, but in no launch that runs a transcendental of the
+    caller's hook: a score's tanh is computed exactly, and one after the split runs in neither launch."""
+    ramp = Hook(lambda s, q_pos, k_pos: s + (k_pos - q_pos).astype(s.dtype) * 0.01, ())
+    hooks = (template.Hooks(score=Hook(lambda s, q_pos, k_pos: jnp.tanh(s), ())) if not approximate else
+             template.Hooks(score=ramp, output=Hook(
+                 lambda out: jnp.tanh(out - jnp.mean(out, axis=-1, keepdims=True)), ())))
+    operands = [_sd(1, 256, heads, 128) for heads in (8, 2, 2)]
+    spans = template.spans(256, 256, 1, causal=True)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 3, family="tcgen05.chunks", columns=64)
+
+    def split(q, k, v):
+        return attention_mosaic.forward(q, k, v, spans, hooks=hooks, natural=False, accurate=False)
+
+    with generation.assumed(target), _pinned(tiles), refusals.scope():
+        kernels = [equation for equation in programs.equations(jax.make_jaxpr(split)(*operands).jaxpr)
+                   if equation.primitive in programs.NATIVE_KERNELS]
+        binaries = assembled.binaries(lowered_for(split, tuple(operands), target).compile())
+    assert [kernel.params["compiler_params"].approx_math for kernel in kernels] == [approximate] * 2, kernels
+    assert binaries and not any(binary.spills or binary.frame for binary in binaries), binaries
 
 
 @INTERPRETS

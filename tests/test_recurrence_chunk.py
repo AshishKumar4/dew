@@ -906,14 +906,22 @@ def _gradient_arms(hooks, starts, **shape):
 
 
 @pytest.mark.parametrize(('hooks', 'packed', 'seeds'), [
+    pytest.param(HOOKS[2], False, 8, id='write-one',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     pytest.param(HOOKS[2], 'unbounded', 8, id='write-packed',
                  marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     pytest.param(HOOKS[3], False, 16, id='write-skip-one',
+                 marks=pytest.mark.check1_shards(seeds=16, per_task=16)),
+    pytest.param(HOOKS[3], True, 16, id='write-skip-packed',
+                 marks=pytest.mark.check1_shards(seeds=16, per_task=16)),
+    pytest.param(HOOKS[7], False, 16, id='decayed-write-skip-one',
                  marks=pytest.mark.check1_shards(seeds=16, per_task=16)),
     pytest.param(HOOKS[7], True, 16, id='decayed-write-skip-packed',
                  marks=pytest.mark.check1_shards(seeds=16, per_task=16)),
     pytest.param(FORMED[1], False, 128, id='step-gates-one',
                  marks=pytest.mark.check1_shards(seeds=128, per_task=16)),
+    pytest.param(FORMED[8], False, 8, id='lightning-one',
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     pytest.param(FORMED[8], True, 8, id='lightning-packed',
                  marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
 ])
@@ -1023,7 +1031,8 @@ def test_a_read_before_its_update_takes_the_template_unnamed_where_its_plan_does
     assert not traced("sm75")
 
 
-@pytest.mark.parametrize(('layout', 'product'), [('one sequence', 'forward'), ('packed', 'training')])
+@pytest.mark.parametrize('product', ['forward', 'training'])
+@pytest.mark.parametrize('layout', ['one sequence', 'packed'])
 def test_rwkv6_on_the_template_is_as_exact_as_fla_under_the_fast_forms_interpreted(layout, product):
     """RWKV6 (`fla_sites.RWKV6`: a decay a key dimension read before its update, its own write weighed) in
     bf16 under the run's fast forms on the template, interpreted, at fla's rounding
@@ -1213,6 +1222,46 @@ def test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel():
     with jax.sharding.use_abstract_mesh(mesh):
         out = jax.eval_shape(mapped, given, given, given, heads, heads)
     assert out.shape == given.shape
+
+
+def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
+    """A token's read through the portable scan's scalar replay (`scan._replay_step`) where the reader times
+    its decay is past fp32's subnormals (a query of 2^-100 against a decay of e^-80) and the state rescues it
+    (2^100): the output and the log decay's cotangent are normal, exactly sixteen and 128 times fp32's e^-80
+    (every product a power of two times it), as a read of the decayed state forms them (a decay moved onto
+    the reader underflowed both to 0); the chunked rule's read of a memory through `-100 log 2` (its stated
+    range, no write) on par with the recurrence a token at a time (check 1, each row by its own size)."""
+    from types import SimpleNamespace
+
+    from dew.algebra import scan
+
+    q = jnp.full((16,), 2. ** -100, jnp.float32)
+    state = jnp.full((16, 8), 2. ** 100, jnp.float32)
+    d_out = jnp.ones((8,), jnp.float32)
+    zero_k, zero_v = jnp.zeros_like(q), jnp.zeros_like(d_out)
+    affine = SimpleNamespace(before=False, per_key=False, values_read=False, reader_scale=1., correction=None)
+
+    def read(g):
+        factor = jnp.broadcast_to(jnp.exp(g), q.shape)
+        _, out = scan._replay_step(state, zero_k, zero_v, jnp.asarray(0., state.dtype), zero_k, None, None,
+                                   factor, factor[:, None], affine, readout=(q, zero_v))
+        return out
+
+    out, pull = jax.vjp(read, jnp.asarray(-80., jnp.float32))
+    unit = np.asarray(jnp.exp(jnp.float32(-80.)))  # the replay's own exp
+    np.testing.assert_array_equal(np.asarray(out), np.full((8,), 16 * unit, np.float32))
+    np.testing.assert_array_equal(np.asarray(pull(d_out)[0]), np.float32(128 * unit))
+
+    def drawn(seed):  # each draw's decay a head summing to -100 log 2 over its 64 tokens
+        rng = np.random.default_rng(seed)
+        draws = (rng.standard_normal(shape, np.float32) for shape in [(1, 64, 2, 8)] * 3 + [(1, 2, 8, 8)])
+        return (*draws, np.full((1, 64, 2), -100 * np.log(2) / 64, np.float32))
+
+    chunked = jax.jit(lambda q, k, v, memory, g: recurrence_chunk.xla_mainloop(
+        recurrence_chunk.Tiles(16), q, k, v, g, 0 * g, memory, scale=8 ** -0.5, delta=True)[0])
+    tokens = jax.jit(lambda q, k, v, memory, g: recurrence_chunk.recurrent_delta_rule(
+        q, k, v, g[..., None], 0 * g, memory)[0])
+    assert_as_exact(chunked, tokens, drawn, "a read through -100 log 2, no write", seeds=FEWEST_SEEDS)
 
 
 def test_a_read_through_the_stated_decay_range_is_as_exact_as_the_recurrence():

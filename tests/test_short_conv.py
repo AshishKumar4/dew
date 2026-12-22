@@ -146,14 +146,13 @@ CONV_SHAPES = [
     # Qwen4's per-layer embedding's dilated conv, ten taps, over documents shorter than its window.
     ((2, 37), ((256, None),), 10, False, False, True),
 ]
-CONV_CELLS = [*((jnp.bfloat16, jnp.bfloat16, *shape, None) for shape in CONV_SHAPES),
-              *(((jnp.float32, jnp.bfloat16)[at % 2], jnp.float32, *shape, None)
-                for at, shape in enumerate(CONV_SHAPES)),
-              *((jnp.bfloat16, jnp.bfloat16, *shape, route) for route in ROUTES if route is not None
-                for shape in (CONV_SHAPES[4], CONV_SHAPES[6]))]
-"""Every case in a model's bf16 and with fp32 pieces, over fp32 operands and bf16 ones in turn, on the
-interpreter's route; on another (`ROUTES`: its bundle's copies, its facts' spans) a model's bf16 over packed
-documents, one piece long and three normalised."""
+CONV_CELLS = [(*dtypes, *shape, route) for route in ROUTES
+              for dtypes in ([(jnp.bfloat16, jnp.bfloat16), (jnp.bfloat16, jnp.float32), (jnp.float32,
+                                                                                         jnp.float32)]
+                             if route is None else [(jnp.bfloat16, jnp.bfloat16)])
+              for shape in (CONV_SHAPES if route is None else (CONV_SHAPES[4], CONV_SHAPES[6]))]
+"""Every case and dtype on the interpreter's route; on another (`ROUTES`: its bundle's copies, its facts'
+spans) a model's bf16 over packed documents, one piece long and three normalised."""
 
 
 @pytest.mark.parametrize("dtype, out, shape, parts, taps, bias, valid, packed, route", CONV_CELLS)
@@ -168,12 +167,13 @@ def test_the_kernels_compute_causal_conv1d(dtype, out, shape, parts, taps, bias,
         computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed)
 
 
-@pytest.mark.parametrize("dtype, shape, taps", [(jnp.bfloat16, (2, 9), 2), (jnp.float32, (1, 700), 4)])
-def test_a_conv_without_an_activation_sums_its_bias_gradient_as_xla_does(dtype, shape, taps):
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+@pytest.mark.parametrize("shape, parts, taps", [((2, 9), ((128, None),), 2), ((1, 700), ((128, None),), 4)])
+def test_a_conv_without_an_activation_sums_its_bias_gradient_as_xla_does(dtype, shape, parts, taps):
     """A biased conv without an activation (`GatedShortConv(use_bias=True)`'s), whose bias gradient sums the
     output gradients themselves: check 1's leaves of `test_the_kernels_compute_causal_conv1d` on the
     interpreter's route, over a short row's few tokens and a long one's."""
-    computes_causal_conv1d(dtype, dtype, shape, ((128, None),), taps, bias=True, valid=False, packed=False,
+    computes_causal_conv1d(dtype, dtype, shape, parts, taps, bias=True, valid=False, packed=False,
                            activation=False)
 
 

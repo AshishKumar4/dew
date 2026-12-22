@@ -19,8 +19,6 @@ from contract_support import (
     INTERPRETED_REMAT,
     LEAST,
     ORDER_SETS,
-    PLAIN_ORDER_SETS,
-    PLAIN_ORDERS,
     PRODUCT_ORDER_SETS,
     REVERSE_ONLY,
     SCALES,
@@ -51,9 +49,11 @@ from dew.nn.mixers.mamba2 import chunk_ssd
 from dew.nn.programs import equations, high_expansion, scan_counts
 from dew.nn.sharding import manual_map
 
-DELTA_RULE_EDGES = {"normal": 1.0, "the largest its chunk holds": 2.0**62, "near the least normal": 2.0**-63}
-"""The chunked delta rule's edges: past 2^62 its chunk's own products overflow at entries the token recurrence
-keeps finite, as fla's chunked form's do (ledger 2470)."""
+DELTA_RULE_EDGES = {"normal": 1.0, "the largest its chunk holds": 2.0**62, "near the largest": 2.0**63,
+                    "near the least normal": 2.0**-63}
+"""The chunked delta rule's edges. Near float32's largest its chunk's own products overflow at entries the
+token recurrence keeps finite, as fla's chunked form's do at the same entries (`precedent_chunked`, on an
+H100: ledger 2470), which that edge compares it with in place of the recurrence."""
 
 
 def draw_stream(salt: int, seed: int, at: int, *, fixture: int | None = None) -> int | list[int]:
@@ -92,6 +92,64 @@ def flattened(fn):
     return lambda *operands: jnp.concatenate([out.ravel() for out in jax.tree.leaves(fn(*operands))])
 
 
+def precedent_chunked(query, key, value, g, beta, *, chunk_size: int, starts=None):
+    """fla's upstream chunked gated delta rule as it is written (`naive_chunk_gated_delta_rule`,
+    fla/ops/gated_delta_rule/naive.py), in JAX for its derivatives, over each packed document alone as fla
+    runs a varlen batch's sequences: the precedent the chunked rule's largest edge compares with. Its row
+    correction one row at a time and its masks filled after their products, as fla's are; `g` `[B, S, H, 1]`,
+    from a zero memory."""
+    if starts is not None:
+        begun = np.flatnonzero(np.asarray(starts)[0])
+        # A spare zero chunk can multiply an overflowed carry by zero on the largest edge.
+        groups = {}
+        for span in delta_rule_support.document_spans((begun,), query.shape[1]):
+            _, start, end = span
+            padded = -(-(end - start) // chunk_size) * chunk_size
+            groups.setdefault(padded, []).append(span)
+        pieces = {}
+        for padded, spans in groups.items():
+            inputs = (delta_rule_support.stacked_documents(x, spans, padded)
+                      for x in (query, key, value, g, beta))
+            out = precedent_chunked(*inputs, chunk_size=chunk_size)
+            for i, (_, start, end) in enumerate(spans):
+                pieces[start] = out[i, :end - start]
+        return jnp.concatenate([pieces[i] for i in sorted(pieces)])[None]
+    batch, length, heads, width = query.shape
+    pad = (-length) % chunk_size
+    q, k, v = (jnp.pad(jnp.moveaxis(x, 1, 2), [(0, 0), (0, 0), (0, pad), (0, 0)])
+               for x in (query, key, value))
+    beta, g = (jnp.pad(jnp.moveaxis(x, 1, 2), [(0, 0), (0, 0), (0, pad)]) for x in (beta, g[..., 0]))
+    q, v, keyed = q * width ** -0.5, v * beta[..., None], k * beta[..., None]
+    chunks = (length + pad) // chunk_size
+    q, k, v, keyed = (x.reshape(batch, heads, chunks, chunk_size, -1) for x in (q, k, v, keyed))
+    decay = jnp.cumsum(g.reshape(batch, heads, chunks, chunk_size), axis=-1)
+    upper = jnp.triu(jnp.ones((chunk_size, chunk_size), bool))
+    weights = jnp.tril(jnp.exp(jnp.tril(decay[..., :, None] - decay[..., None, :])))
+    system = -jnp.where(upper, 0.0, (keyed @ jnp.swapaxes(k, -1, -2)) * weights)
+    for row in range(1, chunk_size):
+        system = system.at[..., row, :row].set(
+            system[..., row, :row] + jnp.sum(system[..., row, :row, None] * system[..., :row, :row], axis=-2))
+    system = system + jnp.eye(chunk_size)
+    v, written = system @ v, system @ (keyed * jnp.exp(decay)[..., None])
+    memory = jnp.zeros((batch, heads, width, v.shape[-1]))
+    strict = jnp.triu(jnp.ones((chunk_size, chunk_size), bool), 1)
+
+    def step(memory, part):
+        q, k, v, written, decay, weight = part
+        scores = jnp.where(strict, 0.0, (q @ jnp.swapaxes(k, -1, -2)) * weight)
+        corrected = v - written @ memory
+        read = (q * jnp.exp(decay[..., None])) @ memory
+        last = decay[..., -1]
+        keys = k * jnp.exp(last[..., None] - decay)[..., None]
+        updated = memory * jnp.exp(last)[..., None, None] + jnp.swapaxes(keys, -1, -2) @ corrected
+        return updated, read + scores @ corrected
+
+    parts = tuple(jnp.moveaxis(x, 2, 0) for x in (q, k, v, written, decay, weights))
+    _, outputs = jax.lax.scan(step, memory, parts)
+    out = jnp.moveaxis(outputs, 0, 2).reshape(batch, heads, chunks * chunk_size, -1)[:, :, :length]
+    return jnp.moveaxis(out, 1, 2)
+
+
 SIZED_SEEDS = 8
 """The draws each normal-edge drawn contract here declares for its orders' check 1 on the training mesh
 (`contract_support._on_a_mesh`), as `seeds_for` sized them; one sequence's second jvps of the chunked delta
@@ -120,14 +178,14 @@ def _order_cells(label, cases, check):
     sharded(label, held, len(cases))
 
 
-DELTA_UNITS = tuple(itertools.product((False, True), PLAIN_ORDER_SETS))
+DELTA_UNITS = tuple(itertools.product((False, True), ORDER_SETS))
 """Two forms of a call over each group of orders. A shard compiles its programs once across edges."""
 
 PORT_UNITS = tuple(itertools.product((False, True), PRODUCT_ORDER_SETS))
 """The delta rule ports' forms over the order sets an op bound per product runs (`PRODUCT_ORDER_SETS`)."""
 
 
-@pytest.mark.shards(units=8, per_task=2)
+@pytest.mark.shards(units=16, per_task=2)
 def test_the_chunked_delta_rule_holds_every_order():
     def check(packed, taken):
         seeds = 2 * SIZED_SEEDS if not packed and taken.startswith("second jvp") else SIZED_SEEDS
@@ -138,7 +196,9 @@ def test_the_chunked_delta_rule_holds_every_order():
 
 
 def assert_chunked_delta_contract(packed: bool, edge: str, taken: str, seeds: int) -> None:
-    """The chunked rule's orders finite wherever the token recurrence's are, its float64 run the truth."""
+    """The token recurrence supplies the float64 truth on every draw. Only the largest
+    edge uses FLA's chunked arithmetic as its finite-domain precedent (row 2470).
+    """
     rows, length, heads, width = CHUNKED_DELTA_GEOMETRY
 
     def draw(seed, scale):
@@ -151,10 +211,10 @@ def assert_chunked_delta_contract(packed: bool, edge: str, taken: str, seeds: in
                           in enumerate(zip(tangent_keys(keys[6], len(primals), seed), primals, strict=True)))
         return primals, direction, jax.random.normal(keys[7], query.shape)
 
-    rule, recurrence = _chunked_delta_arms(packed)
+    rule, recurrence, precedent = _chunked_delta_arms(packed)
+    plain = precedent if edge == "near the largest" else recurrence
     assert_drawn_contract(rule, draw, DELTA_RULE_EDGES[edge], f"the chunked delta rule {edge}",
-                          truth_fn=recurrence, plain_fn=recurrence, taking=PLAIN_ORDER_SETS[taken],
-                          seeds=seeds)
+                          truth_fn=recurrence, plain_fn=plain, taking=ORDER_SETS[taken], seeds=seeds)
 
 
 CHUNKED_DELTA_GEOMETRY = (1, 37, 2, 8)
@@ -163,7 +223,7 @@ CHUNKED_DELTA_GEOMETRY = (1, 37, 2, 8)
 
 @functools.cache
 def _chunked_delta_arms(packed: bool) -> tuple:
-    """The chunked delta rule's contract arms, `(rule, recurrence)`, each jitted once a process for
+    """The chunked delta rule's contract arms, `(rule, recurrence, precedent)`, each jitted once a process for
     its documents (`packed`: a site constant, the starts its draws lay their operands about), so the order
     programs `contract_support` makes once a function (`_mesh_program`) serve every edge and order set
     (each order one program: run op by op, an order's eager dispatch compiles thousands of programs of one
@@ -180,7 +240,8 @@ def _chunked_delta_arms(packed: bool) -> tuple:
     def recurrence(query, key, value, g, beta):
         return recurrence_chunk.recurrent_delta_rule(query, key, value, g, beta, starts=starts)[0]
 
-    return jax.jit(rule), jax.jit(recurrence)
+    return (jax.jit(rule), jax.jit(recurrence),
+            jax.jit(functools.partial(precedent_chunked, chunk_size=16, starts=starts)))
 
 
 def delta_rule_draw(salt: int, seed: int, scale: float, *, key_heads: int, value_heads: int, width: int,
@@ -475,7 +536,7 @@ def _read(h, q, k, v, g, beta):
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.shards(units=8, per_task=2)
+@pytest.mark.shards(units=16, per_task=2)
 def test_the_derived_delta_rule_chunks_hold_their_orders():
     """All orders through the scalar and per-key chunk rules near float32's least normal."""
     _order_cells("the derived delta rule's chunks", DELTA_UNITS, assert_derived_delta_contract)
@@ -505,8 +566,7 @@ def assert_derived_delta_contract(per_key: bool, taken: str) -> None:
     # second order's tens of seconds); the seam's unpartitioned orders are the binder's bound-seam witnesses'
     # (test_contracts_algebra) and its chunk adjoint's, which takes both placements.
     assert_drawn_contract(derived, draw, SCALES[edge], f"the derived delta rule {edge}",
-                          truth_fn=scanned, plain_fn=scanned, taking=PLAIN_ORDER_SETS[taken],
-                          placement="mesh")
+                          truth_fn=scanned, plain_fn=scanned, taking=ORDER_SETS[taken], placement="mesh")
 
 
 DERIVED_DELTA_GEOMETRY = (24, 8, 4, 6)
@@ -568,9 +628,9 @@ def _derived_delta_arms(per_key: bool, *, adjoint=False):
     return jax.jit(derived), jax.jit(_tokenwise)
 
 
-@pytest.mark.shards(units=4, per_task=1)
+@pytest.mark.shards(units=8, per_task=1)
 def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders():
-    _order_cells("the derived delta rule's chunk adjoint", tuple((taken,) for taken in PLAIN_ORDER_SETS),
+    _order_cells("the derived delta rule's chunk adjoint", tuple((taken,) for taken in ORDER_SETS),
                  assert_derived_adjoint_contract)
 
 
@@ -582,7 +642,7 @@ def assert_derived_adjoint_contract(taken: str) -> None:
     direction = tuple(jax.random.normal(draws[5], x.shape) for x in primals)
     cotangent = jax.random.normal(draws[0], primals[0].shape)
     assert_contract(gradient, primals, direction, cotangent, "the derived delta-rule adjoint",
-                    truth_fn=tokenwise, plain_fn=tokenwise, taking=PLAIN_ORDER_SETS[taken])
+                    truth_fn=tokenwise, plain_fn=tokenwise, taking=ORDER_SETS[taken])
 
 
 TURNED_STARTS = np.zeros((1, 40), bool)
@@ -617,13 +677,13 @@ def _turned_plainly(query, key, value, turn):
     return out, scan.rotated(held, cos[:, -1, :, None], -sin[:, -1, :, None], axis=-2)
 
 
-@pytest.mark.parametrize("taken", list(PLAIN_ORDER_SETS))
+@pytest.mark.parametrize("taken", list(ORDER_SETS))
 def test_a_turned_template_call_holds_every_order(taken):
     """A turned call on the template (`templates.recurrence.turned.call`: its keys and queries in their
     documents' frames, its turns' gradient in the crossing form) over a plain launch of the template's
     arithmetic (`_framed_scores`), its keys, queries and values at `edge` and its turns of up to 3 radians:
     every order finite where the plain formula's is (`_turned_plainly`, its float64 the truth; row 7419),
-    forward mode through its launch's own tangent (row 8573), an order set a case (`PLAIN_ORDER_SETS`)."""
+    forward mode through its launch's own tangent (row 8573), an order set a case (`ORDER_SETS`)."""
     shapes = ((1, 40, 1, 6),) * 2 + ((1, 40, 1, 2),)
     def draw(seed, scale):
         operands = normal_draw(draw_stream(7419, seed, 0), *shapes, scale=scale)
@@ -634,8 +694,7 @@ def test_a_turned_template_call_holds_every_order(taken):
                 normal_draw(draw_stream(7419, seed, 3, fixture=7421), (1, 40, 1, 2), (1, 1, 6, 2)))
     rule, plainly = _turned_arms()
     assert_drawn_contract(rule, draw, 1.0, "a turned template call",
-                          truth_fn=plainly, plain_fn=plainly, taking=PLAIN_ORDER_SETS[taken],
-                          seeds=SIZED_SEEDS)
+                          truth_fn=plainly, plain_fn=plainly, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
 @functools.cache
@@ -669,6 +728,72 @@ def test_the_squash_holds_every_order():
 
     assert_contract(preconditioned._squash, primals, direction, cotangent, "ATK's squash",
                     plain_fn=plain)
+
+
+def _squash_emitted(primals: jax.Array, along: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """ATK's squash's emitted tangent at `primals` along `along` and that form's transpose of `along`, as its
+    binding dispatches it (`tangents.tangent`, its generated form at the operands' width, under the
+    numerics in force)."""
+    from dew.algebra import tangents
+
+    value = preconditioned._squash(primals)
+
+    def emitted(moving):
+        found = tangents.tangent("squash", "elementwise", (primals,), (moving,), value)
+        return jax.tree.leaves(found)[0]
+
+    (transposed,) = jax.linear_transpose(emitted, along)(along)
+    return emitted(along), transposed
+
+
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+@pytest.mark.parametrize(("dtype", "r", "direction", "slope"), [
+    (jnp.float32, 2.0 ** 80, 2.0 ** 100, 2.0 ** -60), (jnp.float64, 2.0 ** 60, 1.0, 2.0 ** -120)],
+    ids=["float32", "float64"])
+def test_the_squashs_derivative_divides_its_direction_where_it_saturates(forms, dtype, r, direction, slope):
+    """ATK's squash (`preconditioned._squash`) where `1 + |r|` rounds to `|r|`, under either policy: its
+    tangent and its cotangent the direction divided by `1 + |r|` twice, exactly `slope` here, through its
+    binding and as its emitted form computes them (`tangents.tangent`, its generated tangent and that form's
+    transpose at the declaration's own width). A float32 `r` of 2^80 with a direction and a cotangent of 2^100
+    gives 2^-60, which a coefficient `1 / (1 + |r|)^2` rounded before the direction meets it (2^-160) loses
+    to zero; a float64 `r` of 2^60 with a unit direction gives 2^-120, which float64's own quotient rule
+    `((1 + |r|) - |r|) dr / (1 + |r|)^2` cancels to zero."""
+    import dataclasses
+
+    from dew.nn.kernels import generation
+
+    with (jax.enable_x64(new_val=jnp.dtype(dtype) == jnp.float64),
+          generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
+        primals, along = jnp.full((4,), r, dtype), jnp.full((4,), direction, dtype)
+        _, tangent = jax.jvp(preconditioned._squash, (primals,), (along,))
+        (pulled,) = jax.vjp(preconditioned._squash, primals)[1](along)
+        formed, transposed = _squash_emitted(primals, along)
+    for found in (tangent, pulled, formed, transposed):
+        np.testing.assert_array_equal(np.asarray(found), np.full((4,), slope, dtype))
+
+
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+@pytest.mark.parametrize("scale", [4.0, 2.0 ** 60], ids=["ordinary", "saturated"])
+def test_the_squashs_float64_tangent_holds_its_derivative_as_dispatched(forms, scale):
+    """ATK's squash's float64 tangent and its transpose as dispatched (`tangents.tangent`, its generated
+    float64 form), under either policy, within the roundings of its chain and its truth's of the derivative
+    `dr / (1 + |r|)^2` computed apart in NumPy's float64 (three each), on ordinary draws and on draws where
+    `1 + |r|` rounds to `|r|`: a finite, nonzero wrong magnitude that range alone admits fails here."""
+    import dataclasses
+
+    from reference_error import assert_within_roundings
+
+    from dew.nn.kernels import generation
+
+    rng = np.random.default_rng(6731)
+    r = rng.uniform(-scale, scale, 256)
+    direction = rng.standard_normal(256)
+    truth = direction / (1.0 + np.abs(r)) ** 2
+    with (jax.enable_x64(new_val=True),
+          generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
+        emitted = _squash_emitted(jnp.asarray(r, jnp.float64), jnp.asarray(direction, jnp.float64))
+    for found in emitted:
+        assert_within_roundings(found, truth, roundings=6, dtype=np.float64)
 
 
 def _momentum_walk_contract(real: jax.Array, label: str) -> None:
@@ -919,8 +1044,8 @@ def test_the_chunked_op_holds_every_order(request):
         out, _ = delta_rule_support.recurrence(q, k, v, g, beta, jnp.zeros((1, 2, 8, 8), q.dtype))
         return out + skip[:, None] * v
 
-    assert_drawn_contract(chunked, draw, SCALES["normal"], "the chunked op normal", truth_fn=recurrent,
-                          plain_fn=recurrent, taking=PLAIN_ORDERS, seeds=marked_seeds(request))
+    assert_drawn_contract(chunked, draw, SCALES["normal"], "the chunked op normal",
+                          truth_fn=recurrent, plain_fn=recurrent, seeds=marked_seeds(request))
 
 
 def _skip_draw(salt, seed, fixture):
@@ -1009,7 +1134,7 @@ def test_the_decode_step_holds_every_order():
 
     oracle = flattened(plain)
     assert_drawn_contract(flattened(stepped), draw, SCALES["normal"], "the decode step normal",
-                          truth_fn=oracle, plain_fn=oracle, taking=PLAIN_ORDERS, seeds=SIZED_SEEDS)
+                          truth_fn=oracle, plain_fn=oracle, without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
 
 
 @pytest.mark.mesh(devices=2)

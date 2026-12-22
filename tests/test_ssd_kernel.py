@@ -30,10 +30,27 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_forms import ROUNDED
-from contract_support import ADDS, FORKED, GIVEN, HELD, assert_contract, cancelling_entries, cancelling_orbit
+from contract_support import (
+    ADDS,
+    FORKED,
+    GIVEN,
+    HELD,
+    REVERSE_ONLY,
+    assert_contract,
+    cancelling_entries,
+    cancelling_orbit,
+    normal_float32,
+)
 from generation_support import COMPILES_FOR_TPU
 from map_judge import marked_seeds
-from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, with_gradients, without_ynn
+from reference_error import (
+    as_given,
+    assert_as_exact,
+    assert_computes_the_oracle,
+    widened,
+    with_gradients,
+    without_ynn,
+)
 from ssd_support import ssd_orbit, stepwise_scan
 
 from dew.algebra.scan import RESET_DECAY
@@ -423,6 +440,67 @@ def test_a_forked_call_through_the_tpu_route_holds_every_order():
                         truth_fn=documents_one_by_one)
     scanned = {taken.kernel for taken in found if taken.choice == recurrence_chunk.SCAN.choice}
     assert scanned == {_forward(), 'tpu'}
+
+
+@pytest.mark.parametrize(("key", "value", "weight", "final", "cancelled", "paired"),
+                         [(80, 80, -100, -100, False, False), (-80, 100, -100, 0, False, False),
+                          (-40, 100, -40, 56, False, False), (-100, 100, 30, 30, True, False),
+                          (60, -20, 100, -100, False, True), (100, 100, -100, -60, False, True)],
+                         ids=["overflowing pair", "underflowing pair", "overflowing adjoint",
+                              "a continuation's adjoint", "cancelling terms", "cancelling weight cotangents"])
+@pytest.mark.usefixtures("accurate_forms")
+def test_an_entry_write_at_fp32s_edge_enters_its_document_as_float64_does(key, value, weight, final,
+                                                                         cancelled, paired):
+    """Under the accurate forms (partial products past fp32's range theirs alone, `generation.exact_sums`),
+    a forked call's entry write (`Chunk.entry_key`) and its adjoint in the TPU kernel, at powers of two (a
+    key, a value and a weight of 2^`key`, 2^`value`, 2^`weight` on one term, the final memory's cotangent
+    2^`final`, the outputs' none, unless `cancelled`): every output and gradient float64's exactly wherever
+    float64's is a normal float32 (each a sum of equal powers of two, no rounding; `normal_float32`), and
+    every order of the call finite there (`assert_contract`), through unit writes and readers, no inputs and
+    no decay. Formed in one order, a partial product left fp32's range where the whole
+    is in it: keys and values of 2^80 under a weight of 2^-100 wrote inf where the write is 2^60, keys of
+    2^-80 under the same weight zero where it is 2^-80, and a value of 2^100 against a memory's gradient of
+    2^56 gave the keys' and the weight's gradients inf. `cancelled`, the
+    first row's last document (steps 100 to 189, continued at the chunk's edge 128) reads a cotangent at
+    step 127 that cancels the final memory's, so its opening memory's gradient is zero and its entry
+    write's is too, while the memory continuing past 128 keeps the final's: its terms formed there and
+    masked after, the weight and value's 2^130 against it, gave its key gradient NaN. `cancelling terms`
+    gives a second term the first's value and its key negated: each term's write
+    2^140 and their sum zero, and its gradients' 2^-40 terms cancelling too, where a sum of terms formed
+    one at a time was inf - inf, NaN. `cancelling weight cotangents` pairs keys of
+    2^100 and -2^100 under values of 2^100: each term's write 2^100, and the weight's gradient a term
+    2^140 apiece that cancel, zero, where each term's rounded apart and summed was inf - inf (row 8666)."""
+    (x, b, c, a, given, keys, values, weights), (out, last) = documents_draw(0)
+    keys, values = (jnp.zeros_like(t).at[:, :, 0].set(2.0 ** e) for t, e in ((keys, key), (values, value)))
+    if paired:
+        keys, values = keys.at[:, :, 1].set(-(2.0 ** key)), values.at[:, :, 1].set(2.0 ** value)
+    operands = (jnp.zeros_like(x), jnp.ones_like(b), jnp.ones_like(c), jnp.zeros_like(a),
+                jnp.zeros_like(given), keys, values, jnp.full_like(weights, 2.0 ** weight))
+    read = jnp.zeros_like(out)
+    if cancelled:
+        # A unit reader's cotangent of -2^final over every value reads the final memory's back to zero.
+        read = read.at[0, 127].set(-(2.0 ** final))
+    seeded = (read, jnp.full_like(last, 2.0 ** final))
+
+    def run(scan):
+        return lambda operands, seeded: with_gradients(lambda *o: scan(*o))(*operands, seeded)
+
+    mine = jax.tree.leaves(without_ynn(run(documents_on_the_kernel))(operands, seeded))
+    with jax.enable_x64(new_val=True):
+        wide = widened((operands, seeded))
+        exact = jax.tree.leaves(jax.jit(run(documents_one_by_one))(*wide))
+    for ours, theirs in zip(mine, exact, strict=True):
+        theirs = np.asarray(theirs)
+        normal = normal_float32(theirs)
+        np.testing.assert_array_equal(np.asarray(ours, np.float64)[normal], theirs[normal])
+    # Every order the kernel's rule takes finite wherever float64's is a normal float32 (the contract's
+    # seams): its primal and its first-order reverse mode (`contract_support.REVERSE_ONLY`), every other
+    # order the route's (`test_a_forked_call_through_the_route_holds_every_order`, row 9698).
+    # The kernel as a program differentiates and places it (no compiler options, which refuse to nest in the
+    # mesh run's program, `without_ynn`).
+    assert_contract(documents_on_the_kernel, operands, operands, seeded,
+                    "the TPU kernel's forked call at fp32's edge", truth_fn=documents_one_by_one,
+                    without=REVERSE_ONLY)
 
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])

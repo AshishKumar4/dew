@@ -125,8 +125,8 @@ INTERPRETED_FORWARD = {('one sequence', 'fp32'), ('a ragged length', 'bf16'), ('
 """The forward's cases off the GPU flow (`native`): each launch in each arithmetic (an fp32 call's three
 parts, a 16-bit call's), over key blocks and key heads' groups, a ragged chunk, packed documents, a decay a
 key dimension's launches packed and not, in fp32 too (refused at exact products). The CPU interprets each as
-a drawn test of its own (`drawn_forward`) but an unpacked call under a decay a key dimension, whose output
-and final memory test_recurrence_mosaic_gradient's cells judge on the same recorded site (`fla_sites.ruled`'s
+a drawn test of its own (`drawn_forward`) but the 16-bit call under a decay a key dimension, whose output
+and final memory test_recurrence_mosaic_gradient's cell judges on the same recorded site (`fla_sites.ruled`'s
 leaves) by the same launches: under a decay a key dimension the inference forward is the training forward's
 launches keeping nothing (`chunk_forward.forward`, `kept_forward`'s `keeps`). Under a decay a head a 16-bit
 call's ragged and packed cases are drawn tests of their own, at the forward's own tiles (`Tiles.forward`):
@@ -147,17 +147,18 @@ interpreted took several times these."""
 
 FORWARD_SITES = frozenset(
     (case, dtype) for case, dtype in INTERPRETED_FORWARD
-    if not (SHAPES[case].get('per_key') and (case, dtype, 'kept') in INTERPRETED_GRADIENT))
-"""The interpreted forward's sites (`drawn_forward`), each `(case, dtype)`: `INTERPRETED_FORWARD` but a call
-under a decay a key dimension whose gradient site judges its output and final memory by the same launches
-(`INTERPRETED_FORWARD`'s)."""
+    if not (SHAPES[case].get('per_key') and DTYPES[dtype] == jnp.bfloat16
+            and (case, dtype, 'kept') in INTERPRETED_GRADIENT))
+"""The interpreted forward's sites (`drawn_forward`), each `(case, dtype)`: `INTERPRETED_FORWARD` but a
+16-bit call under a decay a key dimension whose gradient site judges its output and final memory by the same
+launches (`INTERPRETED_FORWARD`'s)."""
 
 
-SEEDED_SITES = ({'route': 'sm80', 'case': 'a decay a key dimension', 'dtype': 'bf16', 'pass': 'kept'},)
-"""The interpreted site at the route its fault showed on, which every covering keeps: an A100's Kimi delta
-attention gradients wrong unseen off a GPU while wgmma's alone was interpreted (row 5194). An fp32 call's
-under a decay a key dimension, once non-finite on every seed under the fast forms (audit A6), is its gradient
-site's, which every route runs (`covering`)."""
+SEEDED_SITES = ({'route': 'sm80', 'case': 'a decay a key dimension', 'dtype': 'bf16', 'pass': 'kept'},
+                {'route': None, 'case': 'a decay a key dimension', 'dtype': 'fp32', 'pass': 'forward'})
+"""The interpreted sites at the routes their faults showed on, which every covering keeps: an A100's Kimi
+delta attention gradients wrong unseen off a GPU while wgmma's alone was interpreted (row 5194), and an fp32
+call's output under a decay a key dimension non-finite on every seed under the fast forms (audit A6)."""
 
 ROWS_WITNESSES = (
     {'route': 'sm80', 'case': 'one sequence', 'dtype': 'fp32', 'pass': 'forward'},
@@ -457,13 +458,20 @@ def test_the_packed_mosaic_forward_over_a_decay_a_key_dimension_is_as_exact_as_i
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=8)
+@drawn_forward('a decay a key dimension', 'fp32')
+def test_the_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_its_reference():
+    """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call under a decay a key dimension:
+    refused at exact products (the accurate forms, `mainloop.per_key_refusal`), its arm the portable math's
+    (test_recurrence_chunk's); under the fast forms held to recorded fla-core's fp32 at its 128 seeds."""
+
+
+@pytest.mark.check1_shards(seeds=128, per_task=8)
 @drawn_forward('a decay a key dimension, packed', 'fp32')
 def test_the_packed_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call of packed documents under a decay a
-    key dimension: refused at exact products (the accurate forms, `mainloop.per_key_refusal`), its arm the
-    portable math's (test_recurrence_chunk's), and under the fast forms held to recorded fla-core's fp32 at
-    its 128 seeds, narrowed on every route; its packed row continuing its entering memory at the GPU's
-    geometry on sm100's route its rows witness's (`ROWS_WITNESSES`)."""
+    key dimension, as `test_the_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_its_
+    reference`, recorded fla-core's at its 128 seeds, narrowed on every route; its packed row continuing its
+    entering memory at the GPU's geometry on sm100's route its rows witness's (`ROWS_WITNESSES`)."""
 
 
 def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:

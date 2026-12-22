@@ -265,14 +265,12 @@ def test_the_template_is_as_exact_over_a_forked_call_interpreted(layout):
     the_template_is_as_exact_over_a_forked_call(layout, channels=128)
 
 
-@pytest.mark.parametrize(("route", "packed"),
-                         [(None, False), *((route, True) for route in ROUTES if route is not None)])
+@pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_the_template_is_as_exact_as_its_reference_interpreted(route, packed):
-    """`the_template_is_as_exact_as_its_reference` over one row and over packed documents, the interpreter's
-    route and every other's bundle (`on_route`) between them."""
+def test_the_template_is_as_exact_as_its_reference_interpreted(route):
+    """`the_template_is_as_exact_as_its_reference` over one row, on the route's bundle (`on_route`)."""
     with on_route(route):
-        the_template_is_as_exact_as_its_reference("interpreted", packed=packed)
+        the_template_is_as_exact_as_its_reference("interpreted", packed=False)
 
 
 def _most_states(target: str) -> int:
@@ -307,6 +305,15 @@ def test_a_training_step_at_the_most_states_its_walk_holds_compiles_spill_free(t
     assert any('selective_scan' in name and 'backward' not in name for name in names), names
 
 
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.check1_shards(seeds=8, per_task=4)
+def test_the_template_is_as_exact_as_its_reference_over_packed_documents_interpreted(route):
+    """`the_template_is_as_exact_as_its_reference` over packed documents, on the route's bundle
+    (`on_route`)."""
+    with on_route(route):
+        the_template_is_as_exact_as_its_reference("interpreted", packed=True)
+
+
 STEPPED = {"walk": None, "split": selective.Tiles(selective.CHUNK, 8, 3, blocked=True, affine=True),
            "walked back": selective.Tiles(selective.CHUNK, 8, 3, walks_back=True)}
 """The launches a stepped call takes (`selective.Scan.stepped`): the channel walk and its blocked backward,
@@ -325,7 +332,8 @@ def stepped_draw(seed: int, packed: bool, shape: tuple = SHAPES["interpreted"]):
     return (x, pre, a, b, c, skip, bias), starts, dy
 
 
-@pytest.mark.parametrize(("forward", "packed"), [("walk", True), ("split", False), ("walked back", True)])
+@pytest.mark.parametrize("forward", list(STEPPED))
+@pytest.mark.parametrize("packed", [False, True], ids=["one row", "packed"])
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_a_stepped_call_is_as_exact_as_the_step_formed_before_it_interpreted(forward, packed):
     """The template given the step's pre-activation and its bias (`selective_scan`'s `dt_bias`), its walks
@@ -607,7 +615,8 @@ SHORT = (1, 3, 8, 31)
 one token, an odd count, a power of two and a chunk less one."""
 
 
-@pytest.mark.parametrize(("length", "packed"), [(length, bool(at % 2)) for at, length in enumerate(SHORT)])
+@pytest.mark.parametrize("packed", [False, True], ids=["one row", "packed"])
+@pytest.mark.parametrize("length", SHORT)
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_a_short_scan_through_its_dispatch_is_as_exact_as_its_reference(length, packed):
     """A scan of fewer tokens than a chunk through its dispatch with the template named (interpreted here),
@@ -957,6 +966,50 @@ def _routed_selective(*operands, affine: bool = False):
     """Public `recurrence_selective.selective_scan` route choosing `mosaic_gpu`, the split pinned."""
     with generation.chosen(selective_scan="mosaic_gpu"), _blocked_plan(affine):
         return recurrence_selective.selective_scan(*operands, None, portable=portable)
+
+
+def the_accurate_forms_hold_the_fast_backwards_least_normal_states() -> None:
+    """The selective scan's gradients through the public route under the accurate forms (the selector's
+    portable math there, `recurrence_selective.SELECTIVE`'s forms requirement) exact where the fast backward,
+    its states walked at `selective.STATE_SCALE`, rounds a term below fp32's least normal as a subnormal
+    (row 15894): (1) an entering state of `2^-125` read under an output cotangent of `2^126` (`dt = x = B =
+    A = D = 0`, `C = 1`), its `dC = 2`; (2) a least-normal `C` under `x = 2^126` and `B = 2` at no step, its
+    `ddt = g x B = 2`. Each is one product of its terms, exact in fp32 in any order. Runs on CPU and
+    natively in `test_gpu_recurrence.selective_cells`, where the selector's choice is the GPU's."""
+    def trained(*values):
+        def scanned(*operands):
+            return recurrence_selective.selective_scan(*operands, None, portable=portable)
+
+        with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
+            return with_gradients(scanned)(*values[:-1], values[-1])
+
+    run = jax.jit(trained)
+    # The channel walk's shapes, whole blocks of channels.
+    rows, length, channels, states = 1, 32, 128, 4
+    f32 = jnp.float32
+    tokens, rates = jnp.zeros((rows, length, channels), f32), jnp.zeros((channels, states), f32)
+    state_rows, skip = jnp.zeros((rows, length, states), f32), jnp.zeros((channels,), f32)
+    h0 = jnp.zeros((rows, channels, states), f32)
+    dfinal = jnp.zeros_like(h0)
+
+    # (1) Channel 0's entering state `2^-125` held to the last token (no step), read there under `2^126`.
+    dy = tokens.at[:, -1, 0].set(2.0 ** 126)
+    ones = jnp.ones((rows, length, states), f32)
+    *_, dc, _, _ = run(tokens, tokens, rates, state_rows, ones, skip, h0.at[:, 0, 0].set(2.0 ** -125),
+                       (dy, dfinal))
+    dc = np.asarray(dc, np.float64)
+    assert np.all(np.isfinite(dc)), dc
+    np.testing.assert_array_equal(dc[:, -1, 0], 2.0)
+    np.testing.assert_array_equal(dc[:, -1, 1:], 0.0)
+
+    # (2) The last token's write `x B` (`2^126 * 2`) read by a least-normal `C` under a unit cotangent.
+    x = tokens.at[:, -1, 0].set(2.0 ** 126)
+    b = state_rows.at[:, -1, 0].set(2.0)
+    c = state_rows.at[:, -1, 0].set(2.0 ** -126)
+    _, _, ddt, *_ = run(x, tokens, rates, b, c, skip, h0, (tokens.at[:, -1, 0].set(1.0), dfinal))
+    ddt = np.asarray(ddt, np.float64)
+    assert np.all(np.isfinite(ddt)), ddt
+    np.testing.assert_array_equal(ddt[:, -1, 0], 2.0)
 
 
 MAMBA_STEP_TEMPORARIES = 12

@@ -29,11 +29,12 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from arm_store import ShapedAlike
 from fla_sites import FAINT_CROSS, FLOOR_GATES, LEAVES, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU
-from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
+from reference_error import FEWEST_SEEDS, assert_as_exact, widened, with_gradients
 from test_recurrence_chunk import against_the_portable_math, chunk_on, oracle, token_by_token
 from test_recurrence_mosaic import REFUSED, refuses_its_gradient, taken, template_call
 from test_recurrence_stability import (
@@ -44,7 +45,6 @@ from test_recurrence_stability import (
     bf16,
     bounded,
     cotangents,
-    held_under,
     layout,
     restarting,
     stressed,
@@ -77,15 +77,19 @@ gates, its initial state's row reached through decays below fp32's least normal,
 flushes, as fla's does (`recurrence_algebra.plain_decay`), and the accurate forms' exact exponents keep."""
 
 CASES = [(name, regime, product, forms) for name in SITES for forms in forms_of(SITES[name])
-         for regime in held_under(name, accurate=forms == 'accurate') for product in ('forward', 'gradient')
+         for regime in REGIMES for product in ('forward', 'gradient')
          if (name, regime, product, forms) not in FLUSHED]
-"""Each form's regimes (`test_recurrence_stability.held_under`), forward and gradient, under each of its
-forms, but those past the fast forms (`FLUSHED`): the GPU flow's alone (tests/test_gpu_recurrence.py)."""
+"""Every form's regimes, forward and gradient, under each of its forms, but those past the fast forms
+(`FLUSHED`): the GPU flow's alone (tests/test_gpu_recurrence.py)."""
 
 INTERPRETED = ('aligned keys', 'decays near zero')
 """The regimes the CPU interprets each form's forward under: where the template's tiles grow most, the
 inverse's fp16 doubling (aligned keys, the write gate near one) and its pairs' clip (`algebra.between`'s
 and `algebra.decay`'s, zero from a wholes' difference of -127) over chunks spanning tens of e-folds."""
+
+FINITE_SEEDS = 2
+"""Kimi's tiny-gate draws checked for finiteness on the CPU, before the full native Check 1."""
+
 
 def reference_arm(hooks, forms: str | None, **bound):
     """The arm the template is held against for a form under `forms`, each in the call's 16-bit dtype, its
@@ -269,11 +273,12 @@ interpreted, and their gradients everywhere, which the GPU tier runs whole (test
 
 
 SHARDED_ORDINARY = (('vector delta', 'resets on chunk edges'), ('vector delta', 'the decay bound'),
-                    ('scalar delta', 'resets on chunk edges'))
+                    ('scalar delta', 'resets on chunk edges'), ('vector delta', 'saturated gates'))
 """The ordinary regimes' cases past a task whole, each a check-1 site of its own recorded seeds over map
 tasks: Kimi delta attention's 32 seeds of 23 interpreted chunks (its 18 documents laid apart, its unit queries
-recorded) and its 64 seeds under the decay bound; and the gated delta net with a decay a head, its 32 draws
-under resets on chunk edges (row 11974), each past a task whole. Their marks are literal
+recorded) and its 64 seeds under the decay bound; the gated delta net with a decay a head, its 32 draws under
+resets on chunk edges (row 11974); and Kimi delta attention's 32 recorded seeds under saturated gates (its fla
+recording's, `the_template_is_as_exact_as_fla`; row 12969), each past a task whole. Their marks are literal
 parameters (`pytest.param`), as the plan reads a site's from the source. The gated delta net's and the rated
 scan's sites are a task's whole at their sized seeds (`SEEDS`, 8 to 32)."""
 
@@ -294,7 +299,9 @@ forms' decays only the decay bound's (its own case)."""
     pytest.param('vector delta', 'the decay bound', None, id='vector_delta-the_decay_bound',
                  marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
     pytest.param('scalar delta', 'resets on chunk edges', None, id='scalar_delta-resets_on_chunk_edges',
-                 marks=pytest.mark.check1_shards(seeds=32, per_task=16))])
+                 marks=pytest.mark.check1_shards(seeds=32, per_task=16)),
+    pytest.param('vector delta', 'saturated gates', None, id='vector_delta-saturated_gates',
+                 marks=pytest.mark.check1_shards(seeds=32, per_task=8))])
 def test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted(name, regime, forms):
     """`test_each_form_the_template_takes_stays_finite_and_on_par_interpreted` under the regimes of a draw's
     own tokens (`ORDINARY`): the CPU twin of each form's forward cell of the GPU tier's, each case a test of
@@ -337,6 +344,26 @@ def kimis_unit_keys_under_tiny_gates_at_the_floor_are_as_exact_as_fla():
     mosaic = _arms('vector delta', 'the decay bound', 'forward', None)[0]
     the_template_is_as_exact_as_fla(mosaic, FLOOR_GATES, LEAVES,
                                     'the template, Kimi delta attention under tiny gates at the floor')
+
+
+@COMPILES_ON_CPU
+def test_kimis_unit_keys_under_tiny_gates_at_the_floor_stays_finite_interpreted():
+    """Kimi delta attention's 16-bit gradient under `FLOOR_GATES`, interpreted off a GPU on `FINITE_SEEDS`
+    draws: every leaf finite wherever float64 is (its 512-seed check 1 runs natively in
+    `test_gpu_recurrence.template_stability_cells`)."""
+    from fla_sites import chunk_of, sites
+
+    site = sites()[FLOOR_GATES]
+    mosaic = jax.jit(with_gradients(_arms('vector delta', layout('the decay bound'), 'forward', None)[0]))
+    truth = jax.jit(with_gradients(functools.partial(token_by_token, site.hooks)))
+    for seed in range(FINITE_SEEDS):
+        operands = chunk_of(site.arrays(seed))
+        mine = jax.tree.leaves(mosaic(*operands))
+        with jax.enable_x64(new_val=True):
+            exact = jax.tree.leaves(truth(*widened(operands)))
+        for ours, theirs in zip(mine, exact, strict=True):
+            finite = np.isfinite(np.asarray(theirs))
+            assert np.isfinite(np.asarray(ours, np.float64)[finite]).all(), FLOOR_GATES
 
 
 @COMPILES_ON_CPU
