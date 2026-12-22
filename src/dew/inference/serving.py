@@ -1408,7 +1408,7 @@ class Server:
             now = max(row.prefilled, *shared, 0)
             read = 0 if row.fetch is None else row.fetch.pages
             later = (max(part.promised(row.prompt, row.salt), read) * part.size for part in parts)
-            return {now, max(now, *later, 0)}
+            return {now, *(max(now, start) for start in later)}
 
         return [tuple(size) for size in self.sizes.admitted(
             [(row, self._pieces(row, start=start)) for row in waiting for start in sorted(starts(row))],
