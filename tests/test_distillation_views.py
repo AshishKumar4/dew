@@ -24,14 +24,19 @@ def first_step() -> Step:
 
 def paired_distillation(tiled: bool, prefix=None) -> tuple[DistillationObjective, dict]:
     """A float32 distillation whose teacher reads up to 16 tokens, its student 8 (`TEACHER_TEXT`'s witnesses
-    below), its student's head tiled where `tiled`, its teacher reading the `prefix` it states, and its drawn
-    parameters."""
-    def model(width):
-        return CausalTransformer(vocab_size=64, emb_features=width, num_layers=2, num_heads=2,
-                                 mlp_features=2 * width, max_seq_len=32, dtype=jnp.float32)
+    below), its student's head tiled where `tiled`, its teacher reading the `prefix` it states through
+    layers that read their blocks whole, and its drawn parameters."""
+    from dew.nn.mixers import AttentionMixer
 
+    def model(width, **kinds):
+        return CausalTransformer(vocab_size=64, emb_features=width, num_layers=2, num_heads=2,
+                                 mlp_features=2 * width, max_seq_len=32, dtype=jnp.float32, **kinds)
+
+    reading = {} if prefix is None else {
+        "layer_types": ("full_attention",) * 2,
+        "kinds": {"full_attention": {"mixer": AttentionMixer(bidirectional_blocks=True)}}}
     objective = DistillationObjective(LMObjective(model(32), 8, ema_decay=None),
-                                      LMObjective(model(48), 16, ema_decay=None, prefix=prefix))
+                                      LMObjective(model(48, **reading), 16, ema_decay=None, prefix=prefix))
     if tiled:
         assert objective.tile_head((4, 64)) is not None
     return objective, nn.unbox(objective.init(jax.random.key(0)))
