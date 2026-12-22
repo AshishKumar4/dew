@@ -2072,11 +2072,11 @@ def test_a_search_moves_an_auto_loops_passes_on_its_stated_rung_and_settles_wher
     class Stated(FitSearch):
         """A search whose compiles' verdicts are stated by the place its loop's passes stand at (`fits`)."""
 
-        asked: list
+        placed: list
 
         def fits_here(self, split: int) -> bool:
             (decoder,) = self.rung_now().modules
-            self.asked.append((decoder.loop.planned_remat, named.get(decoder.remat, decoder.remat)))
+            self.placed.append((decoder.loop.planned_remat, named.get(decoder.remat, decoder.remat)))
             if fits(decoder.loop):
                 self.fits_at[self.rung()] = (split, (self.rung(), None, None), None, None, None)
                 return True
@@ -2089,11 +2089,11 @@ def test_a_search_moves_an_auto_loops_passes_on_its_stated_rung_and_settles_wher
     search = Stated(lambda *args, **kwargs: pytest.fail("a stated search lowers nothing"), lambda _: None,
                     trainer.objective, trainer.device_mesh, xla_defaults=False, narrow=False, ns_group=None,
                     base=None, resumed=None)
-    search.asked = []
+    search.placed = []
     planned, _ = search.admitted([1], 0)
     (decoder,) = planned.at.modules
-    assert decoder.loop.planned_remat == admitted, search.asked
+    assert decoder.loop.planned_remat == admitted, search.placed
     # Each place as it was first asked, a place asked again under other options once.
-    places = [place for index, place in enumerate(search.asked) if place not in search.asked[:index]]
+    places = [place for index, place in enumerate(search.placed) if place not in search.placed[:index]]
     assert places == [(None, "minimal"), ("spanned", "spanned"), ("whole", "minimal")][
-        :1 + (None, "spanned", "whole").index(admitted)], search.asked
+        :1 + (None, "spanned", "whole").index(admitted)], search.placed
