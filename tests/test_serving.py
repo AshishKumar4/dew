@@ -347,7 +347,7 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
 
 def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
     """The prefill a server runs on a mesh of its own (`Server.from_task`'s `prefill_mesh`), compiled for an
-    H100 as the server compiles it (`serving_kernel.prefilling`) at a single-CTA prefill bucket (64 tokens,
+    H100 as the server compiles it (`serving_apart.PrefillMesh`) at a single-CTA prefill bucket (64 tokens,
     where `sm90` derives `cluster=1` so `mosaic_gpu._plain` admits settled reads): its projections' launches
     read their matrices ahead of their waits through the algebra rewrite (`compiling.SETTLED`), while
     compiling the same program unstated emits zero settled launches (row 17550)."""
@@ -365,11 +365,14 @@ def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
                               prefill_mesh=MeshSpec().build(jax.devices()[:1]))
     mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
     on_gpu = NamedSharding(mesh, PartitionSpec())
-    admission = server._admit([[] for _ in range(server.groups)], 1, 64, [])
-    variables, rows = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu),
-                                   (server.variables, admission))
-    arguments = (server.model, variables, server.pad_id, server.rows.placement, rows, server.progress)
-    program = serving_kernel.prefill_program()
+    assert server._apart is not None
+    model, variables, pad_id, placement, slots, admission, progress, _ = server._apart._arguments(
+        server.model, server.pad_id, server.rows.placement, serving_kernel.Piece(64, 64),
+        server._blank(1, 64, ()), server.progress, None, shapes=True)
+    variables, admission = jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu), (variables, admission))
+    arguments = (model, variables, pad_id, placement, slots, admission, progress, None)
+    program = serving_kernel.apart_program()
     with compiling_for("sm90", mesh), whole(), placing(FORWARD):
         compiled, settled = serving_kernel.settled_executable(program.executable, arguments)
         unstated_args = (*arguments, False)
@@ -1805,6 +1808,67 @@ def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
     assert shorter(300, 300, 0.5) is None
 
 
+def test_a_step_takes_the_rows_its_devices_come_to_have_room_for():
+    """Which admission a step runs or compiles next (`serving_room.next_size`), of eight rows down to one:
+    the first row says what one takes, and the second what a row adds, compiled though twice the first would
+    not fit, so a step whose workspace is mostly the rows that draw takes as many as fit; none that is not to
+    fit is compiled; and one already compiled that fits runs with no smaller one compiled to judge it by."""
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+    from dew.inference.serving_room import Fit, next_size
+
+    eight, four, two, one = candidates = [AdmittedSize(rows, Piece(64)) for rows in (8, 4, 2, 1)]
+
+    def settled(needs: dict[AdmittedSize, int], room: int, *compiled: AdmittedSize):
+        """The size that runs in `room` of steps that take `needs`, and those compiled to settle it."""
+        known = dict.fromkeys(compiled)
+        while (size := next_size(candidates, {held: Fit(room / needs[held], needs[held]) for held in known})
+               ) is not None and size not in known:
+            known[size] = None
+        return size, [held for held in known if held not in compiled]
+
+    beside = {one: 100, two: 104, four: 112, eight: 128}
+    assert settled(beside, 150) == (eight, [one, two, eight])
+    assert settled(beside, 120) == (four, [one, two, four])
+    assert settled(beside, 101) == (one, [one, two])
+    assert settled(beside, 99) == (None, [one])
+    assert settled(beside, 150, eight) == (eight, [])
+    assert settled(beside, 120, one, eight) == (four, [four])
+    alike = {one: 100, two: 200, four: 400, eight: 800}
+    assert settled(alike, 1000) == (eight, [one, eight])
+    assert settled(alike, 250, one, two) == (two, [])
+
+
+def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
+    """Two prompts a step on devices that state their memory, over a pool that grows as they serve: the
+    larger pool's programs are compiled behind the steps with the sizes the smaller one judged, so prompts
+    that come together after it grew, and one alone, compile no step where they are served."""
+    from process_support import compiled_on_this_thread
+
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
+    from dew.training.ahead import stand_in_gpus
+
+    capacity = 2 * SHARED_PAGES_FROM
+    lone = task(Sampling(temperature=0.0), capacity=capacity)
+    long, short = "5" * (SHARED_PAGES_FROM - 8), "3" * 40
+    with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
+        server = Server.from_task(lone, slots=2, capacity=capacity, decode_steps=4)
+        (pool,) = paged_rows(server).pages
+        opened = pool.count
+        for prompt, budget in ((short, 4), (long, 24)):
+            for key in range(2):
+                server.submit(prompt, budget, key=key)
+            server.run()
+        assert pool.count > opened
+        with compiled_on_this_thread() as compiled:
+            tickets = []
+            for keys in ((0, 1), (2,)):
+                tickets += [server.submit(short, 4, key=key) for key in keys]
+                server.run()
+    assert not [name for name in compiled if "step" in name], compiled
+    for key, ticket in enumerate(tickets):
+        assert_same_draws(ticket.result(), lone(short, 4, key=key))
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_prepared_server_on_a_mesh_compiles_nothing_as_it_serves():
     """A server whose rows split over two devices, prepared for its prompts: none of its steps compiles, the
@@ -1818,7 +1882,9 @@ def test_a_prepared_server_on_a_mesh_compiles_nothing_as_it_serves():
     server = Server.from_task(split, slots=4, capacity=64)
     server.prepare([len(prompt) for prompt in PROMPTS[:3]])
     with compiled_while(Server, "step") as compiled:
-        tickets = [server.submit(prompt, 5, key=key) for key, prompt in enumerate(PROMPTS[:3])]
+        # A key may lie on any device, the server's rows on two.
+        keys = [jax.device_put(jax.random.key(0), jax.devices()[0]), 1, 2]
+        tickets = [server.submit(prompt, 5, key=key) for key, prompt in zip(keys, PROMPTS[:3], strict=True)]
         server.run()
     assert not compiled, compiled
     for key, (ticket, prompt) in enumerate(zip(tickets, PROMPTS[:3], strict=True)):
