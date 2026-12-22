@@ -490,7 +490,8 @@ def test_a_count_of_passes_outside_its_loops_whole_counts_is_refused_as_it_is_as
     cut to a whole one, and a request for every pass over a paged shared cache, or of an Euler loop, was
     refused)."""
     from dew.inference import TextGeneration
-    from dew.inference.serving import PagedKV, Server
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import PagedKV
     from dew.sampling import Sampling, generate
 
     greedy = Sampling(temperature=0.0)
@@ -539,7 +540,8 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
     from steady_state import steady_state
 
     from dew.inference import TextGeneration
-    from dew.inference.serving import PagedKV, Server
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import PagedKV
     from dew.nn.backbones.decoder_stack import Loop
     from dew.sampling import Sampling, generate
 

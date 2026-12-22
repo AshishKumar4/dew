@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
@@ -990,6 +991,18 @@ def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_
     assert sum(not group.endswith("-users") for _, group, _ in planned) == 1
 
 
+def test_a_case_that_missed_a_shared_store_is_cold_whether_it_compiled_or_only_derived(ci):
+    """The cases a row's `cold` names, whose times its file's durations take as cold: one that compiled what
+    the cache lacked, and one that only derived what the store lacked."""
+    cases = ET.fromstring("<testsuite>" + "".join(
+        f'<testcase classname="tests.test_t" name="{name}"><properties>'
+        f'<property name="{held}" value="{count}"/></properties></testcase>' for name, held, count in (
+            ("test_warm", "compiled", 0), ("test_derived", "derived", 2), ("test_compiled", "compiled", 1))
+    ) + "</testsuite>")
+    assert ci.grading.compiled_cold(list(cases)) == ["tests/test_t.py::test_compiled",
+                                                     "tests/test_t.py::test_derived"]
+
+
 def test_structured_collection_grades_errors_and_skipped_imports_without_scraping_stdout(
     ci, tmp_path, monkeypatch,
 ):
@@ -1062,12 +1075,13 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         ),
     ]
     for idx, (payload, stderr_msg) in enumerate(bad_payloads):
-        def fake_run(cmd, _payload=payload, _stderr=stderr_msg, **_kwargs):
+        def crashed(cmd, *, stderr, _payload=payload, _said=stderr_msg, **_kwargs):
             sel = next(arg.partition("=")[2] for arg in cmd if arg.startswith("--selection-out="))
             Path(sel).write_bytes(_payload)
-            return subprocess.CompletedProcess(cmd, 1, "", _stderr)
+            stderr.write(_said)
+            return types.SimpleNamespace(wait=lambda _within: 1)
 
-        monkeypatch.setattr(ci.collection.subprocess, "run", fake_run)
+        monkeypatch.setattr(ci.collection.subprocess, "Popen", crashed)
         bad_out = tmp_path / f"bad_verdict_{idx}.json"
         assert ci.collect("3.14", ["tests/test_fine.py"], bad_out, 120.0) == 0
         bad_row, = json.loads(bad_out.read_text())["rows"]

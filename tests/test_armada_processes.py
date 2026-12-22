@@ -1,6 +1,5 @@
-"""A CI task's processes (tools/armada/ci.py's `task`): every reuse found before any process starts, a file
-whose process ended red set aside by no resumed attempt, and a report a killed pytest cut short graded as
-none."""
+"""A CI task's processes (tools/armada/ci.py's `task`): every reuse found before any process starts, each on
+the commit's checkout, and a report a killed pytest cut short graded as none."""
 
 import json
 import os
@@ -32,33 +31,6 @@ def test_a_tasks_reuse_is_found_before_any_of_its_files_changes_the_checkout(ci,
     ci.task("3.12", ["tests/test_a.py", "tests/test_b.py"], "", tmp_path / "verdict.json", 600.0)
     rows = {row["name"]: row for row in json.loads((tmp_path / "verdict.json").read_text())["rows"]}
     assert "cached" not in rows["3.12:tests/test_b.py"]
-
-
-def test_a_resumed_task_runs_whole_a_file_whose_process_ended_red_after_its_tests_passed(ci, tmp_path,
-                                                                                         monkeypatch):
-    """A file whose tests passed in a process that then ended red (its exit's crash) keeps none of them for
-    the next attempt of a recalled task, which runs the file whole again rather than grade it green on the
-    passes of a process that failed (row 3924's review)."""
-    written(tmp_path, {
-        "test_crashing.py": "import atexit, os\nfrom pathlib import Path\n"
-                            "atexit.register(lambda: None if Path('healed').exists() else os._exit(3))\n"
-                            "def test_passes():\n    with Path('ran').open('a') as ran: ran.write('ran ')\n",
-        "test_other.py": "def test_other():\n    pass\n"})
-    interpreter(tmp_path, "3.12")
-    tests = ["tests/test_crashing.py", "tests/test_other.py"]
-    out = tmp_path / "verdict.json"
-    monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path / "first"))
-    ci.task("3.12", tests, "", out, 600.0, cache="off")
-    rows = {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]}
-    assert rows == {"3.12:tests/test_crashing.py": 1, "3.12:tests/test_other.py": 0}
-    (tmp_path / "healed").write_text("")
-    (tmp_path / "ran").unlink()
-    monkeypatch.setenv("ARMADA_RESUME", str(tmp_path / "first"))
-    monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path / "second"))
-    ci.task("3.12", tests, "", out, 600.0, cache="off")
-    assert (tmp_path / "ran").read_text() == "ran "
-    rows = {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]}
-    assert rows == {"3.12:tests/test_crashing.py": 0, "3.12:tests/test_other.py": 0}
 
 
 def test_a_plain_task_runs_its_tests_past_its_recycle_bound_in_fresh_processes(ci, tmp_path, monkeypatch):
@@ -163,10 +135,6 @@ def test_a_report_its_killed_pytest_cut_short_greens_nothing_and_the_tasks_other
     ci.task("3.12", ["tests/cut/test_cut.py", "tests/test_whole.py"], "", out, 600.0, cache="off")
     rows = {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]}
     assert rows == {"3.12:tests/cut/test_cut.py": 1, "3.12:tests/test_whole.py": 0}
-    # Each process sealed as graded, the cut one red though it exited 0: a recall reruns its file whole
-    # (row 3944's review).
-    ended = [json.loads(line) for line in (tmp_path / "artifacts/progress.jsonl").read_text().splitlines()]
-    assert [line["code"] for line in ended if "ended" in line] == [1, 0]
 
 
 def test_each_file_of_a_task_runs_on_the_commits_checkout_whatever_an_earlier_file_wrote(ci, tmp_path):
@@ -228,19 +196,3 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
     assert kept.read_text().endswith("STOOD")
     assert ci.stopped_at_deadline([sys.executable, "-c", "raise SystemExit(5)"], dict(os.environ), 60.0,
                                   "3.12") == 5
-
-
-def test_a_tests_progress_is_cold_as_its_row_is_graded(ci, tmp_path, monkeypatch):
-    """A test's progress record, which a recalled attempt's successor sets aside, is cold as its row is graded
-    (`grading.cold`): a case that only derived what the store lacked as well as one that compiled."""
-    from pathlib import Path
-    from types import SimpleNamespace
-    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "tools" / "armada"))
-    monkeypatch.setitem(ci.progress._session, "artifacts", str(tmp_path))
-    marked = {"t.py::warm": [], "t.py::derived": [("derived", 2)], "t.py::compiled": [("compiled", 1)]}
-    for node, marks in marked.items():
-        for when in ("setup", "call", "teardown"):
-            ci.progress.pytest_runtest_logreport(SimpleNamespace(when=when, passed=True, nodeid=node,
-                                                                 duration=1.0, user_properties=marks))
-    kept = [json.loads(line) for line in (tmp_path / ci.progress.PROGRESS).read_text().splitlines()]
-    assert [entry.get("cold", False) for entry in kept] == [False, True, True]

@@ -622,6 +622,102 @@ def test_a_recipe_projection_of_rows_a_data_axis_splits_is_each_devices_own(expl
     np.testing.assert_array_equal(np.asarray(d_matrix), np.sum([leaves[2] for leaves in each], axis=0))
 
 
+def _recipe_product(rows: jax.Array, matrix: jax.Array, *, numerics: Numerics) -> jax.Array:
+    """`projections.dot_general`'s product of a layer's `rows` (`[..., depth]`) by `matrix` (`[depth, width]`)
+    under the run's `numerics`, an MLP's role."""
+    with generation.run_precision(numerics), projection_role("mlp"):
+        numbers = (((rows.ndim - 1,), (0,)), ((), ()))
+        return projections.dot_general(jax.lax.dot_general)(rows, matrix, numbers)
+
+
+def test_a_current_nvfp4_projection_of_tokens_a_sequence_axis_splits_takes_the_whole_rows_scale():
+    """Row 19361: a layer's tokens split on a sequence axis (`MeshSpec(sequence=2)`) under NVFP4's current
+    tensor scaling, each device's share its own product (`recipe_general`'s map), quantized under the whole
+    rows' tensor scale (`projections._mapped_tensor_scale`) as one device's product quantizes them, its value
+    that product's bitwise, where each shard took its own share's scale: the sequence's halves differ in
+    magnitude, so their own scales differ."""
+    from dew.mesh import DEFAULT_RULES
+
+    assert NVFP4.low_precision.tensor_scaling == "current"
+    rng = np.random.default_rng(19361)
+    rows = rng.standard_normal((2, 256, 128)).astype(np.float32)
+    rows[:, 128:] *= 64
+    rows = jnp.asarray(rows, jnp.bfloat16)
+    matrix = jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16)
+
+    projected = functools.partial(_recipe_product, numerics=NVFP4)
+
+    whole = jax.jit(projected)(rows, matrix)
+    mesh = MeshSpec(sequence=2).build(jax.devices()[:2])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split_on = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "sequence"))
+        placed = jax.device_put(rows, split_on)
+        traced = jax.make_jaxpr(projected)(placed, matrix).jaxpr
+        split = jax.jit(projected)(placed, matrix)
+    assert any(eq.primitive.name == "shard_map" for eq in equations(traced))
+    np.testing.assert_array_equal(np.asarray(split).view(np.uint16), np.asarray(whole).view(np.uint16))
+
+
+def test_a_current_nvfp4_experts_mapped_on_a_data_axis_take_their_routed_rows_scale():
+    """Row 19361: experts' rows split on a data axis (`MeshSpec()` over two devices), their group sizes
+    summing below the rows, under NVFP4's current tensor scaling: the map's scale is the admitted rows' by the
+    quantization's rule (`projections._mapped_tensor_scale`, `bits.nvfp4_own_scale`), as the unmapped product
+    lays zero rows past every group, so the routed rows' products are the one-device product's bitwise
+    whatever the unrouted tail holds (values far larger than any routed one, a NaN)."""
+    from dew.mesh import DEFAULT_RULES
+
+    rng = np.random.default_rng(19362)
+    rows = rng.standard_normal((512, 128)).astype(np.float32)
+    rows[400:] = 1e4
+    rows[450, 3] = np.nan
+    rows = jnp.asarray(rows, jnp.bfloat16)
+    matrix = jnp.asarray(rng.standard_normal((2, 128, 256)) / 8, jnp.bfloat16)
+    sizes = jnp.asarray([150, 250], jnp.int32)
+
+    def projected(rows, matrix, sizes):
+        with generation.run_precision(NVFP4), projection_role("experts"):
+            return projections.recipe_projection(rows, matrix, sizes, out_dtype=jnp.bfloat16)
+
+    whole = jax.jit(projected)(rows, matrix, sizes)
+    mesh = MeshSpec().build(jax.devices()[:2])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        placed = jax.device_put(rows, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data")))
+        traced = jax.make_jaxpr(projected)(placed, matrix, sizes).jaxpr
+        split = jax.jit(projected)(placed, matrix, sizes)
+    assert any(eq.primitive.name == "shard_map" for eq in equations(traced))
+    routed = int(np.sum(np.asarray(sizes)))
+    np.testing.assert_array_equal(np.asarray(split[:routed]).view(np.uint16),
+                                  np.asarray(whole[:routed]).view(np.uint16))
+
+
+def test_a_current_nvfp4_projection_of_partial_sums_on_sequence_split_tokens_scales_their_sums():
+    """Row 19361: tokens a sequence axis splits still holding an Explicit fsdp axis's partial sums
+    (`MeshSpec(fsdp=2, sequence=2, explicit=("fsdp",))`) under NVFP4's current scaling: `recipe_general`
+    takes their sums once before the whole rows' scale reads them or its map splits them, so the value is the
+    one-device product of the summed tokens bitwise, where a scale of the partials (each far wider than their
+    sum) quantized them coarsely. Whole numbers, each partial and sum exact in bf16."""
+    from dew.mesh import DEFAULT_RULES
+
+    rng = np.random.default_rng(19363)
+    tokens = rng.integers(-3, 4, (2, 256, 128)).astype(np.float32)
+    large = np.full_like(tokens, 64)
+    matrix = jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16)
+
+    projected = functools.partial(_recipe_product, numerics=NVFP4)
+
+    whole = jax.jit(projected)(jnp.asarray(tokens, jnp.bfloat16), matrix)
+    mesh = MeshSpec(fsdp=2, sequence=2, explicit=("fsdp",)).build(jax.devices()[:4])
+    P = jax.sharding.PartitionSpec
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        terms = jax.device_put(jnp.asarray(np.stack([large, tokens - large]), jnp.bfloat16),
+                               jax.sharding.NamedSharding(mesh, P("fsdp")))
+        partial = jax.shard_map(lambda a: a[0], in_specs=P("fsdp"),
+                                out_specs=P(None, None, None, unreduced={"fsdp"}), axis_names={"fsdp"},
+                                check_vma=False)(terms)
+        summed = jax.jit(projected)(partial, matrix)
+    np.testing.assert_array_equal(np.asarray(summed).view(np.uint16), np.asarray(whole).view(np.uint16))
+
+
 def test_a_recipe_projection_of_decode_rows_maps_them_on_every_axis_splitting_them():
     """Row 17368 review: four decode rows typed on an Explicit fsdp axis beside Auto data and sequence ones
     (`MeshSpec(fsdp=2, sequence=2, explicit=("fsdp",))`): the recipe's map runs them along fsdp and data,
@@ -1151,15 +1247,14 @@ def _bits(leaf) -> np.ndarray:
 @pytest.mark.parametrize(("kind", "activation"), [
     pytest.param("a function of its own", "relu", id="a function of its own"),
     *(pytest.param(kind, activation, id=f"{kind}-{activation}")
-      for kind in ("mixed dtypes", "a sequence axis", "float64", "a promotion of its own")
+      for kind in ("mixed dtypes", "float64", "a promotion of its own")
       for activation in ("gelu", "swiglu")),
 ])
 def test_an_mlp_the_chain_cannot_read_runs_its_projections_apart(kind, activation):
-    """`Surrogate`: the chain would pad a custom activation's flattened rows, flatten sequence-split rows
-    past its placement, skip a custom promotion; two kernel dtypes promote apart; no float64 epilogue. Its
-    gate and up counted apart, not joined (`test_joined`)."""
+    """`Surrogate`: the chain would pad a custom activation's flattened rows, skip a custom promotion; two
+    kernel dtypes promote apart; no float64 epilogue. Its gate and up counted apart, not joined
+    (`test_joined`)."""
     from flax.linen.dtypes import promote_dtype as flax_promote_dtype
-    from jax.sharding import AbstractMesh, AxisType
 
     fp8 = RECIPE_NUMERICS["blockwise_fp8"]
     mixed, wide = kind == "mixed dtypes", kind == "float64"
@@ -1184,10 +1279,7 @@ def test_an_mlp_the_chain_cannot_read_runs_its_projections_apart(kind, activatio
         params = variables["params"]
         variables = {"params": {name: {"kernel": params[name]["kernel"].astype(
             jnp.float32 if name == "down_proj" else jnp.bfloat16)} for name in params}}
-    placed = (jax.sharding.use_abstract_mesh(AbstractMesh((2,), ("sequence",), axis_types=(AxisType.Auto,)))
-              if kind == "a sequence axis" else contextlib.nullcontext())
-    with (generation.run_precision(fp8), projection_role("mlp"), generation.chosen(gate_up="apart"), placed,
-          widened):
+    with (generation.run_precision(fp8), projection_role("mlp"), generation.chosen(gate_up="apart"), widened):
         graph = jax.make_jaxpr(lambda variables, x: mlp.apply(variables, x))(variables, x)
         out = jax.eval_shape(lambda variables, x: mlp.apply(variables, x), variables, x)
     regions = [equation for equation in equations(graph) if equation.primitive.name == "marked_call"

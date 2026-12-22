@@ -1,6 +1,8 @@
-"""A scanned decoder's GEMM launch: its derivative keeps a layer's weight as the scan holds it,
-forwarded from the stacked weights to the reverse pass (row 14192)."""
+"""A stacked decoder's GEMM launch: a scanned one's derivative keeps a layer's weight as the scan holds it,
+forwarded from the stacked weights to the reverse pass (row 14192); a pipelined one's stages launch on their
+own devices."""
 
+import contextlib
 import json
 import math
 from pathlib import Path
@@ -109,3 +111,50 @@ def test_a_scanned_decoders_gradient_stacks_no_copy_of_a_layers_weight():
     assert len(copies) == 0, f"stacked copies (a step's, its weight's): {sorted(set(copies))}"
 
 
+@pytest.mark.parametrize("recipe", [None, "mxfp8"])
+@pytest.mark.parametrize("axes", [{"stage": 2}, {"stage": 2, "sequence": 2}], ids=["stage", "stage-sequence"])
+def test_a_pipelined_decoders_stages_launch_their_products_per_device(axes, recipe):
+    """A decoder pipelined over compile-only sm103 GPUs (`MeshSpec(stage=2)`, its tokens split on a sequence
+    axis besides): each stage's products take their launch on its own devices, forward and for its weights'
+    gradients, the stage's vmap laying its lanes on the stage axis (`sharding.vmapped_axes`) as its row
+    kernels' maps do, where the axis the context leaves automatic left every product to XLA's
+    (`projections.rows_split`), the norms' and attention's launches beside them; its mixers' and MLPs' MXFP8
+    recipe products alike, their map placed as the layer's tokens lie (`projections._recipe_map`), each
+    device's scaled products reading their codes and each MLP one chain (`GatedMLP._chained`), the launch
+    forming its gate's and up's products writing its hidden activation's codes."""
+    from test_frontier_composition import SEQ, SHAPE, VOCAB, lowered_step
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels.lowered import kernel_launches
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+    from dew.training import MeshSpec
+
+    model = CausalTransformer(**{**SHAPE, "dtype": "bfloat16"}, num_layers=4)
+    numerics = contextlib.nullcontext() if recipe is None else generation.run_precision(Numerics(
+        DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=recipe, roles=("mixer", "mlp"))))
+    with numerics, generation.routes() as routes:
+        lowered = lowered_step(model, "sm103", math.prod(axes.values()), MeshSpec(**axes), SEQ)
+        products = [route for route in routes
+                    if route.choice == generation.Choice.GROUPED_MATMUL and route.target == "sm103"]
+        stranded = [(route.choice, route.site) for route in routes if route.target == "sm103"
+                    and route.refusal is not None and route.refusal.code == "placement"]
+    assert products and not stranded, stranded
+    # The layers' matrices (none of the vocabulary's, whose head runs outside the stages), as a launch reads
+    # them or forms their gradient: a product reads one and returns rows; a weight's gradient returns one.
+    variables = jax.eval_shape(model.init, jax.random.key(0), jnp.ones((1, SEQ), jnp.int32))
+    matrices = {tuple(leaf.shape[-2:]) for leaf in jax.tree.leaves(nn.unbox(variables))
+                if leaf.ndim >= 2 and VOCAB not in leaf.shape}
+
+    def reads(arrays) -> bool:
+        return any(tuple(shape[-2:]) in matrices for shape, _ in arrays)
+
+    calls = [call for call, _ in kernel_launches(lowered) if call.kind == "mosaic_gpu"]
+    assert any(reads(call.signature[1]) for call in calls), calls
+    # Under the recipe a product reads the matrix's codes, laid in its blocks, not the matrix.
+    coded = [call for call in calls if any(kind.startswith("f8") for _, kind in call.signature[0])]
+    plain = [call for call in calls if reads(call.signature[0]) and not reads(call.signature[1])]
+    assert (coded if recipe else plain) and bool(coded) == (recipe is not None), calls
+    # Projections apart leave the hidden activation to a quantizer of its own, its products' launches bf16.
+    gated = [call for call in calls
+             if any(kind == "ui8" or kind.startswith("f8") for _, kind in call.signature[1])]
+    assert bool(gated) == (recipe is not None), gated

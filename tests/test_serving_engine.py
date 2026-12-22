@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from process_support import fresh
 
 from dew.inference import Engine, ScoringRequest, ScoringServer
 
@@ -359,6 +360,24 @@ class Lowered(Named):
             for each in passes:
                 program(failing if "!" in each else (lambda x: x + 1))(jnp.ones(len(each)))
         return [("fails" if "!" in each else "runs", len(each)) for each in passes]
+
+
+ENDS = """
+import contextlib, json, time
+from dew.inference.engine import compiled_behind
+
+def compiling():
+    time.sleep(1.0)
+    print(json.dumps("compiled"), flush=True)
+
+compiled_behind(contextlib.nullcontext, compiling, name="behind")
+"""
+
+
+def test_a_program_ending_waits_for_what_it_compiles_behind():
+    """A program that ends with programs still compiling behind its steps (`compiled_behind`) exits once they
+    end, and cleanly: a thread still inside XLA as Python finalizes aborts the process."""
+    assert fresh(ENDS) == "compiled"
 
 
 def test_a_warm_up_behind_that_fails_raises_from_run_and_a_failed_step_leaves_it_settled():

@@ -18,7 +18,8 @@ from flax import linen as nn
 
 from dew.data.dataset import Loader, replayed, tapped
 from dew.inference import NativeRolloutServer, TextGeneration
-from dew.inference.serving import DenseKV, PagedKV, Server, named_cache
+from dew.inference.serving import Server
+from dew.inference.serving_caches import DenseKV, PagedKV, named_cache
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kv_cache import KVCache
 from dew.objectives.rl import EnvironmentSource, GRPOObjective
@@ -209,7 +210,8 @@ def test_a_shared_cache_stating_a_prefix_cache_or_host_pages_serves_paged_below_
     the whole rows it fell back to (row 13278)."""
     from model_support import serving_task
 
-    from dew.inference.serving import PAGE_SIZE, SHARED_PAGES_FROM, PagedRows, served_layout
+    from dew.inference.serving import PagedRows
+    from dew.inference.serving_caches import PAGE_SIZE, SHARED_PAGES_FROM, served_layout
 
     capacity = SHARED_PAGES_FROM - 2 * PAGE_SIZE
     task = serving_task(capacity=SHARED_PAGES_FROM)
@@ -230,7 +232,8 @@ def test_a_server_whose_requests_repeat_prompts_shares_their_pages():
     pages, and one whose max_seq_len holds no row in whole pages keep each row's cache whole."""
     from model_support import serving_task
 
-    from dew.inference.serving import PAGE_SIZE, SHARED_PAGES_FROM, PagedRows, served_layout
+    from dew.inference.serving import PagedRows
+    from dew.inference.serving_caches import PAGE_SIZE, SHARED_PAGES_FROM, served_layout
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.rope import LongRopeScaling
 

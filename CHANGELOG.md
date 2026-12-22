@@ -7,6 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- MiMo-V2.6's image processor takes an image as a path, a URL, base64 or its encoded bytes, as Inkling 2's
+  does, turns a photo upright by its EXIF orientation, and lays a transparent image over white, each as
+  vLLM loads one. It took only arrays and PIL images, and read a rotated photo on its side.
 - A served row takes its pages as its draws reach them, as vLLM's blocks are taken, so short requests hold
   short rows; a pool whose `PagedKV` names no `pages` starts at every slot's crossover of pages and doubles
   as its rows need, and a pool at its most preempts the row seated last, which prefills its prompt and draws
@@ -21,6 +24,20 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   request is admitted, seated and grown by its write footprint, its prompt and every draw but its last, so a
   prompt that fills a pool's pages with a budget of one fits them; each part of a pool lays one null page
   beside the pages `PagedKV` names, which every table entry past a row's pages names.
+- A page pool grows without its steps waiting on a compile. `Server.prepare(prompts)` compiles before serving
+  what the steps for prompts of those lengths run, at every reach and every size the pool grows to; otherwise
+  the next size compiles on a background thread while the server serves, and a row that needs pages sooner
+  preempts the one seated last. A QSA layer over a paged cache scores its windows where the pool keeps them,
+  through each row's page table and up to its last key, where each decoding step gathered every row's first.
+- A server that draws speculative blocks prefills an admitted prompt in the forward that verifies its other
+  rows' blocks, where it ran each prompt in a forward of its own: the projections read their weights once for
+  both, and the prompt's drafting state is seeded from that forward as its own prefill seeds it. The row
+  draws its first block an iteration later. A model whose layers take no mixed step keeps the two forwards
+  (`Server.mixed_refusal`).
+- `Layout.host_parameters` may name a lookup table inside a layer (an n-gram or per-layer embedding's) on its
+  own: the table stays in host memory, the host gathers the rows a call names and those alone cross to the
+  device, where the layer copied the whole table at every step and no other weight was packed or scanned. A
+  server reloads new weights into the same place.
 - A gathered loop whose step holds bf16 compute copies of its fp32 masters gathers each matrix's copy
   alone, its gradient still summed and reduce-scattered in fp32: the master gathered beside it, which no
   forward read, was a collective XLA kept (a 12-layer block's attention and feed-forward masters, whole in

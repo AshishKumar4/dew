@@ -1009,8 +1009,6 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     """Green cold jitter within deadband does not churn durations, aggregate cold drift, stale cold
     cuts, and first/real changes do (idempotently), only task-scoped uncached rows update peaks, legacy
     un-scoped >LARGE_FROM peaks are purged, and shared-cgroup samplers omit peak everywhere."""
-    import xml.etree.ElementTree as ET
-
     f = "tests/test_setup_cold.py"
     record = {
         f"{f}::test_0": [10.0, 20.0, 600_000_000, "task"],
@@ -1020,16 +1018,8 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
         **{f"tests/test_drift.py::test_{i}": [2.0, 2.0, 400_000_000] for i in range(20)},
         **{f"tests/test_redist.py::test_{i}": [10.0, 140.0, 400_000_000] for i in range(8)},
         **{f"tests/test_mixed_cold.py::test_{i}": [100.0, 140.0, 4_800_000_000] for i in range(8)},
-        **{f"tests/test_recalled_cold.py::test_{i}": [100.0, 140.0, 4_000_000_000, "task"] for i in range(8)},
     }
     kept = {node: ci.session.warm_cold(val)[0] for node, val in record.items()}
-    recalled_own = [
-        ET.Element("testcase", classname="tests.test_recalled_cold", name=f"test_{i}", time="162.5")
-        for i in (2, 3)
-    ]
-    recalled_done = {f"tests/test_recalled_cold.py::test_{i}": 162.5 for i in (0, 1)}
-    recalled_payload = ci.running.row_tests("tests/test_recalled_cold.py", recalled_own, recalled_done)
-    assert recalled_payload["attempt_test_seconds"] == 325.0
     rows = {
         f: [
             {
@@ -1079,19 +1069,6 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
                 "peak": 4_000_000_000, "peak_scope": "task",
             },
         ],
-        "tests/test_recalled_cold.py": [
-            {
-                "name": "3.12:tests/test_recalled_cold.py#1/2", "exitCode": 0, "seconds": 375.0,
-                **recalled_payload,
-                "cold": [f"tests/test_recalled_cold.py::test_{i}" for i in range(4)],
-                "peak": 4_000_000_000, "peak_scope": "task",
-            },
-            {
-                "name": "3.12:tests/test_recalled_cold.py#2/2", "exitCode": 0, "seconds": 450.0,
-                "tests": {f"tests/test_recalled_cold.py::test_{i}": 100.0 for i in range(4, 8)},
-                "peak": 4_000_000_000, "peak_scope": "task",
-            },
-        ],
     }
     folded = ci.fold.entries(ci.session, record, kept, rows, ci.grading.owning, target=480.0, cuts=ci.cuts)
     assert ci.session.warm_cold(folded[f"{f}::test_0"])[1] == 20.0
@@ -1109,9 +1086,6 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     assert [ci.session.warm_cold(folded[f"tests/test_mixed_cold.py::test_{i}"])[1] for i in range(4)] == (
         [162.5] * 4
     )
-    assert [
-        ci.session.warm_cold(folded[f"tests/test_recalled_cold.py::test_{i}"])[1] for i in range(4)
-    ] == [162.5] * 4
     assert all(ci.session.warm_cold(folded[f"tests/test_drift.py::test_{i}"])[1] == 15.0 for i in range(20))
     # Equal-total cold redistribution (`140*8` -> `180*4 + 100*4`) refreshes stale 2-way cut idempotently.
     assert [ci.session.warm_cold(folded[f"tests/test_redist.py::test_{i}"])[1] for i in range(8)] == (
@@ -1136,10 +1110,10 @@ def _assert_task_peak_attestation(ci, tmp_path, monkeypatch) -> None:
         with monkeypatch.context() as mp:
             mp.setattr(ci.host, "cgroups", lambda: fake_cg)
             mp.delenv("DEW_TASK_CGROUP", raising=False)
-            assert ci.progress.task_peak(ci.host) is None
+            assert ci.peaks.task_peak(ci.host) is None
             ci.task("3.12", ["tests/test_shared_peak.py"], "", out_unattested, 120.0, cache="off")
             mp.setenv("DEW_TASK_CGROUP", "1")
-            assert ci.progress.task_peak(ci.host) == 15_800_000_000
+            assert ci.peaks.task_peak(ci.host) == 15_800_000_000
             ci.task("3.12", ["tests/test_shared_peak.py"], "", out_fleet, 120.0, cache="off")
         unattested_row = json.loads(out_unattested.read_text())["rows"][0]
         fleet_row = json.loads(out_fleet.read_text())["rows"][0]
@@ -2033,15 +2007,15 @@ FLAKY = SITE.replace('.split(":"))\n',
 
 def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_draws_and_judges_it_again(
         ci, tmp_path, monkeypatch, cache_worker):
-    """A site kept whole on its green, then one of its map tasks red on the same inputs on another class (its
-    judge never runs to say so): the map task's red revokes the verdict on every class a lookup reads, a read
-    of its epoch the Worker drops once notwithstanding, and the next plan draws and judges it again; a
-    revocation the Worker takes nowhere fails its task."""
+    """A site kept whole on its green, then one of its map tasks red on another class (its judge never runs to
+    say so): red on another tree's change, its inputs kept by the judge's new epoch, it leaves this tree's
+    verdict; red on the same inputs, it revokes the verdict on every class a lookup reads, a read of its epoch
+    the Worker drops once notwithstanding, and the next plan draws and judges it again; a revocation the
+    Worker takes nowhere fails its task."""
     run_cached(ci, tmp_path, monkeypatch, cache_worker, FLAKY)
-    assert SITE_ROW in kept_rows(ci)
     other_class(ci, tmp_path, monkeypatch)
     assert SITE_ROW in kept_rows(ci)
-    read, dropped = ci.run_keys.records.epoch, []
+    read, dropped, out = ci.run_keys.records.epoch, [], tmp_path / ".verdict/flaky.json"
 
     def dropping(python: str, row_name: str, *rest, **named):
         if row_name.endswith("#test_site") and not dropped:
@@ -2049,33 +2023,37 @@ def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_
             raise ci.run_keys.Unread("dropped")
         return read(python, row_name, *rest, **named)
 
-    monkeypatch.setenv("DEW_TEST_CACHE", "off")
-    [draw, *_] = [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
-    monkeypatch.setattr(ci.run_keys.records, "epoch", dropping)
-    monkeypatch.setenv("SITE_FLAKES", "1")
-    out = tmp_path / ".verdict/flaky.json"
-    entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/flaky")
-    assert row_of(out)["exitCode"] != 0 and dropped
-    monkeypatch.setattr(ci.run_keys.records, "epoch", read)
-    monkeypatch.delenv("SITE_FLAKES")
-    monkeypatch.delenv("DEW_TEST_CACHE")
-    assert kept_rows(ci) == {("tests/test_site.py", "")}
+    for tree, reading in ((DRAWS + "OTHER = True\n", read), (DRAWS, dropping)):  # a line the red draw ran
+        assert SITE_ROW in kept_rows(ci)
+        with monkeypatch.context() as red:
+            red.setenv("DEW_TEST_CACHE", "off")
+            red.setenv("SITE_FLAKES", "1")
+            red.setattr(ci.run_keys.records, "epoch", reading)
+            (tmp_path / "src/draws.py").write_text(tree)
+            [draw, *_] = [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
+            entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/flaky")
+            assert row_of(out)["exitCode"] != 0
+        (tmp_path / "src/draws.py").write_text(DRAWS)
+    assert dropped and kept_rows(ci) == {("tests/test_site.py", "")}
     assert [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
     monkeypatch.setenv("SITE_FLAKES", "1")
-    monkeypatch.setattr(ci.run_keys.records, "begun", lambda *args, **named: ci.run_keys.UNREAD)
-    with pytest.raises(ci.run_keys.Unread):
+    with monkeypatch.context() as unread, pytest.raises(ci.run_keys.Unread):
+        unread.setattr(ci.run_keys.records, "begun", lambda *args, **named: ci.run_keys.UNREAD)
         entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/unrevoked")
-    # Under trainci's durable outbox, an unrevoked red delegates its epoch keys instead of crashing the task.
-    outbox_out = tmp_path / ".verdict/outbox-unrevoked.json"
+    # Under trainci's outbox the controller begins a red's epochs: the task asks for each, writing none.
+    epochs = {key: body for key, body in cache_worker[1].items() if "-epochs/" in key}
     monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
-    monkeypatch.setenv("DEW_OUTBOX_REVOCATION", "1")
-    assert entry_task(ci, monkeypatch, draw, outbox_out, artifacts=tmp_path / ".verdict/outbox") == 1
-    outbox_row = row_of(outbox_out)
+    monkeypatch.setenv("DEW_OUTBOX_EPOCHS", "1")
+    assert entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/outbox") == 1
+    outbox_row = row_of(out)
     site_row, shared = ci.row("3.12", *SITE_ROW), ci.shared("3.12")
     epoch_key = ci.run_keys.records.epoch_key
     classes = [ci.run_keys.device_class(network=False), *ci.pinned_classes()]
-    assert outbox_row["exitCode"] != 0 and outbox_row["pending_revocations"] == sorted(
-        {epoch_key("3.12", site_row, cls, shared) for cls in classes})
+    asked = outbox_row["pending_revocations"]
+    assert outbox_row["exitCode"] != 0 and {each["key"] for each in asked} == {
+        epoch_key("3.12", site_row, cls, shared) for cls in classes}
+    assert len({each["epoch"] for each in asked}) == len(asked) == len(set(classes))
+    assert {key: body for key, body in cache_worker[1].items() if "-epochs/" in key} == epochs
     assert ci.run_keys.revocation_targets("3.12", draw, shared) == {
         outbox_row["name"]: [epoch_key("3.12", site_row, "__worker__", shared)]}
     assert ci.run_keys.revocation_targets("3.12", {**draw, "gpu": True}, shared) == {}
@@ -2105,8 +2083,8 @@ def test_a_sites_final_red_on_another_class_revokes_its_green_on_every_class(ci,
         monkeypatch.delenv("DEW_TEST_CACHE")
     else:
         failed = {"name": ci.row("3.12", "tests/test_site.py", "test_site"), "exitCode": 1, "inline": True}
-        revoked = ci.run_keys.revokers_of("3.12", failed, "AuthenticAMD-25-1", "began", ci.pinned_classes(),
-                                          ci.shared("3.12"), "token")
+        place, names = ci.run_keys.revocation("3.12", failed, "AuthenticAMD-25-1", ci.pinned_classes())
+        revoked = ci.run_keys.revokers("3.12", failed, place, names, ci.shared("3.12"), "token")
         assert sorted(revoked) == ["AuthenticAMD-25-1", "GenuineIntel-6-143"]
         assert ci.run_keys.UNREAD not in revoked.values()
     assert kept_rows(ci) == {("tests/test_site.py", "")}
@@ -2122,7 +2100,7 @@ def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_
 
     def draw(where: Path, group: str, cell: str | None, depends: list[str]) -> None:
         monkeypatch.setenv("ARMADA_ARTIFACTS", str(where))
-        ci.run_keys.site_inputs("3.12", ci.row("3.12", name, group), depends)
+        ci.run_keys.drawn_inputs("3.12", ci.row("3.12", name, group), depends)
         start, stop = (int(end) for end in group.rpartition(".draws-")[2].split("-"))
         record = {"site": f"3.12::{name}::test_cells[{cell or 'par'}]::a product", "task_start": start,
                   "task_stop": stop, **({"cell": cell} if cell else {})}

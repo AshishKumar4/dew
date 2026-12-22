@@ -35,7 +35,7 @@ import jax
 
 from dew import _cache
 from dew.batch import Variables
-from dew.inference.engine import Timed, Waiting, normalized, settled
+from dew.inference.engine import Timed, Waiting, compiled_behind, normalized, settled
 from dew.inference.tasks import held
 from dew.nn.inputs import mesh_of
 from dew.nn.protocols import StagedStacks
@@ -188,7 +188,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         self.programs: tuple[object, ...] = ()
         """The shapes of the programs compiled ahead of the passes that run them, one each: every pass's up
         front (`from_task`), and those the requests waiting run (`compile_waiting`)."""
-        self._behind: tuple[threading.Thread, Future[None]] | None = None
+        self._behind: tuple[threading.Thread, Future] | None = None
         """The thread compiling the programs a warm-up compiles behind its first pass's
         (`compile_waiting(behind=True)`), or every program the task states behind a lazy server's first
         answer (`from_task`), and the future it settles, which `run` waits on as it ends."""
@@ -359,7 +359,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         if behind and pairs:
             (served, (first, *rest)), *later = pairs
             self._held(self._compiled([(served, [first])]))
-            self._behind = _behind(self, lambda: self._compiled([(served, rest), *later]))
+            self._behind = compiled_behind(self._context, lambda: self._compiled([(served, rest), *later]),
+                                           name="scoring-compiles-behind")
         else:
             self._held(self._compiled(pairs))
 
@@ -457,7 +458,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                 if self._lazy:
                     self._lazy = False
                     task, variables = self._served
-                    self._behind = _behind(self, functools.partial(task.compile, variables))
+                    self._behind = compiled_behind(self._context, functools.partial(task.compile, variables),
+                                                   name="scoring-compiles-behind")
         except BaseException:
             self._joined(raising=False)
             raise
@@ -509,26 +511,3 @@ def before_admission() -> None:
     wait here. The caller of `run` observes a warm-up failure after settling the live requests."""
     if (worker := _WARMING.get()) is not None:
         worker.join()
-
-
-def _behind(server: ScoringServer, compiling: Callable[[], Iterable]
-            ) -> tuple[threading.Thread, Future[None]]:
-    """Run the task's warm-up in the caller's context, its trace-affecting states and logical axes among it
-    (`_cache.carried`, as a startup task's, `dew.training.startup.Startup.beside`), so a program it compiles
-    behind is the one a step traces. As on the foreground path the task owns its compilation batch, so it
-    can measure it and try smaller shapes before returning."""
-    settled_by: Future[None] = Future()
-    context, enter = contextvars.copy_context(), _cache.carried()
-
-    def compiled() -> None:
-        try:
-            with enter(), server._context():
-                compiling()
-        except BaseException as failure:
-            settled_by.set_exception(failure)
-        else:
-            settled_by.set_result(None)
-    thread = threading.Thread(target=context.run, args=(compiled,), name="scoring-compiles-behind",
-                              daemon=True)
-    thread.start()
-    return thread, settled_by

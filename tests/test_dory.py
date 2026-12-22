@@ -37,7 +37,8 @@ from dew.data.dataset import Loader, replayed
 from dew.decision import Choice, DecisionModel, DecisionObjective, Example, JointSchemaHead
 from dew.decision.layout import SegmentLayout
 from dew.inference import TextGeneration
-from dew.inference.serving import PagedKV, Server
+from dew.inference.serving import Server
+from dew.inference.serving_caches import PagedKV
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.sources import load_shards
 from dew.nn.backbones.causal_transformer import CausalTransformer

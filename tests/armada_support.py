@@ -31,9 +31,8 @@ def graded_exit(code: int, rows: list[dict]) -> bool:
 def loaded(tmp_path: Path, monkeypatch):
     """tools/armada/ci.py, run from the checkout at `tmp_path`, with no test cache named and none of the
     armada task these tests run in: CI's own environment names the shared test cache, and the task's own
-    artifacts and the progress of its recalled attempt (ARMADA_ARTIFACTS, ARMADA_RESUME), which these runs
-    of the tools must neither read nor write (a recalled attempt's nested tasks set aside the tests its
-    progress named, and recorded none); their own task's artifacts under `tmp_path`."""
+    artifacts (ARMADA_ARTIFACTS), which these runs of the tools must neither read nor write; their own task's
+    artifacts under `tmp_path`."""
     module = load("ci", "tools/armada")
     monkeypatch.chdir(tmp_path)
     apart(monkeypatch)
@@ -44,10 +43,10 @@ def loaded(tmp_path: Path, monkeypatch):
 
 
 APART = ("DEW_XLA_CACHE_URL", "DEW_XLA_CACHE_TOKEN", "DEW_XLA_CACHE_READ_TOKEN", "DEW_TEST_CACHE",
-         "DEW_CPU_CLASSES", "ARMADA_ARTIFACTS", "ARMADA_RESUME", "DEW_UNRECORDED", "DEW_SPLIT_EVENLY",
+         "DEW_CPU_CLASSES", "ARMADA_ARTIFACTS", "DEW_UNRECORDED", "DEW_SPLIT_EVENLY",
          "DEW_GRADED_RESULT_BASE")
 """What CI's environment names that these tests' runs of its tools must not see (`apart`): the task's own
-test cache, artifacts and recalled progress, and its split task's report of the tests its record lacks and
+test cache and artifacts, and its split task's report of the tests its record lacks and
 its cut (split.py), which a nested run must neither write nor take."""
 
 
@@ -128,12 +127,11 @@ def commit(root: Path, message: str) -> str:
 
 
 def armada_task(ci, monkeypatch, out: Path, policy: str = "on", target: float = 300.0,
-                census: bool = False, timings: dict | None = None, ended: bool = False) -> list[dict]:
+                census: bool = False, timings: dict | None = None) -> list[dict]:
     """The 3.12 tasks the plan makes under DEW_TEST_CACHE=`policy` for tasks of `target` seconds, from
     armada's `timings` (none by default), the census's with `census` (`plan --census`), each run as armada
     starts it: .armada.json's command filled from its plan entry, in .armada.json's environment, which the
-    plan's DEW_TEST_CACHE is not part of; with `ended`, to its process's end (`ci.entry`), not `ci.main`'s
-    return alone. Their rows, in the plan's order."""
+    plan's DEW_TEST_CACHE is not part of. Their rows, in the plan's order."""
     # Run in an environment holding every pin its checkout names, as one built at that checkout does: a
     # scratch checkout's pins name payloads no store holds, and fetching them is no part of what these show.
     monkeypatch.setattr(ci.digests.fetched, "absent", lambda root: {})
@@ -143,7 +141,7 @@ def armada_task(ci, monkeypatch, out: Path, policy: str = "on", target: float = 
     rows = []
     for entry in entries:
         monkeypatch.setattr(sys, "argv", task_argv(entry, out))
-        code = (ci.entry if ended else ci.main)()
+        code = ci.main()
         written = json.loads(out.read_text())["rows"]
         # Its exit says whether a row it wrote is red (.armada.json's task.redExit), and nothing else.
         assert graded_exit(code, written)

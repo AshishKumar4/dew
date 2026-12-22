@@ -43,7 +43,8 @@ from dew.sampling.text import Generation, Sampling, policy_identity
 from .sessions import Call, Session, Snapshot, Status, Task, Transcript, finite_reward, json_objects
 
 if TYPE_CHECKING:
-    from dew.inference.serving import PagedKV, Server
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import PagedKV
     from dew.inference.tasks import TextGeneration
 
     from .journal import EpisodeJournal, JournalRun
@@ -412,7 +413,7 @@ class EpisodeCollector:
     record: EpisodeRecorder | None = None
     journal: EpisodeJournal | None = None
     cache: PagedKV | None = None
-    """The paged cache the cohort's turns are served over (`dew.inference.serving.PagedKV`, as
+    """The paged cache the cohort's turns are served over (`dew.inference.serving_caches.PagedKV`, as
     `Server.from_task` takes it: one name for a served cache): its
     `TextGeneration` policy, bound to the snapshot, is served by a `dew.inference.serving.Server` in
     process, whose prefix cache keeps each row's history, so a turn whose context continues its row's

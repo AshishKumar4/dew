@@ -52,6 +52,7 @@ from .documents import document_windows
 from .flops import real_lengths
 from .joined import members_apart
 from .norms import RMSNorm
+from .paged_entries import PagedEntries
 from .precision import float32_dot_general
 from .protocols import ProjectionGroup
 from .residuals import SELECTION
@@ -156,21 +157,23 @@ def _block_keys(indexer, mean, first, turn):
     return turn(indexer.pooled(mean), first)
 
 
-def _scores(spec, query, block_keys, indexer):
-    """Each query's blocks' scores `[B, S, G]` against their keys `block_keys` `[B, G, width]`, its heads'
-    agreements with them summed past their relu, summed in a launch of their own where one runs
-    (`summed_agreements`, the agreements never in memory), and those agreements `[B, S, heads, G]` where a
-    caller opening the selections reads them (`mla.sow_selection`), else None. The scores rank alike either
-    way: an observer's are the launch's, their derivative the written agreements' sum's
-    (`derivatives.straight_through`), so observing a selection changes none of it."""
+def _scores(spec, query, block_keys: jax.Array | PagedEntries, indexer, *, live=None):
+    """Each query's blocks' scores `[B, S, G]` against their keys `block_keys` `[B, G, width]`, or a paged
+    cache's where they lie (`PagedEntries`), its heads' agreements with them summed past their relu, summed
+    in a launch of their own where one runs (`summed_agreements`: the agreements never in memory, a row's
+    blocks past its `live` `[B]` first, which none of its queries keeps, not read), and those agreements
+    `[B, S, heads, G]` where a caller opening the selections reads them (`mla.sow_selection`), else None.
+    The scores rank alike either way: an observer's are the launch's, their derivative the written
+    agreements' sum's (`derivatives.straight_through`), so observing a selection changes none of it."""
     from .mla import SELECTIONS  # mla reads the attention mixers, which read this module
 
     scale = spec.indexer_head_dim ** -0.5
-    summed = summed_agreements(query, block_keys, scale)
+    summed = summed_agreements(query, block_keys, scale, live=live)
     observed = not indexer.is_initializing() and indexer.is_mutable_collection(SELECTIONS)
     if summed is not None and not observed:
         return summed, None
-    agreements = index_agreements(query, block_keys)
+    agreements = index_agreements(query, block_keys.gathered() if isinstance(block_keys, PagedEntries)
+                                  else block_keys)
     written = jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
     return (written if summed is None else straight_through(written, summed)), agreements
 
@@ -445,13 +448,16 @@ def decode_slots(spec: QSA, query, blocks, firsts, start, place, indexer: QSAInd
 
 
 def _windows_chosen(spec: QSA, query, blocks, firsts, start, place, indexer: QSAIndexer) -> jax.Array:
-    """Which of a row's cached windows (keys `blocks` `[B, G, width]` from slots `firsts` `[B, G]`, -1 none,
-    `window_keys`) each query `[B, Q, heads, width]` keeps `[B, Q, G]`: those of its document (from slot
-    `start` `[B, Q]`) it sees whole at its slot `place` `[B, Q]` (-1 none), scored and kept as `qsa_bits`
-    keeps a query's, their scores and choice sown (`_sown`). An entry a recycled page left another row's
+    """Which of a row's cached windows (keys `blocks` `[B, G, width]`, or a paged cache's where they lie
+    (`PagedEntries`), from slots `firsts` `[B, G]`, -1 none, `window_keys`) each query `[B, Q, heads,
+    width]` keeps `[B, Q, G]`: those of its document (from slot `start` `[B, Q]`) it sees whole at its slot
+    `place` `[B, Q]` (-1 none), scored and kept as `qsa_bits` keeps a query's, their scores and choice sown
+    (`_sown`). An entry a recycled page left another row's
     names no window of this one's (its reader's, a paged store's `_windows_read`)."""
     ratio = spec.indexer_compress_ratio
-    scores, agreements = _scores(spec, query, blocks, indexer)
+    # A window lies at its first slot over the ratio: those a row's furthest query sees whole, its first.
+    live = (jnp.max(place, axis=1) + 1) // ratio
+    scores, agreements = _scores(spec, query, blocks, indexer, live=live)
     first = firsts[:, None, :]
     opened = first - start[..., None]
     complete = ((place >= 0)[..., None] & (opened >= 0) & (opened % ratio == 0)

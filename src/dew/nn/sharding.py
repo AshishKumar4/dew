@@ -22,8 +22,8 @@ places it on its largest divisible axis.
 This module also defines the functions that read the mesh in context:
 `pipeline_stages` for a pipeline's stage count, `microbatches` for the
 schedule the trainer sets in context around its compiled step,
-`in_pipeline_stage` for whether a stage's body is tracing, whose vmap holds
-the stage axis,
+`in_pipeline_stage` for whether a stage's body is tracing, `vmapped_axes` for the
+axes an enclosing vmap holds (a stage's vmap, the stage axis),
 `sequence_shards` for how many ways attention and the Mamba-2 mixer split a
 sequence, and `manual_map` for their `shard_map`s, whose rows split over the
 axes `dew.mesh.row_axes` names.
@@ -874,13 +874,14 @@ def grouped_heads(shape: tuple[int, ...], groups: int) -> tuple[MeshAxes, MeshAx
 def sequence_heads(batch: int, length: int, heads: int, groups: int) -> tuple[MeshAxes, MeshAxes, MeshAxes]:
     """The mesh axes a split over the sequence (`dew.nn.linear.over_sequence`) places a `[B, S, H, ...]`
     activation's rows, sequence and heads over: the rows and the sequence as the rule table places a
-    `[batch, length, ...]` activation, the heads by their rule read with the axes those and a pipeline
-    stage's vmap hold set aside (a rule naming them takes what it has left, or its next where none), whole
-    where their split does not divide the `groups` they read (`_dividing`). The one statement of it for
+    `[batch, length, ...]` activation, the heads by their rule read with the axes those and an enclosing
+    vmap hold (`vmapped_axes`: a pipeline stage's) set aside (a rule naming them takes what it has left, or
+    its next where none), whole where their split does not divide the `groups` they read (`_dividing`). The
+    one statement of it for
     every recurrent mixer's split: where a tensor axis held every head whole, each of its devices ran the
     whole mixer's conv and scan (row 1437, train 1108's F1)."""
     rows, sequence = logical_spec(("activation_batch", "activation_length"), (batch, length))
-    taken = {*mesh_axes(rows), *mesh_axes(sequence), *((STAGE_AXIS,) if in_pipeline_stage() else ())}
+    taken = {*mesh_axes(rows), *mesh_axes(sequence), *vmapped_axes()}
     left = tuple((name, None if assignment is None else tuple(axis for axis in mesh_axes(assignment)
                                                               if axis not in taken))
                  for name, assignment in axis_rules())
@@ -992,14 +993,6 @@ def stacked_axes(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Coll
     whole on each of their devices is stacked over (`handed_over`): those of more than one device on `mesh`,
     in its order."""
     return tuple(name for name in mesh.axis_names if name in axes and mesh.shape[name] > 1)
-
-
-def splits_beside(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Collection[str]
-                  ) -> tuple[str, ...]:
-    """The axes of `mesh` of more than one device beside those a copy handed whole on each device of `axes`
-    is stacked over (`stacked_axes`)."""
-    stacked = stacked_axes(mesh, axes)
-    return tuple(name for name in mesh.axis_names if name not in stacked and mesh.shape[name] > 1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1149,11 +1142,11 @@ def typed_on[T](tree: T, mesh: jax.sharding.AbstractMesh) -> T:
     return jax.tree.map(back, tree)
 def placed_axes(mesh: jax.sharding.AbstractMesh) -> list[str]:
     """The axes of `mesh` a constraint traced here places (`automatic_axes`, those above one device no
-    `shard_map` holds): not an Explicit axis, which an array's type places, nor, inside a pipeline's stage
-    (`in_pipeline_stage`), the stage axis, which the stage's vmap holds. Outside one, whatever runs runs on
-    every stage, and the stage axis splits it like any other axis."""
-    return [axis for axis in automatic_axes() if axis not in mesh.explicit_axes
-            and not (axis == STAGE_AXIS and in_pipeline_stage())]
+    `shard_map` holds): not an Explicit axis, which an array's type places, nor an enclosing vmap's
+    (`vmapped_axes`: inside a pipeline's stage, the stage axis, which the stage's vmap holds). Outside one,
+    whatever runs runs on every stage, and the stage axis splits it like any other axis."""
+    held = vmapped_axes()
+    return [axis for axis in automatic_axes() if axis not in mesh.explicit_axes and axis not in held]
 
 
 def auto_part(spec: jax.sharding.PartitionSpec,
@@ -1863,6 +1856,13 @@ def computed_from(struct: jax.ShapeDtypeStruct, *operands) -> jax.ShapeDtypeStru
         return struct
     return jax.ShapeDtypeStruct(struct.shape, struct.dtype, sharding=jax_core.get_cur_mesh_sharding(),
                                 manual_axis_type=jax.sharding.ManualAxisType(varying=varying(*operands)))
+
+
+def vmapped_axes() -> frozenset[str]:
+    """The mesh axes an enclosing `vmap` maps its lanes over (`spmd_axis_name`: a pipeline stage's, whose
+    body runs under the stage's vmap): a `shard_map` inside it reads each device's own lane, its batching
+    laying the mapped dimension on them, and a constraint or a placement there leaves them to the vmap."""
+    return frozenset(jax_core.get_axis_env().spmd_axis_names)
 
 
 def automatic_axes() -> tuple[str, ...]:

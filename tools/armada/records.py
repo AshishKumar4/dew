@@ -254,34 +254,34 @@ def epochs_of(python: str, names: list[str], common: str, held: str, until: floa
 
 
 def begun(python: str, row_name: str, held: str, common: str, token: str, after: str | None = None,
-          fresh_only: bool = False, until: float | None = None, prior: str | None = None) -> str:
-    """A new epoch of row `row_name` on class `held` on these shared inputs, its fresh name written over the
-    epoch of ETag `after` (`epoch`; none: only where the row has none), and its name; `UNREAD` where the
-    Worker did not take it. Written only on that condition (If-Match, If-None-Match), so a write sent again
-    later, by a retry or by a connection that replays its request, never puts back an epoch a later one
-    replaced (review, 2026-11-12). A red run (`fresh_only` false) whose condition another write beat reads the
-    epoch again and begins the next after it, as it must revoke whatever stands; a green one gives up
-    (`UNREAD`): an epoch it did not read may be a red's. All within `until` where one is given. A red's
-    epoch names it after the reds of the epoch it replaces (`prior`, as read with `after`), back to their
-    base (`Epoch`).
+          fresh_only: bool = False, until: float | None = None, prior: Epoch | None = None,
+          name: str | None = None) -> str:
+    """A new epoch of row `row_name` on class `held` on these shared inputs, its name (`name`, else a fresh
+    one) written over the epoch of ETag `after` (`epoch`; none: only where the row has none), and its name;
+    `UNREAD` where the Worker did not take it. Written only on that condition (If-Match, If-None-Match), so a
+    write sent again later, by a retry or by a connection that replays its request, never puts back an epoch a
+    later one replaced (review, 2026-11-12). A red run (`fresh_only` false) whose condition another write beat
+    reads the epoch again and begins the next after it, as it must revoke whatever stands, unless that write
+    was its own, its answer lost; a green one gives up (`UNREAD`): an epoch it did not read may be a red's.
+    All within `until` where one is given. A red's epoch names it after the reds of the epoch it replaces
+    (`prior`, as read with `after`), back to their base (`Epoch`).
     """
+    name = name or uuid.uuid4().hex
     for attempt in range(RECORD_TRIES * 2):
         if attempt:
             if until is not None and time.monotonic() + min(2 ** attempt, 8) / 4 >= until:
                 return UNREAD
             time.sleep(min(2 ** attempt, 8) / 4)
-        name = uuid.uuid4().hex
         condition = {"If-Match": after} if after is not None else {"If-None-Match": "*"}
         body: dict[str, object] = {"epoch": name}
         if not fresh_only and prior is not None:
-            before = tuple(getattr(prior, "reds", ()))
-            reds = [*before, name]
-            base = getattr(prior, "base", None) if before else str(prior)
+            reds = [*prior.reds, name]
+            base = prior.base if prior.reds else str(prior)
             if len(reds) > RED_CHAIN:
                 base, reds = reds[-RED_CHAIN - 1], reds[-RED_CHAIN:]
             body.update(base=base, reds=reds)
-        if prior is not None and (kept_gens := getattr(prior, "outbox_gens", ())):
-            body["outbox_gens"] = list(kept_gens)
+        if prior is not None and prior.outbox_gens:
+            body["outbox_gens"] = list(prior.outbox_gens)
         try:
             with store(token).request("PUT", epoch_key(python, row_name, held, common), headers=condition,
                                       body=json.dumps(body).encode(), until=until):
@@ -293,6 +293,8 @@ def begun(python: str, row_name: str, held: str, common: str, token: str, after:
                 prior, after = epoch(python, row_name, held, common, token, until)
             except Unread:
                 return UNREAD
+            if prior is not None and name in (prior, *prior.reds):
+                return name
         except (r2.R2Error, ValueError) as error:
             print(f"the test cache did not take a new epoch of {row_name}: {error}", file=sys.stderr)
             if not isinstance(error, r2.Unavailable):
@@ -300,16 +302,16 @@ def begun(python: str, row_name: str, held: str, common: str, token: str, after:
     return UNREAD
 
 
-def revoked(python: str, row_name: str, held: str, common: str, token: str) -> str:
-    """A red run's revocation of row `row_name` on class `held` (`begun`): its next epoch begun over the one
-    read, whatever the time, or, where that read went unanswered, as where none stands, whose conflict with
-    the one that does reads it again (`begun`), so one dropped read never leaves an earlier green standing.
-    The new epoch's name; `UNREAD` where the Worker took none."""
+def revoked(python: str, row_name: str, held: str, common: str, token: str, name: str) -> str:
+    """A red run's revocation of row `row_name` on class `held` (`begun`): its next epoch, `name`, begun over
+    the one read, whatever the time, or, where that read went unanswered, as where none stands, whose conflict
+    with the one that does reads it again (`begun`), so one dropped read never leaves an earlier green
+    standing. The new epoch's name; `UNREAD` where the Worker took none."""
     try:
         prior, tag = epoch(python, row_name, held, common, token)
     except Unread:
         prior, tag = None, None
-    return begun(python, row_name, held, common, token, after=tag, prior=prior)
+    return begun(python, row_name, held, common, token, after=tag, prior=prior, name=name)
 
 
 MISSED = {"unread": "its records were not read", "shared": "no green run on these shared inputs",
@@ -364,6 +366,37 @@ def written(key: str, token: str, body: bytes, tries: int = RECORD_TRIES, until:
             print(f"the test cache refused {key}: {error}", file=sys.stderr)
             return False
     return False
+
+
+def spooled(key: str) -> Path | None:
+    """Where this task leaves record `key` for its node's agent, which publishes what it finds there once the
+    task has ended, however it ended, and never over one already kept (dew-ops' compile_spool.py); None where
+    no agent publishes to the store this process writes, as outside a train's task: a GPU session has
+    artifacts of its own and no such agent."""
+    artifacts, published = os.environ.get("ARMADA_ARTIFACTS"), os.environ.get("DEW_COMPILE_OUTBOX_STORE")
+    if not artifacts or not published or published != os.environ.get("DEW_XLA_CACHE_URL"):
+        return None
+    return Path(artifacts, "compile-cache-outbox", key)
+
+
+def left(key: str, body: bytes) -> bool:
+    """Leave record `key`, whose content is `body`, for the agent (`spooled`), whether one publishes it: whole
+    or not at all, and the first writer's where the name is taken. An OSError where it cannot be written."""
+    path = spooled(key)
+    if path is None:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(f".new-{uuid.uuid4().hex}")
+    try:
+        with part.open("xb") as written_:
+            written_.write(body)
+            written_.flush()
+            os.fsync(written_.fileno())
+        with contextlib.suppress(FileExistsError):
+            os.link(part, path)
+    finally:
+        part.unlink(missing_ok=True)
+    return True
 
 
 def listed(prefix: str, token: str) -> list[str]:

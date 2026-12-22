@@ -711,7 +711,7 @@ The template enters each Op as one `Kernel('template', TEMPLATE_SUPPORTS)`. Its 
 |---|---|---|
 | `triton` (Dew's paged kernel) | decode mainloop over the page-table structure | `TRITON_PAGED_SUPPORTS` and the paged arm of decode_attention. |
 | `tpu` (jax paged attention) | TPU mainloop | `TPU_PAGED_SUPPORTS`. |
-| `gathered` | page table as tile map | `_gather_pages` on the GPU path. |
+| `gathered` | page table as tile map | `gather_pages` on the GPU path. |
 
 #### Contracts every replacement keeps
 

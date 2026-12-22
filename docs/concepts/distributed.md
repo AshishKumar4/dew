@@ -168,6 +168,8 @@ Handing Orbax a copy would make the step wait only for the copy. But the copy wo
 
 A scanned decoder declares one bank per run of like layers, and an unscanned decoder declares one bank per layer. Both stream through the same fetch loop, which holds the current layer and the next one. A `LayerBanks` source's `place(model, layout=...)` reads each physical bank once and rejects two different views of the same namespace. Selected leaves keep their FSDP and tensor PartitionSpecs, and external cache arrays stay on the device under their logical per-layer paths. GPU peak-memory bounds, and whether the transfers overlap with compute, have not been measured. `Trainer.place` rejects host-parameter layouts, because Dew has no backward pass or optimizer path for them.
 
+A lookup table inside a layer can stay on the host by itself: `Layout(host_parameters=("params/layers_1/engram/embed/embedding",))` keeps one n-gram table there, and the layer brings only the rows a call's tokens name to the device. The rest of the decoder is packed and scanned as it is with every weight on the device. On a mesh that splits the table, each device reads the rows its own shard holds.
+
 On a TPU, pinned banks keep their layer axis major-most in physical memory. A fetch keeps that axis until the copy reaches device memory and squeezes it out there, which avoids incompatible host tile bitcasts and still transfers one layer at a time. Bank sources must honor any JAX `Format` given in their placement; both built-in sources do.
 
 `dew.inference.banks.LayerBanks` has two adapters for real use:

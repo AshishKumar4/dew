@@ -721,7 +721,7 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
     kept = [json.loads((files / f"{i:064x}").read_bytes())["refusal"] for i in range(128)]
     assert kept == [x.refusal for x in values]
     assert (writer.queued, writer.skipped) == (128, 0)
-    # Re-publishing an existing key via written_once preserves the first writer's bytes with no stray temps.
+    # Re-publishing an existing key preserves the first writer's bytes with no stray temps.
     writer.put(compile_evidence.PREFIX + f"{0:064x}", "test", b'{"refusal":"overwrite"}')
     assert json.loads((files / f"{0:064x}").read_bytes())["refusal"] == "0"
     assert not [p for p in files.iterdir() if p.name.startswith(".")]
@@ -1260,10 +1260,6 @@ def test_a_program_that_launches_no_triton_kernel_gives_no_evidence(generation_n
     assert failures(compile_kernels([case], generation_name))
 
 
-ROUTED_ROWS, ROUTED_DEPTH, ROUTED_WIDTH = 256, 512, 256
-"""A dense projection's rows, depth and width, its rows split over a route test's two devices."""
-
-
 def _gpt_oss_projected():
     """gpt-oss-120b's expert projection (2880 wide and deep, four experts' rows) forward and backward through
     the GEMM template, its launch named, the gradient in both operands."""
@@ -1419,28 +1415,6 @@ def test_a_hoppers_nvfp4_decode_tile_bands_its_columns_and_stages_unrestaged(dep
                 assert config.grid_block_n == 1 << (min(columns, 132).bit_length() - 1), config
             else:
                 assert swapped and all(tile.staging is None for tile in swapped), swapped
-
-
-@pytest.mark.parametrize(("generation_name", "family", "cluster", "searched", "walked", "width", "band"), [
-    ("sm100", "tcgen05.pair", 2, 256, 256, 3072, 8), ("sm90", "wgmma", 1, 256, 1, 131072, 128)],
-    ids=["pair's columns", "walked rows"])
-def test_a_bands_columns_are_its_clusters_and_its_rows_the_walked_ones(generation_name, family, cluster,
-                                                                      searched, walked, width, band):
-    """A derived tile's band (`derivation._shaped`, `resources.band`) over one row tile: a B200 pair's
-    128 x 128 CTAs hold 256 columns a tile (`pricing.tile_columns`), so 3072 columns are 12 column tiles and
-    the band 8 (not 16 of 24 counted a CTA's, a walk of one remainder); a call whose
-    tiles are searched at rows aligned up (`linear_ce`'s 256 for one row) bands the rows its launch walks,
-    one row tile, every column tile its wave reaches (128, not 32 of four searched row tiles)."""
-    from dew.nn.kernels.templates.gemm import derivation
-
-    with generation.assumed(generation_name):
-        target = generation.gpu_target()
-        layout = pricing.family_of(tiling.Tiles(128, 128, 64, 2, 1, cluster=cluster, family=family),
-                                   jnp.bfloat16, target)
-        side = 128 if cluster > 1 else 64
-        tile = derivation._shaped(layout, side, side, 64, consumers=1, programs=1, rows=searched, width=width,
-                                  multiprocessors=target.multiprocessors, grouped=False, walked=walked)
-    assert tile.grid_block_n == band, tile
 
 
 def _gathered_projection(*, gradient=False):
@@ -2011,24 +1985,6 @@ def test_a_derivation_for_a_target_reads_that_targets_refusals():
             tile = launch.derived(arguments, b200)
             refusals.refuse([(identity, tile, {"dew_gmm"})])
             assert launch.derived(arguments, b200) != tile, tile
-
-
-@pytest.mark.parametrize("dense", [True, False], ids=["dense", "grouped"])
-def test_a_grouped_calls_walk_takes_every_column_tile_and_a_dense_ones_a_power_of_two(dense):
-    """An H100's Mosaic GEMM forward of 4096 rows by 1024 to 768 columns (`MosaicGmm.derived`): a grouped
-    call's (four groups) planar snake walks every column tile a band, each row block read once (row 5666); a
-    dense call's (`gemm`'s `group_sizes=None`, one group) a power of two of them, as a dense walk's band is
-    (`resources.band`; row 7348: a dense call had taken the grouped band)."""
-    launch = grouped_matmul.MosaicGmm()
-    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    groups = 1 if dense else 4
-    arguments = launch.bind(shaped((4096, 1024)), shaped((groups, 1024, 768)),
-                            jax.ShapeDtypeStruct((groups,), jnp.int32), out_dtype="bfloat16", trans_rhs=False,
-                            interpret=False, dense=dense)
-    with refusals.scope(), generation.assumed("sm90"):
-        tile = launch.derived(arguments, generation.gpu_target())
-    columns = 768 // tile.block_n  # three or six: no power of two, so the two bands differ
-    assert (tile.grid_block_n & (tile.grid_block_n - 1) == 0) if dense else tile.grid_block_n == columns, tile
 
 
 @pytest.mark.parametrize("swizzle", [swizzling.UNSWIZZLED, 32, 64, 128])

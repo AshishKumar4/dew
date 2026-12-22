@@ -511,7 +511,8 @@ def test_a_served_memorys_prefix_is_its_rounding_streams_alone(network, weight_o
     from model_support import Digits
 
     from dew.inference import RunProcessor, TextGeneration
-    from dew.inference.serving import PagedKV, Server
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import PagedKV
     from dew.sampling import Sampling
 
     memory = None if network is None else InContextMemory(

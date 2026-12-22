@@ -9,9 +9,6 @@ import dataclasses
 
 from flax import linen as nn
 
-PIXEL_VALUES_KEY = "pixel_values"
-"""The batch field carrying images as the checkpoint's processor emitted them."""
-
 
 class ProjectorBase(nn.Module):
     """A native projector module whose constructor is its record schema. The registry names its kind;

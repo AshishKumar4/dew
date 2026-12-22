@@ -306,8 +306,8 @@ def _assert_emulated_device_class_and_deferred_publish(
         seen_epoch_classes.append(held)
         return {}
 
-    def fake_ran_in_processes(_base, _resumes, _env_of, _recycle, _root, _ends, _grace, files,
-                              named, _began, _aside, _done, _out):
+    def fake_ran_in_processes(_base, _env_of, _recycle, _root, _ends, _grace, files, named, _began,
+                              _aside, _out):
         _py, _tests, group = named
         events.append(f"run:{group}")
         if group:
@@ -320,16 +320,16 @@ def _assert_emulated_device_class_and_deferred_publish(
         )
         return ci.Processes((0, "", False, "", set(), set(), {}), [], [], 1, [f"{emu_f}::test_e"], {})
 
-    def fake_epoch_ran_in(_py, row_, held, _common, _tok, _began, _until):
+    def fake_epoch_ran_in(_py, row_name, held, _common, _tok, _began, _until):
         seen_record_classes.append(held)
-        events.append(f"record:{row_['name']}")
+        events.append(f"record:{row_name}")
         assert out_pub.is_file()
         pre_publish_snaps.append([
             (r["name"], r["exitCode"], r.get("kind"))
             for r in json.loads(out_pub.read_text())["rows"]
         ])
-        recorded_bytes[row_["name"]] = emu_path.read_bytes()
-        return ("epoch-1", None)
+        recorded_bytes[row_name] = emu_path.read_bytes()
+        return "epoch-1"
 
     try:
         with monkeypatch.context() as mp:
@@ -373,7 +373,7 @@ def _assert_emulated_device_class_and_deferred_publish(
             ci.kept_records(
                 "3.12", [], [], tmp_path / "norec.json", (tmp_path / "l", tmp_path / "u"),
                 "common", network=False, began_in=None, recording=False,
-                reads=(set(), set(), None), held_class=None,
+                reads=(set(), set(), None), reds={}, held_class=None,
             )
     finally:
         emu_path.write_text(orig_emu_text)
@@ -397,14 +397,14 @@ def _assert_emulated_device_class_and_deferred_publish(
 
 def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str) -> None:
     """Verify a failing aggregate verdict flush never skips mandatory red epoch revocation (row 19207)."""
-    revoked_red: list[tuple[str, int]] = []
+    revoked_red: list[str] = []
     with monkeypatch.context() as mp:
         mp.setenv("DEW_XLA_CACHE_TOKEN", "tok")
         mp.setenv("DEW_XLA_CACHE_URL", "https://cache.invalid")
         mp.delenv(ci.RECORDS, raising=False)
         mp.setattr(
             ci, "ran_in_processes",
-            lambda _b, _r, _e, _rc, _rt, _en, _g, files, _n, _bg, _a, _d, _o: (
+            lambda _b, _e, _rc, _rt, _en, _g, files, _n, _bg, _a, _o: (
                 files[0].write_text(
                     f'<testsuite><testcase classname="{emu_f[:-3].replace("/", ".")}" '
                     f'name="test_e" time="1.0"><failure message="boom"/></testcase></testsuite>'
@@ -419,10 +419,8 @@ def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str)
             ci.run_keys.followed, "recorded",
             lambda *_a: {emu_f: {"depends": [emu_f], "reads": [], "peak": None, "shares": 0, "pools": 0}},
         )
-        mp.setattr(
-            ci.run_keys, "epoch_ran_in",
-            lambda _py, row_, *_a: (revoked_red.append((row_["name"], row_["exitCode"])), None)[1],
-        )
+        mp.setattr(ci.run_keys, "revoked", lambda _py, name, *_a: (revoked_red.append(name), "f" * 32)[1])
+        mp.setattr(ci.run_keys, "written", lambda *_a, **_kw: True)
 
         def fail_flush() -> None:
             raise OSError("ENOSPC")
@@ -432,16 +430,6 @@ def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str)
                 "3.12", [emu_f], "", tmp_path / "red-unit.json", 60.0, "off", 5.0, "common", {},
                 held_class="emulated-h100", on_local_verdict=fail_flush,
             )
-        # Failing recall-progress seal must still write the unit verdict AND revoke the red epoch (row 19253).
-        progress_out = tmp_path / "red-unit-progress.json"
-        mp.setattr(ci.progress, "ended", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ENOSPC")))
-        with pytest.raises(OSError):
-            ci.tested(
-                "3.12", [emu_f], "", progress_out, 60.0, "off", 5.0, "common", {},
-                held_class="emulated-h100",
-            )
-        assert json.loads(progress_out.read_text())["rows"][0]["exitCode"] == 1
-        mp.setattr(ci.progress, "ended", lambda *_a, **_kw: None)
         # Failing unit verdict write itself must also never prevent mandatory red revocation (row 19243).
         mp.setattr(ci.running, "write_verdict", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ENOSPC")))
         with pytest.raises(OSError):
@@ -449,7 +437,15 @@ def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str)
                 "3.12", [emu_f], "", tmp_path / "red-unit2.json", 60.0, "off", 5.0, "common", {},
                 held_class="emulated-h100",
             )
-    assert revoked_red == [(f"3.12:{emu_f}", 1), (f"3.12:{emu_f}", 1), (f"3.12:{emu_f}", 1)]
+        # Nor under trainci's outbox, whose request no verdict then carries: the task begins the epoch.
+        mp.setenv("DEW_REQUIRED_OUTBOX_STORE", "https://cache.invalid")
+        mp.setenv("DEW_OUTBOX_EPOCHS", "1")
+        with pytest.raises(OSError):
+            ci.tested(
+                "3.12", [emu_f], "", tmp_path / "red-unit3.json", 60.0, "off", 5.0, "common", {},
+                held_class="emulated-h100",
+            )
+    assert revoked_red == [f"3.12:{emu_f}"] * 3
 
 
 def _assert_emulated_preflight_expiry(

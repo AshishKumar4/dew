@@ -55,6 +55,7 @@ from dew.nn.kv_cache import (
     kept,
     kept_steps,
     stated,
+    tokenwise,
 )
 from dew.nn.protocols import ProjectionGroup
 from dew.nn.residuals import Residual, recurrence_output
@@ -1813,15 +1814,13 @@ class GatedDeltaNet(nn.Module):
         operand = mixed.dtype
         token, stepped = None, False
         forked = tokens.forks is not None
-        # A decode call's one token, and a staged call's each token (`kv_cache.staged`, `held_scan`), runs as
-        # a decode token: through the token kernel a decode token takes, over its own operands.
-        tokenwise = decode and not forked and (S == 1 or is_staged())
+        steps_tokens = tokenwise(decode, S, forks=tokens.forks, admitted=admitted)
         # A caller watching or capturing the norm's call (`dense.watched_or_owned`) has it run as its module:
         # no kernel takes it in an epilogue then (train 1484's K-F3).
         fusing = not self.is_initializing() and not watched_or_owned(self.norm)
         # An initialization runs the general path, where the layer makes its parameters; a DeltaProduct's
         # updates the step's reference (`_updates_token`).
-        if tokenwise and not self.is_initializing() and self.householders == 1:
+        if steps_tokens and not self.is_initializing() and self.householders == 1:
             kernel = self._decode_kernel(x, operand, fuses=fusing)
             token = self._fused_token(operand) if kernel == 'fused' else None
             stepped = kernel == 'step'
@@ -1849,7 +1848,8 @@ class GatedDeltaNet(nn.Module):
         if self.householders == 1:
             rows, keys, values = (self._split_heads(part, width) for part, width in
                                   zip(jnp.split(mixed, [key_dim, 2 * key_dim], axis=-1), widths, strict=True))
-            ported = S > 1 and not tokenwise and kernel_routed(rows, keys, values, g, beta, **self.declared)
+            ported = (S > 1 and not steps_tokens
+                      and kernel_routed(rows, keys, values, g, beta, **self.declared))
             if admitted is not None:
                 # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
                 ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
@@ -1861,7 +1861,7 @@ class GatedDeltaNet(nn.Module):
         # its gate, weight and output dtype, the sequence's either path's. A mixed call's rows run each
         # recurrence as their own calls do, a decoding row's a token's, and norm on the call's one row; a
         # DeltaProduct's norms after its chunked op.
-        normed = ((S > 1 or forked) and not tokenwise and fusing and admitted is None
+        normed = ((S > 1 or forked) and not steps_tokens and fusing and admitted is None
                   and self.householders == 1)
         hooks = self._chunk_hooks(operand, normed)
         weight = {'weight': self.norm.variables['params']['weight']} if normed else {}
