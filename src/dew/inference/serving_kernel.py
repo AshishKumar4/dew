@@ -4,7 +4,7 @@
 what one step takes in and gives back, and `Dense` and `Paged` how a cache
 lays out its rows, and whether its rows draw a token a step or a speculative
 block (`plan`). `decode_programs` compiles the step (`_stepped`) and the
-admitting step (`_mixed_step`) once per resident format, so the host-side
+admitting step (`_mixed_forward`) once per resident format, so the host-side
 scheduler in `serving` only feeds and reads them.
 """
 
@@ -386,8 +386,9 @@ class Dense:
     """Admission over a dense cache: whole prompts, each into its own rows, in `groups` groups.
 
     `mixed` runs the admitting step as one forward over the decoding rows'
-    tokens and the prompts (`_mixed_step`) where the model allows it
-    (`mixed_refusal`); otherwise the prompts prefill in a forward of their own.
+    tokens, or the speculative blocks they verify, and the prompts
+    (`_mixed_forward`) where the model allows it (`mixed_refusal`); otherwise
+    the prompts prefill in a forward of their own.
     With `continuing` a prompt can prefill in pieces, which the mixed step
     alone serves, each reading its row's earlier keys. `plan` draws each row's
     tokens a speculative block a step (`Speculative`), its prefill seeding the
@@ -801,7 +802,7 @@ def _drafting_admitted(model: nn.Module, params: Variables, pad_id: int, placeme
 
 def mixed_refusal(model: nn.Module, shapes: Slots, placement: Placement) -> str | None:
     """Why a server's admitting step keeps the prompts' prefill in a forward
-    of its own, or None when one mixed forward (`_mixed_step`) runs the model
+    of its own, or None when one mixed forward (`_mixed_forward`) runs the model
     as the two would. The model answers for its layers (`Serving`), and one
     that does not keeps the two forwards; the placement answers for the rest."""
     if adapter_names(model):

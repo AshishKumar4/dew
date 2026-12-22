@@ -469,7 +469,7 @@ class Server:
                 impl=self.prng, types=(types := self._admitted_types())), variables)
             rows.check(shapes.decoder.cache)
             self._read_leaves(rows, shapes.decoder.cache)
-            # None selects the one mixed forward of `_mixed_step`.
+            # None selects the one mixed forward (`serving_kernel._mixed_forward`).
             self.mixed_refusal = ("its prompts prefill on a mesh of their own" if prefill_mesh is not None
                                   else mixed_refusal(model, shapes, rows.placement))
             """Why the admitting step prefills in a separate forward, or None when it runs one mixed forward.
