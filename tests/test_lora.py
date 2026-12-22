@@ -30,12 +30,13 @@ import optax
 import pytest
 from affine_run import Replaying
 from flax import linen as nn
-from interop_support import extract_fixture, tiny_pipeline
+from interop_support import assert_restores, extract_fixture, tiny_pipeline
 from model_support import assert_forwards_alike, attending, flat_tree
 from reference_error import (
     as_given,
     assert_as_exact,
     assert_fp32_reduction_bound,
+    dew_path,
     indexed_recording,
     recording,
     widened,
@@ -277,14 +278,12 @@ def test_a_source_fine_tunes_through_its_own_adapted_bundle(decoder, reference, 
     read = LoRA.load(source.model, source.variables, tmp_path / "adapter", layouts=source.layouts)
     for name, leaf in flat_tree(thaw(read.variables)).items():
         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(flat_tree(trained)[name]), err_msg=name)
-    # The export is the merged weights in the source's layout, so the reload
-    # computes exactly what the source model computes on them; how close the
-    # merge is to the adapted forward is the PEFT parity test's to bound.
+    # The export is the merged weights in the source's layout, so the reload is
+    # the source model over them; how close the merge is to the adapted forward
+    # is the PEFT parity test's to bound.
     tuned.save(tmp_path / "merged", variables=state.variables)
-    reloaded = Pretrained.load(tmp_path / "merged", dtype="float32")
-    ids = jnp.asarray(tokens)
-    np.testing.assert_array_equal(np.asarray(reloaded.model.apply(reloaded.variables, ids)),
-                                  np.asarray(source.model.apply(tuned.adapter.merge(state.variables), ids)))
+    assert_restores(source.model, tuned.adapter.merge(state.variables),
+                    Pretrained.load(tmp_path / "merged", dtype="float32"))
 
     # A source that ships a tokenizer hands its processor to the objective.
     processor = RunProcessor(ByteTokenizer())
@@ -418,7 +417,8 @@ def test_adapters_over_a_loaded_tasks_store_hold_its_base_once(stack_scan, tmp_p
             with jax.enable_x64(new_val=True):
                 return jax.device_get(run(wide, widened(factored(twin, name)))(jnp.asarray(ids)))
 
-        assert_as_exact(run(adapter, factored(adapter, name)), run(twin, factored(twin, name)), draw,
+        assert_as_exact(run(adapter, factored(adapter, name)), dew_path(run(twin, factored(twin, name))),
+                        draw,
                         f"an adapter over a loaded task's store ({name})", seeds=ADAPTER_STORE_SEEDS,
                         truth_fn=truth)
 
@@ -434,13 +434,15 @@ def test_adapters_over_a_loaded_tasks_store_hold_its_base_once(stack_scan, tmp_p
     def served(held):
         return jax.jit(lambda ids: held.model.apply(held.variables, ids, adapters=rows))
 
+    wide_run = jax.jit(lambda variables, ids: wide_set.model.apply(variables, ids, adapters=rows))
+
     @as_given
     def set_truth(ids):
         with jax.enable_x64(new_val=True):
-            return jax.device_get(wide_set.model.apply(widened(wide_set.variables), jnp.asarray(ids),
-                                                       adapters=rows))
+            return jax.device_get(wide_run(widened(wide_set.variables), jnp.asarray(ids)))
 
-    assert_as_exact(served(held), served(twin_set), draw, "an adapter set over a loaded task's store",
+    assert_as_exact(served(held), dew_path(served(twin_set)), draw,
+                    "an adapter set over a loaded task's store",
                     seeds=ADAPTER_STORE_SEEDS, truth_fn=set_truth)
 
 
@@ -617,7 +619,7 @@ def test_an_adapter_over_two_packed_groups_at_one_path_adapts_a_member_of_each()
         with jax.enable_x64(new_val=True):
             return jax.device_get(run(twin, widened(factored(twin)))(jnp.asarray(x, jnp.float64)))
 
-    assert_as_exact(run(adapter, factored(adapter)), run(twin, factored(twin)), draw,
+    assert_as_exact(run(adapter, factored(adapter)), dew_path(run(twin, factored(twin))), draw,
                     "an adapter over two packed groups at one path", seeds=TWO_GROUPS_SEEDS, truth_fn=truth)
 
 

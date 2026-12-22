@@ -57,13 +57,23 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
     indices, weights = arrays[f"{case}/indices"], arrays[f"{case}/weights"]
     kept = np.take_along_axis(arrays[f"{case}/dispatch"].any(-1), indices, axis=-1)
     dropless = ExpertMLP(shape["experts"], 12, 8)
-    gradient = functools.partial(jax.value_and_grad, argnums=(0, 1, 2), has_aux=True)
     names = ["output", "down", "gate", "up", "tokens", "weights"]
 
-    def run(module, values, given):
-        loss = functools.partial(objective, module, jnp.asarray(indices))
-        (_, output), grads = jax.jit(gradient(loss))(*values, given)
-        return [np.asarray(leaf) for leaf in jax.tree.leaves((output, grads))]
+    def compiled(loss):
+        """The output and gradients of `loss` as host leaves, one program for every draw."""
+        step = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2), has_aux=True))
+
+        def run(parameters, x, given):
+            (_, output), grads = step(parameters, x, given)
+            return [np.asarray(leaf) for leaf in jax.tree.leaves((output, grads))]
+        return run
+
+    def through(module):
+        return compiled(functools.partial(objective, module, jnp.asarray(indices)))
+
+    def loop(parameters, tokens, given):
+        out = expert_loop(tokens, given, indices, kept, parameters)
+        return jnp.sum(jnp.sin(out)), out
 
     def held(leaves):
         """The leaves check 1 reads, the weights' gradient at the slots kept."""
@@ -77,27 +87,24 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
         x = rng.normal(size=(shape["batch"], shape["length"], 8)).astype(np.float32)
         return nn.unbox(initialized(jax.random.key(seed), x, weights, indices)), x
 
+    layer = dropless.clone(dispatch=dispatch, capacity_factor=shape["factor"])
+    whole, exchanged, wide, looped = (through(dropless), through(layer),
+                                      through(dropless.clone(dtype=jnp.float64)), compiled(loop))
+
     def reference(parameters, x):
-        return held(run(dropless, (parameters, x), np.where(kept, weights, 0).astype(np.float32)))
+        return held(whole(parameters, x, np.where(kept, weights, 0).astype(np.float32)))
 
     def widened(parameters, x):
         return jax.tree.map(lambda leaf: jnp.asarray(np.asarray(leaf), jnp.float64), (parameters, x))
 
     def twin(parameters, x):
         with jax.enable_x64(new_val=True):
-            return held(run(dropless.clone(dtype=jnp.float64), widened(parameters, x),
-                            np.where(kept, weights, 0).astype(np.float64)))
+            return held(wide(*widened(parameters, x), np.where(kept, weights, 0).astype(np.float64)))
 
     def truth(parameters, x):
         with jax.enable_x64(new_val=True):
-            def loop(params, tokens, given):
-                out = expert_loop(tokens, given, indices, kept, params)
-                return jnp.sum(jnp.sin(out)), out
+            return held(looped(*widened(parameters, x), jnp.asarray(weights, jnp.float64)))
 
-            (_, output), grads = gradient(loop)(*widened(parameters, x), jnp.asarray(weights, jnp.float64))
-            return held([np.asarray(leaf) for leaf in jax.tree.leaves((output, grads))])
-
-    layer = dropless.clone(dispatch=dispatch, capacity_factor=shape["factor"])
     spec = CAPACITY_MESHES[mesh]
     mesh = spec.build(jax.devices()[:4])
     if spec.fsdp > 1 and (shape["batch"] % mesh.size == 0 or dispatch == "exchange"):
@@ -112,7 +119,7 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
 
     def dropping(parameters, x):
         with jax.set_mesh(mesh):
-            leaves = run(layer, (parameters, x), weights)
+            leaves = exchanged(parameters, x, weights)
         np.testing.assert_array_equal(np.where(kept, 0, leaves[-1]), 0)
         return held(leaves)
 

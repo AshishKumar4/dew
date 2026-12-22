@@ -24,7 +24,7 @@ import pytest
 from flax import linen as nn
 from recorded_runs import assert_as_exact_as_recorded
 from recording import RecordingTracker
-from reference_error import assert_as_exact, declared_seeds
+from reference_error import assert_as_exact, declared_seeds, dew_path
 
 from dew.batch import FROZEN
 from dew.data.dataset import Loader
@@ -161,9 +161,10 @@ def test_a_packed_batch_selects_inside_its_documents():
         return jax.jit(run)
 
     wide = covering.clone(dtype=jnp.float64)
-    assert_as_exact(packed(covering), packed(dense), draw, "packed covering top-k", seeds=SEEDS['packed'],
+    assert_as_exact(packed(covering), dew_path(packed(dense)), draw, "packed covering top-k",
+                    seeds=SEEDS['packed'],
                     truth_fn=packed(dense.clone(dtype=jnp.float64)))
-    assert_as_exact(second_document(covering), alone(covering), draw, "packed document alone",
+    assert_as_exact(second_document(covering), dew_path(alone(covering)), draw, "packed document alone",
                     seeds=SEEDS['packed alone'], truth_fn=alone(wide))
 
 
@@ -282,7 +283,8 @@ def test_the_sparse_phase_keeps_the_indexer_and_the_model_apart():
     def draw(seed):
         return params, token_batch(seed=1 + seed)["text"]
 
-    assert_as_exact(total(objective, reported=False), total(objective, reported=True), draw, "sparse total",
+    assert_as_exact(total(objective, reported=False), dew_path(total(objective, reported=True)), draw,
+                    "sparse total",
                     seeds=SEEDS['total'], truth_fn=total(wide, reported=True))
 
     data = fixture()

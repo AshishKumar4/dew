@@ -101,7 +101,7 @@ def test_an_untrained_export_reads_in_transformers_and_reloads_bit_for_bit(case,
     byte, unless it writes another family's. Transformers reads it on eager
     attention and eager experts, and Dew's logits are on par with its, from
     its float64 twin's, over drawn ids (check 1). Dew reads it back to the
-    model, tree and logits it was saved from."""
+    model and variables it was saved from."""
     directory = FIXTURES / case.fixture
     loaded = Pretrained.load(directory, dtype='float32')
     exported = PretrainedDecoder.from_model(loaded.model, loaded.variables) if case.derived else loaded
@@ -118,7 +118,7 @@ def test_an_untrained_export_reads_in_transformers_and_reloads_bit_for_bit(case,
 
     if case.writes is None:
         assert_same_stored_tensors(load_shards(tmp_path), load_shards(directory))
-    assert_reloads(loaded, tmp_path, draw(0)[0])
+    assert_reloads(loaded, tmp_path)
 
 
 @dataclass(frozen=True)
