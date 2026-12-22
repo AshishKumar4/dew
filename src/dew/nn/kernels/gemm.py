@@ -1701,9 +1701,8 @@ def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, 
             lhs_val = dataclasses.replace(lhs, codes=lhs_codes, scales=lhs_scales).decoded(decoded)
             mat_val = dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales).decoded(decoded)
             values = lhs_val if not gather_arg else lhs_val[gather_arg[0]]
-            summed = xla_products.xla_ragged_dot(values, jnp.swapaxes(mat_val, 1, 2), sizes,
-                                                 precision=jax.lax.Precision.DEFAULT,
-                                                 preferred_element_type=jnp.float32)
+            summed = xla_products.xla_ragged_dot(values, mat_val, sizes, precision=jax.lax.Precision.DEFAULT,
+                                                 preferred_element_type=jnp.float32, transposed=True)
             return _finished(summed, side_args, finish, dtypes, hooks.out_forms)
 
         def mosaic(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest, interpret):
@@ -2149,7 +2148,7 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     Stored through `epilogue` beside `epilogue_sides` in `out_dtype` where given (`_matrix_hooked`'s), else
     in the matrix's dtype. A matrix its groups share (`shares_matrix`) its one sum over the routed rows
     (`routed_group`), never a gradient a group, a prologue reading its groups' sides formed first."""
-    from dew.nn.kernels.gemm_route import _prologue_keeps_launch
+    from dew.nn.kernels.gemm_route import _prologue_launch
 
     tables = plain['tables']
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
@@ -2159,22 +2158,35 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     sizes, shared = gradient_groups(matrix, group_sizes, plain)
     # A shared matrix's one group reads no group's side: a prologue of any its rows are formed first.
     by_group = shared and any(GROUPS in axes for axes in prologue_axes)
-    if work is None and (prologue is None or (not by_group and _prologue_keeps_launch(
-            lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes, matrix.dtype,
-            options))):
-        gradient = _gemm_t(lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes,
-                           **options)
+    kept = None if work is not None or prologue is None or by_group else _prologue_launch(
+        lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes, matrix.dtype,
+        options)
+    keeps = work is None and (prologue is None or kept is not None)
+    # A matrix stored transposed (`[groups, width, depth]`) takes its gradient as the cotangent's product with
+    # the rows, `dYᵀ X`, its operands and their tables in turn: no transpose of the stack formed (row 19471;
+    # XLA:TPU lowers none of a reference compiled as written), XLA's rows formed first where its program
+    # would take the prologue. A launch taking the rows' prologue fused takes them as its left operand, laid
+    # as stored after; a hook reads the rows' order's sums.
+    turned = plain['transpose_rhs'] and epilogue is None and kept in (None, 'xla')
+    if turned:
+        options = {**options, 'gather': None if options['gather'] is None else options['gather'][::-1]}
+    if keeps and not (turned and prologue is not None):
+        rows = lhs.astype(compute)
+        gradient = (_gemm_t(d_product, rows, sizes, None, (), (), **options) if turned else
+                    _gemm_t(rows, d_product, sizes, prologue, prologue_arrays, prologue_axes, **options))
     else:
         # A prologue's rows gathered as they are formed, their table spent; a plain product's its launch's.
         table = None if prologue is None else tables[0]
         if table is not None:
-            options = {**options, 'gather': None if tables[1] is None else (None, tables[1])}
+            gather = None if tables[1] is None else (None, tables[1])
+            options = {**options, 'gather': gather[::-1] if turned and gather is not None else gather}
         # A combined product's rows weighed at the wider cotangent's width (`combined.weighed_at`).
         weighed, formed = combined.weighed_at(prologue, work)
         operand = _formed_rows(weighed, lhs.astype(compute), table, prologue_arrays, prologue_axes,
                                group_sizes, formed)
-        gradient = _gemm_t(operand, d_product, sizes, None, (), (), **options)
-    gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] else gradient
+        gradient = (_gemm_t(d_product, operand, sizes, None, (), (), **options) if turned
+                    else _gemm_t(operand, d_product, sizes, None, (), (), **options))
+    gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] and not turned else gradient
     if plain['first'] is None:
         return gradient
     return jax.lax.dynamic_update_slice_in_dim(jnp.zeros(matrix.shape, gradient.dtype), gradient,

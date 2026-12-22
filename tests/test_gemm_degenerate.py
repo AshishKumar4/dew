@@ -461,3 +461,81 @@ def test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host():
     computed = [var for var in launch.invars if not isinstance(var, jcore.Literal) and var not in given]
     assert not computed, computed
 
+
+
+def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
+    """A grouped GEMM's training step on its reference route (XLA's ragged dot) lowered for a TPU forms no
+    transpose of a matrix stack, which XLA:TPU, compiling a reference as written (its simplifier off), lowers
+    none of (row 12127: the input gradient's matrices swapped first raised UNIMPLEMENTED HLO transpose on a
+    v5e), a compute-typed call's forward mode alike: its ragged dot reads each group's `[width, depth]`
+    matrix where it lies (`xla_ragged_dot`'s `transposed`), the product of the matrices swapped first, bit for
+    bit."""
+    from gemm_matrix import AXES, REFERENCE, _call, _mesh, _spec
+    from jax.extend.mlir import ir
+    from reference_error import with_gradients
+
+    from dew.nn.kernels.lowered import read_operations
+
+    def twin(matrix: str):
+        # The cell's training step on the reference route, its matrix stored `matrix` (a k-major one's
+        # gradient formed in its stored order, row 19471).
+        case = dict(zip(AXES["gemm"], ("v5e", "mosaic", "grouped", matrix, "row-scale", "bfloat16"),
+                        strict=True))
+        with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
+            return jax.jit(with_gradients(_call(case, REFERENCE))).trace(*_spec(case)).lower(
+                lowering_platforms=("tpu",))
+
+    def stack_transposed(operation) -> str | None:
+        # A transpose of a stack of matrices, its operand's type where it is one.
+        if operation.name != "stablehlo.transpose":
+            return None
+        operand = ir.RankedTensorType(operation.operands[0].type)
+        return str(operand) if operand.rank == 3 else None
+
+    for matrix in ("n-major", "k-major"):
+        swapped = read_operations(twin(matrix), stack_transposed)
+        assert not swapped, (matrix, swapped)
+
+    # A prologue on the rows (a gated MLP's SwiGLU) over a k-major stack its groups share: XLA forms the rows
+    # and contracts the cotangent with them in the stored order (row 19471's review).
+    def gated(gate, up):
+        return jax.nn.silu(gate) * up
+
+    def prologued(gate, up, matrix):
+        with generation.chosen(grouped_matmul="xla"):
+            return gemm.gemm(gate, matrix, jnp.asarray([5, 0, 7], jnp.int32), transpose_rhs=True,
+                             prologue=Hook(gated, (Side(up, ("rows", "depth")),)), out_dtype=jnp.bfloat16)
+
+    shaped = (jax.ShapeDtypeStruct((12, 8), jnp.bfloat16),) * 2 + (jax.ShapeDtypeStruct((1, 6, 8),
+                                                                                         jnp.bfloat16),)
+    with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
+        pulled = jax.jit(lambda *operands: jax.vjp(prologued, *operands)[1](
+            jnp.ones((12, 6), jnp.bfloat16))).trace(*shaped).lower(lowering_platforms=("tpu",))
+    swapped = read_operations(pulled, stack_transposed)
+    assert not swapped, swapped
+
+    # A compute-typed call (a mixture's, `compute`), its forward mode too: its protected projection
+    # (`xla_products.portable_projection`) reads the stack where it lies.
+    def computed(x, matrix):
+        with generation.chosen(grouped_matmul="xla"):
+            return gemm.gemm(x, matrix, jnp.asarray([5, 0, 7], jnp.int32), transpose_rhs=True,
+                             out_dtype=jnp.bfloat16, compute=jnp.bfloat16)
+
+    given = (jax.ShapeDtypeStruct((12, 8), jnp.bfloat16), jax.ShapeDtypeStruct((3, 6, 8), jnp.bfloat16))
+    with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
+        forward = jax.jit(lambda x, matrix: jax.jvp(computed, (x, matrix), (x, matrix))).trace(*given).lower(
+            lowering_platforms=("tpu",))
+    swapped = read_operations(forward, stack_transposed)
+    assert not swapped, swapped
+
+    # The reference route's transposed read of a grouped matrix stack equals its read of the stack swapped.
+    rng = np.random.default_rng(12127)
+    rows, matrices = (jnp.asarray(rng.normal(size=shape), jnp.float32) for shape in ((12, 8), (3, 6, 8)))
+    sizes = jnp.asarray([5, 0, 7], jnp.int32)
+
+    def product(matrix, *, transposed: bool):
+        with generation.chosen(grouped_matmul="xla"):
+            return gemm.gemm(rows, matrix, sizes, transpose_rhs=transposed, out_dtype=jnp.float32)
+
+    np.testing.assert_array_equal(product(matrices, transposed=True),
+                                  product(jnp.swapaxes(matrices, 1, 2), transposed=False))

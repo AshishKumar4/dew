@@ -230,7 +230,13 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
                  product.accumulators(held.parts, held.parts, grouped=grouped))
              if family.products_overlap and max(given.parts, memories.parts, held.parts) > 2 else 1)
     memory = call.width // call.block if fresh == 1 else 1
-    values = ([f32(rows, bv)] * (memory + fresh if family.products_overlap else 1)
+    # Each key block's memory product and the local product a sum of its own where products overlap, or
+    # where each is read back from its own accumulator (tcgen05's, `operands_in_registers` not, each awaited
+    # where its value is read): every read live at the output's sum. One accumulator where products issue
+    # into registers (mma.sync's). Stated one on a B300, the 27B gated delta net's output planned two
+    # programs at 114 registers and spilled 1192 bytes at their 128, where ptxas held it at 186 at one.
+    read_back = family.products_overlap or not family.operands_in_registers
+    values = ([f32(rows, bv)] * (memory + fresh if read_back else 1)
               + held_tile(held, rows, bv))
     # The prologue's prefix limbs as a row's vectors (`Call.prefix_limbs`), read by the first step's scores
     # and by every value block's output (`algebra.chunk_output`'s decay), held across the walk (unstated, a
