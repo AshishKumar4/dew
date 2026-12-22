@@ -92,6 +92,7 @@ from dew.training.memory import (
     layer_gathers,
     local_devices,
     memory_record,
+    pipelines,
     remat_admits,
     remat_stated as remat_stated_by,
     remat_topmost,
@@ -130,7 +131,7 @@ if TYPE_CHECKING:
 
     from dew.nn.kernels.options import Compiling
     from dew.training.ahead import AheadOfTime
-    from dew.training.execution import HostExecution
+    from dew.training.execution import HostExecution, HostPlan
     from dew.training.interval import Interval
     from dew.training.transaction import Committed
 
@@ -522,18 +523,21 @@ class HostRun:
         has_batch_stats = (split > 1 and current.window is not None
                            and current.window.batch_statistics is not None)
         pooled = model_inputs(self.stepping.device, batch) if has_batch_stats else None
+        keeps_batches = current.window is not None and current.window.batches is not None
         prepared_micros = step_admitted = None
-        if self.execution is not None and self.stepping.device and split > 1:
-            prepared_micros, step_admitted = self.execution.prepare_split(batch)
+        if self.execution is not None and self.execution._pre_transformed:
+            prepared_micros, step_admitted = self.execution.prepare_split(
+                batch, keep_on_device=not keeps_batches)
         outputs = []
         # Each microbatch an attempt of its own, its device work the accelerator's forward
         # (`HostExecution`), the step counted at its last.
         for part in range(split):
             at = np.int32(part)
             micro, tokens, closes, consumed = _microbatch_of(self.opened, batch, part, split)
-            step_micro = micro if prepared_micros is None else prepared_micros[part]
+            host_micro = micro if (prepared_micros is None or not keeps_batches) else prepared_micros[part]
+            dev_micro = None if (prepared_micros is None or keeps_batches) else prepared_micros[part]
             advanced, loss, aux, committed = body(
-                current, step_micro, at, tokens, closes, pooled, step_admitted)
+                current, host_micro, at, tokens, closes, pooled, step_admitted, device_batch=dev_micro)
             count, clock, *output = self.ended(current.step, current.consumed, current.microstep,
                                                advanced.microstep, loss, aux, committed, batch,
                                                np.int32(part == split - 1), consumed)
@@ -874,7 +878,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         self.ahead = ahead
         self.stated_links = dict(links or {})
         self._bandwidths: dict[tuple[Mesh, str], float | None] = {}
-        self.narrow, self.xla_defaults = True, False
+        self.narrow, self.xla_defaults, self.pipelined = True, False, True
         self.ns_group = None
         self.gathered = self.loop_gathered = False
         self._resumed_rung: JSON = None
@@ -904,6 +908,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         # row 18880), and any pre-trace AOT plan admitted during `Trainer._opened` before state placement.
         self._last_pretrace: _PretraceInfo | None = None
         self._recording_pretrace = False
+        self._host_plan: HostPlan | None = None
 
     @contextlib.contextmanager
     def recording_pretrace(self) -> Iterator[None]:
@@ -1004,6 +1009,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         self.xla_defaults = self.xla_defaults or boolean(
             fields.get("xla_defaults", False), "rung xla_defaults")
         self.narrow = self.narrow and boolean(fields.get("narrow", True), "rung narrow")
+        # A record before efforts compiled at XLA's default effort (`Rung.pipelined`).
+        self.pipelined = self.pipelined and boolean(fields.get("pipelined", False), "rung pipelined")
         if (group := fields.get("ns_group")) is not None:
             self.ns_group = integer(group, "rung ns_group")
         # The plan chooses the gathered views independently of the remat ladder.
@@ -1098,7 +1105,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 settings, loop_gathered=self.stated_gathering(stepping, state.variables)))
             (programs, options), routes = routed(
                 lambda: lowered_for(stepping, self.objective, state, batch, target, self.narrow,
-                                    self.xla_defaults))
+                                    self.xla_defaults, self.pipelined))
             raise Lowered(target, programs, routes, options=options)
         # A state pools its window's microbatches where it holds one part filled: the window, laid out for
         # its split, binds it. Read on the host: a reduction on the devices compiles a program of the
@@ -1658,11 +1665,14 @@ class StepCompiler[L, E](Ladder[L, E]):
 
         record_path, key, recorded, source, policy = self._search_start(
             state, batch, candidates, mesh, settings, examples=stepping.shape.examples)
+        # The effort its devices compile its options at (`memory.pipelines`), which its records state as run.
+        self.pipelined = self.pipelined and pipelines(mesh.devices.size)
         before = self.current()
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a
         # checkpoint or a saved plan climbed to.
-        origin = Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group)
+        origin = Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group,
+                         pipelined=self.pipelined)
         stated = self.remat_stated
         recorded = self._replayable(recorded, str(source), staged=bool(stepping.staging.sites))
         self.climb_to(recorded)
@@ -1696,6 +1706,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             unplaced=0 if callable(unplaced) else unplaced,
             restoring=unplaced if callable(unplaced) else None,
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
+            pipelined=self.pipelined,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
             frontier=frontier, gather_rate=self.gather_rate)
         if search.provisional:
@@ -2039,6 +2050,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         of its steps' bodies, a sampled step's as well where the run inspects (`HostRun.startup`)."""
         from dew.distributed.host import transfer
 
+        # A host step compiles at XLA's default effort (`HostExecution.step_options`), as its records state.
+        self.pipelined = False
         run, held, cpu_batch = self._host_run(stepping, state, batch, stepping.settings.device_mesh, transfer)
         with stepping.traced_on(stepping.settings.state_mesh):
             passes = [run.startup(held, cpu_batch, sampled) for sampled in run.bodies]
@@ -2119,14 +2132,20 @@ class StepCompiler[L, E](Ladder[L, E]):
         cpu = settings.state_mesh
         sites = stack_sites(self.objective, state.variables)
         split = stepping.shape.split or 1
-        execution = HostExecution(self.objective, settings.layout, accelerator, cpu, sites,
-                                  device=stepping.device,
-                                  gathered=layer_gathers(self.objective, state.variables, accelerator.size),
-                                  split=split)
+        cpu_batch = moved(batch, batch_shardings(cpu, batch))
+        plan_key = (self.objective, settings.layout, accelerator, cpu, sites, stepping.device, split)
+        if self._host_plan is not None and self._host_plan.key == plan_key:
+            execution = self._host_plan.execution
+        else:
+            execution = HostExecution(
+                self.objective, settings.layout, accelerator, cpu, sites,
+                device=stepping.device,
+                gathered=layer_gathers(self.objective, state.variables, accelerator.size),
+                split=split)
+            execution.admits_split_batch(cpu_batch)
         # The batch read in the split the run states (no plan chooses one: the step is the host's), its window
         # that many microbatches an update times the run's accumulation, as a device step's (`step_program`).
         window = split * settings.accumulation
-        cpu_batch = moved(batch, batch_shardings(cpu, batch))
         with stepping.traced_on(cpu) as schedule:
             micro = microbatch_shapes(cpu_batch, split)
             _, shapes, records, _ = stepping.loss_shape(state, micro, window, split)

@@ -29,7 +29,7 @@ from dew._coordination import broadcast_from_process_zero
 from dew._devices import device_memory
 from dew._records import JSON, listed, record, text
 from dew.batch import FROZEN
-from dew.distributed.batches import placed_abstract, prefetched_bytes
+from dew.distributed.batches import batch_shardings, placed_abstract, prefetched_bytes
 from dew.distributed.host import companion_mesh
 from dew.distributed.placement import Layout, Overfull, device_bytes
 from dew.mesh import LayoutRefused
@@ -39,7 +39,7 @@ from dew.telemetry.instrumentation import step_flops
 from dew.training._fit import Start, handed, staged
 from dew.training.diloco import DILOCO_ON_HOST
 from dew.training.distributed import marked, microbatch_shapes
-from dew.training.execution import PLAIN_LOOP, HostExecution, frozen_trees, stack_sites, unscanned
+from dew.training.execution import PLAIN_LOOP, HostExecution, HostPlan, frozen_trees, stack_sites, unscanned
 from dew.training.memory import (
     StepPrice,
     Unpriced,
@@ -207,14 +207,17 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     companion = companion_mesh(mesh)
     watched = None if trainer.inspection is None else trainer.inspection.watched
     prepare_exe = None
+    prepared_micro = None
+    sites = stack_sites(trainer.objective, abstract.variables)
     with trainer._traced_on(mesh):
         execution = HostExecution(trainer.objective, trainer.layout, mesh, companion,
-                                  stack_sites(trainer.objective, abstract.variables), device=device_steps,
+                                  sites, device=device_steps,
                                   gathered=layer_gathers(trainer.objective, abstract.variables,
                                                          mesh.devices.size),
                                   split=split)
-        if execution._pre_transformed:
-            prepare_exe, batch = execution.compiled_prepare(whole_batch)
+        prepare_exe, prepared_micro = execution.compiled_prepare(whole_batch)
+        if prepared_micro is not None:
+            batch = prepared_micro
         window = split * trainer.accumulation
         steps = []
         for sampled in (None, *(() if watched is None else (watched,))):
@@ -223,22 +226,34 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     (compiled, (primal, frozen, rest, _, here)), *sampled_steps = steps
     devices = local_devices(mesh)
     built = max(device_bytes((primal, frozen, rest, here), devices, memory="device").values())
+    # When whole-step split prepare stays on device across microbatches, account for its resident microbatch
+    # footprint in peak device memory (row 19177).
+    held_prepared = (
+        split * max(device_bytes(prepared_micro, devices, batch_shardings(mesh, prepared_micro),
+                                 memory="device").values())
+        if execution._pre_transformed and prepared_micro is not None else 0)
     prefetched = prefetched_bytes(whole_batch, jax.tree.map(lambda leaf: leaf.sharding, whole_batch),
                                   trainer._shape.prefetch)
     # A process whose compile XLA refused for memory (None) takes part in the agreement as one that does
     # not fit, as a plan's candidate's does: every process answers alike, and none waits on another.
-    fits, headroom = step_fits(compiled, mesh, prefetched + built, built, placed=False)
+    fits, headroom = step_fits(compiled, mesh, prefetched + built + held_prepared, built + held_prepared,
+                               placed=False)
     if execution._pre_transformed:
-        prep_fit, prep_room = step_fits(prepare_exe, mesh, prefetched + built, 0, placed=False)
+        prep_fit, prep_room = step_fits(prepare_exe, mesh, prefetched + built + held_prepared, 0,
+                                        placed=False)
         fits = fits and prep_fit
         headroom = None if headroom is None or prep_room is None else min(headroom, prep_room)
     for sampled, _ in sampled_steps:
         # The tighter margin of the two, unknown where the sampled step's is.
-        held, room = step_fits(sampled, mesh, prefetched + built, built, placed=False)
+        held, room = step_fits(sampled, mesh, prefetched + built + held_prepared, built + held_prepared,
+                               placed=False)
         fits = fits and held
         headroom = None if headroom is None or room is None else min(headroom, room)
     if not fits or compiled is None or (execution._pre_transformed and prepare_exe is None):
         return False, headroom, None
+    trainer._compiler._host_plan = HostPlan(
+        key=(trainer.objective, trainer.layout, mesh, companion, sites, device_steps, split),
+        execution=execution)
     # The parameters the step trains, the vjp's primal, moved there and back each attempt.
     parameters = max(device_bytes(primal, devices).values())
     # Read once an attempt, beside them, and differentiated by nothing: the averaged weights the step reads

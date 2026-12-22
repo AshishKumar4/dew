@@ -64,6 +64,7 @@ class RoutedStatistics:
     global_routers: tuple[RouterMoments, ...] = ()
     router_z: tuple[Ratio, ...] = ()
     auxiliary: tuple[Ratio, ...] = ()
+    prediction_terms: tuple[Ratio, ...] = ()
 
     @property
     def routed(self) -> bool:
@@ -231,7 +232,7 @@ class ExpertBalance:
                 raise ValueError("global router statistics require aux_loss_alpha")
             value = value + global_router_loss(term, self.aux_loss_alpha)
             active = active | (term.positions > 0)
-        return _with_terms(value, active, (*stats.router_z, *stats.auxiliary))
+        return _with_terms(value, active, (*stats.prediction_terms, *stats.router_z, *stats.auxiliary))
 
     def apply(self, variables: Variables, effects: Variables) -> Variables:
         """`variables` with each counted router's bias moved by its counts (`dew.nn.moe.load_balance_update`).
@@ -298,7 +299,7 @@ def reduce_routed(balance: ExpertBalance | None,
         return balance.reduce(stats)
     if stats.routed:
         raise ValueError("routed statistics require a balance (ExpertBalance)")
-    return _with_terms(*stats.prediction.mean(), stats.auxiliary)
+    return _with_terms(*stats.prediction.mean(), (*stats.prediction_terms, *stats.auxiliary))
 
 
 def _with_terms(value: jax.Array, active: jax.Array, terms: tuple[Ratio, ...]) -> tuple[jax.Array, jax.Array]:

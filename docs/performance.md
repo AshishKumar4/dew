@@ -2008,6 +2008,32 @@ combined to 128 MiB, MaxText's GPU value, lose on the 8B:
 
 Three runs of the 9B's FSDP 2 arm at 99397ff40 spread 0.8%.
 
+On 2026-12-21, XLA's effort O1 joined the options as a place of the plan
+(`memory.EFFORT`, `Rung.pipelined`). Toolbox's pipelined-collective
+flags above are ignored because XLA gates those passes on the compile's
+effort (`IsPassEnabledAtOptimizationEffort`). At O1 the compile turns on
+the latency-hiding scheduler, the collective pipeliner for all-gathers and
+all-reduces (it pipelines reduce-scatters at any effort), host-offload
+pipelining, and double-buffered unrolling of loops that hold a collective.
+These measurements are compile-only on eight sm103 (B300) devices. A dense
+looped decoder with 12 layers, width 512, and an 8-layer block run 4
+passes over FSDP 8 at 8 x 256 tokens left 20 of its 30 reduce-scatter
+launches synchronous under the options and 8 of 26 at O1. A synchronous
+launch is an async pair that XLA turned back into a synchronous one
+because nothing was scheduled between its start and done. The plan read
+that block gathered, and its temporaries grew 1.8%, from 291.8 to 297.0
+MB. A 6-layer decoder whose loops run only twice, and so unroll whole,
+went from 20 of 30 to 10 of 27, with temporaries 13% larger (84.3 to 95.0
+MB). Its all-gathers stayed synchronous under both option sets. On two
+compile-only H100s, a looped block read sharded peaked 4 to 5% higher at O1
+(5.42 to 5.68 GB for a 2-layer block, 6.13 to 6.38 GB for a 4-layer one).
+The same block read gathered was unchanged. That cost is past the headroom
+of a run planned within 4% of its devices. So the plan reads each place
+at O1 first, then under the options at XLA's default effort, and only
+then under XLA's defaults (`FitSearch.own_defaults`), which drop the
+scheduler. A run that states its own effort (`jax_optimization_level`)
+keeps it.
+
 ### fsdp splits a parameter's leading dimension, 2026-10-12
 
 A parameter fsdp splits is gathered whole for every use, so which of its

@@ -1,0 +1,194 @@
+"""Distillation over banked layer stacks: a run whose CPU owns its variables (`Layout(host=...)`) over scanned
+stacks, each run of layers a bank, its student sharing frozen rows with its teacher (`shared_frozen`); and a
+fetched stack reading a leaf a row an iteration where each row lies (`decoder_stack.LAYER_ROWS`), a row of
+another bank among them (`host_memory.BankRow`)."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+import pytest
+from flax import linen as nn
+from flax.traverse_util import flatten_dict, unflatten_dict
+from reference_error import assert_as_exact, assert_rows_near
+
+from dew.batch import FROZEN, at_path, freeze, leaves_by_path
+from dew.distributed.host import companion_mesh
+from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_stack import LAYER_ROWS, rowed
+from dew.nn.backbones.layer_names import StoredRow, group_layers
+from dew.nn.host_memory import BankRow
+from dew.nn.kernels import generation
+from dew.nn.sharding import drop_leading
+from dew.objectives import DistillationObjective
+from dew.objectives.base import TEACHER
+from dew.objectives.lm import LMObjective
+from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training.execution import HostExecution, stack_sites
+
+MODEL = CausalTransformer(vocab_size=32, num_layers=2, emb_features=16, num_heads=2, num_kv_heads=2,
+                          head_dim=8, mlp_features=32, max_seq_len=16, dtype="float32")
+BATCH = {"text": jax.random.randint(jax.random.key(5), (2, 9), 0, 32)}
+HOSTED = TrainerAdvanced(layout=Layout(host=("variables",), min_shard=1, tolerance=1.))
+SHARING = {
+    # Layer 0 frozen and shared alone, a row of the run (row 19304: the teacher's run lost it).
+    "a run's row": (lambda path: "layers_0" not in path, MODEL),
+    # Every norm frozen and shared, each run's whole (row 19303: each bank was left at every layer's path).
+    "a run's rows whole": (lambda path: "norm" not in path[-2], MODEL),
+    # Every layer frozen and shared, the student holding each a bank of its own: the teacher holds nothing
+    # of the run its scan fetches them in.
+    "a run's rows, each its own bank": (lambda path: not any(name.startswith("layers_") for name in path),
+                                        MODEL.clone(bank_layers=1)),
+}
+"""What each case trains of the student, and the student's model."""
+STEP_ROUNDING = 2.0 ** -14
+"""One SGD step's float32 rounding between two programs reading the same weights, the teacher's rows read in
+place against its own bank: a teacher reading another row moves its update by 1e-2 and more."""
+
+
+def drawn():
+    return nn.unbox(MODEL.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
+
+
+def trainer(objective, **options) -> Trainer:
+    return Trainer(objective, optax.sgd(1.0), key=jax.random.key(7),
+                   mesh=MeshSpec().build(jax.devices()[:1]), **options)
+
+
+def distilled(trainable, shared_frozen, model=MODEL):
+    """A student frozen where `trainable` says not, beside a teacher of the same draw, sharing
+    `shared_frozen`; and both objectives."""
+    student = LMObjective(model, 8, ema_decay=None, variables=freeze(drawn(), trainable))
+    teacher = LMObjective(MODEL, 8, ema_decay=None, variables=drawn())
+    return DistillationObjective(student, teacher, alpha=0.25, shared_frozen=shared_frozen), student, teacher
+
+
+@pytest.mark.parametrize("sharing", sorted(SHARING))
+def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sharing, monkeypatch):
+    """A run whose CPU owns its variables over scanned stacks, its student sharing its frozen rows with its
+    teacher (row 19304), steps as the run sharing none, each shared row read where the student's state holds
+    it: a run's rows whole its bank itself, a run's row the bank's row read in place (`BankRow`), rows each
+    its own bank those banks, no second bank of them made. The objectives it placed keep their layers'
+    shapes (row 19303), are checked reading none of the rows their placed banks hold, and draw and seed
+    another run the rows those banks hold."""
+    trainable, model = SHARING[sharing]
+    shared = tuple(sorted(leaves_by_path(freeze(drawn(), trainable)[FROZEN])))
+    with generation.chosen(layer_scan="scanned"):
+        objective, student, teacher = distilled(trainable, shared, model)
+        hosted = trainer(objective, advanced=HOSTED)
+        state = hosted.fit(BATCH, steps=1, log_every=100)
+        unshared, _, _ = distilled(trainable, (), model)
+        alone = trainer(unshared, advanced=HOSTED).fit(BATCH, steps=1, log_every=100)
+    assert int(state.step) == int(alone.step) == 1
+    for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(state.variables["params"]),
+                                 jax.tree.leaves(alone.variables["params"]), strict=True):
+        assert_rows_near(np.asarray(got), np.asarray(want), jax.tree_util.keystr(path), scaled=STEP_ROUNDING)
+
+    # The teacher's snapshot tree as its step reads it: the student's rows, not a copy of them.
+    with generation.chosen(layer_scan="scanned"):
+        sites = stack_sites(objective, objective.drawn_shapes())
+        mesh = hosted.device_mesh
+        execution = HostExecution(objective, hosted.layout, mesh, companion_mesh(mesh), sites)
+        with jax.set_mesh(execution.cpu):
+            store = execution.snapshot(state.variables)
+        joined = objective._teacher_variables(store)
+    (run,) = [name for site in sites if site.root for name in site.view.bank_names()
+              if len(group_layers(name) or ()) > 1]
+    banks = flatten_dict(store["params"].get(run, {}))
+    for path in shared:
+        if path[0] not in ("layers_0", "layers_1"):
+            continue
+        inner, row = path[1:], int(path[0][-1])
+        if sharing == "a run's rows whole":
+            assert flatten_dict(joined["params"][run])[inner] is banks[inner]
+            continue
+        read = flatten_dict(joined[LAYER_ROWS][run]["params"][LAYER_ROWS][str(row)])[inner]
+        if model is MODEL:
+            assert isinstance(read, BankRow) and read.bank is banks[inner] and read.index == (row,)
+        else:
+            assert read is at_path(store["params"], path)
+        assert inner not in flatten_dict(joined["params"].get(run, {}))
+        assert at_path(joined["params"], path) is None
+
+    canonical = jax.tree.map(np.shape, drawn())
+    assert jax.tree.map(np.shape, teacher.held_variables()) == canonical
+    split = jax.tree.map(np.shape, freeze(drawn(), trainable))
+    assert jax.tree.map(np.shape, student.held_variables()) == split
+
+    def unread(*_):
+        raise AssertionError("a check of a run's state read a placed bank's row")
+
+    with monkeypatch.context() as patched, generation.chosen(layer_scan="scanned"):
+        patched.setattr(StoredRow, "__array__", unread)
+        patched.setattr(StoredRow, "__jax_array__", unread)
+        trainer(DistillationObjective(student, teacher, alpha=0.25, shared_frozen=shared),
+                advanced=HOSTED).validate()
+    again = trainer(DistillationObjective(student, teacher, alpha=0.25, shared_frozen=shared))
+    seeded = again.fit(BATCH, steps=1, log_every=100)
+    assert int(seeded.step) == 1
+    for path, held in leaves_by_path(freeze(drawn(), trainable)[FROZEN]).items():
+        np.testing.assert_array_equal(np.asarray(leaves_by_path(seeded.variables[FROZEN])[path]), held)
+    for path, held in leaves_by_path(seeded.variables[TEACHER]["params"]).items():
+        np.testing.assert_array_equal(np.asarray(held), leaves_by_path(drawn()["params"])[path])
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
+    """A stack fetched from its host banks, one leaf of its run read a row an iteration where each lies
+    (`LAYER_ROWS`): rows of another host bank (`BankRow`) beside rows on the device. Its layers' shapes are
+    its banks' whole; it scores on par from float64 with the banks it was cut from (check 1) and decodes
+    their greedy tokens wherever each step's choice is decided; and its forward compiles for an sm103 GPU,
+    each branch's fetch of its row taken by XLA's host offloading."""
+    from model_support import float64_twin
+    from selection_margins import MARGIN, top_margin
+    from test_host_placement import HOST_SCAN_SEEDS, VOCAB, pair, stores
+
+    from dew.sampling.text import Sampling, generate
+
+    plain, scanned, variables, tokens = pair(num_layers=4)
+    resident, on_host = stores(scanned, variables)
+    (run,) = [name for name in on_host["params"] if len(group_layers(name) or ()) > 1]
+    held = flatten_dict(on_host["params"][run])
+    inner = sorted(held)[0]
+    bank = held.pop(inner)
+    assert isinstance(bank, jax.Array) and isinstance(bank.sharding, jax.sharding.NamedSharding)
+    another = jax.device_put(np.asarray(bank), bank.sharding)
+    on_device = drop_leading(bank.sharding, 1).with_memory_kind("device")
+    rows = [BankRow(another, (row,)) if row % 2 == 0 else jax.device_put(np.asarray(bank)[row], on_device)
+            for row in range(bank.shape[0])]
+    mixed = {**on_host, "params": {**on_host["params"], run: unflatten_dict(held)},
+             LAYER_ROWS: {run: {"params": rowed([unflatten_dict({inner: row}) for row in rows])}}}
+    assert scanned.bind(mixed).layer_shapes() == scanned.bind(on_host).layer_shapes()
+
+    with jax.enable_x64(new_val=True):
+        wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables)
+        truth = jax.jit(float64_twin(plain).apply)
+
+    def draw(seed):
+        return (np.random.default_rng(seed).integers(1, VOCAB, size=tokens.shape).astype(np.int32),)
+
+    def wide_logits(drawn_tokens):
+        with jax.enable_x64(new_val=True):
+            return truth(wide, jnp.asarray(drawn_tokens))
+
+    assert_as_exact(lambda drawn_tokens: scanned.apply(mixed, jnp.asarray(drawn_tokens)),
+                    lambda drawn_tokens: scanned.apply(on_host, jnp.asarray(drawn_tokens)), draw,
+                    "a fetched run reading a leaf's rows where they lie", seeds=HOST_SCAN_SEEDS,
+                    truth_fn=wide_logits)
+
+    greedy = Sampling(temperature=0.0)
+    read = generate(scanned, mixed, tokens, 4, key=0, sampling=greedy).host()
+    banked = generate(scanned, on_host, tokens, 4, key=0, sampling=greedy).host()
+    decisions = np.asarray(scanned.apply(resident, jnp.asarray(banked.tokens[:, :-1])),
+                           np.float64)[:, banked.prompt_width - 1:]
+    decided = np.all(top_margin(decisions, 1) > MARGIN, axis=-1)
+    assert decided.any(), "no row's continuation is decided at every step"
+    np.testing.assert_array_equal(read.tokens[decided], banked.tokens[decided])
+
+    gpus = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 1)), ("data",))
+    whole = jax.sharding.NamedSharding(gpus, jax.sharding.PartitionSpec())
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
+        leaf.shape, leaf.dtype, sharding=whole.with_memory_kind(leaf.sharding.memory_kind)), mixed)
+    with generation.assumed("sm103"), jax.set_mesh(gpus):
+        jax.jit(scanned.apply).lower(shapes, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype,
+                                                                  sharding=whole)).compile()

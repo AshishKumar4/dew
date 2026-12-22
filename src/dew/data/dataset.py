@@ -1465,6 +1465,14 @@ class GlobalStream(Cursored):
         themselves."""
         return self._plan.identity()
 
+    def reads_alike(self, plan: Mapping[str, object], records: int) -> bool:
+        """Whether this read makes again the rows a saved `plan` made to `records` (`plan_alike`), lowered
+        there under its dealing to name its rules, none of it started or restored."""
+        from dew.data.balance import plan_dealing
+        from dew.data.plan import plan_alike
+        made = self._open(records, balance_dealing=plan_dealing(plan))
+        return plan_alike(self._base_plan, plan, self._resume, made.rules)
+
     def set_state(self, state: bytes) -> None:
         saved = _position.read(state)
         changes = self.manifest_changes if saved.plan is None else self._base_plan.check(
@@ -1533,6 +1541,7 @@ class GlobalReader(Protocol):
     def seek(self, records: int) -> None: ...
     def close(self) -> None: ...
     def identity(self) -> str: ...
+    def reads_alike(self, plan: Mapping[str, object], records: int) -> bool: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1927,10 +1936,12 @@ class PhasedStream(Cursored):
         tokens = tuple(int(end) for end in self._tokens[:phase] if end is not None)
         shifts = tuple(place.shifted.get(index, 0) for index in range(phase))
         opened = {**dict(enumerate(shifts)), phase: records - self._start(phase)}
-        completed = tuple((self._order(index, opened), place.completed[index][1]) for index in range(phase))
+        plan, dealings = self._dealt(place, phase)
+        completed = tuple((self._order(index, opened, dealings), place.completed[index][1])
+                          for index in range(phase))
         return _position.encode(_position.Global(
-            records=records, order=self._order(phase, opened), completed=completed, tokens=tokens,
-            origin=opened[phase], shifts=shifts if any(shifts) else ()))
+            records=records, order=self._order(phase, opened, dealings), completed=completed, tokens=tokens,
+            origin=opened[phase], shifts=shifts if any(shifts) else (), plan=plan))
 
     def skipped(self, state: bytes) -> int:
         """The records before `state`, a batch ramp's count, of the batch its phase's order reads it inside
@@ -1973,16 +1984,32 @@ class PhasedStream(Cursored):
         held = self._shifts if place is None else place.shifted
         shifts = tuple(held.get(index, 0) for index in range(phase))
         opened = {**dict(enumerate(shifts)), phase: records - self._start(phase)}
-        completed = tuple((self._order(index, opened), self._start(index + 1)) for index in range(phase))
+        plan, dealings = self._dealt(place, phase)
+        completed = tuple((self._order(index, opened, dealings), self._start(index + 1))
+                          for index in range(phase))
         return _position.encode(_position.Global(
-            records=records, order=self._order(phase, opened), completed=completed,
-            origin=opened[phase], shifts=shifts if any(shifts) else ()))
+            records=records, order=self._order(phase, opened, dealings), completed=completed,
+            origin=opened[phase], shifts=shifts if any(shifts) else (), plan=plan))
 
-    def _order(self, phase: int, shifts: Mapping[int, int]) -> str:
-        """Phase `phase`'s order where a restart opened the phases past `shifts` (`_opened`)."""
-        if all(shifts.get(index, 0) == self._shift(index) for index in range(phase + 1)):
+    def _dealt(self, place: _position.Global | None, phase: int) -> tuple[dict | None, Mapping[int, str]]:
+        """What a restart opening `phase` carries of the phases `place` finished at this run's ends of them,
+        its current one at its end among them (`at`), each read alike (`carried_dealings`, row 19276)."""
+        if place is None or place.plan is None:
+            return None, self._dealings
+        from dew.data.balance import carried_dealings
+        done = [end for _, end in place.completed]
+        done += [place.records] if len(done) < phase and place.records == self._start(len(done) + 1) else []
+        return carried_dealings(place.plan, phase, lambda index, plan: (
+            index < len(done) and done[index] == self._start(index + 1) and self._stream(index).reads_alike(
+                plan, done[index] - self._start(index) - place.shifted.get(index, 0))))
+
+    def _order(self, phase: int, shifts: Mapping[int, int], dealings: Mapping[int, str] | None = None) -> str:
+        """Phase `phase`'s order where a restart opened the phases past `shifts` dealt by `dealings`."""
+        dealings = self._dealings if dealings is None else dealings
+        if dealings == self._dealings and all(shifts.get(index, 0) == self._shift(index)
+                                              for index in range(phase + 1)):
             return self._stream(phase).order
-        reader = self._opened(phase, self._ends, shifts, self._dealings)
+        reader = self._opened(phase, self._ends, shifts, dealings)
         try:
             return reader.order
         finally:
@@ -2244,13 +2271,18 @@ class StepPhases(Forwarding):
             **({} if self._staging is not None and self._staging.earlier else {"stages": _position.STAGES}),
             **({"translates": self._translates} if unread else {})}}).encode()
 
-    def restarted(self, steps: int) -> bytes:
+    def restarted(self, steps: int, saved: bytes | None = None) -> bytes:
         """This run's position where a resume starts its data again at step `steps`, the run's: the phase
         that step stands in, its own stream opened at its start, and the run's steps, so each later phase
         ends at the step it was written to; on the token clock the first, which the run's commits then end
         where they reached (`dew.training._fit.phases_ended`). Its data started again by this Dew, it
-        stages by this Dew's rule (`_position.STAGES`)."""
+        stages by this Dew's rule (`_position.STAGES`). Each phase the run's position `saved` completed
+        keeps the dealing its identity matched there (`matched_dealings`, row 19276)."""
         self._steps = steps
+        if saved is not None:
+            from dew.data.balance import matched_dealings
+
+            self._phase_dealings = matched_dealings(saved, self._phase(), self._read_alike)
         if self._staging is not None:
             self._staging.restored(earlier=False)
         return self.get_state()

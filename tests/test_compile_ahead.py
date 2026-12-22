@@ -201,33 +201,20 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     assert ahead.pretrace_loaded(mismatched, devices=list(mesh.devices.flat), has_sampled=False) is None
     assert ahead.target is not None
 
-    # Drive the real production `StepCompiler._try_pretrace_ahead` + `handed(ahead)` (`portable=False`) path
-    # against the canonical `compile_ahead` (`portable=True`) artifact, stopping only at GPU deserialization
-    # (which compile-only GPU devices have no CUDA client for).
+    # A live run handed the canonical `compile_ahead` (`portable=True`) artifact reaches its load with nothing
+    # traced, stopping there alone (compile-only GPU devices have no CUDA client to load it for).
     class _ReachedLoad(Exception):
         pass
-
-    seen_keys: list = []
-    real_pretrace_admits = AheadOfTime.pretrace_admits
-    gpu_trace_calls = 0
-
-    def spy_pretrace_admits(self, key, *, devices, has_sampled, has_prepare=False):
-        seen_keys.append(key)
-        return real_pretrace_admits(self, key, devices=devices, has_sampled=has_sampled,
-                                    has_prepare=has_prepare)
 
     def stop_at_load(self, devices):
         raise _ReachedLoad(tuple(devices))
 
     def forbid_gpu_trace(*args, **kwargs):
-        nonlocal gpu_trace_calls
-        gpu_trace_calls += 1
-        raise AssertionError("pre-trace AOT hit must not invoke candidate_for")
+        raise AssertionError("a step the artifact admits before its trace is traced")
 
     live_trainer = fine_tune(mesh, dtype="bfloat16", ahead=ahead)
     with (under_numerics(live_trainer.numerics), assumed(ahead.target, portable=False),
           pytest.MonkeyPatch.context() as mp):
-        mp.setattr(AheadOfTime, "pretrace_admits", spy_pretrace_admits)
         mp.setattr(Executable, "loaded", stop_at_load)
         mp.setattr(compiler_mod, "candidate_for", forbid_gpu_trace)
         live_start = live_trainer._started()
@@ -235,12 +222,9 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
         with pytest.raises(_ReachedLoad):
             live_trainer._compiled_plan(live_start.abstract, live_batch, None, frontier=False,
                                         placed=live_start.placed_variables)
-    assert seen_keys == [ahead.pretrace_key], (seen_keys, ahead.pretrace_key)
-    assert gpu_trace_calls == 0
 
     # Build one shared CPU pre-trace artifact through public `Trainer.fit` (`19002`), verifying
-    # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`,
-    # without pinning private `step_digest`/`layer_gathers`/`pretrace_admits` spy counts (`18995`).
+    # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`.
     cpu_mesh = MeshSpec().build(jax.devices("cpu"))
     plain_fit = fine_tune(cpu_mesh, dtype="float32")
     plain_fit.fit(batch, steps=1, log_every=1)
@@ -868,8 +852,12 @@ def _check_prepare_code_pretrace_and_streaming(
     def spy_compiled_prepare(self, batch_arg):
         nonlocal prep_compiled
         prep_compiled += 1
-        assert self.split == 2 and self._pre_transformed
-        return real_compiled_prepare(self, batch_arg)
+        assert self.split == 2
+        compiled = real_compiled_prepare(self, batch_arg)
+        # A language model's split admits no whole-step device verdict: its transforms stay inside the step,
+        # no `host_prepare` program compiled (row 19177).
+        assert compiled == (None, None) and not self._pre_transformed
+        return compiled
 
     with generation.assumed(h100), pytest.MonkeyPatch.context() as mp:
         mp.setattr(streaming_mod.HostExecution, "compiled_prepare", spy_compiled_prepare)
@@ -1228,6 +1216,28 @@ def _check_bt11_migration_and_context_contracts(
     concrete_restored, _ = Checkpoints(str(legacy_dir)).restore(base_state, 2)
     for orig_leaf, got_leaf in zip(
         jax.tree.leaves(base_state.opt_state), jax.tree.leaves(concrete_restored.opt_state), strict=True,
+    ):
+        np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(orig_leaf))
+
+    # A schedule's state an earlier Dew held fewer step horizons of (a derived one it held none of, as
+    # `OneCycle.horizons`' fall) restores with the run's own for the rest (row 19286).
+    def to_short_horizons(_path, node):
+        held = node.hyperparams_states.get("b1")
+        if isinstance(held, RateState):
+            short = held._replace(horizons={name: value for name, value in held.horizons.items()
+                                            if name != "warmup"})
+            return node._replace(hyperparams_states={**node.hyperparams_states, "b1": short})
+        return node
+
+    short_dir = tmp_path / "b1_short_horizons"
+    with Checkpoints(str(short_dir)) as writer:
+        writer.save(2, dataclasses.replace(
+            base_state, opt_state=injected_edited(base_state.opt_state, to_short_horizons)),
+            saved=saved_pos, share=DataPartition())
+        writer.wait()
+    short_restored, _ = Checkpoints(str(short_dir)).restore(base_state, 2)
+    for orig_leaf, got_leaf in zip(
+        jax.tree.leaves(base_state.opt_state), jax.tree.leaves(short_restored.opt_state), strict=True,
     ):
         np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(orig_leaf))
     resumed_done = make_b1_trainer(checkpoints=Checkpoints(str(legacy_dir))).fit(batch, steps=4, log_every=4)

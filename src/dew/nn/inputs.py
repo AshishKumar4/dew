@@ -1147,6 +1147,9 @@ class _ShardedArray(Protocol):
     @property
     def addressable_shards(self) -> Sequence[jax.Shard]: ...
 
+    @property
+    def sharding(self) -> jax.sharding.Sharding: ...
+
 
 def _is_partial_array(value) -> bool:
     """Whether `value` is a multi-process sharded array that is not fully addressable locally."""
@@ -1214,6 +1217,24 @@ def _matched_axes(ref_shape: tuple[int, ...], leaf_shape: tuple[int, ...]) -> in
     return 0
 
 
+def _owned_boxes(leaf: _ShardedArray, axes: int) -> dict[int, list[tuple[tuple[int, int], ...]]]:
+    """Every process's shards of `leaf` as global boxes over its leading `axes`, read off its sharding's
+    device-to-slice map, which every process of the pool reads alike, its own shards and the others'."""
+    boxes: dict[int, list[tuple[tuple[int, int], ...]]] = {}
+    for device, index in leaf.sharding.devices_indices_map(leaf.shape).items():
+        boxes.setdefault(device.process_index, []).append(_slice_bounds(index, leaf.shape, axes))
+    return boxes
+
+
+def _owned_alike(anchor: _ShardedArray, companion: _ShardedArray, axes: int) -> bool:
+    """Whether every process's shards of `companion` cover each global box its shards of `anchor` hold over
+    their leading `axes`: one answer for the whole pool, so its processes reshard the companion together or
+    none does (`aligned_local_chunks`)."""
+    held = _owned_boxes(companion, axes)
+    return all(_boxes_cover(box, held.get(process, []))
+               for process, boxes in _owned_boxes(anchor, axes).items() for box in boxes)
+
+
 def _boxes_cover(target: tuple[tuple[int, int], ...],
                  shard_bounds: Sequence[tuple[tuple[int, int], ...]]) -> bool:
     """Whether `shard_bounds` completely cover `target` (exact per-box coverage without flattening)."""
@@ -1278,17 +1299,17 @@ def aligned_local_chunks(
         if _is_partial_array(v):
             assert isinstance(v, _ShardedArray)
             axes = _matched_axes(ref_shape, v.shape)
-            v_dedup = sorted(_dedup_shards(v).items())
-            v_bounds = [_slice_bounds(sl, v.shape, axes) for _, (sl, _) in v_dedup]
-            if axes and not all(_boxes_cover(ab[:axes], v_bounds) for ab in anchor_bounds):
+            # Decided off the pool's whole device-to-slice maps, never this process's shards alone: a process
+            # whose shards line up while another's do not would skip the reshard its peers enter.
+            if axes and not _owned_alike(anchor, v, axes):
                 common = (_common_sharding(anchor, v) if isinstance(anchor, jax.Array)
                           and isinstance(v, jax.Array) and not _cache.in_executable_only() else None)
                 if common is None:
                     raise ValueError(
                         "partially sharded companion does not cover the anchor shard's global slice")
                 v = jax.device_put(v, common)
-                v_dedup = sorted(_dedup_shards(v).items())
-                v_bounds = [_slice_bounds(sl, v.shape, axes) for _, (sl, _) in v_dedup]
+            v_dedup = sorted(_dedup_shards(v).items())
+            v_bounds = [_slice_bounds(sl, v.shape, axes) for _, (sl, _) in v_dedup]
             partial_shards[k] = (
                 axes, v.shape,
                 [(b, np.asarray(jax.device_get(sh.data)))

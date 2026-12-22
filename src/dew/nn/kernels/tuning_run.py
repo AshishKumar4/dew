@@ -1566,22 +1566,21 @@ class Tuned(NamedTuple):
 
 def tuned_compiled(program, *args, measure: bool = False, collective: bool = True, **kwargs
                    ) -> jax.stages.Compiled:
-    """Compile `program` after settling its tuned lowering through `tune`, compiling the settled lowering
-    directly without discarding it or pulling `tuning_run` into `options.py`'s store digest (row 18968). A
-    program lowered again past a refused config reads the picks its first lowering did (`_picks_read`)."""
+    """Compile `program` after settling its tuned lowering (and any certification spill relowering) through
+    `tune`, preserving pooled `settled_only` pick scope and pool-agreed spill retry decisions (rows 18968,
+    19211)."""
     return program.compiled_with(
         args, kwargs,
         lower_with=functools.partial(tune, measure=measure, collective=collective),
-        relower_context=_picks_read(collective=collective),
+        pool_gather=_from_every_rank if collective else None,
     )
 
 
-def _picks_read(*, collective: bool) -> Callable[[], contextlib.AbstractContextManager[None]]:
-    """What a tuning run's lowerings read their picks under: over several processes settling together, those
-    their stream has settled alone (`settled_only`), which are every rank's; else this process's own."""
-    from dew.nn.kernels.tuning import settled_only
-
-    return settled_only if collective and _coordination.pool_size() > 1 else reading
+def _from_every_rank(value: JSON) -> list[JSON]:
+    """Every rank's `value` in one round, which a rank that failed before it reaches takes too: its failure is
+    raised on each (`_coordination.agreed_values`), where a plain exchange would read it as its value and
+    leave the rest at a round it never joins, as a compile behind a server's steps goes on past a failure."""
+    return _coordination.agreed_values("settled kernel configs", lambda: value, lambda own: own)[1]
 
 
 def oracle_enabled(target: targets.GpuTarget | None = None, *, collective: bool = True) -> bool:
@@ -1621,9 +1620,9 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
           collective: bool = True) -> Tuned:
     """An opt-in tuning run's program and what it may launch (`reach`, its last lowering's): what `lower()`
     lowers with every launch's config settled across the pool (or locally when `collective=False`). In a
-    multi-process pool, lowering reads only previously settled picks (`settled_only`) before `_settle`
-    broadcasts rank 0's picks and loops to fixed point so divergent local disk caches never break
-    `_agreed_reach` (row 19118)."""
+    multi-process pool, lowering reads only previously settled picks (`settled_only`) before `_settle_step`
+    broadcasts rank 0's picks and loops on its agreed collective change bit so concurrent local servers can
+    never desynchronize ranks (rows 19118, 19209)."""
     oracle_active = oracle_enabled(collective=collective)
     if not (generation.triton_runs() or _on_its_tpu() or oracle_active):
         return Tuned(lower(), None)
@@ -1636,20 +1635,19 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
         if measurer is not None
         else (generation.gpu_target() if oracle_active and local_rank else None)
     )
-    picks_read = _picks_read(collective=collective)
+    use_settled = collective and _coordination.pool_size() > 1
     with reading(), tuning_evidence.measuring(evidence_target):
         while True:
-            with picks_read(), seen() as found:
+            with (settled_only() if use_settled else contextlib.nullcontext()), seen() as found:
                 lowered = lower()
             reached = reach(found, lowered)
-            # Every process the same reach before any returns or raises: one settles only beside its peers.
-            settlement = _settle(reached, measurer=measurer, collective=collective,
-                                 record_settled=picks_read is settled_only)
+            # Every process the same reach before any returns or raises: terminate on `_settle_step`'s
+            # agreed collective change bit rather than process-global `KERNEL_TUNES` (row 19209).
+            _, changed = _settle_step(
+                reached, measurer=measurer, collective=collective, record_settled=use_settled)
             if measure and not reached.observed and reached.foreign:
                 raise Untunable(reached.foreign)
-            # What this settlement changed on any rank, as each heard it: the count of tunes is the process's,
-            # which another thread's settlement moves on one rank before its peer reads it.
-            if not settlement.changed:
+            if not changed:
                 break
     return Tuned(lowered, reached)
 
@@ -1871,23 +1869,16 @@ def _chosen_for(placed: Placement, target: targets.GpuTarget) -> bool:
     return (placed.assumption is None or not placed.assumption.interpreted) and chosen == target
 
 
-class Settlement(NamedTuple):
-    """What a settlement left (`_settle`): how many launches hold a call no pick fits, and whether it changed
-    a launch's config on any rank, on which every rank lowers again."""
-
-    pickless: int
-    changed: bool
-
-
-def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = True,
-            record_settled: bool = False) -> Settlement:
-    """Install rank zero's choices for the agreed launches and count those with a pickless call.
-    Every call must accept the chosen config at its own placement. A change on any rank relowers all."""
+def _settle_step(reached: Reach, *, measurer: Measurer | None, collective: bool = True,
+                 record_settled: bool = False) -> tuple[int, bool]:
+    """Install rank zero's choices for the agreed launches and return `(unresolved_count, changed)`:
+    `changed` is the collective OR across peers (or local change when `collective=False`) used to terminate
+    `tuned`'s fixed-point loop cleanly even beside concurrent unpooled servers (row 19209)."""
     from dew.nn.kernels.tuning import settled_only, settled_picks
 
     kind, calls = _agreed_reach(reached, collective=collective)
     if kind is None:
-        return Settlement(0, changed=False)
+        return 0, False
 
     def decided() -> list[JSON] | None:
         if collective and jax.process_index() != 0:
@@ -1982,9 +1973,13 @@ def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = Tru
     installed = launched()
     changed = installed != traced
     if collective:
-        # A round that hears a peer's failure too, where the peer's settlement ended before it.
-        changed = any(_coordination.agreed_values("settled kernel configs", lambda: installed != traced,
-                                                  bool)[1])
+        changed = any(_from_every_rank(installed != traced))
     if changed:
         _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
-    return Settlement(sum(any(config is None for config in group) for group in installed), changed=changed)
+    return sum(any(config is None for config in group) for group in installed), changed
+
+
+def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = True,
+            record_settled: bool = False) -> int:
+    """Install rank zero's choices for the agreed launches and count those with a pickless call."""
+    return _settle_step(reached, measurer=measurer, collective=collective, record_settled=record_settled)[0]

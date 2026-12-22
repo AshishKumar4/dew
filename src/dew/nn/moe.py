@@ -71,6 +71,7 @@ from .activations import (
 from .blocks import normal_kernel
 from .expert_exchange import (
     WIRES,
+    MxFp8Only,
     Runs,
     _exchanged,
     _landed,
@@ -1858,15 +1859,14 @@ def _exchange_shard[Parameters](
 
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
                                  slots=slots, landing_rows=shards * share, updates=updates, wire=wire,
-                                 wire_dtype=wire_dtype,
-                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8)
+                                 wire_dtype=wire_dtype, project=project)
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
 
 
 def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array], parameters,
             rounds: jax.Array, *, share: int, most: int, slots: int, landing_rows: int, updates: int | None,
-            wire: str | None, wire_dtype: Dtype | None, wired_mxfp8: bool = False) -> Projected:
+            wire: str | None, wire_dtype: Dtype | None, project: Callable) -> Projected:
     """An exchange's rounds (`_exchange_shard`, `_exchange_combined`), its `slots` rows sent from `routed()`
     (every slot's row, in the order the exchange sends them; under a `wire`, rounded to `wire_dtype` when
     stated before encoding as its recipe's quantization, `Wired`, matching the first projection's compute
@@ -1879,27 +1879,28 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     past the first taken where the routing needs it (`rounds`, every device's alike, from the gathered
     table). Each round's rows go back over its runs into the rounds' total (`_exchanged`, into rows no other
     round writes), and their largest magnitudes are kept. The rounds past the first run as one bound loop
-    (`overflow_rounds`)."""
+    (`overflow_rounds`), a wire's rows in each form `project` takes (`AcceptsMxFp8`, `MxFp8Only`)."""
     leaves, wide, read = _read_wide(parameters)
 
     def read_projected(rows, leaves, wide, runs):
         return projected(rows, read(leaves, wide), runs)
 
-    use_mxfp8 = wire == 'mxfp8' and wired_mxfp8
+    use_mxfp8 = wire == 'mxfp8' and isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8
+    takes_rows = not (isinstance(project, MxFp8Only) and project.mxfp8_only)
     if most <= share:
         send = routed()
         sent, received, held_runs = runs_of(0)
         if wire is not None:
             return wired_round(read_projected, send, leaves, wide, sent, received, held_runs,
                                landing_rows=landing_rows, slots=slots, updates=updates,
-                               wire=wire, wire_dtype=wire_dtype, wire_mxfp8=use_mxfp8)
+                               wire=wire, wire_dtype=wire_dtype, wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
         return round_exchange(read_projected, send, leaves, wide, sent, received, held_runs,
                               landing_rows=landing_rows, slots=slots, updates=updates)
 
     return overflow_rounds(runs_of, read_projected, routed, rounds, leaves, wide,
                            slots=slots, landing_rows=landing_rows, most_rounds=-(-most // share),
                            share=share, updates=updates, wire=wire, wire_dtype=wire_dtype,
-                           wire_mxfp8=use_mxfp8)
+                           wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
 
 
 def _exchange_combined[Parameters](
@@ -2016,8 +2017,7 @@ def _exchange_combined[Parameters](
 
     returned, observed = _rounds(runs_of, projected, routed, (parameters, weights), rounds, share=share,
                                  most=most, slots=slots, landing_rows=landing, updates=moves, wire=wire,
-                                 wire_dtype=wire_dtype,
-                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8)
+                                 wire_dtype=wire_dtype, project=project)
     # Each token's pairs' sums after its initial term, a slot leading no pair weighing nothing.
     combined = _combined_routes(returned, paired.lead.astype(jnp.float32), paired.order, paired.inverse,
                                 None if initial is None else initial.reshape(count, -1))

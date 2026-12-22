@@ -60,33 +60,7 @@ def moved(args) -> list:
     return [launched(trace.jaxpr) for trace in traces]
 
 
-def relowered(args) -> list:
-    """The launches of the step at `--rows` tokens as a pool's tuned compile lowers it again past a refused
-    config, and as a process compiling for itself does, where process 0 alone holds a pick for them."""
-    import jax
-    from kernel_compile import lowered_for
-    from test_tuning import launched
-
-    from dew.nn.kernels import generation, tuning_run
-
-    traces = []
-
-    class Refused:
-        """A program whose first config was refused (`OuterProgram.compiled_with`): it lowers again."""
-
-        def compiled_with(self, args_, kwargs, *, lower_with, relower_context):
-            with relower_context():
-                lowered_for(program(args.rows), (), "sm80", kept=traces)
-
-    with generation.assumed("sm80"):
-        if jax.process_index() == 0:
-            picked_alone(args.rows)
-        for collective in (True, False):
-            tuning_run.tuned_compiled(Refused(), collective=collective)
-    return [launched(trace.jaxpr) for trace in traces]
-
-
-MODES = {"moved": moved, "relowered": relowered}
+MODES = {"moved": moved}
 
 
 def main(argv=None) -> None:

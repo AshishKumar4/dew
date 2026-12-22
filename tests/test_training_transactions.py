@@ -311,3 +311,22 @@ def test_a_copys_partial_sum_takes_its_parameters_shard_into_its_own_window_alon
              if operation[0] in ("stablehlo.select", "stablehlo.add", "stablehlo.broadcast_in_dim")
              and any(tuple(shape) in (full, (1, *full)) for shape, _ in operation[3])]
     assert not whole, whole
+
+    # Row 19143: width-sharded `P(None, "fsdp")` (leading replicated dim omitted from `handed_splits`)
+    # writes outside gradient into column window `starts[2]`, never row offset `starts[1]`.
+    w_full = (4, 16)
+    w_stack = rng.standard_normal((8, *w_full)).astype(np.float32)
+    w_own = rng.standard_normal(w_full).astype(np.float32)
+    w_split = jax.sharding.PartitionSpec(None, "fsdp")
+    w_laid = {"w": jax.sharding.NamedSharding(mesh, w_split)}
+    with jax.set_mesh(mesh):
+        w_got = np.asarray(jax.jit(
+            lambda o, s: with_partials({"w": o}, {"w": s}, handed, w_laid)["w"]
+        )(jax.device_put(w_own, w_split), jax.device_put(w_stack, jax.sharding.PartitionSpec(axes))))
+    w_expected, cols = w_stack.copy(), w_full[1] // fsdp
+    for copy in range(len(w_stack)):
+        replica, shard = divmod(copy, fsdp)
+        if replica == 0:
+            w_expected[copy, :, shard * cols:(shard + 1) * cols] += (
+                w_own[:, shard * cols:(shard + 1) * cols])
+    np.testing.assert_array_equal(w_got, w_expected)
