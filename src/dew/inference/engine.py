@@ -29,6 +29,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
 from jax.experimental.layout import Format
+from jax.sharding import NamedSharding
 
 from dew import _cache
 from dew._coordination import agreed, agreeing_apart, stop_at_exit
@@ -133,8 +134,8 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
     if not isinstance(new, jax.Array):
         return jax.device_put(np.array(new, dtype=old.dtype, copy=None if borrowed else True), placement)
     if _apart(new, target):
-        # Across device sets: the transfer moves the leaf in the served dtype, cast where it lies, and its
-        # layout is taken on its devices.
+        # Across device sets, or orders of one: the transfer moves the leaf in the served dtype, cast where it
+        # lies, and its layout is taken on its devices.
         moved = jax.device_put(new if new.dtype == old.dtype else new.astype(old.dtype), target)
         return moved if placement is target else jax.device_put(moved, placement)
     if new.dtype == old.dtype:
@@ -143,8 +144,14 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
 
 
 def _apart(leaf: jax.Array, target: jax.sharding.Sharding | None) -> bool:
-    """Whether `leaf` is committed to other devices than `target`'s."""
-    return target is not None and leaf.committed and leaf.sharding.device_set != target.device_set
+    """Whether `leaf` is committed to other devices than `target`'s, or to the same ones in another order (a
+    trainer's mesh of another shape), which no one program reads and writes."""
+    return target is not None and leaf.committed and _in_order(leaf.sharding) != _in_order(target)
+
+
+def _in_order(sharding: jax.sharding.Sharding) -> list[jax.Device]:
+    """`sharding`'s devices in the order a program over them runs in."""
+    return list(sharding.mesh.devices.flat if isinstance(sharding, NamedSharding) else sharding.device_set)
 
 
 @functools.cache

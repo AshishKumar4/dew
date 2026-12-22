@@ -521,22 +521,33 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first():
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("lie", [(0, 0), (1, 1), (0, None)],
-                         ids=["here", "on another device", "one on the host"])
+@pytest.mark.parametrize("lie", ["here", "on another device", "in another order", "one on the host"])
 def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
-    """A packed leaf handed as its members (`engine.Members`), on the server's device, on another or one of
-    them on the host: joined on their last axis and rounded once, on the served leaf's device, the members
-    left as they were."""
+    """A packed leaf handed as its members (`engine.Members`) beside a leaf of its own: on the server's
+    device, on another, over the server's devices in another order (a trainer's mesh of another shape, which
+    one program cannot read while it writes the server's), or one of them on the host. Both land where the
+    server's lie, each value rounded once, and the arrays handed in stay as they were."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec, SingleDeviceSharding
+
     from dew.inference.engine import Members, reloaded
 
-    devices = jax.devices()
+    first, second = jax.devices()[:2]
+
+    def over(*devices):
+        """Rows split over `devices`, in their order."""
+        return NamedSharding(Mesh(np.asarray(devices), ("rows",)), PartitionSpec("rows"))
+
+    here = over(first, second) if lie == "in another order" else SingleDeviceSharding(first)
+    there = {"on another device": SingleDeviceSharding(second), "in another order": over(second, first)}.get(
+        lie, here)
     whole = np.arange(40, dtype=np.float32).reshape(4, 10) / 3
-    members = [part if at is None else jax.device_put(part, devices[at])
-               for part, at in zip((whole[:, :4], whole[:, 4:]), lie, strict=True)]
-    served = {"kernel": jax.device_put(jnp.zeros((4, 10), jnp.bfloat16), devices[0])}
-    kernel = reloaded({"kernel": Members(members)}, served)["kernel"]
-    assert kernel.dtype == jnp.bfloat16 and kernel.devices() == {devices[0]}
-    np.testing.assert_array_equal(kernel, jnp.asarray(whole).astype(jnp.bfloat16))
+    left, right = whole[:, :4], whole[:, 4:]
+    members = [jax.device_put(left, there), right if lie == "one on the host" else jax.device_put(right, there)]
+    handed = {"kernel": Members(members), "bias": jax.device_put(whole, there)}
+    served = {name: jax.device_put(jnp.zeros((4, 10), jnp.bfloat16), here) for name in handed}
+    for leaf in reloaded(handed, served).values():
+        assert leaf.dtype == jnp.bfloat16 and leaf.sharding == here
+        np.testing.assert_array_equal(leaf, jnp.asarray(whole).astype(jnp.bfloat16))
     np.testing.assert_array_equal(np.concatenate(members, axis=-1), whole)
 
 
