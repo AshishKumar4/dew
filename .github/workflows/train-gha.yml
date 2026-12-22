@@ -94,8 +94,10 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+      # One version by name: for pyproject.toml's range the action lists every uv release first, 12 s a job.
       - uses: astral-sh/setup-uv@v6
-        with:
+        with: &uv
+          version: "0.14.0"
           enable-cache: false
       - id: pythons
         name: Choose the Pythons to warm
@@ -293,8 +295,7 @@ jobs:
             git update-ref -d refs/remotes/origin/main || true
           fi
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: false
+        with: *uv
       - id: pythons
         name: Choose the shard's Python
         env:
@@ -502,8 +503,7 @@ jobs:
             exit 1
           fi
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: false
+        with: *uv
       - name: Run package gate and build receipt
         env:
           INPUT_SHA: ${{ inputs.sha }}
@@ -671,8 +671,7 @@ jobs:
           cp .gha-workflow-tools/tools/armada/shard_task.py "$wtools/"
           rm -rf .gha-workflow-tools
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: false
+        with: *uv
       - id: pythons
         name: Choose the shard's Pythons
         env:
