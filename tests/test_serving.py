@@ -1707,7 +1707,7 @@ def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_lo
         tight = served()
     sizes = {call.size for call in tight._calls.values() if call.size is not None}
     assert max(size.piece.width for size in sizes) < 560
-    assert all(sum(tight._over.placed[size]) <= limit for size in sizes)
+    assert all(sum(tight._over.placed[size][0]) <= limit for size in sizes)
     assert max(size.rows for size in sizes) > 1
 
 
@@ -1816,14 +1816,15 @@ def test_a_step_takes_the_rows_its_devices_come_to_have_room_for():
     not fit, so a step whose workspace is mostly the rows that draw takes as many as fit; none that is not to
     fit is compiled; and one already compiled that fits runs with no smaller one compiled to judge it by."""
     from dew.inference.serving_kernel import AdmittedSize, Piece
-    from dew.inference.serving_room import Fit, expected_times, next_size
+    from dew.inference.serving_room import Fit, expected_times, least_times, next_size
 
     eight, four, two, one = candidates = [AdmittedSize(rows, Piece(64)) for rows in (8, 4, 2, 1)]
 
     def settled(needs: dict[AdmittedSize, int], room: int, *compiled: AdmittedSize):
         """The size that runs in `room` of steps that take `needs`, and those compiled to settle it."""
         known = dict.fromkeys(compiled)
-        while (size := next_size(candidates, {held: Fit(room / needs[held], needs[held]) for held in known})
+        while (size := next_size(candidates, {
+                held: [Fit(room / needs[held], needs[held])] for held in known})
                ) is not None and size not in known:
             known[size] = None
         return size, [held for held in known if held not in compiled]
@@ -1838,8 +1839,12 @@ def test_a_step_takes_the_rows_its_devices_come_to_have_room_for():
     # Two that say as much of a third, which place different bytes: every process reads the same, whatever
     # order it lists them in.
     wide = AdmittedSize(4, Piece(256))
-    tied = [(AdmittedSize(1, Piece(128)), Fit(3.0, 100)), (two, Fit(5.0, 60))]
+    tied = [(AdmittedSize(1, Piece(128)), [Fit(3.0, 100)]), (two, [Fit(5.0, 60)])]
     assert expected_times(wide, dict(tied)) == expected_times(wide, dict(reversed(tied)))
+    # Of two meshes, the one with the least room for a size says what fits, by its own rows' growth.
+    meshes = {one: [Fit(8.0, 100), Fit(2.0, 1000)], two: [Fit(4.0, 200), Fit(1.9, 1050)]}
+    assert expected_times(four, meshes) == 1.9 * 1050 / 1150
+    assert next_size(candidates, meshes) == eight and least_times(meshes[two]) == 1.9
     alike = {one: 100, two: 200, four: 400, eight: 800}
     assert settled(alike, 1000) == (eight, [one, eight])
     assert settled(alike, 250, one, two) == (two, [])
@@ -1894,12 +1899,39 @@ def test_a_prefill_mesh_counts_the_rows_it_is_lent_as_placed_there():
     unread = {"params": {**lone.variables["params"], "unread": jnp.zeros((1 << 22,), jnp.float32)}}
     server = Server.from_task(lone.bind(unread), slots=2, capacity=1024, chunk=64,
                               prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
-    fresh, going_on = (server._terms(AdmittedSize(1, piece)) for piece in (
+    (fresh, _), (going_on, _) = (server._terms(AdmittedSize(1, piece)) for piece in (
         Piece(64, 64), Piece(64, 1024, continues=True)))
     held = jax.tree_util.tree_leaves_with_path(allocated_cache(lone.model, lone.variables, 1))
     lent = sum(leaf.nbytes for path, leaf in held if leaf_name(path) in ("cached_key", "cached_value"))
     assert 0 < lent < 1 << 24
     assert going_on[1] - fresh[1] >= lent
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_server_beside_a_prefill_mesh_admits_what_its_own_devices_have_room_for():
+    """Four prompts at once on a prefill mesh with room for them all, beside devices with room to seat fewer:
+    the rows the prefill hands back, and the step that seats them, are judged where they land, so a step
+    admits as many as fit there and each request draws what it draws alone."""
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+    from dew.training.ahead import stand_in_gpus
+
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    prompts = [str(1 + at) * 40 for at in range(4)]
+
+    def serving() -> Server:
+        return Server.from_task(lone, slots=4, capacity=1024,
+                                prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+
+    roomy = serving()
+    one, four = (sum(roomy._terms(AdmittedSize(rows, Piece(64, 64)))[1]) for rows in (1, 4))
+    assert one < four
+    with stand_in_gpus(jax.devices()[:1], four - 1, share=1.0):
+        server = serving()
+        tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
+        server.run()
+    assert max(call.size.rows for call in server._calls.values() if call.size is not None) < 4
+    for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
 
 
 def test_a_cut_that_falls_in_a_block_ends_the_piece_before_it():

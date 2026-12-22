@@ -7,10 +7,13 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
+from dew._devices import device_memory
 from dew.inference.serving_kernel import AdmittedSize
-from dew.telemetry.room import spare_bytes
+from dew.telemetry.instrumentation import compiled_memory
+from dew.telemetry.room import admission, spare_bytes
 
 if TYPE_CHECKING:
+    import jax
     from jaxlib._jax import Device
 
 type Terms = tuple[int, int, int] | None
@@ -34,12 +37,39 @@ def times_over(devices: Sequence[Device], memory: Sequence[Mapping[str, int]], t
     return max(0.0, min(ample, (placed + spare) / placed))
 
 
+def placed_after(executable: jax.stages.Compiled | None, sent: int) -> Terms:
+    """What `executable` places once the room for it is read, `sent` of the bytes it takes among them: those
+    each device is sent for the call."""
+    stats = None if executable is None else compiled_memory(executable)
+    if stats is None:
+        return None
+    resident, beside, temporaries = admission(stats)
+    return max(0, resident - sent), beside + sent, temporaries
+
+
 class Fit(NamedTuple):
-    """A compiled admission on every process's devices now: how many `times` over they have room for its
-    workspace (`times_over`), the least of any, and the bytes it places (`placed`), the most of any."""
+    """A compiled admission on the devices of one mesh it runs on, every process's, now: how many `times` over
+    they have room for its workspace (`times_over`), the least of any, and the bytes it places (`placed`), the
+    most of any."""
 
     times: float
     placed: int
+
+
+def fits_now(meshes: Sequence[Sequence[Device]], bounded: Sequence[bool],
+             terms: Mapping[str, Sequence[Terms]], ample: float) -> dict[str, list[Fit]]:
+    """What room this process's devices have now for each admission of `terms`, by name, whose programs place
+    those on each of `meshes`: one reading of each device, at the most any of them holds resident, and
+    `ample` times over on a mesh whose devices state no memory (`bounded`)."""
+    fits: dict[str, list[Fit]] = {name: [] for name in terms}
+    for mesh, devices in enumerate(meshes):
+        there = {name: held[mesh] for name, held in terms.items()}
+        resident = max((held[0] for held in there.values() if held is not None), default=0)
+        memory = [device_memory(device, resident) for device in devices]
+        for name, held in there.items():
+            fits[name].append(Fit(times_over(devices, memory, held, ample) if bounded[mesh] else ample,
+                                  0 if held is None else sum(held[1:])))
+    return fits
 
 
 def smaller_sizes(size: AdmittedSize, known: Iterable[AdmittedSize]) -> list[AdmittedSize]:
@@ -49,27 +79,36 @@ def smaller_sizes(size: AdmittedSize, known: Iterable[AdmittedSize]) -> list[Adm
             and all(own <= other for own, other in zip(held.piece, size.piece, strict=True))]
 
 
-def expected_times(size: AdmittedSize, known: Mapping[AdmittedSize, Fit]) -> float | None:
-    """How many times over the devices would have room for an admission of `size`, by those `known`: by what
-    each row adds between the two counts of rows nearest its own that its pieces were compiled at; else as its
-    workspace grows with its tokens from the one that says most of it. None where none says anything. Read
-    alike whatever order `known` lists them in, as every process compiles what it says."""
+def least_times(fits: Sequence[Fit]) -> float:
+    """How many times over an admission fits, on the mesh with the least room for it."""
+    return min(fit.times for fit in fits)
+
+
+def expected_times(size: AdmittedSize, known: Mapping[AdmittedSize, Sequence[Fit]]) -> float | None:
+    """How many times over the devices would have room for an admission of `size`, by those `known`, each by
+    its fit on every mesh it runs on: by what each row adds there between the two counts of rows nearest its
+    own that its pieces were compiled at; else as its workspace grows with its tokens from the one that says
+    most of it. None where none says anything. Read alike whatever order `known` lists them in, as every
+    process compiles what it says."""
     alike = sorted((held for held in known if held[1:] == size[1:]),
                    key=lambda held: (abs(held.rows - size.rows), held))
     near = alike or sorted(smaller_sizes(size, known),
                            key=lambda held: (-held.rows * held.piece.width, held))
     if not near:
         return None
-    first = known[near[0]]
-    if len(alike) > 1:
-        each = (known[alike[1]].placed - first.placed) / (alike[1].rows - alike[0].rows)
-        takes = first.placed + each * (size.rows - alike[0].rows)
-    else:
-        takes = first.placed * size.rows * size.piece.width / (near[0].rows * near[0].piece.width)
-    return first.times * first.placed / takes if takes > 0 else first.times
+    times = []
+    for mesh, first in enumerate(known[near[0]]):
+        if len(alike) > 1:
+            each = (known[alike[1]][mesh].placed - first.placed) / (alike[1].rows - alike[0].rows)
+            takes = first.placed + each * (size.rows - alike[0].rows)
+        else:
+            takes = first.placed * size.rows * size.piece.width / (near[0].rows * near[0].piece.width)
+        times.append(first.times * first.placed / takes if takes > 0 else first.times)
+    return min(times)
 
 
-def next_size(candidates: Sequence[AdmittedSize], known: Mapping[AdmittedSize, Fit]) -> AdmittedSize | None:
+def next_size(candidates: Sequence[AdmittedSize], known: Mapping[AdmittedSize, Sequence[Fit]]
+              ) -> AdmittedSize | None:
     """Which of `candidates`, one step's admission at each count of rows it could take, the most first, to
     run, where it is `known`, or to compile and judge next, where it is not; None where one row is too much.
     The largest known to fit runs, but for a larger one that comes to fit (`expected_times`); none is compiled
@@ -77,10 +116,10 @@ def next_size(candidates: Sequence[AdmittedSize], known: Mapping[AdmittedSize, F
     is expected of them, as what a row adds, beside the rows that draw, is read from two counts alone."""
     for size in candidates:
         if size in known:
-            if known[size].times >= 1:
+            if least_times(known[size]) >= 1:
                 return size
             continue
-        if any(known[held].times < 1 for held in smaller_sizes(size, known)):
+        if any(least_times(known[held]) < 1 for held in smaller_sizes(size, known)):
             continue
         counts = [held.rows for held in known if held[1:] == size[1:]]
         expected = expected_times(size, known)

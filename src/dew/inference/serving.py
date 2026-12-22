@@ -174,7 +174,17 @@ from dew.inference.serving_moves import (
     without,
 )
 from dew.inference.serving_requests import own_passes, request_context
-from dew.inference.serving_room import Fit, Terms, cut_piece, expected_times, next_size, shorter, times_over
+from dew.inference.serving_room import (
+    Fit,
+    Terms,
+    cut_piece,
+    expected_times,
+    fits_now,
+    least_times,
+    next_size,
+    placed_after,
+    shorter,
+)
 from dew.inference.serving_rows import (
     DenseRows,
     NextPiece,
@@ -210,8 +220,7 @@ from dew.sampling.decoding import Finishing, LogitsTransform, StopStrings
 from dew.sampling.guided import Grammar
 from dew.sampling.strategies import Sample, opening_acceptance
 from dew.sampling.text import Generation, Sampling, check_inputs, decoded_rows, refuse_closed_holes
-from dew.telemetry.instrumentation import compiled_memory
-from dew.telemetry.room import admission as program_terms, stated
+from dew.telemetry.room import stated
 
 Prompt = str | Sequence[int] | ArrayLike | ModelInputs
 """One request: text for the processor, one row of token ids, or one prepared row."""
@@ -1774,45 +1783,43 @@ class Server:
             size = next_size(candidates, known)
             if size is None:
                 lone = candidates[-1]
-                times = known[lone].times if lone in known else expected_times(lone, known)
+                times = least_times(known[lone]) if lone in known else expected_times(lone, known)
                 assert times is not None, "one row is too much where a smaller piece already is"
                 return None, times
             if size in known:
-                return size, known[size].times
+                return size, least_times(known[size])
             self._terms(size)
 
-    def _fits(self, sizes: Collection[AdmittedSize]) -> dict[AdmittedSize, Fit] | None:
-        """What room the devices have now for each admission of `sizes` that every process has compiled,
-        agreed in one round: the allocators state it at each admission, as whatever else the devices hold
-        comes and goes (a trainer's arrays beside a server released and loaded again: row 19435). None where
-        some process's devices state no memory."""
-        lies = self._carried.active.sharding if self._apart is None else self._apart.whole
-        devices = sorted(lies.addressable_devices, key=lambda device: device.id)
+    def _fits(self, sizes: Collection[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
+        """What room the devices have now for each admission of `sizes` that every process has compiled, on
+        each mesh it runs on (`_terms`), agreed in one round: the allocators state it at each admission, as
+        whatever else the devices hold comes and goes (a trainer's arrays beside a server released and loaded
+        again: row 19435). None where some process's devices state no memory."""
+        lie = (*(() if self._apart is None else (self._apart.whole,)), self._carried.active.sharding)
+        meshes = [sorted(lies.addressable_devices, key=lambda device: device.id) for lies in lie]
         # No bound, in a number every process says: more times over than tokens fill the server's cache.
         ample = float(self.slots * self.capacity)
 
-        def read() -> tuple[bool, dict[str, Fit]]:
+        def read() -> tuple[bool, dict[str, list[Fit]]]:
             # Asked before any program is: where no memory is stated, none is read or compiled to be judged.
-            if not stated([device_memory(device) for device in devices]):
+            bounded = [stated([device_memory(device) for device in devices]) for devices in meshes]
+            if not any(bounded):
                 return False, {}
-            terms = {repr(size): self._terms(size) for size in sizes}
-            resident = max((held[0] for held in terms.values() if held is not None), default=0)
-            memory = [device_memory(device, resident) for device in devices]
-            return True, {name: Fit(times_over(devices, memory, held, ample),
-                                    0 if held is None else sum(held[1:])) for name, held in terms.items()}
+            return True, fits_now(meshes, bounded, {repr(size): self._terms(size) for size in sizes}, ample)
 
         every = self._agreed("the admissions' room", read, lambda held: [
-            held[0], {name: list(fit) for name, fit in held[1].items()}])[1]
+            held[0], {name: [list(fit) for fit in fits] for name, fits in held[1].items()}])[1]
         if not all(bounded for bounded, _ in every):
             return None
         said = [fits for _, fits in every]
-        fits: dict[AdmittedSize, Fit] = {}
+        fits: dict[AdmittedSize, list[Fit]] = {}
         # In one order on every process.
         for size in sorted(sizes):
             name = repr(size)
-            of = [Fit(*held[name]) for held in said if name in held]
+            of = [[Fit(*fit) for fit in held[name]] for held in said if name in held]
             if len(of) == len(said):
-                fits[size] = Fit(min(each.times for each in of), max(each.placed for each in of))
+                fits[size] = [Fit(min(each.times for each in there), max(each.placed for each in there))
+                              for there in zip(*of, strict=True)]
         return fits
 
     def _cut(self, group: int, piece: NextPiece, most: int | None) -> None:
@@ -1878,24 +1885,24 @@ class Server:
             self._decoding((slots, self._block if size.alone else tokens), counted=size.counted),
             alone=size.alone, continuing=self._continuing or (self._apart is None and size.piece.continues))
 
-    def _terms(self, size: AdmittedSize) -> Terms:
-        """What the program that prefills an admission of `size` places, as its compile states it, the one the
-        step runs, compiled where it is not yet: read once a size of the pool."""
+    def _terms(self, size: AdmittedSize) -> tuple[Terms, ...]:
+        """What the programs that admit `size` place on each mesh they run on, as their compiles state it, the
+        ones a step runs, compiled where they are not yet: the prefill's on a mesh of its own, where there is
+        one, then the step's on the server's devices, each with what the mesh is sent for it, which lands
+        after the room is read (the admission; the rows a prefill mesh is lent, and those it hands back).
+        Read once a size of the pool."""
         over = self._over
         if size not in over.placed:
+            terms: list[Terms] = []
             with self._context():
                 admission = self._blank(size.rows, size.piece.width, size.fields)
-                if self._apart is None:
-                    executable = self._compiled(over, Call(self._admitting(size), admission, size))
-                    sent = placed_bytes(admission, jax.tree.map(lambda _: self._landing, admission))
-                else:
-                    _, executable, sent = self._shaped_apart(admission, size)
-            terms = None
-            if executable is not None and (stats := compiled_memory(executable)) is not None:
-                # The admission, and the rows a prefill mesh is lent, are placed after the room is read.
-                resident, beside, temporaries = program_terms(stats)
-                terms = max(0, resident - sent), beside + sent, temporaries
-            over.placed[size] = terms
+                if self._apart is not None:
+                    admission, executable, sent = self._shaped_apart(admission, size)
+                    terms.append(placed_after(executable, sent))
+                executable = self._compiled(over, Call(self._admitting(size), admission, size))
+                terms.append(placed_after(executable, placed_bytes(
+                    admission, jax.tree.map(lambda _: self._landing, admission))))
+            over.placed[size] = tuple(terms)
         return over.placed[size]
 
     def _grown(self, retired: list[int]) -> int:
