@@ -358,24 +358,28 @@ def _pairs(batch: Batch, view: Batch, *, xp=jnp) -> _Pairs:
 
 def _misaligned(batch: Batch, view: Batch, *, xp=jnp) -> tuple:
     """Each student predicting position's teacher position (`_pairs`) and whether it predicts another token
-    than the student's: at each position a student's target follows in its document and a
-    teacher position is paired with, the teacher's next token in its own document must be the student's
-    target. Padding and positions paired with none are not read. One check, the host's admission's
-    (`_refuse_misaligned`) and the step's after its `DeviceStep`s (`DistillationObjective.admit_device`,
-    row 19426)."""
+    than the student's: at each position a student's target follows in its document and a teacher position
+    is paired with, that position and the next must lie in the view of the student's own document (the
+    teacher's document `_pairs` pairs it with; a view packed alone, its row's first) and the teacher's next
+    token must be the student's target. A pair past the view's end is one, read at clamped places, as the
+    host's NumPy and the device read them alike (row 19460). Padding and positions paired with none are not
+    read. One check, the host's admission's (`_refuse_misaligned`) and the step's after its `DeviceStep`s
+    (`DistillationObjective.admit_device`, row 19426)."""
     text, own = xp.asarray(batch[TEXT_KEY]), xp.asarray(view[TEXT_KEY])
     at, aligned = _pairs(batch, view, xp=xp)
     student, teacher = _documents(batch), _documents(view)
     targets = aligned
-    if student is not None:
-        documents = xp.asarray(student.segments)
+    last = own.shape[1] - 1
+    held, following = xp.clip(at, 0, last), xp.clip(at + 1, 0, last)
+    within = at < last
+    documents = None if student is None else xp.asarray(student.segments)
+    if documents is not None:
         targets = targets & (documents[:, 1:] == documents[:, :-1])
-    following = xp.minimum(at + 1, own.shape[1] - 1)
-    within = at + 1 < own.shape[1]
     if teacher is not None:
-        documents = xp.asarray(teacher.segments)
-        within = within & (xp.take_along_axis(documents, following, axis=1)
-                           == xp.take_along_axis(documents, at, axis=1))
+        segments = xp.asarray(teacher.segments)
+        paired = segments[:, :1] if documents is None else documents[:, :-1]
+        within = (within & (xp.take_along_axis(segments, held, axis=1) == paired)
+                  & (xp.take_along_axis(segments, following, axis=1) == paired))
     return at, targets & ~(within & (xp.take_along_axis(own, following, axis=1) == text[:, 1:]))
 
 
