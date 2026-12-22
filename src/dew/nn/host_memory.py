@@ -28,7 +28,7 @@ from numpy.lib.array_utils import normalize_axis_tuple
 from typing_extensions import TypeIs
 
 from dew.mesh import explicit_placement
-from dew.nn.kernels.formats import Coded
+from dew.nn.kernels.formats import CodedRows
 
 from .derivatives import Realization, Statement, bind, differentiable, zero_cotangent
 
@@ -45,7 +45,7 @@ def on_host(tree) -> bool:
 LOOKUP_TABLES = (("engram", "embed", "embedding"), ("engram", "shards", "embed", "embedding"))
 """Where a decoder layer's n-gram lookup keeps its table, below the layer (`dew.nn.engram.EngramLayer`'s,
 and the parts of `PLELayer`'s `ShardedTable`): the one leaf of a layer its module reads by its rows, in any
-collection (a frozen base's, or as its rows' codes, `formats.Coded`, in `QUANTIZATION`)."""
+collection (a frozen base's, or as its rows' codes, `formats.CodedRows`, in `QUANTIZATION`)."""
 
 
 def fetched_with_layers(params) -> bool:
@@ -73,8 +73,8 @@ def fetched_layer(variables):
 
 
 def _coded(leaf) -> bool:
-    """Whether `leaf` is a table held as its rows' codes (`formats.Coded`), one table at its path."""
-    return isinstance(leaf, Coded)
+    """Whether `leaf` is a table held as its rows' codes (`formats.CodedRows`), one table at its path."""
+    return isinstance(leaf, CodedRows)
 
 
 def fetched(tree):
@@ -129,19 +129,19 @@ def fetched_at(tree, index: Index | tuple[Index, ...], axis: int | tuple[int, ..
     return jax.tree.map(entry, tree)
 
 
-def rows_at(table: jax.Array | Coded, ids: jax.Array) -> jax.Array:
+def rows_at(table: jax.Array | CodedRows, ids: jax.Array) -> jax.Array:
     """`table[ids]` in device memory, `table` `[..., D]` read as the rows its leading axes count in order: a
     table in device memory by a gather there; one in host memory by the host's own gather of those rows
     (`compute_on`), its ids sent to the host and the rows alone brought back, the copy issued and not waited
     for, as `fetched`'s is. Either way a negative id counts from the table's end and one past it reads NaN
     (`jnp.take`): the device settles a host table's ids, as a host computation compares with no constant of
-    the device's memory. A coded table (`formats.Coded`) reads its rows' codes and scales so, decoded in
+    the device's memory. A coded table (`formats.CodedRows`) reads its rows' codes and scales so, decoded in
     float32 where they land, an id past it NaN through its scale (row 19339)."""
     count = math.prod(table.shape[:-1])
     places = jnp.where(ids < 0, ids + count, ids)
     real = (places >= 0) & (places < count)
     held = jnp.where(real, places, 0)
-    if isinstance(table, Coded):
+    if isinstance(table, CodedRows):
         codes, scales = (_held_rows_of(part, held) for part in (table.codes, table.scales))
         return codes.astype(jnp.float32) * jnp.where(real[..., None], scales.astype(jnp.float32), jnp.nan)
     if not on_host(table):

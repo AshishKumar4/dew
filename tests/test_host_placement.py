@@ -667,8 +667,8 @@ def test_a_host_table_split_over_a_mesh_reads_the_rows_the_whole_table_holds():
 
 
 def test_a_coded_table_reads_every_id_as_its_decoded_rows_on_the_host_the_device_and_a_mesh():
-    """A table held as its rows' codes (`quantization.coded_tables`, `formats.Coded`), read by `rows_at` on
-    the host and on the device, and by `blocks.host_rows` split over a mesh's tensor axis: each id's row its
+    """A table held as its rows' codes (`quantization.coded_tables`, `formats.CodedRows`), read by `rows_at`
+    on the host and on the device, and by `blocks.host_rows` split over a mesh's tensor axis: each id's row its
     codes times its row's scale (the table decoded whole, read there), a negative id counted from its end and
     one past either end NaN through its scale, as a float table's (row 19339)."""
     from jax.sharding import NamedSharding, PartitionSpec

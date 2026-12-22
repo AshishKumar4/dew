@@ -88,7 +88,7 @@ from dew.nn.dense import (
 )
 from dew.nn.derivatives import contracted, straight_through, surrogate, with_tangents_formed
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, fp4_codes, fp8_block_cast, fp8_blocks_on_host, fp8_codes
-from dew.nn.kernels.formats import Coded
+from dew.nn.kernels.formats import CodedRows
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
@@ -616,7 +616,7 @@ def decoded_frozen_fp8(variables: Variables) -> Variables:
 def coded_tables(variables: Variables, *, sites: Sequence[str]) -> Variables:
     """`variables` with each frozen lookup table of `sites` (`/`-joined paths of the modules holding one as
     their `embedding`, under `params` or a frozen base's `FROZEN`: an n-gram table's `layers_1/engram/embed`)
-    held as its rows' codes (`formats.Coded`: one E4M3 block a row, `fake_quant.fp8_block_cast`, a host
+    held as its rows' codes (`formats.CodedRows`: one E4M3 block a row, `fake_quant.fp8_block_cast`, a host
     array's cast on the host) in `QUANTIZATION` at its module's path, its parameter gone, which its lookup
     reads by its rows and decodes where they land (`dew.nn.host_memory.rows_at`, row 19339): a byte a weight
     where four were, a host table's codes and scales alone crossing. A site of no such table is refused by
@@ -637,15 +637,15 @@ def coded_tables(variables: Variables, *, sites: Sequence[str]) -> Variables:
             QUANTIZATION: unflatten_dict(coded)}
 
 
-def _coded_table(table: jax.Array | np.ndarray) -> Coded:
-    """`table` `[..., D]` as its rows' codes (`formats.Coded`, `coded_tables`): each row one E4M3 block,
+def _coded_table(table: jax.Array | np.ndarray) -> CodedRows:
+    """`table` `[..., D]` as its rows' codes (`formats.CodedRows`, `coded_tables`): each row one E4M3 block,
     cast where the table lies (a host array's on the host, `fp8_blocks_on_host`)."""
     width = table.shape[-1]
     if isinstance(table, jax.Array):
         codes, scales = fp8_block_cast(table.reshape(-1, width), (1, width))
     else:
         codes, scales = fp8_blocks_on_host(np.asarray(table).reshape(-1, width), (1, width))
-    return Coded(codes.reshape(table.shape), scales.reshape(*table.shape[:-1], 1))
+    return CodedRows(codes.reshape(table.shape), scales.reshape(*table.shape[:-1], 1))
 
 
 def bf16_windows(variables: Variables, *, sites: Sequence[str]) -> Variables:

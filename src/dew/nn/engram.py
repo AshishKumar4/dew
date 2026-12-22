@@ -52,7 +52,7 @@ from dew.mesh import LogicalAxes, inferred_like
 from dew.nn.activations import logistic
 from dew.nn.blocks import TokenEmbedding, host_rows, table_rows
 from dew.nn.dense import Dense, packed_matrix
-from dew.nn.kernels.formats import Coded
+from dew.nn.kernels.formats import CodedRows
 from dew.nn.protocols import ProjectionGroup
 
 from .flops import conv_flops, projection_flops
@@ -491,11 +491,11 @@ class ShardedTable(nn.Module):
     def __call__(self, ids, dtype: Dtype | None = None):
         embed = Embedded(self.parts, self.rows // self.parts, self.features, name='embed')
         table = embed.stacked()
-        # A table held as its rows' codes (`formats.Coded`) is read decoded, in float32.
-        stored: DTypeLike = jnp.float32 if isinstance(table, Coded) else table.dtype
+        # A table held as its rows' codes (`formats.CodedRows`) is read decoded, in float32.
+        stored: DTypeLike = jnp.float32 if isinstance(table, CodedRows) else table.dtype
         read_in: DTypeLike = stored if dtype is None else dtype
         looked = (host_rows(table, ids, read_in, embed.slice_axes()) if on_host(table)
-                  else rows_at(table, ids).astype(read_in) if isinstance(table, Coded)
+                  else rows_at(table, ids).astype(read_in) if isinstance(table, CodedRows)
                   else table_rows(table.reshape(self.rows, self.features), ids, read_in))
         if (held := embed.kept()) is None:
             return looked
@@ -526,7 +526,7 @@ class Embedded(nn.Module):
         self.embedding = packed_matrix(self, 'embedding', lambda: self.param(
             'embedding', drawn, (self.parts, self.rows, self.features), jnp.float32))
 
-    def stacked(self) -> jax.Array | Coded:
+    def stacked(self) -> jax.Array | CodedRows:
         """The table's shards (`kept_slices.StackedLeaf`)."""
         return self.embedding
 

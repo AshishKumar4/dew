@@ -1157,7 +1157,7 @@ def window_weights(words, meta, dtype=jnp.bfloat16,
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
-class Coded:
+class CodedRows:
     """A lookup table held as its rows' codes: `codes` `[..., D]` float8_e4m3fn, each row beside its float32
     scale in `scales` `[..., 1]`, the row its codes times its scale (`dew.quantization.coded_tables`: one
     E4M3 block a row, `fake_quant.fp8_block_cast`): a frozen table's storage, which a lookup reads by its

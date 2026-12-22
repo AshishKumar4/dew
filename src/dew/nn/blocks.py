@@ -17,7 +17,7 @@ from dew.mesh import mesh_axes, spec_axes
 from dew.nn.dense import Dense, DenseGeneral, packed_matrix
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.dropout import Dropout
-from dew.nn.kernels.formats import Coded
+from dew.nn.kernels.formats import CodedRows
 
 from . import activations
 from .conv import Conv
@@ -125,7 +125,7 @@ def _from_the_first(ids: jax.Array, rows: int) -> jax.Array:
     return jnp.where(ids < 0, ids + rows, ids)
 
 
-def _held_rows(shard: jax.Array | Coded, ids: jax.Array, vocabulary: tuple[str, ...],
+def _held_rows(shard: jax.Array | CodedRows, ids: jax.Array, vocabulary: tuple[str, ...],
                dtype: DTypeLike) -> jax.Array:
     """In `dtype`, the rows at `ids` that this device's `shard` `[..., D]` of a table split over the
     `vocabulary` axes holds (`rows_at`, wherever it lies, a coded table's decoded), zeros at another shard's:
@@ -137,27 +137,29 @@ def _held_rows(shard: jax.Array | Coded, ids: jax.Array, vocabulary: tuple[str, 
     return jnp.where(held, taken, jnp.zeros((), taken.dtype)).astype(dtype)
 
 
-def host_rows(table: jax.Array | Coded, ids: jax.Array, dtype: DTypeLike, axes: LogicalAxes) -> jax.Array:
+def host_rows(table: jax.Array | CodedRows, ids: jax.Array, dtype: DTypeLike, axes: LogicalAxes) -> jax.Array:
     """`table[ids]` in `dtype` of a `table` `[..., D]` its layout keeps in host memory
     (`Layout.host_parameters`), laid on the logical `axes`, its rows those its leading axes count in order:
     the rows asked for alone cross to the device (`rows_at`), on a mesh each device its own rows' from its own
     host shard, a table split over the vocabulary's axes summed over them (`_held_rows`). A table held as
-    its rows' codes (`formats.Coded`) crosses as its codes and scales, its scales split as its rows are."""
+    its rows' codes (`formats.CodedRows`) crosses as its codes and scales, its scales split as its rows
+    are."""
     if not automatic_axes():
         return rows_at(table, ids).astype(dtype)
-    codes = table.codes if isinstance(table, Coded) else table
+    codes = table.codes if isinstance(table, CodedRows) else table
     *leading, width = spec_partitions(placed_on_mesh(codes, axes), codes.ndim)
     vocabulary = tuple(axis for part in leading for axis in mesh_axes(part))
     placed = _rows_placed(ids, (*vocabulary, *mesh_axes(width)))
 
-    def local(shard: jax.Array | Coded, ids: jax.Array) -> jax.Array:
+    def local(shard: jax.Array | CodedRows, ids: jax.Array) -> jax.Array:
         if not vocabulary:
             return rows_at(shard, ids).astype(dtype)
         return jax.lax.psum(_held_rows(shard, ids, vocabulary, dtype), vocabulary)
 
     rows = jax.sharding.PartitionSpec(*spec_partitions(placed, ids.ndim), width)
     split = jax.sharding.PartitionSpec(*leading, width)
-    held = (Coded(split, jax.sharding.PartitionSpec(*leading, None)) if isinstance(table, Coded) else split)
+    coded = isinstance(table, CodedRows)
+    held = CodedRows(split, jax.sharding.PartitionSpec(*leading, None)) if coded else split
     return manual_map(local, in_specs=(held, placed), out_specs=rows)(
         table, _from_the_first(ids, math.prod(codes.shape[:-1])))
 
@@ -386,7 +388,7 @@ class TokenEmbedding(nn.Embed):
     def __call__(self, inputs: jax.Array) -> jax.Array:
         if not jnp.issubdtype(inputs.dtype, jnp.integer):
             raise ValueError("Input type must be an integer or unsigned integer.")
-        if isinstance(self.embedding, Coded):
+        if isinstance(self.embedding, CodedRows):
             # Frozen: its rows decoded, no gradient to keep from a padding row.
             return rows_at(self.embedding, inputs).astype(self.dtype or jnp.float32)
         if self.num_embeddings == 1:
