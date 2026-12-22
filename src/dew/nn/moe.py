@@ -1098,18 +1098,19 @@ def updated(out: jax.Array, x: jax.Array | Gathered | formats.MxFp8, updates: It
     trains whole through their own matrices, as the bank's product runs them (its recipe's, at its
     `tensor_scale`), and a low-rank update of the same rows, its factors' products no recipe's, its
     dropout's rows whole."""
-    project = functools.partial(expert_projection, dtype=dtype, implementation=implementation,
-                                precision=precision)
+    def project(rows, matrices: jax.Array, scatter: jax.Array | None = None, *, sizes: jax.Array = sizes,
+                recipe: bool = False, tensor_scale: jax.Array | None = None) -> jax.Array:
+        return expert_projection(rows, matrices, sizes, dtype, implementation, precision, scatter=scatter,
+                                 recipe=recipe, tensor_scale=tensor_scale)
+
     for update in updates:
         if isinstance(update, Kept):
             own = update.routed(sizes, out.shape[0])
             projected = project(_rows_at(x, jnp.minimum(own.rows, out.shape[0] - 1)), update.matrices,
-                                own.sizes, tensor_scale=tensor_scale)
+                                sizes=own.sizes, recipe=True, tensor_scale=tensor_scale)
             out = own.placed(out, projected, scatter)
         else:
-            rows = x if update.key is None else _whole_rows(x, dtype)
-            out = update.added(out, rows, functools.partial(project, group_sizes=sizes, recipe=False),
-                               scatter)
+            out = update.added(out, x if update.key is None else _whole_rows(x, dtype), project, scatter)
     return out
 
 

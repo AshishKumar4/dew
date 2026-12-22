@@ -540,8 +540,10 @@ def test_an_adapter_training_one_shard_of_a_table_moves_that_shards_rows_alone(t
     def loss(params):
         return jnp.sum(jnp.square(adapter.model.apply({**variables, "params": params}, tokens)))
 
-    stepped = {**variables, "params": jax.tree.map(lambda leaf, step: leaf - 0.01 * step, variables["params"],
-                                                   jax.grad(loss)(variables["params"]))}
+    # The shard's rows alone stepped: the factors, their update still zero, leave the merge the base's.
+    stepped = {**variables, "params": jax.tree_util.tree_map_with_path(
+        lambda path, leaf, step: leaf - 0.01 * step if path[-1].key == lora.KEPT_EXPERTS else leaf,
+        variables["params"], jax.grad(loss)(variables["params"]))}
     before, after = (_leaf(adapter.merge(tree), layout.paths[0]) for tree in (variables, stepped))
     assert not np.array_equal(after[2], before[2])
     np.testing.assert_array_equal(np.delete(after, 2, axis=0), np.delete(before, 2, axis=0))
