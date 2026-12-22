@@ -2426,10 +2426,10 @@ def test_a_spans_reverse_writes_its_finished_offsets_a_slot_a_step(remat):
 
     traced = jax.make_jaxpr(jax.grad(loss))(variables["params"])
     bank = (layers // rule.block_size, rows, length, width)
-    shapes = [tuple(var.aval.shape) for eqn in equations(traced.jaxpr) for var in eqn.outvars]
+    shapes = [tuple(getattr(var.aval, "shape", ())) for eqn in equations(traced.jaxpr) for var in eqn.outvars]
     assert bank in shapes
     assert not [eqn for eqn in equations(traced.jaxpr) if eqn.primitive.name == "select_n"
-                and any(tuple(var.aval.shape) == bank for var in eqn.outvars)]
+                and any(tuple(getattr(var.aval, "shape", ())) == bank for var in eqn.outvars)]
 
 def test_span_offsets_shared_slots_cancelling_cotangents():
     """Sharing one wide FP32 `SpanOffsets.slots()` tuple across `sum_slots` and BF16 consumers preserves

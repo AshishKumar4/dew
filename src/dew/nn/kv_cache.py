@@ -1058,8 +1058,8 @@ class KVSpec:
     def bounded(self) -> bool:
         """Whether a decode of the storage chooses its walk by its values' bound (`BOUND`): a paged or
         quantized cache's (`KVStore.decode`) the template's paged decode takes (its fast form,
-        `_template_reads`) and walks scaled (`attention_decode.launched`). Any other step reads none, and writes
-        none."""
+        `_template_reads`) and walks scaled (`attention_decode.launched`). Any other step reads none, and
+        writes none."""
         from dew.nn.kernels.templates import attention_decode
 
         if self.layout.page_size is None and self.layout.quantized is None:
