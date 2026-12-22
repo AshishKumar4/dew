@@ -9,7 +9,6 @@ import re
 import select
 import shutil
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -28,6 +27,7 @@ from process_support import (
     Worker,
     coordinator_port,
     output,
+    pool_outputs,
     report_of,
     run_pool,
     run_pools,
@@ -1318,22 +1318,20 @@ def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
     its next save, and the pool ends with it, rather than the two processes
     waiting for ever in barriers the other will not reach: that shard's pool
     hung until its 600 s timeout. Its peer ends on the failure at the next
-    agreement it reaches, with no failure watch's grace to end it here (row
-    19281: a stuck pool's peer stayed blocked past an abort, its cause not yet
-    proven)."""
+    agreement it reaches, with no failure watch's grace to end it here. The
+    pool is waited on as every pool is (`pool_outputs`), each rank by its own
+    milestones: a fixed bound on the whole run counted its start against the
+    ending it judges, and a runner five times slower than the suite's nodes
+    ran out of it with one rank still importing and the other waiting for it
+    to join (row 19281)."""
     directory = tmp_path
     coordinator = f"127.0.0.1:{coordinator_port()}"
     (directory / "out").mkdir()
-    pool = [spawn("fit", directory / "out" / f"process{index}.json", processes=2, process_id=index,
-                  coordinator=coordinator, **local_flags(directory), fail_local_save=LOCAL_EVERY * 2,
-                  failure_grace=3600)
-            for index in range(2)]
-    outputs = []
-    for process in pool:
-        try:
-            outputs.append(output(process, 120))
-        except subprocess.TimeoutExpired as late:
-            raise stuck(pool, "end after a failed local save") from late
+    outs = [directory / "out" / f"process{index}.json" for index in range(2)]
+    pool = [spawn("fit", out, processes=2, process_id=index, coordinator=coordinator,
+                  **local_flags(directory), fail_local_save=LOCAL_EVERY * 2, failure_grace=3600)
+            for index, out in enumerate(outs)]
+    outputs = pool_outputs(pool, outs)
     assert pool[1].returncode != 0 and "NotADirectoryError" in outputs[1], outputs[1][-4000:]
     # Its peer ends on the failure it heard at an agreement (`dew._coordination.PeerFailure`).
     assert pool[0].returncode != 0 and "PeerFailure" in outputs[0], outputs[0][-4000:]
@@ -1361,15 +1359,11 @@ def test_a_pool_reading_a_lost_replica_from_a_corrupt_planes_manifest_ends_toget
     manifest.write_text(json.dumps(described))
     coordinator = f"127.0.0.1:{coordinator_port()}"
     (tmp_path / "resumed").mkdir()
-    pool = [spawn("fit", tmp_path / "resumed" / f"process{index}.json", processes=processes, process_id=index,
-                  coordinator=coordinator, **local_flags(directory, plane_codec=True), failure_grace=3600)
-            for index in range(processes)]
-    outputs = []
-    for process in pool:
-        try:
-            outputs.append(output(process, 180))
-        except subprocess.TimeoutExpired as late:
-            raise stuck(pool, "end after a refused planes manifest") from late
+    outs = [tmp_path / "resumed" / f"process{index}.json" for index in range(processes)]
+    pool = [spawn("fit", out, processes=processes, process_id=index, coordinator=coordinator,
+                  **local_flags(directory, plane_codec=True), failure_grace=3600)
+            for index, out in enumerate(outs)]
+    outputs = pool_outputs(pool, outs)
     refused = outputs[corrupt]
     assert pool[corrupt].returncode != 0 and "CorruptPlanesManifest" in refused, refused[-4000:]
     for index, process in enumerate(pool):

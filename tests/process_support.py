@@ -983,15 +983,34 @@ def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float,
     worker still working waited on. Each worker waited for in turn under a deadline of its own let a hung
     later worker hold the pool for its own `timeout` past an earlier one's, and an early failure wait behind
     an earlier worker still running."""
+    _ended(pool, outs, timeout, failing=True, on_armed=on_armed)
+    return [json.loads(out.read_text()) for out in outs]
+
+
+def pool_outputs(pool: Sequence[Worker], outs: Sequence[Path], timeout: float = 600) -> list[str]:
+    """Each of `pool`'s workers' output once all have ended, whatever each exits with: a pool a failure
+    ends, one still running with no milestone of its own for `timeout` seconds (`Waited`) aborting the pool
+    for its stacks (`stuck`), as `pool_reports` waits, so a slow worker still starting or working is waited
+    on and a hung one fails within `timeout` (row 19281: a fixed bound on the pool's whole run counted a
+    slow runner's start against the ending it judged)."""
+    _ended(pool, outs, timeout, failing=False)
+    return [output(process, 60) for process in pool]
+
+
+def _ended(pool: Sequence[Worker], outs: Sequence[Path], timeout: float, *, failing: bool,
+           on_armed: Callable[[], None] | None = None) -> None:
+    """Wait until every worker of `pool` has ended (`pool_reports`, `pool_outputs`): with `failing`, the
+    first to exit non-zero failing the pool at once with its output; one still running with no milestone
+    of its own (`progress_of` its place in `outs`) for `timeout` seconds aborting the pool (`stuck`)."""
     waited = Waited(outs, timeout)
     if on_armed is not None:
         on_armed()
     while True:
         exits = [process.poll() for process in pool]
-        failed = next((index for index, code in enumerate(exits) if code), None)
+        failed = next((index for index, code in enumerate(exits) if code), None) if failing else None
         assert failed is None, f"{outs[failed].name} exited {exits[failed]}\n{output(pool[failed], 60)}"
         if None not in exits:
-            return [json.loads(out.read_text()) for out in outs]
+            return
         if stalled := waited.stalled([rank for rank, code in enumerate(exits) if code is None]):
             names = ", ".join(outs[rank].name for rank in stalled)
             raise stuck(pool, f"progress: {names} marked no milestone in {timeout}s")
