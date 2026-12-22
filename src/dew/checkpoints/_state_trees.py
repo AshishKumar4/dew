@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol, Self, cast, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, Self, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -405,7 +405,15 @@ def _at(tree, path: TreePath):
     return tree
 
 
-def _with[Tree](tree: Tree, path: TreePath, value) -> Tree:
+@overload
+def _with(tree: Mapping | None, path: TreePath, value) -> dict: ...
+
+
+@overload
+def _with[Tree](tree: Tree, path: TreePath, value) -> Tree: ...
+
+
+def _with(tree, path, value):
     """`tree` with its subtree at `path` (`_at`) replaced by `value`, every container on the way copied as the
     kind it is: a mapping (one made where `tree` is None), a NamedTuple, a sequence of states (an
     optimizer's chain) or a dataclass."""
@@ -413,17 +421,16 @@ def _with[Tree](tree: Tree, path: TreePath, value) -> Tree:
         return value
     name, rest = path[0], path[1:]
     if tree is None or isinstance(tree, Mapping):
-        held = {**(tree or {}), name: _with(None if tree is None else tree.get(name), rest, value)}
-        return cast(Tree, held)
+        return {**(tree or {}), name: _with(None if tree is None else tree.get(name), rest, value)}
     child = _with(_at(tree, (name,)), rest, value)
     if isinstance(tree, _NamedTupleLike):
         return tree._replace(**{name: child})
     if isinstance(tree, list | tuple):
         entries = list(tree)
         entries[int(name)] = child
-        return cast(Tree, type(tree)(entries))
+        return type(tree)(entries)
     if dataclasses.is_dataclass(tree) and not isinstance(tree, type):
-        return cast(Tree, dataclasses.replace(tree, **{name: child}))
+        return dataclasses.replace(tree, **{name: child})
     raise TypeError(f"a {type(tree).__name__} holds no field {name!r} to replace")
 
 
