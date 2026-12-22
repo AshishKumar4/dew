@@ -456,27 +456,30 @@ def test_mxfp8_kv_format_and_paged_decode_kernel_match_decoded_reference_with_ze
     from kernel_compile import lowered_for
     from reference_error import assert_rows_near
 
-    from dew.nn import kv_formats
+    from dew.nn import kv_cache, kv_formats
     from dew.nn.kernels import decode_attention, formats
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels.templates import assembled, product
 
     rng = np.random.default_rng(19379)
     fmt = kv_formats.format_of("mxfp8")
     assert fmt.code_dtype == jnp.dtype(jnp.float8_e4m3fn)
-    assert fmt.scale_dtype == jnp.dtype(jnp.float8_e8m0fnu)
+    assert fmt.scale_dtype == jnp.dtype(product.MXFP8.scale) and fmt.block_size == product.MXFP8.depth
     assert fmt.scale_shape((2, 8, 16, 128), paged=True) == (2, 8, 16, 4)
     assert fmt.scale_shape((2, 64, 2, 128), paged=False) == (2, 2, 64, 4)
     with pytest.raises(ValueError):
         fmt.validate_width(48)
     # INT8 rotates keys alone: unequal value width (128/96) and keys_as_values=True validate cleanly in
-    # shape-only `KVSpec.leaves()` without constructing a Hadamard matrix.
-    orig_hadamard = kv_formats.hadamard
+    # shape-only `KVSpec.leaves()` without constructing a Hadamard matrix. Intercept `kv_cache.hadamard`
+    # directly (what `KVCache.key_rotation` calls) and verify that `key_rotation` itself trips the guard.
+    orig_hadamards = (kv_cache.hadamard, kv_formats.hadamard)
 
     def _no_hadamard(_size: int) -> jax.Array:
         raise AssertionError("KVSpec.leaves() must not allocate a Hadamard matrix")
 
-    kv_formats.hadamard = _no_hadamard
+    kv_cache.hadamard = kv_formats.hadamard = _no_hadamard
     try:
+        with pytest.raises(AssertionError):
+            KVCache(quantized="int8", page_size=16).key_rotation(128)
         unequal_leaves = KVSpec(KVCache(quantized="int8", page_size=16), 2, 32, 2, 128, jnp.bfloat16,
                                 value_dim=96).leaves()
         assert unequal_leaves["cached_value"].shape[-1] == 96
@@ -484,7 +487,7 @@ def test_mxfp8_kv_format_and_paged_decode_kernel_match_decoded_reference_with_ze
                              keys_as_values=True).leaves()
         assert "cached_key" in shared_int8 and "cached_value" in shared_int8
     finally:
-        kv_formats.hadamard = orig_hadamard
+        kv_cache.hadamard, kv_formats.hadamard = orig_hadamards
     # Canonical E8M0 decode edge bytes: 0x00 (exponent -127) and 0xFF (OCP NaN scale).
     edge_codes = jnp.ones((2, 64), jnp.float8_e4m3fn)
     edge_u8 = jnp.asarray([[0x00, 0x7F], [0xFF, 0x80]], jnp.uint8)

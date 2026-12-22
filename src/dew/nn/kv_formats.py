@@ -16,13 +16,11 @@ import numpy as np
 import scipy.linalg
 
 from dew.nn.fake_quant import E4M3_MAX
+from dew.nn.kernels.templates.product import MXFP8
 from dew.nn.precision import correctly_rounded_divide, exact_float32, float32_einsum
 
 KVDtype = Literal["int8", "float8_e4m3fn", "mxfp8"]
 """The storage formats a quantized KV cache takes."""
-
-MXFP8_BLOCK = 32
-"""Channel block width for OCP MXFP8 (`float8_e4m3fn` codes + `float8_e8m0fnu` scales) KV storage."""
 
 _SCALAR_LIMITS = {"int8": 127.0, "float8_e4m3fn": E4M3_MAX}
 
@@ -102,8 +100,8 @@ FORMATS: Mapping[KVDtype, KVFormat] = {
     "int8": KVFormat("int8", jnp.dtype(jnp.int8), jnp.dtype(jnp.float32), block_size=None, rotated=True),
     "float8_e4m3fn": KVFormat("float8_e4m3fn", jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float32),
                               block_size=None, rotated=False),
-    "mxfp8": KVFormat("mxfp8", jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e8m0fnu),
-                      block_size=MXFP8_BLOCK, rotated=False),
+    "mxfp8": KVFormat("mxfp8", jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(MXFP8.scale),
+                      block_size=MXFP8.depth, rotated=False),
 }
 
 
@@ -141,23 +139,24 @@ def dequantize(stored: jax.Array, scale: jax.Array, dtype: jnp.dtype,
     omitted, preserving exact float32/float64 behavior for per-head scales)."""
     if fmt is not None:
         return format_of(fmt).decode(stored, scale, dtype)
-    if jnp.dtype(scale.dtype) == jnp.dtype(jnp.float8_e8m0fnu):
+    if jnp.dtype(scale.dtype) == FORMATS["mxfp8"].scale_dtype:
         return FORMATS["mxfp8"].decode(stored, scale, dtype)
     wide = jnp.promote_types(dtype, jnp.float32)
     return (stored.astype(wide) * scale[..., None].astype(wide)).astype(dtype)
 
 
 def decode_mx_tile(codes: jax.Array, scales_u8: jax.Array, compute_dt: jnp.dtype) -> jax.Array:
-    """Decode `[..., M, K]` OCP E4M3 codes and `[..., M, K // 32]` E8M0 scale bytes into `compute_dt`
-    using the canonical MXFP8 scale arithmetic (`formats.e8m0_exponents` + `_mxfp8_scale_arithmetic`,
-    handling exponent `-127` without subnormal flush and OCP `0xFF` NaN scale)."""
+    """Decode `[..., M, K]` OCP E4M3 codes and `[..., M, K // depth]` E8M0 scale bytes into `compute_dt`
+    using the canonical MXFP8 `BlockFormat` (`product.MXFP8`) and scale arithmetic (`formats.e8m0_exponents`
+    + `_mxfp8_scale_arithmetic`, handling exponent `-127` without subnormal flush and `0xFF` NaN scale)."""
     from dew.nn.kernels import formats
 
+    depth = MXFP8.depth
     exponents, invalid = formats.e8m0_exponents(scales_u8)
     prefix, k_dim = codes.shape[:-1], codes.shape[-1]
-    groups = k_dim // MXFP8_BLOCK
+    groups = k_dim // depth
     decoded = formats._mxfp8_scale_arithmetic(
-        compute_dt, codes.reshape(*prefix, groups, MXFP8_BLOCK), exponents[..., None], invalid[..., None])
+        compute_dt, codes.reshape(*prefix, groups, depth), exponents[..., None], invalid[..., None])
     return decoded.reshape(*prefix, k_dim)
 
 

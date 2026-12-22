@@ -1645,10 +1645,13 @@ _OWNED: Requirement[PagedCase] = Requirement('owned', lambda case: not case.owne
 
 
 def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
-    """What either device's paged kernel needs of the pool and the step: pages of bf16 (or block-32 E8M0
+    """What either device's paged kernel needs of the pool and the step: pages of bf16 (or block-scaled E8M0
     MXFP8 on GPU Triton), ungrouped, keys and values of one width, a mesh's query-head split within the
     pool's key heads, and arithmetic other than the reference path's."""
     mxfp8_gpu = device == 'GPU'
+    mx_fmt = format_of('mxfp8')
+    assert mx_fmt.block_size is not None
+    mx_depth = mx_fmt.block_size
     return (
         decode_attention.FAST_FORM,
         _OWNED,
@@ -1656,16 +1659,17 @@ def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
                     row=INHERENT),
         Requirement('quantized',
                     lambda case: (not case.quantized
-                                  or (mxfp8_gpu and case.quantized == 'mxfp8' and case.head_dim % 32 == 0)),
+                                  or (mxfp8_gpu and case.quantized == 'mxfp8'
+                                      and case.head_dim % mx_depth == 0)),
                     f"the {device} kernel reads bf16 pages"
-                    + (" or block-32 mxfp8 pages" if mxfp8_gpu else "")
+                    + (f" or block-{mx_depth} mxfp8 pages" if mxfp8_gpu else "")
                     + "; other quantized pools read through the template or gather",
                     row='roadmap: paged decode over quantized pools'),
         Requirement('dtype',
                     lambda case: (
                         (case.pool == jnp.bfloat16 and case.dtype == case.pool)
                         or (mxfp8_gpu and case.quantized == 'mxfp8'
-                            and case.pool == jnp.float8_e4m3fn
+                            and case.pool == mx_fmt.code_dtype
                             and case.dtype in (jnp.bfloat16, jnp.float16))),
                     lambda case: f"the {device} kernel reads a bf16 query over bf16 pages"
                                  + (" (or 16-bit query over mxfp8 pages)" if mxfp8_gpu else "")
