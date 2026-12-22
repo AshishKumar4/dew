@@ -346,7 +346,8 @@ def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth
 
 
 def _portable_projection(x: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
-                dtype: Dtype | None, precision: PrecisionLike, out_dtype: Dtype | None = None) -> jax.Array:
+                dtype: Dtype | None, precision: PrecisionLike, out_dtype: Dtype | None = None,
+                transposed: bool = False) -> jax.Array:
     """The grouped projection on `xla_ragged_dot`, in every differentiation mode: `x`'s rows `[rows, in]`
     through each group's matrix of `kernel` `[groups, in, out]`, both cast to `dtype` (flax's promotion
     where None), summed in at least fp32 and rounded once. Its tangent is `dx @ Q(kernel) + Q(x) @
@@ -354,18 +355,19 @@ def _portable_projection(x: jax.Array, kernel: jax.Array, group_sizes: jax.Array
     so an input gradient keeps its input's dtype and a kernel gradient its master's: the portable
     projection `dew.nn.moe.expert_projection`'s XLA route and the GEMM template's portable branch run.
     `out_dtype`, where given, is the dtype its sum rounds to in place of the products' (the template's
-    fp32 accumulator, which its epilogue reads). A protected span (`portable_projection`, bound by its
-    meaning, `_portable_projection_meaning`): each rounded operand and barrier holds a rounding the algebra
-    pass must not move."""
+    fp32 accumulator, which its epilogue reads). `transposed`: each group's matrix `[out, in]`, contracted
+    where it lies (`xla_ragged_dot`'s). A protected span (`portable_projection`, bound by its meaning,
+    `_portable_projection_meaning`): each rounded operand and barrier holds a rounding the algebra pass must
+    not move."""
     x, kernel = promote_dtype(x, kernel, dtype=dtype)
     accumulated = xla_ragged_dot(x, kernel, group_sizes, precision=precision,
-                                 preferred_element_type=at_least_fp32(x.dtype))
+                                 preferred_element_type=at_least_fp32(x.dtype), transposed=transposed)
     return accumulated.astype(out_dtype or x.dtype)
 
 
 def _portable_projection_meaning(x: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
-                                 dtype: Dtype | None, precision: PrecisionLike, out_dtype: Dtype | None = None
-                                 ) -> jax.Array:
+                                 dtype: Dtype | None, precision: PrecisionLike,
+                                 out_dtype: Dtype | None = None, transposed: bool = False) -> jax.Array:
     """What `_portable_projection` is, the meaning its every derivative is JAX's of (`portable_projection`):
     the grouped product of its operands each rounded to the compute dtype (`rounded_operand`, a straight-
     through rounding, so a tangent is never rounded a second time), held in the work dtype (the widest of
@@ -383,13 +385,14 @@ def _portable_projection_meaning(x: jax.Array, kernel: jax.Array, group_sizes: j
     work = at_least_fp32(jnp.result_type(output, x.dtype, kernel.dtype))
     inputs = jnp.asarray(rounded_operand(x.astype(work), compute))
     matrix = jnp.asarray(rounded_operand(kernel.astype(work), compute))
-    summed = xla_ragged_dot(inputs, matrix, group_sizes, precision=precision, preferred_element_type=work)
+    summed = xla_ragged_dot(inputs, matrix, group_sizes, precision=precision, preferred_element_type=work,
+                            transposed=transposed)
     return jax.lax.optimization_barrier(summed.astype(output))
 
 
 portable_projection = bind(
     Statement("test_a_portable_grouped_projection_holds_every_order", meaning=_portable_projection_meaning,
-              nondiff_argnums=(3, 4, 5)),
+              nondiff_argnums=(3, 4, 5, 6)),
     # A protected span: each rounded operand and barrier of its value holds a rounding the algebra pass must
     # not move. Its tangents (`x`'s, the kernel's, the group sizes') scheduled through one barrier, every
     # live floating one a lone one too (`held_together`): each keeps its dtype before the derivative widens

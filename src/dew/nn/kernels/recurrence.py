@@ -937,13 +937,12 @@ def _in_turn(stepped, operands: Step, *, last: bool = False, outputs: bool = Tru
 
 
 def _held_whole(hooks: Hooks, operands: Step) -> bool:
-    """Whether several tokens run in one launch (`templates.recurrence.step.holds`): a conv's of a history
-    to carry, over a state whose block a program's shared memory holds."""
+    """Whether several tokens run in one launch (`templates.recurrence.step.holds`): over a state whose block
+    a program's shared memory holds, a conv's history beside it (a one-tap conv's scaled before, none)."""
     from .templates.recurrence import mainloop, step as template
 
     _, interpret = mainloop.issued(jnp.float32)
-    return ((operands.held is None or operands.held.shape[1] > 0)
-            and template.holds(hooks, operands.state.shape, operands.state.dtype, interpret=interpret))
+    return template.holds(hooks, operands.state.shape, operands.state.dtype, interpret=interpret)
 
 
 def _referenced(hooks: Hooks) -> bool:

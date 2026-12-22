@@ -467,8 +467,9 @@ def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
     """A grouped GEMM's training step on its reference route (XLA's ragged dot) lowered for a TPU forms no
     transpose of a matrix stack, which XLA:TPU, compiling a reference as written (its simplifier off), lowers
     none of (row 12127: the input gradient's matrices swapped first raised UNIMPLEMENTED HLO transpose on a
-    v5e): its ragged dot reads each group's `[width, depth]` matrix where it lies (`xla_ragged_dot`'s
-    `transposed`), the product of the matrices swapped first, bit for bit."""
+    v5e), a compute-typed call's forward mode alike: its ragged dot reads each group's `[width, depth]`
+    matrix where it lies (`xla_ragged_dot`'s `transposed`), the product of the matrices swapped first, bit for
+    bit."""
     from gemm_matrix import AXES, REFERENCE, _call, _mesh, _spec
     from jax.extend.mlir import ir
     from reference_error import with_gradients
@@ -489,6 +490,20 @@ def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
         return str(operand) if operand.rank == 3 else None
 
     swapped = read_operations(lowered, stack_transposed)
+    assert not swapped, swapped
+
+    # A compute-typed call (a mixture's, `compute`), its forward mode too: its protected projection
+    # (`xla_products.portable_projection`) reads the stack where it lies.
+    def computed(x, matrix):
+        with generation.chosen(grouped_matmul="xla"):
+            return gemm.gemm(x, matrix, jnp.asarray([5, 0, 7], jnp.int32), transpose_rhs=True,
+                             out_dtype=jnp.bfloat16, compute=jnp.bfloat16)
+
+    given = (jax.ShapeDtypeStruct((12, 8), jnp.bfloat16), jax.ShapeDtypeStruct((3, 6, 8), jnp.bfloat16))
+    with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
+        forward = jax.jit(lambda x, matrix: jax.jvp(computed, (x, matrix), (x, matrix))).trace(*given).lower(
+            lowering_platforms=("tpu",))
+    swapped = read_operations(forward, stack_transposed)
     assert not swapped, swapped
 
     # The reference route's transposed read of a grouped matrix stack equals its read of the stack swapped.
