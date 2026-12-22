@@ -142,9 +142,11 @@ class KeyBits:
     def over(self, keys: int) -> Self:
         """These bits of a call over `keys` keys, none set past their own: a selection formed over the slots a
         cached call's rows reach (`dew.nn.kv_cache.reaching`), read against a cache whose keys lie whole."""
-        short = -(-keys // 32) - self.words.shape[1]
-        return self if short <= 0 else dataclasses.replace(
-            self, words=jnp.pad(self.words, ((0, 0), (0, short), (0, 0))))
+        from .kernels.templates import attention as template
+
+        words = template.key_words(keys)
+        return self if self.words.shape[1] >= words else dataclasses.replace(
+            self, words=template.worded(self.words, words))
 
 
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,

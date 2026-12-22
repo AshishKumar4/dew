@@ -974,11 +974,12 @@ def tpu_chips(devices: Sequence) -> str | None:
 def programs_need(device, programs: Iterable[tuple[CompiledMemory | None, int, int]]) -> int | None:
     """The least allocator limit a GPU like `device` must hold to admit each of `programs`, the most of
     them: each a program's memory as XLA analysed it, the bytes a loop keeps beside it and those of them its
-    first call builds, admitted as the planner admits a step (`memory.admission`) and read
+    first call builds, admitted as the planner admits a step (`room.admission`) and read
     as a limit of that GPU's pool (`least_limit`, whatever share takes it). None for a device of no GPU
     pool (a TPU's, whose topology states its own; a CPU's, but one standing in for a GPU, `stand_in_gpus`)
     and where a program states no memory."""
-    from dew.training.memory import admission, least_limit
+    from dew.telemetry.room import admission
+    from dew.training.memory import least_limit
 
     programs = list(programs)
     stated = [(memory, held, built) for memory, held, built in programs if memory is not None]

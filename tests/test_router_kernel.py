@@ -139,8 +139,8 @@ def test_a_b1_moe_step_reads_its_routers_counts_and_counts_no_slots_again():
 @COMPILES_ON_CPU
 def test_a_router_of_4096_experts_compiles_for_an_h100_unspilled():
     """A router over 4096 experts, 32 a thread, and its top-8 (`router.fits`: its experts' rows and its slots'
-    within a thread's registers) compiled for a compile-only H100 is the fused launch, spilling nothing; one
-    over 8192 (64 a thread) is XLA's."""
+    within a thread's registers) compiled for a compile-only H100 is the fused launch, spilling nothing; at
+    8192 experts Mosaic refuses (`not router.fits`) while streaming Rime still compiles unspilled."""
     from kernel_compile import lowered_for
 
     from dew._rime import composites
@@ -158,8 +158,11 @@ def test_a_router_of_4096_experts_compiles_for_an_h100_unspilled():
         with generation.chosen(router="fused"):
             named = selection.select(ROUTER, case(4096)).kernel
     want_default = "rime" if composites.rime_composites_supported() else "fused"
-    assert chosen == [want_default, "xla"], chosen
-    assert named == "fused", named
-    compiled = lowered_for(routed, (jax.ShapeDtypeStruct((4, 4096), jnp.float32),), "sm90").compile()
-    found = [binary for binary in assembled.binaries(compiled) if "router" in binary.kernel]
-    assert found and all(binary.spills == 0 for binary in found), found
+    want_wide = "rime" if composites.rime_composites_supported() else "xla"
+    assert chosen == [want_default, want_wide], chosen
+    assert named == "fused" and not router.fits(case(8192)), named
+    widths = (4096, 8192) if want_wide == "rime" else (4096,)
+    for experts in widths:
+        compiled = lowered_for(routed, (jax.ShapeDtypeStruct((4, experts), jnp.float32),), "sm90").compile()
+        found = [binary for binary in assembled.binaries(compiled) if "router" in binary.kernel]
+        assert found and all(binary.spills == 0 for binary in found), (experts, found)

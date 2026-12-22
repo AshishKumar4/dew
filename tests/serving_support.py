@@ -479,3 +479,13 @@ def assert_served_through_its_cache_as_exact(task: TextGeneration, requests: Seq
     assert_as_exact(served, reference, draw, label, seeds=seeds, followed=followed)
 
 
+def admission_bytes(server, rows: int, width: int, fields: tuple[str, ...] = (), *, alone: bool = False
+                    ) -> int:
+    """The bytes the program that admits `rows` prompts of `width` tokens carrying `fields` to `server` holds
+    and places, as its compile states them; `alone`, the one that runs them and no iteration after."""
+    from dew.inference.serving_kernel import AdmittedSize
+
+    size = AdmittedSize(rows, server._piece([(0, width, server.rows.chunk or 0)]), fields, alone=alone)
+    placed = server._terms(size)
+    assert placed is not None
+    return sum(placed)

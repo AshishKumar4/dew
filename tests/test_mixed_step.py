@@ -330,8 +330,8 @@ def blocked(kind: str) -> CausalTransformer:
 
 def block_kept(before, after, steps, whole=None):
     """The rows' cache where each keeps its first `KEPT` tokens of a staged call from `before` to `after`
-    (`kv_cache.committed`), the rows `whole` names the call's own."""
-    from dew.nn.kv_cache import committed
+    (`staged_steps.committed`), the rows `whole` names the call's own."""
+    from dew.nn.staged_steps import committed
 
     return committed(before, after, steps, KEPT, whole=whole)
 
@@ -414,6 +414,58 @@ def test_a_blocks_mixed_verify_and_prompts_compute_as_their_separate_calls_do(ki
     assert_as_exact(jax.jit(mixed_block_step(model)), dew_path(jax.jit(separate_block_steps(model))),
                     state_draw(model, BLOCK), f"{kind}'s mixed verify against its separate calls",
                     seeds=STATE_SEEDS, truth_fn=separate_block_steps(float64_twin(model)))
+
+
+FUSED = {
+    "gated delta net": {"class": "gated_delta_net", "fields": {
+        "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128}},
+    "kimi delta attention": {"class": "kimi_delta_attention", "fields": {
+        "linear_num_heads": 2, "linear_head_dim": 128, "linear_conv_kernel_dim": 4}},
+    "mamba2": {"class": "mamba2", "fields": {"num_heads": 4, "head_dim": 64, "state_size": 128,
+                                             "n_groups": 1, "chunk_size": 4}},
+}
+"""Each recurrent kind whose decode token one kernel takes whole, its conv, gates and update (and its gated
+norm), at the heads' widths that kernel runs."""
+
+
+@attending("reference")
+@pytest.mark.parametrize("fed", [1, BLOCK], ids=["one token", "a block"])
+@pytest.mark.parametrize("kind", list(FUSED))
+def test_a_mixed_calls_decoding_rows_run_the_token_kernel_their_own_decode_call_runs(kind, fed):
+    """A server's mixed call (`ADMITTED`) over layers whose decode token is one launch (`delta_decode`'s
+    fused kernel, interpreted off a GPU), the decoding row's one token or a speculative block's three of
+    which it keeps two: its rows run that kernel as their own decode call does, once a layer whatever they
+    feed, a block's state folded from its tokens' steps as it commits, beside the pieces' prefill; and the
+    step's logits, every state it leaves and the next step's logits are check 1's against the separate
+    calls, the truth those calls in float64. Its rows ran the portable recurrence a token at a time."""
+    from arm_forms import dew_path
+    from model_support import float64_twin
+    from reference_error import assert_as_exact
+
+    from dew.nn.kernels import generation
+
+    model = recurrent(kind).clone(mixer=FUSED[kind])
+    mixed, separate = ((mixed_state_step, separate_state_steps) if fed == 1
+                       else (mixed_block_step, separate_block_steps))
+    draw = state_draw(model, *(() if fed == 1 else (fed,)))
+
+    def token_kernels(step) -> list[str]:
+        """The kernels `step`'s decode tokens select, the next step's among them, a layer's trace each."""
+        with generation.routes() as routes:
+            jax.eval_shape(lambda *operands: step(model)(*operands), *draw(0))
+        return [route.kernel for route in routes if route.choice == "delta_decode"]
+
+    def truth(*operands):
+        with generation.chosen(delta_decode="xla"):
+            return separate(float64_twin(model))(*operands)
+
+    with generation.chosen(delta_decode="fused"):
+        found = token_kernels(mixed)
+        assert set(found) == {"fused"} and found == token_kernels(separate), found
+        assert_as_exact(jax.jit(mixed(model)), dew_path(jax.jit(separate(model))), draw,
+                        f"{kind}'s mixed call of {fed} tokens a row through its token kernel",
+                        seeds=STATE_SEEDS, truth_fn=truth)
 
 
 def state_draw(model, *block: int):

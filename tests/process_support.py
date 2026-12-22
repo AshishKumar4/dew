@@ -786,6 +786,26 @@ def compiled_while(owner: object, name: str, apart: str | None = None) -> Iterat
         jax.monitoring.unregister_event_duration_listener(listened)
 
 
+@contextlib.contextmanager
+def compiled_on_this_thread() -> Iterator[list[str]]:
+    """The programs XLA compiles, by name, on the thread that enters the block, while it runs: a server's
+    steps' own, none of what it compiles behind them."""
+    import jax
+
+    compiled: list[str] = []
+    stepping = threading.get_ident()
+
+    def heard(event: str, seconds: float, **named: object) -> None:
+        if event == "/jax/core/compile/backend_compile_duration" and threading.get_ident() == stepping:
+            compiled.append(str(named.get("fun_name")))
+
+    jax.monitoring.register_event_duration_secs_listener(heard)
+    try:
+        yield compiled
+    finally:
+        jax.monitoring.unregister_event_duration_listener(heard)
+
+
 def flag_arguments(flags: Mapping[str, object]) -> list[str]:
     """`flags` as a worker's command line reads them: each its option, a true one alone, a None one none."""
     command: list[str] = []

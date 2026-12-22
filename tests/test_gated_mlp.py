@@ -202,6 +202,7 @@ def _read_for(x, **options):
     ("auto", 12352, {"gemm_epilogue": "xla"}, False),
     ("pallas", 12352, {}, True),
     ("xla", 12352, {"gemm_epilogue": "fused"}, False),
+    ("rime", 2048, {"gemm_epilogue": "fused"}, False),
     ("auto", 2048, {"gemm_epilogue": "fused"}, True),
     ("auto", 2048, {"gemm_epilogue": "fused", "grouped_matmul": "xla"}, False),
 ])

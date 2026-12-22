@@ -816,11 +816,12 @@ def _norm_candidates(index: fusion.Index, row: jcore.Var, output: jcore.Var, wei
         operands = (*(stream if stream is not None else (row,)), *([weight] if weight is not None else []))
         outputs = (row, output) if stream is not None else (output,)
 
-        def taken(stream=stream) -> bool:
+        def taken(stream=stream, offset=offset, after_cast=after_cast, first=first) -> bool:
             return norm_swiglu.rms_kernel(
                 "auto", typed(row), None if weight is None else typed(weight), dtype,
                 fp32_statistics=True,
-                branch=None if stream is None else typed(stream[1])) in ("rime", "pallas")
+                branch=None if stream is None else typed(stream[1]),
+                weight_offset=offset, after_cast=after_cast, weight_first=first) in ("rime", "pallas")
 
         yield Candidate(operands, outputs, normed, functools.partial(normed, implementation='xla'), taken)
 
