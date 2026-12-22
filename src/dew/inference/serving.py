@@ -318,6 +318,11 @@ class Server:
         self._admitted = (
             None if self.mesh is None else NamedSharding(self.mesh, P(batch_axes(self.mesh) or None))
         )
+        lies = default_placement() if self._admitted is None else self._admitted
+        self._keyed_on = jax.sharding.make_single_device_sharding(
+            min(lies.addressable_devices, key=lambda device: device.id))
+        """The device of this process's an admission's keys are made on (`_row_keys`): one its state lies on
+        (`state_shardings`)."""
         self._local = local_groups(self._admitted, slots, self.groups)
         """The groups of slots on this process's devices, which it seats and reads: every group on one
         process; on a mesh over several, each process its own, and every step agreed among them
@@ -1489,7 +1494,7 @@ class Server:
     @property
     def _landing(self) -> jax.sharding.Sharding:
         """Where an admission's rows lie on the decoding mesh, or the default device where there is none."""
-        return default_placement() if self._admitted is None else self._admitted
+        return self._keyed_on if self._admitted is None else self._admitted
 
     def _owed(self) -> dict[str, list[list[list[int]]]]:
         """The copies this process's seating owes of its pool's pages and of its row states' entries, as every
@@ -2293,12 +2298,6 @@ class Server:
                 self.rows.prefilled(row)
         drawn = self._row_keys(keys, seeds, seeded, folds, continuations)
         return admission_of({**self._named(held), "keys": drawn}, admitted.fields)
-
-    @functools.cached_property
-    def _keyed_on(self) -> jax.sharding.Sharding:
-        """The device of this process's an admission's keys are made on: one its state lies on."""
-        held = self._carried.active.sharding.addressable_devices
-        return jax.sharding.make_single_device_sharding(min(held, key=lambda device: device.id))
 
     def _row_keys(self, keys: Sequence[jax.Array | np.ndarray], *rows: np.ndarray) -> jax.Array:
         """The keys of an admission's rows on this process (`row_keys`), placed as the admission is: made in
