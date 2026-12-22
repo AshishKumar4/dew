@@ -27,6 +27,48 @@ COUNTED_LOOPS = {
 at, its loop's every pass first, a tuple a prompt's own."""
 
 
+LATENT = {"q_lora_rank": 8, "kv_lora_rank": 8, "qk_nope_head_dim": 8, "v_head_dim": 8, "index_n_heads": 2,
+          "index_head_dim": 8}
+SELECTING = {
+    "latent": ("mla", {**LATENT, "qk_rope_head_dim": 4, "index_topk": 5}, {}),
+    "k-pool": ("kpool_sparse_attention", {**LATENT, "index_topk": 56, "index_kpool": 4,
+                                          "index_kpool_always_select_tail": True},
+               {"index_share_for_mtp_iteration": True}),
+    "qsa": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 16,
+                              "indexer_compress_ratio": 2}, {}),
+}
+"""Each mixer that selects among its cached keys by an indexer's own: its fields, and its decoder's. The k-pool
+keeps more pools than 48 slots hold, and a block of QSA's queries more keys than that."""
+
+
+@attending("reference")
+@pytest.mark.parametrize("block", [None, 6], ids=["sampled", "speculative"])
+@pytest.mark.parametrize("page_size", [None, 4], ids=["dense", "paged"])
+@pytest.mark.parametrize("kind", list(SELECTING))
+def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot(kind, page_size, block):
+    """A decoder whose layers select among their cached keys by an indexer's, generating within its rows' first
+    48 slots (`kv_cache.reaching`, a server's step's reach) a token at a time, or six candidates a
+    verify: its greedy draws are those of the same call over every slot, each selection formed over the slots
+    its keys are read at, whichever of the two the cache's layout cuts. One formed over more or fewer keys
+    than its attention reads had no trace."""
+    from dew.inference import TextGeneration
+    from dew.nn.kv_cache import reaching
+    from dew.registry import mixers
+    from dew.sampling import Sampling, Speculative
+
+    name, fields, overrides = SELECTING[kind]
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "max_seq_len": 256}, dtype="float32",
+                              mixer=mixers.build(name, **fields), num_nextn_predict_layers=1,
+                              kv_cache=KVCache(page_size=page_size), **overrides)
+    task = TextGeneration(model, model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32)), sampling=Sampling(
+        temperature=0.0, strategy=None if block is None else Speculative(block=block)))
+    prompt = [[1 + (7 * at) % (PACKED_VOCAB - 1) for at in range(16)]]
+    whole = task(prompt, 16, key=0)
+    with reaching(48):
+        reached = task(prompt, 16, key=0)
+    np.testing.assert_array_equal(np.asarray(reached.tokens), np.asarray(whole.tokens))
+
+
 def packed_decoder(kind: str) -> CausalTransformer:
     """A tiny decoder of `kind`'s attention: a window of 12, QSA keeping two windows of two keys, or full."""
     kinds = {"window": {"sliding_attention": {"window": 12}},

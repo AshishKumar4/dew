@@ -406,6 +406,26 @@ class _Masking(NamedTuple):
     each query's own, the keys it reads alone in their slots' order (a QSA call's kept keys, `_gathered`),
     which its decode route reads as a cache's lengths, a query a row."""
 
+    def within(self, slots: int) -> "_Masking":
+        """A cached call over its cache's first `slots` slots alone, where its rows' keys lie
+        (`kv_cache.reaching`): each operand of a slot's cut there, so a selection formed over those slots is
+        of the keys beside it. A reach short of the cache holds at most half of it, so its copy reads no more
+        than a walk of every slot."""
+        if self.key.shape[-3] <= slots:
+            return self
+
+        def cut(x):
+            return None if x is None else x[..., :slots]
+
+        mask = cut(self.mask)
+        documents = (self.documents._replace(key=cut(self.documents.key))
+                     if isinstance(self.documents, CrossDocuments) else self.documents)
+        # The cursor's own mask stays the call's (`_gathers_each` tells it by identity).
+        return self._replace(key=self.key[:, :slots], value=self.value[:, :slots], mask=mask,
+                             cursor=mask if self.cursor is self.mask else cut(self.cursor),
+                             documents=documents, key_places=cut(self.key_places), valid=cut(self.valid),
+                             groups=_Groups(*map(cut, self.groups)))
+
 
 ATTENTION_AXES: dict[str, LogicalAxes] = {
     "q_proj": ("embed", "heads"),
@@ -1547,6 +1567,8 @@ class CausalSelfAttention(nn.Module):
             return masking
 
         query = rotate(query, cos, sin)
+        if store is not None:
+            masking = masking.within(keys.shape[1])
         # A cache whose queries see every window reads them densely, observed or not.
         if store is not None and starts is not None and not all_visible:
             if gathers and self._gathers_each(masking, S):
@@ -1658,7 +1680,7 @@ class CausalSelfAttention(nn.Module):
         assert self.qsa is not None
         if queries == 1:
             return masking.mask is masking.cursor and masking.valid is None
-        return self._ordinary(masking) and queries * self._kept_keys <= self.ctx.max_seq_len
+        return self._ordinary(masking) and queries * self._kept_keys <= masking.key.shape[-3]
 
     @property
     def _kept_keys(self) -> int:
