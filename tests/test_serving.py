@@ -1833,6 +1833,12 @@ def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
     assert shorter(goes_on, 1, {starts: [Fit(2.0, 1000)], goes_on: [Fit(0.3, 4000)]}) == 1024
 
 
+def beside_a_prefill_device(lone, slots: int) -> Server:
+    """A server of `lone`'s on the first device whose prompts prefill on the second."""
+    return Server.from_task(lone, slots=slots, capacity=1024,
+                            prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_prompt_no_cut_makes_room_for_beside_a_prefill_mesh_fails_after_few_steps_compiled():
     """A prompt whose rows no device of the server's own has room for however short its piece, beside a
@@ -1843,9 +1849,7 @@ def test_a_prompt_no_cut_makes_room_for_beside_a_prefill_mesh_fails_after_few_st
 
     lone = task(Sampling(temperature=0.0), capacity=1024)
 
-    def serving() -> Server:
-        return Server.from_task(lone, slots=2, capacity=1024,
-                                prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+    serving = functools.partial(beside_a_prefill_device, lone, slots=2)
 
     shortest = sum(serving()._terms(AdmittedSize(1, Piece(1, 1)))[1])
     with stand_in_gpus(jax.devices()[:1], shortest - 1, share=1.0):
@@ -1965,9 +1969,7 @@ def test_a_server_beside_a_prefill_mesh_admits_what_its_own_devices_have_room_fo
     lone = task(Sampling(temperature=0.0), capacity=1024)
     prompts = [str(1 + at) * 40 for at in range(4)]
 
-    def serving() -> Server:
-        return Server.from_task(lone, slots=4, capacity=1024,
-                                prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+    serving = functools.partial(beside_a_prefill_device, lone, slots=4)
 
     roomy = serving()
     one, four = (sum(roomy._terms(AdmittedSize(rows, Piece(64, 64)))[1]) for rows in (1, 4))
