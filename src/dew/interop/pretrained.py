@@ -83,6 +83,7 @@ from dew.interop.saved_sources import (
     RunPipeline,
     native_release,
     native_source,
+    of_kind,
     pinned_run,
     pipeline_of_run,
     released_source,
@@ -507,12 +508,10 @@ class Pretrained(decoders.ReleaseRecord):
             bundle = PretrainedBlockDecoder(
                 block, variables, processor, published, None, model_config.fields, generation,
                 export_adapter=written, tokenizer=tokenizer)
-        if not isinstance(bundle, cls):
-            raise TypeError(f"{run.directory} is a {type(bundle).__name__} source, not a {cls.__name__}; "
-                            f"load it with {type(bundle).__name__}.from_run or Pretrained.from_run")
         # The run's own declaration and numerics, which its tasks build under as the run's loader builds
         # them, beside the generation config its export writes (ledger 3007).
-        bundle = replace(bundle, settings=task, numerics=run.precision, kernels=run.kernels)
+        bundle = replace(of_kind(bundle, cls, str(run.directory), "from_run"), settings=task,
+                         numerics=run.precision, kernels=run.kernels)
         return bundle.bound(model, variables)
 
     def bound(self, model: nn.Module, variables: Variables) -> Self:
@@ -543,81 +542,73 @@ class Pretrained(decoders.ReleaseRecord):
         their usual internal paths, and a wrapper's variables join under its existing component names.
         Processor files are loaded only when the source has them.
 
-        `dtype` sets the compute dtype, and `param_dtype` separately sets the storage
-        dtype of floating parameters: BF16 over FP32 master weights unless stated, or an exported
-        run's own (`load_settings`); 'auto' keeps each tensor's stored dtype; a quantized source's
-        packed weights decode to the dtype it declares (`declared_dtype`).
-        `precision`, a run's numerics or their name (`dew.nn.numerics.numerics_of`), sets both
-        from its dtypes, and the bundle's tasks trace under its precision and forms (`formed`).
-        Each is a dtype (`jnp.bfloat16`) or its name, and the model's record keeps
-        the name. Frozen components (text encoders and the VAE) follow `param_dtype`
-        too, while router, clipping, positional and safety state keep their own FP32
-        or integer dtypes.
+        `dtype` sets the compute dtype, and `param_dtype` separately sets the storage dtype of floating
+        parameters: BF16 over FP32 master weights unless stated, or an exported run's own (`load_settings`);
+        'auto' keeps each tensor's stored dtype; a quantized source's packed weights decode to the dtype it
+        declares (`declared_dtype`). `precision`, a run's numerics or their name
+        (`dew.nn.numerics.numerics_of`), sets both from its dtypes, and the bundle's tasks trace under its
+        precision and forms (`formed`). Each is a dtype (`jnp.bfloat16`) or its name, and the model's record
+        keeps the name. Frozen components (text encoders and the VAE) follow `param_dtype` too, while router,
+        clipping, positional and safety state keep their own FP32 or integer dtypes.
 
-        A loaded source is ready to run: without `mesh` or `layout` its variables are
-        built on the host and then placed on JAX's default device (`jax.default_device`)
-        one leaf at a time, uncommitted, as a `jnp` array is, so a call or a placement
-        over other devices still takes them. With either, they are placed on that mesh
-        (the default `MeshSpec()` when only `layout` is given) under that layout.
-        `on_host=True` keeps them as host arrays instead, for a caller that places them
-        itself, as a training start or an export does; a host tree passed to a jitted
-        call is copied to the device at each call. With a mesh or layout, a decoder's or
-        a diffusion pipeline's leaves are read from the memory-mapped checkpoint one
-        device shard at a time, and cast and transposed there (`dew.interop.streaming`),
-        so the host never holds the whole translated model. Towers, projectors, a quantized source's
-        dequantized tensors and a pipeline's convolution kernels are still built
-        whole on the host first.
+        A loaded source is ready to run: without `mesh` or `layout` its variables are built on the host and
+        then placed on JAX's default device (`jax.default_device`) one leaf at a time, uncommitted, as a
+        `jnp` array is, so a call or a placement over other devices still takes them. With either, they are
+        placed on that mesh (the default `MeshSpec()` when only `layout` is given) under that layout.
+        `on_host=True` keeps them as host arrays instead, for a caller that places them itself, as a training
+        start or an export does; a host tree passed to a jitted call is copied to the device at each call.
+        With a mesh or layout, a decoder's or a diffusion pipeline's leaves are read from the memory-mapped
+        checkpoint one device shard at a time, and cast and transposed there (`dew.interop.streaming`), so
+        the host never holds the whole translated model. Towers, projectors, a quantized source's dequantized
+        tensors and a pipeline's convolution kernels are still built whole on the host first.
 
-        `gguf_file` names a GGUF file in the repo or directory. Its metadata is the
-        config, its block-quantized tensors are dequantized to float32
-        (`dew.interop.gguf`), and its tokenizer is the processor when the repo ships
-        no tokenizer.
+        `gguf_file` names a GGUF file in the repo or directory. Its metadata is the config, its
+        block-quantized tensors are dequantized to float32 (`dew.interop.gguf`), and its tokenizer is the
+        processor when the repo ships no tokenizer.
 
-        `single_file` selects an original diffusion checkpoint, converted through
-        Diffusers' key maps (`dew.interop.single_file`); `dduf_file` selects a packed
-        diffusion pipeline (`dew.interop.dduf`). Both load through the ordinary
-        directory pipeline after conversion. `fallback="torchax"` selects the
-        explicit transformers-forward route (`dew.interop.torchax_fallback`).
-        `subfolder` selects a folder within the resolved snapshot; decision releases
-        are assembled from their declared backbone and head components.
+        `single_file` selects an original diffusion checkpoint, converted through Diffusers' key maps
+        (`dew.interop.single_file`); `dduf_file` selects a packed diffusion pipeline (`dew.interop.dduf`).
+        Both load through the ordinary directory pipeline after conversion. `fallback="torchax"` selects the
+        explicit transformers-forward route (`dew.interop.torchax_fallback`). `subfolder` selects a folder
+        within the resolved snapshot; decision releases are assembled from their declared backbone and head
+        components.
 
         `trust_remote_code=True` allows custom modeling, tokenizer and processor code. Where
-        `tokenizer-compat/` provides a standard tokenizer, it takes precedence without running code.
-        True also grants the source trust on subsequent loads in this process. None, the default,
-        follows the process's grants (`trust=(name,)` or `--trust name`). False never runs it.
+        `tokenizer-compat/` provides a standard tokenizer, it takes precedence without running code. True
+        also grants the source trust on subsequent loads in this process. None, the default, follows the
+        process's grants (`trust=(name,)` or `--trust name`). False never runs it.
 
-        Called on a specific kind (`PretrainedDecoder.load`), it refuses a source of
-        another kind and names that kind.
+        Called on a specific kind (`PretrainedDecoder.load`), it refuses a source of another kind and names
+        that kind.
 
         `text_only=True` loads a multimodal wrapper's language model alone, as its text family's own
         checkpoint states it (Qwen3.5's `Qwen3_5ForCausalLM`; DeepSeek-V4.1's bundle as its own text
         checkpoint): no tower, projector or audio encoder is built, nor their tensors read, and the source
-        saves as that text checkpoint. A source that is a decoder already loads as it is; a pipeline or
-        a fallback has no language model to take.
+        saves as that text checkpoint. A source that is a decoder already loads as it is; a pipeline or a
+        fallback has no language model to take.
 
-        `prediction_depths` keeps the first that many of a decoder's multi-token prediction depths
-        (DeepSeek V3's, GLM's and Qwen3.5's `mtp` blocks): None the ones the checkpoint holds, 0
-        none, `n` the first `n`; a DSpark drafter, whose stages draft as one, is kept whole or at 0
-        not at all. The load reads the source as a checkpoint of those
-        alone (`routes._kept_depths`): the others are neither built nor their tensors read, and it saves as
-        that checkpoint. A source that holds fewer keeps what it holds; one with none holds none.
+        `prediction_depths` keeps the first that many of a decoder's multi-token prediction depths (DeepSeek
+        V3's, GLM's and Qwen3.5's `mtp` blocks): None the ones the checkpoint holds, 0 none, `n` the first
+        `n`; a DSpark drafter, whose stages draft as one, is kept whole or at 0 not at all. The load reads
+        the source as a checkpoint of those alone (`routes._kept_depths`): the others are neither built nor
+        their tensors read, and it saves as that checkpoint. A source that holds fewer keeps what it holds;
+        one with none holds none.
 
-        Without `weights`, the variables are their shapes and dtypes alone
-        (`jax.ShapeDtypeStruct`), read from the source's headers through the same
-        translation: what a run that resumes from its own checkpoint builds its state
-        around (`TrainerConfig.resumes`), as MaxText loads its base parameters only
-        for a run with no checkpoint.
+        Without `weights`, the variables are their shapes and dtypes alone (`jax.ShapeDtypeStruct`), read
+        from the source's headers through the same translation: what a run that resumes from its own
+        checkpoint builds its state around (`TrainerConfig.resumes`), as MaxText loads its base parameters
+        only for a run with no checkpoint.
 
-        `modeling_overrides` is a record of the form a release's config states under that key, read
-        through the same reader over the release's own, kind by kind: `{"attention": {"full_attention":
+        `modeling_overrides` is a record of the form a release's config states under that key, read through
+        the same reader over the release's own, kind by kind: `{"attention": {"full_attention":
         "block_bidirectional"}}` lets that layer kind's tokens read their whole block
-        (`AttentionMixer.bidirectional_blocks`, a call's `block_groups`) on any decoder or wrapper this
-        loads natively, and "causal" turns a release's back off. A saved model states it in its own
-        config. `dex` attaches DEX (`with_dex`) from key 0.
-        `packed_weights` serves a quantized source's 4-bit weights as their codes, frozen NVFP4 matrices
-        (`quantized_loads.packed_banks`, exactly its values) in `QUANTIZATION` that their layers multiply
-        (`gemm.nvfp4_product`) and an export decodes: an MXFP4 source's routed experts (row 4516) and a
-        ModelOpt source's W4A16_NVFP4 Linears (row 8550); one that is not stays dense, named in the log.
+        (`AttentionMixer.bidirectional_blocks`, a call's `block_groups`) on any decoder or wrapper this loads
+        natively, and "causal" turns a release's back off. A saved model states it in its own config. `dex`
+        attaches DEX (`with_dex`) from key 0. `packed_weights` serves a quantized source's 4-bit weights as
+        their codes, frozen NVFP4 matrices (`quantized_loads.packed_banks`, exactly its values) in
+        `QUANTIZATION` that their layers multiply (`gemm.nvfp4_product`) and an export decodes: an MXFP4
+        source's routed experts (row 4516) and a ModelOpt source's W4A16_NVFP4 Linears (row 8550); one that
+        is not stays dense, named in the log.
         A saved Dew run loads as `dew export` writes it, at `step` with `ema` (`released_run`).
         """
         name_or_dir, trust_remote_code = released_source(name_or_dir, trust_remote_code, step=step, ema=ema,
@@ -639,8 +630,7 @@ class Pretrained(decoders.ReleaseRecord):
         # The reference refuses a folder outside the source before anything is fetched.
         directory, reference, composite = _source_metadata(
             sources.SourceReference(str(name_or_dir), revision, subfolder, remote_code=trust_remote_code),
-            selected, fallback,
-            modeling_overrides)
+            selected, fallback, modeling_overrides)
         loading = load_settings(reference.directory(directory), numerics, dtype, param_dtype, max_seq_len)
         loaded, extracted = _loaded_kind(
             reference, directory, composite, _Options(
@@ -648,9 +638,7 @@ class Pretrained(decoders.ReleaseRecord):
                 weights=weights, max_seq_len=loading.max_seq_len, overrides=modeling_overrides,
                 text_only=text_only, prediction_depths=prediction_depths, packed_weights=packed_weights),
             fallback=fallback, gguf_file=gguf_file, single_file=single_file, dduf_file=dduf_file)
-        if not isinstance(loaded, cls):
-            raise TypeError(f"{name_or_dir} is a {type(loaded).__name__} source, not a {cls.__name__}; "
-                            f"load it with {type(loaded).__name__}.load or Pretrained.load")
+        loaded = of_kind(loaded, cls, name_or_dir, "load")
         loaded = replace(loaded, model=with_rounding(loaded.model, loading.rounds))
         extended = _extended(_published(loaded, name_or_dir, selected=bool(selected) or extracted
                                         or reference.subfolder is not None), dex, placed)
