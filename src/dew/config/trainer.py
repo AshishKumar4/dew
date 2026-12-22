@@ -415,6 +415,12 @@ class TrainerConfig:
         if (isinstance(self.checkpoint_every, str) and self.checkpoint_every not in _BASE_CADENCES
                 and not is_share(self.checkpoint_every) and parse_step_list(self.checkpoint_every) is None):
             object.__setattr__(self, 'checkpoint_every', duration(self.checkpoint_every))
+        # A step list held as its clocked record (`AtSteps`), which a saved run states its clock in
+        # (row 19499).
+        for name in ("eval_every", "checkpoint_every"):
+            value = getattr(self, name)
+            if isinstance(value, str) and (listed := parse_step_list(value)) is not None:
+                object.__setattr__(self, name, listed)
         if self.stop is not None and not isinstance(self.stop, Pause | Plateau):
             # A record's stop no class reads (`registry._unnamed` keeps it as written) would train to the
             # full budget, neither paused nor stopped (row 12115).
