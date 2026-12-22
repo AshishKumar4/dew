@@ -66,6 +66,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
@@ -298,14 +299,17 @@ class HyperConnection(nn.Module):
         base = self.param('base', nn.initializers.zeros, (mix,), jnp.float32)
         scale = (self.param('scale', nn.initializers.ones, (3,), jnp.float32) if spec.hc_scaled
                  else jnp.ones((3,), jnp.float32))
+        # Each mix scaled by its part's scale and shifted by its base at once, its parts cut after: the
+        # scale spread over its parts by one gather of fixed rows, whose reverse is one sum, where a slice of
+        # `scale` and of `base` per part reversed to six pads of a few elements, a kernel each (row 16804).
+        parts = np.repeat(np.arange(3), (hc, hc, mix - 2 * hc))
         mixes = stream_mixes(streams, fn, self.norm_eps)
-        pre = pre_weights(mixes[..., :hc], scale[0], base[:hc], spec.hc_eps)
-        post = 2 * logistic(mixes[..., hc:2 * hc] * scale[1] + base[hc:2 * hc])
+        shifted = mixes * scale[parts] + base
+        pre = logistic(shifted[..., :hc]) + spec.hc_eps
+        post = 2 * logistic(shifted[..., hc:2 * hc])
         if spec.hc_fixed_identity:
             return pre, post, jnp.broadcast_to(jnp.eye(hc, dtype=post.dtype), (*post.shape, hc))
-        logits = mixes[..., 2 * hc :].reshape(*mixes.shape[:-1], hc, hc) * scale[2] + base[2 * hc :].reshape(
-            hc, hc
-        )
+        logits = shifted[..., 2 * hc :].reshape(*mixes.shape[:-1], hc, hc)
         comb = self.comb(logits)
         # SenseNova's mix reads stream k from row k: its transpose is the `[from, to]` mix.
         return pre, post, jnp.swapaxes(comb, -1, -2) if spec.hc_mix_transposed else comb
