@@ -7,6 +7,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Speculative decoding under a top-k drafts among exactly its `k` tokens, and holds those tokens' scores for
+  each candidate where it held the whole vocabulary's; a rejected candidate is replaced by a draw that
+  changes the target's own scores at those tokens alone. The law of the tokens is as it was; a seed's own
+  tokens may differ from an earlier version's.
 - MiMo-V2.6's image processor takes an image as a path, a URL, base64 or its encoded bytes, as Inkling 2's
   does, turns a photo upright by its EXIF orientation, and lays a transparent image over white, each as
   vLLM loads one. It took only arrays and PIL images, and read a rotated photo on its side.
