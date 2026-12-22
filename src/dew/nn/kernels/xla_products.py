@@ -184,9 +184,12 @@ def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
 
 
 def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, *,
-                   precision: PrecisionLike = None,
-                   preferred_element_type: Dtype | None = None) -> jax.Array:
-    """`jax.lax.ragged_dot` as every backend runs it alike.
+                   precision: PrecisionLike = None, preferred_element_type: Dtype | None = None,
+                   transposed: bool = False) -> jax.Array:
+    """`jax.lax.ragged_dot` as every backend runs it alike: each group's rows times its `[depth, width]`
+    matrix, or its `[width, depth]` one where `transposed`, contracted where it lies (`xla_dot`'s), no
+    transpose of it formed: XLA:TPU, compiling a reference as written (its simplifier off), lowers no
+    standalone transpose of a matrix stack (row 12127).
 
     A 16-bit product is exact at any precision, and XLA's TPU ragged-dot
     kernel refuses 16-bit operands at HIGHEST ("Bad lhs type"), so two of
@@ -207,7 +210,7 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
     grouped = jnp.arange(tokens.shape[0], dtype=index_dtype)[:, None] < jnp.sum(
         group_sizes, dtype=index_dtype
     )
-    product = ragged_product(tokens, kernel, group_sizes, precision=precision)
+    product = ragged_product(tokens, kernel, group_sizes, precision=precision, transposed=transposed)
     out = accumulated(product, jnp.where(grouped, tokens, 0), kernel, group_sizes,
                       preferred_element_type=preferred_element_type)
     return jnp.where(grouped, out, 0)
@@ -217,16 +220,22 @@ _GROUPED_ROWS = jax.lax.RaggedDotDimensionNumbers(
     dot_dimension_numbers=(((1,), (1,)), ((), ())), lhs_ragged_dimensions=(0,), rhs_group_dimensions=(0,))
 """`jax.lax.ragged_dot`'s own: each group's rows of `[rows, depth]` times its `[depth, width]` matrix."""
 
+_GROUPED_ROWS_TRANSPOSED = jax.lax.RaggedDotDimensionNumbers(
+    dot_dimension_numbers=(((1,), (2,)), ((), ())), lhs_ragged_dimensions=(0,), rhs_group_dimensions=(0,))
+"""Each group's rows of `[rows, depth]` times its `[width, depth]` matrix, contracted along the depth it
+holds last."""
+
 
 def ragged_product(values: jax.Array, matrices: jax.Array, group_sizes: jax.Array, *,
-                   precision: PrecisionLike = None) -> Callable[..., jax.Array]:
+                   precision: PrecisionLike = None, transposed: bool = False) -> Callable[..., jax.Array]:
     """`jax.lax.ragged_dot_general` bound for `values` times `matrices` (`product(values, matrices,
     group_sizes, preferred_element_type=...)`): its grouped rows, `precision`, and its output placed where an
     Explicit mesh axis places its operands (`ragged_placement`): JAX infers no placement for a ragged dot
     there (row 12401). A partial of the primitive itself, which `precision.accumulated` reads as a ragged
     dot, its group sizes counted, not multiplied (row 12460)."""
-    placed = ragged_placement(((values, 0), (matrices, -1)), group_sizes)
-    return functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=_GROUPED_ROWS,
+    placed = ragged_placement(((values, 0), (matrices, 1 if transposed else -1)), group_sizes)
+    numbers = _GROUPED_ROWS_TRANSPOSED if transposed else _GROUPED_ROWS
+    return functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=numbers,
                              precision=precision, out_sharding=placed)
 
 
@@ -337,7 +346,8 @@ def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth
 
 
 def _portable_projection(x: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
-                dtype: Dtype | None, precision: PrecisionLike, out_dtype: Dtype | None = None) -> jax.Array:
+                dtype: Dtype | None, precision: PrecisionLike, out_dtype: Dtype | None = None,
+                transposed: bool = False) -> jax.Array:
     """The grouped projection on `xla_ragged_dot`, in every differentiation mode: `x`'s rows `[rows, in]`
     through each group's matrix of `kernel` `[groups, in, out]`, both cast to `dtype` (flax's promotion
     where None), summed in at least fp32 and rounded once. Its tangent is `dx @ Q(kernel) + Q(x) @
@@ -345,18 +355,19 @@ def _portable_projection(x: jax.Array, kernel: jax.Array, group_sizes: jax.Array
     so an input gradient keeps its input's dtype and a kernel gradient its master's: the portable
     projection `dew.nn.moe.expert_projection`'s XLA route and the GEMM template's portable branch run.
     `out_dtype`, where given, is the dtype its sum rounds to in place of the products' (the template's
-    fp32 accumulator, which its epilogue reads). A protected span (`portable_projection`, bound by its
-    meaning, `_portable_projection_meaning`): each rounded operand and barrier holds a rounding the algebra
-    pass must not move."""
+    fp32 accumulator, which its epilogue reads). `transposed`: each group's matrix `[out, in]`, contracted
+    where it lies (`xla_ragged_dot`'s). A protected span (`portable_projection`, bound by its meaning,
+    `_portable_projection_meaning`): each rounded operand and barrier holds a rounding the algebra pass must
+    not move."""
     x, kernel = promote_dtype(x, kernel, dtype=dtype)
     accumulated = xla_ragged_dot(x, kernel, group_sizes, precision=precision,
-                                 preferred_element_type=at_least_fp32(x.dtype))
+                                 preferred_element_type=at_least_fp32(x.dtype), transposed=transposed)
     return accumulated.astype(out_dtype or x.dtype)
 
 
 def _portable_projection_meaning(x: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
-                                 dtype: Dtype | None, precision: PrecisionLike, out_dtype: Dtype | None = None
-                                 ) -> jax.Array:
+                                 dtype: Dtype | None, precision: PrecisionLike,
+                                 out_dtype: Dtype | None = None, transposed: bool = False) -> jax.Array:
     """What `_portable_projection` is, the meaning its every derivative is JAX's of (`portable_projection`):
     the grouped product of its operands each rounded to the compute dtype (`rounded_operand`, a straight-
     through rounding, so a tangent is never rounded a second time), held in the work dtype (the widest of
@@ -374,13 +385,14 @@ def _portable_projection_meaning(x: jax.Array, kernel: jax.Array, group_sizes: j
     work = at_least_fp32(jnp.result_type(output, x.dtype, kernel.dtype))
     inputs = jnp.asarray(rounded_operand(x.astype(work), compute))
     matrix = jnp.asarray(rounded_operand(kernel.astype(work), compute))
-    summed = xla_ragged_dot(inputs, matrix, group_sizes, precision=precision, preferred_element_type=work)
+    summed = xla_ragged_dot(inputs, matrix, group_sizes, precision=precision, preferred_element_type=work,
+                            transposed=transposed)
     return jax.lax.optimization_barrier(summed.astype(output))
 
 
 portable_projection = bind(
     Statement("test_a_portable_grouped_projection_holds_every_order", meaning=_portable_projection_meaning,
-              nondiff_argnums=(3, 4, 5)),
+              nondiff_argnums=(3, 4, 5, 6)),
     # A protected span: each rounded operand and barrier of its value holds a rounding the algebra pass must
     # not move. Its tangents (`x`'s, the kernel's, the group sizes') scheduled through one barrier, every
     # live floating one a lone one too (`held_together`): each keeps its dtype before the derivative widens

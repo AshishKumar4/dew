@@ -1381,6 +1381,64 @@ def _group_rows(fragment: ds.FileFragment) -> np.ndarray:
     return np.asarray([footer.row_group(group).num_rows for group in range(footer.num_row_groups)], np.int64)
 
 
+class _TableRows:
+    """A table's rows as a read hands them on, one at a time, each value as Arrow spells it in Python
+    (`pa.Table.to_pylist`'s): its columns held chunk by chunk as the read gave them, so a read of a few of
+    its rows copies no column whole (row 19532); a list of numbers (a document's token ids) read off its
+    chunk's buffer into NumPy's Python list of them, the numbers and their Python types Arrow's, where Arrow
+    made a scalar of each (row 16800), and a list still, which a step extends as one (`row["ids"] + [eos]`,
+    row 19534)."""
+
+    def __init__(self, table: pa.Table):
+        self.rows = table.num_rows
+        self._columns = {name: _column_values(column)
+                         for name, column in zip(table.column_names, table.columns, strict=True)}
+
+    def __getitem__(self, index: int) -> Batch:
+        return {name: value(index) for name, value in self._columns.items()}
+
+
+type _Value = Batch | list | str | bytes | int | float | bool | None
+"""A row's value as `_TableRows` hands it on: Arrow's Python value of it."""
+
+
+def _column_values(column: pa.ChunkedArray) -> Callable[[int], _Value]:
+    """`column`'s value at a row (`_TableRows`) as Arrow spells it in Python: a list of integers or of 32- or
+    64-bit floats off its chunk's buffer (`_listed`), the chunk's read prepared as a row of it is first
+    read; any other value Arrow's own."""
+    kind = column.type
+    if not ((pa.types.is_list(kind) or pa.types.is_large_list(kind)) and (
+            pa.types.is_integer(kind.value_type) or kind.value_type in (pa.float32(), pa.float64()))):
+        return lambda index: column[index].as_py()
+    starts = np.cumsum([0, *(len(chunk) for chunk in column.chunks)])
+    prepared: dict[int, Callable[[int], _Value]] = {}
+
+    def value(index: int) -> _Value:
+        chunk = int(np.searchsorted(starts, index, side="right")) - 1
+        if chunk not in prepared:
+            prepared[chunk] = _listed(column.chunk(chunk))
+        return prepared[chunk](index - int(starts[chunk]))
+
+    return value
+
+
+def _listed(chunk: pa.ListArray | pa.LargeListArray) -> Callable[[int], _Value]:
+    """A list column's `chunk`'s value at a row: its numbers' Python list off the chunk's buffer, a list that
+    holds a null and an absent one (None) as Arrow spells them."""
+    values, offsets = chunk.values, chunk.offsets.to_numpy()
+    numbers = values.fill_null(0).to_numpy() if values.null_count else values.to_numpy()
+    nulls = values.is_null().to_numpy(zero_copy_only=False) if values.null_count else None
+    absent = chunk.is_null().to_numpy(zero_copy_only=False) if chunk.null_count else None
+
+    def value(index: int) -> _Value:
+        start, stop = offsets[index], offsets[index + 1]
+        if (absent is not None and absent[index]) or (nulls is not None and nulls[start:stop].any()):
+            return chunk[index].as_py()
+        return numbers[start:stop].tolist()
+
+    return value
+
+
 class _ParquetRows(grain.DatasetIterator):
     """A Parquet file's rows in order, one row group's table held at a time, its footer read as it opens
     (`_Footers`), each row group read as `where` filters it; its position the row group it reads and the
@@ -1396,10 +1454,10 @@ class _ParquetRows(grain.DatasetIterator):
     def __next__(self) -> Batch:
         while self.group < self.groups:
             if self.table is None:
-                self.table = self._read(self.group)
-            if self.row < self.table.num_rows:
+                self.table = _TableRows(self._read(self.group))
+            if self.row < self.table.rows:
                 self.row += 1
-                return self.table.slice(self.row - 1, 1).to_pylist()[0]
+                return self.table[self.row - 1]
             self.group, self.row, self.table = self.group + 1, 0, None
         raise StopIteration
 
@@ -1430,14 +1488,14 @@ class _ArrowFragment:
     index: int
 
     @locked_cached_property
-    def table(self) -> pa.Table:
-        return self.source._fragment_table(self.source._piece(self.index))
+    def table(self) -> _TableRows:
+        return _TableRows(self.source._fragment_table(self.source._piece(self.index)))
 
     def __len__(self) -> int:
-        return self.table.num_rows
+        return self.table.rows
 
     def __getitem__(self, index: int) -> Batch:
-        return self.table.slice(index, 1).to_pylist()[0]
+        return self.table[index]
 
     def __getstate__(self) -> Mapping[str, object]:
         return {"source": self.source, "index": self.index}

@@ -4,12 +4,15 @@ inside the loop (row 6739)."""
 import gc
 import sys
 
+import pytest
 from affine_run import dataset
 from recording import RecordingTracker
 from test_trainer import make_trainer
 
 from dew.telemetry.records import StepCompiled
 from dew.training import Observe
+
+pytestmark = pytest.mark.usefixtures("interpreters_collector")
 
 
 class Reported(RecordingTracker):

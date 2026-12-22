@@ -147,9 +147,11 @@ def separate_attention_steps(model, paged: bool, *, kept: bool = False):
 def attention_draw(model):
     """A draw's weights and tokens: rows 0 and 1's fed tokens (four, the idle rows' unread) and row 3's
     prompt (six, its padding's unread)."""
+    initialized = jax.jit(model.init)
+
     def draw(seed):
         rng = np.random.default_rng([0x3A1, seed])
-        return (model.init(jax.random.key(seed), jnp.zeros((1, 4), jnp.int32)),
+        return (initialized(jax.random.key(seed), jnp.zeros((1, 4), jnp.int32)),
                 jnp.asarray(rng.integers(1, VOCAB, ROWS), jnp.int32),
                 jnp.asarray(rng.integers(1, VOCAB, WIDTH), jnp.int32))
     return draw
@@ -469,13 +471,15 @@ def test_a_mixed_calls_decoding_rows_run_the_token_kernel_their_own_decode_call_
 def state_draw(model, *block: int):
     """A draw's weights and tokens: the rows' history, the fed tokens (`block` of them a row where given), the
     two pieces and the next step's."""
+    initialized = jax.jit(model.init)
+
     def draw(seed):
         rng = np.random.default_rng([0x5321, seed])
 
         def ids(*shape):
             return jnp.asarray(rng.integers(1, VOCAB, shape), jnp.int32)
 
-        return (model.init(jax.random.key(seed), jnp.zeros((1, 4), jnp.int32)), ids(STATE_ROWS, 6),
+        return (initialized(jax.random.key(seed), jnp.zeros((1, 4), jnp.int32)), ids(STATE_ROWS, 6),
                 ids(STATE_ROWS, *block), ids(2, PIECE), ids(STATE_ROWS))
     return draw
 

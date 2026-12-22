@@ -64,6 +64,7 @@ from dew.batch import (
     without,
 )
 from dew.layout import Coordinates, coordinates
+from dew.mesh import whole_along
 from dew.nn import categorical
 from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
 from dew.nn.host_memory import BankRow, bank_row, on_host, whole_bank
@@ -342,17 +343,17 @@ def _pairs(batch: Batch, view: Batch, *, xp=jnp) -> _Pairs:
     packed coordinates' first slots (`Coordinates.firsts`) where the views are packed, else the row's
     start. A position of no document (a row's padding) or placed at none (-1) reads none: its place clamped
     to the row's first, which no term reads (`aligned`)."""
-    places = _places(batch, xp=xp)[:, :-1]
+    places = _whole(_places(batch, xp=xp), xp=xp)[:, :-1]
     aligned = places >= 0
     starts = 0
     student, teacher = _documents(batch), _documents(view)
     if student is not None:
-        documents = xp.asarray(student.segments)[:, :-1]
+        documents = _whole(student.segments, xp=xp)[:, :-1]
         aligned = aligned & (documents > 0)
         if teacher is not None and teacher.firsts is not None:
-            firsts = xp.asarray(teacher.firsts)
+            firsts = _whole(teacher.firsts, xp=xp)
             index = xp.clip(documents - 1, 0, firsts.shape[1] - 1)
-            starts = xp.take_along_axis(firsts, index, axis=1)
+            starts = _taken(firsts, index, xp=xp)
     return _Pairs(xp.where(aligned, starts + places, 0), aligned)
 
 
@@ -365,22 +366,36 @@ def _misaligned(batch: Batch, view: Batch, *, xp=jnp) -> tuple:
     host's NumPy and the device read them alike (row 19460). Padding and positions paired with none are not
     read. One check, the host's admission's (`_refuse_misaligned`) and the step's after its `DeviceStep`s
     (`DistillationObjective.admit_device`, row 19426)."""
-    text, own = xp.asarray(batch[TEXT_KEY]), xp.asarray(view[TEXT_KEY])
+    text, own = _whole(batch[TEXT_KEY], xp=xp), _whole(view[TEXT_KEY], xp=xp)
     at, aligned = _pairs(batch, view, xp=xp)
     student, teacher = _documents(batch), _documents(view)
     targets = aligned
     last = own.shape[1] - 1
     held, following = xp.clip(at, 0, last), xp.clip(at + 1, 0, last)
     within = at < last
-    documents = None if student is None else xp.asarray(student.segments)
+    documents = None if student is None else _whole(student.segments, xp=xp)
     if documents is not None:
         targets = targets & (documents[:, 1:] == documents[:, :-1])
     if teacher is not None:
-        segments = xp.asarray(teacher.segments)
+        segments = _whole(teacher.segments, xp=xp)
         paired = segments[:, :1] if documents is None else documents[:, :-1]
-        within = (within & (xp.take_along_axis(segments, held, axis=1) == paired)
-                  & (xp.take_along_axis(segments, following, axis=1) == paired))
-    return at, targets & ~(within & (xp.take_along_axis(own, following, axis=1) == text[:, 1:]))
+        within = (within & (_taken(segments, held, xp=xp) == paired)
+                  & (_taken(segments, following, xp=xp) == paired))
+    return at, targets & ~(within & (_taken(own, following, xp=xp) == text[:, 1:]))
+
+
+def _whole(values, *, xp=jnp):
+    """A row operand of the pairing check `[B, L]`: on the host as it is, in a step whole along its rows
+    where an Explicit axis splits them (`mesh.whole_along`), so its trims by a token slice no split
+    (row 19498)."""
+    return np.asarray(values) if xp is np else whole_along(jnp.asarray(values), 1)
+
+
+def _taken(values, positions, *, xp=jnp):
+    """`values` `[B, L]` at each row's `positions` `[B, K]`: on the host NumPy's gather, in a step the one
+    gather along a row (`gather_positions`), whose rows an Explicit axis splitting them it reads whole
+    (row 19484: a raw gather of a teacher view split over a sequence axis failed to trace)."""
+    return np.take_along_axis(values, positions, axis=1) if xp is np else gather_positions(values, positions)
 
 
 def _refuse_misaligned(batch: Batch, view: Batch) -> None:

@@ -759,22 +759,24 @@ def _scatter_added(params, operands, result, fmt):
 def _ragged_dot(params, operands, result, fmt):
     """A ragged_dot_general's products, exact in float64, summed within their bound in any order
     (`_terms_hold`): the lhs's rows split into consecutive groups of `group_sizes`, either each row times
-    its group's rhs over the contracting axis (a ragged row axis, the rhs grouped) or each group's rows
-    alone summed (a ragged contracting axis, the result grouped), as the product's dimensions state it
-    (`dew.nn.programs.ragged_layout`); a row past every group a zero. Other forms have no contract here."""
+    its group's rhs over the contracting axis (a ragged row axis, the rhs grouped, its matrices held
+    `[depth, width]` or `[width, depth]`) or each group's rows alone summed (a ragged contracting axis, the
+    result grouped), as the product's dimensions state it (`dew.nn.programs.ragged_layout`); a row past
+    every group a zero. Other forms have no contract here."""
     from dew.nn.programs import RaggedLayout, ragged_layout
 
     lhs, rhs, sizes = (np.asarray(value) for value in operands)
     layout = ragged_layout(lhs.ndim, rhs.ndim, params["ragged_dot_dimension_numbers"])
-    if layout not in (RaggedLayout.ROWS, RaggedLayout.GROUPS):
+    if layout is None:
         raise TypeError("a ragged_dot_general of this form")
     group = np.repeat(np.arange(sizes.size), sizes)
     group = np.concatenate([group, np.full(lhs.shape[0] - group.size, -1)])
     flushes = lane().flushes
     left, right = _read(lhs, flushes), _read(rhs, flushes)
-    if layout is RaggedLayout.ROWS:
+    if layout is not RaggedLayout.GROUPS:
         # [rows, columns, terms]: each row times its group's rhs, a row of no group times zeros.
-        weights = np.where(group[:, None, None] >= 0, np.moveaxis(right, 1, 2)[np.maximum(group, 0)], 0.0)
+        held = right if layout is RaggedLayout.ROWS_TRANSPOSED else np.moveaxis(right, 1, 2)
+        weights = np.where(group[:, None, None] >= 0, held[np.maximum(group, 0)], 0.0)
         products = left[:, None, :] * weights
     else:
         # [groups, lhs columns, rhs columns, rows]: each group's rows' products, every other row a zero.

@@ -178,6 +178,71 @@ def test_a_packed_pair_reading_another_documents_view_is_refused_on_the_host_and
         assert not bool(verdict(crossing)), places
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_teacher_view_split_over_an_explicit_sequence_axis_is_admitted_in_the_step():
+    """A step whose `DeviceStep`s pass the host's admission by checks the teacher's view in its own
+    (`admit_device`) where an Explicit sequence axis splits the view's tokens: its pairs read along whole
+    rows (`gather_positions`), a misaligned pair refused, as on one device (row 19484: the raw gather of a
+    sequence-split view failed to trace)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.batch import TEACHER_TEXT
+
+    objective, _ = paired_distillation(tiled=False)
+    rng = np.random.default_rng(19484)
+    batch = prefixed_batch(rng.integers(1, 64, (4, 9)).astype(np.int32),
+                           rng.integers(1, 64, (4, 3)).astype(np.int32))
+    wrong = np.asarray(batch[TEACHER_TEXT]).copy()
+    wrong[1, 3 + 6] = (wrong[1, 3 + 6] % 63) + 1
+    mesh = jax.make_mesh((2, 2), ("fsdp", "sequence"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+
+    def placed(batch):
+        return {name: jax.device_put(value, NamedSharding(mesh, P("fsdp", "sequence") if name == TEACHER_TEXT
+                                                          else P("fsdp")))
+                for name, value in batch.items()}
+
+    with jax.set_mesh(mesh):
+        verdicts = [bool(jax.jit(objective.admit_device)(placed(held)))
+                    for held in (batch, {**batch, TEACHER_TEXT: jnp.asarray(wrong)})]
+    assert verdicts == [True, False], verdicts
+
+
+@pytest.mark.mesh(devices=4)
+def test_packed_views_split_over_an_explicit_sequence_axis_are_admitted_in_the_step():
+    """Packed student tokens and teacher views, every row operand split over an Explicit sequence axis (as a
+    `DeviceStep` leaves them): the step's admission (`admit_device`) reads each whole along its rows before
+    trimming it by a token, admitting the views' pairs and refusing a misaligned one, as on one device
+    (row 19498: a trim of a sequence-split operand failed to trace)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT
+    from dew.layout import coordinates
+
+    objective, _ = paired_distillation(tiled=False)
+    rows = np.ones((2, 1), np.int32)
+    student = rows * np.asarray([10, 11, 12, 13, 20, 21, 22, 23, 24, 25], np.int32)
+    segments, positions = rows * np.asarray([1] * 4 + [2] * 6), rows * np.asarray([*range(4), *range(6)])
+    batch = {TEXT_KEY: student, "text_coordinates": coordinates(
+                 segments=segments, positions=positions, max_segments=10, right_padded=True, xp=np),
+             TEACHER_TEXT: rows * np.asarray([1, 10, 11, 12, 13, 2, 20, 21, 22, 23, 24, 25], np.int32),
+             f"{TEACHER_TEXT}_segment_ids": rows * np.asarray([1] * 5 + [2] * 7, np.int32),
+             f"{TEACHER_TEXT}_positions": rows * np.asarray([*range(5), *range(7)], np.int32),
+             TEACHER_POSITIONS: rows * np.asarray([1, 2, 3, 4, 1, 2, 3, 4, 5, 6], np.int32)}
+    wrong = {**batch, TEACHER_POSITIONS: rows * np.asarray([1, 3, 3, 4, 1, 2, 3, 4, 5, 6], np.int32)}
+    mesh = jax.make_mesh((2, 2), ("fsdp", "sequence"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+
+    def placed(leaf):
+        split = P("fsdp", "sequence") if np.ndim(leaf) == 2 and np.shape(leaf)[1] % 2 == 0 else P("fsdp")
+        return jax.device_put(leaf, NamedSharding(mesh, split))
+
+    with jax.set_mesh(mesh):
+        verdicts = [bool(jax.jit(objective.admit_device)(jax.tree.map(placed, held)))
+                    for held in (batch, wrong)]
+    assert verdicts == [True, False], verdicts
+
+
 def test_a_teacher_reading_its_prompt_by_its_roles_reads_its_own_views():
     """A teacher that reads its prompt by its tokens' roles (`LMObjective(prefix="prompt")`) over its own view
     of records carrying their roles (`Prefixed`): the view carries its roles, its context's an

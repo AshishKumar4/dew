@@ -113,8 +113,9 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
             return jax.lax.dynamic_slice_in_dim(stack, first, group_sizes.shape[0])
         rhs = layer_of(rhs)
         paired = None if paired is None else layer_of(paired)
-    given = (rhs, *(() if paired is None else (paired,)), *beside, *(matrix for _, matrix in chained))
-    matrices = tuple(jnp.swapaxes(each, 1, 2) if transpose_rhs else each for each in given)
+    # A transposed read's matrices as given, `[groups, width, depth]`, each product contracting the depth
+    # where it lies (`xla_ragged_dot`'s and `xla_dot`'s `transposed`), the portable projection's too.
+    matrices = (rhs, *(() if paired is None else (paired,)), *beside, *(matrix for _, matrix in chained))
     rows = ((lhs, *(each for each, _ in chained)) if chained else (lhs,) * len(matrices) if joined is None
             else (lhs, joined))
     epilogue = mosaic_gpu.joined_sum if joined is not None else epilogue
@@ -128,7 +129,8 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         products = tuple(row if prologue is None
                          else prologue(row.astype(compute), *prologue_arrays).astype(compute)
                          for row in rows)
-        accs = tuple(xla_products.portable_projection(product, matrix, group_sizes, compute, precision, wide)
+        accs = tuple(xla_products.portable_projection(product, matrix, group_sizes, compute, precision, wide,
+                                                      transpose_rhs)
                      for product, matrix in zip(products, matrices, strict=True))
     else:
         products = tuple(row if prologue is None else prologue(row, *prologue_arrays).astype(lhs.dtype)
@@ -140,14 +142,15 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         for index, (product, each) in enumerate(zip(products, matrices, strict=True)):
             if dense:
                 # A transposed read's matrix as given (`[width, depth]`), contracted along the depth it holds.
-                matrix = given[index][0].astype(lhs.dtype)
+                matrix = each[0].astype(lhs.dtype)
                 target = (direct_dtype(product, 1, matrix, int(transpose_rhs), dtypes[index], precision, wide)
                           if direct else wide)
                 accs.append(xla_products.xla_dot(product, matrix, transposed=transpose_rhs,
                                                  precision=precision, preferred_element_type=target))
             else:
                 accs.append(xla_products.xla_ragged_dot(product, each.astype(lhs.dtype), group_sizes,
-                                                        precision=precision, preferred_element_type=wide))
+                                                        precision=precision, preferred_element_type=wide,
+                                                        transposed=transpose_rhs))
         accs = tuple(accs)
     accs = (functools.reduce(jnp.add, accs),) if chained else accs
     outs = accs if epilogue is None else as_tuple(epilogue(*accs, *epilogue_arrays))

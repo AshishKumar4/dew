@@ -93,6 +93,7 @@ from dew.telemetry.profile import CaptureOptions
 from dew.telemetry.records import RunRecord, TrialFinished, packages_installed, tracker_json
 from dew.training._fit import FitArguments, validation_suites
 from dew.training.ahead import AheadOfTime, CompiledAhead, fit_plan
+from dew.training.cadence import AtSteps, parse_step_list
 from dew.training.display import TrainingDisplay
 from dew.training.evaluation import EvalSuite, Split, episodic
 from dew.training.phase_passes import PassPolicy, SampledPasses
@@ -180,9 +181,12 @@ class Suite:
     cadence, as `trainer.eval_every` spells one, the run's where None."""
 
     metrics: tuple[MetricConfig, ...] | None = None
-    every: int | str | None = None
+    every: int | str | AtSteps | None = None
 
     def __post_init__(self):
+        # A step list held as its clocked record (`AtSteps`), as `TrainerConfig` holds one (row 19499).
+        if isinstance(self.every, str) and (listed := parse_step_list(self.every)) is not None:
+            object.__setattr__(self, "every", listed)
         # A record carries every sequence as a JSON list; the field is a tuple of metrics' configs.
         if self.metrics is not None:
             object.__setattr__(self, "metrics", tuple(self.metrics))
@@ -190,6 +194,39 @@ class Suite:
             if stray:
                 raise TypeError(f"a suite's metrics are metrics' configs, MetricConfig(functools.partial("
                                 f"Metric, ...)), not {stray!r}")
+
+
+def _clocked_step_lists(fields: Mapping[str, object]) -> Mapping[str, object]:
+    """`fields`, a saved run's record, with each step list an earlier Dew recorded without its clock (a
+    `steps:a,b` literal, or an `AtSteps` record holding no `clock`) held as one stating none
+    (`AtSteps.clock` None): its Dew counted the run's batches or its committed updates, which a batch that
+    commits no update sets apart whatever the run's accumulation, and the record says not which, so the run
+    reads and the list is refused only where a run trains on it (`AtSteps.counted`), never read on a clock
+    it may not have counted (rows 19499, 19531). A list this Dew records names its clock."""
+    def clocked(value):
+        if isinstance(value, str) and value.startswith("steps:") and (listed := parse_step_list(value)):
+            steps = listed.steps
+        elif (isinstance(value, Mapping) and str(value.get("class", "")).endswith("cadence:AtSteps")
+              and isinstance(held := value.get("fields"), Mapping) and "clock" not in held):
+            steps = tuple(held.get("steps", ()))
+        else:
+            return value
+        return registry.to_record(AtSteps(steps, None), AtSteps | None)
+
+    trainer = fields.get("trainer")
+    if isinstance(trainer, Mapping):
+        named = _records.class_record(trainer) is not None
+        held = trainer.get("fields", {}) if named else trainer
+        assert isinstance(held, Mapping)
+        read = {**held, **{name: clocked(held[name]) for name in ("eval_every", "checkpoint_every")
+                           if name in held}}
+        fields = {**fields, "trainer": {**trainer, "fields": read} if named else read}
+    suites = fields.get("suites")
+    if isinstance(suites, Mapping):
+        fields = {**fields, "suites": {
+            name: {**suite, "every": clocked(suite["every"])}
+            if isinstance(suite, Mapping) and "every" in suite else suite for name, suite in suites.items()}}
+    return fields
 
 
 def _metric_class(name: str) -> type:
@@ -1218,6 +1255,7 @@ class RunConfig:
 
         if isinstance(fields.get("model"), Mapping):
             fields = {**fields, "model": earlier_model({"model": fields["model"]})["model"]}
+        fields = _clocked_step_lists(fields)
         # A discrete pass law saved beside a mean and a dispersion, as it was before it took neither.
         fields = {name: SampledPasses.normalize_saved(value) if isinstance(value, dict | list) else value
                   for name, value in fields.items()}
