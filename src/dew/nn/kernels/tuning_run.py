@@ -1630,15 +1630,17 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
     use_settled = collective and _coordination.pool_size() > 1
     with reading(), tuning_evidence.measuring(evidence_target):
         while True:
-            tunes = _cache.KERNEL_TUNES.get_global()
             with (settled_only() if use_settled else contextlib.nullcontext()), seen() as found:
                 lowered = lower()
             reached = reach(found, lowered)
             # Every process the same reach before any returns or raises: one settles only beside its peers.
-            _settle(reached, measurer=measurer, collective=collective, record_settled=use_settled)
+            settlement = _settle(reached, measurer=measurer, collective=collective,
+                                 record_settled=use_settled)
             if measure and not reached.observed and reached.foreign:
                 raise Untunable(reached.foreign)
-            if _cache.KERNEL_TUNES.get_global() == tunes:
+            # What this settlement changed on any rank, as each heard it: the count of tunes is the process's,
+            # which another thread's settlement moves on one rank before its peer reads it.
+            if not settlement.changed:
                 break
     return Tuned(lowered, reached)
 
@@ -1860,15 +1862,23 @@ def _chosen_for(placed: Placement, target: targets.GpuTarget) -> bool:
     return (placed.assumption is None or not placed.assumption.interpreted) and chosen == target
 
 
+class Settlement(NamedTuple):
+    """What a settlement left (`_settle`): how many launches hold a call no pick fits, and whether it changed
+    a launch's config on any rank, on which every rank lowers again."""
+
+    pickless: int
+    changed: bool
+
+
 def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = True,
-            record_settled: bool = False) -> int:
+            record_settled: bool = False) -> Settlement:
     """Install rank zero's choices for the agreed launches and count those with a pickless call.
     Every call must accept the chosen config at its own placement. A change on any rank relowers all."""
-    from dew.nn.kernels.tuning import _SETTLED_PICKS, settled_only
+    from dew.nn.kernels.tuning import settled_only, settled_picks
 
     kind, calls = _agreed_reach(reached, collective=collective)
     if kind is None:
-        return 0
+        return Settlement(0, changed=False)
 
     def decided() -> list[JSON] | None:
         if collective and jax.process_index() != 0:
@@ -1951,7 +1961,7 @@ def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = Tru
     for group, fastest in zip(calls, settled, strict=True):
         op, ba = group[0].launch
         picks, key = op.get_autotuning_cache(kind), ba.autotuning_cache_key
-        agreed_picks = _SETTLED_PICKS.setdefault((_identity(op), kind), _Picks())
+        agreed_picks = settled_picks(_identity(op), kind, _coordination.agreement_stream())
         if fastest is None:
             picks.pop(key, None)
             if record_settled:
@@ -1961,7 +1971,11 @@ def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = Tru
             if record_settled:
                 agreed_picks[key] = fastest
     installed = launched()
-    if (any(_coordination.from_every_process(installed != traced))
-            if collective else (installed != traced)):
+    changed = installed != traced
+    if collective:
+        # A round that hears a peer's failure too, where the peer's settlement ended before it.
+        changed = any(_coordination.agreed_values("settled kernel configs", lambda: installed != traced,
+                                                  bool)[1])
+    if changed:
         _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
-    return sum(any(config is None for config in group) for group in installed)
+    return Settlement(sum(any(config is None for config in group) for group in installed), changed=changed)

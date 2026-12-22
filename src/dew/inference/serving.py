@@ -329,6 +329,9 @@ class PoolPrograms(NamedTuple):
 
     model: nn.Module
     """The model over the pool."""
+    weights: Variables
+    """The served weights' shapes, which each of its programs compiles for: the weights themselves are the
+    server's to free (`Server.release`) while a larger pool's compile behind its steps."""
     formats: Formats
     state: tuple[Slots, Slots]
     """The state's shapes in `formats`, as a step takes it (`state_shapes`)."""
@@ -489,7 +492,7 @@ class Server:
             from dew.nn.kernels import tuning_run
 
             self._tuned_picks = generation.triton_runs() or tuning_run._on_its_tpu()
-            self._over = self._programs(model, shapes)
+            self._over = self._programs(model, shapes, self.variables)
             self._open()
             # Each run by its executable, as the steps are.
             self._movers: dict[str, Callable] = {
@@ -548,12 +551,13 @@ class Server:
         step's reach hold."""
         return call_writes(self.decode_steps, self.rows.placement.plan)
 
-    def _programs(self, model: nn.Module, shapes: Slots) -> PoolPrograms:
-        """The programs the server's steps run over a state of `shapes`, `model`'s: its layout-choosing decode
-        step compiled (`resident_formats`), every other at its first call or before it (`_compiled_for`)."""
+    def _programs(self, model: nn.Module, shapes: Slots, weights: Variables) -> PoolPrograms:
+        """The programs the server's steps run over a state of `shapes`, `model`'s, and `weights`, arrays or
+        their shapes: its layout-choosing decode step compiled (`resident_formats`), every other at its first
+        call or before it (`_compiled_for`)."""
         offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
         formats, chosen = resident_formats(
-            model, self.variables, self.pad_id, self.rows.placement, self.decode_steps, shapes,
+            model, weights, self.pad_id, self.rows.placement, self.decode_steps, shapes,
             state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, self.transforms,
             self.stopping, self.grammar, self.progress, self.sampling.head, pooled=self.pooled,
             weights=self._weight_formats, bindings=self._bindings)
@@ -563,13 +567,14 @@ class Server:
                                                           weights=self._weight_formats))
         # The compile that chose the layout is the decoding step: compiling it again at the
         # formats would repeat the server's largest compile (`resident_formats`).
-        return PoolPrograms(model, formats, state_shapes(shapes, formats), chosen, step, admitting, {}, {})
+        return PoolPrograms(model, shapes_of(weights), formats, state_shapes(shapes, formats), chosen, step,
+                            admitting, {}, {})
 
-    def _shapes_over(self, model: nn.Module) -> Slots:
-        """The shapes of the server's state over `model`'s cache (`opened`)."""
+    def _shapes_over(self, model: nn.Module, weights: Variables) -> Slots:
+        """The shapes of the server's state over `model`'s cache and `weights` (`opened`)."""
         return jax.eval_shape(functools.partial(
             opened, model, pad_id=self.pad_id, slots=self.slots, capacity=self.capacity,
-            plan=self.rows.placement.plan, impl=self.prng, types=self._types), self.variables)
+            plan=self.rows.placement.plan, impl=self.prng, types=self._types), weights)
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -758,19 +763,21 @@ class Server:
         for placement, admission in calls:
             step = over.taken(placement, admission)
             if isinstance(step, Dispatched):
-                step.prepared(over.model, shapes_of(self.variables), self.pad_id, placement,
-                              self.decode_steps, *over.state, admission, self.transforms, self.stopping,
-                              self.grammar, self.progress, self.sampling.head)
+                step.prepared(over.model, over.weights, self.pad_id, placement, self.decode_steps,
+                              *over.state, admission, self.transforms, self.stopping, self.grammar,
+                              self.progress, self.sampling.head)
 
     def _compiled_over(self, part: int, calls: Iterable[tuple[Placement, Admission | None]],
                        smaller: Mapping[int, PoolPrograms]) -> PoolPrograms:
         """What the server runs over a pool of `part` pages a group, compiled for `calls`, its movers and the
         move onto it from each of the `smaller` sizes, by a group's pages, so a pool that grows to it compiles
-        nothing. It reads what the server's steps leave as it is, so it runs beside them."""
+        nothing. It reads what the server's steps leave as it is and no array of its state or weights, so it
+        runs beside them."""
         assert isinstance(self.model, Layered)
         model = self.model.with_kv_cache(dataclasses.replace(
             self.model.kv_cache, pages=laid(part) * self.groups))
-        over = self._programs(model, self._shapes_over(model))
+        weights = self._over.weights
+        over = self._programs(model, self._shapes_over(model, weights), weights)
         self._compiled_for(over, calls)
         self._compiled_movers(over)
         for count, held in smaller.items():
@@ -786,7 +793,7 @@ class Server:
     def _move_onto(self, over: PoolPrograms, held: PoolPrograms) -> Callable:
         """The program that moves the state over `held`'s pool onto `over`'s larger one (`grown_program`),
         compiled: it takes the weights and the state."""
-        return compiled_for(grown_program(over.formats), over.model, shapes_of(self.variables), self.pad_id,
+        return compiled_for(grown_program(over.formats), over.model, over.weights, self.pad_id,
                             self.slots, self.capacity, self.rows.placement.plan, self.prng, self._types,
                             self.groups, joined(*held.state))
 
@@ -1763,7 +1770,8 @@ class Server:
         held, ahead = self.rows.pages[0].count, () if self._ahead is None else (self._ahead[0],)
         part = min((size for size in (*self._ready, *ahead) if size >= part), default=part)
         with self._context():
-            over = self._taken_over(part)
+            # One process that cannot compile them stops each here, none moving its state alone.
+            over, _ = self._agreed("a larger pool's programs", lambda: self._taken_over(part), lambda _: None)
             if held not in over.grown:
                 over.grown[held] = self._move_onto(over, self._over)
             for pages in self.rows.pages:

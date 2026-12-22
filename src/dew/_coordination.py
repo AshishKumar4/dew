@@ -316,6 +316,12 @@ class _Stream(threading.local):
 _stream = _Stream()
 
 
+def agreement_stream() -> str | None:
+    """The stream this thread agrees in (`agreeing_apart`), None the pool's own: what its ranks have agreed in
+    it is this thread's to read, where another stream's rounds may not have reached every rank yet."""
+    return _stream.name
+
+
 @contextlib.contextmanager
 def agreeing_apart(stream: str) -> Iterator[None]:
     """Within the block, this thread's agreements are `stream`'s own rounds, numbered apart from the pool's

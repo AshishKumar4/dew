@@ -95,6 +95,7 @@ from dew.sampling.text import (
     drafting_depths,
     drafting_seeded,
     empty_cache,
+    offloaded_like,
     passes_floor,
     prefill_state,
     rounding_keys,
@@ -784,7 +785,7 @@ def _drafting_admitted(model: nn.Module, params: Variables, pad_id: int, placeme
     held = unflatten_dict({path: resident[path] for path in fresh})
     keys = ran.layout.admitted.keys
     assert keys is not None, "a mixed step carries its requests' keys"
-    opened = with_rounding_keys(unflatten_dict(fresh), keys)
+    opened = with_rounding_keys(offloaded_like(own, unflatten_dict(fresh)), keys)
     if paged:
         opened = continued_rows(
             held, opened, admission.cursors, tables=admission.tables,

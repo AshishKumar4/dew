@@ -1075,13 +1075,19 @@ def banked_task(sampling: Sampling, *, layers: int = 4, devices: int = 1) -> Tex
     return TextGeneration(scanned, banked, RunProcessor(Digits()), sampling=sampling)
 
 
+@pytest.mark.parametrize("drafts", [False, True], ids=["sampled", "drafted"])
 @pytest.mark.parametrize("paged", [True, False], ids=["paged", "dense"])
-def test_an_offloaded_cache_serves_what_a_resident_one_serves(paged):
+def test_an_offloaded_cache_serves_what_a_resident_one_serves(paged, drafts):
     """A server whose keys and values live in host memory (`KVCache.offloaded`, Hugging Face's offloaded
     cache), each layer's brought to the device for its step and written back after it, serves every
     request what the same server over a resident cache serves, its pool held in pinned host memory: the
-    same program over the same values, moved and not recomputed, so the draws are the same bits."""
+    same program over the same values, moved and not recomputed, so the draws are the same bits. So does one
+    drawing speculative blocks, whose prediction depth's own cache lies there too."""
     bound = task()
+    if drafts:
+        model = bound.model.clone(num_nextn_predict_layers=1)
+        bound = TextGeneration(model, initialized(model), RunProcessor(Digits()),
+                               sampling=dataclasses.replace(GREEDY, strategy=Speculative(block=3)))
     resident, offloaded = (Server.from_task(bound, slots=4, capacity=128, admission=2, cache=(
         PagedKV(layout=KVCache(page_size=16, offloaded=held)) if paged else DenseKV(KVCache(offloaded=held))))
                            for held in (False, True))
@@ -1450,6 +1456,97 @@ def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_
     assert laid is not None and laid.page_size is None
 
 
+@pytest.mark.parametrize("rounds, sizes, prepared",
+                         [([(300, 300), (800, 800)], (16, 32), True), ([(300, 800)], (32,), True),
+                          ([(300, 300), (800, 800)], (16, 32), False)],
+                         ids=["a-size-at-a-time", "past-a-size", "compiled-behind"])
+def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared, monkeypatch):
+    """A pool of two rows that begins at eight pages and may hold 32 grows to 16 and then to 32 as its rounds'
+    prompts lengthen, or to 32 at once where one round needs it, its rows' state moved from the size it held:
+    each request draws what it draws alone. Prepared for its prompts (`Server.prepare`), no step compiles at
+    any size; prepared for none, each next size compiles behind the steps in turn."""
+    from process_support import compiled_while
+
+    from dew.inference import serving, serving_caches
+
+    for module in (serving, serving_caches):
+        monkeypatch.setattr(module, "SHARED_PAGES_FROM", 256)
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1)
+    (pool,) = paged_rows(server).pages
+    assert (pool.count, paged_rows(server).most) == (8, 32)
+    if prepared:
+        server.prepare({length for lengths in rounds for length in lengths})
+    grown = []
+    with compiled_while(Server, "step") as compiled:
+        for lengths in rounds:
+            requests = [(str(key + 1) * length, 24) for key, length in enumerate(lengths)]
+            tickets = [server.submit(prompt, budget, key=key)
+                       for key, (prompt, budget) in enumerate(requests)]
+            # The first row seated and drawing, the size compiling behind it, if any, waited for: the second
+            # row then takes its pages of the larger pool.
+            server.step()
+            server.step()
+            if server._ahead is not None:
+                server._ahead[1].join()
+            server.run()
+            grown.append(pool.count)
+            for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+                assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+    assert tuple(grown) == sizes and not server.preempted
+    assert not prepared or not compiled, compiled
+
+
+def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles(monkeypatch):
+    """`Server.release` frees the server's copy of its weights with the pool's next size still compiling
+    behind its steps: that compile takes their shapes alone (it held the arrays until it ended, on the device
+    beside a trainer's step). The process's exit waits for a compile still running, and the server, handed
+    weights again, serves on."""
+    import gc
+    import threading
+    import weakref
+
+    from dew._coordination import stop_at_exit
+    from dew.inference import engine, serving
+
+    lone, server, requests = long_rows(2)
+    server.variables = jax.tree.map(jnp.copy, server.variables)
+    held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.variables)]
+    compiling, released, waited = threading.Event(), threading.Event(), []
+    real = serving.resident_formats
+
+    def slowly(*arguments, **named):
+        if threading.current_thread().name == "serving-pool-ahead":
+            compiling.set()
+            released.wait()
+        return real(*arguments, **named)
+
+    def at_exit(thread, stop, *, timeout):
+        waited.append((thread.name, timeout))
+        return stop_at_exit(thread, stop, timeout=timeout)
+
+    monkeypatch.setattr(serving, "resident_formats", slowly)
+    monkeypatch.setattr(engine, "stop_at_exit", at_exit)
+    server._compile_ahead(2 * paged_rows(server).pages[0].count)
+    assert server._ahead is not None and compiling.wait(60)
+    _, behind, _ = server._ahead
+    ticket = server.submit(requests[0][0][:200], 4, key=0)
+    server.run()
+    ticket.result()
+    server.release()
+    gc.collect()
+    alive = [leaf().shape for leaf in held if leaf() is not None]
+    released.set()
+    behind.join()
+    assert not alive, alive
+    assert waited == [("serving-pool-ahead", None)]
+    server.reload(lone.variables)
+    prompt, budget = requests[0]
+    ticket = server.submit(prompt, budget, key=0)
+    server.run()
+    assert_same_draws(ticket.result(), lone(prompt, budget, key=0))
+
+
 def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_waits_for_it():
     """A server prepared for nothing compiles its pool's next size on a thread of its own once its rows hold
     half the pool, and the steps after take it as it is ready: the stepping thread compiles nothing more, the
@@ -1805,9 +1902,18 @@ def _check_pooled_tuning_dispatch(
     pooled_disp(*arguments)
     assert pooled_collectives == [True], pooled_collectives
 
-    # One dispatcher serves every reach and count of passes a server's decoding step runs at.
-    for step in (small_server._over.decoding, small_server._over.admitting):
-        assert (step.read_picks, step.pooled) == (True, False)
+    # One dispatcher serves every reach and count of passes a server's decoding step runs at, a server's over
+    # several processes settling each beside its peers.
+    def dispatch(over) -> list[tuple[bool, bool]]:
+        return [(step.read_picks, step.pooled) for step in (over.decoding, over.admitting)]
+
+    assert dispatch(small_server._over) == [(True, False)] * 2
+    with pytest.MonkeyPatch.context() as spanning, small_server._context():
+        spanning.setattr(small_server, "pooled", True)
+        weights = small_server._over.weights
+        over = small_server._programs(small_server.model,
+                                      small_server._shapes_over(small_server.model, weights), weights)
+    assert dispatch(over) == [(True, True)] * 2 and pooled_collectives == [True, True], pooled_collectives
 
     tuning._SETTLED_PICKS.clear()
     mp.setattr(_coordination, "pool_size", lambda: 2)

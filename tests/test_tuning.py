@@ -117,7 +117,8 @@ with tuning.reading():
     # Whether every launch of the step has a stored pick, every process taking process 0's (`_settle`).
     with tuning.seen() as traced:
         step().lower(*_shapes(15))
-    settled = bool(traced) and tuning_run._settle(tuning_run.Reach(tuple(traced), ()), measurer=None) == 0
+    reach = tuning_run.Reach(tuple(traced), ())
+    settled = bool(traced) and not tuning_run._settle(reach, measurer=None).pickless
 print(json.dumps([found, settled, path]))
 """
 
@@ -2122,3 +2123,21 @@ def test_a_first_sweep_reads_the_shipped_calibration_and_times_every_unpriced_co
     )
     assert wanted_mix == 2 and set(ranked_mix[:wanted_mix]) == {"fast", "unpriced"}
     assert ranked_mix[-1] == "slow"
+
+
+@pytest.mark.distributed
+def test_a_thread_tuning_beside_another_lowers_as_often_on_every_rank(tmp_path):
+    """Two threads of each of two processes tune a program each at once, one agreeing in a stream of its own,
+    as a server over a pool compiles its next size beside its steps: the main thread's settlement moves the
+    process's count of tunes while process 0's second thread lowers and after process 1's has ended. Every
+    rank lowers each program alike and as many times: the main one again, to the pick process 0 held, and the
+    other's once, where the count sent process 0's round again to an agreement its peer had left."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    reports = run_pool("beside", tmp_path / "pool", 2, script=Path(__file__).with_name("tuning_worker.py"),
+                       timeout=300, cache=tmp_path / "cache", picks=tmp_path, rows="13,40")
+    assert reports[0] == reports[1], reports
+    main, beside = reports[0]["main"], reports[0]["beside"]
+    assert len(main) == 2 and main[0] != main[1] and len(beside) == 1, reports[0]

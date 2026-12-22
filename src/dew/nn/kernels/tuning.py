@@ -46,7 +46,7 @@ from jax._src import config as jax_config, mesh as mesh_lib
 from jax.extend import core as jax_core
 from jax.extend.backend import get_default_device
 
-from dew import _cache, _records
+from dew import _cache, _coordination, _records
 from dew._facts import Held
 from dew._files import Publisher, is_uri, publisher
 from dew._records import JSON
@@ -420,23 +420,37 @@ class _Picks(dict):
 
 
 _PICKS: dict[tuple[tokamax.Op, str], _Picks] = {}
-_SETTLED_PICKS: dict[tuple[tokamax.Op, str], _Picks] = {}
+_SETTLED_PICKS: dict[tuple[str | None, tokamax.Op, str], _Picks] = {}
 _TIMINGS: dict[tuple[tokamax.Op, str], _Picks] = {}
 """Every timing of each op's launches on each GPU model, by key, as its store holds them or this process
 measured them: what a settlement chooses its picks from (`_timings_of`); kept apart from the picks launches
 read (`_PICKS`), which a settlement replaces with the one its calls take, and from `_SETTLED_PICKS`, the
-subset already agreed across ranks in a multi-process pool (row 19118)."""
+subset already agreed across ranks in a multi-process pool (row 19118), by the stream of agreements that
+settled them (`dew._coordination.agreement_stream`): a thread tuning beside another reads none the other has
+agreed on this rank and not yet on its peers."""
 _LOADED: set[str] = set()
 _LOADING = threading.Lock()
 
 
 @contextlib.contextmanager
 def settled_only() -> Iterator[None]:
-    """Within this scope, `get_autotuning_cache` serves only picks settled across the pool (`_SETTLED_PICKS`)
-    by keying `_cache.TUNING_READS` at `2` (distinct from rank-local `1`), so JAX/OuterProgram trace caches
-    from prior rank-local lowerings never bypass pooled discovery (row 19118)."""
-    with _cache.TUNING_READS(2):
+    """Within this scope, `get_autotuning_cache` serves only picks settled across the pool in this thread's
+    stream (`_SETTLED_PICKS`) by keying `_cache.TUNING_READS` at that stream (distinct from rank-local `1`),
+    so JAX/OuterProgram trace caches from prior rank-local lowerings, or another stream's, never bypass
+    pooled discovery (row 19118)."""
+    with _cache.TUNING_READS(_Settled(_coordination.agreement_stream())):
         yield
+
+
+class _Settled(NamedTuple):
+    """What a trace reading a stream's settled picks alone is keyed by (`settled_only`)."""
+
+    stream: str | None
+
+
+def settled_picks(op: tokamax.Op, kind: str, stream: str | None) -> _Picks:
+    """The picks `stream`'s ranks agreed for the launches of `op`'s identity on a `kind` GPU."""
+    return _SETTLED_PICKS.setdefault((stream, op, kind), _Picks())
 
 
 def reads_picks() -> bool:
@@ -889,8 +903,8 @@ class KernelOp(tokamax.Op):
         from dew.nn.kernels.pick_store import _stored_picks
 
         kind = device_kind or Placement.current().device_kind()
-        if _cache.TUNING_READS.value == 2:
-            return _SETTLED_PICKS.setdefault((_identity(self), kind), _Picks())
+        if isinstance(reads := _cache.TUNING_READS.value, _Settled):
+            return settled_picks(_identity(self), kind, reads.stream)
         with _LOADING:
             if kind not in _LOADED:
                 for key, picks in _stored_picks(kind).items():

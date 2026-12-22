@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import logging
 import threading
 import time
 from collections import deque
@@ -30,8 +31,10 @@ from flax.core import FrozenDict
 from jax.experimental.layout import Format
 
 from dew import _cache
-from dew._coordination import agreeing_apart, stop_at_exit
+from dew._coordination import agreed, agreeing_apart, stop_at_exit
 from dew.batch import Variables
+
+_log = logging.getLogger(__name__)
 
 
 class Timed[T](Future[T]):
@@ -165,19 +168,29 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     (`context`), so a program it compiles behind is the one a step traces. As on the foreground path the
     work owns its compilation batch, so it can measure it and try smaller shapes before returning. Over
     several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps agree
-    beside it; every process starts a stream's work alike. The thread and the future its outcome settles."""
+    beside it; every process starts a stream's work alike, and work that fails on one fails on each (`agreed`),
+    so none serves by what its peers lack. The process's exit waits for work still running (`stop_at_exit`),
+    as for any program's compile begun beside its caller (`options.compiling`). The thread and the future its
+    outcome settles."""
     settled_by: Future[T] = Future()
     carried, enter = contextvars.copy_context(), _cache.carried()
+
+    def said() -> None:
+        _log.warning("the process waits to exit for programs a server compiles beside its steps (%s)", name)
 
     def compiled() -> None:
         try:
             with enter(), context(), contextlib.nullcontext() if stream is None else agreeing_apart(stream):
-                outcome = compiling()
+                outcome = compiling() if stream is None else agreed(f"the work of {name}", compiling)
         except BaseException as failure:
             settled_by.set_exception(failure)
         else:
             settled_by.set_result(outcome)
+        finally:
+            withdraw()
+
     thread = threading.Thread(target=carried.run, args=(compiled,), name=name, daemon=True)
+    withdraw = stop_at_exit(thread, said, timeout=None)
     thread.start()
     return thread, settled_by
 
