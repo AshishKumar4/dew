@@ -1094,8 +1094,8 @@ class Server:
         else:
             assert self._state_shapes is not None, "a state moves where rows keep one"
             shapes = entry_shapes(self._state_shapes, rows.width)
-        self._places[kind].move(out, back, rows.pages[0].pool if kind == "page" else rows.states, read=read,
-                                home=home, write=write, shapes=shapes, placed=self.programs.placed)
+        self._places[kind].move(out, back, read=read, home=home, write=write, shapes=shapes,
+                                placed=self.programs.placed)
 
     def run(self) -> None:
         """Step until every queued and running request has resolved. A step that fails stops the server:

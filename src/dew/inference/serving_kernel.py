@@ -1492,14 +1492,15 @@ def _pages_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int:
 
 
 def _gathered(tree: Variables, places: jax.Array, axis_of: Callable[[tuple], int | None]) -> Variables:
-    """Each leaf of `tree` at `places` along its axis `axis_of` names, `[*places.shape, ...]`, the leaf's
-    every other axis after them, so the host keeps each place alike, an offloaded pool's a page at a time
-    (`pages_read`); None for a leaf it names none of."""
+    """Each leaf of `tree` at `places` `[groups, count]` of each group's part along its axis `axis_of` names,
+    `[groups, count, ...]`, the leaf's every other axis after them, so the host keeps each place alike
+    (`_pages_lent`: each group's on its own devices, an offloaded pool's a page at a time); None for a leaf it
+    names none of."""
     def read(path, leaf):
         axis = None if leaf is None else axis_of(path)
         if axis is None:
             return None
-        held = pages_read(leaf, places.reshape(-1), axis)
+        held = jnp.moveaxis(_pages_lent(leaf, places, len(places), axis), axis, 0)
         return held.reshape(*places.shape, *held.shape[1:])
 
     return jax.tree_util.tree_map_with_path(read, tree, is_leaf=lambda x: x is None)
@@ -1507,17 +1508,24 @@ def _gathered(tree: Variables, places: jax.Array, axis_of: Callable[[tuple], int
 
 def _scattered(tree: Variables, places: jax.Array, held: Variables,
                axis_of: Callable[[tuple], int | None]) -> Variables:
-    """`tree` with its `places`, `[groups, count]`, each group's own, set to `held`'s, each leaf
-    `[groups, count, ...]` as `_gathered` reads it along the axis `axis_of` names, an offloaded pool's a
-    page at a time (`pages_written`); a place past the leaf is dropped."""
+    """`tree` with its `places`, `[groups, count]` of each group's part, set to `held`'s, each leaf
+    `[groups, count, ...]` as `_gathered` reads it along the axis `axis_of` names (`_pages_placed`); a place
+    past the part is dropped."""
     def written(path, leaf, values):
         if values is None:
             return leaf
         axis = axis_of(path)
         assert axis is not None
-        return pages_written(leaf, places.reshape(-1), values.reshape(-1, *values.shape[2:]), axis)
+        flat = jnp.moveaxis(values.reshape(-1, *values.shape[2:]), 0, axis)
+        return _pages_placed(leaf, flat, places, len(places), axis)
 
     return jax.tree_util.tree_map_with_path(written, tree, held, is_leaf=lambda x: x is None)
+
+
+def _one_groups(read: Callable, *held: Slots | Variables, count: int) -> Variables:
+    """The shapes `count` places of one group's take as `read` reads them out of `held`."""
+    shapes = jax.eval_shape(read, *held, jax.ShapeDtypeStruct((1, count), jnp.int32))
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype), shapes)
 
 
 def _pooled_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int | None:
@@ -1526,14 +1534,15 @@ def _pooled_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int | None:
 
 
 def _read_pages(resident: Slots, carried: Slots, pages: jax.Array) -> Variables:
-    """The pool's `pages`, each leaf's `[*pages.shape, ...]`, a page's every other axis after it, its heads
-    and under a bank its run's layers (`_pages_axis`); None off the pool (`_gathered`)."""
+    """The pool's `pages`, `[groups, count]` of each group's part, each leaf's `[groups, count, ...]`, a
+    page's every other axis after it, its heads and under a bank its run's layers (`_pages_axis`); None off
+    the pool (`_gathered`)."""
     return _gathered(joined(resident, carried).decoder.cache, pages, _pooled_axis)
 
 
 def page_shapes(resident: Slots, carried: Slots, count: int) -> Variables:
     """The shapes `count` of the pool's pages take as `_read_pages` reads them."""
-    return jax.eval_shape(_read_pages, resident, carried, jax.ShapeDtypeStruct((count,), jnp.int32))
+    return _one_groups(_read_pages, resident, carried, count=count)
 
 
 def _written_pages(resident: Slots, carried: Slots, pages: jax.Array, held: Variables) -> tuple[Slots, Slots]:
@@ -1638,14 +1647,14 @@ def state_programs(formats: Formats, states: Variables) -> tuple[OuterProgram, O
 
 
 def _read_entries(states: Variables, entries: jax.Array) -> Variables:
-    """A row state store's `entries` (`state_programs`' store), each leaf's `[*entries.shape, ...]`, its
-    run's layers after (`row_axis`, `_gathered`); None off the store."""
+    """A row state store's `entries` (`state_programs`' store), `[groups, count]` of each group's part, each
+    leaf's `[groups, count, ...]`, its run's layers after (`row_axis`, `_gathered`); None off the store."""
     return _gathered(states, entries, row_axis)
 
 
 def entry_shapes(states: Variables, count: int) -> Variables:
     """The shapes `count` of a row state store's entries take as `_read_entries` reads them."""
-    return jax.eval_shape(_read_entries, states, jax.ShapeDtypeStruct((count,), jnp.int32))
+    return _one_groups(_read_entries, states, count=count)
 
 
 def _written_entries(states: Variables, entries: jax.Array, held: Variables) -> Variables:

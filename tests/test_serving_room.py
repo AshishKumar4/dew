@@ -112,16 +112,64 @@ def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_
     (`serving_moves.moved`, a server's weights and rows to its prefill mesh and back): where each process
     holds what the move places on it, the parts the same, joined or cut, on the devices or in host memory,
     one process makes the move while the other takes no part (each such array was sent to every device and
-    every host whole); an array whose parts lie with the other process arrives with both moving it."""
+    every host whole); an array whose parts lie with the other process, and one its server laid out for its
+    own steps, arrive with both moving them."""
     from pathlib import Path
 
     from process_support import run_pool
 
     first, last = run_pool("moved", tmp_path, 2, timeout=300,
                            script=Path(__file__).with_name("serving_worker.py"), devices=4)
+    both = dict.fromkeys(("across processes", "laid by columns"), True)
     assert first == dict.fromkeys(("the same parts", "whole", "parts joined", "parts cut and joined",
-                                   "in host memory", "across processes"), True)
-    assert last == {"across processes": True}
+                                   "in host memory"), True) | both
+    assert last == both
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("elsewhere", [True, False], ids=["another device", "the same device"])
+def test_a_weight_laid_for_its_servers_steps_arrives_in_the_default_layout(elsewhere):
+    """A weight its server laid with its depth contiguous, copied onto a prefill mesh
+    (`serving_moves.on_mesh`, as a reload copies the weights it serves): it arrives with its axes in order,
+    as the prefill, compiled over the weights before they were laid, reads it (a copy between devices keeps
+    its source's layout), a weight never laid beside it."""
+    from jax.experimental.layout import Format, Layout
+
+    from dew.inference.serving_moves import on_mesh
+
+    served, other = jax.devices()[:2]
+    lies = jax.sharding.SingleDeviceSharding(served)
+    values = {"laid": np.arange(32, dtype=np.float32).reshape(8, 4), "plain": np.ones((3, 5), np.float32)}
+    held = {"laid": jax.device_put(values["laid"], Format(Layout((1, 0)), lies)),
+            "plain": jax.device_put(values["plain"], lies)}
+    assert held["laid"].format.layout.major_to_minor == (1, 0)
+    copied = on_mesh(held, MeshSpec().build([other if elsewhere else served]))
+    for name, leaf in copied.items():
+        assert leaf.format.layout.major_to_minor == (0, 1), name
+        assert leaf.devices() == {other if elsewhere else served}
+        np.testing.assert_array_equal(leaf, values[name])
+
+
+@pytest.mark.mesh(devices=4)
+def test_each_group_of_a_mesh_moves_its_pages_and_states_on_its_own_devices():
+    """The programs that copy a paged server's prefix pages and row states off the devices and back, over a
+    mesh of four groups of rows: each group's places lie on its own devices, so none holds a collective."""
+    from sharded import collectives
+    from test_serving import hybrid_task
+
+    bound = hybrid_task()
+    with boxed(decoder_axes(bound.model)):
+        bound = bound.bind(place(bound.variables, MeshSpec().build(), Layout(min_shard=1, tolerance=1.0)))
+    server = Server.from_task(bound, slots=8, capacity=64, cache=PagedKV(
+        page_size=4, pages=64, prefix_cache=True, prefix_states=8, host_pages=16))
+    assert server.groups == 4
+    programs = server.programs
+    made, calls = programs._mover_programs(programs.over.formats), programs._mover_calls(*programs.over.state)
+    share = paged_rows(server).width
+    places = jax.ShapeDtypeStruct((server.groups, share), jnp.int32)
+    calls["read_entries"] = (programs.states, places)
+    for name in ("read_pages", "written_pages", "read_entries"):
+        assert not collectives(made[name].executable(*calls[name])), name
 
 
 def long_rows(slots: int, **options):

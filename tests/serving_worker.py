@@ -145,10 +145,12 @@ def mode_lone_store(args) -> dict:
 def mode_moved(args) -> dict:
     """Arrays over one half of each process's devices moved onto a mesh of the other half
     (`serving_moves.moved`): by the first process alone those of which each process holds what the move
-    places on it, the last taking no part; then, by both, one it does not hold. Records of each whether its
-    shards here lie as asked and hold their parts."""
+    places on it, the last taking no part; then, by both, one it does not hold and one laid with its last two
+    axes exchanged. Records of each whether its shards here lie as asked, in the default layout, and hold
+    their parts."""
     import jax
     import numpy as np
+    from jax.experimental.layout import Format, Layout
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
     from dew.inference.serving_moves import moved
@@ -160,17 +162,22 @@ def mode_moved(args) -> dict:
     moves = {"the same parts": (rows, rows, "device"), "whole": (P(), P(), "device"),
              "parts joined": (rows, P("process"), "device"),
              "parts cut and joined": (P("process", "device"), rows, "device"),
-             "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device")}
+             "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device"),
+             "laid by columns": (rows, rows, "device")}
     found = {}
     for name, (lies, asked, memory) in moves.items():
-        if jax.process_index() and name != "across processes":
+        if jax.process_index() and name not in ("across processes", "laid by columns"):
             continue
         array = jax.make_array_from_callback(values.shape, NamedSharding(source, lies, memory_kind=memory),
                                              lambda part: values[part])
+        if name == "laid by columns":
+            array = jax.device_put(array, Format(Layout((1, 0)), array.sharding))
+            assert array.format.layout.major_to_minor == (1, 0)
         placement = NamedSharding(target, asked, memory_kind=memory)
         (arrived,) = moved([array], placement, phase=name)
         found[name] = arrived.sharding == placement and all(
-            np.array_equal(shard.data, values[shard.index]) for shard in arrived.addressable_shards)
+            shard.data.format.layout.major_to_minor == (0, 1)
+            and np.array_equal(shard.data, values[shard.index]) for shard in arrived.addressable_shards)
     return found
 
 
