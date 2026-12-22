@@ -269,6 +269,7 @@ def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_comb
 
     from dew import _cache
     from dew.nn import activations, moe
+    from dew.nn.expert_parameters import BANKED_EXPERTS, at_iteration
     from dew.nn.kernels import combined, generation
 
     # Ragged on both axes, including projections with no depth split.
@@ -292,7 +293,7 @@ def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_comb
     def decode(x, banks, weights, prior):
         params = {name: {'kernel': bank}
                   for name, bank in zip(names, banks, strict=True)}
-        variables = moe.at_iteration({moe.BANKED_EXPERTS: params}, jnp.int32(1))
+        variables = at_iteration({BANKED_EXPERTS: params}, jnp.int32(1))
         # A server's banks laid with each expert's depth contiguous, read where they lie.
         laid = frozenset(('params', name, 'kernel') for name in names) if contiguous else frozenset()
         with moe.inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=laid):

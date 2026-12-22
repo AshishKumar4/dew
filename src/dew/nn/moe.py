@@ -23,8 +23,8 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import ClassVar, NamedTuple, Protocol, runtime_checkable
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import ClassVar, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -36,7 +36,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache, quantization
-from dew.batch import Variables, leaves_by_path
+from dew.batch import Variables
 from dew.mesh import (
     EXPERT_AXIS,
     STAGE_AXIS,
@@ -83,20 +83,34 @@ from .expert_exchange import (
     round_exchange,
     wired_round,
 )
-from .expert_parameters import Layered, _layered, _parameter_specs, _read_parameter, _read_wide
+from .expert_parameters import (
+    BANKED_EXPERTS,
+    EXPERT_AXES,
+    Layered,
+    _layered,
+    _parameter_specs,
+    _read_parameter,
+    _read_wide,
+    over_experts,
+)
 from .expert_routes import (
+    Gathered,
     _combined_routes,
     _combined_with,
     _inverted,
     _permute,
     _routes,
+    _scattered,
     _slot_sums,
     _sums_after,
+    _whole_rows,
     capacity_positions,
     expert_order,
+    gathered,
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
+from .kept_slices import Kept, KeptSite, beside_kept, selected_axes
 from .kernels import formats, gemm, generation, projections
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, RouterCase, routed
@@ -787,79 +801,6 @@ class Router(nn.Module):
         return flat.reshape(selection.shape)
 
 
-BANKED_EXPERTS = 'banked_experts'
-"""The collection a run over a bank in device memory hands its experts' kernels in: each `ExpertLinear`'s
-kernel the bank's whole `[layers, experts, in, out]` and the layer read (`experts_apart`, `at_iteration`),
-read where it lies (`Layered`)."""
-
-
-def expert_kernel(path: tuple[str, ...]) -> bool:
-    """Whether a run's parameter at `path` is an `ExpertMLP`'s expert kernel (`EXPERT_AXES`)."""
-    return len(path) >= 3 and path[-1] == 'kernel' and path[-2] in EXPERT_AXES and path[-3] == 'experts'
-
-
-def holds_experts(params: Mapping) -> bool:
-    """Whether a banked run's `params` hold an `ExpertMLP`'s expert kernels (`experts_apart`)."""
-    return any(map(expert_kernel, leaves_by_path(params)))
-
-
-def experts_apart(variables: Mapping[str, Mapping]) -> dict:
-    """A banked run's `params` and `BANKED_EXPERTS` collections with its experts' kernels moved from the
-    first to the second, at their paths, so the run reads the rest a layer at a time and hands the kernels
-    whole to every layer (`at_iteration`)."""
-    params: dict = {}
-    moved: dict = {}
-    for keys, leaf in leaves_by_path(variables.get('params', {})).items():
-        node = moved if expert_kernel(keys) else params
-        for key in keys[:-1]:
-            node = node.setdefault(key, {})
-        node[keys[-1]] = leaf
-    return {'params': params, BANKED_EXPERTS: moved}
-
-
-def at_iteration(variables: Mapping[str, Mapping], layer: jax.Array) -> dict:
-    """The `BANKED_EXPERTS` collection with `layer`, the layer of the run read, beside each kernel, as
-    its `ExpertLinear` reads them (`Layered`)."""
-    def indexed(tree: Mapping) -> dict:
-        if 'kernel' in tree:
-            return {**tree, 'layer': layer}
-        return {key: indexed(value) for key, value in tree.items()}
-
-    return {BANKED_EXPERTS: indexed(variables.get(BANKED_EXPERTS, {}))}
-
-
-class Gathered(NamedTuple):
-    """Expert-sorted rows read where they lie: row `i` is `tokens[rows[i]]`, slot `slots[i]`, times
-    `scales[i]` where a dispatch scales its input (Llama 4's `scale_inputs`: each slot's routing weight)
-    (`_sorted_locally`'s slots, for a project that takes them: `expert_dispatch`'s `gathered_project`). The
-    expert projections multiply them through the template's gathered rows (`gemm.gemm`'s `gather`: Mosaic
-    GPU's producer reads each slot's token where it lies, no sorted copy of the tokens made, row 1376), a
-    scale in the product's prologue on the rows so read (row 12306), any other use reading them gathered
-    (`gathered`); the last projection writes each row at its slot (`gemm.gemm`'s `scatter`), the slots in
-    token order, or, with no `slots`, its rows in the experts' order as they lie (a dropping combined
-    dispatch's, which sums them at their slots), or, `slots` a `combined.Combined`, its rows weighed and
-    summed into their tokens in its own call (a combined dispatch's). `by_token`, `[tokens, top_k]`, each
-    token's rows (the gather's inverse), where the dispatch states it: the rows' cotangent read at them and
-    summed back into each token wide (`gemm.gemm`'s `gathered`, `routed.routes_summed`), no scatter of its
-    routes' rows into it (row 16705)."""
-
-    tokens: jax.Array
-    rows: jax.Array
-    slots: jax.Array | Combined | None
-    scales: jax.Array | None = None
-    by_token: jax.Array | None = None
-
-
-def gathered(x: jax.Array | Gathered) -> jax.Array:
-    """`x`'s rows, gathered where they are `Gathered`, each times its scale in the tokens' dtype."""
-    if not isinstance(x, Gathered):
-        return x
-    # Rows stating each token's routes (`Gathered.by_token`) gathered with their reverse (`_routes`): no
-    # scatter of the rows' cotangent into the tokens.
-    rows = x.tokens[x.rows] if x.by_token is None else _routes(x.tokens, x.rows, x.by_token)
-    return rows if x.scales is None else rows * x.scales[:, None].astype(rows.dtype)
-
-
 def _streamed(x: jax.Array | Gathered, compute, *, hooked: bool = True
               ) -> tuple[jax.Array, jax.Array | None, dict]:
     """What a projection of `x` hands the GEMM template: its tokens, the rows it gathers of them (None for
@@ -1123,6 +1064,22 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
                      compute)
 
 
+def low_rank_added(out: jax.Array, x: jax.Array | Gathered | formats.MxFp8, update: LowRank | None,
+                   sizes: jax.Array, dtype: Dtype, implementation: str, precision: PrecisionLike,
+                   scatter: jax.Array | None = None) -> jax.Array:
+    """`out`, an expert bank's product (`expert_projection`) of the rows `x`, with an adapter's low-rank
+    `update` of the same rows added where given, each output row where `scatter` places the product's: its
+    factors' products no recipe's, read as stored, its dropout's rows whole."""
+    if update is None:
+        return out
+
+    def project(rows, factor: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
+        return expert_projection(rows, factor, sizes, dtype, implementation, precision, scatter=scatter,
+                                 recipe=False)
+
+    return update.added(out, x if update.key is None else _whole_rows(x, dtype), project, scatter)
+
+
 def adapted_rows(adapted: Callable[..., jax.Array], index: int, rows, product: Callable[..., jax.Array],
                  scatter: jax.Array | Combined | None) -> jax.Array:
     """A last projection's `product` of `rows` with its adapter's update (`adapted`, at its `index`) added to
@@ -1197,14 +1154,6 @@ def _recipe_matrices(kernels: tuple) -> tuple[jax.Array, ...] | None:
             return None
         matrices.append(stack[kernel.layer] if isinstance(kernel, Layered) else stack)
     return tuple(matrices)
-
-
-def _scattered(rows: jax.Array, scatter: jax.Array | Combined | None) -> jax.Array:
-    """A recipe's output `rows` landed as `expert_projection`'s `scatter` says: each at its entry's row (a
-    permutation), weighed and summed into its token (`Combined`), or as they are."""
-    if isinstance(scatter, Combined):
-        return _combined_with(rows, scatter)
-    return rows if scatter is None else jnp.zeros_like(rows).at[scatter].set(rows, unique_indices=True)
 
 
 def _paired_call(paired: tuple, group_sizes: jax.Array, compute: Dtype, implementation: str,
@@ -1288,6 +1237,20 @@ def _recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
         return projections.recipe_takes(*matrix.shape[-2:])
 
 
+def kept_apart(kernels: tuple, kept: tuple[Kept | None, ...], updates: Iterable[LowRank | None],
+               count: int) -> tuple[tuple, tuple[Kept | None, ...]]:
+    """An expert layer's banks (`count` experts') and those of the experts an adapter trains whole (`kept`, a
+    projection each) that run apart from them (`kept_slices.beside_kept`): in a draw, whose bits are the
+    composed bank's where no recipe scales a bank or its rows as one tensor and no update drops its rows.
+    Anywhere else none does, the banks holding them (`KeptSite.composed`)."""
+    site = KeptSite.of(kept, count)
+    banks = [kernel.stack if isinstance(kernel, Layered) else kernel for kernel in kernels]
+    if site is None or (_cache.EXPERT_WIRE.value and not any(map(_recipe_takes_experts, banks))
+                        and all(update is None or update.key is None for update in updates)):
+        return kernels, kept
+    return site.composed(kernels, [own.values for own in kept if own is not None], count), (None,) * len(kept)
+
+
 @contextlib.contextmanager
 def inference_exchanges() -> Iterator[None]:
     """Trace the calls inside as draws (`_cache.EXPERT_WIRE`): a server's step and prefill, a sampler's
@@ -1369,6 +1332,14 @@ class ExpertLinear(nn.Module):
         """An adapter's update of this bank's products (`dew.lora`, `expert_low_rank`); None for none."""
         return None
 
+    def stacked(self) -> tuple[jax.Array | formats.NvFp4 | Layered, LogicalAxes | None]:
+        """The bank and its logical axes (`kept_slices.StackedLeaf`)."""
+        return self.kernel, self.kernel_axes
+
+    def kept(self) -> Kept | None:
+        """The experts of this bank an adapter trains whole (`dew.lora`, `kept_slices`); None for none."""
+        return None
+
 
 type Projected = tuple[jax.Array, tuple[jax.Array, ...]]
 """What an expert layer's projection hands its dispatch (`expert_dispatch`): a row per slot, and the
@@ -1386,11 +1357,6 @@ def admitted_amax(x: jax.Array | Gathered | formats.MxFp8, group_sizes: jax.Arra
     rows = _whole_rows(x, compute)
     admitted = jnp.arange(rows.shape[0]) < jnp.sum(group_sizes)
     return jax.lax.stop_gradient(projections.nvfp4_amax(jnp.where(admitted[:, None], rows, 0)))
-
-
-def _whole_rows(x: jax.Array | Gathered | formats.MxFp8, compute: Dtype) -> jax.Array:
-    """`x`'s rows whole in `compute`: gathered where read where they lie, decoded where quantized."""
-    return x.decoded(compute) if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
 
 
 def expert_dispatch[Parameters](
@@ -1683,6 +1649,7 @@ def _dispatched[Parameters](
     held = jax.tree.unflatten(jax.tree.structure(parameters), stored)
     # Each leaf's narrowest read, a bank's the dispatch's compute dtype (`expert_bank`).
     reads = [output_dtype if expert_bank(axes) else None for axes in parameter_axes]
+    owned = [num_experts // shards if exchanging and over_experts(axes) else None for axes in parameter_axes]
     if exchanging:
         # A device projects its own experts: a bank split over the expert axis as it is, or one held whole
         # with its sum over that axis still to take (a gathered loop's copy) read at its own experts.
@@ -1704,14 +1671,14 @@ def _dispatched[Parameters](
     # whole, and the routing's counts its groups' sizes (`expert_dispatch`'s `sizes`).
     whole = all(mesh.shape[axis] == 1 for entry in tokens[:-1] for axis in mesh_axes(entry))
     counted = sizes if not exchanging and whole else None
-    read = functools.partial(_read_parameter, own_experts=num_experts // shards if exchanging else None)
 
     def body(x, indices, parameters, input_weights, initial, sizes):
         specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
         leaves = jax.tree.leaves(parameters, is_leaf=_layered)
         projected, observed = inner(
             x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
-                                           [read(*leaf) for leaf in zip(leaves, specs, reads, strict=True)]),
+                                           [_read_parameter(*leaf) for leaf in
+                                            zip(leaves, specs, reads, owned, strict=True)]),
             input_weights, **({} if sizes is None else {"sizes": sizes}),
             **({} if initial is None else {"initial": initial}))
         # The largest magnitudes over every device's rows, each stage's its own (a pipeline's stages run
@@ -2050,14 +2017,6 @@ def _exchange_combined[Parameters](
     return combined.reshape(*x.shape[:-1], combined.shape[-1]), observed
 
 
-EXPERT_AXES: Mapping[str, LogicalAxes] = {
-    'gate_proj': ('exp', 'embed', 'mlp'),
-    'up_proj': ('exp', 'embed', 'mlp'),
-    'down_proj': ('exp', 'mlp', 'embed'),
-}
-"""The stacked expert kernels' axes, in the order `ExpertMLP` projects through them."""
-
-
 @dataclasses.dataclass(frozen=True)
 class ExpertProjection:
     """`ExpertMLP`'s projections of its dispatched rows (`expert_dispatch`'s `project`), a record of what
@@ -2076,6 +2035,8 @@ class ExpertProjection:
     delayed: tuple[bool, ...]
     updates: tuple[LowRankSite | None, ...] = ()
     """Each projection's adapter update (`ExpertLinear.low_rank`), its factors past the scales."""
+    kept: KeptSite | None = None
+    """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
     contiguous: bool = False
     """Whether its banks lie depth-contiguous (a server's), each product reading them so (`_laid`)."""
     accepts_mxfp8: ClassVar[bool] = True
@@ -2089,7 +2050,7 @@ class ExpertProjection:
                 or separate_activation(self.activation)
                 or self.activation not in ('swiglu', 'geglu', 'relu2')):
             return None
-        kernels = _one_layer(parameters)
+        kernels = _one_layer(parameters[:len(self.delayed)])
         stacked = isinstance(kernels[0], Layered)
         if any(isinstance(w, Layered) != stacked for w in kernels):
             return None
@@ -2097,12 +2058,18 @@ class ExpertProjection:
         banks = tuple(w.stack if stacked else w for w in kernels)
         if any(isinstance(w, formats.NvFp4) or _recipe_takes_experts(w) for w in banks):
             return None
+        kept = None if self.kept is None else (
+            self.kept, self.kept.banks(kernels, parameters[len(self.delayed):], self.kept.count))
         return routed_vectors.plan(tokens, banks, ids, weights, initial, layer, activation=self.activation,
                                    limit=self.swiglu_limit, dropped=dropped, precision=self.precision,
-                                   dtype=jnp.dtype(self.dtype), contiguous=self.contiguous)
+                                   dtype=jnp.dtype(self.dtype), contiguous=self.contiguous, kept=kept)
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
-                 _expert_ids: jax.Array, parameters: tuple) -> Projected:
+                 expert_ids: jax.Array, parameters: tuple) -> Projected:
+        if self.kept is not None:
+            plain = dataclasses.replace(self, kept=None)
+            return beside_kept(plain, dataclasses.replace(plain, contiguous=False), self.kept,
+                               len(self.delayed), tokens, sizes, expert_ids, parameters)
         kernels = _one_layer(parameters[:len(self.delayed)])
         held = iter(parameters[len(self.delayed):])
         # Each projection's delayed-scaling tensor scale, and the largest magnitude among the rows it
@@ -2123,19 +2090,14 @@ class ExpertProjection:
 
         def linear(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array,
                    scatter: jax.Array | Combined | None = None,
-                   tensor_scale: jax.Array | None = None, factors: bool = False) -> jax.Array:
+                   tensor_scale: jax.Array | None = None) -> jax.Array:
             return jnp.asarray(expert_projection(
                 x, kernel, sizes, self.dtype, self.implementation, self.precision, scatter=scatter,
-                tensor_scale=tensor_scale, recipe=not factors, contiguous=self.contiguous and not factors))
+                tensor_scale=tensor_scale, contiguous=self.contiguous))
 
         def adapted(index: int, x, out: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
-            # A projection's adapter update of the same rows (`LowRank.added`): its factors' products no
-            # recipe's, read as stored, its dropout's rows whole.
-            update = updates[index]
-            if update is None:
-                return out
-            rows = x if update.key is None else _whole_rows(x, self.dtype)
-            return update.added(out, rows, functools.partial(linear, factors=True), scatter)
+            return low_rank_added(out, x, updates[index], sizes, self.dtype, self.implementation,
+                                  self.precision, scatter)
 
         # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
         slots = tokens.slots if isinstance(tokens, Gathered) else None
@@ -2273,15 +2235,18 @@ class ExpertMLP(nn.Module):
                         if narrowed_before_dispatch(kernel, compute) else kernel
                         for name, kernel in zip(names, kernels, strict=True))
         histories = tuple(layer.history for layer in self._projections())
-        # Each projection's adapter update (`ExpertLinear.low_rank`), its factors carried after the scales.
+        # Each projection's adapter update (`ExpertLinear.low_rank`), its factors carried after the scales,
+        # and the experts it trains whole that run apart (`kept_apart`), their matrices last.
         updates = tuple(layer.low_rank() for layer in self._projections())
         held = [update for update in updates if update is not None]
+        kernels, kept = kept_apart(kernels, tuple(layer.kept() for layer in self._projections()), updates,
+                                   self.num_experts)
         contiguous = all(projections.depth_contiguous(projections.kernel_path(getattr(self, name)))
                          for name in names)
         project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,
                                    compute, tuple(history is not None for history in histories),
                                    tuple(None if update is None else update.site for update in updates)
-                                   if held else (), contiguous)
+                                   if held else (), KeptSite.of(kept, self.num_experts), contiguous)
         scales = delayed_scales(histories)
         joined = (initial if initial is not None and not self.scale_inputs
                   and initial.dtype == jnp.dtype(compute) else None)
@@ -2289,8 +2254,11 @@ class ExpertMLP(nn.Module):
         axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
                   for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales),
                 *(axes for update, name in zip(updates, names, strict=True) if update is not None
-                  for axes in update.axes(EXPERT_AXES[name])))
-        factors = tuple(leaf for update in held for leaf in update.leaves())
+                  for axes in update.axes(EXPERT_AXES[name])),
+                *(selected_axes(EXPERT_AXES[name])
+                  for own, name in zip(kept, names, strict=True) if own is not None))
+        factors = (*(leaf for update in held for leaf in update.leaves()),
+                   *(own.values for own in kept if own is not None))
         slots, observed = expert_dispatch(
             project, x, indices, (*kernels, *scales, *factors), axes, num_experts=self.num_experts,
             dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,

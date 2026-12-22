@@ -10,10 +10,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ..attention_residuals import DepthAttention
+from ..expert_parameters import expert_kernel
 from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from ..gemma3n import AltUpLayer
 from ..hyper_connections import stream_head
-from ..moe import expert_kernel
 from ..norms import NormSite
 from ..pass_rules import ResidualReads, residual_reads
 from ..protocols import ReadsReference
@@ -341,7 +341,7 @@ def _head_scope(scope: str) -> bool:
 
 def matrix_usage(decoder: CausalTransformer, path: tuple[str, ...], lengths, *, logits: bool):
     """Native matrix scopes declare head versus trunk work and repeated loop passes; an expert bank's
-    matrices (`moe.expert_kernel`) each token's `top_k` of them, one a slot."""
+    matrices (`expert_parameters.expert_kernel`) each token's `top_k` of them, one a slot."""
     relative = path[1:] if path and path[0] == 'params' else path
     if not relative:
         raise MissingFlopsCount("CausalTransformer adapter matrix has no native scope")

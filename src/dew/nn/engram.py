@@ -40,13 +40,14 @@ import dataclasses
 import functools
 from typing import ClassVar
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_places, valid_order
-from dew.mesh import inferred_like
+from dew.mesh import LogicalAxes, inferred_like
 from dew.nn.activations import logistic
 from dew.nn.blocks import TokenEmbedding, table_rows
 from dew.nn.dense import Dense
@@ -54,6 +55,7 @@ from dew.nn.protocols import ProjectionGroup
 
 from .flops import conv_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
+from .kept_slices import Kept
 from .kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, stated
 from .linear import DepthwiseConv1d, _stream_order, fork_histories, forked_conv, held_conv1d
 from .norms import RMSNorm
@@ -469,7 +471,8 @@ class ShardedTable(nn.Module):
     """A table of `rows` stored in `parts` equal row shards, one `[parts, rows / parts, features]` leaf at
     `embed/embedding`, which a load stacks from the shards and an export writes back shard by shard
     (`decoder_parts.expert_slot`); a lookup reads the rows in order. The rows are gathered in the
-    table's storage dtype and cast after, so the table itself is never cast whole."""
+    table's storage dtype and cast after, so the table itself is never cast whole; those of the parts an
+    adapter trains whole are its own (`Embedded.kept`)."""
 
     parts: int
     rows: int
@@ -477,9 +480,18 @@ class ShardedTable(nn.Module):
 
     @nn.compact
     def __call__(self, ids, dtype: Dtype | None = None):
-        table = Embedded(self.parts, self.rows // self.parts, self.features, name='embed')()
+        embed = Embedded(self.parts, self.rows // self.parts, self.features, name='embed')
+        table, _ = embed.stacked()
         flat = table.reshape(self.rows, self.features)
-        return table_rows(flat, ids, flat.dtype if dtype is None else dtype)
+        looked = table_rows(flat, ids, flat.dtype if dtype is None else dtype)
+        if (held := embed.kept()) is None:
+            return looked
+        parts, kept = held
+        part, row = jnp.divmod(ids, kept.shape[1])
+        own = part[..., None] == jnp.asarray(parts, part.dtype)
+        trained = table_rows(kept.reshape(-1, self.features), jnp.argmax(own, axis=-1) * kept.shape[1] + row,
+                             looked.dtype)
+        return jnp.where(jnp.any(own, axis=-1, keepdims=True), trained, looked)
 
 
 class Embedded(nn.Module):
@@ -489,12 +501,22 @@ class Embedded(nn.Module):
     rows: int
     features: int
 
-    @nn.compact
-    def __call__(self):
-        # Shards partition one vocabulary, not a batch of projection matrices.
-        axes = ('vocab', None, 'embed') if self.parts > 1 else (None, 'vocab', 'embed')
-        init = declared(nn.initializers.normal(1.0), axes)
-        return self.param('embedding', init, (self.parts, self.rows, self.features), jnp.float32)
+    @property
+    def _axes(self) -> LogicalAxes:
+        """Shards partition one vocabulary, not a batch of projection matrices."""
+        return ('vocab', None, 'embed') if self.parts > 1 else (None, 'vocab', 'embed')
+
+    def setup(self):
+        self.embedding = self.param('embedding', declared(nn.initializers.normal(1.0), self._axes),
+                                    (self.parts, self.rows, self.features), jnp.float32)
+
+    def stacked(self) -> tuple[jax.Array, LogicalAxes]:
+        """The table's shards and their logical axes (`kept_slices.StackedLeaf`)."""
+        return self.embedding, self._axes
+
+    def kept(self) -> Kept | None:
+        """The shards an adapter trains whole (`dew.lora`, `kept_slices`); None for none."""
+        return None
 
 
 class PLELayer(nn.Module):

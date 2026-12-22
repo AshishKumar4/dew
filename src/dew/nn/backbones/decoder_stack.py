@@ -41,12 +41,13 @@ from .. import in_backward
 from ..attention_residuals import PassRead, PeriodReads, ReadBank, SpanCarry, SpanReads, bank_shifted
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
+from ..expert_parameters import BANKED_EXPERTS, at_iteration, experts_apart, holds_experts
 from ..host_memory import fetched, fetched_at, fetched_row, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
 from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, pooled_as, regrouped_rows
-from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
+from ..moe import ROUTER_COLLECTION
 from ..pass_rules import (
     SAMPLERS,
     WALKS,
@@ -113,7 +114,7 @@ def _apart(held: dict) -> tuple[dict, dict]:
     """A run's read-only variables as its layers read them from their banks: those in host memory, which
     a layer is fetched as a layer at a time, and those in device memory, which each layer reads where they
     lie (`_with`): the expert kernels whole (`BANKED_EXPERTS`, each the run's stack,
-    `dew.nn.moe.experts_apart`) and the rest sliced in the iteration that reads them, where the reading
+    `expert_parameters.experts_apart`) and the rest sliced in the iteration that reads them, where the reading
     fusion takes the slice. Fetched, a layer is a copy the iteration before stages: 1.2 GB a layer at
     Qwen3-30B-A3B's experts, half a decode step on an H100, and 0.29 ms a step of its attention's
     projections, norms and router over 8 layers (OM-1342-cache-experts-2f9c0a176)."""
@@ -130,7 +131,7 @@ def _apart(held: dict) -> tuple[dict, dict]:
 def _with(read, in_place: dict, index):
     """A layer's read-only variables: those fetched for it, and those it reads in place at its `index` in
     the run (`_apart`): its slice of each, and the expert kernels whole beside the index
-    (`dew.nn.moe.at_iteration`)."""
+    (`expert_parameters.at_iteration`)."""
     if not in_place:
         return read
     sliced = merge(read, _layer_slice({name: tree for name, tree in in_place.items()
@@ -1054,7 +1055,7 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     quantized = (not run.is_mutable_collection('params')
                  and holds_quantized(run.variables.get('params', {})))
     # A decoding run whose params it reads alone hands its experts' kernels to each iteration whole beside
-    # its index, which the grouped matmul reads in place (`dew.nn.moe.Layered`), as a bank's run does
+    # its index, which the grouped matmul reads in place (`expert_parameters.Layered`), as a bank's run does
     # (`_apart`): sliced by the scan, each layer's experts were copied out every step, 45% of a
     # Qwen3-30B-A3B decode step on an H100 (row 1346). A training or non-decode run scans them on their layer
     # axis: broadcast whole as a scan constant, reverse mode accumulates full-stack cotangents per layer and
