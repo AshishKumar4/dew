@@ -716,7 +716,7 @@ def store_rows(o_smem, o_gmem, row_start, first, stored, column, most: int, leas
 def swizzled_rows_out(smem, o_gmem, row_start, first, stored, column, *, swizzle: int) -> None:
     """Rows `first` to `first + stored` of `smem` (`[rows, width]`, staged at `swizzle` bytes:
     `swizzling.staged`) to `o_gmem` at row `row_start + r` and `column`, by the warpgroup's threads, each a
-    16-byte piece of a row at a time read where the staging's swizzle put it (`swizzling.staged_address`)
+    16-byte piece of a row at a time read where the staging's swizzle put it (`swizzling.TracedStaging`)
     and its global store predicated on its row being stored: the copy reads whole swizzled tiles, where a
     ladder of row copies (`store_rows`) would slice a tile at any row, which a swizzled staging refuses
     below its 8-row tiles (CUTLASS's sm80 epilogue's predicated stores). Done when it returns: the threads

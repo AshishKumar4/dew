@@ -812,11 +812,11 @@ def test_a_step_keeps_what_saves_the_most_work_in_its_room_and_every_process_kee
         said.append(json.loads(json.dumps(value)))
         return [value]
 
-    processes = ((1.0, 160), (0.5, 176))
+    # Alone, neither process keeps a value the other does; together both keep the one worth the most to them.
+    processes = ((0.5, 80), (1.0, 100))
     apart = [keeps(share, room, alone) for share, room in processes]
-    assert apart == [[(down, 80), (gate, 80)], [(down, 40), (gate, 40), (up, 48)]]
-    assert [keeps(share, room, lambda _: said) for share, room in processes] == [
-        [(down, 80), (gate, 80)], [(down, 40), (gate, 40)]]
+    assert apart == [[(down, 40), (gate, 40)], [(up, 96)]]
+    assert [keeps(share, room, lambda _: said) for share, room in processes] == [[(up, 48)], [(up, 96)]]
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():

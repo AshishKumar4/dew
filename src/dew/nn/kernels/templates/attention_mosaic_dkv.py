@@ -451,16 +451,16 @@ def dq_reader_budget(family: mosaic.Family, consumers: int, step: int, width: in
     to it, `BackwardTiles.reader`); the lowered warpgroup an even share of the rest with the compute
     warpgroups but at most the entry share, which it launches with (or `lowered` where certification raised
     it, `BackwardTiles.lowered`); the compute warpgroups what is left. Each moves one way from the entry
-    share to its own (`handoffs.Schedule.run`): the reader's weight beside a compute warpgroup's stepped
-    share, so its split (`resources.role_registers`) gives the reader its own."""
+    share to its own (`handoffs.Schedule.run`): the reader's weight beside a compute warpgroup's exact
+    share, so its split (`resources.role_registers`) gives the reader its own, and what the compute
+    warpgroups leave past `resources.raise_ceiling`."""
     granule = resources.facts().raises().step
     reader = dq_reader_registers(family, step, width) if reader is None else reader
     warpgroups = consumers + len(dq_joined(reads=True)) + 1
     pool = resources.entry_registers(warpgroups) * warpgroups
     even = (pool - reader) // (consumers + 1) // granule * granule
     floor = min(even, pool // warpgroups) if lowered is None else lowered
-    share = (pool - reader - floor) // consumers // granule * granule
-    return ReaderBudget(reader, reader / share, floor)
+    return ReaderBudget(reader, reader * consumers / (pool - reader - floor), floor)
 
 
 def dq_reader_registers(family: mosaic.Family, step: int, width: int) -> int:
