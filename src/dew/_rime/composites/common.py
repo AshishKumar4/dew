@@ -33,7 +33,6 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
     "rime.chunked_prefix_scan",
     "rime.row_chain",
     "rime.reduction",
-    "rime.gemm_bf16_leaf",
     "rime.gemm",
     "rime.grouped_gmm",
     "rime.grouped_tgmm",
@@ -56,7 +55,7 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
     "rime.depthwise_conv1d_fwd",
     "rime.depthwise_conv1d_bwd",
 })
-"""All 36 `rime.*` StableHLO composite names lowered by `librime_xla.a`."""
+"""The `rime.*` StableHLO composite names lowered by `librime_xla.a`."""
 
 
 type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None

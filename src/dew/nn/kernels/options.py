@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unp
 
 import jax
 import numpy as np
+import rime as _rime
 from jax._src import api_util, config as jax_config, core as jax_core, xla_metadata_lib
 from jax._src.array import ArrayImpl
 from jax._src.interpreters import partial_eval, pxla
@@ -223,8 +224,6 @@ def _constant_key(value) -> Hashable:
 
 def _fingerprint(dtype, values: np.ndarray) -> str:
     """An array's fingerprint by its dtype (a key's own, where `values` are its data), shape and content."""
-    from dew import _rime
-
     values = np.ascontiguousarray(values)
     return _rime.blake3_array_fingerprint(str(dtype), [int(d) for d in values.shape], values.tobytes())
 
@@ -258,8 +257,6 @@ def text_digest(lowered: jax.stages.Lowered) -> str:
         if held.text is None:
             from jax._src.interpreters import mlir
 
-            from dew import _rime
-
             module = lowered._lowering.stablehlo()
             with module.context:
                 written = mlir.location_free_bytecode(module.operation.clone(ip=False))
@@ -278,7 +275,6 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     holds a node no process names or the program calls a host callback (`host_callbacks`), which its text
     names by place alone: no file holds it, and each reader takes it as absent (`taken`) or, where it must
     keep it, refuses it naming why."""
-    from dew import _rime
     from dew.nn.kernels.templates import compiling
 
     if called := host_callbacks(lowered):
@@ -371,8 +367,6 @@ def placed(digest: str, devices: Sequence[int] | None) -> str:
     executable."""
     if devices is None:
         return digest
-    from dew import _rime
-
     return _rime.derive_placed_program_key(digest, [int(device) for device in devices])
 
 
