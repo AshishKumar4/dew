@@ -1794,9 +1794,10 @@ def test_a_launch_past_its_ladders_foot_is_certified_at_a_program_fewer():
     its skip) on a compile-only H100, its query/key walk at 64-token chunks certified as a run's step
     certifies it: planned at three programs a multiprocessor, its consumers spilled at every rung of its
     producer's ladder, it holds at a program fewer and is kept unspilled. At three programs it raised
-    Unfitted (row 6718). Its training call's own tiles take 128-token chunks there, whose walk holds from its
-    first compile, no rung asked; at heads of 32 (tests/test_declared_cells_memory.py's guard's) its memories
-    in two limbs (`mainloop.Call.limbed`, row 7877) plan the walk at two programs itself."""
+    Unfitted (row 6718), and the program fewer is its next compile. Its training call's own tiles take
+    128-token chunks there, whose walk holds from its first compile, no rung asked; at heads of 32
+    (tests/test_declared_cells_memory.py's guard's) its memories in two limbs (`mainloop.Call.limbed`, row
+    7877) plan the walk at two programs itself."""
     from dew.nn.kernels.generation import compile_only_gpus
 
     heads, width, state, groups = 8, 16, 32, 4
@@ -1824,6 +1825,9 @@ def test_a_launch_past_its_ladders_foot_is_certified_at_a_program_fewer():
     # Rungs are certified one after another: the walk stops at the first that holds.
     held = [each.config.residents.of(name) for each in walked if not each.refused]
     assert held == [2] and settled == walked[-1].config, walked
+    # Every rung its producer has left gives its consumers less, so it takes the program fewer at once (row
+    # 6744): asked rung by rung, this walk compiled nine times.
+    assert len(walked) <= 3, walked
 
 
 @lowers('sm80')
