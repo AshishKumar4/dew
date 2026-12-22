@@ -53,6 +53,27 @@ def test_a_server_prepares_its_prefills_on_a_mesh_of_their_own_running_none():
     assert_same_draws(ticket.result(), lone(PROMPTS[0], 8, key=0))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_prefill_compiled_behind_the_steps_holds_none_of_its_mesh_weights():
+    """A server that prefills on a mesh of its own compiles that prefill over its weights' shapes: a compile
+    behind the steps holds no array, so a release frees the mesh's copy of the weights at once (row 19583:
+    the compile kept them until it ended)."""
+    server = Server.from_task(task(capacity=64), slots=1, capacity=64,
+                              prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+    apart = server.programs.apart
+    assert apart is not None
+    prepared, handed = apart.program.prepared, []
+
+    def watched(*arguments):
+        handed.append(arguments)
+        return prepared(*arguments)
+
+    apart.program.prepared = watched
+    server.prepare([8])
+    assert handed
+    assert not [leaf for leaf in jax.tree.leaves(handed) if isinstance(leaf, jax.Array)]
+
+
 @pytest.mark.distributed
 @pytest.mark.parametrize("paged, interleaved, prefill",
                          [(False, False, False), (True, False, False), (False, True, False),

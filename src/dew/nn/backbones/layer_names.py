@@ -240,6 +240,21 @@ def stacked_rows(rows: Sequence, shape: tuple[int, ...]):
     return jnp.stack(rows).reshape((*shape, *jnp.shape(rows[0])))
 
 
+@dataclasses.dataclass(frozen=True)
+class Stacked:
+    """`stacked_rows`' leaf before it is made: a run's `rows`, in `StackView.stage_form`'s order, and the
+    `leading` shape they fill, for the one write that stacks them where the bank is served
+    (`dew.inference.engine.reloaded`)."""
+
+    rows: Sequence
+    leading: tuple[int, ...]
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        # A host table's rows may be handed at several placements' paddings: the longest of them.
+        return (*self.leading, *(max(sizes) for sizes in zip(*map(np.shape, self.rows), strict=True)))
+
+
 def scanned_store(model, variables: Variables, *, stack: RowStack = stacked_rows) -> Variables:
     """`variables`, a store held a layer at a time, with every run `model`'s scan on one stage reads stacked
     by stage as that scan reads it in place (`staged_runs` over `StagedStacks.stage_sites` at one stage, its
@@ -279,12 +294,14 @@ def staged_runs(sites: Sequence, variables: Variables, *, stack: RowStack = stac
     return stored
 
 
-def restaged(sites: Sequence, variables: Variables, served: Variables) -> Variables:
+def restaged(sites: Sequence, variables: Variables, served: Variables, *,
+             stack: RowStack = stacked_rows) -> Variables:
     """`variables`, a store held a layer at a time (`stored_layers`'), laid out as `served` holds them
     (`Server.reload`): in each collection `served` holds a run of `sites` stacked by stage in, below the
     site's root and namespace, each run stacked so (`StackView.stage_form`, over the stages `served` stacks
     it over), but the leaves `served` keeps on a run's layers apart from it, which stay there (a frozen base
-    beside a one-stage state's trained leaves); `stored_layers`' inverse over `served`'s form. A store
+    beside a one-stage state's trained leaves); `stored_layers`' inverse over `served`'s form, each run's
+    rows stacked by `stack` (where they lie by default, or not yet: `Stacked`). A store
     `served` holds otherwise is returned as it is, which the caller's check against `served` refuses."""
     stored = dict(variables)
     for site in sites:
@@ -292,13 +309,13 @@ def restaged(sites: Sequence, variables: Variables, served: Variables) -> Variab
 
         def collections_at(tree, view=site.view, namespace=site.namespace, held=held):
             return {name: _at(collection, namespace, functools.partial(
-                _restaged, view, name, _below(held.get(name, {}), namespace)))
+                _restaged, view, name, _below(held.get(name, {}), namespace), stack=stack))
                     for name, collection in tree.items()}
         stored = _at(stored, site.root, collections_at)
     return stored
 
 
-def _restaged(view, collection: str, served, node):
+def _restaged(view, collection: str, served, node, *, stack: RowStack):
     """`node`, `collection`'s subtree where a stack is stored a layer at a time, laid out as `served`, its
     subtree where the served store holds it, does (`restaged`)."""
     if not isinstance(node, Mapping) or not isinstance(served, Mapping) or 'stages' not in served:
@@ -314,7 +331,7 @@ def _restaged(view, collection: str, served, node):
             kept[name] = traverse_util.unflatten_dict(beside)
         if stacked := {keys: leaf for keys, leaf in leaves if keys not in apart}:
             staged[name] = traverse_util.unflatten_dict(stacked)
-    return {**kept, **view.stage_form(collection, staged, stacked_rows)}
+    return {**kept, **view.stage_form(collection, staged, stack)}
 
 
 def _staged(view, collection: str, stack: RowStack, node):

@@ -54,10 +54,11 @@ def served(kind: str, key: int = 0) -> TextGeneration:
         temperature=0.0, strategy=Speculative(block=3) if depths else None))
 
 
-def opened(task: TextGeneration, path, *, pages: int = 40, slots: int = 2, **cache) -> Server:
+def opened(task: TextGeneration, path, *, pages: int = 40, page_size: int = 4, slots: int = 2,
+           capacity: int = 64, **cache) -> Server:
     """A server of `task` that keeps its prefixes under `path`, over a pool of `pages` pages."""
-    return Server.from_task(task, slots=slots, capacity=64, cache=PagedKV(
-        page_size=4, pages=pages, prefix_cache=True, prefix_store=path, **cache))
+    return Server.from_task(task, slots=slots, capacity=capacity, cache=PagedKV(
+        page_size=page_size, pages=pages, prefix_cache=True, prefix_store=path, **cache))
 
 
 def drawn(server: Server, *prompts: list[int]) -> list:
@@ -229,10 +230,7 @@ def test_a_pool_compiled_ahead_counts_the_pages_a_waiting_request_still_reads(tm
     task = served("attention")
     prompt = [1 + 5 * place % 12 for place in range(100)]
 
-    def opening() -> Server:
-        return Server.from_task(task, slots=2, capacity=128, cache=PagedKV(
-            page_size=4, pages=64, prefix_cache=True, prefix_store=tmp_path))
-
+    opening = functools.partial(opened, task, tmp_path, pages=64, capacity=128)
     earlier = opening()
     # A page is stored once a second request reads it.
     drawn(earlier, prompt)
@@ -492,6 +490,35 @@ def test_a_store_holds_at_most_what_every_server_that_shares_it_allows(larger, t
     (tmp_path / f".prefix.most-{size}-{'0' * 16}").touch()
     stored(free, range(12, 24))
     assert held() >= 12 * size
+
+
+def test_a_waiting_requests_steps_are_planned_for_every_page_its_read_may_stop_at(tmp_path):
+    """The admitting steps a waiting request's prompt comes to (`Server._waiting_sizes`, what a pool compiles
+    behind the steps), its prefix being read from the store: the one its whole read leaves, its whole prompt
+    where the first page proves gone, and each between where a later one does (row 19582: the thread that
+    serves compiled those as it met them)."""
+    short = served("attention")
+    task = TextGeneration(short.model.clone(max_seq_len=512), short.variables, sampling=short.sampling)
+
+    opening = functools.partial(opened, task, tmp_path, slots=1, capacity=512, page_size=32)
+    prompt = [1 + 7 * place % 12 for place in range(481)]
+    earlier = opening()
+    drawn(earlier, prompt)
+    drawn(earlier, prompt)
+    written(earlier)
+    server = opening()
+    with unread(tmp_path):
+        server.submit(prompt, BUDGET, key=0)
+        server.step()
+        assert server.awaiting
+        planned = set(server._waiting_sizes())
+        (row,) = server._waiting.queue
+        assert row.fetch is not None and row.fetch.pages == 15
+        for start in range(0, 481, 32):
+            left = server.sizes.admitted([(row, server._pieces(row, start=start))], 1)
+            assert {tuple(size) for size in left} <= planned, start
+    assert len({size[1] for size in planned}) > 2
+    server.run()
 
 
 @attending("reference")
