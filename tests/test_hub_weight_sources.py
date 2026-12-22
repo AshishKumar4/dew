@@ -13,15 +13,25 @@ from safetensors.numpy import save_file
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hf" / "llama-tiny"
 REFUSED = """
+import json
 import sys
 from dew.interop import Pretrained
-try:
-    Pretrained.load(sys.argv[1], dtype="float32", packed_weights=True)
-except ValueError:
-    sys.exit(0)
-sys.exit("the load was not refused")
+from dew.nn.dex import DifferentialExtension
+for options in json.loads(sys.argv[2]):
+    dex = DifferentialExtension(options.pop("dex")) if "dex" in options else None
+    try:
+        Pretrained.load(sys.argv[1], dtype="float32", dex=dex, **options)
+    except ValueError:
+        continue
+    sys.exit(f"{options} was not refused")
 """
-"""A packed load in a process of its own, which reads `HF_ENDPOINT` as it imports the Hub client."""
+"""Loads each refused, in a process of its own, which reads `HF_ENDPOINT` as it imports the Hub client."""
+
+
+def refused(hub: LocalHub, repo: str, root: Path, *options: dict) -> None:
+    done = subprocess.run([sys.executable, "-c", REFUSED, repo, json.dumps(options)], capture_output=True,
+                          text=True, env=hub_environment(hub, root), check=False)
+    assert done.returncode == 0, done.stderr[-3000:]
 
 
 def test_packed_weights_whose_inputs_would_round_twice_are_refused_off_their_headers(tmp_path):
@@ -39,11 +49,52 @@ def test_packed_weights_whose_inputs_would_round_twice_are_refused_off_their_hea
             "producer": {"name": "modelopt", "version": "0.47.0"}}}))
     files = {name: tmp_path / name for name in ("config.json", "model.safetensors")}
     with LocalHub({"local/packed": files}) as hub:
-        done = subprocess.run([sys.executable, "-c", REFUSED, "local/packed"], capture_output=True, text=True,
-                              env=hub_environment(hub, tmp_path), check=False)
-        assert done.returncode == 0, done.stderr[-3000:]
+        refused(hub, "local/packed", tmp_path, {"packed_weights": True})
         read = hub.sent("local/packed", "model.safetensors")
         assert read and all(served.asked is not None for served in read), read
+
+
+def test_a_hub_gguf_files_header_alone_refuses_what_it_cannot_serve(tmp_path):
+    """Packed weights, or an extension over a layer or a head the model lacks, are refused of a GGUF file on
+    the Hub by its header's ranges, its tensors left there; a load it serves fetches it, and reads the model
+    and the weights the file read off this disk holds."""
+    import gguf
+    import jax
+    from test_gguf import hf_tensors, write_gguf
+
+    from dew.interop import Pretrained
+
+    file, rng = tmp_path / "model.gguf", np.random.default_rng(0)
+    write_gguf(file, "llama", gguf.GGMLQuantizationType.Q8_0, hf_tensors("llama", rng), rng)
+    with file.open("ab") as stream:
+        stream.truncate(file.stat().st_size + (8 << 20))
+    selected = {"gguf_file": file.name}
+    with LocalHub({"local/gguf": {file.name: file}}) as hub:
+        refused(hub, "local/gguf", tmp_path, {**selected, "packed_weights": True},
+                {**selected, "dex": [[64, [0]]]}, {**selected, "dex": [[0, [64]]]})
+        read = hub.sent("local/gguf", file.name)
+        assert read and all(served.asked is not None for served in read), read
+        assert sum(served.sent for served in read) < file.stat().st_size / 2
+        done = subprocess.run([sys.executable, "-c", LOADED, "local/gguf", file.name, str(tmp_path / "out")],
+                              capture_output=True, text=True, env=hub_environment(hub, tmp_path), check=False)
+        assert done.returncode == 0, done.stderr[-3000:]
+    held = Pretrained.load(tmp_path, gguf_file=file.name, dtype="float32")
+    with np.load(tmp_path / "out.npz") as fetched:
+        leaves = jax.tree.leaves(held.variables)
+        assert len(fetched.files) == len(leaves)
+        for name, leaf in zip(fetched.files, leaves, strict=True):
+            np.testing.assert_array_equal(fetched[name], leaf)
+
+
+LOADED = """
+import sys
+import jax
+import numpy as np
+from dew.interop import Pretrained
+held = Pretrained.load(sys.argv[1], gguf_file=sys.argv[2], dtype="float32")
+np.savez(sys.argv[3], *map(np.asarray, jax.tree.leaves(held.variables)))
+"""
+"""A Hub GGUF file loaded in a process of its own, its leaves in order."""
 
 
 TRAIN_DECISION = """

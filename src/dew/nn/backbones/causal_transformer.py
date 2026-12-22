@@ -2100,7 +2100,7 @@ class CausalTransformer(LinearProducts):
     @nn.nowrap
     def with_dex(self, extension: DifferentialExtension | None) -> Self:
         """This decoder with `extension`'s differential on its chosen heads (`dew.nn.dex`), None for none;
-        refused where it names a layer the decoder lacks or extends no heads of."""
+        refused where it names a layer the decoder lacks or extends no heads of, or a head it lacks."""
         extended = self.clone(dex=extension)
         refuse_dex(extended)
         return extended
