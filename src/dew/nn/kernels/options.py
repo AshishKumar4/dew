@@ -493,7 +493,11 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
         attempt.set_running_or_notify_cancel()
         try:
             with enter():
-                attempt.set_result(context.run(compiling.attempted, lowered, None, background=True))
+                def _run():
+                    with _facts.detached():
+                        return compiling.attempted(lowered, None, background=True)
+
+                attempt.set_result(context.run(_run))
         except BaseException as error:
             # Its reader raises it (`attempting`).
             attempt.set_exception(error)
@@ -793,12 +797,15 @@ class _Kept:
     checked: tuple[Facts, Facts] = dataclasses.field(init=False, repr=False)
 
     def __post_init__(self):
+        self.reads = _facts.copied(self.reads)
         self.checked = _apart(self.reads)
 
 
 def _apart(reads: Facts) -> tuple[Facts, Facts]:
-    refused = _facts.of(refusals.refusals_of, reads) | _facts.of(refusals.refusal_snapshot, reads)
-    return refused, {key: fact for key, fact in reads.items() if key not in refused}
+    captured = _facts.copied(reads)
+    refused = {**_facts.of(refusals.refusals_of, captured), **_facts.of(refusals.refusal_snapshot, captured)}
+    return (types.MappingProxyType(refused),
+            types.MappingProxyType({key: fact for key, fact in captured.items() if key not in refused}))
 
 
 def _holds(reads: Facts, snapshot: tuple) -> bool:
@@ -1175,10 +1182,14 @@ class OuterProgram:
         _, refused, reads = joined
         if refused != refusals._snapshot() and not _facts.still(_apart(reads)[0]):
             return self.resolved(*args, **kwargs)[0]
+        captured = _facts.copied(reads)
         for kept in (answer, *self._kept.get(shapes, ())):
-            if kept is None or kept.reads.keys() != reads.keys():
+            if kept is None:
                 continue
-            if all(kept.reads[key][1] == value for key, (_, value) in reads.items()):
+            kept_reads = _facts.copied(kept.reads)
+            if kept_reads.keys() != captured.keys():
+                continue
+            if all(kept_reads[key][1] == value for key, (_, value) in captured.items()):
                 return kept.executable
         return self._compiled_digested(args, kwargs, joined)[0]
 

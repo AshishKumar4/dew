@@ -344,13 +344,13 @@ def reached(values: Sequence[object]) -> tuple[frozenset[str], tuple[Callable | 
                     # A cell its function has yet to fill holds nothing.
                     with contextlib.suppress(ValueError):
                         pending.append(cell.cell_contents)
-                pending.extend([*(part.__defaults__ or ()), *(part.__kwdefaults__ or {}).values()])
+                pending.extend([*(part.__defaults__ or ()), *list((part.__kwdefaults__ or {}).values())])
                 if own_source(part.__module__):
-                    pending.extend(function_reads(part)[1].values())
+                    pending.extend(list(function_reads(part)[1].values()))
             elif isinstance(part, types.MethodType):
                 pending.extend([part.__self__, part.__func__])
             elif isinstance(part, functools.partial):
-                pending.extend([part.func, *part.args, *part.keywords.values()])
+                pending.extend([part.func, *part.args, *list(part.keywords.values())])
             elif isinstance(part, types.BuiltinFunctionType | types.BuiltinMethodType):
                 pending.extend([] if isinstance(part.__self__, types.ModuleType) else [part.__self__])
             elif (inner := inspect.unwrap(part)) is not part:
@@ -442,14 +442,14 @@ def _held(value) -> Sequence[object]:
         elif isinstance(current, (tuple, list, frozenset, set)):
             pending.extend(current)
         elif isinstance(current, Mapping):
-            pending.extend(current.values())
+            pending.extend(list(current.values()))
         elif not isinstance(current, type) and stated_class(type(current)):
             # A plain class of Dew's holds its values as attributes (an objective's criterion, its model): in
             # its `__dict__`, and in the slots its classes declare where they do (a slotted class has none).
             # Respect `Objective._untraced()` exclusions across nested objectives (row 18761).
             skipped = _untraced_names(current)
             if type(current).__dictoffset__:
-                pending.extend(val for name, val in vars(current).items() if name not in skipped)
+                pending.extend(val for name, val in list(vars(current).items()) if name not in skipped)
             pending.extend(getattr(current, name) for name in _slots(type(current))
                            if name not in skipped and hasattr(current, name))
     return found
@@ -495,11 +495,15 @@ class _Tree(Mapping[str, str]):
 
     def __init__(self) -> None:
         self.looked: dict[str, str | None] = {}
+        self._lock = threading.Lock()
 
     def _lookup(self, module: str) -> str | None:
-        if module not in self.looked:
-            self.looked[module] = _located(module)
-        return self.looked[module]
+        with self._lock:
+            if module in self.looked:
+                return self.looked[module]
+        found = _located(module)
+        with self._lock:
+            return self.looked.setdefault(module, found)
 
     @overload
     def get(self, key: str, /) -> str | None: ...

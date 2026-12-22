@@ -720,7 +720,7 @@ def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
                     contexts: Sequence[Enter] | None = None) -> list[Future[R]]:
     """Submit under each source's JAX settings, or this thread's, and a copy of the caller's
     Python context. The tuner reads each candidate's failure separately."""
-    from dew import _cache
+    from dew import _cache, _facts
     from dew.nn.kernels.options import pallas_backends_imported
 
     if not sources:
@@ -730,7 +730,7 @@ def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
         contexts = (_cache.carried(),) * len(sources)
 
     def run(source, enter):
-        with enter():
+        with enter(), _facts.detached():
             return compile_one(source)
 
     with ThreadPoolExecutor(min(len(sources), compile_threads()), thread_name_prefix="dew-compile") as pool:

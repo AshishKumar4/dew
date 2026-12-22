@@ -1034,7 +1034,7 @@ def _named_states() -> Iterator[tuple[str, _TraceState]]:
 
     yield from ((f"{CONTEXT_LABEL}{at}", context) for at, context in enumerate(_CONTEXTS)
                 if context not in RECORDING)
-    yield from ((name, state) for name, state in config.config._value_holders.items()
+    yield from ((name, state) for name, state in list(config.config._value_holders.items())
                 if isinstance(state, config.State) and name not in UNCACHED)
 
 
