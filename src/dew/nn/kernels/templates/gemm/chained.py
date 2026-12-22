@@ -370,10 +370,11 @@ def joined_in_place(pairs: list[tuple[jax.Array, jax.Array]], *, group_sizes=Non
             if 2 * i + 1 not in wanted:
                 dm = None
             else:
-                dm = gemm_t_fn(ri.astype(work), cot, g_sizes, out_dtype=mi.dtype, precision=precision,
+                # A matrix stored transposed takes `dYᵀ X`, in its stored order, no transpose formed.
+                operands_t = (cot, ri.astype(work)) if transpose_rhs else (ri.astype(work), cot)
+                dm = gemm_t_fn(*operands_t, g_sizes, out_dtype=mi.dtype, precision=precision,
                                interpret_on_cpu=interpret_on_cpu)
-                dm = (dm[0].T if transpose_rhs else dm[0]) if dense else (
-                    jnp.swapaxes(dm, 1, 2) if transpose_rhs else dm)
+                dm = dm[0] if dense else dm
             leaves.extend((dr, dm))
         leaves.append(zero_from_primal(operands[-1]))
         return tuple(leaves[index] for index in live)
