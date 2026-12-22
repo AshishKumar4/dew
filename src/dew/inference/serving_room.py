@@ -72,6 +72,20 @@ def fits_now(meshes: Sequence[Sequence[Device]], bounded: Sequence[bool],
     return fits
 
 
+def agreed_fits(sizes: Iterable[AdmittedSize], said: Sequence[Mapping[str, Sequence[Sequence[float]]]]
+                ) -> dict[AdmittedSize, list[Fit]]:
+    """What every process says of each admission of `sizes` that all have compiled (`fits_now`, by its name),
+    in one order on each: on every mesh the least room of any, and the most it places."""
+    fits: dict[AdmittedSize, list[Fit]] = {}
+    for size in sorted(sizes):
+        name = repr(size)
+        of = [held[name] for held in said if name in held]
+        if len(of) == len(said):
+            fits[size] = [Fit(min(times for times, _ in there), int(max(placed for _, placed in there)))
+                          for there in zip(*of, strict=True)]
+    return fits
+
+
 def smaller_sizes(size: AdmittedSize, known: Iterable[AdmittedSize]) -> list[AdmittedSize]:
     """The admissions of `known` that `size` is no smaller than in anything, and else alike: it fits nowhere
     one of them does not."""

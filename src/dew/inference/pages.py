@@ -209,7 +209,7 @@ class States:
             arrived = self._arrived(digest)
             assert arrived is not None, "a state read is one held"
             entry = self._vacated()
-            self.transfers.arrivals.append((arrived, entry))
+            self.transfers.uploads.append((arrived, entry))
             self._by_hash[digest] = entry
         self._pinned.add(entry)
         return entry
@@ -275,11 +275,11 @@ class States:
         return owed
 
     def forget(self) -> None:
-        """Hold no state: the weights that wrote them are replaced."""
+        """Hold no state, and owe no copy of one: the weights that wrote them are replaced."""
+        self.drained()
         self._free.extend(self._by_hash.values())
         self._by_hash.clear()
         self.host.forget()
-        self._pinned.clear()
         self._transient.clear()
         self.withdrawn.clear()
 
@@ -288,14 +288,13 @@ class States:
 class Transfers:
     """The copies of a device store's places, a pool's pages or its row states' entries (`States`), a step
     owes before its program runs. Out first, as the step found them: `spills`, (place, host slot) pairs of
-    places reclaimed, and `stores`, (place, digest) pairs the prefix store keeps. Then back: `uploads`, (host
-    slot, place) pairs a seated prompt reads into a fresh place, and `arrivals`, (entry, place) pairs of what
-    the prefix store read for it."""
+    places reclaimed, and `stores`, (place, digest) pairs the prefix store keeps. Then back: `uploads`,
+    (source, place) pairs a seated prompt reads into a fresh place, from a host slot or from the entry the
+    prefix store read for it, in the order they were owed: a place owed twice holds the last."""
 
     spills: list[tuple[int, int]] = field(default_factory=list)
     stores: list[tuple[int, bytes]] = field(default_factory=list)
-    uploads: list[tuple[int, int]] = field(default_factory=list)
-    arrivals: list[tuple[Entry, int]] = field(default_factory=list)
+    uploads: list[tuple[int | Entry, int]] = field(default_factory=list)
 
 
 OFF_DEVICE = -1
@@ -511,10 +510,7 @@ class Pages:
         held."""
         assert source is not None, "a page off the device is held somewhere"
         page = self._take()
-        if isinstance(source, Entry):
-            self.transfers.arrivals.append((source, page))
-        else:
-            self.transfers.uploads.append((source, page))
+        self.transfers.uploads.append((source, page))
         self._landing[page] = (source, digest)
         self._by_hash[digest] = page
         self._hash_of[page] = digest
@@ -578,19 +574,19 @@ class Pages:
                 self._free.append(page)
 
     def forget(self) -> None:
-        """Share no page written so far: the keys it holds came from other weights.
+        """Share no page written so far: the keys it holds came from other weights, and a copy owed of one,
+        to the store that would name it by the next weights or to the host, is made no more.
 
         Cached pages return to the free list; held pages stay with their
         rows, unnamed, and are freed when those rows release them.
         """
+        self.drained()
         self._free.extend(self._cached)
         self._cached.clear()
         self._by_hash.clear()
         self._hash_of.clear()
-        self._this_step.clear()
         self._transient.clear()
         self._on_host.forget()
-        self._landing.clear()
         if self.states is not None:
             self.states.forget()
 
@@ -611,10 +607,8 @@ class Pages:
             if landing is not None:
                 # Its copy back has not run: the host slot, or the store, keeps the page as it was.
                 source, _ = landing
-                if isinstance(source, Entry):
-                    self.transfers.arrivals.remove((source, page))
-                else:
-                    self.transfers.uploads.remove((source, page))
+                self.transfers.uploads.remove((source, page))
+                if not isinstance(source, Entry):
                     self._on_host.unread(digest, source)
             elif (page in self._transient or not self._spilled(page, digest)) and self.states is not None:
                 self.states.drop(digest)

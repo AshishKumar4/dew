@@ -2,21 +2,25 @@
 from the same weights and nothing computed from others, each request drawing what it draws over the pages the
 server itself holds."""
 
+import dataclasses
 import functools
 import os
+import shutil
 from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn
 from model_support import attending, decoder, initialized
 from serving_support import assert_same_draws, assert_same_generation
 from test_serving import paged_rows
 
 from dew.inference import PagedKV, Server, TextGeneration
-from dew.inference.prefix_store import PrefixStore, store_identity
+from dew.inference.prefix_store import PrefixStore, Settings, store_identity
+from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.numerics import Numerics
+from dew.nn.progress import END, Progress
 from dew.sampling import Sampling, Speculative
 
 SHARED = [1 + 5 * place % 12 for place in range(20)]
@@ -25,10 +29,10 @@ FIRST, SECOND, THIRD = ([*SHARED, *tail] for tail in ((10, 11), (12, 3, 4), (6, 
 BUDGET = 6
 
 
-class Holding(nn.Module):
-    """A user's model that computes with a function it is given."""
+class Scaled(CausalTransformer):
+    """A user's decoder that holds a function of its own."""
 
-    function: Callable
+    scale: Callable[[jax.Array], jax.Array] = jnp.negative
 
 
 def served(kind: str, key: int = 0) -> TextGeneration:
@@ -170,28 +174,83 @@ def test_a_harmed_entry_is_computed_again(harm, tmp_path):
     assert_same_draws(own, task([SECOND], BUDGET, key=0))
 
 
+@attending("reference")
+def test_no_page_of_replaced_weights_is_stored_under_the_next(tmp_path):
+    """A request that shares an earlier prompt's pages is cancelled as it waits, so its step owes the store
+    those pages and runs nothing, and the weights are replaced: a later server of the new weights reads none
+    of them, and draws what those weights draw alone."""
+    task, others = served("attention"), served("attention", key=1)
+    server = opened(task, tmp_path)
+    drawn(server, FIRST)
+    withdrawn = server.submit(SECOND, BUDGET, key=0)
+    server.cancel(withdrawn)
+    server.step()
+    server.reload(others.variables)
+    drawn(server, THIRD)
+    written(server)
+    later = opened(others, tmp_path)
+    (own,) = drawn(later, SECOND)
+    assert later.prefix_hits == 0
+    assert_same_draws(own, others([SECOND], BUDGET, key=0))
+
+
+@attending("reference")
+def test_a_burst_after_a_restart_reads_its_shared_prefix_from_the_store(tmp_path):
+    """More requests at once than the store reads ahead for one by one, all sharing one stored prefix, on a
+    server just opened: its pages are read once for them all, and none computes the prefix again."""
+    task = served("attention")
+    earlier = opened(task, tmp_path)
+    drawn(earlier, FIRST)
+    drawn(earlier, SECOND)
+    written(earlier)
+    later = opened(task, tmp_path, pages=80, slots=8)
+    prompts = [[*SHARED, 1 + at, 2 + at] for at in range(8)]
+    for key, (own, prompt) in enumerate(zip(drawn(later, *prompts), prompts, strict=True)):
+        assert_same_draws(own, task([prompt], BUDGET, key=key))
+    assert later.prefix_hits == len(prompts) * len(SHARED)
+
+
+@attending("reference")
+def test_a_reload_whose_store_cannot_open_leaves_the_server_on_the_weights_it_had(tmp_path):
+    """A reload whose directory in the store cannot be made (its path a file by then) raises before anything
+    is replaced: the server draws on by the weights it had."""
+    task, path = served("attention"), tmp_path / "prefixes"
+    server = opened(task, path)
+    shutil.rmtree(path)
+    path.write_text("")
+    with pytest.raises(OSError):
+        server.reload(served("attention", key=1).variables)
+    (own,) = drawn(server, FIRST)
+    assert_same_draws(own, task([FIRST], BUDGET, key=0))
+
+
 def test_a_stores_directory_is_named_by_all_that_its_keys_depend_on():
-    """A model's settings, its weights' values, the tokens past a page its keys read and the shapes a page
-    takes each name another directory, and an equal model over equal weights the same one; a model holding a
-    function made within another, which nothing outside this process can tell from its like, is refused."""
-    def made_here(value):
-        return value
+    """A model's settings, the precision and the point of its run it is served at, its weights' values, the
+    tokens past a page its keys read, the implementation its rounding keys are of and the shapes a page takes
+    each name another directory, as does a function the model holds by what it closes over, and an equal model
+    over equal weights the same one, whatever pool its cache is laid in."""
+    def scaled(by):
+        return lambda value: value * by
 
     task = served("attention")
     shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.float32)}}
     wider = {"page": {"key": jax.ShapeDtypeStruct((1, 8, 4), np.float32)}}
-    named = functools.partial(store_identity, task.model, task.variables, 0, shapes)
+    settings = Settings(task.model, None, END, None, 0)
+    named = functools.partial(store_identity, variables=task.variables, shapes=shapes)
     nudged = jax.tree.map(lambda leaf: leaf.at[(0,) * leaf.ndim].add(1e-3), task.variables)
-    assert named() == store_identity(served("attention").model, jax.tree.map(jnp.copy, task.variables), 0,
-                                     shapes)
-    names = [named(), store_identity(task.model.clone(rope_theta=5000.0), task.variables, 0, shapes),
-             store_identity(task.model.clone(dtype=jnp.bfloat16), task.variables, 0, shapes),
-             store_identity(task.model, nudged, 0, shapes),
-             store_identity(task.model, task.variables, 2, shapes),
-             store_identity(task.model, task.variables, 0, wider)]
+    pooled = served("attention").model
+    pooled = pooled.with_kv_cache(dataclasses.replace(pooled.kv_cache, page_size=4, pages=80, groups=2))
+    paged = task.model.with_kv_cache(dataclasses.replace(task.model.kv_cache, page_size=4, pages=40))
+    assert named(settings._replace(model=paged)) == store_identity(
+        settings._replace(model=pooled), jax.tree.map(jnp.copy, task.variables), shapes)
+    names = [named(settings), *(named(settings._replace(**changed)) for changed in (
+        {"model": task.model.clone(rope_theta=5000.0)}, {"model": task.model.clone(dtype=jnp.bfloat16)},
+        *({"model": Scaled(vocab_size=16, scale=scale)} for scale in (
+            jnp.negative, scaled(2.0), scaled(3.0))),
+        {"precision": Numerics()}, {"progress": Progress(np.int32(1))}, {"progress": Progress(np.int32(2))},
+        {"prng": "threefry2x32"}, {"lookahead": 2})),
+        named(settings, variables=nudged), named(settings, shapes=wider)]
     assert len(set(names)) == len(names), names
-    with pytest.raises(ValueError):
-        store_identity(Holding(made_here), {}, 0, shapes)
 
 
 def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
@@ -202,15 +261,16 @@ def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
     size = 4 * 4 + 4
     leaves = {name: [np.full((4, 4), index, np.uint8)] for index, name in enumerate(b"abcdef")}
     another = PrefixStore(tmp_path, None, room=8)
-    another.open("others", shapes)
+    others, mine = "0" * 32, "1" * 32
+    another.use(another.opening(others, shapes))
     another.put("page", b"a", leaves[ord("a")])
     another.flush()
     store = PrefixStore(tmp_path, 5 * size, room=8)
-    store.open("mine", shapes)
+    store.use(store.opening(mine, shapes))
     for name in b"bcde":
         store.put("page", bytes([name]), leaves[name])
     store.flush()
-    paths = {name: tmp_path / ("others" if name == ord("a") else "mine") / f"page-{name:02x}"
+    paths = {name: tmp_path / (others if name == ord("a") else mine) / f"page-{name:02x}"
              for name in b"abcdef"}
     for age, name in enumerate(b"abcde"):
         os.utime(paths[name], (1 + age, 1 + age))
@@ -224,3 +284,27 @@ def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
     assert {ord("b"), ord("f")} <= left and ord("a") not in left, left
     assert sum(path.stat().st_size for path in tmp_path.glob("*/*")) <= 5 * size
     assert store.wants("page", b"c") and not store.wants("page", b"b")
+
+
+def test_servers_that_share_a_store_hold_it_to_its_bytes_and_leave_other_files_alone(tmp_path):
+    """Two stores over one directory, each bounded at five entries' bytes and writing eight in turn with the
+    other, hold no more than five between them, and evict no file of anyone else's under the path they were
+    given, however old and however many bytes it takes."""
+    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
+    size = 4 * 4 + 4
+    others = [tmp_path / "datasets" / "images" / "page-00", tmp_path / "datasets" / "page-00",
+              tmp_path / ("2" * 32) / "notes.txt"]
+    for path in others:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes(10 * size))
+        os.utime(path, (1, 1))
+    stores = [PrefixStore(tmp_path, 5 * size, room=8) for _ in range(2)]
+    for index, store in enumerate(stores):
+        store.use(store.opening(f"{index}" * 32, shapes))
+    for entry in range(8):
+        for store in stores:
+            store.put("page", bytes([entry]), [np.full((4, 4), entry, np.uint8)])
+            store.flush()
+            held = [path for index in range(2) for path in (tmp_path / (f"{index}" * 32)).iterdir()]
+            assert 0 < sum(path.stat().st_size for path in held) <= 5 * size
+    assert all(path.stat().st_size == 10 * size for path in others)

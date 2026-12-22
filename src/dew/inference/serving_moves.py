@@ -15,7 +15,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make
 from dew.batch import Variables
 from dew.collective import collective_host
 from dew.inference.pages import Transfers
-from dew.inference.prefix_store import Kind, PrefixStore
+from dew.inference.prefix_store import Entry, Kind, PrefixStore
 from dew.mesh import batch_axes
 from dew.nn.inputs import default_placement
 from dew.nn.scatter import DROPPED
@@ -145,7 +145,7 @@ class Places:
         out = [[group, place] for group, moves in transfers.items()
                for place in dict.fromkeys(place for place, _ in (*moves.spills, *moves.stores))]
         back = [[group, place] for group, moves in transfers.items()
-                for _, place in (*moves.uploads, *moves.arrivals)]
+                for place in dict.fromkeys(place for _, place in moves.uploads)]
         return [out, back]
 
     def move(self, out: Sequence[tuple[int, int]], back: Sequence[tuple[int, int]], per: int, *,
@@ -179,10 +179,10 @@ class Places:
         # Read after every place is out: a slot a copy back reads is none a copy out takes (`HostTier.read`).
         sources: dict[tuple[int, int], list[np.ndarray]] = {}
         for group, moves in self._owed.items():
-            sources.update(((group, place), self._slots[group, slot]) for slot, place in moves.uploads)
-            for entry, place in moves.arrivals:
-                assert entry.leaves is not None, "a prompt is seated over what the store read whole"
-                sources[group, place] = entry.leaves
+            for source, place in moves.uploads:
+                leaves = source.leaves if isinstance(source, Entry) else self._slots[group, source]
+                assert leaves is not None, "a prompt is seated over what the store read whole"
+                sources[group, place] = leaves
         by_group = [[place for owner, place in back if owner == group] for group in range(self.groups)]
         for start in range(0, max(map(len, by_group)), self.share):
             indices = np.full((self.groups, self.share), DROPPED, np.int32)

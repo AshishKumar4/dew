@@ -3,9 +3,11 @@ the server that computed them.
 
 A file holds one prefix page, or one row state a prefix is read with (`dew.inference.pages.States`), named by
 the chained hash of every token its keys depend on (`dew.inference.pages.prefix_hashes`) in a directory named
-by everything else they depend on (`store_identity`): the model's settings, its weights' values, the code that
-computes them, the layout. A server whose weights change reads and writes another directory, so no page
-outlives what computed it, and servers of one model share one.
+by everything else they depend on (`store_identity`): the settings they are served by, the weights' values,
+the code that computes them, the layout. A server whose weights change reads and writes another directory, so
+no page outlives what computed it, and servers of one model share one. Every server counts what the store
+holds in one record, under one lock (`PrefixStore._cleared`), and no file but the store's own is counted or
+evicted (`_files`).
 
 Nothing a step runs waits for a file. A page is written behind the steps, dropped where more wait to be
 written than the store has `room` for, and read ahead of its request's seat, which waits for its own reads as
@@ -17,30 +19,29 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import enum
-import functools
 import hashlib
 import json
 import logging
 import os
+import re
 import shutil
-import sys
-import types
 import zlib
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 from weakref import WeakValueDictionary
 
 import jax
 import numpy as np
+from filelock import FileLock
 from flax import linen as nn
 
-from dew._files import replacing
-from dew._hashing import array_fingerprint
-from dew._records import JSON
+from dew._files import replacing, write_atomically
 from dew.batch import Variables
+from dew.nn.numerics import Numerics
+from dew.nn.progress import Progress
+from dew.nn.protocols import Layered
 
 _log = logging.getLogger(__name__)
 
@@ -87,10 +88,21 @@ def next_read(fetches: Iterable[Fetch | None]) -> None:
         wait(reading, return_when=FIRST_COMPLETED)
 
 
+class Opening(NamedTuple):
+    """A directory of `store` found and ready to be read and written (`PrefixStore.opening`)."""
+
+    store: PrefixStore
+    identity: str
+    leaves: Mapping[Kind, list[tuple[tuple[int, ...], np.dtype]]]
+    """Each kind's leaves' shapes and dtypes, in the order its files hold them."""
+    held: frozenset[str]
+    """The files there, by their paths under the store's."""
+
+
 class PrefixStore:
     """Prefix pages and row states in files under `path`, of at most `most` bytes over every server that
     shares it (None for what its disk holds beyond `dew.data.retention.DISK_HEADROOM`), the least recently
-    read evicted first; at most `room` entries wait to be written. `open` names the directory a server's
+    read evicted first; at most `room` entries wait to be written. `use` names the directory a server's
     weights read and write. Its methods are the serving thread's; its files are its own threads'."""
 
     def __init__(self, path: str | os.PathLike[str], most: int | None, room: int) -> None:
@@ -101,37 +113,34 @@ class PrefixStore:
         """The entries not written, the store having no room for them as they came."""
         self._identity = ""
         self._leaves: Mapping[Kind, list[tuple[tuple[int, ...], np.dtype]]] = {}
-        """Each kind's leaves' shapes and dtypes, in the order its files hold them."""
+        """`Opening.leaves` of the directory in use."""
         self._held: set[str] = set()
         """The files known to be there, by their paths under the store's: those found as a directory opened
         and those written since. One another server wrote since is found by the next to open it."""
         self._writing: set[str] = set()
         """The files waiting to be written, and the one being written."""
         self._entries: WeakValueDictionary[str, Entry] = WeakValueDictionary()
-        self._bytes: int | None = None
-        """The bytes the store holds as its last eviction counted them and its writes added; None before the
-        first write counts them. The writing thread's."""
         self._readers = ThreadPoolExecutor(thread_name_prefix="dew-prefix-read")
         self._writer = ThreadPoolExecutor(1, thread_name_prefix="dew-prefix-write")
 
-    def open(self, identity: str, shapes: Mapping[Kind, Variables]) -> None:
-        """Read and write under `identity` (`store_identity`) from now on, each kind's entry of its `shapes`
-        (one place's)."""
-        self._leaves = {kind: _described(tree) for kind, tree in shapes.items()}
-        largest = max(map(self._size, self._leaves))
+    def opening(self, identity: str, shapes: Mapping[Kind, Variables]) -> Opening:
+        """The directory of `identity` (`store_identity`), made where there is none, each kind's entry of its
+        `shapes` (one place's); what the store reads and writes is as it was until `use` takes it."""
+        leaves = {kind: _described(tree) for kind, tree in shapes.items()}
+        largest = max(map(_filed, leaves.values()))
         if self.most is not None and largest > self.most:
             raise ValueError(f"store_bytes ({self.most}) holds none of this server's prefix entries, of up "
                              f"to {largest} bytes each")
-        self._identity = identity
         directory = self.path / identity
         directory.mkdir(parents=True, exist_ok=True)
         with os.scandir(directory) as files:
-            # A name with a dot is a write in progress (`replacing`), or one a crash left.
-            self._held.update(f"{identity}/{file.name}" for file in files if "." not in file.name)
+            return Opening(self, identity, leaves, frozenset(
+                f"{identity}/{file.name}" for file in files if ENTRY.fullmatch(file.name)))
 
-    def _size(self, kind: Kind) -> int:
-        """The bytes of a `kind`'s file."""
-        return CHECKED + sum(_nbytes(shape, dtype) for shape, dtype in self._leaves[kind])
+    def use(self, opening: Opening) -> None:
+        """Read and write under `opening` from now on."""
+        self._identity, self._leaves = opening.identity, opening.leaves
+        self._held.update(opening.held)
 
     def _name(self, kind: Kind, digest: bytes) -> str:
         return f"{self._identity}/{kind}-{digest.hex()}"
@@ -197,7 +206,7 @@ class PrefixStore:
         except OSError:
             self._held.discard(name)
             return None
-        size = CHECKED + sum(_nbytes(shape, dtype) for shape, dtype in leaves)
+        size = _filed(leaves)
         if len(stored) != size or zlib.crc32(stored[:-CHECKED]) != int.from_bytes(
                 stored[-CHECKED:].tobytes(), "little"):
             self._held.discard(name)
@@ -231,8 +240,6 @@ class PrefixStore:
                     for part in parts:
                         file.write(part)
                     file.write(checksum.to_bytes(CHECKED, "little"))
-                assert self._bytes is not None, "a write counts the store first"
-                self._bytes += size
                 self._held.add(name)
         except OSError as failure:
             _log.warning("a prefix entry was not stored: %s", failure)
@@ -241,15 +248,32 @@ class PrefixStore:
 
     def _cleared(self, size: int) -> bool:
         """Whether the store holds `size` more bytes, once the entries least recently read, of every server's
-        directory, gave way to them. An eviction leaves an eighth of the store free, so a full one walks its
-        files once in that many bytes written."""
+        directory, gave way to them, and counts them as held: every server that shares it counts in one
+        record under one lock, which each write reserves in first. A write that failed or a file removed since
+        leaves the record more than the store holds, never less, and the next walk counts it again. An
+        eviction leaves an eighth of the store free, so a full one walks its files once in that many bytes
+        written."""
         from dew.data.retention import DISK_HEADROOM
 
         self.path.mkdir(parents=True, exist_ok=True)
-        spare = shutil.disk_usage(self.path).free - DISK_HEADROOM
-        if self._bytes is not None and size <= spare and (self.most is None
-                                                          or self._bytes + size <= self.most):
+        record = self.path / ".prefix.bytes"
+        with FileLock(str(self.path / ".prefix.lock")):
+            spare = shutil.disk_usage(self.path).free - DISK_HEADROOM
+            try:
+                held = int(record.read_text())
+            except (FileNotFoundError, ValueError):
+                held = None
+            if held is None or size > spare or (self.most is not None and held + size > self.most):
+                held, most = self._evicted(size, spare)
+                if held + size > most:
+                    write_atomically(record, str(held), durable=False)
+                    return False
+            write_atomically(record, str(held + size), durable=False)
             return True
+
+    def _evicted(self, size: int, spare: int) -> tuple[int, int]:
+        """The bytes the store's files hold and the most they may, the disk having `spare` more to give, once
+        those least recently read gave way where `size` more do not fit."""
         files = sorted(_files(self.path))
         held = sum(found for _, found, _ in files)
         most = held + spare if self.most is None else min(self.most, held + spare)
@@ -257,21 +281,38 @@ class PrefixStore:
             for _, found, path in files:
                 if held + size <= most - most // 8:
                     break
-                # Another server that shares the store may have evicted it first.
+                # A server that reads a damaged file removes it, under no lock.
                 with contextlib.suppress(OSError):
                     path.unlink(missing_ok=True)
                     held -= found
                 self._held.discard(str(path.relative_to(self.path)))
-        self._bytes = held
-        return held + size <= most
+        return held, most
+
+
+IDENTITY = re.compile(r"[0-9a-f]{32}")
+"""A directory's name (`store_identity`)."""
+ENTRY = re.compile(r"(page|state)-[0-9a-f]+")
+"""An entry's name (`PrefixStore._name`)."""
+WRITING = re.compile(r"\.dew-[0-9a-f]+\.tmp")
+"""A write in progress, or one a crash left (`dew._files.replacing`)."""
 
 
 def _files(root: Path) -> Iterator[tuple[int, int, Path]]:
-    """Every file of the store at `root`, its last read and its bytes first; one gone meanwhile is none."""
-    for path in root.glob("*/*"):
-        with contextlib.suppress(OSError):
-            found = path.stat()
-            yield found.st_mtime_ns, found.st_size, path
+    """Every file of the store at `root`, its last read and its bytes first, and none of any other's under it:
+    a path given may hold more than the store. One gone meanwhile is none."""
+    for directory in root.iterdir():
+        if not IDENTITY.fullmatch(directory.name) or not directory.is_dir():
+            continue
+        for path in directory.iterdir():
+            if ENTRY.fullmatch(path.name) or WRITING.fullmatch(path.name):
+                with contextlib.suppress(OSError):
+                    found = path.stat()
+                    yield found.st_mtime_ns, found.st_size, path
+
+
+def _filed(leaves: Iterable[tuple[tuple[int, ...], np.dtype]]) -> int:
+    """The bytes of the file that holds an entry of `leaves`."""
+    return CHECKED + sum(_nbytes(shape, dtype) for shape, dtype in leaves)
 
 
 def _nbytes(shape: tuple[int, ...], dtype: np.dtype) -> int:
@@ -283,75 +324,42 @@ def _described(shapes: Variables) -> list[tuple[tuple[int, ...], np.dtype]]:
     return [(tuple(leaf.shape[1:]), np.dtype(leaf.dtype)) for leaf in jax.tree.leaves(shapes)]
 
 
-def store_identity(model: nn.Module, variables: Variables, lookahead: int,
-                   shapes: Mapping[Kind, Variables]) -> str:
-    """The name of everything a prefix's keys depend on but its tokens: `model`'s settings and the code that
-    computes with them, the values of its `variables` as they are served (an adapter's among them), the
-    tokens past a page its keys read (`dew.inference.pages.Pages.lookahead`) and the `shapes` an entry's
-    leaves take. Every process of a server's mesh calls it together."""
-    from dew._builds import file_digest
+class Settings(NamedTuple):
+    """What a server computes a prefix's keys by beside its weights and the tokens."""
+
+    model: nn.Module
+    """The model over its pool, of whatever size and split over whatever rows: a page is the same page in
+    each."""
+    precision: Numerics | None
+    """The numerics its programs run under (`TextGeneration.precision`): a recipe quantizes other weights and
+    inputs alike."""
+    progress: Progress
+    """The point of the run it serves, which a schedule in the model reads."""
+    prng: str | None
+    """The PRNG implementation of the rows' keys, where the cache rounds by them; None where it does not."""
+    lookahead: int
+    """The tokens past a page its keys read (`dew.inference.pages.Pages.lookahead`)."""
+
+
+def store_identity(settings: Settings, variables: Variables, shapes: Mapping[Kind, Variables]) -> str:
+    """The name of everything a prefix's keys depend on but its tokens: the `settings` they are served by and
+    the code that computes with them, the values of the `variables` as they are served (an adapter's among
+    them) and the `shapes` an entry's leaves take. Refused where a setting has no statement another process
+    could make of it (`dew._stated.stated`). Every process of a server's mesh calls it together."""
     from dew._code import whole_digest
+    from dew._stated import Unestablished, stated
     from dew.checkpoints._integrity import _digest as tree_digest
 
-    modules: set[str] = set()
-    settings = _stated(model, modules)
-    # Dew's own code is digested whole; a model or a setting another module defines, by that module's file.
-    files = {name: vars(module).get("__file__") for name in modules
-             if name.partition(".")[0] != "dew" and (module := sys.modules.get(name)) is not None}
-    code = [whole_digest(), sorted([name, file_digest(path)] for name, path in files.items() if path)]
+    model = settings.model
+    assert isinstance(model, Layered), "a paged model declares its cache's layout"
+    alike = model.with_kv_cache(dataclasses.replace(model.kv_cache, pages=None, groups=1))
+    try:
+        served = stated(settings._replace(model=alike), "a prefix store's settings", installed=True)
+    except Unestablished as refused:
+        raise ValueError(f"a prefix store names its pages by what computes them, and {refused}; serve "
+                         "without prefix_store, or by settings another process can state") from refused
     leaves = sorted([kind, [[list(shape), str(dtype)] for shape, dtype in _described(tree)]]
                     for kind, tree in shapes.items())
-    stated = [FORMAT, settings, code, tree_digest(variables), lookahead, leaves]
-    return hashlib.blake2b(json.dumps(stated).encode(), digest_size=16).hexdigest()
-
-
-type Setting = (None | bool | int | float | str | type | types.FunctionType | enum.Enum | np.dtype
-                | np.generic | np.ndarray | jax.Array | functools.partial | nn.Module
-                | Mapping[str, Setting] | Collection[Setting])
-"""What a model's field holds, a dataclass of them (a mixer, a cache layout) besides."""
-
-
-def _stated(value: Setting, modules: set[str]) -> JSON:
-    """A model's setting `value` in plain data alike in every process, the modules that define it added to
-    `modules`; refused where only this process can tell it from another: a function made within a function,
-    by what it closes over, or one typed into a session, which no file holds."""
-    def named(made: type | types.FunctionType) -> str:
-        typed = made.__module__ == "__main__" and "__file__" not in vars(sys.modules["__main__"])
-        if typed or "<locals>" in made.__qualname__:
-            raise ValueError("a prefix store names its pages by the model that computes them, and "
-                             f"{made.__module__}.{made.__qualname__}, a setting of this one, is made within "
-                             f"{'a session' if typed else 'a function'}, so no other process can tell what "
-                             "it does; define it in a module, or serve without prefix_store")
-        modules.add(made.__module__)
-        return f"{made.__module__}.{made.__qualname__}"
-
-    def each(parts: Iterable[Setting]) -> list[JSON]:
-        return [_stated(part, modules) for part in parts]
-
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return repr(value)
-    if isinstance(value, np.dtype):
-        return ["dtype", value.name]
-    if isinstance(value, (type, types.FunctionType)):
-        return named(value)
-    if isinstance(value, enum.Enum):
-        return [named(type(value)), value.name]
-    if isinstance(value, functools.partial):
-        return ["partial", *each((value.func, value.args, value.keywords))]
-    if isinstance(value, Mapping):
-        return ["mapping", *sorted(([repr(key), _stated(part, modules)] for key, part in value.items()),
-                                   key=repr)]
-    if isinstance(value, (tuple, list)):
-        return [type(value).__name__, *each(value)]
-    if isinstance(value, (set, frozenset)):
-        return ["set", *sorted(each(value), key=repr)]
-    if isinstance(value, (np.ndarray, np.generic, jax.Array)):
-        hasher = hashlib.blake2b(digest_size=16)
-        array_fingerprint(hasher, np.asarray(value))
-        return ["array", hasher.hexdigest()]
-    if dataclasses.is_dataclass(value):
-        return [named(type(value)), *([field.name, _stated(getattr(value, field.name, None), modules)]
-                                      for field in dataclasses.fields(value) if field.name != "parent")]
-    raise ValueError("a prefix store names its pages by the model that computes them, and a "
-                     f"{type(value).__qualname__}, a setting of this one, has no name another process "
-                     "shares; serve without prefix_store")
+    # Dew's own code is digested whole; a user's, and an installed plugin's, by what the settings read of it.
+    name = [FORMAT, served, whole_digest(), tree_digest(variables), leaves]
+    return hashlib.blake2b(json.dumps(name).encode(), digest_size=16).hexdigest()

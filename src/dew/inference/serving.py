@@ -114,7 +114,7 @@ from dew.inference.engine import (
     settled,
 )
 from dew.inference.pages import laid
-from dew.inference.prefix_store import Kind, next_read, store_identity
+from dew.inference.prefix_store import Kind, Opening, Settings, next_read, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
     SHARED_PAGES_FROM,
@@ -177,6 +177,7 @@ from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import (
     Fit,
     Terms,
+    agreed_fits,
     cut_piece,
     expected_times,
     fits_now,
@@ -373,6 +374,7 @@ class Server:
             self._tuned_picks = generation.triton_runs() or tuning_run._on_its_tpu()
             self._over = self._programs(model, shapes, self.variables)
             self._open()
+            self._use_store(self._store_opening(self.variables, progress))
             # Each run by its executable, as the steps are.
             self._movers: dict[str, Callable] = {
                 name: Fetched(program) for name, program in self._mover_programs(self._over.formats).items()}
@@ -488,23 +490,29 @@ class Server:
             self.prng, self._types))
         self._keep_states()
         self._released = False
-        self._open_store()
 
-    def _open_store(self) -> None:
-        """Read and write the prefix store under the weights served now (`prefix_store.store_identity`), every
-        process together: what a waiting request read of the weights' before is read again."""
+    def _store_opening(self, variables: Variables, progress: Progress) -> Opening | None:
+        """The prefix store's directory under `variables` at `progress`, which every process finds together
+        before the server takes them, so one that opens none leaves the server as it was; None for no
+        store."""
         rows = self.rows
         if not isinstance(rows, PagedRows) or (store := rows.pages[0].store) is None:
-            return
+            return None
         shapes: dict[Kind, Variables] = {"page": page_shapes(self._resident, self._carried, 1)}
         if self._state_shapes is not None:
             shapes["state"] = entry_shapes(self._state_shapes, 1)
-        # A page is the same page in a pool of any size, over any split of its rows.
-        assert isinstance(self.model, Layered)
-        model = self.model.with_kv_cache(dataclasses.replace(self.model.kv_cache, pages=None, groups=1))
-        store.open(store_identity(model, self.variables, rows.pages[0].lookahead, shapes), shapes)
-        for row in list(self._waiting.queue):
-            row.fetch = None
+        identity = store_identity(Settings(
+            self.model, self.precision, collective_host(progress, phase="the served progress"),
+            self.prng if self.keyed else None, rows.pages[0].lookahead), variables, shapes)
+        return self._agreed("the prefix store", lambda: store.opening(identity, shapes), lambda _: None)[0]
+
+    def _use_store(self, opening: Opening | None) -> None:
+        """Read and write the prefix store under `opening` from now on, whatever waiting requests read under
+        the weights before."""
+        if opening is not None:
+            opening.store.use(opening)
+            for row in list(self._waiting.queue):
+                row.fetch = None
 
     def release(self) -> None:
         """Free what the server holds on its devices between uses, as a rollout engine beside a trainer
@@ -1145,6 +1153,8 @@ class Server:
             return held, None if self._apart is None else self._apart.copied(held)
 
         (served, copied), _ = self._agreed("reloaded weights", placed, lambda _: None)
+        with self._context():
+            opening = self._store_opening(served, self.progress if progress is None else progress)
         self._seated_again()
         self.variables = served
         if self._apart is not None and copied is not None:
@@ -1153,11 +1163,10 @@ class Server:
         if progress is not None:
             self.progress = progress
         self.rows.reloaded()
-        with self._context():
-            if self.released:
+        self._use_store(opening)
+        if self.released:
+            with self._context():
                 self._open()
-            else:
-                self._open_store()
 
     def _seated_again(self) -> None:
         """Return every running row to the queue's head, in its seating order, to prefill its prompt and its
@@ -1811,16 +1820,7 @@ class Server:
             held[0], {name: [list(fit) for fit in fits] for name, fits in held[1].items()}])[1]
         if not all(bounded for bounded, _ in every):
             return None
-        said = [fits for _, fits in every]
-        fits: dict[AdmittedSize, list[Fit]] = {}
-        # In one order on every process.
-        for size in sorted(sizes):
-            name = repr(size)
-            of = [[Fit(*fit) for fit in held[name]] for held in said if name in held]
-            if len(of) == len(said):
-                fits[size] = [Fit(min(each.times for each in there), max(each.placed for each in there))
-                              for there in zip(*of, strict=True)]
-        return fits
+        return agreed_fits(sizes, [fits for _, fits in every])
 
     def _cut(self, group: int, piece: NextPiece, most: int | None) -> None:
         """Cut the next piece of `group`'s oldest waiting row, `piece`, to `most` tokens for this step

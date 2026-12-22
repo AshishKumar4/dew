@@ -18,7 +18,7 @@ from jax.typing import DTypeLike
 from dew.batch import VALIDITY_FIELD
 from dew.inference.engine import Timed
 from dew.inference.pages import Pages, States
-from dew.inference.prefix_store import Fetch
+from dew.inference.prefix_store import Entry, Fetch
 from dew.inference.serving_kernel import Admission, Dense, Paged, Placement, prefix_rows, row_state
 from dew.inference.serving_keys import KeyData
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs
@@ -472,37 +472,38 @@ class PagedRows:
 
     def fetch_ahead(self, queue: deque[Row], rows: int) -> None:
         """Start reading from the prefix store the pages of the next `rows` requests' prompts past those a
-        group holds, ahead of their seats: no more at once than fill a row's table in each group, so the host
-        holds that much of the store in memory, whatever waits."""
+        group holds, ahead of their seats: no more at once than fill a row's table in each group, one that
+        several prompts share read and counted once, so the host holds that much of the store in memory,
+        whatever waits. A request it does not come to waits for its turn (`seat`)."""
         store = self.pages[0].store
         if store is None:
             return
-        reading = 0
+        reading: set[Entry] = set()
         for row in list(queue)[:rows]:
             if row.fetch is None:
-                if reading >= self.width * len(self.pages):
+                if len(reading) >= self.width * len(self.pages):
                     return
                 part = self.pages[0]
                 digests = part.names(row.prompt, part.whole(len(row.prompt) - 1), row.salt)
                 shared = max(len(each.shared(row.prompt, row.salt)) for each in self.pages)
                 row.fetch = store.fetch(digests, shared, lambda digest: all(
                     each.holds(digest) for each in self.pages), stateful=self.stateful)
-            reading += len(row.fetch.entries)
+            reading.update(row.fetch.entries)
 
     def seat(self, queue: deque[Row], free: list[list[int]], room: list[int],
              claimed: Callable[[Row], bool]) -> list[tuple[int, Row]]:
         """Seat queued requests in order while some group's part of the pool covers the next one. A row
-        prefilling the rest of its prompt in the step it is seated in, one of the first its group's `room`
-        for this step's prompt pieces takes (`Server._seated`), writes its full prompt pages in it, which a
-        prompt seated after it in the step names at once (`Pages.reserve`'s `whole`), unless they prefill
-        `apart`, where no row's forward reads another's pages; a row seated past that
-        room writes them in a later step, which no prompt names before it publishes them; so a request
-        whose ticket is no longer `claimed` (cancelled while it waited) gives its reservation back before
-        any later prompt names its pages, and leaves the queue unseated. A request whose prefix the store is
-        reading (`fetch_ahead`) waits for it, the requests after it seated past it in the free slots but one
-        for each that waits, so none takes the seat its read is for. `short` is the pages a part lacked
-        for the request that stopped the seating while a slot was free, 0 where none did: the pages a pool
-        that grows takes on (`Server._grow_pool`)."""
+        prefilling the rest of its prompt in the step it is seated in, one of the first its group's `room` for
+        this step's prompt pieces takes (`Server._seated`), writes its full prompt pages in it, which a prompt
+        seated after it in the step names at once (`Pages.reserve`'s `whole`), unless they prefill `apart`,
+        where no row's forward reads another's pages; a row seated past that room writes them in a later step,
+        which no prompt names before it publishes them; so a request whose ticket is no longer `claimed`
+        (cancelled while it waited) gives its reservation back before any later prompt names its pages, and
+        leaves the queue unseated. A request whose prefix the store is reading, or has still to look for
+        (`fetch_ahead`), waits for it, the requests after it seated past it in the free slots but one for each
+        that waits, so none takes the seat its read is for. `short` is the pages a part lacked for the request
+        that stopped the seating while a slot was free, 0 where none did: the pages a pool that grows takes on
+        (`Server._grow_pool`)."""
         seated: list[tuple[int, Row]] = []
         taken = [0] * len(free)
         self.short, reading = 0, 0
@@ -510,7 +511,8 @@ class PagedRows:
             if any(part.waits(row.prompt, row.salt) for part in self.pages):
                 # Another row writes this prompt's next page in a later step: it reads it once written.
                 continue
-            if row.fetch is not None and not row.fetch.ready and not row.ticket.cancelled():
+            looked = self.pages[0].store is None or (row.fetch is not None and row.fetch.ready)
+            if not looked and not row.ticket.cancelled():
                 reading += 1
                 if len(seated) + reading >= sum(map(len, free)):
                     break
@@ -544,7 +546,7 @@ class PagedRows:
                 break
             # By identity: a row is one request, and its arrays compare by value.
             queue.remove(row)
-            # What the store read for it is its owed copies' now (`Transfers.arrivals`).
+            # What the store read for it is its owed copies' now (`Transfers.uploads`).
             row.fetch = None
             row.group = group
             if claimed(row):
