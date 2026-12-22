@@ -1,17 +1,30 @@
 """A paged cache's pool read through its rows' page tables: the pool and its tables in their groups
 (`grouped`, `whole_pool_table`), its pages laid as rows (`gather_pages`), and a slot leaf's entries where they
-lie (`PagedEntries`), which a kernel reads without gathering them."""
+lie (`PagedEntries`), which a kernel reads without gathering them; and whether each device of a mesh reads its
+own group's part (`shards_are_groups`)."""
 
 from __future__ import annotations
+
+import math
 
 import jax
 import jax.numpy as jnp
 from flax import struct
 
+from dew.mesh import mesh_axes
+
 
 def grouped(array: jax.Array, axis: int, groups: int) -> jax.Array:
     """`array` with `axis` split in two, `[groups, size // groups]`, the group outer."""
     return array.reshape(*array.shape[:axis], groups, array.shape[axis] // groups, *array.shape[axis + 1:])
+
+
+def shards_are_groups(groups: int, rows) -> bool:
+    """Whether the shards of rows a mesh lays on `rows`, a spec's entry, are a pool's `groups`: a kernel run
+    a shard then takes its own group's part of the pool, which its rows' tables name pages of. Else each
+    shard takes the pool whole, the tables indexing all of it (`whole_pool_table`)."""
+    mesh = jax.sharding.get_abstract_mesh()
+    return 1 < groups == math.prod(mesh.shape[axis] for axis in mesh_axes(rows))
 
 
 def entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.Array]:

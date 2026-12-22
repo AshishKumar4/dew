@@ -87,23 +87,29 @@ def test_speculative_rows_prefill_in_pieces_and_after_prefixes_as_a_lone_call(ki
 @pytest.mark.parametrize("kind, options, alone", [
     ("depths", {"chunk": 3}, 3), ("hybrid", {"chunk": 3}, 3),
     ("depths", {"cache": PAGES, "chunk": 4, "decode_steps": 2}, 2),
-], ids=["dense", "recurrent", "paged"])
+    ("hybrid", {"cache": PAGES}, 1), ("hybrid", {"cache": PAGES, "chunk": 5}, 2),
+], ids=["dense", "recurrent", "paged", "kept-states", "kept-states-in-pieces"])
 def test_pieces_that_end_no_prompt_run_no_block_where_no_row_draws(kind, options, alone):
     """Two prompts of 14 and 11 tokens prefilled a few tokens a step into a server of no other row: the steps
     before the shorter's last piece run the pieces and no iteration (`Server.steps` counts none), a drafter's
     and a recurrent layer's states going on from piece to piece, and each request draws what the lone call
-    draws. `Server.prepare` compiled every one of those steps."""
+    draws. A row that keeps its state at its prompt's last page boundary ends a piece there, whatever the
+    pieces' length. `Server.prepare` compiled every one of those steps, so none compiles."""
+    from process_support import compiled_while
+
     lone = drafting(kind)
     requests = [([*SHARED, 4, 5], 9), ([9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3], 12)]
     server = Server.from_task(lone, slots=3, capacity=64, admission=2, **options)
     server.prepare([len(prompt) for prompt, _ in requests])
     tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
-    for _ in range(alone):
+    with compiled_while(Server, "step") as compiled:
+        for _ in range(alone):
+            server.step()
+        assert server.steps == 0 and not any(ticket.tokens for ticket in tickets)
         server.step()
-    assert server.steps == 0 and not any(ticket.tokens for ticket in tickets)
-    server.step()
-    assert server.steps == server.decode_steps
-    server.run()
+        assert server.steps == server.decode_steps
+        server.run()
+    assert not compiled, compiled
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
 

@@ -61,7 +61,13 @@ from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
 from dew.nn.kernels.selection import Kernel, Op, Requirement, decided
 from dew.nn.kernels.templates.hooks import Hook
-from dew.nn.paged_entries import PagedEntries, gather_pages, grouped, whole_pool_table
+from dew.nn.paged_entries import (
+    PagedEntries,
+    gather_pages,
+    grouped,
+    shards_are_groups,
+    whole_pool_table,
+)
 from dew.nn.precision import correctly_rounded_divide, declares_fp32_products, exact_float32, float32_einsum
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
@@ -1570,7 +1576,9 @@ class KVStore:
         be partitioned automatically, and neither can the GPU's Pallas kernel,
         so on a mesh each runs per shard (`manual_map`): each holds its rows'
         queries, lengths and page tables, and the key heads of the pool its
-        query heads read, with every page, as the tables index the whole pool.
+        query heads read, with its own group's pages where the shards are the
+        pool's groups (`shards_are_groups`), else with every page, as the
+        tables then index the whole pool.
         """
         def local(query, key, value, lengths, table, *extras):
             # The optional operands as `decode` gave them: the window's starts, the sinks, then a quantized
@@ -1601,38 +1609,42 @@ class KVStore:
         # A quantized pool's codes and their scales (`scale_shape`), which the template reads as they are.
         dequantizes = kernel == 'template' and self.layout.quantized is not None
         scales = (tuple(self._get(scale) for _, scale in self.payloads) * 2)[:2] if dequantizes else ()
-        paged = self.layout.page_size is not None
+        size = self.layout.page_size
+        paged, split = size is not None, shards_are_groups(self.layout.groups,
+                                                           logical_spec(DECODE_QUERY, query.shape)[0])
         # A dense cache's rows its own, no table: its row indices stand in for one (unread).
-        if at is None:
-            table = self._absolute(self._table()) if paged else jnp.zeros((query.shape[0], 0), jnp.int32)
-        else:
-            size = self.layout.page_size
+        table = jnp.zeros((query.shape[0], 0), jnp.int32)
+        if paged:
+            table = self._table() if split else self._absolute(self._table())
+        if at is not None:
             assert size is not None, "a compact cache's own slots are read by their gathered copy"
-            page, within = self._paged_at(at.reshape(at.shape[0], -1), None)
-            table = (page * size + within).reshape(query.shape[0], at.shape[-1])
+            slots = at.reshape(at.shape[0], -1)
+            table = (jnp.take_along_axis(table, slots // size, axis=1) * size + slots % size
+                     ).reshape(query.shape[0], at.shape[-1])
             # `[heads, pages, page_size, ...]` as `[heads, slots, 1, ...]`, the scales alike.
             pools, scales = ([leaf.reshape(leaf.shape[0], -1, 1, *leaf.shape[3:]) for leaf in leaves]
                              for leaves in (pools, scales))
         arrays = (query, pools[0], pools[-1], lengths, table, *given, *sunk, *scales)
-        specs, queries = decode_specs(query.shape, paged=paged, starts=bool(given), sinks=bool(sunk),
-                                      held=len(scales))
+        specs, queries = decode_specs(query.shape, paged=paged, split=split, starts=bool(given),
+                                      sinks=bool(sunk), held=len(scales))
         return manual_map(local, specs, queries)(*arrays)
 
 
-def decode_specs(shape: tuple[int, ...], *, paged: bool, starts: bool = False, sinks: bool = False,
-                 held: int = 0) -> tuple[tuple, P]:
+def decode_specs(shape: tuple[int, ...], *, paged: bool, split: bool = False, starts: bool = False,
+                 sinks: bool = False, held: int = 0) -> tuple[tuple, P]:
     """The specs a decode step's per-shard launch (`KVStore.decode`'s `manual_map`) takes its operands in,
     `(query, key, value, lengths, table, starts?, sinks?, *held)`, and its output's: the query `[rows,
-    heads, D]` by its logical axes (`DECODE_QUERY`), a pool its key heads (a dense cache `[rows, capacity,
-    heads, D]` its rows and heads), lengths, table and starts their rows, the sinks their heads, and the
-    `held` arrays laid as a pool's scales (`[KV, P, page]`, a dense cache's `[rows, heads, capacity]`); the
+    heads, D]` by its logical axes (`DECODE_QUERY`), a pool its key heads, and where it is `split` with the
+    rows (`shards_are_groups`) its pages (a dense cache `[rows, capacity, heads, D]` its rows and heads),
+    lengths, table and starts their rows, the sinks their heads, and the `held` arrays laid as a pool's scales (`[KV, P, page]`, a dense cache's `[rows, heads, capacity]`); the
     query's `shape`."""
     queries = logical_spec(DECODE_QUERY, shape)
     # A spec leaves off trailing whole dimensions.
     rows, heads = (*queries, None, None)[:2]
     # A pool's key heads lead, a dense cache's rows (`[rows, capacity, heads, D]`, scales `[rows, heads,
     # capacity]`).
-    pooled, scaled = (P(heads), P(heads)) if paged else (P(rows, None, heads), P(rows, heads))
+    pages = P(heads, rows) if split else P(heads)
+    pooled, scaled = (pages, pages) if paged else (P(rows, None, heads), P(rows, heads))
     specs = (queries, pooled, pooled, P(rows), P(rows), *(P(rows),) * starts, *(P(heads),) * sinks,
              *(scaled,) * held)
     return specs, queries
@@ -1809,8 +1821,9 @@ TPU_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
                 "the paged attention kernel runs on a TPU", row=INHERENT),
     *_paged_layout('TPU'),
     Requirement('slots', lambda case: case.page_size != 1,
-                "a query's own slots are pages of one key, of which jax's kernel multiplies at most eight at "
-                "once; their gathered copy takes whole tiles", row=INHERENT),
+                "a TPU tiles an array's last two dimensions, so a page of one key (a query's own slots, or a "
+                "pool of one-slot pages) fills a whole tile; the gathered copy takes whole tiles",
+                row=INHERENT),
     Requirement('windowed', lambda case: not case.windowed,
                 "the TPU paged kernel reads every slot to a row's length, not a window's span",
                 row='roadmap: TPU paged decode over windows'),
