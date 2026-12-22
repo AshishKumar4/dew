@@ -165,13 +165,16 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     else:
         x = reductions_dropped(x)
         pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
+        rime_fits = short_conv._rime_conv_eligible(x, valid, segments, pieces, dtype)
         case = short_conv.ConvCase(placed=_template_runs(), whole=not automatic_axes(), shape=x.shape,
-                                   dtype=jnp.dtype(x.dtype), out=dtype, taps=kernel.shape[-1], parts=pieces)
-        if select(short_conv.CONV, case).kernel == 'mosaic_gpu':
+                                   dtype=jnp.dtype(x.dtype), out=dtype, taps=kernel.shape[-1],
+                                   parts=pieces, rime_fits=rime_fits)
+        chosen = select(short_conv.CONV, case).kernel
+        if chosen in ('rime', 'mosaic_gpu'):
             out = short_conv.conv(x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int8),
                                   None if segments is None else jnp.asarray(segments, jnp.int32),
                                   pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype,
-                                  interpret=generation.backend() != 'gpu')
+                                  interpret=generation.backend() != 'gpu', kernel=chosen)
             out = out[0] if parts is None else out
         else:
             out = short_conv.xla_conv1d(x, kernel, activation, bias, valid=valid, segments=segments,
@@ -1133,7 +1136,6 @@ def stepped_per_shard(hooks: recurrence.Hooks, state: jax.Array, query: jax.Arra
     skip's `skip` `[Hv]` where its hooks take them, run per shard (`manual_map`), each shard's rows and
     heads with their state: the launch has no partitioning rule, and the state is most of a decode step's
     bytes. A row `active` `[B]` marks False keeps its state."""
-    active = jnp.ones(state.shape[:1], bool) if active is None else jnp.asarray(active, bool)
     rows, heads = grouped_heads((state.shape[0], 1, *value.shape[1:]), key.shape[1])
     three, two, memory = P(rows, heads, None), P(rows, heads), P(rows, heads, None, None)
     given = {name: operand for name, operand in (('query', query), ('key', key), ('value', value),
@@ -1141,6 +1143,14 @@ def stepped_per_shard(hooks: recurrence.Hooks, state: jax.Array, query: jax.Arra
                                                   ('skip', skip)) if operand is not None}
     specs = {name: (P(heads) if name in ('rate', 'skip') else three if operand.ndim == 3 else two)
              for name, operand in given.items()}
+    if active is None:
+        def local_unmasked(held, given):
+            out, _, final = recurrence.step(hooks, recurrence.Step(held, **given))
+            return out, final
+
+        return manual_map(local_unmasked, (memory, specs), (three, memory))(state, given)
+
+    active = jnp.asarray(active, bool)
 
     def local(held, active, given):
         out, _, final = recurrence.step(hooks, recurrence.Step(held, active=active, **given))

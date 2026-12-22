@@ -157,7 +157,9 @@ class _Functions:
     def _visit(self, op: ir.Operation, steps: list, count: float) -> float:
         name = op.name
         callee = ir.FlatSymbolRefAttr(op.attributes["callee"]).value if name == "func.call" else None
-        if not self.calls_only or callee is not None or name == "stablehlo.custom_call":
+        is_rime = (name == "stablehlo.composite" and "name" in op.attributes
+                   and ir.StringAttr(op.attributes["name"]).value.startswith("rime."))
+        if not self.calls_only or callee is not None or name == "stablehlo.custom_call" or is_rime:
             steps.append((op, count, callee))
         if len(op.regions) == 0:
             if not self.weighted or self.every_branch:
@@ -280,9 +282,13 @@ def _read_calls[T](lowered: jax.stages.Lowered, read: Callable[[str, ir.Operatio
     operation, in the order JAX lowered them, each once with the times it runs (`_read`, `unrun` its):
     the calls it makes something of."""
     def call(operation: ir.Operation) -> T | None:
-        if operation.name != "stablehlo.custom_call":
-            return None
-        return read(ir.StringAttr(operation.attributes["call_target_name"]).value, operation)
+        if operation.name == "stablehlo.custom_call":
+            return read(ir.StringAttr(operation.attributes["call_target_name"]).value, operation)
+        if operation.name == "stablehlo.composite" and "name" in operation.attributes:
+            comp_name = ir.StringAttr(operation.attributes["name"]).value
+            if comp_name.startswith("rime."):
+                return read(comp_name, operation)
+        return None
 
     return _read(lowered, call, unrun=unrun, every_branch=every_branch, weighted=weighted, calls_only=True)
 
@@ -345,9 +351,20 @@ def reached_calls(lowered: jax.stages.Lowered) -> list[KernelCall]:
 
 
 def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
-    """The `KernelCall` of a custom call `operation` to `target`, None for one that runs no matmul
-    (`instrumentation.custom_call_kind`): `kernel_calls`' each, and each a compile compiles alone
-    (`compiled_alone`)."""
+    """The `KernelCall` of a custom call or `rime.*` composite `operation` to `target`, None for one that
+    runs no matmul (`instrumentation.custom_call_kind`): `kernel_calls`' each, and each a compile compiles
+    alone (`compiled_alone`)."""
+    if operation.name == "stablehlo.composite" and target.startswith("rime."):
+        attrs = (str(operation.attributes["composite_attributes"])
+                 if "composite_attributes" in operation.attributes else "{}")
+        return KernelCall(
+            kind="rime",
+            name=target.removeprefix("rime."),
+            ir=b"",
+            config=attrs,
+            flops=None,
+            signature=(typed(operation.operands), typed(operation.results)),
+        )
     kind = custom_call_kind(target)
     if kind == "no_matmul":
         return None
@@ -387,6 +404,10 @@ def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> Kern
         return KernelCall(kind, named[0] if named else hashed, ir.StringAttr(config["module"]).value_bytes,
                           hashed, stated_flops(config), named[1] if named else None, _model_flops(metadata),
                           bounded=metadata.get(BOUNDED) == "1", caller=metadata.get(LAUNCH))
+    if kind == "rime":
+        config = str(attributes["backend_config"]) if "backend_config" in attributes else ""
+        return KernelCall("rime", target, b"", config, None, model_flops=_model_flops(metadata),
+                          caller=metadata.get(LAUNCH))
     if kind == "mosaic_tpu":
         config = _tpu_config(attributes)
         return KernelCall(kind, ir.StringAttr(attributes["kernel_name"]).value, config["body"].encode(), "",

@@ -7,14 +7,22 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Collection, Mapping
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
 from dew import _records
 from dew.batch import Variables
 from dew.interop.config_records import NativeFields
 from dew.interop.decoder_parts import read_rope_theta
-from dew.interop.layouts import ConfigField, ConfigLayout, ConfigPart, Route, Routes, Table
+from dew.interop.layouts import (
+    ConfigField,
+    ConfigLayout,
+    ConfigPart,
+    Routes,
+    Table,
+    placed_at,
+    tensor_routes,
+    written,
+)
 from dew.interop.unread import Stored
 from dew.interop.weights import in_params, placed
 from dew.nn.vision.common import TowerBase
@@ -33,41 +41,6 @@ type StoredShape = Callable[[TowerBase], tuple[int, ...]]
 fields (a tower's, a projector's), where the tensor folds or unfolds its leaf's axes as well as
 transposing them: a patch convolution `[out, in, time, h, w]` its Dense map `[in * time * h * w, out]`
 holds, a position grid `[h, w, d]` its table's rows."""
-
-
-def written(routes: Routes, variables: Mapping[str, Mapping[str, object]], kept: Collection[str] = (),
-            shapes: Mapping[str, tuple[int, ...]] | None = None) -> tuple[WeightLayout, ...]:
-    """The layouts that write a component's leaves (`variables`, its collections; abstract ones will do)
-    under the names `routes` give them, oriented as a reader of those names orients them (a kernel's
-    `[out, in, ...]` as `[..., in, out]`, `stored_shape`), but a `kept` name as its leaf is, and a name
-    `shapes` folds stored in its shape; refused (`ExportRefused`) where a leaf has no name, which a model
-    of that layout cannot write."""
-    import jax
-    import numpy as np
-    from flax.traverse_util import flatten_dict
-
-    from dew.interop.decoder_parts import refuse_export
-    from dew.interop.streaming import WeightLayout
-    from dew.interop.weights import orders, stored_shape
-
-    layouts, missing = [], []
-    for collection, tree in variables.items():
-        for path, leaf in flatten_dict(dict(tree)).items():
-            rooted = (collection, *path)
-            name = routes.write(rooted, {})
-            if name is None:
-                missing.append("/".join(rooted))
-                continue
-            if not isinstance(leaf, jax.Array | jax.ShapeDtypeStruct | np.ndarray):
-                raise TypeError(f"{'/'.join(rooted)} is a {type(leaf).__name__}, not a leaf")
-            rank = len(leaf.shape)
-            order = None if name in kept else orders(rooted, rank)[1]
-            shape = (shapes or {}).get(name) or (tuple(leaf.shape) if name in kept
-                                                 else stored_shape(path, tuple(leaf.shape)))
-            layouts.append(WeightLayout(name, (rooted,), tuple(shape), order))
-    if missing:
-        refuse_export(", ".join(missing), "no tensor of the release's layout holds it")
-    return tuple(layouts)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -108,10 +81,7 @@ class TowerLayout:
     def path(self, name: str) -> tuple[str, ...] | None:
         """The leaf of tensor `name`, rooted at its collection; None for one the tower does not compute
         with (a buffer, SigLIP's pooling head); an unknown name raises ValueError."""
-        found = self.routes.read(name, {})
-        if found is None:
-            raise ValueError(f"unknown tensor name {name!r}")
-        return found.path
+        return placed_at(self.routes, name)
 
     def variables(self, hf_tensors: Mapping[str, Stored], param_dtype: str
                   ) -> tuple[Variables, tuple[WeightLayout, ...]]:
@@ -171,48 +141,18 @@ class ProjectorLayout:
         return written(self.routes, {"params": params}, self.kept)
 
 
-_BLOCK_NORMS = {"norm1": "input_layernorm", "norm2": "post_attention_layernorm"}
-"""A ViT block's two norms as `clip_layer`'s decoder block names them."""
+BLOCK_NORMS = {"norm1": "input_layernorm", "norm2": "post_attention_layernorm"}
+"""A ViT block's two norms as `clip_layer`'s decoder block names them (`block_routes`)."""
+
+HF_DEPTHS = {"num_layers": "num_hidden_layers", "num_heads": "num_attention_heads"}
+"""A trunk's depth and heads under transformers' names (`config_fields`)."""
 
 
-def tensor_routes(tensors: Mapping[str, tuple[str, ...]], collection: str = "params") -> tuple[Route, ...]:
-    """Each of `tensors`, a name and its leaf's path, as a route onto that leaf under `collection`."""
-    return tuple(Route(name, "/".join((collection, *path))) for name, path in tensors.items())
-
-
-def attention_maps(module: str = "self_attn", output: str = "out_proj"
-                   ) -> dict[tuple[str, str], tuple[str, str]]:
+def attention_maps(module: str = "self_attn", output: str = "out_proj") -> dict[str, str]:
     """A block's query, key, value and `output` maps under the source's `module` (HF's `q_proj`, `k_proj`,
     `v_proj`), onto the block's self-attention, as `block_routes` reads its maps."""
-    return {**{(module, name): ("self_attn", name) for name in ("q_proj", "k_proj", "v_proj")},
-            (module, output): ("self_attn", "o_proj")}
-
-
-def block_routes(maps: Mapping[tuple[str, str], tuple[str, ...]], *, prefix: str = "blocks",
-                 norm_bias: bool = True, block: str = "blocks",
-                 norms: Mapping[str, str] = _BLOCK_NORMS) -> Table:
-    """An indexed block's tensors, both ways: `{prefix}.N.<norm>.weight|bias`
-    onto `{block}_N`'s norm `norms` names (its scale and, where `norm_bias`, its bias), and
-    `{prefix}.N.<module>.<linear>.weight|bias` onto the map `maps` places each (module, linear) pair at,
-    its kernel and bias, under `params`."""
-    routes = []
-    for module, ours in norms.items():
-        routes.append(Route(f"{prefix}.{{index}}.{module}.weight", f"params/{block}_{{index}}/{ours}/scale"))
-        if norm_bias:
-            routes.append(Route(f"{prefix}.{{index}}.{module}.bias", f"params/{block}_{{index}}/{ours}/bias"))
-    for (module, linear), ours in maps.items():
-        leaf = "/".join(ours)
-        stored, held = f"{prefix}.{{index}}.{module}.{linear}", f"params/{block}_{{index}}/{leaf}"
-        routes += [Route(f"{stored}.weight", f"{held}/kernel"), Route(f"{stored}.bias", f"{held}/bias")]
-    return Table(*routes)
-
-
-def unplaced(pattern: str) -> Route:
-    """The names `pattern` (a regular expression) matches, which the component does not compute with: no
-    leaf (a buffer, a head no reader runs, a merger its projector reads)."""
-    from dew.interop.layouts import Slot
-
-    return Route("{name}", None, MappingProxyType({"name": Slot(pattern)}))
+    return {**{f"{module}.{name}": f"self_attn/{name}" for name in ("q_proj", "k_proj", "v_proj")},
+            f"{module}.{output}": "self_attn/o_proj"}
 
 
 def _vision_section(hf_config: Mapping[str, object]) -> Mapping[str, object]:
@@ -237,7 +177,7 @@ def merger_projector(hf_config: Mapping[str, object], text_width: int, kind: str
                                       "width": width * merge ** 2, "out_width": merged, "bias": bias}}
 
 
-def _side(value: object, field: str) -> int:
+def square_side(value: object, field: str) -> int:
     """A square image or patch size as one side: an int, or a pair with equal sides."""
     if isinstance(value, (list, tuple)):
         if len(value) != 2 or value[0] != value[1]:
@@ -279,22 +219,9 @@ def rope_base(vision: Mapping[str, object], default: float, *, axial: bool = Fal
     return _records.number(vision.get("rope_theta", default), "rope_theta") if theta is None else theta
 
 
-def integer_field(key: str, field: str | None = None, default: int | None = None, *,
-                  required: bool = False) -> ConfigField:
-    """A config key holding an integer field (`field`, the key's name where None), its config class's
-    `default` where the config omits it (none where `required`)."""
-    return (ConfigField(key, field or key, parse=_records.integer) if required
-            else ConfigField(key, field or key, default, parse=_records.integer))
-
-
-def number_field(key: str, field: str | None = None, default: float | None = None) -> ConfigField:
-    """A config key holding a float field, its config class's `default` where the config omits it."""
-    return ConfigField(key, field or key, default, parse=_records.number)
-
-
 def side_field(key: str, default: int) -> ConfigField:
-    """A square image or patch size, an int or an equal pair (`_side`), written as its side."""
-    return ConfigField(key, key, default, parse=_side)
+    """A square image or patch size, an int or an equal pair (`square_side`), written as its side."""
+    return ConfigField(key, key, default, parse=square_side)
 
 
 def activation_field(runs: Collection[str], default: str, *keys: str) -> ConfigField:
@@ -340,11 +267,3 @@ def axial_rope_part(default: float, family: str) -> ConfigPart:
     def write(tower: Rotary) -> Mapping[str, object]:
         return {"rope_parameters": {"rope_type": "axial", "rope_theta": tower.rope_theta}}
     return ConfigPart(read, write)
-
-
-TRUNK_FIELDS = (integer_field("hidden_size", required=True),
-                integer_field("intermediate_size", required=True),
-                integer_field("num_hidden_layers", "num_layers", required=True),
-                integer_field("num_attention_heads", "num_heads", required=True))
-"""The width, MLP width, depth and head count a ViT config states, both ways."""
-

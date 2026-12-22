@@ -371,7 +371,7 @@ def _own_launches(lowered: jax.stages.Lowered, prefixes: tuple[str, ...] = ("",)
     from dew.nn.kernels.lowered import kernel_calls
 
     return [call for call in kernel_calls(lowered, unrun=True)
-            if call.kind in ("triton", "mosaic_gpu") and call.name.startswith(prefixes)]
+            if call.kind in ("triton", "mosaic_gpu", "rime") and call.name.startswith(prefixes)]
 
 
 def _kernel_launches(loss, args, generation: str, devices: int,

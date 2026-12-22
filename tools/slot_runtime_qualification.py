@@ -321,7 +321,7 @@ def native(args, pool):
     # Four rows a pass at the layout's shortest pass length (`Decide.pass_shapes`, its window's halvings),
     # so the server's passes batch: a slot release's 32768-token window pads every pass to 4096 or more.
     # No widths are declared, so each pass compiles as it comes: compiled up front, every shape of the
-    # window would run a pass, to 32768 tokens, which the pool never asks (`Decide.compile_scoring`).
+    # window would run a pass, to 32768 tokens, which the pool never asks.
     shortest = min(shape.length for shape in decide.pass_shapes)
     task = replace(decide, budget=Budget(tokens=4 * shortest, rows=4))
     scoring, variables = task.scoring()

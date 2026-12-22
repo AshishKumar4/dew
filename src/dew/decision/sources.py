@@ -21,6 +21,7 @@ from dew.batch import Variables, part, thaw
 from dew.data.text import HFTokenizer
 from dew.inputs.spec import Condition
 from dew.interop.composite import CompositeSource, HeadComponent, NativeComponent, SourceKind
+from dew.interop.layouts import parameter_at
 from dew.interop.pretrained import Pretrained
 from dew.interop.releases import ReleasePlan, writable
 from dew.lora import FACTORS
@@ -28,12 +29,12 @@ from dew.nn.cross_attention import ContextEncoder
 from dew.nn.sharding import drawn_axes
 from dew.registry import dtype_name, from_record, import_path
 
-from . import joint_checkpoint
+from . import joint_checkpoint, laya
 from .calibration import Calibration
 from .formats import decision_format, decision_plan
 from .head import DecisionHead, Head, JointSchemaHead
-from .joint_checkpoint import HEAD_CONFIG, HEAD_WEIGHTS, _path, _shaped
-from .laya import CONFIG_FILE, IN_PROJ, LAYA_BUDGETS, LayaConfig, _head_path, _token
+from .joint_checkpoint import HEAD_CONFIG, HEAD_WEIGHTS, _shaped
+from .laya import CONFIG_FILE, IN_PROJ, LAYA_BUDGETS, LayaConfig, _token
 from .layout import Layout, SegmentLayout, Specials
 from .model import DecisionModel
 from .release import released_decision
@@ -223,16 +224,16 @@ class DecisionSource(SourceKind):
     def describe(directory: Path, overrides: Mapping[str, object] | None = None) -> CompositeSource | None:
         # A Laya or joint-head layout reads nothing a backbone's modeling_overrides change.
         if (directory / CONFIG_FILE).is_file():
-            laya = decision_format("laya")
+            release = decision_format("laya")
             config, stated = LayaConfig.read(
                 _records.record(json.loads((directory / CONFIG_FILE).read_text()), CONFIG_FILE))
-            encoder = f"{laya.folder}/config.json"
+            encoder = f"{release.folder}/config.json"
             native = _records.record(json.loads((directory / encoder).read_text()), encoder)
-            backbone = NativeComponent({**native, **laya.states}, config_folder=laya.folder,
-                                       tensor_prefix=laya.prefix)
+            backbone = NativeComponent({**native, **release.states}, config_folder=release.folder,
+                                       tensor_prefix=release.prefix)
             head = DecisionHeadSource(
                 {"class": import_path(DecisionHead), "fields": {"layers": config.head_layers}},
-                _head_path, IN_PROJ)
+                partial(parameter_at, laya.ROUTES), IN_PROJ)
             # The release's own budgets, as its config states them, Laya's where it states none.
             layout, assumed = config.layout(), frozenset(LAYA_BUDGETS) - stated
             calibration = Calibration(config.temperatures())
@@ -240,7 +241,7 @@ class DecisionSource(SourceKind):
             derived = layout
             layout, calibration = released_decision(directory, layout, calibration, joint=False)
             assumed = assumed if layout is derived else frozenset()
-            tokenizer_folder, strict_specials, named = laya.tokenizer_folder, True, config.encoder
+            tokenizer_folder, strict_specials, named = release.tokenizer_folder, True, config.encoder
         elif (directory / HEAD_CONFIG).is_file():
             config = _records.record(json.loads((directory / HEAD_CONFIG).read_text()), HEAD_CONFIG)
             if _records.number(config.get("dropout", 0.0), "dropout"):
@@ -251,7 +252,7 @@ class DecisionSource(SourceKind):
             fields = {key: _records.integer(config[key], key) for key in joint_checkpoint.SIZES}
             head = DecisionHeadSource(_records.json_value({"class": import_path(JointSchemaHead),
                                                           "fields": fields}, "head"),
-                                      _path, IN_PROJ, HEAD_WEIGHTS,
+                                      partial(parameter_at, joint_checkpoint.ROUTES), IN_PROJ, HEAD_WEIGHTS,
                                       partial(_shaped, fields["hidden_size"]))
             layout, calibration = released_decision(directory, SegmentLayout.joint_row(), Calibration(),
                                                           joint=True)
