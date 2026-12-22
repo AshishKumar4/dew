@@ -1829,6 +1829,15 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
     return tuple(entry for entry in _selector_schema() if isinstance(entry, contextvars.ContextVar))
 
 
+@functools.cache
+def _told_unstated(names: tuple[str, ...]) -> None:
+    """Warn, once a process, that kernels traced where the context variables `names` are set are priced and
+    lowered afresh in each: no price states them (`price_context`), nor were they registered as none's."""
+    _log.warning("kernels traced under the context variables %s are priced and lowered again in every "
+                 "process: one no kernel reads is registered so (`dew._cache.outside_pricing`)",
+                 ", ".join(names))
+
+
 @functools.lru_cache(maxsize=64)
 def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance: bool) -> PriceContext | None:
     traced, mesh, placement, scoped, axes, environ, deterministic = trace
@@ -1838,7 +1847,7 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
     settings = tuple(entry for entry in schema if isinstance(entry, contextvars.ContextVar))
     active = dict(scoped)
     if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
-        _log.debug("selector context is not portable: settings %s are no price's", unstated)
+        _told_unstated(tuple(unstated))
         return None
     assumed = _lowering_mode()
     try:

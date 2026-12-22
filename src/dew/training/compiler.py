@@ -18,6 +18,7 @@ import jax
 import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
+from dew._cache import untraced
 from dew._coordination import agreed, agreed_count, agreed_values, from_every_process
 from dew._records import JSON, boolean, integer, json_value, listed, record
 from dew.algebra.fusion import fit_analysis
@@ -146,9 +147,10 @@ PLACED_AS_CALLED = functools.partial(placed_shapes, weak=True)
 typed as the array its call takes is (`placed_shapes`'s `weak`)."""
 
 
-_HOST_ADMITTED: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "dew_training_host_admitted", default=False)
-"""Whether `fit`'s host pipeline already admitted the batch before calling the compiled step (row 17832)."""
+_HOST_ADMITTED: contextvars.ContextVar[bool] = untraced(contextvars.ContextVar(
+    "dew_training_host_admitted", default=False))
+"""Whether `fit`'s host pipeline already admitted the batch before calling the compiled step (row 17832),
+which no trace reads."""
 
 
 @contextlib.contextmanager

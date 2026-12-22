@@ -24,6 +24,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   request is admitted, seated and grown by its write footprint, its prompt and every draw but its last, so a
   prompt that fills a pool's pages with a budget of one fits them; each part of a pool lays one null page
   beside the pages `PagedKV` names, which every table entry past a row's pages names.
+- Kernels traced in a served step, a decision model's or a watched training step, or a wrapped Torch model keep
+  the prices, verdicts and lowerings other processes stored, and go to lowering workers: a setting those steps
+  make for their own layers left every kernel in them priced and lowered again in each process. A setting
+  that does so now warns once.
 - A gathered loop whose step holds bf16 compute copies of its fp32 masters gathers each matrix's copy
   alone, its gradient still summed and reduce-scattered in fp32: the master gathered beside it, which no
   forward read, was a collective XLA kept (a 12-layer block's attention and feed-forward masters, whole in
