@@ -599,6 +599,10 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
             assert not any(kernel == "rime" for _, kernel in selected), (scan_mode, selected)
 
     if supported:
+        from flax import linen as nn
+
+        from dew.mesh import DEFAULT_RULES
+
         cpu_mesh = MeshSpec(stage=2).build(jax.devices("cpu")[:2])
         tokens = jnp.asarray(batch["text"][:, :-1])
 
@@ -612,16 +616,16 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
             "gemm_epilogue": "xla", "gemm_prologue": "xla", "gated_mlp": "apart", "gate_up": "apart",
             "qkv": "apart",
         }
-        with jax.set_mesh(cpu_mesh), generation.assumed("sm103"), generation.chosen(**xla_other):
+        with (jax.set_mesh(cpu_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+              generation.assumed("sm103"), generation.chosen(**xla_other)):
             params = model.init(jax.random.key(0), tokens, train=False)
             vg = jax.jit(jax.value_and_grad(step_loss))
             rime_swiglu = [call for call in kernel_calls(vg.lower(params))
                            if call.kind == "rime" and call.name == "swiglu"]
             assert len(rime_swiglu) >= 2, rime_swiglu
             rime_loss, rime_grads = vg(params)
-        with jax.set_mesh(cpu_mesh), generation.assumed("sm103"), generation.chosen(
-            **{**xla_other, "swiglu": "xla"},
-        ):
+        with (jax.set_mesh(cpu_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+              generation.assumed("sm103"), generation.chosen(**{**xla_other, "swiglu": "xla"})):
             ref_loss, ref_grads = jax.jit(jax.value_and_grad(step_loss))(params)
         assert_rows_near(
             np.asarray(rime_loss, np.float32).reshape(1, 1),
