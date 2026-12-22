@@ -165,6 +165,13 @@ parameters, which each iteration reads where it lies (`_rows_read`), where a sta
 The collection holds each run's rows by the collection they join."""
 
 
+def weights_on_host(variables: Mapping) -> bool:
+    """Whether a module's layers' weights lie in host memory: in a host bank (`params`) or as rows read where
+    they lie (`LAYER_ROWS`, a run held wholly as rows keeping no bank). A stack fetches such weights a layer
+    at a time, and no resident scan's body reads them."""
+    return on_host((variables.get('params', {}), variables.get(LAYER_ROWS, {})))
+
+
 def rowed(trees: Sequence) -> dict:
     """A run's layers of a collection it reads a row an iteration (`LAYER_ROWS`), in run order: what a run's
     `LAYER_ROWS` collection holds for that collection."""
@@ -1236,8 +1243,9 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
               kv_store, per_layer_input, attention_metadata=None, banked: bool = False,
               periods: Sequence[int] = (), prior_bank=None):
     """Run resident layers through the same boundary regardless of period. Providers publish
-    into `kv_store` from singleton runs. Training refetches offloaded banks under remat. In
-    inference prefetch at most the next row, crossing a run boundary only on the last row."""
+    into `kv_store` from singleton runs. Training, and a looped pass reading the bank its pass before left
+    (`prior_bank`), refetches offloaded banks under remat. In inference prefetch at most the next row,
+    crossing a run boundary only on the last row."""
     runs = [layers[first] if count == 1 else _run_module(block, specs, first, count, period)
             for (first, count), period in zip(groups, periods or (1,) * len(groups), strict=True)]
     # Periodic bodies are selected only for resident layers. Avoid opening a second
@@ -1246,17 +1254,12 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     streaming = not periodic and any('streaming' in run.variables for run in runs)
     if streaming and train:
         raise ValueError("disk streaming is inference-only")
-    fetching = not periodic and (
-        streaming or banked or any(on_host(run.variables.get('params', {})) for run in runs))
-    if not fetching or train:
+    fetching = not periodic and (streaming or banked or any(weights_on_host(run.variables) for run in runs))
+    if not fetching or train or prior_bank is not None:
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
                              kv_store=kv_store, per_layer_input=per_layer_input,
                              attention_metadata=attention_metadata,
                              remats=[layers[first].remat for first, _ in groups], prior_bank=prior_bank)
-    if prior_bank is not None:
-        raise LayoutRefused("a looped pass reads the bank its pass before left in every layer, and a forward "
-                            "reading its layers one at a time from banks or the host reads none: run the "
-                            "loop's layers resident")
 
     # Split each collection once, before the first prefetch. Reads of the first row and
     # the remaining rows then agree on which leaves stay on device.
