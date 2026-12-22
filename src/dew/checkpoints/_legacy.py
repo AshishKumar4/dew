@@ -1,7 +1,7 @@
 """Leaves an earlier Dew wrote otherwise than the run's template holds them: a loop memory's tables under
 other names (`dew.nn.pass_rules.legacy_tables`, row 17119), a message clock's tables with a row a knot,
 some no count of passes reaches (`dew.nn.cross_pass.legacy_clock_rows`, row 17181), and a loop bridge's
-calibration among the parameters where the run holds it among its constants
+calibration among the parameters or a frozen split where the run holds it among its constants
 (`dew.nn.pass_rules.legacy_collections`, row 19376). A read asks the step for
 each such leaf as the step holds it (`migration`, `asked`) and hands it back as the template holds it
 (`migrated`), every tree that mirrors the parameters alike (an optimizer's moments, an average, a frozen
@@ -61,8 +61,10 @@ class Migration(NamedTuple):
     moved: Mapping[Path, Path] = types.MappingProxyType({})
     """Each leaf of the template, by its path's names, the step holds in another collection, by the path the
     step holds it at (`pass_rules.legacy_collections`: a loop bridge's calibration a Dew kept among the
-    parameters, stepped by its optimizer, which the run holds among its constants); its optimizer's mirrors
-    of it, which the template keeps none of, `dropped`."""
+    parameters, stepped by its optimizer, or a run froze, which the run holds among its constants); its
+    optimizer's mirrors of it, which the template keeps none of, `dropped`. A frozen split's leaf is read
+    from the collection's record in the store, which the read of the moved template asks
+    (`asks_records`)."""
 
 
 WEIGHTS: Path = ("variables", "params")
@@ -70,15 +72,21 @@ WEIGHTS: Path = ("variables", "params")
 (`_mirrored`)."""
 
 
-def migration(template, stored) -> Migration:
+def migration(template, stored, records: tuple[str, Mapping[str, Mapping[str, str]]] | None = None
+              ) -> Migration:
     """How the step holding `stored` (Orbax's metadata of it, or a tree as it reads) holds `template`'s leaves
     (a read's tree): each module's tables an earlier Dew named otherwise (`pass_rules.legacy_tables`), else
     its clock's tables of a row a knot (`cross_pass.legacy_clock_rows`), derived on the parameters' module a
     tree mirrors (`_mirrored`) and taken for the leaves the mirror holds: a module's queries count its rows,
-    which an average of some of its leaves alone, or an optimizer's moments of them, need not hold."""
+    which an average of some of its leaves alone, or an optimizer's moments of them, need not hold. Where a
+    read of the template may move a leaf from a collection the step records apart (`asks_records`), the
+    records' leaves are read beside the step's own (`records`: its directory and its records by tree,
+    `stored_records`)."""
     from dew.nn.cross_pass import legacy_clock_rows
     from dew.nn.pass_rules import legacy_collections, legacy_tables
 
+    if records is not None and asks_records(template):
+        stored = beside_records(stored, stored_records(*records))
     held, own = _leaves(stored), _leaves(template)
     sources = _mirrored(own)
     renames, rows, dropped = {}, {}, {}
@@ -150,6 +158,45 @@ def _mirrored(own: Mapping[Path, object]) -> dict[Path, Path]:
         if ending:
             sources[path] = max(ending, key=len)
     return sources
+
+
+def asks_records(template) -> bool:
+    """Whether a read of `template` (a restore's tree) may move a leaf from a collection a step records apart
+    in its store (`Migration.moved`, a frozen split's), so its migration reads the records' leaves beside
+    the step's own (a loop bridge's calibration among its constants, `pass_rules.legacy_collections`)."""
+    from dew.nn.pass_rules import legacy_collections
+
+    return any(legacy_collections(path, names) for path, names in _leaves(template).items())
+
+
+def stored_records(directory: str, frozen: Mapping[str, Mapping[str, str]]) -> dict[str, dict[str, object]]:
+    """Orbax's metadata of each collection a step records in its store (`frozen`, by tree and collection, each
+    its record's digest) under `directory`; a record gone from the store is the store's read's to refuse
+    (`Checkpoints._frozen_values`)."""
+    from etils import epath
+
+    from dew.checkpoints._handlers import _handler
+    from dew.checkpoints._state_trees import _item_metadata
+    from dew.checkpoints._step_files import FROZEN_STORE
+
+    with ocp.Checkpointer(_handler()) as checkpointer:
+        return {tree: {name: dict(_item_metadata(checkpointer.metadata(path)))
+                       for name, digest in names.items()
+                       if (path := epath.Path(directory) / FROZEN_STORE / digest).exists()}
+                for tree, names in frozen.items()}
+
+
+def beside_records(stored, records: Mapping[str, Mapping[str, object]]):
+    """`stored` (Orbax's metadata of a step) with each collection a step records apart (`records`: by tree,
+    `a/b`, and collection, its record's metadata) at its place in its tree: what a migration reads of the
+    step's leaves (`migration`)."""
+    held = {name: dict(tree) if isinstance(tree, Mapping) else tree for name, tree in dict(stored).items()}
+    for tree, collections in records.items():
+        node = held
+        for key in tree.split("/"):
+            node = node.setdefault(key, {})
+        node.update(collections)
+    return held
 
 
 def _moved_mirrors(moved: Mapping[Path, Path], held: Mapping[Path, Mapping[str, object]],

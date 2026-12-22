@@ -1807,8 +1807,7 @@ class Checkpoints:
         groups), and a group's rejected updates are its own, so each group's
         weights are solved from its own update counts: the result is the groups'
         mean of their own reconstructions, as the groups' EMAs average each its
-        own group's parameters, not an average of the outer model's trajectory,
-        which no profile follows.
+        own group's parameters, not an average of the outer model's trajectory, which no profile follows.
         """
         steps = self.profile_steps()
         if not steps:
@@ -2257,7 +2256,8 @@ class Checkpoints:
         state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
         p_path, p_node, p_deltas = _profile_deltas(snapshot)
         encoding = _delta_encoding(snapshot)
-        legacy = migration(state_tree, _logical_averages(checked_meta, deltas, p_path, p_deltas, p_node))
+        legacy = migration(state_tree, _logical_averages(checked_meta, deltas, p_path, p_deltas, p_node),
+                           (self.directory, frozen))
         state_tree = asked_fields(state_tree, legacy,
                                   metadata if from_local and jax.process_count() > 1 else None)
         held = _held_apart(state_tree, frozen)
