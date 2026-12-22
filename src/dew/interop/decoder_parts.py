@@ -974,6 +974,17 @@ NO_AUDIO: AudioFields = {"audio": None, "audio_projector": None,
                           "audio_token_id": None, "audio_soft_tokens": None}
 
 
+def wrapper_record(model_type: str, text: DecoderFields, tower: Mapping[str, object] | None,
+                   projector: Mapping[str, object] | None, image: int | None, *, text_type: str | None = None,
+                   tokens: int | None = None, video: int | None = None, extra: tuple[int, ...] = (),
+                   audio: AudioFields = NO_AUDIO) -> WrapperFields:
+    """A wrapper's record, whatever it does not state none: its decoder read by the family of `text_type`,
+    the wrapper's own `model_type` where None."""
+    return {'model_type': model_type, 'text_model_type': model_type if text_type is None else text_type,
+            'text': text, 'tower': tower, 'projector': projector, 'image_token_id': image,
+            'tokens_per_image': tokens, 'video_token_id': video, 'extra_placeholder_ids': extra, **audio}
+
+
 def _recorded[T](record: Mapping[str, object], field: str, default: T | None, used: set[str] | None,
                  read: Callable[..., T]) -> T:
     """`field`'s value in `record`, or `default`, checked by `read` (`dew._records`' readers); a None
