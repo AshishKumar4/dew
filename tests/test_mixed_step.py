@@ -177,7 +177,7 @@ def test_a_mixed_call_decodes_and_prefills_as_the_separate_calls_do(continuing, 
     def exact(outcome, _):
         for cursors in outcome["cursors"]:
             np.testing.assert_array_equal(cursors, [4, 6, 0, 4])
-        for *_, moved in (kept for layer in outcome["written"] for kept in layer.values()):
+        for *_, moved in (kept for written in outcome["written"] for kept in written.values()):
             assert not np.any(np.asarray(moved))
 
     assert_as_exact(jax.jit(mixed_attention_step(model, continuing, paged)),
