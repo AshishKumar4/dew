@@ -29,6 +29,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   the next size compiles on a background thread while the server serves, and a row that needs pages sooner
   preempts the one seated last. A QSA layer over a paged cache scores its windows where the pool keeps them,
   through each row's page table and up to its last key, where each decoding step gathered every row's first.
+- A decoding QSA layer over a paged cache reads the keys each query keeps where the pool holds them, on a GPU
+  through the paged decode kernels, a quantized pool's codes too: a request of few keys reads few, where every
+  query's budget of keys and values was copied out of the pool first.
 - A server drawing speculative blocks prefills prompts in pieces (`chunk`), reuses their prefixes
   (`PagedKV.prefix_cache`) and prefills on a mesh of their own (`prefill_mesh`), each of which it refused.
   Rows that draft with prediction depths share a page where the few tokens their depths read past it agree.
