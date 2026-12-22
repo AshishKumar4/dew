@@ -435,8 +435,8 @@ class Loop:
     exit_gate: bool = False
     layers: tuple[int, int] | None = None
     remat: bool | Literal["auto"] = dataclasses.field(default=False, metadata={RUNS: True})
-    planned_remat: Literal["spanned", "whole"] | None = dataclasses.field(default=None, repr=False,
-                                                                          metadata={RUNS: True})
+    planned_remat: Literal["spanned", "whole"] | None = dataclasses.field(
+        default=None, repr=False, kw_only=True, metadata={RUNS: True})
     """An `auto` `remat`'s resolution, its run's fit search's (`decoder_recompute.more`): each pass
     recomputed with its sub-blocks spanned ('spanned') or whole ('whole'), kept whole where None (no search
     moved it). Unset beside any other `remat`."""
