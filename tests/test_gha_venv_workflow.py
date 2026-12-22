@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 
 import yaml
+import zstandard
+from tool_support import load
 
 ROOT = Path(__file__).parents[1]
 
@@ -104,3 +106,47 @@ def test_train_gha_prebuilt_venv_cache_install(tmp_path: Path) -> None:
         "followed",
         "fixtures:fetch --absent",
     ]
+
+
+def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next(tmp_path: Path) -> None:
+    """A CPU class's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those each
+    shard added and its algebra's derivations, not a host's own readings nor a program a killed test left cut
+    short; past their size they lose first what no shard has read or written for longest: a program an older
+    train compiled and this one read outlives a later one nobody read."""
+    compiled = load("compiled", "tools/armada")
+    kept, day = tmp_path / "kept", 86_400 * 10**9
+
+    def written(root: Path, **files: bytes) -> None:
+        for name, content in files.items():
+            path = root / "python3.12" / name.replace("__", "/").replace("_", "-")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+    def held() -> set[str]:
+        minor = kept / "python3.12"
+        return {path.relative_to(minor).as_posix() for path in minor.rglob("*") if path.is_file()}
+
+    program = bytes(range(256))
+    as_jax_writes = zstandard.compress(program)
+    written(kept, read_cache=program, unread_cache=program)
+    for age, name in enumerate(("read", "unread"), 1):
+        os.utime(kept / f"python3.12/{name}-cache", ns=(age * day, age * day))
+    archives = []
+    for number, added in enumerate(({"first_cache": as_jax_writes, "dew_links__host": b"host"},
+                                    {"second_cache": as_jax_writes, "dew_derived__form": b"form",
+                                     "killed_cache": as_jax_writes[:-8]})):
+        shard, work = tmp_path / f"shard-{number}", tmp_path / f"work-{number}"
+        work.mkdir()
+        compiled.lay(kept, shard, work / "held.json")
+        written(shard, **added)
+        read = shard / "python3.12/read-cache"
+        assert zstandard.decompress(read.read_bytes()) == program
+        os.utime(read, ns=(3 * day, read.stat().st_mtime_ns))  # As a disk that keeps access times has it.
+        compiled.pack(shard, work / "held.json", work / "compiled.tar")
+        archives.append(work / "compiled.tar")
+    whole = 4 * len(program) + len(b"form")
+    assert compiled.join(kept, archives, whole) == whole
+    assert held() == {"read-cache", "unread-cache", "first-cache", "second-cache", "dew-derived/form"}
+    assert (kept / "python3.12/first-cache").read_bytes() == program
+    assert compiled.join(kept, [], whole - 1) == whole - len(program)
+    assert held() == {"read-cache", "first-cache", "second-cache", "dew-derived/form"}

@@ -1,0 +1,133 @@
+"""The compiled programs GitHub's test shards keep from one train to the next.
+
+A runner starts empty, so a shard compiled again every program the last train's shards had (37% of their
+CPU). Now a shard (.github/workflows/train-gha.yml) starts from the programs kept for its CPU class, which
+it can only read (`lay`), and leaves those it added and the names of those it read as an artifact (`pack`).
+Once its commit is main, gha-compiled.yml joins them to the class's (`join`), so a commit that never lands
+leaves nothing in them. The keys are JAX's own: a program that changed, or another jaxlib, flag or CPU, is
+another key, and what no shard reads any more is the first to leave when a class outgrows its size.
+
+JAX compresses each program alone; they are kept plain, as GitHub compresses a cache whole, where one
+program's code is much another's. JAX also writes each in place: one a killed test left cut short does not
+decompress, and is not packed."""
+
+import argparse
+import concurrent.futures
+import io
+import json
+import os
+import tarfile
+import time
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+
+ENTRY = "-cache"
+"""The suffix of each program JAX's file cache holds."""
+STORES = ("dew-derived", "dew-code")
+"""The stores beside JAX's programs that hold what any host derives alike (`dew._cache.kept_beside`): the
+algebra's derivations and the code's closures. A host's own readings, its links and rungs, are not kept."""
+READ = "read.json"
+
+
+def entries(root: Path) -> Iterator[Path]:
+    """Every kept file under `root`: JAX's programs and the `STORES`' files."""
+    for path in root.rglob("*"):
+        if path.is_file() and (path.name.endswith(ENTRY) or not {*path.parts}.isdisjoint(STORES)):
+            yield path
+
+
+def lay(kept: Path, root: Path, held: Path) -> None:
+    """Write the files `kept` holds into `root`, Dew's cache directory, each program compressed as JAX reads
+    it, and list them in `held`, each marked unread: an access time no later than its write's is what Linux
+    moves at the next read (`relatime`)."""
+    import zstandard
+
+    def written(path: Path) -> str:
+        name, content = path.relative_to(kept), path.read_bytes()
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(zstandard.compress(content, 1) if name.name.endswith(ENTRY) else content)
+        os.utime(target, ns=(0, target.stat().st_mtime_ns))
+        return name.as_posix()
+
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        held.write_text(json.dumps(list(pool.map(written, entries(kept)))))
+
+
+def pack(root: Path, held: Path, archive: Path) -> None:
+    """Write what a shard added to `root` since `lay` into `archive`, plain, and the names of what it read:
+    all it was laid where the disk keeps no access times to tell."""
+    import zstandard
+
+    before, laid, read, added = set(json.loads(held.read_text())), [], [], 0
+    with tarfile.open(archive, "w") as packed:
+        def add(name: str, content: bytes) -> None:
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            packed.addfile(member, io.BytesIO(content))
+
+        for path in entries(root):
+            name = path.relative_to(root).as_posix()
+            if name in before:
+                laid.append(name)
+                if path.stat().st_atime_ns:
+                    read.append(name)
+                continue
+            content = path.read_bytes()
+            if path.name.endswith(ENTRY):
+                try:
+                    content = zstandard.decompress(content)
+                except zstandard.ZstdError:
+                    continue
+            add(name, content)
+            added += 1
+        if laid and not read:
+            (probe := root / laid[0]).read_bytes()
+            read = [] if probe.stat().st_atime_ns else laid
+        add(READ, json.dumps(read).encode())
+    print(f"{len(read)} of the {len(laid)} files laid were read, {added} added")
+
+
+def join(kept: Path, archives: Sequence[Path], limit: int) -> int:
+    """Add what shards packed to `kept`, and hold it to `limit` bytes, the longest unread leaving first: a
+    file's write time is when a shard last wrote or read it. Returns the bytes it holds."""
+    kept.mkdir(parents=True, exist_ok=True)
+    now = time.time_ns()
+    for archive in archives:
+        with tarfile.open(archive) as packed:
+            packed.extractall(kept, filter="data")
+            named = [member.name for member in packed.getmembers()]
+        for name in (*named, *json.loads((kept / READ).read_text())):
+            if (path := kept / name).is_file():
+                os.utime(path, ns=(now, now))
+        (kept / READ).unlink()
+    size = 0
+    for path in sorted(entries(kept), key=lambda path: path.stat().st_mtime_ns, reverse=True):
+        if size + path.stat().st_size > limit:
+            path.unlink()
+        else:
+            size += path.stat().st_size
+    return size
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, places in (("lay", "kept root held"), ("pack", "root held archive"), ("join", "kept")):
+        command = commands.add_parser(name)
+        for place in places.split():
+            command.add_argument(place, type=Path)
+    commands.choices["join"].add_argument("limit", type=int)
+    commands.choices["join"].add_argument("archives", type=Path, nargs="*")
+    given = parser.parse_args(argv)
+    match given.command:
+        case "lay":
+            lay(given.kept, given.root, given.held)
+        case "pack":
+            pack(given.root, given.held, given.archive)
+        case _:
+            print(f"{join(given.kept, given.archives, given.limit)} bytes kept")
+
+
+if __name__ == "__main__":
+    main()
