@@ -415,13 +415,16 @@ def serving_task(sampling: Sampling = _DEFAULT_TASK_SAMPLING, capacity: int = 12
 
 def greedy_walk(model: nn.Module, params: dict, prompt, steps: int,
                 transform: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None) -> np.ndarray:
-    """Greedy continuation with a fresh full forward for every token."""
-    sequence = np.asarray(prompt)
-    for _ in range(steps):
-        logits = np.asarray(model.apply(params, jnp.asarray(sequence))[:, -1])
+    """Greedy continuation, each token off a full forward of its own, of one length and so one program: the
+    zeros past a causal model's last token reach no logits before them."""
+    rows, start = np.shape(prompt)
+    sequence = np.concatenate([np.asarray(prompt), np.zeros((rows, steps), np.int32)], axis=1)
+    forward = jax.jit(model.apply)
+    for place in range(start, start + steps):
+        logits = np.asarray(forward(params, jnp.asarray(sequence[:, :-1]))[:, place - 1])
         if transform is not None:
-            logits = transform(sequence, logits)
-        sequence = np.concatenate([sequence, logits.argmax(-1)[:, None].astype(np.int32)], axis=1)
+            logits = transform(sequence[:, :place], logits)
+        sequence[:, place] = logits.argmax(-1)
     return sequence
 
 
