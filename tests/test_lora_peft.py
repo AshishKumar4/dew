@@ -542,7 +542,7 @@ def test_an_adapter_training_one_shard_of_a_table_moves_that_shards_rows_alone(t
     width: its gradient is the one over the same table stored in float32, bit for bit, at tokens reading
     each of their rows some sixty times (row 19353: the master was cast to the table's bfloat16 before the
     lookup, whose gradient summed in bfloat16)."""
-    from dew.nn.sharding import boxed, boxed_axes, looked_up
+    from dew.nn.sharding import boxed, boxed_axes, declared_axes, looked_up
     from dew.optim import muon_partition
 
     source = ROOT / "tests" / "fixtures" / "hf" / "qwen4-exp-tiny"
@@ -574,6 +574,10 @@ def test_an_adapter_training_one_shard_of_a_table_moves_that_shards_rows_alone(t
         placed = [reason for path, reason in muon_partition(variables["params"]).items()
                   if lora.KEPT_EXPERTS in path]
         assert looked_up(kept, 3)
+        # One shard `[1, rows, features]`: the vocabulary on its rows, where a mesh splits them, not on its
+        # leading axis of one, which splits nothing and leaves it and its moments whole on every device
+        # (row 19398).
+        assert declared_axes(kept, 3) == (None, "vocab", "embed"), declared_axes(kept, 3)
     assert placed and all(reason.startswith("adamw") for reason in placed), placed
 
     low = Pretrained.load(source, dtype="bfloat16", param_dtype="bfloat16")

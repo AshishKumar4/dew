@@ -50,12 +50,13 @@ class StackedLeaf(Protocol):
     bank's experts, a table's shards), whose reader takes the slices an adapter trains whole from `kept`:
     None where none does. The slices' own leaf is declared over `slice_axes`, as its reader reads them: an
     expert bank's a batch of matrices no mesh axis splits (`groups`), which its dispatch reads each device
-    whole; a table's the table's own (`vocab` rows), which an optimizer steps and a gathered region reads
-    as a lookup's table (`dew.optim`, `sharding.looked_up`). None where the leaf declares no axes."""
+    whole; a table's laid as a table of their `count` shards is (`vocab` rows: on the shards where several,
+    on one shard's rows where one), which an optimizer steps and a gathered region reads as a lookup's table
+    (`dew.optim`, `sharding.looked_up`). None where the leaf declares no axes."""
 
     def stacked(self) -> jax.Array | formats.NvFp4 | Layered: ...
 
-    def slice_axes(self) -> LogicalAxes | None: ...
+    def slice_axes(self, count: int) -> LogicalAxes | None: ...
 
     def kept(self) -> Kept | None: ...
 
@@ -276,7 +277,9 @@ class BankReads:
         variants = _bank_variants(banks)
         kernels, kept = _kept_apart(kernels, tuple(bank.kept() for bank in banks), updates, count,
                                    1 if variants is None else variants.count)
-        return cls(kernels, updates, kept, tuple(bank.slice_axes() for bank in banks), variants, count)
+        axes = tuple(bank.slice_axes(0 if own is None else len(own.indices))
+                     for bank, own in zip(banks, kept, strict=True))
+        return cls(kernels, updates, kept, axes, variants, count)
 
     @property
     def each(self) -> int:
