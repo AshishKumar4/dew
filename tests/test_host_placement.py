@@ -507,7 +507,7 @@ def test_a_wider_table_reloaded_over_one_in_host_memory_is_rounded_into_host_mem
     (`engine.reloaded`): it lands there, each value rounded once."""
     from dew.inference.engine import reloaded
 
-    device = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    device = jax.sharding.make_single_device_sharding(jax.devices()[0])
     trained = jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(8, 4) / 3, device)
     served = jax.device_put(jnp.zeros((8, 4), jnp.bfloat16), device.with_memory_kind("pinned_host"))
     table = reloaded({"table": trained}, {"table": served})["table"]
