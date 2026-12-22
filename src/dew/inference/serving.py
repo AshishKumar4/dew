@@ -114,6 +114,7 @@ from dew.inference.engine import (
     settled,
 )
 from dew.inference.pages import laid
+from dew.inference.prefix_store import Kind, next_read, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
     SHARED_PAGES_FROM,
@@ -161,7 +162,17 @@ from dew.inference.serving_kernel import (
     table_program,
 )
 from dew.inference.serving_keys import key_data, no_rows, row_keys, row_seed
-from dew.inference.serving_moves import Places, held_here, keyed_on, local_groups, padded, row_groups, without
+from dew.inference.serving_moves import (
+    Places,
+    abstract,
+    held_by_all,
+    held_here,
+    keyed_on,
+    local_groups,
+    padded,
+    row_groups,
+    without,
+)
 from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import Fit, Terms, cut_piece, expected_times, next_size, shorter, times_over
 from dew.inference.serving_rows import (
@@ -211,13 +222,6 @@ _log = logging.getLogger(__name__)
 
 LEAST_PIECE = 64
 """The narrowest width an admission's pieces are padded to, the least of `shape_bucket`'s a server takes."""
-
-
-def _abstract(tree):
-    """`tree` with each array its shape, dtype and placement alone (`jax.ShapeDtypeStruct`), its buffers freed
-    where nothing else holds them (`Server.release`)."""
-    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(jnp.shape(leaf), jnp.result_type(leaf),
-                                                          sharding=getattr(leaf, "sharding", None)), tree)
 
 
 _POOLED_SERVERS = itertools.count()
@@ -475,6 +479,23 @@ class Server:
             self.prng, self._types))
         self._keep_states()
         self._released = False
+        self._open_store()
+
+    def _open_store(self) -> None:
+        """Read and write the prefix store under the weights served now (`prefix_store.store_identity`), every
+        process together: what a waiting request read of the weights' before is read again."""
+        rows = self.rows
+        if not isinstance(rows, PagedRows) or (store := rows.pages[0].store) is None:
+            return
+        shapes: dict[Kind, Variables] = {"page": page_shapes(self._resident, self._carried, 1)}
+        if self._state_shapes is not None:
+            shapes["state"] = entry_shapes(self._state_shapes, 1)
+        # A page is the same page in a pool of any size, over any split of its rows.
+        assert isinstance(self.model, Layered)
+        model = self.model.with_kv_cache(dataclasses.replace(self.model.kv_cache, pages=None, groups=1))
+        store.open(store_identity(model, self.variables, rows.pages[0].lookahead, shapes), shapes)
+        for row in list(self._waiting.queue):
+            row.fetch = None
 
     def release(self) -> None:
         """Free what the server holds on its devices between uses, as a rollout engine beside a trainer
@@ -493,10 +514,10 @@ class Server:
         # Each array's shape, dtype and placement alone: the weights' are what `reload` places the next
         # weights by.
         self._bindings.clear()
-        self.variables = _abstract(self.variables)
+        self.variables = abstract(self.variables)
         if self._apart is not None:
-            self._apart.variables = _abstract(self._apart.variables)
-        self._resident, self._carried = _abstract(self._resident), _abstract(self._carried)
+            self._apart.variables = abstract(self._apart.variables)
+        self._resident, self._carried = abstract(self._resident), abstract(self._carried)
         self._states = None
         self._places = {}
         self.rows.reloaded()
@@ -562,11 +583,13 @@ class Server:
         self._state_shapes = None if self._states is None else shapes_of(self._states)
         """The store's shapes, which its programs are made and compiled for: a step donates the store itself,
         which a compile beside it could read as it goes."""
-        self._places: dict[str, Places] = {}
+        self._places: dict[Kind, Places] = {}
         """The host's side of the copies the pool's pages and the row states' entries make off the device and
         back (`_copied`); empty for whole rows."""
         if isinstance(rows, PagedRows):
-            self._places = {kind: Places(self.groups, self._local, rows.width) for kind in ("page", "state")}
+            kinds: tuple[Kind, ...] = "page", "state"
+            self._places = {kind: Places(kind, self.groups, self._local, rows.width, rows.pages[0].store)
+                            for kind in kinds}
 
     def _mover_programs(self, formats: Formats) -> dict[str, OuterProgram]:
         """The programs that move row states between the cache in `formats` and their store
@@ -579,10 +602,10 @@ class Server:
         part = self.rows.pages[0]
         if self._state_shapes is not None:
             movers["restored"], movers["captured"] = state_programs(formats, self._state_shapes)
-            if part.states is not None and part.states.host.slots:
+            if part.states is not None and part.states.offloads:
                 movers["read_entries"], movers["written_entries"] = entry_programs(
                     self._state_shapes, self._admitted)
-        if part.host:
+        if part.offloads:
             movers["read_pages"], movers["written_pages"] = page_programs(formats, self._admitted)
         movers["written_tables"] = table_program(formats, self._admitted, self.groups)
         return movers
@@ -598,7 +621,7 @@ class Server:
             calls["restored"] = (resident, carried, states, places(self.slots), places(self.slots))
             calls["captured"] = (states, resident, carried, places(self.admission), places(self.admission))
         assert isinstance(self.rows, PagedRows)
-        if self.rows.pages[0].host:
+        if self.rows.pages[0].offloads:
             share = self.rows.width
             held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
                 (self.groups, *leaf.shape), leaf.dtype, sharding=self._admitted),
@@ -1121,9 +1144,11 @@ class Server:
         if progress is not None:
             self.progress = progress
         self.rows.reloaded()
-        if self.released:
-            with self._context():
+        with self._context():
+            if self.released:
                 self._open()
+            else:
+                self._open_store()
 
     def _seated_again(self) -> None:
         """Return every running row to the queue's head, in its seating order, to prefill its prompt and its
@@ -1332,9 +1357,11 @@ class Server:
                 continue
             holding = any(held["holding"] for held in said)
             if not (holding or any(held["retiring"] for held in said)):
-                # Work is left that no seating took (a request queued after the seating read the queue) and
-                # no slot a step frees: the next step seats it, no call driving no row (row 17725's review).
+                # Work is left that no seating took (a request queued after the seating read the queue, or one
+                # whose prefix the store is reading) and no slot a step frees: the next step seats it, no call
+                # driving no row (row 17725's review).
                 self._settle()
+                next_read(row.fetch for row in list(self._waiting.queue))
                 return
             # Requests wait, and no row runs anywhere, the slots they would take held only until the last
             # call's draws there are read or a finished row's state is kept: read them, keep those states,
@@ -1492,7 +1519,7 @@ class Server:
         """Where an admission's rows lie on the decoding mesh, or the default device where there is none."""
         return self._keyed_on if self._admitted is None else self._admitted
 
-    def _owed(self) -> dict[str, list[list[list[int]]]]:
+    def _owed(self) -> dict[Kind, list[list[list[int]]]]:
         """The copies this process's seating owes of its pool's pages and of its row states' entries, as every
         process's calls take them (`serving_moves.Places.owed`)."""
         if not isinstance(self.rows, PagedRows):
@@ -1503,7 +1530,7 @@ class Server:
                                              if part.states is not None})
         return {"page": pages, "state": states}
 
-    def _copied(self, kind: str, booked: Sequence[Mapping[str, list[list[list[int]]]]]) -> None:
+    def _copied(self, kind: Kind, booked: Sequence[Mapping[str, list[list[list[int]]]]]) -> None:
         """Make the copies every process `booked` (`_owed`): the pool's pages' before the step's program
         writes any page, its row states' entries' before the step's restores."""
         out, back = ([(group, place) for held in booked if kind in held for group, place in held[kind][side]]
@@ -1641,6 +1668,7 @@ class Server:
         # theirs first (`pending` below).
         room = [share - sum(slot // size == group and row.prefilled < len(row.prompt)
                             for slot, row in self._rows.items()) for group in range(self.groups)]
+        self.rows.fetch_ahead(self._waiting.queue, self.slots)
         seated = [] if part else self.rows.seat(self._waiting.queue, free, room, self._claimed)
         if (not part and isinstance(self.rows, PagedRows) and self.rows.short
                 and self.rows.pages[0].count < self.rows.most
@@ -2007,7 +2035,7 @@ class Server:
         slot and the plan's whole block last, whose compile chose the layout or stated the step's workspace
         (`_room`) before any ran: a row that reaches further or drafts deeper waits on no compile."""
         slots, tokens = needed
-        ready = _held_by_all(compiled) | {(self.capacity, self._block)}
+        ready = held_by_all(compiled) | {(self.capacity, self._block)}
         return min((held for held in ready if held[0] >= slots and held[1] >= tokens),
                    key=lambda held: (held[0] * held[1], held))
 
@@ -2065,7 +2093,7 @@ class Server:
                 self._forgone(*chosen)
         slots, tokens = needed = self._needed(said)
         further = self._reached(slots + 1) if 2 * max(held["reach"] for held in said) > slots else slots
-        ready = _held_by_all(held["decodes"] for held in said) | {(self.capacity, self._block)}
+        ready = held_by_all(held["decodes"] for held in said) | {(self.capacity, self._block)}
         wanted: list[tuple[AdmittedSize | None, tuple[int, int]]] = [
             (None, held) for held in (needed, (further or self.capacity, tokens)) if held not in ready]
         if admitted is not None and self._admits_to(said, admitted) != self._needed(said, admitted):
@@ -2376,11 +2404,11 @@ class Server:
                     self._kept_history(slot, row)
                     self.rows.release(row)
                     del drew[slot]
-                    _streamed(row)
+                    row.streamed()
                     self._finish(row, terminated=bool(draws.ended[step, slot]))
         for row in drew.values():
             row.held = min(row.held, len(row.asked) + len(row.tokens) + self.written)
-            _streamed(row)
+            row.streamed()
 
     def _kept_history(self, slot: int, row: Row) -> None:
         """A finished row's history named for a later prompt that continues it (`PagedRows.finished`): its
@@ -2450,24 +2478,11 @@ class Server:
         return None if self.processor is None else functools.partial(decoded_rows, self.processor)
 
 
-def _held_by_all(compiled: Iterable[Iterable[Sequence[int]]]) -> set[tuple[int, int]]:
-    """The steps every process has compiled, of what each says it has: the slots and tokens one reads and
-    feeds a row."""
-    return set.intersection(*({(slots, tokens) for slots, tokens in held} for held in compiled))
-
-
 def _counted(n: int) -> int:
     """`n`, a request's count of continuations, refused where it is no positive integer."""
     if type(n) is not int or n < 1:
         raise ValueError("n must be a positive integer number of continuations")
     return n
-
-
-def _streamed(row: Row) -> None:
-    """A row's tokens so far to its ticket's readers (`Ticket.tokens`): a request's first continuation's,
-    which alone it streams."""
-    if row.continuation == 0:
-        row.ticket._drew(row.tokens)
 
 
 def _nothing() -> None:
