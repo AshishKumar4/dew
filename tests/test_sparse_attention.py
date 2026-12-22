@@ -48,7 +48,8 @@ def pieces(length, batch=2, seed=0, rank=RANK, rope=ROPE):
     return q_nope, q_rot, latent, rot, key_weight, value_weight, scores
 
 SEEDS = {'selection': 8, 'templated selection': 8, 'packed selection': 8, 'sparse layer': 8,
-         'indexer scores': 8, 'indexer scores, one query': 8, 'dropped-out adapter': 16,
+         'indexer scores': 8, 'indexer scores, one query': 8, 'indexer scores over pages': 8,
+         'dropped-out adapter': 16,
          'act-quantized kv_b_proj': 8, 'weight-quantized kv_b_proj': 8}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` (on armada)."""
 
@@ -515,25 +516,71 @@ def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_inte
                     label, seeds=SEEDS[label])
 
 
+def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
+    """`indexer_scores` over a paged cache's windows where they lie (`PagedEntries`; row 19335: a decode step
+    gathered each row's whole capacity of them first), interpreted: 201 windows of four slots a row, in pages
+    of six that every other window spans, lying in the page its last slot does, each row's pages anywhere in
+    the pool. The rows hold 70 and 150 of them, so one row's second block of 128 holds none and the other's
+    some: on par with the held windows' written scores (Check 1), zero past them. Every page neither row holds
+    keeps another's keys, thousands wide, which the tables name past each row's own, so a score that reads
+    one is far off."""
+    from dew.nn.kernels.indexer_scores import indexer_scores
+    from dew.nn.kv_cache import PagedEntries
+
+    per, size, columns, live, scale = 4, 6, 134, np.array([70, 150]), 48 ** -0.5
+    closing = np.arange(columns * size // per) * per + per - 1
+    column, offset = closing // size, closing % size // per
+    order = np.random.default_rng(19335).permutation(2 * columns + 8)
+    table, foreign = order[:2 * columns].reshape(2, columns), order[2 * columns:]
+    unheld = np.arange(columns) > column[live - 1][:, None]
+    foreign = np.concatenate([foreign, table[unheld]])
+    held = np.arange(len(closing)) < live[:, None]
+
+    def draw(seed):
+        streams = jax.random.split(jax.random.key(seed), 2)
+        pool = jax.random.normal(streams[1], (len(order), 2, 48), jnp.bfloat16)
+        return (jax.random.normal(streams[0], (2, 5, 3, 48), jnp.bfloat16),
+                pool.at[foreign].set(4096))
+
+    def written(query, pool):
+        wide = jnp.promote_types(query.dtype, jnp.float32)
+        keys = jnp.where(held[..., None], pool[table[:, column], offset], 0)
+        agreements = jnp.einsum('bshd,btd->bsht', query.astype(wide), keys.astype(wide))
+        return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
+
+    def scored(query, pool):
+        keys = PagedEntries(pool, jnp.asarray(table, jnp.int32), per, size)
+        return indexer_scores(query, keys, scale, live=jnp.asarray(live, jnp.int32), interpret=True)
+
+    label = 'indexer scores over pages'
+    assert_as_exact(scored, written, draw, label, seeds=SEEDS[label])
+
+
 @COMPILES_ON_CPU
 def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
     """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334:
     the Triton launch took 64 query rows a head, 63 of them masked), compiled by XLA for an A100 and a B200
     (`kernel_compile.compile_kernels`): its one launch stages the shared bytes the launch of 16 queries does
-    (an mma.sync tile's rows), fewer than the launch of 64 queries; its scores on par with the written ones
+    (an mma.sync tile's rows), fewer than the launch of 64 queries, and as many over a paged cache's windows,
+    read through each row's table to its live ones; its scores on par with the written ones
     (`test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted`, one query)."""
     import types
 
     import kernel_compile
 
+    from dew.nn.kv_cache import PagedEntries
     from dew.nn.sparse_selection import summed_agreements
 
-    def scored(query, keys):
-        return summed_agreements(query, keys, 128 ** -0.5)
+    def scored(query, keys, live=None):
+        return summed_agreements(query, keys, 128 ** -0.5, live=live)
 
-    def staged(target: str, queries: int) -> int:
-        args = (jax.ShapeDtypeStruct((2, queries, 8, 128), jnp.bfloat16),
-                jax.ShapeDtypeStruct((2, 1024, 128), jnp.bfloat16))
+    def staged(target: str, queries: int, *, paged: bool = False) -> int:
+        query = jax.ShapeDtypeStruct((2, queries, 8, 128), jnp.bfloat16)
+        keys = (PagedEntries(jax.ShapeDtypeStruct((160, 16, 128), jnp.bfloat16),
+                             jax.ShapeDtypeStruct((2, 64), jnp.int32), 4, 64),
+                jax.ShapeDtypeStruct((2,), jnp.int32)) if paged else (
+            jax.ShapeDtypeStruct((2, 1024, 128), jnp.bfloat16),)
+        args = (query, *keys)
         case = types.SimpleNamespace(name=f"{queries} queries", call=lambda: (scored, args))
         (record,) = kernel_compile.compile_kernels([case], target)
         assert "error" not in record and record["launches"].get("indexer_scores") == 1, record
@@ -542,6 +589,7 @@ def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
     for target in ("sm80", "sm100"):
         one, tile, whole = (staged(target, queries) for queries in (1, 16, 64))
         assert one == tile < whole, (target, one, tile, whole)
+        assert staged(target, 1, paged=True) == one, target
 
 
 def test_a_qsa_models_draw_of_its_variables_stages_no_launch():
@@ -576,10 +624,13 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
     mask integers: its scores' operands' tangents stop before the launch); where its caller opens the
     selections (`SELECTIONS`), the same launch's scores ranking and the agreements formed beside for the
     observer; on a T4, XLA's. Its launch alone (`summed_agreements`), one a device on meshes as
-    `packed_bits`' is, on a device's own rows."""
-    from kernel_compile import lowered_for
+    `packed_bits`' is, on a device's own rows; over a paged cache's windows, a pool of a group a row, alike,
+    each device of two reading its own group's pages."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
 
     from dew.nn.kernels.lowered import TRITON_TARGET, kernel_calls, read_operations, triton_kernels, typed
+    from dew.nn.kv_cache import PagedEntries
     from dew.nn.mla import SELECTIONS
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
     from dew.nn.sparse_selection import summed_agreements
@@ -636,9 +687,24 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
         return (jax.ShapeDtypeStruct((rows, length, 8, 96), jnp.bfloat16),
                 jax.ShapeDtypeStruct((rows, length // 4, 96), jnp.bfloat16))
 
+    each_device = ([1, 1], [1, 1, 1], ["data", ("data", "fsdp"), "fsdp"])
     launched = _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
                                    TRITON_TARGET)
-    assert launched == ([1, 1], [1, 1, 1], ["data", ("data", "fsdp"), "fsdp"]), launched
+    assert launched == each_device, launched
+
+    def pooled(rows):
+        return (heads(rows)[0], jax.ShapeDtypeStruct((80 * rows, 16, 96), jnp.bfloat16),
+                jax.ShapeDtypeStruct((rows, 64), jnp.int32), jax.ShapeDtypeStruct((rows,), jnp.int32))
+
+    def over_pages(query, pool, table, live):
+        keys = PagedEntries(pool, table, 4, 64, groups=table.shape[0])
+        return summed_agreements(query, keys, 0.125, live=live)
+
+    launched = _launched_on_meshes(over_pages, pooled, TRITON_TARGET)
+    assert launched == each_device, launched
+    split = Expected((("data", 2),), (PartitionSpec("data"),) * 4, frozenset())
+    (call,) = kernel_calls(lowered_for(jax.jit(over_pages), pooled(2), "sm103", split))
+    assert ((80, 16, 96), "bf16") in call.signature[0], call.signature
 
 
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():

@@ -754,6 +754,49 @@ def _entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.A
     return owning // size, (owning % size) // per
 
 
+class PagedEntries(struct.PyTreeNode):
+    """A paged slot leaf's entries where they lie (`KVStore.paged_entries`): its pool `[pages, entries a page,
+    *shape]` and each row's `table` `[rows, pages a row]`, which names its pages within its group's part of
+    the pool (`grouped`), an entry the run of `per` slots its closing slot's page of `size` slots holds."""
+
+    pool: jax.Array
+    table: jax.Array
+    per: int = struct.field(pytree_node=False)
+    size: int = struct.field(pytree_node=False)
+    groups: int = struct.field(pytree_node=False, default=1)
+
+    @property
+    def count(self) -> int:
+        """The entries a row's pages hold."""
+        return self.table.shape[1] * self.size // self.per
+
+    def places(self, entries: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Each entry's column of its row's table and its offset in that page (`_entry_at`)."""
+        return _entry_at(entries, self.per, self.size)
+
+    def ungrouped(self) -> PagedEntries:
+        """The same entries, each row's table naming its pages in the whole pool."""
+        if self.groups == 1:
+            return self
+        rows, part = self.table.shape[0], self.pool.shape[0] // self.groups
+        starts = jnp.arange(rows, dtype=self.table.dtype) // (rows // self.groups) * part
+        return self.replace(table=self.table + starts[:, None], groups=1)
+
+    def at(self, entries: jax.Array) -> jax.Array:
+        """Each row's `entries` `[rows, K]` alone, `[rows, K, *shape]`."""
+        page, offset = self.places(entries)
+        held = self.ungrouped()
+        return held.pool[jnp.take_along_axis(held.table, page, axis=1), offset]
+
+    def gathered(self) -> jax.Array:
+        """Every entry of each row in order, `[rows, count, *shape]`."""
+        if self.size % self.per == 0:
+            return _gather_pages(self.pool[None], self.ungrouped().table, 1)[:, :, 0]
+        # Entries of runs a page boundary splits lie in their closing slots' pages, not in entry order.
+        return self.at(jnp.broadcast_to(jnp.arange(self.count, dtype=jnp.int32),
+                                        (self.table.shape[0], self.count)))
+
+
 def filled_slots(cursor: jax.Array, capacity: int) -> jax.Array:
     """Which of `capacity` slots hold a token, `[rows, capacity]`, for per-row cursors `[rows]`."""
     return jnp.arange(capacity)[None, :] < cursor[:, None]
@@ -1379,16 +1422,18 @@ class KVStore:
                 held = held if reach is None else held[:, :reach // per]
                 return held if rows is None else held[rows]
             return _at_rows(held, at, rows)
+        paged = self.paged_entries(name, rows)
+        return paged.gathered() if at is None else paged.at(at)
+
+    def paged_entries(self, name: str, rows: jax.Array | None = None) -> PagedEntries:
+        """A paged store's slot leaf `name` where it lies (`PagedEntries`), of `rows` `[rows]` where given,
+        else of every row in order: its pool and the rows' tables of the pages the call reaches (`_table`),
+        for a reader that takes each entry through them (an indexer's scores,
+        `dew.nn.sparse_selection.summed_agreements`), none gathered."""
         size = self.layout.page_size
-        if at is None:
-            if size % per == 0:
-                return _gather_pages(held, self._tables(rows), 1)[:, :, 0]
-            # Entries of runs a page boundary splits lie in their closing slots' pages, not in entry order.
-            count = self._table().shape[1] * size // per
-            at = jnp.broadcast_to(jnp.arange(count, dtype=jnp.int32),
-                                  (self.rows if rows is None else rows.shape[0], count))
-        page, offset = _entry_at(at, per, size)
-        return held[0, jnp.take_along_axis(self._tables(rows), page, axis=1), offset]
+        assert size is not None, "only a paged store keeps a table"
+        table, groups = ((self._table(), self.layout.groups) if rows is None else (self._tables(rows), 1))
+        return PagedEntries(self._get(name)[0], table, dict(self.slot_leaves)[name].per, size, groups)
 
     def gather(self, slots: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
         """The keys and values at each row's `slots` `[rows, K]`, of `rows` `[rows]` where given, else of

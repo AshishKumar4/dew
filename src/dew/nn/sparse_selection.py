@@ -12,6 +12,7 @@ read, and `sparse_latent_attention` attends it without that mask.
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -19,7 +20,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import logical_spec
+from dew.mesh import logical_spec, mesh_axes
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -27,6 +28,7 @@ from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import decode_attention, generation, router
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
+from dew.nn.kv_cache import PagedEntries
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
@@ -87,29 +89,45 @@ else, and in a model's draw of its variables (`generation.drawing`, `selection.s
 its own."""
 
 
-def summed_agreements(query, keys, scale: float) -> jax.Array | None:
+def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, live: jax.Array | None = None
+                      ) -> jax.Array | None:
     """`sum_h relu(q_h . k) * scale` `[B, S, T]` of `query` `[B, S, H, D]` against the keys every query
-    shares, `keys` `[B, T, D]`, in a launch of its own (`indexer_scores`) where its selector takes it
-    (`INDEXER_SCORES`: a GPU's Pallas Triton, both 16-bit), its heads' agreements never in memory: on each
-    shard of the queries' rows where a mesh's automatic axes are active (`sharding.rows_on_mesh`), the keys
-    whole on each. None elsewhere, the agreements `index_agreements`' to sum. A score no derivative reads (a
-    selection's, its mask integers): its operands' tangents stop before the launch, which has no rule for
-    them."""
+    shares, `keys` `[B, T, D]` or a paged cache's where they lie (`PagedEntries`, none gathered), in a launch
+    of its own (`indexer_scores`) where its selector takes it (`INDEXER_SCORES`: a GPU's Pallas Triton, both
+    16-bit), its heads' agreements never in memory: on each shard of the queries' rows where a mesh's
+    automatic axes are active (`sharding.rows_on_mesh`), the keys whole on each, a pool split into the
+    shards' groups each its own part (`_pool_on_shards`). None elsewhere, the agreements `index_agreements`'
+    to sum. A row's keys past its `live` `[B]` first, where given, are no query's: neither read nor scored,
+    zero. A score no derivative reads (a selection's, its mask integers): its operands' tangents stop before
+    the launch, which has no rule for them."""
     from dew.nn.kernels.indexer_scores import indexer_scores
 
-    narrow = all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, keys))
+    paged = isinstance(keys, PagedEntries)
+    stored = keys.pool if paged else keys
+    narrow = all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, stored))
     if select(INDEXER_SCORES, LaunchCase(narrow=narrow)).kernel != 'triton':
         return None
-    operands = (jax.lax.stop_gradient(query), jax.lax.stop_gradient(keys))
+    query, keys = jax.lax.stop_gradient((query, keys))
 
-    def local(query, keys):
-        return indexer_scores(query, keys, scale)
+    def local(query, keys, live):
+        return indexer_scores(query, keys, scale, live=live)
 
     if not automatic_axes():
-        return local(*operands)
+        return local(query, keys.ungrouped() if paged else keys, live)
     batch, queries = rows_on_mesh(query)
-    return manual_map(local, (P(batch, queries, None, None), P(batch, None, None)), P(batch, queries, None))(
-        *operands)
+    held, placed = _pool_on_shards(keys, batch) if paged else (keys, P(batch, None, None))
+    return manual_map(local, (P(batch, queries, None, None), placed, None if live is None else P(batch)),
+                      P(batch, queries, None))(query, held, live)
+
+
+def _pool_on_shards(keys: PagedEntries, batch) -> tuple[PagedEntries, PagedEntries]:
+    """A paged cache's `keys` as each shard of the rows a mesh lays on `batch` reads them, and their specs:
+    where the shards are the pool's groups, each its own part of the pool, which its rows' tables name pages
+    of; else the pool whole on each, the tables naming its pages."""
+    mesh = jax.sharding.get_abstract_mesh()
+    split = math.prod(mesh.shape[axis] for axis in mesh_axes(batch)) == keys.groups
+    held = keys.replace(groups=1) if split else keys.ungrouped()
+    return held, held.replace(pool=P(batch if split else None, None, None), table=P(batch, None))
 
 
 def index_scores(agreements, weights, width: int, precision=None):

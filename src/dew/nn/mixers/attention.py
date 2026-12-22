@@ -86,6 +86,7 @@ from dew.nn.kv_cache import (
     CacheSpec,
     KVSpec,
     KVStore,
+    PagedEntries,
     SlotLeaf,
     cached_validity,
     compute_dtype,
@@ -1587,22 +1588,24 @@ class CausalSelfAttention(nn.Module):
         store.put_entries(INDEX_WINDOWS, self._window_keys(store, closing, turn, rows), entries, rows)
         store.put_entries(INDEX_FIRSTS, closing, entries, rows)
 
-    def _windows_read(self, store: KVStore, turn, traced: bool, rows=None) -> tuple[jax.Array, jax.Array]:
+    def _windows_read(self, store: KVStore, turn, traced: bool, rows=None
+                      ) -> tuple[jax.Array | PagedEntries, jax.Array]:
         """The cache's windows a call scores, their keys `[B, G, width]` and first slots `[B, G]` (of `rows`
-        where given): those it keeps (`_windows_closed`), or, where the call observes or replaces its
-        indexer's norm (`traced`), its own from their raw keys (`window_keys`, traced), turned by `turn`. A
-        paged store's entry whose first slot is not its own (a page another row's windows left, recycled)
-        names none (-1); a dense row's entries are its own, each written at its first slot over the
-        ratio."""
+        where given): those it keeps (`_windows_closed`), a paged store's where they lie (`PagedEntries`),
+        or, where the call observes or replaces its indexer's norm (`traced`), its own from their raw keys
+        (`window_keys`, traced), turned by `turn`. A paged store's entry whose first slot is not its own (a
+        page another row's windows left, recycled) names none (-1); a dense row's entries are its own, each
+        written at its first slot over the ratio."""
         firsts = store.entries(INDEX_FIRSTS, rows=rows)
         if store.layout.page_size is not None:
             assert self.qsa is not None
             ratio = self.qsa.indexer_compress_ratio
             own = firsts // ratio == jnp.arange(firsts.shape[1], dtype=firsts.dtype)
             firsts = jnp.where(own, firsts, -1)
-        if not traced:
-            return store.entries(INDEX_WINDOWS, rows=rows), firsts
-        return self._window_keys(store, firsts, turn, rows, traced=True), firsts
+        if traced:
+            return self._window_keys(store, firsts, turn, rows, traced=True), firsts
+        paged = store.layout.page_size is not None
+        return (store.paged_entries if paged else store.entries)(INDEX_WINDOWS, rows=rows), firsts
 
     def _window_keys(self, store: KVStore, firsts, turn, rows=None, *, traced: bool = False) -> jax.Array:
         """The keys (`window_keys`) of the windows from slots `firsts` `[B, N]` (-1 none) over the raw keys
