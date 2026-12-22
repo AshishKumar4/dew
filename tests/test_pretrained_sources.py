@@ -170,6 +170,35 @@ def test_a_gpt2_release_holding_its_legacy_buffers_loads_without_its_weights(tmp
         lambda leaf: (leaf.shape, leaf.dtype), loaded.variables)
 
 
+def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weight(tmp_path, monkeypatch):
+    """A diffusion pipeline takes no packed weights, no modeling overrides and no DEX, and a release that
+    states no quantization no packed weights: each is refused off the metadata, its weights neither fetched
+    nor read (row 19457: a pipeline's were downloaded and placed first)."""
+    import shutil
+
+    from dew.interop import Pretrained, pretrained
+    from dew.nn.dex import DifferentialExtension
+
+    def read(*_, **__):
+        pytest.fail("the load reached its source's weights")
+
+    monkeypatch.setattr(pretrained, "_pipeline_weights", read)
+    monkeypatch.setattr(pretrained, "assemble_pipeline", read)
+    monkeypatch.setattr(pretrained.sources, "load_shards", read)
+    pipeline, decoder = tmp_path / "pipeline", tmp_path / "decoder"
+    for directory in (pipeline, decoder):
+        directory.mkdir()
+    (pipeline / "model_index.json").write_text(json.dumps({"_class_name": "FluxPipeline"}))
+    shutil.copy(Path(__file__).resolve().parent / "fixtures/hf/gpt2-tiny/config.json", decoder)
+    for source, options, refusal in (
+            (pipeline, {"packed_weights": True}, ValueError),
+            (pipeline, {"modeling_overrides": {"attention": {"full_attention": "causal"}}}, ValueError),
+            (pipeline, {"dex": DifferentialExtension(((0, (0,)),))}, TypeError),
+            (decoder, {"packed_weights": True}, ValueError)):
+        with pytest.raises(refusal):
+            Pretrained.load(source, **options)
+
+
 def test_a_probe_whose_source_builds_no_model_is_unavailable():
     """A type whose shrunken config builds no causal LM (CWM asking for an attention backend this host
     does not install) is `ProbeUnavailable`, wherever the probe first builds it, its depth's cut
