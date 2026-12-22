@@ -553,7 +553,7 @@ class Server:
         which the next one stops."""
         self._withdrawing: dict[Ticket, BaseException] = {}
         """The requests withdrawn while they ran, by what settles each: cancelled (`cancel`), or holding a
-        piece no device has room to prefill (`_refused`). The next seating retires them (`_retired`)."""
+        piece no device has room to prefill (`_cut`). The next seating retires them (`_retired`)."""
         self._withdrawal = threading.Lock()
         rows = self.rows
         if isinstance(rows, PagedRows) and rows.stateful:
