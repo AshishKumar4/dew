@@ -107,34 +107,33 @@ class KeptSite:
     def composed(self, banks: Sequence, matrices: Sequence[jax.Array], own: int) -> tuple:
         """Each projection's bank (of `own` experts) with the adapter's `matrices` its rows for the experts
         it trains, in the bank's dtype: the layer's whole bank, one read in place taken out of its stack."""
-        held = iter(matrices)
-        return tuple(self._composed(bank, trained, held, own)
-                     for bank, trained in zip(banks, self.trained, strict=True))
+        def whole(bank, trained: tuple[int, ...], values: jax.Array | None):
+            if isinstance(bank, Layered):
+                bank = jax.tree.map(lambda stack: stack[bank.layer], bank.stack)
+            if values is None:
+                return bank
+            local = jnp.asarray(trained, jnp.int32) - (0 if own == self.count else self._first(own))
+            # An exchange's device sets the rows it owns: another's, before or past them, drop.
+            return bank.at[jnp.where(local < 0, own, local)].set(values, mode='drop')
 
-    def _composed(self, bank, trained: tuple[int, ...], matrices, own: int):
-        if isinstance(bank, Layered):
-            bank = jax.tree.map(lambda stack: stack[bank.layer], bank.stack)
-        if not trained:
-            return bank
-        local = jnp.asarray(trained, jnp.int32) - (0 if own == self.count else self._first(own))
-        # An exchange's device sets the rows it owns: another's, before or past them, drop.
-        local = jnp.where(local < 0, own, local)
-        return bank.at[local].set(next(matrices).astype(bank.dtype), mode='drop')
+        return self._each(whole, banks, matrices)
 
     def banks(self, banks: Sequence, matrices: Sequence[jax.Array], own: int) -> tuple:
         """Each projection's matrices of `experts` in its bank's dtype: `matrices`, the adapter's own, and
         its bank's (of `own` experts) where the adapter trains none."""
-        held = iter(matrices)
-        return tuple(self._bank(bank, trained, held, own)
-                     for bank, trained in zip(banks, self.trained, strict=True))
+        def alone(bank, trained: tuple[int, ...], values: jax.Array | None):
+            if values is None or trained == self.experts:
+                return self.selected(bank, own) if values is None else values
+            return self.selected(bank, own).at[np.asarray([*map(self.experts.index, trained)])].set(values)
 
-    def _bank(self, bank, trained: tuple[int, ...], matrices, own: int):
-        if not trained:
-            return self.selected(bank, own)
-        values = next(matrices).astype(bank.dtype)
-        if trained == self.experts:
-            return values
-        return self.selected(bank, own).at[np.asarray([*map(self.experts.index, trained)])].set(values)
+        return self._each(alone, banks, matrices)
+
+    def _each(self, made: Callable, banks: Sequence, matrices: Sequence[jax.Array]) -> tuple:
+        """`made` of each projection's bank, its trained experts and their matrices in the bank's dtype (None
+        where it trains none), each of `matrices` its next such projection's."""
+        held = iter(matrices)
+        return tuple(made(bank, trained, next(held).astype(bank.dtype) if trained else None)
+                     for bank, trained in zip(banks, self.trained, strict=True))
 
     def _first(self, own: int) -> jax.Array:
         """An exchange's device's first expert, of the `own` it holds."""
