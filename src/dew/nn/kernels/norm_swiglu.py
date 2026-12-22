@@ -330,7 +330,7 @@ def _warpgroup_lowers(epilogue, reverse: bool, interpret: bool) -> bool:
     return hooks.lowers(function, (jax.ShapeDtypeStruct(logical.shape, jnp.float32),), target, None)
 
 
-def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
+def rows_placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
     """Whether the kernel can run on its `operands`' shards: on a split mesh `spec` places them (`shard_spec`
     or `_packed_specs`), each map's shard its whole rows however the mesh splits them (`whole_rows`). In a
     `shard_map` checking varying axes, each shard its own, the launch states its outputs' varying type
@@ -533,7 +533,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
             x, branch, *(() if inject is None else (inject,))) == x.dtype),
         gate_fits=gate is None or gate.shape == x.shape,
         # Any placement a map runs on whole rows (`_per_shard`, `_norm_whole`).
-        placed=_placed((x, scale, branch, gate, inject), shard_spec(axes, x)),
+        placed=rows_placed((x, scale, branch, gate, inject), shard_spec(axes, x)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
         fp32_statistics=fp32_statistics, activation=activation)
 
@@ -689,7 +689,7 @@ def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
     case = SwigluCase(dtypes=(jnp.dtype(gate.dtype), jnp.dtype(up.dtype)),
                       promotes=jnp.dtype(jnp.result_type(gate, up)),
                       shape_fits=gate.shape == up.shape and bool(gate.shape) and gate.size > 0,
-                      placed=_placed((gate, up), shard_spec(axes, gate)))
+                      placed=rows_placed((gate, up), shard_spec(axes, gate)))
     return _selected(SWIGLU, case, implementation)
 
 
@@ -703,7 +703,7 @@ def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
 def _packed_choice(implementation, gate_up, specs) -> str:
     case = SwigluCase(dtypes=(jnp.dtype(gate_up.dtype),), promotes=jnp.dtype(gate_up.dtype),
                       shape_fits=gate_up.ndim >= 2 and gate_up.shape[-2] == 2 and gate_up.size > 0,
-                      placed=_placed((gate_up,), None if specs is None else specs[0]))
+                      placed=rows_placed((gate_up,), None if specs is None else specs[0]))
     return _selected(SWIGLU, case, implementation)
 
 
@@ -1002,7 +1002,7 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
     return (dx, dgate, injected, partial, *((fused,) if cotangent is not None else ()))
 
 
-def _typed(backward, parameters: int = 0):
+def _typed(backward, parameters: int = 0, *, choice: Choice = Choice.RMS_NORM):
     """`backward(saved, operands, cotangents)` with each operand's cotangent of the operand's varying type and
     dtype: summed over each manual axis it varies over and its operand does not (a weight replicated in a
     checked `shard_map`, whose shards' partial gradients its varying cast's transpose sums:
@@ -1025,7 +1025,7 @@ def _typed(backward, parameters: int = 0):
         if hooked and excess_axes(first, operands[0]):
             # The first cotangent a sum over manual axes still to take, which consumers of each device's
             # partial would read unsummed: they run as written, after the sum.
-            raise selection.KernelRefused(Choice.RMS_NORM.value, FUSED_NORM.name, selection.Refusal(
+            raise selection.KernelRefused(choice.value, FUSED_NORM.name, selection.Refusal(
                 "cotangent_side", f"the cotangent its consumers read is summed over the manual axes "
                 f"{excess_axes(first, operands[0])} after the launch"), iter(()))
         local = tuple(gradient if gradient is None or operand is None or excess_axes(gradient, operand)
@@ -1063,7 +1063,7 @@ def _realized(forward, backward, *, hooking: bool = False, forming: bool = False
         # their outputs, then `pulled`'s other results, its first dropped (`Realization.hooked`, its one
         # hooked operand the first).
         if operand:
-            raise ValueError(f"a norm's reverse hooks its first operand's cotangent alone, not {operand}'s")
+            raise ValueError(f"the reverse hooks its first operand's cotangent alone, not {operand}'s")
         gradients, fused = backward(saved, operands, cotangents, hook=hook, stored_as=stored_as, **formed)
         leaves = [gradient for gradient, operand in zip(gradients, operands, strict=True)
                   if operand is not None]
@@ -1838,6 +1838,14 @@ def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, porta
     return _normed(norm, portable, axes, x, gate, scale)
 
 
+def projected_rms(x, total, weight, epsilon, portable):
+    """Apply the norm to projected rows and save its mean square for the reverse pass."""
+    from dew.nn.precision import rms_of_total
+
+    mean, inverse = rms_of_total(total, x.shape[-1], epsilon)
+    return portable(x, weight, inverse=inverse), (mean + epsilon).reshape(-1)
+
+
 def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None):
     """`norm`'s launch over `x` (gated by `gate`, None for none) and the weight `scale`, bound by its
     meaning, `portable` over the same operands (`x, scale` or `x, gate, scale`), each map's shard its own
@@ -1851,11 +1859,8 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None):
     def forward(*operands):
         x, *side, scale = operands
         if projected:
-            from dew.nn.precision import rms_of_total
-
-            mean, inverse = rms_of_total(side[0], x.shape[-1], norm.epsilon)
             stored = None if scale is None else scale.astype(norm.stored)
-            return portable(x, stored, inverse=inverse), (mean + norm.epsilon).reshape(-1)
+            return projected_rms(x, side[0], stored, norm.epsilon, portable)
         (_, y), mean_square = _rms_with_mean_square(x, None, scale, side[0] if side else None, norm)
         return y, mean_square
 
@@ -2053,7 +2058,7 @@ def sinkhorn_kernel(implementation: str, logits, iters: int, *, axes=None) -> st
     case = SinkhornCase(dtypes=(jnp.dtype(logits.dtype),),
                         size_fits=logits.shape[-2:] == (size, size) and size > 0 and logits.size > 0
                         and sinkhorn_checkpoints(size, iters, WARP_MATRICES) is not None,
-                        placed=_placed((logits,), shard_spec(axes, logits)))
+                        placed=rows_placed((logits,), shard_spec(axes, logits)))
     return _selected(SINKHORN, case, implementation)
 
 
@@ -2160,7 +2165,7 @@ def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) 
                      shape_fits=(size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
                                  and rate.shape == (*rows, size) and total.shape == lanes.shape[1:]),
                      lanes_fit=size > 0 and blend_fits(size, _blend_config(size)),
-                     placed=_placed((total, mixing, rate), shard_spec(axes, total)))
+                     placed=rows_placed((total, mixing, rate), shard_spec(axes, total)))
     return _selected(MEMORY_BLEND, case, implementation)
 
 

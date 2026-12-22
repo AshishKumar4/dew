@@ -63,7 +63,7 @@ class MosaicTgmm(_Mosaic):
             step_scaled=self.K_MAJOR and not self.BLOCK_SCALED, block_scaled=self.BLOCK_SCALED,
             unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
-            whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
+            whole=allocations.stores_whole(self._stored_rows(ba), config.block_m),
             parts=self._parts(ba, config, family), formed=self._formed(ba),
             ranges=ba.arguments['hooks'].ranges, epilogue_axes=ba.arguments['hooks'].epilogue_axes,
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
@@ -109,7 +109,7 @@ class MosaicTgmm(_Mosaic):
     def _stated_walks(self, ba, tile: tiling.Tiles, target) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Each group's walk's whole steps at `tile` where the call states its sizes (host constants, read
         from the call as bound), and the first row of each walk, else two empty tuples:
-        the one statement its span's candidates (`_spanned_steps`) and its price (`_span_walks`) read."""
+        the census shared by span selection and walk pricing."""
         from .templates.gemm import boundaries, row_tiles
 
         sizes = ba.arguments['sizes']
@@ -124,12 +124,12 @@ class MosaicTgmm(_Mosaic):
         _, _, steps, starts = row_tiles.group_blocks(sizes, tile.block_k, origin)
         return tuple(map(int, steps)), tuple(map(int, starts))
 
-    def _span_walks(self, ba, tile: tiling.Tiles, steps: int, target) -> SpanWalks:
+    def _span_walks(self, ba, tile: tiling.Tiles, target) -> SpanWalks | None:
         # A tile's walks: a dense call's one of its stated steps; a grouped call's each group's rows its own
         # whole steps from its first, stated where its sizes are constants of the call (`_stated_walks`),
         # else their total the rows' steps (`walked_rows`), each walk's length set as it runs.
         if ba.arguments.get('dense'):
-            return SpanWalks((steps,), steps, 1)
+            return super()._span_walks(ba, tile, target)
         if stated := self._stated_walks(ba, tile, target)[0]:
             return SpanWalks(stated, sum(stated), len(stated))
         ran, tile = self._ran(ba, tile, target)
@@ -137,18 +137,13 @@ class MosaicTgmm(_Mosaic):
         return SpanWalks(None, -(-rows // tile.block_k), ran.arguments['sizes'].shape[0])
 
     def _spanned_steps(self, ba, tile: tiling.Tiles, target) -> int | None:
-        # A dense call's walk's steps, which its kernel states (`_steps`, a spanned tile balancing no tail:
-        # `mosaic_tgmm.tgmm_stated`); a grouped call's a group's on average, whose rows set its walks as they
-        # run, each walk's slots its own (`mosaic.ScaleSpans.ragged`).
-        if walks := self._stated_walks(ba, tile, target)[0]:
-            # Stated groups: spans up to the longest walk's steps, each walk's slots its own.
-            return max(walks) or None
+        # Ragged walks own independent slots. Only a dense ring needs a
+        # single exact step count for the span divisibility rule.
+        if not ba.arguments.get('dense'):
+            return None
         ran, tile = self._ran(ba, tile, target)
         family = self.launch_family(ran, tile, target)
-        if (stated := self._steps(ran, tile, family, tailed=False)) is not None:
-            return stated
-        rows = walked_rows(ran.arguments['tokens'], ran.arguments.get('gather'), gradient=True)
-        return rows // tile.block_k // max(ran.arguments['sizes'].shape[0], 1) or None
+        return self._steps(ran, tile, family, tailed=False)
 
     def _scale_spans(self, ba, walks: SpanWalks) -> tuple[int, ...]:
         # A dense call's whole divisors of its stated steps; a grouped call's the spans its walks' boxes take
@@ -167,6 +162,10 @@ class MosaicTgmm(_Mosaic):
         cotangents = (ba.arguments['cotangent'], *(ba.arguments.get('beside') or ()))
         rows = ba.arguments['tokens'].shape[1] // ba.arguments['hooks'].ranges
         return rows, None, sum(each.shape[1] for each in cotangents)
+
+    def _stored_rows(self, ba) -> int:
+        """Rows of the gradient allocation, before slicing back to the caller's shape."""
+        return self._generated_extents(ba)[0]
 
     def _depth_unit(self, ba, family: mosaic.Family, dtype) -> int:
         # A tile's rows take whole roles of the depth, but where its last row tile may be partial
@@ -383,7 +382,7 @@ class MosaicTgmm(_Mosaic):
                             for n, read in zip(counts, direct, strict=True))
             operands = sum(counts) * tile.block_k * sum(row_bytes) - sum(clipped)
         return self._finished_walk(ba, tile, walk, target, operands=operands, sizes=itemsizes,
-                                   step=step, held=groups * depth, width=width, tail=tail,
+                                   step=step, held=groups * self._stored_rows(ba), width=width, tail=tail,
                                    clipped=clipped, transpose=transpose_seconds)
 
     def _partials(self, ba):
@@ -525,7 +524,8 @@ class MosaicTgmm(_Mosaic):
                           out_dtype=out_dtype, interpret=interpret, hooks=hooks, exact_sums=exact_sums,
                           dense=dense, whole_steps=whole_steps, step_scales=step_scales, mx_scales=mx_scales,
                           banks=banks)
-        call = self._aligned_operands(bound, target, config=config).arguments
+        aligned = self._aligned_operands(bound, target, config=config)
+        call = aligned.arguments
         # Bind every product in logical row order. A scale block contracts contiguous rows, so
         # its two physical code arrays enter the walk transposed.
         lhs, rhs = call['tokens'], call['cotangent']
@@ -550,8 +550,8 @@ class MosaicTgmm(_Mosaic):
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
             whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), outputs=outputs,
-            output_rows=depth if self.BLOCK_SCALED else None,
-            ranges=hooks.ranges,
+            output_rows=self._stored_rows(aligned),
+            ranges=hooks.ranges, formation=hooks.formation,
             epilogue=None if hooks.epilogue is None else hooks.after(),
             epilogue_operands=tuple(call.get('epilogue_operands') or ()), epilogue_axes=hooks.epilogue_axes,
             **self._stated(bound, config, target))

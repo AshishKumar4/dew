@@ -1,7 +1,9 @@
 """MXFP8 projection arithmetic, device selection and epilogue identity."""
 
+import contextlib
 import functools
 import itertools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -35,6 +37,18 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
     assert result.shape == inputs.shape
     assert any(isinstance(each.op, grouped_quantized.MosaicMxGmm)
                and each.arguments.arguments["hooks"].out_forms for each in seen)
+
+    # A named MLP has the same quantizing store as a direct recipe chain.
+    # Its gate has already rounded before it becomes the up product's side.
+    gated = mlp.clone(activation="swiglu")
+    params = jax.eval_shape(gated.init, jax.random.key(1), inputs)
+    with (generation.assumed("sm103"), generation.run_precision(MXFP8), projection_role("mlp"),
+          tuning.seen() as seen, generation.routes() as routes):
+        result, _, _ = jax.eval_shape(with_gradients(gated.apply), params, inputs, inputs)
+    stores = [c.arguments.arguments["hooks"] for c in seen
+              if isinstance(c.op, grouped_quantized.MosaicMxGmm)]
+    assert result.shape == inputs.shape and any(h.out_forms and h.epilogue_axes for h in stores)
+    assert any(r.choice == generation.Choice.PROLOGUE_PULLBACK and r.kernel == "pallas" for r in routes)
 
     def train(x, w, g):
         y, pull = jax.vjp(lambda x, w: projections.recipe_projection(x, w, out_dtype=x.dtype), x, w)
@@ -118,6 +132,186 @@ def test_recipe_projections_consume_partial_rows_before_padding_and_quantization
         actual = jax.jit(products)(partial, matrix)
     for got, want in zip(actual, expected, strict=True):
         assert got is not None
+        np.testing.assert_array_equal(got, want)
+
+
+def test_a_cotangent_both_gradients_read_is_coded_by_one_launch_reading_it_once():
+    """A source two products read in both orientations (an MX projection's cotangent: its input gradient's
+    rows and its kernel gradient's transposed) is coded by one launch reading it once
+    (`MxFp8.quantized_both`, `rows.map_blocks`' orientations), bitwise each orientation's own quantization,
+    its scales tiled or not in each, its rows past a live bound read as zeros in both; and a B200's MX step
+    reads its cotangent in that one launch, where each orientation's launch read it apart."""
+    from dew.nn.kernels import lowered as lowered_ops
+
+    rng = np.random.default_rng(19001)
+    x = rng.standard_normal((2, 256, 256)) * np.exp2(rng.integers(-8, 8, (2, 256, 1)))
+    x, live = jnp.asarray(x, jnp.bfloat16), jnp.int32(200)
+    with generation.assumed("sm100", interpreted=True):
+        for tiled in itertools.product((False, True), repeat=2):
+            both = formats.MxFp8.quantized_both(x, live=live, tiled=tiled)
+            apart = (formats.MxFp8.quantized(x, live=live, tiled=tiled[0]),
+                     formats.MxFp8.quantized(x, transpose=True, live=live, tiled=tiled[1]))
+            for got, want in zip(jax.tree.leaves(both), jax.tree.leaves(apart), strict=True):
+                np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
+
+    shapes, step = ((384, 256), (1, 256, 128), (384, 128)), _mx_step(jnp.asarray([3], jnp.int32))
+    with generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]):
+        lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+    readers = [call for call in lowered_ops.custom_calls(lowered)
+               if any(shape == shapes[2] and kind == "bf16"
+                      for shape, kind in zip(call.operands, call.operand_types, strict=True))]
+    assert len(readers) == 1, readers
+
+
+def test_a_rung_keeping_an_mx_projections_codes_codes_each_operand_once():
+    """A rung keeping an MX projection's codes (`RematPolicy(save=("mx_codes",))`, as a memory plan with the
+    room for them asks), its projection checkpointed under the rung's policy as a block's is: its forward
+    codes its rows and its matrix each in one launch reading it once, in both orientations, and its backward
+    reads the codes the policy kept, its replay coding neither again; a rung keeping none codes each in each
+    pass. Its gradients those of the projection's own (`_rung_pulled`)."""
+    from dew.nn.residuals import Residual
+
+    blocks = jnp.asarray([3], jnp.int32)
+    shapes = ((384, 256), (1, 256, 128), (384, 128))
+
+    def projected(*, interpret: bool):
+        return functools.partial(projections.mxfp8_projection, group_blocks=blocks, out_dtype=jnp.bfloat16,
+                                 interpret_on_cpu=interpret)
+
+    def readers(kept: tuple) -> list[int]:
+        step = _pulled_step(_rung_checkpointed(projected(interpret=False), kept))
+        return _bf16_readers(_rung_lowered(step, kept, shapes), *shapes[:2])
+
+    assert readers((Residual.MX_CODES,)) == [1, 1]
+    assert readers(()) == [2, 2]
+    _assert_rung_sums_alike(_pulled_step(projected(interpret=True)), shapes)
+
+
+@pytest.mark.parametrize("form", ["dense", "kept", "experts"])
+def test_a_rung_keeping_an_mx_chains_codes_codes_each_operand_once(form):
+    """A rung keeping an MX chain's codes beside its first products (a gated MLP's: a dense chain's, one
+    keeping its hidden activation, an expert one's of two groups), the chain checkpointed under the rung's
+    policy: its forward codes its rows and each matrix in one launch reading it once, in both orientations,
+    and its backward reads the codes kept, coding none again; a rung keeping its products alone codes its
+    rows once a pass and once more for each first projection's kernel gradient apart (a joined one's
+    once), and each matrix once a pass. Its value and gradients those of the chain's own (`_rung_pulled`)."""
+    from dew.nn.residuals import Residual
+
+    experts = form == "experts"
+    groups = 2 if experts else 1
+    shapes = ((384, 256), (groups, 256, 512), (groups, 256, 512), (groups, 512, 128), (384, 128))
+    products = (Residual.GATE_PROJ, Residual.UP_PROJ, *((Residual.GATED_PRODUCT,) if form == "kept" else ()))
+
+    def chained(*, interpret: bool):
+        def chain(rows, gate, up, down):
+            return projections._chained(
+                "mxfp8", rows, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=jnp.bfloat16, gate=gate,
+                live=rows.shape[0], interpret=interpret, names=products, grouped=experts,
+                group_blocks=jnp.asarray([2, 1] if experts else [3], jnp.int32))
+
+        return chain
+
+    def readers(kept: tuple) -> list[int]:
+        saved = (*products, *kept)
+        step = _pulled_step(_rung_checkpointed(chained(interpret=False), saved))
+        rows, gate, _, down = _bf16_readers(_rung_lowered(step, saved, shapes), *shapes[:4])
+        # Each first matrix's readers its own, the gate's and the up's alike in shape.
+        return [rows, gate, down]
+
+    held, apart = readers((Residual.MX_CODES,)), readers(())
+    assert held == [1, 2, 1], held
+    assert apart == [2 if experts else 3, 4, 2], apart
+    _assert_rung_sums_alike(_pulled_step(chained(interpret=True)), shapes, retained=products)
+
+
+def test_a_rung_keeping_an_expert_mx_chains_codes_lays_its_banks_as_their_joined_reverse_reads_them():
+    """An expert MX chain on an Explicit two-device mesh, its rows and gate bank whole and its up bank split
+    by its hidden columns, under a rung keeping its codes, checkpointed: its reverse reads its first banks'
+    codes in one product side by side, each laid as that product's plan lays them (`_both_coded`'s
+    `joined`), so they join (laid for each bank's own product apart, the whole gate's scales tiled and the
+    split up's not, they would not), and each matrix's gradient placed as the matrix is. Lowered for a B200:
+    its whole gate and down banks each coded once (the split up's shard by shard, apart)."""
+    from dew.distributed.placement import MeshSpec
+    from dew.nn.residuals import Residual, recomputing
+
+    devices = generation.compile_only_gpus("sm100", 2)
+    mesh = MeshSpec(explicit=("data",)).build(devices)
+    shapes = ((384, 256), (2, 256, 512), (2, 256, 512), (2, 512, 128), (384, 128))
+    saved = (Residual.GATE_PROJ, Residual.UP_PROJ, Residual.MX_CODES)
+
+    def placed(shape, split: bool):
+        spec = jax.sharding.PartitionSpec(None, None, "data") if split else jax.sharding.PartitionSpec()
+        return jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, spec))
+
+    def chain(rows, gate, up, down):
+        return projections._chained(
+            "mxfp8", rows, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=jnp.bfloat16, gate=gate,
+            live=rows.shape[0], interpret=False, names=saved[:2], grouped=True,
+            group_blocks=jnp.asarray([2, 1], jnp.int32))
+
+    step = _pulled_step(_rung_checkpointed(chain, saved))
+    specs = [placed(shape, split=index == 2) for index, shape in enumerate(shapes)]
+    with (jax.default_device(devices[0]), generation.assumed("sm100"), recomputing((), retained=saved)):
+        lowered = jax.jit(step).trace(*specs).lower(lowering_platforms=("cuda",))
+    assert _bf16_readers(lowered, shapes[1], shapes[3]) == [1, 1]
+
+
+def _pulled_step(function: Callable) -> Callable:
+    """A step of `function`: its output, then its operands' cotangents of a cotangent, its last operand."""
+    def step(*operands):
+        out, pull = jax.vjp(function, *operands[:-1])
+        return (out, *pull(operands[-1]))
+
+    return step
+
+
+def _rung_checkpointed(function: Callable, saved: tuple) -> Callable:
+    """`function` checkpointed as a rung saving `saved` checkpoints its block (`RematPolicy`'s policy)."""
+    from dew.nn.backbones.decoder_block import RematPolicy
+
+    return jax.checkpoint(function, policy=RematPolicy(save=saved).checkpoint_policy())
+
+
+def _rung_lowered(step: Callable, retained: tuple, shapes: tuple):
+    """`step` of bfloat16 operands of `shapes` lowered for a B200 inside a rung retaining `retained`."""
+    from dew.nn.residuals import recomputing
+
+    with (recomputing((), retained=retained), generation.assumed("sm100"),
+          jax.default_device(generation.compile_only_gpus("sm100")[0])):
+        return jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+
+
+def _bf16_readers(lowered, *shapes: tuple[int, ...]) -> list[int]:
+    """Each bfloat16 operand of `shapes`' count of launches reading it in `lowered`, at any shape a launch
+    reads it as: its own, a one-group bank's matrix, or a bank's rows flattened."""
+    from dew.nn.kernels import lowered as lowered_ops
+
+    def laid(shape):
+        return {shape, shape[1:] if shape[0] == 1 else shape, (int(np.prod(shape[:-1])), shape[-1])}
+
+    calls = lowered_ops.custom_calls(lowered)
+    return [sum(any(each in laid(shape) and kind == "bf16"
+                    for each, kind in zip(call.operands, call.operand_types, strict=True))
+                for call in calls) for shape in shapes]
+
+
+def _assert_rung_sums_alike(step: Callable, shapes: tuple, *, retained: tuple = ()):
+    """`step`'s values and cotangents, its launches interpreted on a CPU, bitwise alike inside a rung keeping
+    its MX codes beside `retained` and one keeping `retained` alone, no checkpoint taken (an interpreted
+    launch's callbacks are effects a checkpoint's derivative refuses): the held codes those its own
+    quantizations make."""
+    from dew.nn.residuals import Residual, recomputing
+
+    rng = np.random.default_rng(19301)
+    operands = [jnp.asarray(rng.standard_normal(shape) / 4, jnp.bfloat16) for shape in shapes]
+
+    def pulled(kept: tuple):
+        with (recomputing((), retained=(*retained, *kept)), generation.assumed("sm100", interpreted=True),
+              generation.chosen(mxfp8="mosaic")):
+            return jax.jit(step)(*operands)
+
+    for got, want in zip(jax.tree.leaves(pulled((Residual.MX_CODES,))), jax.tree.leaves(pulled(())),
+                         strict=True):
         np.testing.assert_array_equal(got, want)
 
 
@@ -471,11 +665,19 @@ def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():
         return gemm.block_scaled_gradient(lhs, rhs, sizes, gemm.MXFP8)
 
     spec = jax.ShapeDtypeStruct
-    with generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]):
-        lowered = jax.jit(gradient).lower(spec((896, 32), jnp.bfloat16), spec((896, 64), jnp.bfloat16),
-                                          spec((4,), jnp.int32))
-    launch, = [call for call, _ in kernel_launches(lowered) if call.name.startswith("dew_tgmm")]
-    assert launch.signature[1][0][0][:2] == (4, 32)
+    for depth in (32, 576):
+        with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
+              tuning.seen() as seen):
+            lowered = jax.jit(gradient).lower(spec((896, depth), jnp.bfloat16), spec((896, 64), jnp.bfloat16),
+                                              spec((4,), jnp.int32))
+            quoted, = [c.op._priced(c.arguments, c.config, generation.gpu_target()) for c in seen
+                       if isinstance(c.op, grouped_quantized.MosaicMxTgmm)
+                       and isinstance(c.config, tiling.Tiles)]
+        launch, = [call for call, _ in kernel_launches(lowered) if call.name.startswith("dew_tgmm")]
+        shape, dtype = launch.signature[1][0]
+        assert shape[:2] == (4, depth) and dtype == "f32"
+        assert quoted is not None
+        assert round(quoted.stored * quoted.step_seconds * quoted.bandwidth) == np.prod(shape) * 4
 
 
 @INTERPRETS
@@ -519,14 +721,11 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     for kernel in ("mosaic", "xla"):
         np.testing.assert_array_equal(product(kernel, tiled=True), product(kernel, tiled=False))
 
-    def step(x, w, cotangent):
-        return jax.vjp(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype), x, w)[1](
-            cotangent)
-
     shapes = ((384, 256), (2, 256, 256), (384, 256))
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
           generation.routes() as routes):
-        lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+        lowered = jax.jit(_mx_step(blocks)).lower(
+            *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
     assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
     # The step as a B200 runs it (its launches' branch alone): no scale laid out by a pass of its own.
     swizzles = _scale_swizzles(lowered)
@@ -606,6 +805,12 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
     for got_each, want_each in zip((got.codes, got.scales, hidden), want, strict=True):
         np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                       np.asarray(want_each).view(np.uint8))
+
+
+def _mx_step(blocks):
+    """An MX projection's step over groups of `blocks` 128-row blocks: its output, and the input's and the
+    matrices' cotangents of a cotangent."""
+    return _pulled_step(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype))
 
 
 def _scale_swizzles(lowered) -> list:
@@ -790,6 +995,48 @@ def _wide_concatenations(lowered) -> list:
 
 
 @pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
+def test_expert_gate_and_up_share_a_checkpoint_only_when_their_destinations_agree(preset):
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    from dew.nn import moe
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.residuals import Residual, recomputing
+
+    sizes = jnp.array([100, 0, 256], jnp.int32)
+    (rows, gate, up, down, dy), activation = _gated_experts(sizes)
+    pair = (Residual.GATE_PROJ, Residual.UP_PROJ)
+
+    def chain(rows, gate, up, down):
+        return moe._recipe_chain(rows, (gate, up, down), activation, sizes, rows.dtype)
+
+    with generation.run_precision(preset), projection_role("experts"):
+        reference = jax.jit(with_gradients(chain))(rows, gate, up, down, dy)
+        # A block of no rung keeps neither: one destination, the packed product saved whole, never split and
+        # joined again; a caller's own policy, outside any block's, keeps the one it names.
+        for policy, scope, widths in ((None, recomputing((), retained=()), [2 * gate.shape[-1]]),
+                                      (jax.checkpoint_policies.save_only_these_names(Residual.UP_PROJ),
+                                       contextlib.nullcontext(), [up.shape[-1]])):
+            with scope:
+                step = chain if policy is None else jax.checkpoint(chain, policy=policy)
+                saved = saved_residuals(step, rows, gate, up, down)
+            products = [a.shape[-1] for a, source in saved if isinstance(a, ShapedArray)
+                        and any(label in source for label in pair)]
+            assert products == widths, saved
+        for keep in (pair, pair[:1], pair[1:]):
+            policy = RematPolicy(save=keep)
+            with recomputing((), retained=keep):
+                step = jax.checkpoint(chain, policy=policy.checkpoint_policy())
+                saved = saved_residuals(step, rows, gate, up, down)
+                result = jax.jit(with_gradients(step))(rows, gate, up, down, dy)
+            products = [a.shape for a, source in saved if isinstance(a, ShapedArray)
+                        and any(label in source for label in pair)]
+            assert len(products) == 1 and products[0][-1] == len(keep) * gate.shape[-1], saved
+            for got, expected in zip(result, reference, strict=True):
+                np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
 def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_launch(preset):
     """A B200's grouped MX chain, lowered: its three products the template's, its hidden activation the gated
     quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them, and
@@ -797,15 +1044,16 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     from jax.extend.mlir import ir
     from jax.extend.mlir.dialects import stablehlo
 
-    from dew.nn import programs
+    from dew.nn import moe, programs
+    from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.kernels.lowered import kernel_call, kernel_launches, read_operations
+    from dew.nn.residuals import Residual, recomputing
 
     sizes = jnp.asarray([256, 128, 384], jnp.int32)
     (rows, gate, up, down, _), activation = _gated_experts(sizes)
 
     def step(rows, gate, up, down):
-        return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
-                                        group_sizes=sizes)
+        return moe._recipe_chain(rows, (gate, up, down), activation, sizes, rows.dtype)
 
     specs = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (rows, gate, up, down))
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
@@ -813,7 +1061,10 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
         with generation.routes() as routes:
             lowered = jax.jit(step).lower(*specs)
             program = jax.make_jaxpr(step)(*specs)
-        trained = jax.jit(with_gradients(step)).lower(*specs, specs[0])
+        kept = (Residual.GATE_PROJ, Residual.UP_PROJ)
+        with recomputing((), retained=kept):
+            checkpointed = jax.checkpoint(step, policy=RematPolicy(save=kept).checkpoint_policy())
+            trained = jax.jit(with_gradients(checkpointed)).lower(*specs, specs[0])
     # The down matrix and the joined gate/up bank each contract the routed rows once.
     gradients = [(tuple(shape for shape, _ in call.signature[1]), count)
                  for call, count in kernel_launches(trained) if call.name.startswith("dew_tgmm")]
@@ -840,6 +1091,9 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     # The pullback reuses the packed gate and up input, whose last reader it is.
     (packed, outputs), = read_operations(trained, reused)
     assert packed[0][-1] == 2 * up.shape[-1] and outputs == (packed,)
+    assert not any(all(shape[:-1] == packed[0][:-1] and dtype == packed[1] for shape, dtype in operands)
+                   and sum(shape[-1] for shape, _ in operands) == packed[0][-1]
+                   for operands in _wide_concatenations(trained))
     choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
     assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 2, routes
     names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))

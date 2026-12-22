@@ -44,9 +44,11 @@ from dew.nn.programs import equations, live as live_equations, ordered_reshape, 
 
 
 def _reverse_supported() -> bool:
-    """Whether `gated_read.read_reverse` launches natively (or interpreted under an assumed GPU)."""
+    """Whether the chosen stream read admits a native or interpreted reverse launch."""
     from dew.nn.kernels import gated_read as kernel_gated_read
 
+    if kernel_gated_read.portable_requested():
+        return False
     assumed = generation.assumption()
     return (assumed is not None and assumed.interpreted) or kernel_gated_read.native_supported()
 

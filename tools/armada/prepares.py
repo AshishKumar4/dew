@@ -886,7 +886,10 @@ def run(ci, python: str, tests: list[str], split: str, out: Path, deadline: floa
                                          ci.grading.owning),
                     before_, generation, lambda named: ci.grading.owning(ci.parsed_row(named)[1]),
                     ci.grading.STALE, wire.CAPPED))
-            rows_ += [nothing_timed(found) for found in json.loads(verdict.read_text())["rows"]]
+            unit_rows = [nothing_timed(found) for found in json.loads(verdict.read_text())["rows"]]
+            rows_ += unit_rows
+            if index < len(units) - 1 and any("pending_revocations" in r for r in unit_rows):
+                ci.running.write_verdict(out, rows_)
             if index < len(units) - 1:
                 ci.restored(written[-1] if written else set(), untouched, out)
     ci.running.write_verdict(out, rows_)

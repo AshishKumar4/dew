@@ -111,7 +111,7 @@ from dew.nn.kernels.templates.gemm.chained import (
     guarded_walk,
     walked_again,
 )
-from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, lazily_called, read_out
+from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, formation_pairs, lazily_called, read_out
 from dew.nn.kernels.templates.gemm.pricing import (
     Walk,
     alike,
@@ -126,13 +126,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
 )
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, output_rows, row_unit
 from dew.nn.kernels.templates.gemm.tiling import GMM, GUARDED_GMM, Tiles
-from dew.nn.kernels.templates.product import (
-    SCALE_DEPTH,
-    bf16_part_count,
-    block_format,
-    formed as formed_of,
-    terms,
-)
+from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, block_format, formed as formed_of
 from dew.nn.programs import on_first_read
 
 APPROX_MATH = False
@@ -163,17 +157,14 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         scales: jax.Array | None = None, step_scales: tuple | None = None, mx_scales: tuple | None = None,
         gather: jax.Array | Gather | None = None, scatter: jax.Array | None = None, packed_rows: bool = False,
         registers: int | None = None, shared: int | None = None, balanced: bool | tail_of.Tail = True,
-        beside: tuple = (), chained: tuple = (), packed_format: str | None = None, out_forms: tuple = ()
+        beside: tuple = (), chained: tuple = (), packed_format: str | None = None, out_forms: tuple = (),
+        formation: tuple[int, int] | None = None
         ) -> jax.Array | tuple[jax.Array, ...]:
-    """Each group's rows of `lhs` `[rows, depth]` times its matrix of `rhs`, `[groups, depth, width]` or with
-    `transpose_rhs` `[groups, width, depth]`: `[rows, width]` in `out_dtype`, unrouted tail rows zeroed. With
-    `dense`, one matrix multiplies every row without a grouped schedule. With `paired`, a second matrix of
-    `rhs`'s shape multiplies into a second accumulator passed to `epilogue` or returned in `out_dtypes`; with
-    `joined`, `lhs @ rhs + joined @ paired` (`_joined_refused`). With `transpose_lhs` (a dense call without a
-    prologue), `lhs` is `[depth, rows]`, its blocks read transposed by the products: a product whose rows are
-    the call's weight (its swapped orientation, `Tiles.swapped`). With `first`, an int32 scalar, `rhs` is a
-    stack of more matrices than `group_sizes` has groups, group `g` reading matrix `first + g` where it lies
-    (a banked layer's experts); the grid and the tile table are the groups'. With `scales`, `rhs` is an NVFP4
+    """Multiply each group's rows by its matrix, returning `[rows, width]` with unrouted rows zeroed.
+    A dense call uses one matrix. A paired call passes both accumulators to the epilogue or returns
+    both. A joined call computes `lhs @ rhs + joined @ paired`. Transposition is on load.
+    `first` selects a contiguous bank of matrices from a layered stack.
+    With `scales`, `rhs` is an NVFP4
     matrix's (`formats.NvFp4`), read transposed: its E2M1 codes eight a uint32 in the staged order (`[groups,
     width, depth / 8]`) and `scales` its blocks' E4M3 scales (`[groups, width, depth / 16]`); each step
     decodes its stage exactly into bfloat16 (each code times its block's scale over `bits.NVFP4_OWED`,
@@ -207,7 +198,8 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     multi-matrix input gradient, row 8282; its overflowing tiles again, `guarded_walk`). An exactly summed
     fp32 product multiplies its operands' bf16 parts, its rows' formed in registers a step (`_formed_matrix`,
     row 16795). `ranges`: `lhs`'s column ranges, each read where it lies (`ranged_refused`)."""
-    rhs, formed = _formed_matrix(lhs, rhs, tiles, exact_sums, (transpose_lhs, transpose_rhs), (
+    counts = formed_count(lhs.dtype, rhs.dtype, exact_sums, formation)
+    rhs, formed = _formed_matrix(rhs, tiles, counts, (transpose_lhs, transpose_rhs), (
         prologue, paired, joined, scales, step_scales, mx_scales, packed_format, packed_rows or None,
         beside or None, chained or None))
     fam = family_of(tiles, dtype := _products_dtype(lhs, {'matrix': rhs}, packed_rows))
@@ -266,7 +258,8 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         gather_slots=gather_slots, stored=None if scatter is None else rows, packed_rows=packed_rows,
         registers=registers, shared=shared, beside=side_by_side, beside_matrices=beside, chained=linked,
         chained_operands=_chained_walked(chained, tiles, dtype, transpose_lhs, dense, interpret), rows=rows,
-        formed=formed, ranges=ranges, packed_format=packed_format, forms=forms, aligned=aligned)
+        formed=formed, formation=counts, ranges=ranges, packed_format=packed_format,
+        forms=forms, aligned=aligned)
     outs = walk(multiprocessors=launched(fam, multiprocessors, walked, tail), settled=bodies.is_settled(rhs),
                 hooks=(prologue, prologue_axes, epilogue, epilogue_axes), tail=tail, scale_loads=scale_loads,
                 sides=(prologue_operands, epilogue_operands), flagged=linked is not None or tiles.splits > 1)
@@ -274,28 +267,27 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
                                      linked), dtypes, rows, forms, several=bool(out_dtypes or beside))
 
 
-def formed_count(rows_dtype, matrix_dtype, exact_sums: bool) -> int | None:
-    """Dew: the bf16 parts a `gmm` or `tgmm` multiplies each operand as (`product.formed`): an exactly summed
-    fp32 product's (`product.bf16_part_count`'s), as an fp32 product asked above the default precision is
-    (`gemm_route.part_counts`), the pairs `product.terms` gives each exact and their sums fp32's, its rows
-    read once (`gemm._in_parts`' terms in one walk: row 16795); None for any other product."""
+def formed_count(rows_dtype, matrix_dtype, exact_sums: bool, counts=None) -> tuple[int, int] | None:
+    """Operand-specific part counts of an exact FP32 launch, before its storage casts."""
     fp32 = jnp.dtype(jnp.float32)
     if not exact_sums or jnp.dtype(rows_dtype) != fp32 or jnp.dtype(matrix_dtype) != fp32:
         return None
-    return bf16_part_count(fp32)
+    if counts is not None:
+        return counts
+    count = bf16_part_count(fp32)
+    return count, count
 
 
-def formed_call(call) -> int | None:
+def formed_call(call) -> tuple[int, int] | None:
     """Dew: `formed_count` of a launch's call (`grouped_matmul.gmm_call`'s arguments, its rows and matrix; a
     kernel gradient's, `tgmm_call`'s, its rows and cotangent)."""
     return formed_count(call['tokens'].dtype, call.get('kernel', call.get('cotangent')).dtype,
-                        bool(call.get('exact_sums')))
+                        bool(call.get('exact_sums')), call['hooks'].formation)
 
 
-def formed_terms(count: int | None) -> int:
-    """Dew: the products a step issues a matrix (`product.terms` of `count` parts each; one unformed), which
-    its price weighs (`pricing.step_seconds`)."""
-    return 1 if count is None else len(terms(count, count))
+def formed_terms(counts: tuple[int, int] | None) -> int:
+    """Products issued per step for the two operands as stored."""
+    return 1 if counts is None else len(formation_pairs(counts))
 
 
 def formed_on(family: mosaic.Family, parts: tuple) -> bool:
@@ -307,15 +299,14 @@ def formed_on(family: mosaic.Family, parts: tuple) -> bool:
             and all(part is None for part in parts))
 
 
-def _formed_matrix(lhs, rhs, tiles: Tiles, exact_sums: bool, transposed: tuple[bool, bool],
+def _formed_matrix(rhs, tiles: Tiles, counts, transposed: tuple[bool, bool],
                    parts: tuple) -> tuple:
     """Dew: `gmm`'s matrix as its products read it and its further bf16 parts: an exactly summed fp32
     product's first part and the rest (`formed_count`, formed once), else `rhs` and None; refused but on a
     family that forms them (`formed_on`, of `parts`), of rows as they lie (`transposed`'s first), whole steps
     and column tiles (its fp32 rows' step twice its parts' swizzled tiles, its launch padding the call where
     a partial copy's one tile would take it, `partial_runs`)."""
-    count = formed_count(lhs.dtype, rhs.dtype, exact_sums)
-    if count is None:
+    if counts is None:
         return rhs, None
     family = family_of(tiles, jnp.bfloat16)
     depth, width = rhs.shape[1:][::-1] if transposed[1] else rhs.shape[1:]
@@ -324,7 +315,7 @@ def _formed_matrix(lhs, rhs, tiles: Tiles, exact_sums: bool, transposed: tuple[b
         raise ValueError(f"an fp32 product's bf16 parts form on {family.name}'s registers alone, of rows as "
                          f"they lie, whole steps and column tiles of {tiles} and no prologue, pair, scales, "
                          "packed, side-by-side or chained matrix")
-    first, *further = formed_of(rhs, count)
+    first, *further = formed_of(rhs, counts[1])
     return first, tuple(further)
 
 
@@ -568,7 +559,7 @@ def _gmm_side_awaits(family: mosaic.Family, sides: tuple, tiles: Tiles, part: tu
 @tuning.lowered_once(('shape', 'tiles', 'transpose_rhs', 'dtypes', 'multiprocessors', 'interpret', 'hooks',
                       'dense', 'tail', 'exact_sums', 'transpose_lhs', 'scale_per', 'stored', 'packed_rows',
                       'registers', 'shared', 'beside', 'chained', 'flagged', 'packed_format', 'forms',
-                      'rows', 'settled', 'ranges', 'gather_slots', 'aligned', 'scale_loads'))
+                      'rows', 'settled', 'ranges', 'gather_slots', 'aligned', 'scale_loads', 'formation'))
 def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs: bool, dtypes: tuple,
                   multiprocessors: int, interpret, hooks: tuple, sides: tuple, dense: bool = False,
                   transpose_lhs: bool = False, paired: jax.Array | None = None, formed: tuple | None = None,
@@ -579,7 +570,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                   shared: int | None = None, beside: "Beside | None" = None, beside_matrices: tuple = (),
                   when=None, into=None, chained=None, chained_operands: tuple = (), flagged: bool = False,
                   settled: bool = False, packed_format: str | None = None, forms: tuple = (),
-                  rows: int | None = None, aligned: bool = False, scale_loads=None) -> tuple:
+                  rows: int | None = None, aligned: bool = False, scale_loads=None, formation=None) -> tuple:
     """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, staging and stores
     (`Family.persist`): `tiles.warpgroups` consumers, each its rows' share, one MMA a step, its prologue its
     share of the rows' slot, its epilogue its share of each side tile and window's scales
@@ -605,7 +596,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
         forms=forms, plain=not exact_sums and all(each is None for each in (tail, beside, chained, scatter)),
         scale_loads=scale_loads)
     walk = _walk(tiles, family, shape, rows, table, lhs, joined, gather, rhs, paired, formed, beside_matrices)
-    tables, guarded = _body_reads((step_scales, mx_scales, gather, scatter, formed), when, into, flagged)
+    tables, guarded = _body_reads((step_scales, mx_scales, gather, scatter), when, into, flagged)
     def body(*gmems):
         (table_gmem, lhs_gmem, matrix_gmems), (scale_gmems, mx_gmems, gather_gmem), refs = _gmm_refs(
             gmems, tables[:4], (len(streamed), len(prologue_axes), len(epilogue_axes)), dense=dense,
@@ -627,7 +618,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             matrices=matrices, transpose=(transpose_lhs, transpose_rhs), interpret=bool(interpret),
             mx=tables[1] is not None, packed_rows=packed_rows, packed_format=packed_format, dense=dense,
             chosen=bounded, scaled=(tables[0] is not None, scale_per, block_n), exact_sums=exact_sums,
-            held=prefetch_held(tiles, k, dtype, generation.gpu_target()), formed=tables[4])
+            held=prefetch_held(tiles, k, dtype, generation.gpu_target()), formed=formation)
         def scope(side_smems, side_barriers, fixed_smems, fixed_barriers, decoded, windows, *, streams):
             sides = tuple(zip(side_gmems, epilogue_axes, side_smems, side_barriers, strict=True))
             awaits = _gmm_side_awaits(family, sides, tiles, part, reading.columns, g, tailed=tail is not None)
@@ -846,7 +837,7 @@ def _gmm_stepped_at(wg, tile, *, family: mosaic.Family, tiles: Tiles, dtype, pro
         transpose_lhs=transpose_lhs, block_scaled=mx, packed_rows=packed_rows, packed_format=packed_format,
         block_k=tiles.block_k, scaling=scales_of.scaling(
             scaled[0] and not scales_of.windowed(family), scaled[1], scaled[2], tile[2], rows),
-        chosen=chosen, formed=None if formed is None else 1 + len(formed), **refs)
+        chosen=chosen, formed=formed, **refs)
     prefetching = idle is None and prefetches(
         family, matrices=len(matrices), prologue=hook, scaled=refs.get('decoded') is not None or mx,
         chained=chosen is not None, interpret=interpret,
@@ -2024,6 +2015,8 @@ def partial_runs(tiles: Tiles, dtype, interpret, *, transpose_rhs: bool, plain: 
     columns = tile_columns(tiles, family)
     block = (tiles.block_n, tiles.block_k) if transpose_rhs else (tiles.block_k, tiles.block_n)
     stated = ring_family.staged_swizzle(block, dtype, tiles.sharing)
+    if isinstance(family, mosaic_sm100.Tcgen05Rings):
+        stated = family.stream_swizzle(block, dtype, stated)
     swizzle = family.right_swizzle(dtype, block[-1]) if stated is None else stated
     staged = swizzling.swizzle_columns(dtype, swizzle)
     narrow = staged < one or (not transpose_rhs and columns < one)
@@ -2264,7 +2257,7 @@ def _gmm_step(index, slots, nothing, accumulators, *, family: mosaic.Family, pro
               interpret: bool, first=0, summed: bool = False, transpose_lhs: bool = False,
               decoded=None, scaling=None, block_scaled: bool = False, packed_rows: bool = False, idle=None,
               chosen=None, prefetched=None, boundary: Callable | None = None,
-              packed_format: str | None = None, block_k: int = 0, formed: int | None = None):
+              packed_format: str | None = None, block_k: int = 0, formed: tuple[int, int] | None = None):
     """Dew: a consumer's step of the cooperative `gmm` (`mosaic.Family.walk`): its half of the rows' slot,
     transformed by the prologue on its side tiles (the streamed ones' slots, the fixed ones' `fixed_tiles`, a
     depth vector the family does not copy read at step `index` from global memory: `read_tiles`), times each
@@ -2322,14 +2315,14 @@ def _gmm_step(index, slots, nothing, accumulators, *, family: mosaic.Family, pro
         assert summed, "an fp32 product's parts sum each step apart (`formed_count`)"
         stage, (total,) = slots['rows'].at[mine_rows], accumulators
         rows = stage[...] if interpret or not family.budgets_registers else family.tile_of(stage)
-        parts = family.formed(rows, formed, interpret)
-        streams = dict.fromkeys(('matrix', *formed_streams(formed)))
+        parts = family.formed(rows, formed[0], interpret)
+        streams = dict.fromkeys(('matrix', *formed_streams(formed[1])))
         right = tuple(_oriented(slots, streams, transpose_rhs).values())
 
         def terms_issued(acc):
             # Every part held at once, so no product waits on another's (`deferred_products`): the sum's
             # read waits on them all (`Issuer.summed`).
-            for i, j in terms(formed, formed):
+            for i, j in formation_pairs(formed):
                 acc = family.deferred_products(acc, parts[i], right[j])
             return acc
 

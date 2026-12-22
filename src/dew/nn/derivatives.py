@@ -80,6 +80,7 @@ __all__ = [
     "Statement",
     "StraightThrough",
     "Tiling",
+    "added_cotangent",
     "bind",
     "bound_span",
     "contracted",
@@ -266,6 +267,14 @@ def zero_cotangent(leaf):
     if not differentiable(leaf):
         return zero_from_primal(leaf)
     return zero_like(jax.typeof(leaf).to_ct_aval())
+
+
+def added_cotangent(held: jax.Array, arrived: jax.Array) -> jax.Array:
+    """`arrived` summed into the cotangent `held` (one a reverse rule's walk carries from `zero_cotangent`)
+    on the mesh `held` is typed on (`on_own_mesh`): a caller-mesh leaf's sum inside an Explicit region is
+    its own mesh's, never the region's, which no Auto leaf's type names."""
+    with on_own_mesh(held):
+        return jnp.add(held, arrived)
 
 
 def live_tangent(fn: Callable, operands, tangents, output, *, jvp: Callable = jax.jvp, kept: bool = False):

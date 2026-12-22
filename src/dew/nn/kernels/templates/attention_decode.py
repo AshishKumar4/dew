@@ -98,8 +98,13 @@ class Plan:
     config: attention_mosaic.Tiles
     slices: int
     decides: bool
-    partial: bool
-    finish: Finish = Finish("direct")
+    finish: Finish
+
+    @property
+    def partial(self) -> bool:
+        """Whether the walk keeps its unfinished state (`Kept.OUTPUT`) for its finish to merge: every finish
+        but the direct output's."""
+        return self.finish.kind != "direct"
 
 
 class _ExhaustedMerge:
@@ -158,12 +163,10 @@ def _admitted_plan(
     launches a native merge (never rejecting single-slice unfinished `algebra.merged_state`)."""
     partial = run_ba.arguments["residuals"] is Kept.OUTPUT
     if not partial:
-        return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target),
-                    partial=False, finish=Finish("direct"))
+        return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target), Finish("direct"))
     spec = merge_spec(query, spans, hooks, scale=scale)
     if slices == 1 and finished is None:
-        return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target),
-                    partial=True, finish=Finish("algebra_state", spec))
+        return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target), Finish("algebra_state", spec))
     launch = merge_launch_for(query, value, spans, hooks, cfg, slices,
                               staged=run_ba.arguments["query"].dtype, scale=scale, target=target,
                               finished=finished, spec=spec)
@@ -171,8 +174,7 @@ def _admitted_plan(
         return None
     kind: Literal["merged_finished", "merged_state"] = (
         "merged_finished" if finished is not None else "merged_state")
-    return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target),
-                partial=True, finish=Finish(kind, spec))
+    return Plan(cfg, slices, run_op.deciding(run_ba, cfg, target=target), Finish(kind, spec))
 
 
 def _unpriced_split_plan(

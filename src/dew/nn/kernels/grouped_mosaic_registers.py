@@ -159,7 +159,7 @@ def _prologue_registers(template: _Mosaic, ba, config: tiling.Tiles, target=None
     # many ranges, each read at its first use).
     tiles = 1 + sum(len(held_axes(axes)) > 1 for axes in hooks.prologue_axes)
     tiles = min(tiles, _held_tiles(effective_hooks(ba)) or tiles)
-    stored = jnp.dtype(ba.arguments['tokens'].dtype).itemsize if formed is None else 2 * formed
+    stored = jnp.dtype(ba.arguments['tokens'].dtype).itemsize if formed is None else 2 * formed[0]
     family = pricing.family_of(config, template._operand_dtype(ba), target)
     rewritten = template._prologue_rewritten(ba, family)
     # A role's rows of the stage at a time: a product's `[rows, depth]`, a gradient's `[rows, width]`.

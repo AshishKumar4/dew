@@ -684,7 +684,9 @@ class Pretrained(decoders.ReleaseRecord):
     def with_model(self, model: nn.Module, *, key: int | jax.Array) -> Self:
         """This source with `model` in its model's place and its adapter, where `model` carries one, bound to
         it (`bound`): the one boundary a model changed under its wrappers crosses (`dew.lora.rewrapped`). A
-        parameter it declares that the source holds none of is drawn under `key`, named fresh (`fresh`), but
+        parameter it declares that the source holds none of is drawn under `key`, named fresh (`fresh`), and
+        so is a constant it declares the source holds none of (`constants`: a loop bridge's calibration),
+        which no optimizer holds and no fresh name lists, the source's own kept as it holds them; but
         a mixer input site's norm, its layer's (`site_norms_started`); the source is read as training reads
         it (`projections.unpacked`). One reading none of a parameter the source holds is refused. Its config
         describes `model`: each field its family writes otherwise is rewritten (`rebased_config`), so a save
@@ -719,12 +721,16 @@ class Pretrained(decoders.ReleaseRecord):
                              "loaded weights, at shapes other than the source holds: draw it without them")
         # The source's config describing `model` in its place, each field it writes otherwise rewritten.
         config = rebased_config(self.config, self.model, model)
-        if not named - held:
+        constants = [{("constants", *path) for path in flatten_dict(dict(thaw(tree).get("constants", {})))}
+                     for tree in (declared, variables)]
+        missing = (named - held) | (constants[0] - constants[1])
+        if not missing:
             return replace(self, model=model, variables=variables, config=config).bound(model, variables)
         shaped = any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables))
-        drawn_fresh = extension_drawn(model, lambda path: tuple(path) in named - held, key, shaped=shaped)
+        drawn_fresh = extension_drawn(model, lambda path: tuple(path) in missing, key, shaped=shaped)
         added = site_norms_started(drawn_fresh, variables)
-        drawn = {parameter_name(path) for path, _ in jax.tree_util.tree_leaves_with_path(added["params"])}
+        drawn = {parameter_name(path)
+                 for path, _ in jax.tree_util.tree_leaves_with_path(added.get("params", {}))}
         kept = merge(variables, added)
         return replace(self, model=model, variables=kept, config=config,
                        fresh=tuple(sorted({*self.fresh, *drawn}))).bound(model, kept)

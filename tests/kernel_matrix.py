@@ -169,8 +169,8 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "norm_swiglu": {
         "generation": ("sm90", "sm80"),
-        "op": ("rms_norm", "swiglu"),
-        "form": ("plain", "stream", "gated", "apart", "packed"),
+        "op": ("rms_norm", "swiglu", "gated_read"),
+        "form": ("plain", "stream", "gated", "apart", "packed", "contiguous"),
         "dtype": ("bfloat16", "float16", "float32"),
         "width": ("narrow", "ragged", "wide", "beyond"),
     },
@@ -239,9 +239,9 @@ the GPU; a gated delta net's training shapes (Qwen3.5-0.8B's or 9B's); the opera
 dtype; whole rows or packed documents. The selective scan's: the GPU; the recorded mamba_ssm case
 (tests/selective_support.py's `SEEDED_CASES`). The recurrent decode's: the GPU; the layer (a gated delta net,
 Kimi delta attention, Mamba-2); the fused step or the step alone; the dtype its recurrent state is held in.
-The fused norms' and SiLU products' (the choices `rms_norm` and `swiglu`): the GPU; the RMS norm or the SwiGLU
-product; the norm's plain, stream (a residual stream and its norm) or gated form, or the product of a gate and
-an up projection apart or of one packed projection; the operands' dtype; the feature width, narrower than a
+The row kernels cover RMS normalization, SwiGLU and the gated stream read. The norm can take a plain,
+residual or gated input. SwiGLU takes separate or packed projections. The read takes four adjacent streams.
+The cases vary GPU, operand dtype and feature width, narrower than a
 warp, ragged, a whole row of a program, or past the norm's register tile (4096 and 16384 features: the norm
 refuses the last). The narrow copies' (the choice `narrow_copies`): the GPU; the dtype the decoder computes
 in; its layers plain or scanned; one microbatch an update, two accumulated, or one batch read in two parts.

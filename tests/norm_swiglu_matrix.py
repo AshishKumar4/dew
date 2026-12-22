@@ -10,7 +10,7 @@ apart (`activations.gated_product`) or of one packed projection's two halves rea
 (`generation.chosen`, check 1), from the entry in float64 on the CPU, as tests/test_norm_swiglu.py holds the
 kernels it calls itself. The kernels under test are the Pallas ones, named where the cells run them (the
 selector's own pick over the rows its receipts measured, `norm_swiglu.RECEIVED`): the cells' `CHOICES` are
-`rms_norm` and `swiglu`, a cell running its own op's, and the other named XLA.
+`rms_norm`, `swiglu` and the contiguous `gated_read`, a cell running its own op's and naming XLA for the rest.
 
 What the route serves is read from the op's own selector (`norm_swiglu.NORM`, `SWIGLU`): the entry's training
 step traced for its shapes as the case's generation within an abstract mesh of one of its devices, its
@@ -18,13 +18,15 @@ kernel named `pallas`, a call the kernel's requirements refuse (a norm wider tha
 `selection.KernelRefused`, and the route the selector reports the Pallas kernel's.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn import activations, norms
-from dew.nn.kernels import generation, selection
+from dew.nn.kernels import gated_read, generation, selection
 
 LEAD = (2, 64)
 """A call's leading axes, its rows: a step's batch and tokens."""
@@ -32,7 +34,9 @@ WIDTHS = {"narrow": 31, "ragged": 1000, "wide": 4096, "beyond": 16384}
 """The feature width of each value of the `width` axis: a row narrower than a warp, one no power of two
 divides (the masked columns), one whole row of a program (4096), and one wider than a program's register tile,
 which the norm walks a step of its columns at a time (row 820)."""
-FORMS = {"rms_norm": ("plain", "stream", "gated"), "swiglu": ("apart", "packed")}
+WAYS = 4
+FORMS = {"rms_norm": ("plain", "stream", "gated"), "swiglu": ("apart", "packed"),
+         "gated_read": ("contiguous",)}
 """The forms each op's entries take, by the `op` axis's value."""
 EPSILON = 1e-5
 WEIGHT = {"scale_offset": True, "scale_after_cast": True, "fp32_statistics": True}
@@ -46,10 +50,10 @@ KERNEL = "pallas"
 """The selectors' name for the fused kernels, which the cells name where they run them."""
 REFERENCE = "xla"
 """The selectors' name for XLA's arithmetic, the reference path's route and the other op's in every cell."""
-CHOICES = frozenset({"rms_norm", "swiglu"})
+CHOICES = frozenset(FORMS)
 """The `generation.CHOICES` entries the cells run, the kernel under test the Pallas kernels: each cell asserts
 that its routes run its op's kernel (`KERNEL`) and that any other choice runs at XLA."""
-KERNELS = {"rms_norm": frozenset({KERNEL}), "swiglu": frozenset({KERNEL})}
+KERNELS = dict.fromkeys(FORMS, frozenset({KERNEL}))
 """The kernels under test of each choice the cells run: each op's Pallas kernel."""
 
 
@@ -68,6 +72,17 @@ def _entry(case: dict[str, str], output, axes=None):
                                                                      axes=axes)
         case "apart":
             return activations.gated_product("swiglu", axes=axes)
+        case "contiguous":
+            from dew.nn.hyper_connections import _gated_read
+
+            portable = functools.partial(_gated_read, WAYS)
+
+            def read(up, streams):
+                if gated_read.implementation(streams, WAYS, up.dtype, axes=axes) == KERNEL:
+                    return gated_read.read(up, streams, WAYS, portable, axes=axes)
+                return portable(up, streams)
+
+            return read
     return activations.packed_gated_product("swiglu", axes=axes)
 
 
@@ -115,6 +130,9 @@ def _spec(case: dict[str, str]) -> tuple:
             return rows, branch, scale, (rows, rows)
         case "gated":
             return rows, rows, scale, rows
+        case "contiguous":
+            streams = rows.update(shape=(*LEAD, WAYS * width))
+            return streams, streams, rows
         case "apart":
             # Mixed operands, their product promoted: an fp32 gate's up bf16, an fp16 gate's up fp32 (its
             # up's gradient the forward's rounded SiLU coefficient's).
@@ -154,6 +172,10 @@ def supported(case: dict[str, str]) -> bool:
 
 
 CASES = (
+    ('sm90', 'gated_read', 'contiguous', 'bfloat16', 'narrow'),
+    ('sm80', 'gated_read', 'contiguous', 'float16', 'ragged'),
+    ('sm90', 'gated_read', 'contiguous', 'float32', 'wide'),
+    ('sm80', 'gated_read', 'contiguous', 'bfloat16', 'beyond'),
     ('sm90', 'rms_norm', 'plain', 'bfloat16', 'narrow'),
     ('sm90', 'swiglu', 'apart', 'float16', 'ragged'),
     ('sm80', 'rms_norm', 'stream', 'float16', 'wide'),

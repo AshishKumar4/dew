@@ -162,16 +162,18 @@ def as_multiplied(tokens: jax.Array, kernel: jax.Array, precision: PrecisionLike
     return tokens, kernel, precision
 
 
-def xla_dot(tokens: jax.Array, matrix: jax.Array, *, precision: PrecisionLike = None,
-            preferred_element_type: Dtype | None = None) -> jax.Array:
-    """A dense product, every row through one matrix (`[depth, width]`), as `xla_ragged_dot` multiplies a
-    group's rows (`as_multiplied`), as XLA's own dot: no group, so no row masked, and no ragged dot to
-    trace or to expand (a dense call's portable branch, `gemm`'s), summed as `precision.accumulated` sums a
-    contraction (XLA's own on a CPU, row 5448)."""
+def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
+            precision: PrecisionLike = None, preferred_element_type: Dtype | None = None) -> jax.Array:
+    """A dense product, every row through one matrix (`[depth, width]`, or `[width, depth]` where
+    `transposed`: a depth-contiguous weight's view, contracted where it lies, so a pass replaying the
+    program's product reads that order), as `xla_ragged_dot` multiplies a group's rows (`as_multiplied`), as
+    XLA's own dot: no group, so no row masked, and no ragged dot to trace or to expand (a dense call's
+    portable branch, `gemm`'s), summed as `precision.accumulated` sums a contraction (XLA's own on a CPU,
+    row 5448)."""
     from ..sharding import contracted_alike
 
     tokens, matrix, precision = as_multiplied(tokens, matrix, precision)
-    numbers = (((1,), (0,)), ((), ()))
+    numbers = (((1,), (1 if transposed else 0,)), ((), ()))
     # A contraction Explicit axes split on both operands lands its sum where JAX asks to be told (a placed
     # dense product's input gradient, its cotangent's and its matrix's columns on one axis; row 12225).
     tokens, matrix, placed = contracted_alike(tokens, matrix, numbers)

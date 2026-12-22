@@ -2,49 +2,49 @@
 experts' order (`expert_order`) and back (`_permute`, `_inverted`), each slot's token row read in that
 order (`_routes`), each token's routed rows weighed and summed back into it (`_combined_routes`), and each
 row's slots so (`_slot_sums`, a combined exchange's pairs'), no scatter of rows either way (`dew.nn.moe`'s
-dispatch reads them)."""
+dispatch reads them); and the rows a dispatch hands its projections, read where they lie (`Gathered`)."""
 
 import functools
 import math
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+from flax.typing import Dtype
 from jax.custom_derivatives import zero_from_primal
 
 from dew.mesh import mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
+from .kernels import formats
 from .kernels.combined import Combined, weighted
 from .kernels.routed import gather_sum, interpreted, routed_launch, routes_summed
 from .precision import at_least_fp32
 from .sharding import explicit_placement, mapped_part, spec_partitions, with_partitions
 
 
-def _permute(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
-    """Gather a one-to-one map of rows. A missing row in either direction
-    carries the source's row count and reads zero. The transpose gathers
-    by the inverse, including across gaps between an expert's blocks."""
-    return _permuted(x, permutation, inverse)
+def _permutation(*, padded: bool):
+    """Sort orders are bijections. Block layouts have holes in either
+    direction, named by the row count and filled with zero."""
+    mode = "fill" if padded else "promise_in_bounds"
+
+    def rows(x, permutation, inverse):
+        del inverse
+        if not x.shape[0]:
+            return jnp.zeros((*permutation.shape, *x.shape[1:]), x.dtype)
+        return x.at[permutation].get(mode=mode, fill_value=0, wrap_negative_indices=False)
+
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        return tuple(rows(cotangent, operands[2], operands[1]) if index == 0
+                     else zero_from_primal(operands[index]) for index in live)
+
+    return bind(Statement("test_an_expert_permutation_holds_every_order", meaning=rows),
+                Realization(rows, pulled=pulled))
 
 
-def _permuted_rows(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
-    """The row in the source, or zero for padding and dropped slots."""
-    del inverse
-    if x.shape[0] == 0:
-        # A gather of even one row needs a nonempty source.
-        return jnp.zeros((*permutation.shape, *x.shape[1:]), x.dtype)
-    return x.at[permutation].get(mode="fill", fill_value=0, wrap_negative_indices=False)
-
-
-def _permuted_pulled(saved, operands, cotangent, live) -> tuple:
-    """`_permute`'s reverse: the cotangent's rows at the inverse, the indices' float0 zeros."""
-    del saved
-    return tuple(_permuted_rows(cotangent, operands[2], operands[1]) if index == 0
-                 else zero_from_primal(operands[index]) for index in live)
-
-
-_permuted = bind(Statement("test_an_expert_permutation_holds_every_order", meaning=_permuted_rows),
-                 Realization(_permuted_rows, pulled=_permuted_pulled))
+_permute = _permutation(padded=False)
+padded_rows = _permutation(padded=True)
 
 
 def expert_order(ids: jax.Array, bound: int, **sort) -> jax.Array:
@@ -285,3 +285,56 @@ def _slot_sums_pulled(saved, operands, cotangent, live) -> tuple:
 
 _slot_summed = bind(Statement("test_an_exchanges_slot_sums_hold_every_order", meaning=_slot_sums_meaning),
                     Realization(_slot_sums_meaning, pulled=_slot_sums_pulled))
+
+
+class Gathered(NamedTuple):
+    """Expert-sorted rows read where they lie: row `i` is `tokens[rows[i]]`, slot `slots[i]`, times
+    `scales[i]` where a dispatch scales its input (Llama 4's `scale_inputs`: each slot's routing weight)
+    (`_sorted_locally`'s slots, for a project that takes them: `expert_dispatch`'s `gathered_project`). The
+    expert projections multiply them through the template's gathered rows (`gemm.gemm`'s `gather`: Mosaic
+    GPU's producer reads each slot's token where it lies, no sorted copy of the tokens made, row 1376), a
+    scale in the product's prologue on the rows so read (row 12306), any other use reading them gathered
+    (`gathered`); the last projection writes each row at its slot (`gemm.gemm`'s `scatter`), the slots in
+    token order, or, with no `slots`, its rows in the experts' order as they lie (a dropping combined
+    dispatch's, which sums them at their slots), or, `slots` a `combined.Combined`, its rows weighed and
+    summed into their tokens in its own call (a combined dispatch's). `by_token`, `[tokens, top_k]`, each
+    token's rows (the gather's inverse), where the dispatch states it: the rows' cotangent read at them and
+    summed back into each token wide (`gemm.gemm`'s `gathered`, `routed.routes_summed`), no scatter of its
+    routes' rows into it (row 16705)."""
+
+    tokens: jax.Array
+    rows: jax.Array
+    slots: jax.Array | Combined | None
+    scales: jax.Array | None = None
+    by_token: jax.Array | None = None
+
+
+def gathered(x: jax.Array | Gathered) -> jax.Array:
+    """`x`'s rows, gathered where they are `Gathered`, each times its scale in the tokens' dtype."""
+    if not isinstance(x, Gathered):
+        return x
+    # Rows stating each token's routes (`Gathered.by_token`) gathered with their reverse (`_routes`): no
+    # scatter of the rows' cotangent into the tokens.
+    rows = x.tokens[x.rows] if x.by_token is None else _routes(x.tokens, x.rows, x.by_token)
+    return rows if x.scales is None else rows * x.scales[:, None].astype(rows.dtype)
+
+
+def _whole_rows(x: jax.Array | Gathered | formats.MxFp8, compute: Dtype) -> jax.Array:
+    """`x`'s rows whole in `compute`: gathered where read where they lie, decoded where quantized."""
+    return x.decoded(compute) if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
+
+
+def _rows_at(x: jax.Array | Gathered | formats.MxFp8, index: jax.Array
+             ) -> jax.Array | Gathered | formats.MxFp8:
+    """`x`'s rows `index`, read where `x`'s lie (`Gathered`'s tokens, each row's scale beside it)."""
+    if isinstance(x, Gathered):
+        return Gathered(x.tokens, x.rows[index], None, None if x.scales is None else x.scales[index])
+    return formats.MxFp8(x.codes[index], x.scales[index]) if isinstance(x, formats.MxFp8) else x[index]
+
+
+def _scattered(rows: jax.Array, scatter: jax.Array | Combined | None) -> jax.Array:
+    """A recipe's output `rows` landed as `expert_projection`'s `scatter` says: each at its entry's row (a
+    permutation), weighed and summed into its token (`Combined`), or as they are."""
+    if isinstance(scatter, Combined):
+        return _combined_with(rows, scatter)
+    return rows if scatter is None else jnp.zeros_like(rows).at[scatter].set(rows, unique_indices=True)

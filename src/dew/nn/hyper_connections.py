@@ -72,6 +72,7 @@ from flax.typing import Dtype, PrecisionLike
 from dew.nn.activations import logistic, silu
 from dew.nn.dense import Dense
 from dew.nn.joined import concatenated_dense, concatenates, mapped_with
+from dew.nn.protocols import ProjectionGroup
 
 from .flops import projection_flops
 from .norms import Injected, RMSNorm
@@ -420,6 +421,18 @@ class GatedResidual(nn.Module):
                 **({'block_inject_weight': (width, self.spec.hc_mult)} if self.injects else {})}
 
     @nn.nowrap
+    def _down_group(self) -> ProjectionGroup:
+        return ProjectionGroup.of(tuple(self.path), 'down_inject_proj',
+                                  ('input_mix_weight_down', 'block_inject_weight'), self.projections())
+
+    def projection_groups(self) -> tuple[ProjectionGroup, ...]:
+        """The low-rank input and injection logits read the same normalized streams."""
+        if not self.injects:
+            return ()
+        group = self._down_group()
+        return (group,) if group.held(self.variables.get('params', {})) else ()
+
+    @nn.nowrap
     def model_flops(self, lengths) -> float:
         """Its projections; the gating and the mean are pointwise work."""
         return sum(projection_flops(lengths, *shape) for shape in self.projections().values())
@@ -430,35 +443,58 @@ class GatedResidual(nn.Module):
 
     @nn.compact
     def __call__(self, streams, branch: Injected | None = None) -> GatedRead:
+        from dew.nn.kernels import gated_read
+
         batch, length, hc, width = streams.shape
         dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
                                   dot_general=float32_dot_general)
         summed, normed = RMSNorm(epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=streams.dtype,
                                  name='hc_norm').seam(streams.reshape(batch, length, hc * width), branch,
                                                       axes=RESIDUAL)
-        down_proj = dense(self.projections()['input_mix_weight_down'][1], name='input_mix_weight_down')
-        inject_proj = dense(hc, name='block_inject_weight') if self.injects else None
-        if inject_proj is None:
-            down, injected = down_proj(normed), None
-        elif concatenates((down_proj, inject_proj), normed):
-            # The down and inject projections of the norm one product of their kernels side by side
-            # (`joined.concatenated_dense`): the 4D-wide rows read once, and in reverse one product's
-            # cotangent of them where two were summed.
-            down, injected = concatenated_dense(normed, (down_proj, inject_proj))
-        else:
-            down, injected = down_proj(normed), inject_proj(normed)
         up_proj = dense(hc * width, name='input_mix_weight_up')
+        # A row launch consumes the two projections in their original layout.
+        # Evaluate an independent injection last so its reverse contributes
+        # to the stream cotangent before the gated read writes it.
+        separate = (not self.is_initializing()
+                    and gated_read.implementation(normed, hc, self.dtype, axes=RESIDUAL) == "pallas")
+        inject_proj = None
+        if self.injects and self.has_variable('params', 'down_inject_proj'):
+            group = self._down_group()
+            down, injected = group.split(dense(sum(group.widths), name=group.packed)(normed))
+        else:
+            down_proj = dense(self.projections()['input_mix_weight_down'][1], name='input_mix_weight_down')
+            inject_proj = dense(hc, name='block_inject_weight') if self.injects else None
+            if separate or inject_proj is None:
+                down, injected = down_proj(normed), None
+            elif concatenates((down_proj, inject_proj), normed):
+                down, injected = concatenated_dense(normed, (down_proj, inject_proj))
+            else:
+                down, injected = down_proj(normed), inject_proj(normed)
 
         def gates(rows):
             return silu(rows / hc)
 
-        # Its read as stated, which the algebra pass writes as one product of the up projection whose
-        # epilogue reads the streams in place (`fusion._narrowed`, `wide.Narrowed`): where the projection
-        # runs on each device's rows, the read runs beside it there (`joined.mapped_with`).
+        # A row walk reads adjacent streams in place. A narrowed epilogue
+        # keeps the read beside the projection on each device's rows.
         gated = functools.partial(_gated_read, hc)
-        read = mapped_with(up_proj, down, gates, gated, normed)
-        if read is None:
-            read = gated(up_proj(gates(down)), normed)
+        if separate:
+            up = mapped_with(up_proj, down, gates, lambda value: value)
+            if up is None:
+                up = up_proj(gates(down))
+            read = gated_read.read(up, normed, hc, gated, axes=RESIDUAL)
+            if inject_proj is not None:
+                injected = inject_proj(normed)
+        else:
+            # A choice scoped to this layer may have left Python by the
+            # time the enclosing program rewrites its forward and reverse.
+            if gated_read.portable_requested():
+                from dew.nn.derivative_kinds import Protected
+                from dew.nn.derivatives import bound_span
+
+                gated = bound_span(Protected(), gated)
+            read = mapped_with(up_proj, down, gates, gated, normed)
+            if read is None:
+                read = gated(up_proj(gates(down)), normed)
         return GatedRead(read, None if injected is None else 2 * logistic(injected / hc),
                          summed.reshape(streams.shape))
 

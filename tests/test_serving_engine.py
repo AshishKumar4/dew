@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from dew.inference import Engine, ScoringRequest, ScoringServer
@@ -398,3 +399,54 @@ def test_a_warm_up_within_a_block_compiling_at_once_is_refused():
             with pytest.raises(ValueError):
                 server.compile_waiting(behind=behind)
     assert server.programs == ()
+
+
+def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
+    """`engine.reloaded` places each leaf straight into its server's format (`formats`, a one-row server's
+    depth-contiguous kernels), cast to the served dtype in that one write: a trainer's fp32 kernel lands in
+    the served bf16 in the served layout, owned, the incoming leaf left as it was; borrowed, a leaf of the
+    served dtype laid out so already (`laid_formats`, as its server reads them) stays where it lies, no second
+    copy made."""
+    from jax.experimental.layout import Format, Layout
+
+    from dew.inference.engine import checked, laid_formats, reloaded
+
+    sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
+    served = {"kernel": jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), sharding),
+              "bias": jax.device_put(jnp.zeros((8,), jnp.float32), sharding)}
+    trained = {"kernel": jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(4, 8) / 3, sharding),
+               "bias": jax.device_put(jnp.ones((8,), jnp.float32), sharding)}
+    laid = Format(Layout((0, 1)), sharding)
+    formats = {"kernel": laid, "bias": None}
+    owned = reloaded(checked(trained, served), served, formats=formats)
+    kernel = owned["kernel"]
+    assert kernel.dtype == jnp.bfloat16 and kernel.format.layout.major_to_minor == (0, 1)
+    np.testing.assert_array_equal(kernel, trained["kernel"].astype(jnp.bfloat16))
+    assert trained["kernel"].dtype == jnp.float32
+
+    placed = laid_formats(owned, formats)
+    assert reloaded(owned, served, borrowed=True, formats=placed)["kernel"] is kernel
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_reload_moves_a_leaf_committed_to_other_devices_once_cast():
+    """A trainer's fp32 leaf committed to devices the server's leaf is not on (a CPU checkpoint, a disjoint
+    device set) reloads cast where it lies and moved once into the served dtype, placement and layout
+    (`engine.reloaded`), as one on the server's devices is cast into them in one program."""
+    from jax.experimental.layout import Format, Layout
+
+    from dew.inference.engine import checked, reloaded
+
+    first, second = (jax.sharding.make_single_device_sharding(device) for device in jax.devices()[:2])
+    served = {"kernel": jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), first),
+              "bias": jax.device_put(jnp.zeros((8,), jnp.float32), first)}
+    trained = {"kernel": jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(4, 8) / 3, second),
+               "bias": jax.device_put(jnp.ones((8,), jnp.float32), second)}
+    formats = {"kernel": Format(Layout((0, 1)), first), "bias": None}
+    owned = reloaded(checked(trained, served), served, formats=formats)
+    kernel = owned["kernel"]
+    assert kernel.sharding == first and kernel.dtype == jnp.bfloat16
+    assert kernel.format.layout.major_to_minor == (0, 1)
+    np.testing.assert_array_equal(kernel, trained["kernel"].astype(jnp.bfloat16))
+    assert owned["bias"].sharding == first
+    np.testing.assert_array_equal(owned["bias"], trained["bias"])

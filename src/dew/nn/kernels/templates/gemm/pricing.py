@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax.numpy as jnp
+from jax import dtypes
 
 from dew._rime import facts as unit_cost
 from dew.nn.kernels import generation, targets
@@ -78,12 +79,11 @@ def tile_rows(tiles: "Tiles", family: mosaic.Family) -> int:
 
 
 def row_grid(tiles: "Tiles", family: mosaic.Family, rows: int, groups: int = 0) -> int:
-    """The cluster tiles (`tile_rows` each) a launch grids over `rows` output rows, one more for each of
-    `groups` whose rows a grouped product's tile may start inside (`gmm`'s grid: its groups' boundaries and
-    its unrouted rows). The one statement of a launch's rows grid, which `gmm` and `tgmm` lower and their
-    pricing reads (`Walk`, `dense_tail`): their CTAs `tiles.cluster` times as many (row 14316, after
-    row 14304's disagreement between them)."""
-    return -(-rows // tile_rows(tiles, family)) + groups
+    """Cluster tiles over the output rows, including the possible group boundaries
+    and unrouted tail. Use the same slot count as the table read by the launch."""
+    from dew.nn.kernels.templates.gemm.row_tiles import row_slots
+
+    return row_slots(rows, tile_rows(tiles, family), groups)
 
 
 def cluster_rows(block_m: int, cluster: int) -> int:
@@ -458,9 +458,62 @@ def scale_streams(tiles: "Tiles", family: mosaic.Family, dtype):
             (family.scale_spans.b_scales, tile_columns(tiles, family) * per_row))
 
 
+class ScaleTraffic(NamedTuple):
+    """Bytes through shared memory, copy work and the shared load warp's deadlines."""
+    shared: float = 0.0
+    work: float = 0.0
+    base: float = 0.0
+    mean: float = 0.0
+    boundary: float = 0.0
+    fraction: float = 0.0
+
+    def overlapped(self, step: float) -> float:
+        """Only the steps opening a scale box pay its exposed latency."""
+        if step <= self.base:
+            return self.mean
+        return step + self.fraction * max(0.0, self.boundary - step)
+
+
+UNSCALED = ScaleTraffic()
+
+
+def scale_traffic(tiles: "Tiles", family: mosaic.Family, dtype, target, walks) -> ScaleTraffic:
+    """Each box writes the whole slot, including a ragged tail. Only live
+    steps move to tensor memory. The load warp visits the operand rings
+    before the scales at each step. At a box boundary it must transfer
+    the operands and both boxes within the operand ring's producer lead.
+    A wider box saves issues but does not extend that lead."""
+    fixed, per_byte = target.copy_latency or (0.0, 0.0)
+    shared = copied = work = every = burst = fraction = 0.0
+    for span, size in scale_streams(tiles, family, dtype):
+        shared += size
+        if walks is None:
+            copied += size
+            continue
+        count = walks.boxes(span)
+        if count:
+            box = span * size
+            copied += count * box / walks.total
+            work += count * (fixed + box * per_byte)
+            if span == 1:
+                every += box
+            else:
+                # Both spanned streams use the tile's span and open together.
+                burst += box
+                fraction = count / walks.total
+    if walks is None or not walks.total:
+        return ScaleTraffic(shared + copied)
+    operands = sum(step_staged_elements(tiles)) * dtypes.itemsize_bits(dtype) // 8
+    lead = tiles.stages - 1
+    base = (fixed + (operands + every) * per_byte) / lead
+    mean = (fixed + (operands + copied) * per_byte) / lead
+    return ScaleTraffic(shared + copied, work, base, mean, base + burst * per_byte / lead, fraction)
+
+
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
                  decoded: tuple = (None, None), *, issued, terms: int = 1,
-                 gathered_dtypes: tuple = ((), ()), gathered_steps: bool = False, block_scaled: bool = False
+                 gathered_dtypes: tuple = ((), ()), gathered_steps: bool = False,
+                 scales: ScaleTraffic = UNSCALED
                  ) -> float | None:
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
@@ -488,11 +541,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     family = family_of(tiles, jnp.bfloat16, target)
     columns = tile_columns(tiles, family)
     products = terms * 2 * tiles.block_m * columns * tiles.block_k / tensor
-    moved = step_shared_bytes(tiles, family, itemsizes, decoded)
-    if block_scaled:
-        # One shared-memory write from the scale ring, then a tcgen05.cp
-        # read into tensor memory. Only the latter takes place every step.
-        moved += 2 * sum(size for _, size in scale_streams(tiles, family, issued))
+    moved = step_shared_bytes(tiles, family, itemsizes, decoded) + scales.shared
     if targets.tpu(target):
         # A TPU core (`multiprocessors == 1`, no inter-SM L2) DMAs each step's operand blocks from HBM into
         # VMEM, moves its fp32 accumulator through VMEM beside the operands, and pays per-step loop overhead.
@@ -505,8 +554,8 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     gathers = any(gathered_dtypes) and family.gathers_four_rows
     gather = target.gather_latency if gathers else None
     if gather is not None:
-        staged = (*staged, step_gathers(tiles, family, gathered_dtypes, steps=gathered_steps) * gather[1])
-    return max(products, decode_seconds(tiles, decoded, rates), *staged)
+        staged = (*staged, step_gathers(tiles, family, gathered_dtypes, target, steps=gathered_steps))
+    return scales.overlapped(max(products, decode_seconds(tiles, decoded, rates), *staged))
 
 
 def summed_seconds(tiles: "Tiles", target) -> float:
@@ -564,29 +613,45 @@ GATHER_ROWS = 4
 """The rows one TMA gather instruction copies (`cp.async.bulk.tensor.2d...tile::gather4`)."""
 
 
-def step_gathers(tiles: "Tiles", family: mosaic.Family, gathered_dtypes: tuple, *, steps: bool) -> float:
-    """The TMA four-row gathers a CTA issues filling a step's gathered blocks of `tiles`, each operand's
+def gather_load(block, dtype, family, target, *, right: bool) -> tuple[bool, float]:
+    """Compare issue time for TMA gathers and aligned warp copies in one step.
+    A warp owns complete eight-row tiles. In the vector layout every lane
+    copies 16 bytes, and no lane can reach into another warp's rows."""
+    from dew.nn.kernels.templates import gathered, swizzling
+
+    height, width = block
+    stated = family.right_swizzle(dtype, width) if right else None
+    layout = family.stream_swizzle(block, dtype, stated)
+    swizzle = gathered.swizzled(block, dtype) if layout is None else layout
+    span = swizzling.swizzle_columns(dtype, swizzle)
+    count = height // GATHER_ROWS * -(-width // span)
+    gather = target.gather_latency
+    if gather is None:
+        return False, 0.0
+    issued = count * gather[1]
+    rate = target.copy_latency
+    size = width * jnp.dtype(dtype).itemsize
+    if (right and not family.pairs_product and rate is not None
+            and size * swizzling.TILE_ROWS % (16 * target.multiprocessor.warp_threads) == 0):
+        copied = height * size * rate[1]
+        if copied < issued:
+            return True, copied
+    return False, issued
+
+
+def step_gathers(tiles: "Tiles", family: mosaic.Family, gathered_dtypes: tuple, target, *, steps: bool
+                 ) -> float:
+    """The time a CTA spends issuing loads of a step's gathered blocks of `tiles`, each operand's
     gathered streams of their `gathered_dtypes` (the left's, the right's: a dtype a stream, each stream its
     own block of the operand's, `step_seconds`'; none where ungathered): `GATHER_ROWS` rows an
     instruction a piece of a row, its pieces the spans of the ring's own swizzle its row takes
     (`gathered.Gathers`: two an 8-row tile at the slot's swizzle, `gathered.swizzled`: a 192-byte row three
     of 64 bytes); a product's rows its tile's (`block_m`, each `block_k` deep), a kernel gradient's (`steps`)
     its step's (`block_k`, each the operand's `block_m` or a CTA's `block_n` wide)."""
-    from dew.nn.kernels.templates import gathered, swizzling
-
     blocks = (((tiles.block_k, tiles.block_m), (tiles.block_k, tiles.block_n)) if steps
               else ((tiles.block_m, tiles.block_k), (tiles.block_n, tiles.block_k)))
-
-    def gathers(index: int, dtype) -> float:
-        block = blocks[index]
-        rows, width = block
-        swizzle = (family.right_swizzle(dtype, width) if steps and index == 1 else
-                   gathered.swizzled(block, dtype))
-        spanned = swizzling.swizzle_columns(dtype, swizzle)
-        return rows / GATHER_ROWS * -(-width // spanned)
-
-    return float(sum(gathers(index, dtype) for index, streams in enumerate(gathered_dtypes)
-                     for dtype in streams))
+    return sum(gather_load(blocks[index], dtype, family, target, right=steps and index == 1)[1]
+               for index, streams in enumerate(gathered_dtypes) for dtype in streams)
 
 
 def step_shared_bytes(tiles: "Tiles", family: mosaic.Family, itemsizes: tuple[float, float],

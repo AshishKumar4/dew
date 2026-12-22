@@ -85,17 +85,39 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
         leaves, structure = jax.tree.flatten(args)
         mapped_along = jax.tree.leaves(tuple(in_batched))
         mapped_leaves = [leaf for leaf, mapped in zip(leaves, mapped_along, strict=True) if mapped]
+        # The arrays read whole by every element, operands of the map where it is a device's own.
+        fixed = [leaf for leaf, mapped in zip(leaves, mapped_along, strict=True)
+                 if not mapped and isinstance(leaf, jax.Array)]
 
-        def one(sliced):
-            taken = iter(sliced)
-            each = [next(taken) if mapped else leaf
+        def one(sliced, whole):
+            taken, kept = iter(sliced), iter(whole)
+            each = [next(taken) if mapped else next(kept) if isinstance(leaf, jax.Array) else leaf
                     for leaf, mapped in zip(leaves, mapped_along, strict=True)]
             return (element_fn or dispatch_fn)(*jax.tree.unflatten(structure, each))
 
-        mapped = jax.lax.map(one, mapped_leaves)
+        mapped = _each_element(one, mapped_leaves, fixed)
     else:
         mapped = jax.vmap(portable_fn, in_axes=in_axes)(*args)
     return mapped, jax.tree.map(lambda _: True, mapped)
+
+
+def _each_element(one: Callable, mapped: list, fixed: list):
+    """`one` of each element along `mapped`'s leading axis and the `fixed` arrays every element reads
+    (`lax.map`): where an Explicit mesh axis splits that axis, each device maps the elements it holds
+    (`manual_map`, the fixed arrays whole on each), as no scan runs over a split axis; its outputs split as
+    the elements were."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.mesh import explicit_placement
+    from dew.nn.sharding import manual_map
+
+    placed = explicit_placement(jax.typeof(mapped[0]))
+    split = None if placed is None or not len(placed.spec) else placed.spec[0]
+    if split is None:
+        return jax.lax.map(lambda sliced: one(sliced, fixed), mapped)
+    local = manual_map(lambda sliced, whole: jax.lax.map(lambda each: one(each, whole), sliced),
+                       ([P(split)] * len(mapped), [P()] * len(fixed)), P(split))
+    return local(mapped, fixed)
 
 
 def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callable, *, dense: bool,

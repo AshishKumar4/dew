@@ -128,6 +128,7 @@ class JitArguments(TypedDict, total=False):
     static_argnames: str | tuple[str, ...]
     donate_argnums: int | tuple[int, ...]
     donate_argnames: str | tuple[str, ...]
+    keep_unused: bool
     in_shardings: Placements
     out_shardings: Placements
 
@@ -1260,8 +1261,13 @@ class OuterProgram:
         every enclosing `running` block's contexts, entered here as a call through the program enters them;
         its first run taken as run once it completes (`dew.communicators.called`): the one call of a fetched
         executable."""
+        return self.invoke_with(executable, args, kwargs, lambda: executable(*dynamic, **named))
+
+    def invoke_with[T](self, executable: jax.stages.Compiled, args: tuple, kwargs: dict,
+                       call: Callable[[], T]) -> T:
+        """Charge the admitted executable even when a caller binds a constant argument prefix."""
         with _ran(self, executable, args, kwargs):
-            return communicators.called(executable, lambda: executable(*dynamic, **named))
+            return communicators.called(executable, call)
 
     def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Future[_Kept | None], bool]:
         """Reserve a compile once. Existing callers share its future until release or invalidation."""
@@ -2026,6 +2032,7 @@ def program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option] | No
     return _program(
         function, tuple(sorted(options.items())),
         static_argnums=arguments.get("static_argnums"),
+        keep_unused=arguments.get("keep_unused", False),
         static_argnames=arguments.get("static_argnames"), donate_argnums=arguments.get("donate_argnums"),
         donate_argnames=arguments.get("donate_argnames"),
         in_shardings=_Placed.of(arguments["in_shardings"]) if "in_shardings" in arguments else None,
@@ -2125,11 +2132,12 @@ def _program[**P, R](function: Callable[P, R], options: tuple[tuple[str, Option]
                      static_argnames: str | tuple[str, ...] | None = None,
                      donate_argnums: int | tuple[int, ...] | None = None,
                      donate_argnames: str | tuple[str, ...] | None = None,
+                     keep_unused: bool = False,
                      in_shardings: _Placed | None = None, out_shardings: _Placed | None = None
                      ) -> OuterProgram:
     # Arguments `program`'s caller left out are left to jit (an explicit None placement is a `_Placed`):
     # jit reads static positions from static names only where it is given no positions.
-    arguments: JitArguments = {}
+    arguments: JitArguments = {"keep_unused": keep_unused}
     if static_argnums is not None:
         arguments["static_argnums"] = static_argnums
     if static_argnames is not None:

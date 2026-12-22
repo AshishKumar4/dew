@@ -663,7 +663,7 @@ def test_the_fused_norms_and_products_hold_every_order():
     is a normal float32 and the plain formula, the norm and the product as written, is."""
     import test_norm_swiglu as norms
 
-    from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels import gated_read, norm_swiglu
     from dew.nn.norms import _rms_body
     from dew.nn.sharding import MLP_HIDDEN, RESIDUAL
 
@@ -694,7 +694,15 @@ def test_the_fused_norms_and_products_hold_every_order():
     rate, drate = normal_draw(2701, (2, 3, 4), (2, 3, 4))
     total, dtotal = normal_draw(2702, (2, 3, 16), (2, 3, 16))
     (blended,) = normal_draw(2703, (4, 2, 3, 16))
+
+    def gated_mean(up, normed):
+        return (jax.nn.sigmoid(up) * normed).reshape(*up.shape[:-1], 4, 4).mean(-2)
+
+    def read(up, normed):
+        return gated_read.read(up, normed, 4, gated_mean, axes=RESIDUAL)
+
     sites = {
+        "a gated stream read": (read, gated_mean, (gate, up), (dgate, dup), cotangent[..., :4]),
         "a pre-norm seam": (
             norms.joined(norms.fused_seam(1e-6, jnp.float32, offset=False, after_cast=False, axes=RESIDUAL)),
             norms.joined(lambda x, branch, scale: (x + branch, plain_rms(x + branch) * scale)),

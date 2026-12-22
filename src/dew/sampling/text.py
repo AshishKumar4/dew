@@ -1045,8 +1045,10 @@ def check_inputs(model: nn.Module, ids: np.ndarray, fields: dict[str, np.ndarray
     if not np.all(valid.any(axis=1)):
         raise ValueError("each prompt must contain at least one valid token")
     cache_len = capacity if capacity is not None or not isinstance(model, Bounded) else model.max_seq_len
-    if cache_len is not None and int(valid.sum(axis=1).max()) + max_new_tokens > cache_len:
-        raise ValueError("prompt plus max_new_tokens exceeds max_seq_len; raise the cache capacity")
+    written = strategies.written_slots(int(valid.sum(axis=1).max()), max_new_tokens, sampling.strategy)
+    if cache_len is not None and written > cache_len:
+        raise ValueError(f"a prompt and the draws its cache holds take {written} slots (`written_slots`), "
+                         f"past its capacity of {cache_len}; raise the cache capacity")
     # A pad is an input, inside the table; a stop is a draw, inside the ids the head scores (`logits_width`).
     vocab, width = (model.vocab_size, logits_width(model)) if isinstance(model, Bounded) else (None, None)
     if np.any(ids < 0):
