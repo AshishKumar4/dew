@@ -763,7 +763,7 @@ def _norms(index: fusion.Index, place: int) -> Iterator[Candidate]:
             if found is None:
                 continue
             width = aval(row).shape[-1]
-            for extras in itertools.product(*(_sources(index, var, 3)[::-1] for var in found)):
+            for extras in itertools.product(*(_sources(index, var, 3) for var in found)):
                 weights = [var for var in extras if aval(var).shape == (width,)]
                 gates = [var for var in extras if aval(var).shape == aval(row).shape]
                 if len(weights) > 1 or len(gates) > 1 or len(weights) + len(gates) != len(extras):

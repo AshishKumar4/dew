@@ -434,16 +434,16 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     bc = jnp.asarray(rng.standard_normal((128,)), jnp.float32)
 
     def run_public(xi, wi, gi, ui, ski, xci, tci, bci):
-        with generation.assumed("sm100"):
-            y_norm = norms.rms_normalized(
-                xi, wi, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False, fp32_statistics=True)
-            y_sw = activations.gated_product("swiglu")(gi, ui)
-            y_sk = hyper_connections.softmax_sinkhorn(ski, 4, 1e-6)
-            yc = linear.causal_conv1d(xci, tci, activation=True, bias=bci, dtype=jnp.bfloat16)
-            return y_norm, y_sw, y_sk, yc
+        y_norm = norms.rms_normalized(
+            xi, wi, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False, fp32_statistics=True)
+        y_sw = activations.gated_product("swiglu")(gi, ui)
+        y_sk = hyper_connections.softmax_sinkhorn(ski, 4, 1e-6)
+        yc = linear.causal_conv1d(xci, tci, activation=True, bias=bci, dtype=jnp.bfloat16)
+        return y_norm, y_sw, y_sk, yc
 
     def run_seams(xi, wi, gi, ui, ski, lgi, tbi, lni, mxi, rti, xci, tci, bci):
-        y_norm, y_sw, y_sk, yc = run_public(xi, wi, gi, ui, ski, xci, tci, bci)
+        with generation.assumed("sm100"):
+            y_norm, y_sw, y_sk, yc = run_public(xi, wi, gi, ui, ski, xci, tci, bci)
         y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane, kernel="rime")
         rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True, kernel="rime")
         yg = routed.gather_sum(xi, tbi, name="seam_gather", kernel="rime")
@@ -485,8 +485,12 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
             assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
             assert norm_swiglu.sinkhorn_kernel("auto", sk, 4) == "pallas"
             assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
-        fb_calls = kernel_calls(jax.jit(run_public).lower(x, w, g, u, sk, xc, tc, bc))
-        assert not any(call.kind == "rime" for call in fb_calls), fb_calls
+        with generation.assumed("sm100", interpreted=True):
+            fb_lowered = jax.jit(run_public).lower(x, w, g, u, sk, xc, tc, bc)
+            fb_calls = kernel_calls(fb_lowered)
+            assert not any(call.kind == "rime" for call in fb_calls), fb_calls
+            fb_outs = fb_lowered.compile()(x, w, g, u, sk, xc, tc, bc)
+            assert all(jnp.all(jnp.isfinite(o)) for o in fb_outs)
     _check_seam_numerical_parity(rng, x, g, w)
 
 
