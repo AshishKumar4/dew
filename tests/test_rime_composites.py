@@ -337,9 +337,9 @@ def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
     a_tail = jnp.concatenate([jnp.ones((6, 4), jnp.float32), jnp.full((4, 4), 100.0, jnp.float32)])
     b_tail = jnp.ones((10, 4), jnp.float32)
     dw_tail = composites.grouped_tgmm(a_tail, b_tail, jnp.asarray([0, 3, 3, 6], jnp.int32))
-    np.testing.assert_allclose(np.asarray(dw_tail[0]), 3.0, rtol=0, atol=1e-5)
-    np.testing.assert_allclose(np.asarray(dw_tail[1]), 0.0, rtol=0, atol=0.0)
-    np.testing.assert_allclose(np.asarray(dw_tail[2]), 3.0, rtol=0, atol=1e-5)
+    assert_rows_near(np.asarray(dw_tail[0]), np.full((4, 4), 3.0), "grouped_tgmm_group0", scaled=1e-5)
+    np.testing.assert_array_equal(np.asarray(dw_tail[1]), np.zeros((4, 4), np.float32))
+    assert_rows_near(np.asarray(dw_tail[2]), np.full((4, 4), 3.0), "grouped_tgmm_group2", scaled=1e-5)
     dw_zero = composites.grouped_tgmm(a_tail, b_tail, jnp.asarray([0, 0, 0, 0], jnp.int32))
     np.testing.assert_array_equal(np.asarray(dw_zero), np.zeros((3, 4, 4), np.float32))
     loss_cancel, *_ = composites.linear_ce_merge(
@@ -350,7 +350,9 @@ def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
         jnp.asarray([0], jnp.int32),
         vocab_size=2,
     )
-    assert np.isclose(float(loss_cancel[0]), float(np.log1p(np.exp(-16.0))), rtol=1e-3)
+    assert_rows_near(
+        np.asarray(loss_cancel)[None, :], np.asarray([[float(np.log1p(np.exp(-16.0)))]]),
+        "linear_ce_merge_cancel", scaled=1e-3)
     _, inf_scales = composites.block_quantize(jnp.full((1, 32), jnp.inf, jnp.float32), format="mxfp8")
     assert int(inf_scales[0, 0]) == 0xFF
 
