@@ -643,6 +643,7 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     from dew.nn.kernels.generation import run_precision
     from dew.nn.numerics import MXFP8, LowPrecision
     from dew.nn.residuals import Residual, offered
+    from dew.training import _candidates
     from dew.training.keeping import named_saves
     from dew.training.ladder import Rung
     from dew.training.planning import FitSearch
@@ -657,10 +658,12 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     held, _ = named_saves(keeping_codes, 1.0)[Residual.MX_CODES]
     assert held > 0
 
+    lowering = SimpleNamespace(program=object())
+
     def kept(gather, room: int, lowered: list, offering=offers, priced=None) -> list[tuple[str, int]]:
         def traced_keeping(at, names, split):
             lowered.append((at, tuple(names), split))
-            search.priced[split, tuple(names)] = keeping_codes
+            search.priced[split, tuple(names)] = lowering
             return named_saves(keeping_codes, 1.0), (split, tuple(names))
         search = SimpleNamespace(gather=gather, traced_keeping=traced_keeping,
                                  priced={} if priced is None else priced)
@@ -670,8 +673,13 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     held_for: dict = {}
     assert kept(lambda value: [value], 1 << 40, [], priced=held_for) == [(Residual.MX_CODES, held)]
     assert list(held_for) == [(1, (Residual.MX_CODES,))]
-    # Priced and not kept, its room short of them: its lowering is let go.
-    assert kept(lambda value: [value], 1, [], priced=held_for) == [] and held_for == {}
+    # Priced and not kept, its room short of them: its lowering is let go, the search's and the process's
+    # kept steps' (`forget_unplanned`, its trace kept).
+    forgotten: list = []
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(_candidates, "forget_unplanned", forgotten.extend)
+        assert kept(lambda value: [value], 1, [], priced=held_for) == [] and held_for == {}
+    assert forgotten == [lowering.program], forgotten
     # A step no producer offered a name of (row 19329), a dense model's under a recipe coding its experts
     # alone: no step is lowered to price one.
     unasked: list = []

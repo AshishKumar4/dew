@@ -118,7 +118,7 @@ def rankings(best: Sequence[Best], scores: Mapping[str, float], ranks: Sequence[
              validation: str | None, declared: Mapping[str, Sequence[Declared]], objective,
              implicit: bool = True) -> tuple[Ranking, ...]:
     """How an evaluation's `scores` rank its state: by each `best` policy that ranks it (`ranks`, each
-    policy's: `FitPlan.ranked`), a policy that does not, or a threshold it misses, ranking nothing (a NaN)
+    policy's: `FitPlan.ranks`), a policy that does not, or a threshold it misses, ranking nothing (a NaN)
     in its own place, its tracker's, or without one (when `implicit`) by the `validation` split's loss, else
     the training loss, its best step kept as its model alone (`weights_only`). Set `Keep(ranked=False)` to
     opt out of implicit ranking and ranked retention (row 18907)."""

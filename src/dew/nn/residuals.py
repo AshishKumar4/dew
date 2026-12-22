@@ -152,9 +152,9 @@ _OFFERED: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar("dew_
 
 def retains(name: str) -> bool:
     """Whether the rung traced here keeps `name` (`RETAINED`), asked by a producer that makes the value it
-    names only where kept (an MX projection's codes, a gated feed-forward's product), once it would make
-    it there: one it does not keep is offered to the trace `offered` watches, what a planner prices keeping
-    (`dew.training.keeping.unmade`, row 19329)."""
+    names only where kept (an MX projection's codes, a gated feed-forward's product), of the rung alone and
+    of nothing it traces: one it does not keep is offered to the trace `offered` watches, what a planner
+    prices keeping (`dew.training.keeping.unmade`, row 19329)."""
     if name in RETAINED.value:
         return True
     if (watched := _OFFERED.get()) is not None:

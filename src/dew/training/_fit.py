@@ -402,17 +402,19 @@ class FitPlan:
     def scores_at_save(self, *, paused: bool) -> bool:
         """Whether a checkpoint written between evaluations is scored (`saved_suites`; rows 15980, 15993,
         18907, 19145, 19330): a deliberate pause scores wherever the run validates; a periodic cadence save
-        scores where a policy needs it to rank anything before the end (`_saves_read`)."""
+        scores where a policy needs it to rank anything before the end (`_scorers`)."""
         if paused:
             return bool(self.best or self.stop or self.validation)
-        return bool(self._saves_read(paused=False))
+        return any(self._scorers(paused=False))
 
     def saved_suites(self, *, paused: bool) -> tuple[str, ...] | None:
         """The suites a checkpoint written between evaluations scores where it is scored (`scores_at_save`):
-        what the policies scoring it read (`_saves_read`), never every suite where they name some; with no
-        `best`, in a run that restores its best or at a pause, its first suite, whose loss ranks the run's
+        what the policies scoring it read (`_scorers`, `_read`), never every suite where they name some; with
+        no `best`, in a run that restores its best or at a pause, its first suite, whose loss ranks the run's
         steps (`rankings`). Every suite (None) where a policy scoring it ranks in code (`Best.score`)."""
-        reads = self._saves_read(paused=paused)
+        scorers = self._scorers(paused=paused)
+        reads = [self._read(selection) for selection, scores in zip(self._policies, scorers, strict=True)
+                 if scores]
         if any(read is None for read in reads):
             return None
         first = not self.best and bool(self.validation) and (paused or self.restore_best)
@@ -420,31 +422,34 @@ class FitPlan:
         named.update((next(iter(self.suites)),) if first else ())
         return tuple(name for name in self.suites if name in named)
 
-    def _saves_read(self, *, paused: bool) -> list[tuple[str, ...] | None]:
-        """What each `best` and `stop` policy scoring a checkpoint written between evaluations reads
-        (`_read`): at a pause, every policy; at a periodic save, those whose own evaluations rank no step
-        before the end (rows 15980, 18907, 19330): one reading a training scalar, which the step's
-        evaluation carries (row 15993), and one reading a suite that runs on no cadence (row 19145), with
-        every other suite it reads. A policy whose suites all run on cadences ranks the steps their
-        evaluations score, a winner among them saved there (`Checkpoints._candidates`), and a periodic
-        save between them stays a recovery save, scored by none and evaluating nothing, whatever another
-        policy's needs are."""
-        policies = (*self.best, *(() if self.stop is None else (self.stop,)))
-        reads = [self._read(selection) for selection in policies]
-        if paused:
-            return reads
-        return [read for read in reads if read == () or any(
-            suite.every is None for suite in (self.suites.values() if read is None
-                                              else (self.suites[name] for name in read)))]
+    def ranks(self, *, saved: bool, paused: bool) -> tuple[bool, ...]:
+        """Whether each `best` policy ranks a step's evaluation: every one at an evaluation a cadence or the
+        end makes, a score it reads and that evaluation lacks read as missing (`MetricScores`), its tracker
+        leaving the step unranked; at one a save alone asked for (`saved`, `scores_at_save`), the policies
+        that save is scored for (`_scorers`), no other ranking it by scores it never asked of it (row
+        19330)."""
+        return self._scorers(paused=paused)[:len(self.best)] if saved else (True,) * len(self.best)
 
-    def ranked(self, scores: Mapping[str, float]) -> tuple[bool, ...]:
-        """Whether each `best` policy ranks the step whose evaluation scored `scores`: where it scored every
-        suite the policy reads (`_read`), each suite's scores named by it (`Evaluation.scores`), so no policy
-        ranks a step on part of what it weighs, a recovery save another policy scored among them, and a
-        score in code reads every suite's (row 19330)."""
-        scored = {name.partition("/")[0] for name in scores}
-        return tuple(all(suite in scored for suite in (self.suites if read is None else read))
-                     for read in map(self._read, self.best))
+    @property
+    def _policies(self) -> tuple[Best | Plateau, ...]:
+        """The run's `best` policies, then its `stop`: what a save is scored for (`_scorers`)."""
+        return (*self.best, *(() if self.stop is None else (self.stop,)))
+
+    def _scorers(self, *, paused: bool) -> tuple[bool, ...]:
+        """Whether a checkpoint written between evaluations is scored for each of the run's policies
+        (`_policies`), by what that policy reads (`_read`): at a pause, every policy; at a periodic save,
+        those whose own evaluations rank no step before the end (rows 15980, 18907, 19330): one reading a
+        training scalar, which the step's evaluation carries (row 15993), and one reading a suite that runs
+        on no cadence (row 19145). A policy whose suites all run on cadences ranks the steps their
+        evaluations score, a winner among them saved there (`Checkpoints._candidates`), and a periodic save
+        between them stays a recovery save, scored by none and evaluating nothing, whatever another
+        policy's needs are."""
+        reads = [self._read(selection) for selection in self._policies]
+        if paused:
+            return (True,) * len(reads)
+        return tuple(read == () or any(suite.every is None for suite in (
+            self.suites.values() if read is None else (self.suites[name] for name in read)))
+            for read in reads)
 
     def _read(self, selection: Best | Plateau) -> tuple[str, ...] | None:
         """The suites a policy reads: every suite (None) for a score in code (`Best.score`), which names

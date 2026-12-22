@@ -449,6 +449,21 @@ def _check_mixed_cadence_unranked_and_timed_drift(tmp_path) -> None:
         validation={"near": two_suites()["near"]}, best=(Best("train/loss"), Best(bucketed, mode="min")))
     coded_evals = sorted({at for at, sc in coded_tracker.scalars if "near/loss" in sc})
     assert coded_evals == [3, 5] and read, (coded_evals, read)
+    # At the evaluations its cadences make, a ranking in code ranks each step whose scores it reads: `near`'s
+    # every second step, `far`'s every third beside it, the steps scoring `near` (2, 4 and the end's) each
+    # ranked by its loss.
+    near_reads: list[float] = []
+
+    def near(scores) -> float:
+        near_reads.append(scores["near/loss"])
+        return near_reads[-1]
+
+    cadenced = {"near": EvalSuite(base["near"], every=2), "far": EvalSuite(base["far"], every=3)}
+    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+            checkpoints=Checkpoints(str(tmp_path / "cadenced_code"), keep=Keep(latest=1))).fit(
+        dataset(train=Training), steps=5, checkpoint_every=None, eval_every=None, log_every=1,
+        validation=cadenced, best=Best(near, mode="min"))
+    assert sum(map(np.isfinite, near_reads)) >= 3, near_reads
 
     # Row 19146: `Keep(ranked=False)` filters implicit and legacy untagged ranks consistently across
     # retention, `_candidates`, and `best`.

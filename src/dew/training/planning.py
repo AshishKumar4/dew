@@ -1799,9 +1799,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
         chosen = sorted((name, held) for name, held in taken if name in common)
         if priced is not None and [name for name, _ in chosen] != asked:
-            # The walk compiles another place than the one priced: its lowering is held no longer, its prices
-            # read (row 19329).
-            self.priced.pop(priced, None)
+            # The walk compiles another place than the one priced: its lowering is held no longer, by this
+            # search or the process's kept steps (`forget_unplanned`, its trace kept), its prices read (row
+            # 19329).
+            from dew.training._candidates import forget_unplanned
+
+            dropped = self.priced.pop(priced, None)
+            if dropped is not None and dropped.program is not None:
+                forget_unplanned([dropped.program])
         return chosen
 
     def traced_keeping(self, place: Rung, names: Sequence[str], split: int

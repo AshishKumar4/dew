@@ -660,20 +660,13 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
     step_args = ((*apart(prepared), given, prep_micro_aval, part, prep_admitted_aval)
                  if prepares_apart else (*apart(prepared), given, part))
-    # What its updates' joined stacks a plan's release would part hold by count, each trace's summed over
-    # its Muon transforms (`newton_schulz.joined_held`), the product its head took (`head_products`), and the
-    # names its producers make only where kept (`residuals.offered`), each trace's; a trace JAX's cache
-    # answered notes none of them.
-    joined: list[int] = []
-    products: list[jax.lax.PrecisionLike | None] = []
-    offers: list[frozenset[str]] = []
+    # Each trace's notes (`_Noted`); a trace JAX's cache answered notes none of them.
+    notes: list[_Noted] = []
 
     def noted[T](trace: Callable[[], T]) -> T:
         ((traced, count), product), names = offered(
             lambda: head_products(lambda: newton_schulz.joined_held(trace)))
-        joined.append(count)
-        products.append(product)
-        offers.append(names)
+        notes.append(_Noted(count, product, names))
         return traced
 
     # The step's own traced program, the last traced: where a derivative rule's forward makes the
@@ -711,12 +704,24 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         traced = _Traced(made, tuple(found))
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
                           queued=queued, prepared_live=prepared_live, prepared_arg=prepared_arg, once=once,
-                          joined=max(joined, default=0), head_product=products[-1] if products else None,
+                          joined=max((note.joined for note in notes), default=0),
+                          head_product=notes[-1].product if notes else None,
                           traced=programs[-1] if programs else None,
-                          offered=offers[-1] if offers else frozenset(), share=_rows_share(given),
+                          offered=notes[-1].offered if notes else frozenset(), share=_rows_share(given),
                           prepare_signature=((prep_micro_aval, prep_admitted_aval)
                                              if prepares_apart else None))
     return candidate, traced
+
+
+class _Noted(NamedTuple):
+    """What one trace of a step noted as it traced (`_candidate`'s `noted`): what its updates' joined stacks
+    a plan's release would part hold by count, summed over its Muon transforms (`newton_schulz.joined_held`);
+    the product its head took (`head_products`); and the names its producers make only where kept, offered
+    (`residuals.offered`)."""
+
+    joined: int
+    product: jax.lax.PrecisionLike | None
+    offered: frozenset[str]
 
 
 def head_templated[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,

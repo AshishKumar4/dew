@@ -2119,7 +2119,7 @@ class Trainer(Generic[Loss, Effects]):
         stopping = paused or cut or (not ending and run.notice.reached() and not occupied(state.window))
         if not ending:
             self._saves(plan, run, interval, state, position, scores, evaluation_due=evaluation_due,
-                        full=stopping)
+                        full=stopping, paused=paused)
         if plan.observe:
             with run.held():
                 plan.observe.at(current, state)
@@ -2214,12 +2214,14 @@ class Trainer(Generic[Loss, Effects]):
 
     def _saves(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position,
                scores: Mapping[str, float], *, evaluation_due: bool, final: bool = False,
-               full: bool = False) -> None:
+               full: bool = False, paused: bool = False) -> None:
         """Resolve cadence, ranking, stopping and unconditional final saves in one place; with `full`,
-        the step's save holds the whole state and the data position, as a pause's must."""
+        the step's save holds the whole state and the data position, as a pause's must. `scores` an
+        evaluation the step's save alone asked for (not `evaluation_due`) ranks it for the policies that save
+        is scored for (`FitPlan.ranks`), a `paused` one's every policy."""
         checkpoints, current = self.checkpoints, run.current
         ranked = checkpoints is None or checkpoints.keep.ranked
-        ranking = rankings(plan.best, scores, plan.ranked(scores),
+        ranking = rankings(plan.best, scores, plan.ranks(saved=not evaluation_due, paused=paused),
                            validation=next(iter(plan.suites)) if plan.validation else None,
                            declared=plan.declared, objective=self.objective, implicit=ranked)
         if plan.held_best and evaluation_due:
