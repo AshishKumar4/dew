@@ -478,4 +478,5 @@ def _leaves_written(index: Index, maps: Sequence[_LeafMap], own: tuple[int, ...]
     # Its placements and in-place outputs its identity's too: each read from outside the maps (constraints
     # no type states, readers past them), which the maps' own structure holds none of.
     key = ("leaves", index.structure(inputs, places, outputs), placements, aliases)
-    return Written(places, inputs, outputs, at, call, key)
+    aliased = tuple(dict.fromkeys(leaf.arrays[operand] for leaf in maps for operand, _ in aliases))
+    return Written(places, inputs, outputs, at, call, key, aliased=aliased)
