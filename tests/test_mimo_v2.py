@@ -344,6 +344,21 @@ def test_a_source_dew_runs_the_processor_of_reads_one_image_alike_however_it_is_
         for name, value in fields.items():
             np.testing.assert_array_equal(again[name], value)
 
+    # A photo stored on its side, as a camera's orientation tag (8, a quarter turn) says, reads upright; and
+    # a transparent pixel shows what each source lays an image over, white or a checkerboard, never its own
+    # colour.
+    sideways, tag = Image.fromarray(np.rot90(pixels, -1)), Image.Exif()
+    tag[0x0112] = 8
+    sideways.save(tmp_path / "sideways.png", exif=tag)
+    clear = Image.fromarray(np.dstack([pixels, np.zeros(pixels.shape[:2], np.uint8)]))
+    clear.save(tmp_path / "clear.png")
+    tiles = (np.arange(56)[:, None] // 8 + np.arange(84)[None, :] // 8) % 2
+    under = np.where(tiles == 0, 204, 153)[..., None] if not mimo else np.full((56, 84, 1), 255)
+    laid = np.repeat(under, 3, axis=2).astype(np.uint8)
+    for name, shown in (("sideways.png", pixels), ("clear.png", laid)):
+        np.testing.assert_array_equal(processor(text=texts, images=tmp_path / name)["pixel_values"],
+                                      processor(text=texts, images=shown)["pixel_values"])
+
     chat = [{"role": "user", "content": [{"type": "image", "image": str(path)},
                                          {"type": "text", "text": "what?"}]}]
     asked = processor.apply_chat_template(chat, tokenize=True, return_dict=True)

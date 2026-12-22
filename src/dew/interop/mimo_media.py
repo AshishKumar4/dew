@@ -83,6 +83,7 @@ class MiMoProcessor(OwnProcessor):
     patches. Videos and audio stay the release's processed fields' (`Processor.from_hf`)."""
 
     source = "MiMo-V2.6"
+    others = "; hand the model the release's processed fields of videos and audio (`Processor.from_hf`)"
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase, config: Mapping[str, object]) -> None:
         super().__init__(tokenizer)
@@ -163,11 +164,19 @@ class MiMoProcessor(OwnProcessor):
 
 
 def _rgb(image: object) -> np.ndarray:
-    """An image as `[height, width, 3]` uint8, as the reference converts one (`Image.convert("RGB")`)."""
-    from PIL import Image
+    """An image as `[height, width, 3]` uint8, as vLLM loads one for the reference
+    (`ImageMediaIO.load_bytes`): a PIL image, as an encoded one is opened (`own_processors.opened`), turned
+    upright by its EXIF orientation, laid over white where it holds transparency, and converted to RGB; an RGB
+    array as it is."""
+    from PIL import Image, ImageOps
 
     if isinstance(image, Image.Image):
-        return np.asarray(image.convert("RGB"))
+        upright = ImageOps.exif_transpose(image)
+        if upright.has_transparency_data:
+            over = upright.convert("RGBA")
+            upright = Image.new("RGB", over.size, (255, 255, 255))
+            upright.paste(over, mask=over.getchannel("A"))
+        return np.asarray(upright.convert("RGB"))
     held = np.asarray(image)
     if held.ndim != 3 or held.shape[-1] != 3 or held.dtype != np.uint8:
         raise ValueError(f"an image is [height, width, 3] uint8 or a PIL image, got {held.dtype} "

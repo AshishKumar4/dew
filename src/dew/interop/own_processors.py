@@ -72,6 +72,8 @@ class OwnProcessor(ABC):
 
     source: ClassVar[str]
     """The source's name, as a refusal says it."""
+    others: ClassVar[str] = ""
+    """What a refusal adds of media this processor does not read, where the model takes them processed."""
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase) -> None:
         self.tokenizer = tokenizer
@@ -93,7 +95,8 @@ class OwnProcessor(ABC):
         text = kwargs.get("text")
         if text is None or {"audio", "videos", "video_metadata"} & kwargs.keys() \
                 or kwargs.get("return_tensors", "np") != "np":
-            raise ValueError(f"{self.source}'s processor here reads text and raw images into NumPy fields")
+            raise ValueError(f"{self.source}'s processor here reads text and raw images into NumPy fields"
+                             + self.others)
         given = [] if images is None else images if is_image_collection(images) else [images]
         return [text] if isinstance(text, str) else list(text), [
             opened(image) if isinstance(image, str | Path | bytes | bytearray) else image for image in given]
