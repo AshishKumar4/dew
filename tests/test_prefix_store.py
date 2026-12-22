@@ -4,6 +4,7 @@ server itself holds."""
 
 import dataclasses
 import functools
+import gc
 import os
 import shutil
 from collections.abc import Callable
@@ -433,6 +434,77 @@ def test_a_store_of_one_entry_holds_the_last_one_written(tmp_path):
         store.put("page", bytes([entry]), [np.full((4, 4), entry, np.uint8)])
         store.flush()
         assert [path.name for path in (tmp_path / ("0" * 32)).iterdir()] == [f"page-{entry:02x}"]
+
+
+@pytest.mark.parametrize("larger", [None, 40], ids=["one names none", "one names more"])
+def test_a_store_holds_at_most_what_every_server_that_shares_it_allows(larger, tmp_path):
+    """Two stores over one directory, one bounded at five entries' bytes and the other at more or at nothing
+    but its disk (row 19574: the other filled the directory past the first's bound): while both serve, neither
+    writes it past the five, whichever began first; once the bounded one is gone the other's own bound holds,
+    and the number a store that crashed left there bounds nobody."""
+    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
+    size = 4 * 4 + 4
+
+    def held() -> int:
+        """The entries' bytes."""
+        return sum(path.stat().st_size for path in tmp_path.glob("*/page-*"))
+
+    def stored(store: PrefixStore, entries: range) -> None:
+        for entry in entries:
+            store.put("page", bytes([entry]), [np.full((4, 4), entry, np.uint8)])
+            store.flush()
+
+    bounded, free = (PrefixStore(tmp_path, most, room=8) for most in (
+        5 * size, None if larger is None else larger * size))
+    for index, store in enumerate((free, bounded)):
+        store.use(store.opening(f"{index}" * 32, shapes))
+    stored(free, range(12))
+    assert 0 < held() <= 5 * size
+    stored(bounded, range(12))
+    assert 0 < held() <= 5 * size
+
+    del bounded, store
+    gc.collect()
+    (tmp_path / f".prefix.most-{size}-{'0' * 16}").touch()
+    stored(free, range(12, 24))
+    assert held() >= 12 * size
+
+
+@attending("reference")
+def test_a_server_that_waits_for_its_store_holds_up_no_other_on_its_engine(tmp_path):
+    """Two servers on one engine, one with nothing to do but wait for a prefix its store reads, its file a
+    pipe nobody writes: the other's requests are drawn meanwhile (row 19576: the engine's one thread waited
+    for the read), one submitted to the waiting server that reads nothing is too, and once the read ends its
+    request draws what it draws where the prefix is there."""
+    from dew.inference import Engine
+
+    task = served("attention")
+    earlier = opened(task, tmp_path)
+    drawn(earlier, FIRST)
+    (expected,) = drawn(earlier, SECOND)
+    written(earlier)
+    waiting = opened(task, tmp_path)
+    other = Server.from_task(task, slots=1, capacity=64)
+    files = list(tmp_path.glob("*/page-*"))
+    for file in files:
+        file.unlink()
+        os.mkfifo(file)
+    engine = Engine(waiting, other)
+    engine.start()
+    try:
+        held = waiting.submit(SECOND, BUDGET, key=0)
+        for key in range(3):
+            other.submit([3, 1, 4], BUDGET, key=key).result(timeout=120)
+        waiting.submit([2, 7], BUDGET, key=0).result(timeout=120)
+        assert not held.done()
+    finally:
+        # Each reader, one that has opened its pipe or is still to, finds it ended or gone.
+        ends = [os.open(file, os.O_RDWR | os.O_NONBLOCK) for file in files]
+        for file, end in zip(files, ends, strict=True):
+            file.unlink()
+            os.close(end)
+        engine.close()
+    assert_same_draws(held.result(), expected)
 
 
 def test_servers_that_share_a_store_hold_it_to_its_bytes_and_leave_other_files_alone(tmp_path):

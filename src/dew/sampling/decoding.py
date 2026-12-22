@@ -35,12 +35,13 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 from jax import lax
+from jax.sharding import NamedSharding, PartitionSpec
 
 from dew._distributions import wellformed
 from dew._records import finite
 from dew.batch import token_ids
 from dew.layout import valid_order
-from dew.mesh import explicit_placement, row_axes, spec_axes
+from dew.mesh import explicit_placement, kept_axes, row_axes, spec_axes
 from dew.nn import categorical
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.nn.sharding import spec_partitions, sums_taken, with_partitions
@@ -361,26 +362,27 @@ def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
     A `TopP` alone over a split vocabulary filters so, every entry a candidate (`k` the vocabulary's
     width)."""
     width = scores.shape[-1]
-    return _where_they_lie(scores, lambda values, vocab: _kept_rows(values, k, excluded_mass, vocab, width))
+    return where_they_lie(scores, lambda values, vocab: _kept_rows(values, k, excluded_mass, vocab, width))
 
 
 def nucleus_kept(scores: jax.Array, excluded_mass) -> jax.Array:
     """`TopP`'s filter of `scores` `[rows, vocab]` leaving out the ascending tail of mass at most
-    `excluded_mass`, each entry where it lies (`_where_they_lie`), in the scores' own dtype as `TopP` orders,
+    `excluded_mass`, each entry where it lies (`where_they_lie`), in the scores' own dtype as `TopP` orders,
     weighs and returns them, and no row sorted or gathered: the tail is every entry below the last score
     whose first entry, ties by place, its mass leaves in it, and that score's lowest places as many as its
     share fits (`_nucleus_rows`). `TopP`'s filter but where an entry's cumulative mass lies within a
     rounding of the bound, which this sums by shard and then over them (BIBLE 6:109); a `TopP` alone over an
     Explicitly split vocabulary filters so (row 17469)."""
-    return _where_they_lie(scores, lambda values, vocab: _nucleus_rows(values, excluded_mass, vocab))
+    return where_they_lie(scores, lambda values, vocab: _nucleus_rows(values, excluded_mass, vocab))
 
 
-def _where_they_lie(scores: jax.Array, filtered) -> jax.Array:
-    """`filtered(values, vocab)` of `scores` `[rows, vocab]` as they lie: a map over the Explicit axes
-    splitting them, `vocab` those splitting the vocabulary (None: a shard holds the whole of it), and rows
-    an Auto axis splits (a mixed mesh's data) split over the axes a batch's rows take (`row_axes`), mapped as
-    they lie and left split (row 17384: a map that held the Auto axis whole gathered its rows into each
-    group)."""
+def where_they_lie(scores: jax.Array, filtered, *beside: jax.Array, few: bool = False):
+    """`filtered(values, vocab, *beside)` of `scores` `[rows, vocab]` as they lie: a map over the Explicit
+    axes splitting them, `vocab` those splitting the vocabulary (None: a shard holds the whole of it), and
+    rows an Auto axis splits (a mixed mesh's data) split over the axes a batch's rows take (`row_axes`),
+    mapped as they lie and left split (row 17384: a map that held the Auto axis whole gathered its rows into
+    each group). `beside` are arrays `[rows, n]` that go with the rows, each row's whole in every shard, as
+    what comes back is where `filtered` gives a `few` columns a row, else split as the scores."""
     scores = sums_taken(scores)
     placed = explicit_placement(jax.typeof(scores))
     rows, vocab = spec_partitions(placed.spec, 2)[:2] if placed is not None else (None, None)
@@ -390,11 +392,16 @@ def _where_they_lie(scores: jax.Array, filtered) -> jax.Array:
         kept = [axis for axis in taken if axis in automatic]
         rows = tuple(kept) if kept else None
     if placed is None or (rows is None and vocab is None):
-        return filtered(scores, None)
-    split = with_partitions(placed.spec, (rows, vocab))
+        return filtered(scores, None, *beside)
+    split, whole = (with_partitions(placed.spec, (rows, columns)) for columns in (vocab, None))
     axes = frozenset(spec_axes(split)) | split.reduced
-    return jax.shard_map(lambda values: filtered(values, vocab), mesh=placed.mesh, in_specs=split,
-                         out_specs=split, axis_names=axes, check_vma=False)(scores)
+    # A map takes an array only where its Explicit axes lie as its spec says.
+    along = PartitionSpec(rows, None)
+    lies = NamedSharding(placed.mesh, kept_axes(along, set(placed.mesh.explicit_axes).__contains__))
+    beside = tuple(jax.sharding.reshard(each, lies) for each in beside)
+    return jax.shard_map(lambda values, *beside: filtered(values, vocab, *beside), mesh=placed.mesh,
+                         in_specs=(split, *(along for _ in beside)), out_specs=whole if few else split,
+                         axis_names=axes, check_vma=False)(scores, *beside)
 
 
 _PIVOT_BITS = 4
@@ -494,19 +501,25 @@ def _tied_before(tied: jax.Array, vocab) -> jax.Array:
     return before
 
 
+def highest(values: jax.Array, k: int, vocab, width: int) -> tuple[jax.Array, jax.Array]:
+    """The `k` highest of each row of a vocabulary of `width` entries, descending, a tied score's lowest place
+    first (`lax.top_k`'s order), and their places: of the entries `values` `[rows, w]` a shard holds over the
+    axes `vocab` names (None: the whole vocabulary), each shard's own `k` gathered in the shards' order and
+    the vocabulary's `k` of them."""
+    top, at = lax.top_k(values, min(k, values.shape[-1]))
+    if vocab is None:
+        return top, at
+    at = at + lax.axis_index(vocab) * values.shape[-1]
+    top, at = (lax.all_gather(each, vocab, axis=1, tiled=True) for each in (top, at))
+    top, chosen = lax.top_k(top, min(k, width))
+    return top, jnp.take_along_axis(at, chosen, axis=1)
+
+
 def _kept_rows(values: jax.Array, k: int, excluded_mass, vocab, width: int) -> jax.Array:
     """`top_k_top_p_kept` of the rows `values` `[rows, w]`, the vocabulary's entries a shard holds over the
     axes `vocab` names (None: the whole vocabulary, `width` entries)."""
-    shard = 0 if vocab is None else lax.axis_index(vocab)
-    offset = shard * values.shape[-1]
-    top, at = lax.top_k(values, min(k, values.shape[-1]))
-    at = at + offset
-    if vocab is not None:
-        # Each shard's candidates in the shards' order, a tied score's lowest place first (`lax.top_k`'s), and
-        # the vocabulary's `k` of them.
-        top, at = (lax.all_gather(each, vocab, axis=1, tiled=True) for each in (top, at))
-        top, chosen = lax.top_k(top, min(k, width))
-        at = jnp.take_along_axis(at, chosen, axis=1)
+    offset = 0 if vocab is None else lax.axis_index(vocab) * values.shape[-1]
+    top, at = highest(values, k, vocab, width)
 
     def over_vocabulary(rows: jax.Array) -> jax.Array:
         # A count a row's shards each hold of their own entries, summed over the vocabulary.
@@ -1319,14 +1332,14 @@ class LogitsChain:
 
     def kept(self, state: StepState, logits: jax.Array) -> Kept | None:
         """The chain's distribution over `logits` `[rows, vocab]` held as its tokens alone, where the chain
-        keeps a few: at most `k` past a `TopK`, the one token a `Greedy` picks. None where it bounds none, or
-        where the vocabulary splits over a mesh's Explicit axes. A distribution for a draft to propose by,
-        which may be any (arXiv 2211.17192, algorithm 1): of scores tied at the cutoff, which the chain's own
-        call keeps every one of, the first places' alone are among the `k`. Past the `TopK` the transforms
-        that read scores alone run over those `k`."""
+        keeps a few: at most `k` past a `TopK`, the one token a `Greedy` picks. None where it bounds none. A
+        distribution for a draft to propose by, which may be any (arXiv 2211.17192, algorithm 1): of scores
+        tied at the cutoff, which the chain's own call keeps every one of, the first places' alone are among
+        the `k`. Past the `TopK` the transforms that read scores alone run over those `k`, each row's whole
+        on its devices wherever a mesh splits the vocabulary (`highest`)."""
         bounds = {at: each.k if type(each) is TopK else 1 for at, each in enumerate(self.transforms)
                   if type(each) is TopK or type(each) is Greedy}
-        if not bounds or _vocabulary_axes(logits) is not None:
+        if not bounds:
             return None
         few, cut = min(*bounds.values(), logits.shape[-1]), min(bounds)
         after = self.transforms[cut + 1:]
@@ -1334,7 +1347,8 @@ class LogitsChain:
             # A transform past the cut reads which token a score is of: the whole chain's, its best alone.
             cut, after = len(self.transforms), ()
         before = dataclasses.replace(self, transforms=self.transforms[:cut])
-        scores, ids = lax.top_k(sums_taken(before(state, logits)), few)
+        scores, ids = where_they_lie(before(state, logits), lambda values, vocab: highest(
+            values, few, vocab, logits.shape[-1]), few=True)
         for transform in after:
             scores = transform(state, scores).astype(jnp.float32)
         return Kept(ids, scores)

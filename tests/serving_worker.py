@@ -188,7 +188,8 @@ def mode_moved(args) -> dict:
             axes(shard.data) == (0, 1) and np.array_equal(shard.data, values[shard.index])
             for shard in arrived.addressable_shards)
     if not jax.process_index():
-        split = jax.make_array_from_callback(values.shape, NamedSharding(source, rows), lambda part: values[part])
+        split = jax.make_array_from_callback(values.shape, NamedSharding(source, rows),
+                                             lambda part: values[part])
         landed = {"reloaded from the host": reloaded({"table": values * 2}, {"table": split})["table"],
                   "held beside a mesh's": held({"split": split, "host": values * 2})["host"]}
         for name, leaf in landed.items():

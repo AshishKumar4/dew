@@ -305,6 +305,12 @@ class Kind(Protocol):
         """Whether a request waits for, or runs in, a step."""
         ...
 
+    @property
+    def awaiting(self) -> bool:
+        """Whether a step would find nothing to run until the kind calls `arrived`, though it is `busy`: it
+        waits for a file, say. An engine steps its other kinds meanwhile."""
+        ...
+
     def step(self) -> None:
         """One bounded device call: admit what fits, run it, settle what finished."""
         ...
@@ -316,8 +322,9 @@ class Kind(Protocol):
 
 class Engine:
     """Serves `kinds` from one thread of its own between `start` and `close`: each turn, every busy
-    kind takes one step, so a kind's long queue never starves another's; with none busy the thread
-    waits for a submission; a close with none serving starts one to answer what was queued before it. A
+    kind takes one step, so a kind's long queue never starves another's, but one that has nothing to run
+    until it wakes the engine (`Kind.awaiting`); with none to step the thread waits for a submission or
+    such a wake; a close with none serving starts one to answer what was queued before it. A
     step that fails stops every kind, each request settled with the failure, as one device's failure is
     every kind's.
 
@@ -447,10 +454,12 @@ class Engine:
                         # Read under the lock: a stop while a reload held it ends the turn here.
                         if self._stopped:
                             return
-                        kind.step()
+                        if not kind.awaiting:
+                            kind.step()
                 if self._stopped or (closed and not busy):
                     return
-                if not busy:
+                # One that stopped awaiting since woke the engine, so the wait returns at once.
+                if all(kind.awaiting for kind in busy):
                     self._arrived.wait()
         except BaseException as failure:
             # One device serves every kind: a failed step stops them all, each request told why.

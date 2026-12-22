@@ -86,6 +86,7 @@ import itertools
 import logging
 import threading
 import time
+import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
@@ -104,7 +105,7 @@ from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import pinned_get
 from dew.inference.engine import Waiting, checked, normalized, reloaded, settled
-from dew.inference.prefix_store import Kind, Opening, next_read, store_identity
+from dew.inference.prefix_store import Kind, Opening, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
     DenseKV as DenseKV,
@@ -240,6 +241,10 @@ class Server:
         self._waiting: Waiting[Row] = Waiting("the server stopped after a device check failed")
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
+        self._stirred = threading.Event()
+        """Set by whatever a step may find something to run after (`_stir`), cleared as each step begins."""
+        self._stalled = False
+        """Whether the last step had nothing to run while a waiting request read its prefix (`awaiting`)."""
         self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
         self._rows: dict[int, Row] = {}
         self._pending: tuple[checkify.Error, Draws | None] | None = None
@@ -396,8 +401,11 @@ class Server:
         the weights before."""
         if opening is not None:
             opening.store.use(opening)
+            # Weakly, so a read under way keeps no server that is dropped.
+            opening.store.arrived = functools.partial(_read_ended, weakref.ref(self))
             for row in list(self._waiting.queue):
                 row.fetch = None
+            self._stir()
 
     def release(self) -> None:
         """Free what the server holds on its devices between uses, as a rollout engine beside a trainer
@@ -678,6 +686,24 @@ class Server:
         """Whether a request waits or runs, or a call's draws wait to be read."""
         return bool(self._waiting.queue or self._rows or self._pending is not None)
 
+    @property
+    def awaiting(self) -> bool:
+        """Whether the last step found nothing to run while the store reads a waiting request's prefix, and
+        nothing stirred the server since: a read's end, a submission or a withdrawal does, and calls
+        `arrived`."""
+        return self._stalled and not self._stirred.is_set()
+
+    def wait_for_reads(self) -> None:
+        """Return once a step may find something to run: at once, but where the server is `awaiting` a read.
+        For a loop that steps this server alone; an engine turns to its other kinds."""
+        if self.awaiting:
+            self._stirred.wait()
+
+    def _stir(self) -> None:
+        """Say that a step may find something to run."""
+        self._stirred.set()
+        self.arrived()
+
     def reload(self, variables: Variables, progress: Progress | None = None, *,
                borrowed: bool = False) -> None:
         """Install a new snapshot before the next step. Serialize this call with `step`. Shapes,
@@ -778,7 +804,7 @@ class Server:
             return
         with self._withdrawal:
             self._withdrawing.setdefault(ticket, CancelledError("the request was withdrawn while it ran"))
-        self.arrived()
+        self._stir()
 
     def _enqueued(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array,
                   fold: int, adapter: str | None = None, passes: int | None = None) -> Ticket:
@@ -799,7 +825,7 @@ class Server:
                     self._waiting.append(row)
                 else:
                     self._waiting.check()
-        self.arrived()
+        self._stir()
         for row in rows:
             if not row.budget:
                 self._finish(row, terminated=False)
@@ -924,7 +950,10 @@ class Server:
 
     def step(self) -> None:
         """Advance the running rows, seat new ones and resolve finished requests. One thread owns
-        stepping. The previous call's device results can overlap the current call."""
+        stepping. The previous call's device results can overlap the current call. It waits for no read of
+        the prefix store: where nothing else is left to do it returns, `awaiting` one."""
+        self._stirred.clear()
+        self._stalled = False
         while True:
             (pending, _), said = self.programs.agreed("serving step", self._seated, lambda held: held[1])
             retired = sorted({slot for held in said for slot in held["retired"]})
@@ -951,10 +980,11 @@ class Server:
             holding = any(held["holding"] for held in said)
             if not (holding or any(held["retiring"] for held in said)):
                 # Work is left that no seating took (a request queued after the seating read the queue, or one
-                # whose prefix the store is reading) and no slot a step frees: the next step seats it, no call
-                # driving no row (row 17725's review).
+                # whose prefix the store is reading) and no slot a step frees: a later step seats it, no call
+                # driving no row (row 17725's review), once something stirs the server (`awaiting`).
                 self._settle()
-                next_read(row.fetch for row in list(self._waiting.queue))
+                self._stalled = any(row.fetch is not None and not row.fetch.ready
+                                    for row in list(self._waiting.queue))
                 return
             # Requests wait, and no row runs anywhere, the slots they would take held only until the last
             # call's draws there are read or a finished row's state is kept: read them, keep those states,
@@ -1113,6 +1143,7 @@ class Server:
         try:
             while any(self.programs.agreed("serving run", self._busy, bool)[1]):
                 self.step()
+                self.wait_for_reads()
             self._settle()
         except BaseException as failure:
             self.fail(failure)
@@ -1687,6 +1718,12 @@ def _counted(n: int) -> int:
     if type(n) is not int or n < 1:
         raise ValueError("n must be a positive integer number of continuations")
     return n
+
+
+def _read_ended(server: weakref.ref[Server]) -> None:
+    """Stir `server`, a read of its prefix store ended (`Server._stir`), where it is not gone."""
+    if (held := server()) is not None:
+        held._stir()
 
 
 def _nothing() -> None:

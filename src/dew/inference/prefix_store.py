@@ -27,13 +27,14 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
-from weakref import WeakValueDictionary
+from weakref import WeakValueDictionary, finalize
 
 import jax
 import numpy as np
@@ -87,14 +88,6 @@ class Fetch:
         return all(entry.reading.done() for entry in self.entries)
 
 
-def next_read(fetches: Iterable[Fetch | None]) -> None:
-    """Return once one more of `fetches`' reads is done, at once where none is in flight: what a server with
-    nothing else to do waits for."""
-    if reading := [entry.reading for fetch in fetches if fetch is not None for entry in fetch.entries
-                   if not entry.reading.done()]:
-        wait(reading, return_when=FIRST_COMPLETED)
-
-
 class NoRoom(OSError):
     """A store with no room for an entry, whatever gives way."""
 
@@ -111,10 +104,11 @@ class Opening(NamedTuple):
 
 
 class PrefixStore:
-    """Prefix pages and row states in files under `path`, of at most `most` bytes over every server that
-    shares it (None for what its disk holds beyond `dew.data.retention.DISK_HEADROOM`), the least recently
-    read evicted first; at most `room` entries wait to be written. `use` names the directory a server's
-    weights read and write. Its methods are the serving thread's; its files are its own threads'."""
+    """Prefix pages and row states in files under `path`, of at most `most` bytes (None for what its disk
+    holds beyond `dew.data.retention.DISK_HEADROOM`) over every server that shares it, each holding it to the
+    least that any of them names while it serves (`_quota`), the least recently read evicted first; at most
+    `room` entries wait to be written. `use` names the directory a server's weights read and write. Its
+    methods are the serving thread's; its files are its own threads'."""
 
     def __init__(self, path: str | os.PathLike[str], most: int | None, room: int) -> None:
         self.path = Path(path)
@@ -133,6 +127,10 @@ class PrefixStore:
         self._writing: set[str] = set()
         """The files waiting to be written, and the one being written."""
         self._entries: WeakValueDictionary[str, Entry] = WeakValueDictionary()
+        self.arrived: Callable[[], None] = _nothing
+        """Called, on a reader's thread, as each read ends."""
+        self._names_most = False
+        """Whether the servers that share the store read this one's `most` (`_named`)."""
         self._readers = ThreadPoolExecutor(thread_name_prefix="dew-prefix-read")
         self._writer = ThreadPoolExecutor(1, thread_name_prefix="dew-prefix-write")
 
@@ -159,6 +157,32 @@ class PrefixStore:
                 (self.path / self._identity).rmdir()
         self._identity, self._leaves = opening.identity, opening.leaves
         self._held.update(opening.held)
+        if self.most is not None and not self._names_most:
+            self._named(self.most)
+            self._names_most = True
+
+    def _named(self, most: int) -> None:
+        """Name `most` to every server that shares the store (`_quota`) as long as this one lives: a file that
+        holds the number in its name, locked all that while, so one a crash left is told from it."""
+        path = self.path / f".prefix.most-{most}-{secrets.token_hex(8)}"
+        with self._locked():
+            file = Unlocking(path, "x+")
+            locked(file)
+        finalize(self, _withdrawn, file, path)
+
+    def _quota(self) -> int | None:
+        """The most bytes the store may hold, read under its lock: the least any server that shares it names
+        (`_named`), None where none names any. A name whose server is gone goes too."""
+        least = self.most
+        for path in self.path.glob(".prefix.most-*"):
+            if (named := MOST.fullmatch(path.name)) is None:
+                continue
+            if _live(path):
+                least = int(named[1]) if least is None else min(least, int(named[1]))
+            else:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        return least
 
     def _name(self, kind: Kind, digest: bytes) -> str:
         return f"{self._identity}/{kind}-{digest.hex()}"
@@ -187,6 +211,7 @@ class PrefixStore:
         entry = self._entries.get(name)
         if entry is None:
             entry = self._entries[name] = Entry(self._readers.submit(self._read, name, self._leaves[kind]))
+            entry.reading.add_done_callback(lambda _: self.arrived())
         return entry
 
     def arrived(self, kind: Kind, digest: bytes) -> Entry | None:
@@ -291,8 +316,10 @@ class PrefixStore:
         file's blocks taken of the disk then (`reserved`), so another's reading of the disk's free bytes and
         its walk both count them (row 19528: a file only as long as it would be took none, and two writes at
         once each found the one's room free). A write that failed or a file removed since leaves the record
-        more than the store holds, never less, and the next walk counts it again. An eviction leaves an
-        eighth of the store free, so a full one walks its files once in that many bytes written."""
+        more than the store holds, never less, and the next walk counts it again. The store holds at most what
+        every server serving from it allows (`_quota`; row 19574: each held it to its own, so one that named
+        more, or none, filled it past another's). An eviction leaves an eighth of the store free, so a full
+        one walks its files once in that many bytes written."""
         from dew.data.retention import DISK_HEADROOM
 
         record = self.path / ".prefix.bytes"
@@ -302,21 +329,22 @@ class PrefixStore:
                 held = int(record.read_text())
             except (FileNotFoundError, ValueError):
                 held = None
-            if held is None or size > spare or (self.most is not None and held + size > self.most):
-                held, most = self._evicted(size, spare)
+            quota = self._quota()
+            if held is None or size > spare or (quota is not None and held + size > quota):
+                held, most = self._evicted(size, spare, quota)
                 if held + size > most:
                     write_atomically(record, str(held), durable=False)
                     raise NoRoom(errno.ENOSPC, "the prefix store has no room for an entry", str(self.path))
             reserved(file, size)
             write_atomically(record, str(held + size), durable=False)
 
-    def _evicted(self, size: int, spare: int) -> tuple[int, int]:
-        """The bytes the store's files hold and the most they may, the disk having `spare` more to give, once
-        those least recently read gave way where `size` more do not fit: entries, and writes a crash left,
-        none a server still makes (`_live`)."""
+    def _evicted(self, size: int, spare: int, quota: int | None) -> tuple[int, int]:
+        """The bytes the store's files hold and the most they may, `quota` where one is named, the disk having
+        `spare` more to give, once those least recently read gave way where `size` more do not fit: entries,
+        and writes a crash left, none a server still makes (`_live`)."""
         files = sorted(_files(self.path))
         held = sum(found for _, found, _ in files)
-        most = held + spare if self.most is None else min(self.most, held + spare)
+        most = held + spare if quota is None else min(quota, held + spare)
         if held + size > most:
             for _, found, path in files:
                 if held + size <= most - most // 8:
@@ -342,11 +370,24 @@ ENTRY = re.compile(r"(page|state)-[0-9a-f]+")
 """An entry's name (`PrefixStore._name`)."""
 WRITING = re.compile(r"\.dew-[0-9a-f]+\.tmp")
 """A write in progress, or one a crash left (`dew._files.replacing`)."""
+MOST = re.compile(r"\.prefix\.most-(\d+)-[0-9a-f]+")
+"""A file by which a server names the most bytes it lets the store hold (`PrefixStore._named`)."""
+
+
+def _nothing() -> None:
+    """What a store calls as its reads end while no server waits on them."""
+
+
+def _withdrawn(file: Unlocking, path: Path) -> None:
+    """Take back what a store that is gone named (`PrefixStore._named`)."""
+    file.close()
+    with contextlib.suppress(OSError):
+        path.unlink()
 
 
 def _live(path: Path) -> bool:
-    """Whether some server still makes the write in progress at `path`, which it holds locked as long as it
-    does (`PrefixStore._room`), where nobody holds one a crash left."""
+    """Whether some server still holds the file at `path`: a write in progress (`PrefixStore._room`) or what
+    it lets the store hold (`_named`), locked as long as it does, where nobody holds one a crash left."""
     try:
         with Unlocking(path, "r+") as file:
             locked(file, wait=False)
