@@ -13,6 +13,7 @@ from typing import Protocol, runtime_checkable
 
 import jax.extend.core as jcore
 import numpy as np
+import rime as _rime
 from flax import linen as nn
 from jax._src.state import types as state_types
 from jax.core import ShapedArray
@@ -560,19 +561,21 @@ def unmade(named: Mapping[str, tuple[int, int]], kept: frozenset[str], offered: 
     return tuple(sorted(name for name in offered if name not in named and name not in kept))
 
 
-def chosen(offered: Sequence[tuple[str, int, int]], room: int) -> list[tuple[str, int]]:
-    """The names of `offered` (each with a device's bytes and the operations its making takes) kept within
-    `room`, the most operations a byte first, while their bytes stay within it: those a remat policy may
-    name alone (`RESIDUALS`), a trace's other names (a layer's own, a step's bookkeeping) none of a
-    policy's, and each with bytes to charge (one a split's rows scaled to none is no offer, which no room
-    could refuse)."""
-    taken, used = [], 0
+def chosen(offered: Sequence[tuple[str, int, int]], room: int) -> list[str]:
+    """The names of `offered` (each with a device's bytes and the operations its making takes) whose values fit
+    `room` together and save the most operations: those a remat policy may name alone (`RESIDUALS`), a trace's
+    other names (a layer's own, a step's bookkeeping) none of a policy's, and each with bytes to charge (one a
+    split's rows scaled to none is no offer, which no room could refuse).
+
+    Rust's planner chooses, and proves that no other choice saves more. Each value is a stack of its own to it,
+    which holds no memory at all where it is dropped."""
     saveable = [each for each in offered if each[0] in RESIDUALS and each[1] > 0]
-    for name, held, _ in sorted(saveable, key=lambda each: -each[2] / each[1]):
-        if used + held <= room:
-            taken.append((name, held))
-            used += held
-    return taken
+    if not saveable:
+        return []
+    spans = [{"storage_group": place, "stack_group": place, "remat_unit": place, "bytes": held,
+              "start": 0, "end": 1, "recompute_start": 1} for place, (_, held, _) in enumerate(saveable)]
+    dropped = _rime.remat_plan_schedule(spans, [float(work) for *_, work in saveable], room)["drop_units"]
+    return [name for (name, *_), drop in zip(saveable, dropped, strict=True) if not drop]
 
 
 @runtime_checkable

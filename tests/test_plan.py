@@ -10,6 +10,7 @@ import contextlib
 import dataclasses
 import functools
 import gc
+import itertools
 import json
 import logging
 import struct
@@ -753,6 +754,45 @@ def test_a_swiglu_feed_forward_offers_its_gated_product_and_a_short_room_lowers_
     candidate = SimpleNamespace(traced=plain, share=1.0)
     assert FitSearch.kept(search, place, candidate, held - 1, 1.0) == []
     assert FitSearch.kept(search, place, candidate, held, 1.0) == [(Residual.GATED_PRODUCT, held)]
+
+
+def test_a_step_keeps_what_saves_the_most_work_in_its_room_and_every_process_keeps_the_same(monkeypatch):
+    """What a step keeps is the best of every choice its room holds: taken by most operations a byte first, the
+    first case's room went to one value where two saving more fit it. Two processes whose rooms and offers
+    differ keep the same names, each fitting in either, their bytes each its own."""
+    from types import SimpleNamespace
+
+    from dew.nn.residuals import RESIDUALS
+    from dew.training import keeping
+    from dew.training.ladder import Rung
+    from dew.training.planning import FitSearch
+
+    a, b, c = RESIDUALS[:3]
+    assert keeping.chosen([(a, 6, 66), (b, 5, 50), (c, 5, 50)], 10) == [b, c]
+    rng = np.random.default_rng(0)
+    for _ in range(40):
+        offered = [(name, int(held), int(work)) for name, held, work in zip(
+            RESIDUALS[:9], rng.integers(1, 1 << 33, 9), rng.integers(1, 1 << 44, 9), strict=True)]
+        room = int(rng.integers(0, 1 << 35))
+        fitting = [some for count in range(10) for some in itertools.combinations(offered, count)
+                   if sum(held for _, held, _ in some) <= room]
+        kept = [each for each in offered if each[0] in keeping.chosen(offered, room)]
+        assert kept in map(list, fitting), (offered, room, kept)
+        assert sum(work for *_, work in kept) == max(sum(work for *_, work in some) for some in fitting)
+
+    # A policy names no value of a layer's own, and no room refuses a value of no bytes.
+    assert keeping.chosen([("a layer's own", 1, 5), (a, 0, 5)], 10) == []
+
+    monkeypatch.setattr(keeping, "priced_saves", lambda traced, share, ratio: (traced, {}))
+    model = lm(policy="auto").objective.model.clone(remat=REMAT_POLICIES["full"])
+    place = Rung((model,), None, fused=False, xla_defaults=False, narrow=False)
+    steps = ({a: (6, 66), b: (4, 50), c: (5, 50)}, {a: (6, 66), b: (5, 50), c: (4, 50)})
+    rooms = (12, 10)
+    every = [json.loads(json.dumps([room, step])) for room, step in zip(rooms, steps, strict=True)]
+    for step, room in zip(steps, rooms, strict=True):
+        candidate = SimpleNamespace(traced=step, share=1.0)
+        found = FitSearch.kept(SimpleNamespace(gather=lambda _: every), place, candidate, room, 1.0)
+        assert found == sorted((name, step[name][0]) for name in (b, c))
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():
