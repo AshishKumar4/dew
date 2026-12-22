@@ -51,11 +51,12 @@ from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_plac
 from dew.mesh import LogicalAxes, inferred_like
 from dew.nn.activations import logistic
 from dew.nn.blocks import TokenEmbedding, host_rows, table_rows
-from dew.nn.dense import Dense
+from dew.nn.dense import Dense, packed_matrix
+from dew.nn.kernels.formats import Coded
 from dew.nn.protocols import ProjectionGroup
 
 from .flops import conv_flops, projection_flops
-from .host_memory import on_host
+from .host_memory import on_host, rows_at
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
 from .kept_slices import Kept
 from .kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, stated
@@ -490,8 +491,11 @@ class ShardedTable(nn.Module):
     def __call__(self, ids, dtype: Dtype | None = None):
         embed = Embedded(self.parts, self.rows // self.parts, self.features, name='embed')
         table = embed.stacked()
-        read_in: DTypeLike = table.dtype if dtype is None else dtype
+        # A table held as its rows' codes (`formats.Coded`) is read decoded, in float32.
+        stored: DTypeLike = jnp.float32 if isinstance(table, Coded) else table.dtype
+        read_in: DTypeLike = stored if dtype is None else dtype
         looked = (host_rows(table, ids, read_in, embed.slice_axes()) if on_host(table)
+                  else rows_at(table, ids).astype(read_in) if isinstance(table, Coded)
                   else table_rows(table.reshape(self.rows, self.features), ids, read_in))
         if (held := embed.kept()) is None:
             return looked
@@ -499,7 +503,7 @@ class ShardedTable(nn.Module):
         part, row = jnp.divmod(ids, kept.shape[1])
         own = part[..., None] == jnp.asarray(parts, part.dtype)
         trained = table_rows(kept.reshape(-1, self.features), jnp.argmax(own, axis=-1) * kept.shape[1] + row,
-                             table.dtype).astype(looked.dtype)
+                             stored).astype(looked.dtype)
         return jnp.where(jnp.any(own, axis=-1, keepdims=True), trained, looked)
 
 
@@ -516,10 +520,13 @@ class Embedded(nn.Module):
         return ('vocab', None, 'embed') if self.parts > 1 else (None, 'vocab', 'embed')
 
     def setup(self):
-        self.embedding = self.param('embedding', declared(nn.initializers.normal(1.0), self._axes),
-                                    (self.parts, self.rows, self.features), jnp.float32)
+        # A frozen table its run holds as its rows' codes (`dew.quantization.coded_tables`) is read as it is
+        # held (`dense.packed_matrix`).
+        drawn = declared(nn.initializers.normal(1.0), self._axes)
+        self.embedding = packed_matrix(self, 'embedding', lambda: self.param(
+            'embedding', drawn, (self.parts, self.rows, self.features), jnp.float32))
 
-    def stacked(self) -> jax.Array:
+    def stacked(self) -> jax.Array | Coded:
         """The table's shards (`kept_slices.StackedLeaf`)."""
         return self.embedding
 

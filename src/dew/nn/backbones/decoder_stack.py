@@ -42,7 +42,7 @@ from ..attention_residuals import PassRead, PeriodReads, ReadBank, SpanCarry, Sp
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..expert_parameters import BANKED_EXPERTS, at_iteration, experts_apart, holds_experts
-from ..host_memory import Index, fetched, fetched_at, fetched_layer, fetched_row, fetched_with_layers, on_host
+from ..host_memory import Index, fetched_at, fetched_layer, fetched_row, fetched_with_layers, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
@@ -988,9 +988,10 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # a whole-bank device accumulator. Remat retains the original
             # host operand and refetches only this layer in backward
             # (MaxText layers/decoders.py:544-565).
-            # Its policy no rung's: the whole layer recomputed in the backward (`fixed_remat`).
+            # Its policy no rung's: the whole layer recomputed in the backward (`fixed_remat`). A table the layer
+            # reads by its rows stays in host memory, those rows alone crossing (`fetched_layer`, row 19419).
             stepped = nn.remat(fixed_remat(nn.map_variables(
-                step, mapped_collections=True, trans_in_fn=fetched, init=False, mutable=True)))
+                step, mapped_collections=True, trans_in_fn=fetched_layer, init=False, mutable=True)))
         following = runs[position + 1] if position + 1 < len(runs) else None
         held, tied = tied, None
         if ties and position + 1 in tying and following is not None and weights_apart(following):

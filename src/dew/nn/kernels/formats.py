@@ -1157,6 +1157,28 @@ def window_weights(words, meta, dtype=jnp.bfloat16,
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
+class Coded:
+    """A lookup table held as its rows' codes: `codes` `[..., D]` float8_e4m3fn, each row beside its float32
+    scale in `scales` `[..., 1]`, the row its codes times its scale (`dew.quantization.coded_tables`: one
+    E4M3 block a row, `fake_quant.fp8_block_cast`): a frozen table's storage, which a lookup reads by its
+    rows and decodes there (`dew.nn.host_memory.rows_at`), a host table's codes and scales alone crossing
+    (row 19339)."""
+
+    codes: jax.Array
+    scales: jax.Array
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """The table's shape, its codes'."""
+        return tuple(self.codes.shape)
+
+    def decoded(self) -> jax.Array:
+        """The table in float32: each code times its row's scale."""
+        return self.codes.astype(jnp.float32) * self.scales.astype(jnp.float32)
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
 class Bf16Window(_Packed):
     """A frozen bfloat16 matrix `[..., depth, width]` stored lossless in 13 bits a weight (row 5387): each
     column's `packed.WINDOW.group` depths share a base exponent `b`, each weight its sign, its 7 mantissa bits
