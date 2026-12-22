@@ -1101,12 +1101,19 @@ def sealed(python: str, run: Run, names: Mapping[str, str]) -> None:
 
 
 def kept_evidence(python: str, run: Run, began: Mapping[str, str], token: str, until: float | None) -> None:
-    """Keep red run `run`'s evidence by each epoch it begins (`began`, by class, `revokers`). Its parts are
-    its `place`'s, whose lookups weigh them: by a map task's own split, every judge would read as run on other
-    inputs than it."""
+    """Keep red run `run`'s evidence by each epoch it begins (`began`, by class, `revokers`), and take back
+    what `sealed` left for the node's agent where it is kept. Its parts are its `place`'s, whose lookups weigh
+    them: by a map task's own split, every judge would read as run on other inputs than it."""
     for each, name in began.items():
-        if name != UNREAD and run.evidence is not None:
-            written(red_key(python, run.place, each, name), token, run.evidence, until=until)
+        if name == UNREAD or run.evidence is None:
+            continue
+        key = red_key(python, run.place, each, name)
+        if written(key, token, run.evidence, until=until) and (left := records.spooled(key)) is not None:
+            try:
+                left.unlink(missing_ok=True)
+            except OSError as error:
+                print(f"run_keys: {left} stays for the node's agent, which writes it again: {error}",
+                      file=sys.stderr)
 
 
 def epoch_ran_in(python: str, row_name: str, held: str, common: str, token: str,
