@@ -225,29 +225,21 @@ def _moved_mirrors(moved: Mapping[Path, Path], held: Mapping[Path, Mapping[str, 
 
 
 def _relocated(tree, moves: Mapping[Path, Path]):
-    """`tree`, a field's nested mappings, with the leaf at each of `moves`' paths taken to the path it names
-    (`Migration.moved`, a cross-collection move), each mapping the move leaves empty left out."""
-    if not moves:
-        return tree
+    """`tree`, a field's state (its nested mappings, or a DiLoCo group's `Replicas` and whatever containers
+    hold them, as `_state_trees._at` reads them), with the leaf at each of `moves`' paths taken to the path it
+    names (`Migration.moved`, a cross-collection move), each mapping the move leaves empty left out."""
+    from dew.checkpoints._state_trees import _at, _with
 
-    def thawed(node):
-        return {key: thawed(value) for key, value in node.items()} if isinstance(node, Mapping) else node
-
-    moving = thawed(tree)
+    moved = tree
     for source, target in moves.items():
-        trail = [moving]
-        for key in source[:-1]:
-            trail.append(trail[-1][key])
-        leaf = trail[-1].pop(source[-1])
-        for parent, key, node in zip(reversed(trail[:-1]), reversed(source[:-1]), reversed(trail[1:]),
-                                     strict=True):
-            if not node:
-                del parent[key]
-        node = moving
-        for key in target[:-1]:
-            node = node.setdefault(key, {})
-        node[target[-1]] = leaf
-    return FrozenDict(moving) if isinstance(tree, FrozenDict) else moving
+        leaf = _at(moved, source)
+        *parents, name = source
+        node = {key: value for key, value in _at(moved, tuple(parents)).items() if key != name}
+        while not node and parents and isinstance(_at(moved, tuple(parents[:-1])), Mapping):
+            *parents, name = parents
+            node = {key: value for key, value in _at(moved, tuple(parents)).items() if key != name}
+        moved = _with(_with(moved, tuple(parents), node), target, leaf)
+    return FrozenDict(moved) if moves and isinstance(tree, FrozenDict) else moved
 
 
 def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):

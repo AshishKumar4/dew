@@ -928,10 +928,23 @@ def parameter_storage(param_dtype) -> Storage | None:
 
 
 def parameter_paths(variables, parameter_roots: tuple[tuple[str, ...], ...]) -> set[jax.tree_util.KeyPath]:
-    """The paths of `variables`' floating leaves (bfloat16 and the float8s among them) under
-    `parameter_roots`: those a read's `param_dtype` casts, as the step stores them."""
+    """The paths of `variables`' floating leaves (bfloat16 and the float8s among them) the run holds under
+    `parameter_roots` (`stored_as_parameter`): those a read's `param_dtype` casts, as the step stores them."""
     return {path for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]
-            if jnp.issubdtype(leaf.dtype, jnp.floating) and under_roots(path, parameter_roots)}
+            if jnp.issubdtype(leaf.dtype, jnp.floating) and stored_as_parameter(path, parameter_roots)}
+
+
+def stored_as_parameter(path: jax.tree_util.KeyPath, parameter_roots: tuple[tuple[str, ...], ...]) -> bool:
+    """Whether the leaf a step holds at `path` (in its variables, from their collection) lies under
+    `parameter_roots` where the run holds it (`pass_rules.legacy_place`), the leaves a read's `param_dtype`
+    casts: a loop bridge's calibration an earlier Dew held among its parameters reads in its stored dtype,
+    as the constants it restores among do, before a migration moves it there (row 19430)."""
+    from dew.checkpoints._packed import _names
+    from dew.nn.pass_rules import legacy_place
+
+    names = _names(path)
+    place = legacy_place(names)
+    return under_roots(path if place == names else tuple(map(jax.tree_util.DictKey, place)), parameter_roots)
 
 
 def _clip_states_unpooled(tree) -> bool:

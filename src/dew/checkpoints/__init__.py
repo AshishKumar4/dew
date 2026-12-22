@@ -85,7 +85,7 @@ from dew._cleanup import attempted
 from dew._coordination import agreed, broadcast_from_process_zero, from_every_process, seen_by_every_process
 from dew._files import is_uri, write_atomically
 from dew._records import JSON, duration, json_value, record, share
-from dew.batch import PARAMETER_ROOTS, Variables, under_roots
+from dew.batch import PARAMETER_ROOTS, Variables
 from dew.checkpoints import _host, _planes
 from dew.checkpoints._handlers import (
     CODEC,
@@ -160,6 +160,7 @@ from dew.checkpoints._state_trees import (
     _with_ema_deltas,
     ahead_done,
     parameter_storage,
+    stored_as_parameter,
     stored_shapes,
 )
 from dew.checkpoints._step_files import (
@@ -2070,14 +2071,13 @@ class Checkpoints:
         storage = parameter_storage(param_dtype)
 
         def stored_as(path: tuple, leaf: jax.ShapeDtypeStruct, sharding) -> jax.ShapeDtypeStruct:
-            # Each leaf in the dtype its storage holds it in, or else in the dtype this process holds its
-            # stored one in: a stored float64 a float32 where x64 is off.
-            if storage is None or not (jnp.issubdtype(leaf.dtype, jnp.floating)
-                                       and under_roots(path[1:], parameter_roots)):
-                return jax.ShapeDtypeStruct(leaf.shape, jax.dtypes.canonicalize_dtype(
-                    leaf.dtype, allow_extended_dtype=True), sharding=sharding)
+            # Each leaf the run holds among its parameters (`stored_as_parameter`) in its storage's dtype, or
+            # else in the dtype this process holds its stored one in: a stored float64 a float32 without x64.
+            cast = jnp.issubdtype(leaf.dtype, jnp.floating) and stored_as_parameter(path[1:], parameter_roots)
+            dtype = (leaf.dtype if storage is None or not cast
+                     else storage.leaf(path[1:], np.dtype(leaf.dtype)))
             return jax.ShapeDtypeStruct(leaf.shape, jax.dtypes.canonicalize_dtype(
-                storage.leaf(path[1:], np.dtype(leaf.dtype))), sharding=sharding)
+                dtype, allow_extended_dtype=True), sharding=sharding)
 
         typed = jax.tree_util.tree_map_with_path(stored_as, dict(template), dict(placement))
         values, _ = self.restore(typed, step=step)

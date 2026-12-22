@@ -568,6 +568,15 @@ def legacy_collections(path: Sequence[str], names: Mapping[str, tuple[int, ...]]
     return {name: held for name in names if name in BRIDGE_CALIBRATION}
 
 
+def legacy_place(path: Sequence[str]) -> tuple[str, ...]:
+    """Where the run holds the leaf a checkpoint holds at `path` (in its variables, from their collection): a
+    loop bridge's calibration an earlier Dew held among its parameters or in a frozen split
+    (`legacy_collections`' places) among its constants, every other leaf at `path` (row 19430)."""
+    own = ('constants', *path[1:])
+    *module, name = own
+    return own if tuple(path[:-1]) in legacy_collections(module, {name: ()}).get(name, ()) else tuple(path)
+
+
 def _memory_logits(rows, inverse, weights, query, bias):
     """Each lane's normalized rows' logit against its `query`, `rows` the lanes `[h, ..., d]` in at least fp32
     and `inverse` their inverse RMS `[h, ..., 1]` (`_rows_and_inverse`), which scales the product's sums."""
