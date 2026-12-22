@@ -351,6 +351,41 @@ def expert_axes(experts: int, mesh: jax.sharding.Mesh | jax.sharding.AbstractMes
     return mesh_axes(spec_partitions(logical_spec(('exp',), (experts,), mesh=mesh), 1)[0])
 
 
+EXPERT_DISPATCHES = ('auto', 'global', 'exchange')
+"""The dispatches a mixture states (`dew.nn.moe.expert_dispatch`): 'auto' resolved by its placement
+(`resolved_dispatch`), the global dispatch, or the exchange."""
+
+
+def exchanges(num_experts: int, shards: int) -> bool:
+    """Whether `num_experts` experts over `shards` expert shards exchange their tokens: the devices of the
+    axes the rules split them over (`expert_axes`: the expert axis, fsdp, or both), more than one and
+    dividing them, each shard holding whole experts."""
+    return shards > 1 and not num_experts % shards
+
+
+def resolved_dispatch(dispatch: str, num_experts: int, shards: int) -> str:
+    """The dispatch `dispatch` names for `num_experts` experts over `shards` expert shards: 'auto' the
+    exchange where they exchange (`exchanges`), the global dispatch anywhere else, either other as named."""
+    if dispatch == 'auto':
+        return 'exchange' if exchanges(num_experts, shards) else 'global'
+    return dispatch
+
+
+def exchange_axes(dispatch: str, experts: int, placed: tuple[str, ...],
+                  mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh) -> tuple[str, ...]:
+    """The mesh axes a bank of `experts` experts whose mixture states `dispatch` (`sharding.ExpertBox`),
+    its experts placed over `placed`, has its rows exchanged over on `mesh`: the leading part of the axes the
+    rules split its experts over (`expert_axes`) it is placed over, where the dispatch resolves to the
+    exchange there (`resolved_dispatch`), each device reading its own experts where they lie; none where it
+    resolves to the global dispatch, which gathers the bank whole for each use (row 19577: a run's memory
+    counted a globally dispatched bank as exchanged). The one decision `dew.nn.moe.expert_dispatch` takes,
+    which a run's memory (`dew.training.memory`) and its placement read for a placed bank."""
+    axes = expert_axes(experts, mesh)
+    held = placed if placed == axes[:len(placed)] else ()
+    shards = math.prod(mesh.shape[axis] for axis in held)
+    return held if resolved_dispatch(dispatch, experts, shards) == 'exchange' else ()
+
+
 def exchanged() -> tuple[str, ...]:
     """The mesh axes the expert exchange tracing runs over (`expert_axes`), none outside one: what
     `dew.nn.moe`'s map of it binds (`_cache.EXCHANGED`)."""

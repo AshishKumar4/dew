@@ -47,15 +47,16 @@ initialized by the model rebuilt from its record."""
 
 
 def declared_factors(module: nn.Module, axes: LogicalAxes, shapes: Sequence[tuple[int, ...]], *,
-                     whole: bool, variants: int) -> None:
+                     whole: bool, variants: int, dispatch: str) -> None:
     """Declare an expert bank's factors, of `shapes` (`[experts, in, r]` and `[experts, r, out]`), in its
-    setup, each with the bank's `axes` on its side of the rank (`expert_low_rank.bank_axes`): of its every
-    expert where `whole`, else of some alone, and over a set each expert's `variants`."""
+    setup, each with the bank's `axes` on its side of the rank (`expert_low_rank.bank_axes`), boxed with its
+    mixture's `dispatch` (`sharding.ExpertBox`): of its every expert where `whole`, else of some alone, and
+    over a set each expert's `variants`."""
     for factor, init, (experts, *side) in zip(LOW_RANK_FACTORS, (INIT_A_EXPERTS, INIT_B), shapes,
                                               strict=True):
         shape = (experts, *(variants,) * (variants > 1), *side)
-        module.param(factor, declared(init, bank_axes(axes, factor, len(shape), whole=whole) or None), shape,
-                     FACTOR_DTYPE)
+        boxed = declared(init, bank_axes(axes, factor, len(shape), whole=whole) or None, dispatch)
+        module.param(factor, boxed, shape, FACTOR_DTYPE)
 
 
 def declared_slices(module: nn.Module, leaf: StackedLeaf, slices: tuple[int, ...], variants: int) -> None:

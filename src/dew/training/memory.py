@@ -47,12 +47,12 @@ from dew.distributed.placement import parameter_axes
 from dew.mesh import batch_axes, mesh_axes
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
 from dew.nn.expert_parameters import over_experts
-from dew.nn.expert_routes import expert_axes
+from dew.nn.expert_routes import exchange_axes, expert_axes
 from dew.nn.kernels.generation import backend, device_generation, gpu_target
 from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
-from dew.nn.sharding import boxed, declared_axes, looked_up, spec_partitions
+from dew.nn.sharding import declared_axes, declared_dispatch, looked_up, spec_partitions
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
 from dew.telemetry.instrumentation import compiled_memory
@@ -166,7 +166,7 @@ def gathered_layer_bytes(objective, variables: Variables, *,
     # where each is stored, as its placement read its axes.
     sized = jax.tree_util.tree_map_with_path(
         lambda path, leaf: jax.ShapeDtypeStruct(leaf.shape, leaf_dtype(path, leaf)), variables)
-    with boxed(objective.parameter_axes):
+    with objective.boxes():
         marks = jax.tree_util.tree_map_with_path(
             lambda path, leaf: jax.ShapeDtypeStruct(leaf.shape, marked(path, leaf)), variables)
     sized, marks = jax.eval_shape(lambda sized, marks: (layer_view(objective, sized),
@@ -197,10 +197,12 @@ def splits_parameter(leaf) -> bool:
 def _split_along_experts(path, leaf) -> bool | None:
     """Whether `leaf`, a placed parameter a parameter axis splits, is a bank split along its experts alone
     (its leading declared dimension past its stack's, `expert_parameters.over_experts`), over the axes its
-    dispatch exchanges rows over (`expert_routes.expert_axes`): its rows read where they lie, none gathered.
-    A bank the rules split on another dimension too (six experts on two expert devices by two fsdp, its width
-    over fsdp) is gathered over it for each use (`dew.nn.expert_parameters._read_parameter`). None where its
-    declared axes are unread here (`declared_axes`, a run banked under a name no declaration holds)."""
+    dispatch exchanges rows over (`expert_routes.exchange_axes`, its mixture's stated dispatch,
+    `declared_dispatch`, resolved by its placement as the dispatch resolves it): its rows read where they lie,
+    none gathered. A bank the rules split on another dimension too (six experts on two expert devices by two
+    fsdp, its width over fsdp), or one its mixture dispatches globally (row 19577), is gathered for each use
+    (`dew.nn.expert_parameters._read_parameter`). None where its declared axes are unread here
+    (`declared_axes`, a run banked under a name no declaration holds)."""
     axes = declared_axes(path, leaf.ndim)
     if axes is None:
         return None
@@ -210,7 +212,9 @@ def _split_along_experts(path, leaf) -> bool | None:
     mesh, partitions = leaf.sharding.mesh, spec_partitions(leaf.sharding.spec, leaf.ndim)
     split = [index for index, assignment in enumerate(partitions) if index >= stacked
              and any(mesh.shape[axis] > 1 for axis in parameter_axes(mesh_axes(assignment)))]
-    return split == [stacked] and mesh_axes(partitions[stacked]) == expert_axes(leaf.shape[stacked], mesh)
+    placed = mesh_axes(partitions[stacked])
+    exchanged = exchange_axes(declared_dispatch(path), leaf.shape[stacked], placed, mesh)
+    return split == [stacked] and placed == exchanged
 
 
 def layer_view(objective, tree):
@@ -231,14 +235,15 @@ def exchanged_banks(objective, layers: Variables, mesh: Mesh | AbstractMesh) -> 
     experts' rows a step exchanges on `mesh`: a parameter its modules declare an entry of each expert leads
     (`expert_parameters.over_experts`; a router's per-expert bias, which the router reads whole, none),
     whose experts the rules split over axes of more than one device (`expert_routes.expert_axes`), which its
-    dispatch's default exchanges them over (`dew.nn.moe.expert_dispatch`): each device reads its own experts
-    where they lie, no step gathers them (rows 16442, 16509). Read per layer, as a run stacked or banked
-    holds a layer's experts past its stack's dimensions."""
-    with boxed(objective.parameter_axes):
+    mixture's dispatch exchanges them over (`expert_routes.exchange_axes`, its stated dispatch read as
+    `declared_dispatch` reads it, row 19577): each device reads its own experts where they lie, no step
+    gathers them (rows 16442, 16509). Read per layer, as a run stacked or banked holds a layer's experts past
+    its stack's dimensions."""
+    with objective.boxes():
         return frozenset(
             _keys(path) for path, leaf in jax.tree_util.tree_flatten_with_path(layers)[0]
             if leaf.ndim > 1 and over_experts(declared_axes(path, leaf.ndim) or ())
-            and expert_axes(leaf.shape[0], mesh))
+            and exchange_axes(declared_dispatch(path), leaf.shape[0], expert_axes(leaf.shape[0], mesh), mesh))
 
 
 def layer_gathers(objective, variables: Variables, devices: int, *,

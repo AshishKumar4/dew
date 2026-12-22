@@ -37,6 +37,7 @@ from ..attention_residuals import (
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
 from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites
 from ..engram import Engram
+from ..expert_routes import EXPERT_DISPATCHES
 from ..flops import counted_flops, parameter_flops, projection_flops
 from ..gemma3n import AltUp, AltUpLayer, LaurelBlock
 from ..gemma4_moe import Gemma4Experts
@@ -68,7 +69,7 @@ from ..inputs import (
 )
 from ..kv_cache import CacheSpec, cache_of
 from ..mlp import GatedMLP
-from ..moe import EXPERT_DISPATCHES, GROUPED_MATMULS, WEIGHT_SUM_EPSILON, SparseMLP
+from ..moe import GROUPED_MATMULS, WEIGHT_SUM_EPSILON, SparseMLP
 from ..ngpt import NGPT, stepped
 from ..norms import (
     DecoderNorm,
@@ -301,7 +302,7 @@ class Mixture:
     `moe.expert_dispatch`: `'auto'`, the default, exchanges tokens over the mesh
     axes the rules split the experts over (`expert_routes.expert_axes`: the expert
     axis, fsdp, or both) where they hold more than one device and dispatches globally
-    on any other mesh (`moe.resolved_dispatch`); `'exchange'` and `'global'` name one.
+    on any other mesh (`expert_routes.resolved_dispatch`); `'exchange'` and `'global'` name one.
     `hash_layers` route by DeepSeek V4's token table, `latent_features` gives Kimi K3's latent MoE, and
     `media_bias` is DeepSeek-V4.1's image-span bias (`SparseMLP`, `Router`).
     `bias_in_weights` gates on the balancing bias as LLaDA-MoE does, and

@@ -89,6 +89,7 @@ from .expert_parameters import (
     recipe_takes_experts,
 )
 from .expert_routes import (
+    EXPERT_DISPATCHES,
     Gathered,
     Variants,
     _combined_routes,
@@ -101,10 +102,12 @@ from .expert_routes import (
     _sums_after,
     _whole_rows,
     capacity_positions,
+    exchanges,
     expert_axes,
     expert_order,
     expert_sizes,
     gathered,
+    resolved_dispatch,
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
@@ -149,22 +152,6 @@ SCORE_FUNCTIONS = ('softmax', 'sigmoid', 'sqrtsoftplus')
 # 'cutlass'); 'auto' is the kernels where they run the call, else XLA
 # (`expert_projection`, through the GEMM template).
 GROUPED_MATMULS = ('auto', 'xla', 'pallas')
-EXPERT_DISPATCHES = ('auto', 'global', 'exchange')
-
-
-def exchanges(num_experts: int, shards: int) -> bool:
-    """Whether `num_experts` experts over `shards` expert shards exchange their tokens: the devices of the
-    axes the rules split them over (`expert_routes.expert_axes`: the expert axis, fsdp, or both), more than
-    one and dividing them, each shard holding whole experts."""
-    return shards > 1 and not num_experts % shards
-
-
-def resolved_dispatch(dispatch: str, num_experts: int, shards: int) -> str:
-    """The dispatch `dispatch` names for `num_experts` experts over `shards` expert shards: 'auto' the
-    exchange where they exchange (`exchanges`), the global dispatch anywhere else, either other as named."""
-    if dispatch == 'auto':
-        return 'exchange' if exchanges(num_experts, shards) else 'global'
-    return dispatch
 
 # What a router writes and reads, by name. Its choices, scores and log partitions are sown under
 # `ROUTER_COLLECTION` where a caller opens it, and its balancing bias is a variable of
@@ -1271,12 +1258,14 @@ class ExpertLinear(nn.Module):
     """One matrix per expert, `[exp, in_features, features]`; `ExpertMLP`
     reads the kernel and projects tokens sorted by expert through
     `expert_projection`. `kernel_axes` are its logical axes, as its owner
-    declares them where it makes it."""
+    declares them where it makes it, and `dispatch` the dispatch its owner's mixture states, which its box
+    names (`sharding.ExpertBox`)."""
     num_experts: int
     in_features: int
     features: int
     init_std: float | None = None  # normal std of every expert; None: per-expert lecun normal
     kernel_axes: LogicalAxes | None = None
+    dispatch: str = 'auto'
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
@@ -1297,7 +1286,7 @@ class ExpertLinear(nn.Module):
             'kernel',
             declared(normal_kernel(self.init_std, nn.initializers.variance_scaling(
                 1.0, 'fan_in', 'truncated_normal', in_axis=-2, out_axis=-1,
-                batch_axis=(0,)))['kernel_init'], self.kernel_axes),
+                batch_axis=(0,)))['kernel_init'], self.kernel_axes, self.dispatch),
             (self.num_experts, self.in_features, self.features), jnp.float32))
         # Its amax history under a delayed-scaling NVFP4 recipe that takes the experts (`dense.amax_history`,
         # row 12721), as a Dense holds its own; a packed bank the recipe never takes holds none.
@@ -2217,7 +2206,7 @@ class ExpertMLP(nn.Module):
             raise ValueError(
                 f"swiglu_limit caps the gate and up projections, so it is "
                 f"positive, got {self.swiglu_limit}; None leaves them unclamped")
-        expert = functools.partial(ExpertLinear, num_experts=self.num_experts)
+        expert = functools.partial(ExpertLinear, num_experts=self.num_experts, dispatch=self.dispatch)
         if self.activation == 'relu2':
             if self.swiglu_limit is not None:
                 raise ValueError('swiglu_limit requires gated experts')
