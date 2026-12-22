@@ -1252,9 +1252,12 @@ class RolloutScheduler:
                 updated[TOKEN_REWARDS_KEY] = rewards
             return updated
 
+        def kept() -> dict[str, np.ndarray]:
+            return packed
+
         # A first reader prices the calls it owns; a later one owns none, and joins every round alike.
         shaping: Mapping[int, Sequence[float]] | None = None
-        price: Callable[[], dict[str, np.ndarray]] = packed.copy
+        price: Callable[[], dict[str, np.ndarray]] = kept
         if rollouts is not None:
             calls = SampledCalls(packed)
             ratios = calls.sampled_ratios(reference)
