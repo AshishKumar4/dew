@@ -1690,7 +1690,9 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
 
     # `rime-canon` ConfigKey refuses non-portable unordered cyclic ties and rung record keys preserve
     # XLA flag token boundaries (`--a` + `--b` != `--a --b`).
-    from dew import _rime, _stated
+    import rime
+
+    from dew import _stated
 
     assert _stated.config_key("dew.test.cfg", {"a": 1, "b": 2}, "cfg") == _stated.config_key(
         "dew.test.cfg", {"b": 2, "a": 1}, "cfg"
@@ -1701,9 +1703,9 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
     val_b.append(["b", val_b])
     with pytest.raises(ValueError):
         _stated.config_key("dew.test.cfg", {float("nan"): val_a, float("nan"): val_b}, "cfg")
-    assert _rime.derive_rung_record_key(
+    assert rime.derive_rung_record_key(
         str(key_full["program"]), ["H100"], ["--a", "--b"]
-    ) != _rime.derive_rung_record_key(str(key_full["program"]), ["H100"], ["--a --b"])
+    ) != rime.derive_rung_record_key(str(key_full["program"]), ["H100"], ["--a --b"])
 
 
 HELD_KEY = """

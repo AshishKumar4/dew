@@ -24,7 +24,7 @@ from jax._src import util as jax_util
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew import _cache, _records, _rime, communicators
+from dew import _cache, _records, communicators
 from dew._devices import deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import refusals
@@ -441,8 +441,6 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
             if untuned(error.error_code_string, error.payloads):
                 raise Untuned(str(error), lowered) from error
             raise
-        needs = _requirements(lowered)
-        _rime.record_compiled_manifest(compiled, tuple(sorted(needs.rime_digests)))
         return compiled
 
     held = _COMPILED_ONCE.get()
@@ -634,8 +632,6 @@ class _Requirements:
     convolution: bool = False
     int8: bool = False
     ieee: bool = False
-    rime_digests: set[str] = dataclasses.field(default_factory=set)
-    """The unique Rime custom-call image digests captured at lowering (`dew._rime`)."""
     reads_binaries: bool = False
     """Whether any region calls a Mosaic GPU or Pallas-Triton kernel (`reads_binaries`), a branch no run
     takes among them: XLA compiles every region, so certification reads each."""
@@ -651,9 +647,6 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
             case "stablehlo.convolution":
                 needs.convolution = True
             case "stablehlo.custom_call":
-                found = _rime.custom_call_digest(op)
-                if found is not None:
-                    needs.rime_digests.add(found[0])
                 target = ir.StringAttr(op.attributes["call_target_name"]).value
                 needs.reads_binaries |= custom_call_kind(target) in ("mosaic_gpu", "triton")
             case "stablehlo.dot_general" if not needs.ieee:
