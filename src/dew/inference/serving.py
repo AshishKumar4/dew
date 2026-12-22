@@ -955,15 +955,17 @@ class Server:
         widths = sorted({width for length in prompts for width in self._widths(length)})
         share = self.admission // self.groups
         counts = sorted({admission_share(waiting, share) for waiting in range(1, share + 1)})
+        # Built where a step builds its own, outside the context its programs trace in (`step`), so the
+        # program that makes their rows' keys is the one a step runs.
+        admissions = [self._admit([[] for _ in range(self.groups)], count, width, [])
+                      for width in widths for count in counts]
         with self._context():
             calls = [(dataclasses.replace(base, reach=reach), None) for reach in (None, *reaches)]
-            for width in widths:
-                for count in counts:
-                    admission = self._admit([[] for _ in range(self.groups)], count, width, [])
-                    if self.prefill_mesh is not None:
-                        assert admission is not None
-                        admission = self._prefilled_elsewhere(admission, base)
-                    calls.append((base, shapes_of(admission)))
+            for admission in admissions:
+                if self.prefill_mesh is not None:
+                    assert admission is not None
+                    admission = self._prefilled_elsewhere(admission, base)
+                calls.append((base, shapes_of(admission)))
             self._compiled_for(self._over, calls)
             if not isinstance(self.rows, PagedRows):
                 return

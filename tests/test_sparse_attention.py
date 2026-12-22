@@ -527,10 +527,10 @@ def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
     from dew.nn.kernels.indexer_scores import indexer_scores
     from dew.nn.kv_cache import PagedEntries
 
-    per, size, columns, live, scale = 4, 6, 134, np.array([70, 150]), 48 ** -0.5
-    closing = np.arange(columns * size // per) * per + per - 1
+    per, size, columns, live, scale = 4, 6, 134, np.array([70, 150], np.int32), 48 ** -0.5
+    closing = np.arange(columns * size // per, dtype=np.int32) * per + per - 1
     column, offset = closing // size, closing % size // per
-    order = np.random.default_rng(19335).permutation(2 * columns + 8)
+    order = np.random.default_rng(19335).permutation(2 * columns + 8).astype(np.int32)
     table, foreign = order[:2 * columns].reshape(2, columns), order[2 * columns:]
     unheld = np.arange(columns) > column[live - 1][:, None]
     foreign = np.concatenate([foreign, table[unheld]])
@@ -549,8 +549,8 @@ def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
         return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
 
     def scored(query, pool):
-        keys = PagedEntries(pool, jnp.asarray(table, jnp.int32), per, size)
-        return indexer_scores(query, keys, scale, live=jnp.asarray(live, jnp.int32), interpret=True)
+        keys = PagedEntries(pool, jnp.asarray(table), per, size)
+        return indexer_scores(query, keys, scale, live=jnp.asarray(live), interpret=True)
 
     label = 'indexer scores over pages'
     assert_as_exact(scored, written, draw, label, seeds=SEEDS[label])
