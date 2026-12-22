@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import decoder, initialized
-from serving_support import assert_same_draws
+from serving_support import admission_bytes, assert_same_draws
 from test_serving import hybrid_model
 from test_speculative import longrope_drafter
 
@@ -112,6 +112,27 @@ def test_pieces_that_end_no_prompt_run_no_block_where_no_row_draws(kind, options
     assert not compiled, compiled
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+
+
+def test_pieces_that_end_no_prompt_are_admitted_by_the_room_their_own_step_takes():
+    """A prompt's first piece, on a device a byte short of the step that drafts and verifies beside it, and
+    with room for the one that runs it alone: the server runs it whole, no iteration after it, where it was
+    priced by the step it does not run and cut shorter. The rest prefills once the device has room, and the
+    request draws what the lone call draws."""
+    from dew.training.ahead import stand_in_gpus
+
+    lone, chunk = drafting("depths"), 5
+    prompt, options = [*SHARED, 4, 5], {"slots": 2, "capacity": 64, "cache": PAGES, "chunk": chunk}
+    whole = Server.from_task(lone, **options)
+    iterating, alone = (admission_bytes(whole, 1, chunk, alone=held) for held in (False, True))
+    assert alone < iterating
+    with stand_in_gpus(jax.devices()[:1], iterating - 1, share=1.0):
+        server = Server.from_task(lone, **options)
+        ticket = server.submit(prompt, 9, key=0)
+        server.step()
+        assert server.rows.chunk == chunk and server.steps == 0
+    server.run()
+    assert_same_draws(ticket.result(), lone([prompt], 9, key=0))
 
 
 def test_a_prompt_continuing_a_row_its_draft_stopped_draws_as_one_no_state_was_kept_for():
