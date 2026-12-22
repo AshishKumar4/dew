@@ -84,23 +84,6 @@ def row_split(product: jcore.JaxprEqn) -> jax.sharding.PartitionSpec | None:
     return None if found is None else jax.sharding.PartitionSpec(*found)
 
 
-def value_split(value: jcore.Var, rows: int) -> jax.sharding.PartitionSpec | None:
-    """The split of `value`'s leading `rows` dimensions (a value led by its rows, `[*rows, parts, columns]`)
-    each device's call runs its own of, as `row_split` splits a product's (`projections.rows_split`); the
-    empty split where no axis of the context's mesh is automatic (the call over the value as it is); None
-    where such an axis splits it past its rows, or splits it not along them alone."""
-    from dew.nn.kernels.projections import rows_split
-    from dew.nn.sharding import automatic_axes
-
-    with forms.meshed((value,)):
-        if not automatic_axes():
-            return jax.sharding.PartitionSpec()
-        found = rows_split(forms.typed(value, placed=True))
-    if found is None or any(entry is not None for entry in tuple(found)[rows:]):
-        return None
-    return jax.sharding.PartitionSpec(*tuple(found)[:rows])
-
-
 def of(index: Index, region: Region) -> Shards | None:
     """How `region` of `index`'s body runs on each device's rows (`Shards`, `_of`), made once a region in a
     pass over the body (`fusion.Index.mapped`, within its one context), which its discovery, weighing, A/B

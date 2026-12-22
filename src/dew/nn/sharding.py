@@ -994,14 +994,6 @@ def stacked_axes(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Coll
     return tuple(name for name in mesh.axis_names if name in axes and mesh.shape[name] > 1)
 
 
-def splits_beside(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Collection[str]
-                  ) -> tuple[str, ...]:
-    """The axes of `mesh` of more than one device beside those a copy handed whole on each device of `axes`
-    is stacked over (`stacked_axes`)."""
-    stacked = stacked_axes(mesh, axes)
-    return tuple(name for name in mesh.axis_names if name not in stacked and mesh.shape[name] > 1)
-
-
 @dataclasses.dataclass(frozen=True)
 class HandedLayout:
     """Canonical normalized placement for a matrix shared across `stacked` axes and any retained axes
