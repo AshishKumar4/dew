@@ -1057,10 +1057,9 @@ class KVSpec:
     @property
     def bounded(self) -> bool:
         """Whether a decode of the storage chooses its walk by its values' bound (`BOUND`): a paged or
-        quantized cache's (`KVStore.decode`) whose step the template's paged decode takes (its fast form, a
-        16-bit query over pages of its dtype or codes it converts: `TEMPLATE_PAGED_SUPPORTS`) and walks scaled
-        (`attention_decode.launched`). Any other step reads none, and writes none: an fp32 query's, which the
-        template's paged decode takes no pages of, nor the accurate forms', which it has none of."""
+        quantized cache's (`KVStore.decode`) the template's paged decode takes (its fast form,
+        `_template_reads`) and walks scaled (`attention_decode.launched`). Any other step reads none, and writes
+        none."""
         from dew.nn.kernels.templates import attention_decode
 
         if self.layout.page_size is None and self.layout.quantized is None:
@@ -1493,19 +1492,14 @@ class KVStore:
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
     def attends_rows(self, query: jax.Array, softcap: float | None) -> bool:
-        """Whether the fast mixed work list reads this cache for `query`: its rows' keys of the query's dtype,
-        or codes the template converts in its walk (`_converts`, ledger 3624), a paged pool's pages each
-        whole tiles or tiles of whole pages (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is
-        qualified on."""
+        """Whether the fast mixed work list reads this cache for `query`: its rows' keys as the template reads
+        them (`_template_reads`), a paged pool's pages each whole tiles or tiles of whole pages
+        (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is qualified on."""
         from dew.nn.kernels.templates import attention as template, attention_mosaic_program
 
-        if not template.on_gpu() or query.dtype not in (jnp.bfloat16, jnp.float16):
-            return False
-        if not decode_attention.fast_form():
-            return False
         pool = self._get(self.payloads[0][0])
-        if (pool.dtype != query.dtype if self.layout.quantized is None
-                else not _converts(self.layout.quantized)):
+        if not (template.on_gpu() and decode_attention.fast_form()
+                and _template_reads(query.dtype, pool.dtype, self.layout.quantized)):
             return False
         if self.layout.page_size is None:
             family = attention_mosaic_program.bundle(generation.gpu_target().generation, query.dtype)
@@ -1819,19 +1813,15 @@ def _template_tiles(case: PagedCase) -> bool:
     return derived[0] is not None
 
 
-def _template_reads(query: jnp.dtype, pool: jnp.dtype, quantized: KVDtype | None) -> bool:
-    """Whether the template's paged decode reads a `query` of its dtype over a `pool` (its codes `quantized`):
-    a 16-bit query over pages of its own dtype or of codes it converts (`_converts`)."""
-    return (jnp.dtype(query) in (jnp.bfloat16, jnp.float16)
-            and (jnp.dtype(pool) == jnp.dtype(query) if quantized is None else _converts(quantized)))
-
-
-def _converts(stored: KVDtype) -> bool:
-    """Whether the current GPU's template converts a pool's codes `stored` in its walk (`mosaic.converts`:
-    int8 on any, an FP8 on sm_89 on)."""
+def _template_reads(query, pool, quantized: KVDtype | None) -> bool:
+    """Whether the template reads a `query` over a `pool` of keys: a 16-bit query over pages of its own dtype,
+    or of codes `quantized` the current GPU's template converts in its walk (`mosaic.converts`: int8 on any,
+    an FP8 on sm_89 on; ledger 3624)."""
     from dew.nn.kernels.templates import mosaic
 
-    return mosaic.converts(jnp.dtype(stored))
+    if jnp.dtype(query) not in (jnp.bfloat16, jnp.float16):
+        return False
+    return jnp.dtype(pool) == jnp.dtype(query) if quantized is None else mosaic.converts(jnp.dtype(quantized))
 
 
 TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (

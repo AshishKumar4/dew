@@ -109,7 +109,7 @@ from dew.nn.flops import (
     projection_flops,
 )
 from dew.nn.kept_slices import Kept, StackedLeaf, with_slices
-from dew.nn.kernels import formats, low_rank, selection
+from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.projections import recipe_takes
 from dew.nn.kernels.templates.gemm import launched_whole
@@ -2278,9 +2278,9 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
         # One expert's matrices, its slices of its bank's factors, every expert of which the file writes.
         banks = written.setdefault(factors.module, (np.zeros(shape_a, FACTOR_DTYPE),
                                                     np.zeros(shape_b, FACTOR_DTYPE)))
-        for bank, part, matrix, shape in zip(banks, (factors.a, factors.b), (a, b), (shape_a, shape_b),
+        for bank, laid, matrix, shape in zip(banks, (factors.a, factors.b), (a, b), (shape_a, shape_b),
                                              strict=True):
-            bank[row] = dataclasses.replace(part, expert_index=None).restore(matrix, shape[1:])
+            bank[row] = dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
     for module, banks in written.items():
         _insert_factors(leaves, module, *banks)
     trained = {name: _source_layout(sources, name) for name in tensors}
