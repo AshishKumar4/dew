@@ -553,6 +553,31 @@ def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
 
 
 @pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("held", [2, 1], ids=["another order", "fewer devices"])
+def test_a_reloaded_leaf_outlives_the_one_handed_in_where_both_hold_a_device(held):
+    """A trainer's leaf of the served dtype, whole on each of two devices, reloaded onto the same two in
+    another order or onto one of them: the server owns what it serves, so the trainer's array may go as soon
+    as `reloaded` returns."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.inference.engine import reloaded
+
+    first, second = jax.devices()[:2]
+
+    def whole(*devices):
+        return NamedSharding(Mesh(np.asarray(devices), ("rows",)), PartitionSpec())
+
+    values = np.arange(32, dtype=np.float32).reshape(4, 8)
+    trained = jax.device_put(jnp.asarray(values, jnp.bfloat16), whole(second, first))
+    target = whole(*(first, second)[:held])
+    served = jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), target)
+    kept = reloaded({"kernel": trained}, {"kernel": served})["kernel"]
+    trained.delete()
+    assert kept.sharding == target
+    np.testing.assert_array_equal(kept, values)
+
+
+@pytest.mark.mesh(devices=2)
 def test_a_reload_moves_a_leaf_committed_to_other_devices_once_cast():
     """A trainer's fp32 leaf committed to devices the server's leaf is not on (a CPU checkpoint, a disjoint
     device set) reloads cast where it lies and moved once into the served dtype, placement and layout

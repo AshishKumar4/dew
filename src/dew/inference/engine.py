@@ -135,8 +135,10 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
         return jax.device_put(np.array(new, dtype=old.dtype, copy=None if borrowed else True), placement)
     if _apart(new, target):
         # Across device sets, or orders of one: the transfer moves the leaf in the served dtype, cast where it
-        # lies, and its layout is taken on its devices.
-        moved = jax.device_put(new if new.dtype == old.dtype else new.astype(old.dtype), target)
+        # lies, and its layout is taken on its devices. Both may hold a device, where only a forced copy never
+        # shares the caller's buffer.
+        cast = new if new.dtype == old.dtype else new.astype(old.dtype)
+        moved = jax.device_put(cast, target, may_alias=None if borrowed or cast is not new else False)
         return moved if placement is target else jax.device_put(moved, placement)
     if new.dtype == old.dtype:
         return jax.device_put(new, placement, may_alias=None if borrowed else False)
