@@ -208,7 +208,7 @@ def _clocked_step_lists(fields: Mapping[str, object]) -> Mapping[str, object]:
     assert isinstance(held, Mapping)
     one = held.get("accumulation") in (None, 1) and held.get("update_tokens") is None
 
-    def clocked(value: object, where: str) -> object:
+    def clocked(value, where: str):
         steps = None
         if isinstance(value, str) and value.startswith("steps:"):
             steps = value.removeprefix("steps:")
