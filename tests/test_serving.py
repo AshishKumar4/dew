@@ -1568,27 +1568,60 @@ def test_a_row_reaching_further_waits_on_no_decoding_step_to_compile():
     assert None in reaches and len(reaches) > 1
 
 
+def admission_bytes(server: Server, rows: int, width: int) -> int:
+    """The bytes a step admitting `rows` prompts of `width` tokens holds and places, as its compile states
+    them."""
+    from dew.nn.kernels.options import shapes_of
+    from dew.training.memory import step_admitted
+
+    admission = shapes_of(server._admit([[]], rows, width, []))
+    with server._context():
+        executable = server._compiled(server._over, server._admitting(), admission)
+    assert executable is not None
+    terms = step_admitted(executable, jax.devices()[:1])[1]
+    assert terms is not None
+    return sum(terms)
+
+
+def test_a_prompt_cancelled_before_its_prefill_leaves_none_reading_the_pages_it_was_to_write():
+    """Three prompts seated together on a device with room to prefill one a step, the last two sharing their
+    first two pages, which the third names as the second is to write them in the same step: the second
+    cancelled once it is put off, the third writes those pages itself and draws what it draws alone."""
+    from dew.training.ahead import stand_in_gpus
+
+    from concurrent.futures import CancelledError
+
+    lone, shared = task(Sampling(), capacity=1024), "1234567" * 20
+    requests = [("9" * 130, 4), (shared + "1", 6), (shared + "2", 12)]
+
+    def seating() -> Server:
+        return Server.from_task(lone, slots=4, capacity=1024,
+                                cache=PagedKV(page_size=64, pages=64, prefix_cache=True))
+
+    roomy = seating()
+    limit = sum(admission_bytes(roomy, rows, 141) for rows in (1, 2)) // 2
+    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+        server = seating()
+        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+        server.step()
+        assert server.occupancy == 3 and server.rows.chunk is None
+        server.cancel(tickets[1])
+        server.run()
+    with pytest.raises(CancelledError):
+        tickets[1].result()
+    for key in (0, 2):
+        assert_same_draws(tickets[key].result(), lone(*requests[key], key=key))
+
+
 @pytest.mark.parametrize("cache", [DenseKV(), PagedKV(page_size=64)], ids=["dense", "paged"])
 def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_long_for_them(cache):
     """On a device that states less memory than one long prompt's step takes, a server prefills that prompt in
     the pieces it has room for and as many short ones together as fit, launching no admission past its room,
     and every request draws what it draws alone; with no memory stated the same server takes each whole."""
-    from dew.nn.kernels.options import shapes_of
     from dew.training.ahead import stand_in_gpus
-    from dew.training.memory import step_admitted
 
-    device = jax.devices()[0]
     lone = task(Sampling(temperature=0.0), capacity=1024)
     requests = [("1234567" * 80, 6), *((str(digit) * 40, 9) for digit in range(1, 5))]
-
-    def taken(server: Server, placement, admission) -> int:
-        """The bytes an admitting step holds and places, as its compile states them."""
-        with server._context():
-            executable = server._compiled(server._over, placement, admission)
-        assert executable is not None
-        terms = step_admitted(executable, [device])[1]
-        assert terms is not None
-        return sum(terms)
 
     def served() -> Server:
         server = Server.from_task(lone, slots=8, capacity=1024, cache=cache)
@@ -1600,16 +1633,14 @@ def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_lo
 
     whole = served()
     assert whole.rows.chunk is None
-    longest, short = (taken(whole, whole._admitting(), shapes_of(whole._admit([[]], 1, width, [])))
-                      for width in (560, 64))
-    limit = (longest + short) // 2
-    with stand_in_gpus([device], limit, share=1.0):
+    limit = sum(admission_bytes(whole, 1, width) for width in (560, 64)) // 2
+    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
         tight = served()
     assert tight.rows.chunk is not None and tight.rows.chunk < 560
-    admissions = [(placement, admission) for placement, admission in tight._calls.values()
-                  if admission is not None]
-    assert all(taken(tight, *call) <= limit for call in admissions)
-    assert max(admission.slots.shape[0] for _, admission in admissions) > 1
+    sizes = {(admission.slots.shape[0], admission.prompts.tokens.shape[1])
+             for _, admission in tight._calls.values() if admission is not None}
+    assert all(admission_bytes(tight, *size) <= limit for size in sizes)
+    assert max(rows for rows, _ in sizes) > 1
 
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():

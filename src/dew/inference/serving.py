@@ -1830,13 +1830,14 @@ class Server:
     def _shortened(self, widest: int, room: float) -> bool:
         """Prefill prompts in pieces from the next seating on, every process alike, where one row's piece of
         `widest` tokens has only `room` of its workspace: the tokens that do, in whole tiles (`LEAST_PIECE`).
-        Whether it does: a model that takes a prompt whole, or a piece of one tile, goes no shorter. Each row
-        still prefilling returns to the queue, as it may have named pages that others read in the step that
-        was to write them (`Pages.reserve`'s `whole`)."""
+        Whether it does: a model that takes a prompt whole, a piece of one tile, or one already past the
+        pieces' length, a group read whole (`_piece_end`), goes no shorter. Each row still prefilling returns
+        to the queue, as it may have named pages that others read in the step that was to write them
+        (`Pages.reserve`'s `whole`)."""
         width = self._admitted_width(widest)
         splits = (self.prefill_mesh is None and unserved_modes(self.model, chunked=True) is None
                   and (isinstance(self.rows, PagedRows) or self.rows.placement.mixed))
-        if not splits or width <= LEAST_PIECE:
+        if not splits or width <= LEAST_PIECE or widest > (self.rows.chunk or widest):
             return False
         tiles = max(1, min(int(width * room), width - 1) // LEAST_PIECE)
         self.rows.chunk = tiles * LEAST_PIECE
@@ -2141,15 +2142,28 @@ class Server:
         """Retire each request withdrawn while it ran (`cancel`), every continuation of it at once: each of
         its seated rows leaves its slot, held unseated until the draws a call in flight made there are read
         (`_retiring`), its pages back (`release`); each still waiting leaves the queue, holding none yet; its
-        ticket settled with `CancelledError`. The slots its rows left, which no call after drives (`step`)."""
+        ticket settled with `CancelledError`. A row that names a page a withdrawn one was still to write
+        returns to the queue (`_preempted`), as does each that names one of its own. The slots its rows left,
+        which no call after drives (`step`)."""
         with self._withdrawal:
             withdrawn, self._withdrawing = self._withdrawing, set()
         if not withdrawn:
             return []
         left = [slot for slot, row in self._rows.items() if row.ticket in withdrawn]
+        lost: set[tuple[int, int]] = set()
         for slot in left:
-            self.rows.release(self._rows.pop(slot))
+            row = self._rows.pop(slot)
+            lost |= self.rows.unwritten(row)
+            self.rows.release(row)
             self._retiring.add(slot)
+        # In the order they were seated, as each names pages of rows seated before it.
+        misled = []
+        for slot, row in sorted(self._rows.items(), key=lambda pair: pair[1].seat):
+            if any((row.group, page) in lost for page in row.pages):
+                misled.append((slot, row))
+                lost |= self.rows.unwritten(row)
+        for slot, row in reversed(misled):
+            self._preempted(slot, row, left)
         self._waiting.withdrawn(lambda row: row.ticket in withdrawn)
         for ticket in withdrawn:
             self._gathering.pop(ticket, None)
