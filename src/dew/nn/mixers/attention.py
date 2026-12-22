@@ -1772,9 +1772,6 @@ class CausalSelfAttention(nn.Module):
         row): the slot its launch reads instead is not its own."""
         B, S, K = slots.shape
 
-        def apart(x):
-            return None if x is None else x.reshape(B * S, *x.shape[2:])
-
         def copied() -> tuple[jax.Array, jax.Array]:
             key, value = store.gather(slots.reshape(B, S * K))
             return key.reshape(B * S, K, *key.shape[2:]), value.reshape(B * S, K, *value.shape[2:])
@@ -1782,8 +1779,9 @@ class CausalSelfAttention(nn.Module):
         # A query's own sinks (`projected_sinks`, `[B, S, heads]`) its row's; a head's every row's.
         sunk = sinks if sinks is None or sinks.ndim < 3 else sinks.reshape(B * S, 1, -1)
         reads = jnp.maximum(count, 1).reshape(-1)
-        out = self._decode_step(store, apart(query), copied, reads, reads, None, sunk, at=slots,
-                                gate=None if gate is None else gate.reshape(B * S, 1, *gate.shape[2:]))
+        gate = None if gate is None else gate.reshape(B * S, 1, *gate.shape[2:])
+        out = self._decode_step(store, query.reshape(B * S, *query.shape[2:]), copied, reads, reads, None,
+                                sunk, gate=gate, at=slots)
         out = out.reshape(B, S, *out.shape[2:])
         return jnp.where((count > 0)[..., None, None], out, jnp.zeros_like(out))
 
