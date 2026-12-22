@@ -2402,6 +2402,35 @@ def test_a_spanned_local_rung_offloading_a_residual_replays_its_layers_outside_t
     assert checkpoints(dataclasses.replace(local, offload=(Residual.Q_PROJ,))) == checkpoints(local) < apart
 
 
+
+@pytest.mark.parametrize("remat", [True, False], ids=["recomputed", "kept"])
+def test_a_spans_reverse_writes_its_finished_offsets_a_slot_a_step(remat):
+    """A later pass's span reverse (`spanned._pulled`), its sub-blocks replayed or their pullbacks kept, gives
+    each finished slot back its initial offset as it reaches the sub-block that wrote it and gathers the
+    slots' cotangents in one buffer, each a slot a step: no select over the pass's whole bank of offsets
+    (row 18900: each step selected the pass's final offsets against its initial ones, and split the read's
+    cotangents between two banks, a bank-wide select apiece)."""
+    from dew.nn.programs import equations
+
+    rows, length, width, layers = 3, 16, 64, 12
+    rule = ResidualReads(block_size=4, read_at=TimeReads(knots=2))
+    model = CausalTransformer(vocab_size=VOCAB, num_layers=layers, emb_features=width, num_heads=4,
+                              num_kv_heads=2, head_dim=16, mlp_features=128, dtype=jnp.bfloat16,
+                              loop=Loop(steps=3, step_norm=False, remat=remat, rule=rule))
+    tok = ids(rows=rows, length=length, seed=7)
+    variables = model.init(jax.random.key(7), tok, train=True)
+
+    def loss(params):
+        logits = model.apply({**variables, "params": params}, tok, train=True)
+        return jnp.sum(jnp.asarray(logits, jnp.float32))
+
+    traced = jax.make_jaxpr(jax.grad(loss))(variables["params"])
+    bank = (layers // rule.block_size, rows, length, width)
+    shapes = [tuple(var.aval.shape) for eqn in equations(traced.jaxpr) for var in eqn.outvars]
+    assert bank in shapes
+    assert not [eqn for eqn in equations(traced.jaxpr) if eqn.primitive.name == "select_n"
+                and any(tuple(var.aval.shape) == bank for var in eqn.outvars)]
+
 def test_span_offsets_shared_slots_cancelling_cotangents():
     """Sharing one wide FP32 `SpanOffsets.slots()` tuple across `sum_slots` and BF16 consumers preserves
     small cancelling endpoint gradients that independent BF16 transposes would round to zero."""
