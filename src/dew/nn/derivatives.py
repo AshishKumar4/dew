@@ -1596,12 +1596,16 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
                         *closed.invars],
                 consts=[const for const, is_held in zip(closed.consts, held, strict=True) if not is_held])
             flat = [*lifted, *flat]
+        settled_bound = settled_places(flat) if any(held) else settled
         pruned, forwarded, repeated = _returned(closed, saving) or (closed, {}, {})
         given = forwarded.keys() | repeated.keys()
         if isinstance(span_kind, KernelGlue) and span_kind.declared is not None and given:
             span_kind = dataclasses.replace(span_kind, kept=tuple(
                 index for index in range(len(closed.outvars)) if index not in given))
-        made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=span_kind))
+        bind_params: dict[str, object] = {"call_jaxpr": pruned, "kind": span_kind}
+        if settled_bound:
+            bind_params["settled"] = settled_bound
+        made = iter(marked_call_p.bind(*flat, **bind_params))
         # A value the span names at its top level (`checkpoint_name`) is named again as the call's output,
         # which the enclosing remat policy reads: inside the call, no policy sees it. Each is named once, so
         # a value the span returns twice is one residual (a forward's kept output, saved and the hook's).

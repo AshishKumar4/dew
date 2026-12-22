@@ -1556,7 +1556,7 @@ def _bound(jaxpr) -> list:
 
 def test_a_mix_of_four_streams_runs_as_its_float32_sums_where_cublas_pads_its_product():
     """A hyper-connections write's mix of four streams (`mix_streams`' `bsjk,bsjd->bskd` over bfloat16
-    streams), which XLA pads to eight streams for cuBLAS on a Blackwell GPU (`cost.CUBLAS_PADDING`), runs as
+    streams), which XLA pads to eight streams for cuBLAS on a Blackwell GPU (`rime_algebra::pricing`), runs as
     its float32 sums (`rules._summed`), no product left, and holds check 1; the same contraction over float32
     streams, whose products float32 rounds, stays a product."""
     from dew.nn.hyper_connections import mix_streams
@@ -1589,7 +1589,7 @@ _PRESETS = jax.lax.DotAlgorithmPreset
     pytest.param(jnp.bfloat16, {"precision": _PRESETS.F16_F16_F32}, True, id="bf16-as-f16"),
     pytest.param(jnp.float16, {"reduction_order": "linear"}, True, id="linear")])
 def test_a_mix_of_streams_whose_product_states_its_sums_mode_or_order_stays_a_product(dtype, stated, kept):
-    """A four streams' 16-bit mix, which XLA pads for cuBLAS (`cost.CUBLAS_PADDING`), runs as its float32
+    """A four streams' 16-bit mix, which XLA pads for cuBLAS (`rime_algebra::pricing`), runs as its float32
     sums (`rules._summed`) where its product states no mode but its own (none, or its float's own preset:
     BF16_BF16_F32) and no order of its sums; one whose algorithm sums in float16 (`F16_F16_F16`), converts
     its operands first (`F16_F16_F32` of bfloat16 streams, which rounds them to float16's range) or whose

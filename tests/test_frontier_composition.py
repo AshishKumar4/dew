@@ -12,6 +12,7 @@ attention arm traced inside a gathered loop's Explicit region (`test_each_...`).
 import contextlib
 import dataclasses
 import math
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -654,48 +655,127 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         calls = {call.name.split("__")[0] for call in launched_calls}
         compiled = lowered.compile()
         bins = assembled.binaries(compiled)
+    _assert_hybrid_looped_sm103_contracts(
+        lowered, launched_calls, calls, compiled, bins, batch=batch, seq_len=seq_len, fsdp=8,
+        knots=read_at.knots, rank=rule.adapter_rank, width=2048)
+    _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults()
+
+
+def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *,
+                                     local_rows: int, global_rows: int, knots: int, rank: int,
+                                     width: int) -> None:
+    """Verify forward/reverse adapted ResidualReads contractions and per-shard Mosaic launches."""
+    import math
+
+    from dew.nn.kernels.lowered import read_operations, typed
+
+    valid_rows = (local_rows, global_rows)
+    depth = knots * rank
+    dots = read_operations(
+        lowered,
+        lambda op: (typed(op.operands), typed(op.results)) if op.name == "stablehlo.dot_general" else None,
+    )
+
+    def _is_low(sh: tuple[int, ...], dt: str) -> bool:
+        return dt == "bf16" and (
+            (len(sh) >= 3 and sh[-2:] == (knots, rank) and math.prod(sh[:-2]) in valid_rows)
+            or (len(sh) >= 2 and sh[-1] == depth and math.prod(sh[:-1]) in valid_rows)
+            or (len(sh) == 2 and sh[0] == depth and sh[1] in valid_rows))
+
+    def _is_b(sh: tuple[int, ...]) -> bool:
+        return sh[-2:] in ((depth, width), (width, depth)) or sh[-3:] == (knots, rank, width)
+
+    def _is_a_grad(ops: Sequence[tuple[tuple[int, ...], str]],
+                   res: Sequence[tuple[tuple[int, ...], str]]) -> bool:
+        """Unambiguous 3D `dA` `dot_general` (`normed [T, width]` x `d_low [T, knots, rank]` -> 3D
+        permutation of `(knots, width, rank)`), mathematically disjoint from 2D `dB` `dew_tgmm`."""
+        a_shapes = ((knots, width, rank), (width, knots, rank), (knots, rank, width))
+        if not any(sh in a_shapes for sh, _ in res):
+            return False
+        x_rows = {math.prod(sh[:-1]) for sh, dt in ops
+                  if dt == "bf16" and len(sh) >= 2 and 0 < math.prod(sh[:-1]) <= local_rows
+                  and sh[-1] == width}
+        low_rows = {math.prod(sh[:-2]) for sh, dt in ops
+                    if dt == "bf16" and len(sh) >= 3 and sh[-2:] == (knots, rank)}
+        return bool(x_rows & low_rows)
+
+    def _is_b_grad(ops: Sequence[tuple[tuple[int, ...], str]],
+                   res: Sequence[tuple[tuple[int, ...], str]]) -> bool:
+        """Unambiguous 2D `dB` contraction (`low [local_rows, depth]` x `d_out [local_rows, width]` ->
+        `[(1,) depth, width]`), mathematically disjoint from 3D `dA`."""
+        return (any(sh[-2:] in ((depth, width), (width, depth)) for sh, _ in res)
+                and any(dt == "bf16" and len(sh) >= 2 and sh[-1] == depth
+                        and math.prod(sh[:-1]) in valid_rows for sh, dt in ops)
+                and any(dt == "bf16" and len(sh) >= 2 and math.prod(sh[:-1]) in valid_rows
+                        and sh[-1] == width for sh, dt in ops))
+
+    gmm = [c for c in launched_calls if c.name.split("__")[0] == "dew_gmm"]
+    tgmm = [c for c in launched_calls if c.name.split("__")[0] == "dew_tgmm"]
+    fwd_a = any(any(sh == (knots, width, rank) and dt == "bf16" for sh, dt in ops)
+                and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "bf16"
+                        for sh, dt in ops) for ops, _ in dots)
+    fwd_b = (any(any(_is_b(sh) and dt == "bf16" for sh, dt in ops)
+                 and any(_is_low(sh, dt) for sh, dt in ops) for ops, _ in dots)
+             or any(any(_is_low(sh, dt) for sh, dt in c.signature[0])
+                    and any(_is_b(sh) and dt == "bf16" for sh, dt in c.signature[0]) for c in gmm))
+    rev_a = any(_is_a_grad(ops, res) for ops, res in dots)
+    rev_b = (any(_is_b_grad(ops, res) for ops, res in dots)
+             or any(_is_b_grad(c.signature[0], c.signature[1]) for c in tgmm))
+    assert fwd_a and fwd_b and rev_a and rev_b, (
+        fwd_a, fwd_b, rev_a, rev_b,
+        [(ops, res) for ops, res in dots if any(width in sh and rank in sh for sh, _ in (*ops, *res))][:8],
+    )
+    assert {"dew_gmm", "dew_tgmm"} <= calls, calls
     assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
-    _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, batch=batch,
-                                          seq_len=seq_len, product=read_at.knots * rule.adapter_rank)
+    adapted_fwd = [c for c in launched_calls if any(_is_b(sh) for sh, _ in c.signature[0])
+                   and any(len(sh) >= 2 and sh[-1] == width for sh, _ in c.signature[1])]
+    assert adapted_fwd, sorted(calls)
+    for adapted_call in adapted_fwd:
+        assert adapted_call.kind == "mosaic_gpu", adapted_call
+        rowed = [(sh, dt) for sh, dt in (*adapted_call.signature[0], *adapted_call.signature[1])
+                 if len(sh) >= 2 and sh[-1] == width and not _is_b(sh)]
+        assert rowed and all(sh[0] <= local_rows for sh, _ in rowed), (adapted_call.name, rowed)
 
 
-def _assert_hybrid_looped_sm103_contracts(launched_calls, calls, compiled, bins, *,
-                                          batch: int, seq_len: int, product: int) -> None:
-    """Verify row 18758/18759/19006 contracts on compiled hybrid `sm103` HLO and binaries."""
+def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[str], compiled, bins, *,
+                                          batch: int, seq_len: int, fsdp: int, knots: int, rank: int,
+                                          width: int) -> None:
+    """Verify row 18758/18759/19006 contracts on compiled hybrid `sm103` HLO and binaries: positive forward
+    and reverse evidence at the adapted ResidualReads site, FSDP-local row placement, zero singleton scatters,
+    zero spills, and bounded compiled temporary memory."""
     import math
 
     from dew.telemetry.instrumentation import hlo_instructions
 
-    # Row 19006: positive forward and reverse evidence at the adapted anchored-read site, whichever route its
-    # price takes (`adapted_read.packed_shifted`: the shift in its product's store epilogue, or the sparse
-    # walk beside the product): the product `low [T, knots * rank] @ adapter_b [knots * rank, 2048]`
-    # launches on a shard's stream rows (FSDP's per-shard placement, never the replicated batch), and its
-    # reverse forms the adapter's gradient `[knots * rank, 2048]` in a launch of its own.
-    local_stream_rows = (batch // 8) * seq_len * 4
-
-    def adapter(shape) -> bool:
-        return len(shape) >= 2 and tuple(shape[-2:]) == (product, 2048)
-
-    adapted_fwd = [call for call in launched_calls if any(adapter(shape) for shape, _ in call.signature[0])
-                   and any(len(shape) >= 2 and shape[-1] == 2048 for shape, _ in call.signature[1])]
-    adapted_bwd = [call for call in launched_calls if any(adapter(shape) for shape, _ in call.signature[1])]
-    assert adapted_fwd and adapted_bwd, sorted(calls)
-    for adapted_call in adapted_fwd:
-        assert adapted_call.kind == "mosaic_gpu", adapted_call
-        rowed = [(shape, dtype) for shape, dtype in (*adapted_call.signature[0], *adapted_call.signature[1])
-                 if len(shape) >= 2 and shape[-1] == 2048 and not adapter(shape)]
-        assert rowed and all(shape[0] <= local_stream_rows for shape, _ in rowed), (adapted_call.name, rowed)
+    global_rows = batch * seq_len * 4
+    local_rows = (batch // fsdp) * seq_len * 4
+    depth = knots * rank
+    _check_adapted_dots_and_launches(
+        lowered, launched_calls, calls, local_rows=local_rows, global_rows=global_rows,
+        knots=knots, rank=rank, width=width)
     insts = list(hlo_instructions(compiled).values())
+    local_adapted = [inst for inst in insts
+                     if (len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == local_rows
+                         and inst.dims[-2:] == (knots, rank))
+                     or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == local_rows
+                         and inst.dims[-1] == depth)]
+    replicated_adapted = [inst for inst in insts
+                          if (len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == global_rows
+                              and inst.dims[-2:] == (knots, rank))
+                          or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == global_rows
+                              and inst.dims[-1] == depth)]
+    assert local_adapted and not replicated_adapted, (local_adapted[:4], replicated_adapted[:4])
     singleton_scatters = [inst for inst in insts
                           if ("scatter" in inst.op or "scatter" in inst.fused)
                           and inst.element in ("bf16", "f32")
-                          and len(inst.dims) >= 2 and inst.dims[-1] == 2048
+                          and len(inst.dims) >= 2 and inst.dims[-1] == width
                           and math.prod(inst.dims[:-1]) == 1]
     assert not singleton_scatters, singleton_scatters[:6]
     checked = [b for b in bins if b.kernel.split("__")[0].startswith(("dew_gmm", "dew_tgmm", "mixed_"))]
     assert checked and not any(b.spills or b.frame for b in checked), [
         (b.kernel, b.registers, b.spills, b.frame) for b in checked if b.spills or b.frame]
-    _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults()
+    assert compiled.memory_analysis().temp_size_in_bytes < 4 * 1024 * 1024 * 1024, (
+        compiled.memory_analysis().temp_size_in_bytes)
 
 
 def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:

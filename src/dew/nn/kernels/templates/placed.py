@@ -478,6 +478,9 @@ class Tcgen05Placed(Tcgen05Rings):
                     if kept.scale is not None:
                         value = kept.scale(value, column + part)
                     smem[:, pl.ds(part, read)] = value.astype(dtype)
+                if kept.staged is not None:
+                    plgpu.commit_smem()
+                    kept.staged(smem)
                 plgpu.commit_smem()
                 whole = stage >= acc.shape[1]
                 plgpu.copy_smem_to_gmem(smem, view if whole else view.at[:, pl.ds(column, stage)])
