@@ -18,6 +18,7 @@ from flax import traverse_util
 
 from dew.batch import Variables, merge, thaw
 from dew.collective import read_home
+from dew.nn.host_memory import HeldRow
 from dew.nn.protocols import BankedStacks, StagedStacks
 from dew.nn.sharding import drop_leading, leading_row
 
@@ -95,7 +96,7 @@ def stage_count(tree) -> int:
     return max((stage_count(child) for child in tree.values()), default=1)
 
 
-class StoredRow:
+class StoredRow(HeldRow):
     """A layer's row of a run's bank (`layers_3_7`, `dew.inference.banks`) as a reader by layer name reads
     it (`stored_layers`): its shape and dtype known before, sliced where the bank lies and read home
     (`dew.collective.read_home`) only as it is read, a host array (`np.asarray`, an export's
@@ -105,14 +106,6 @@ class StoredRow:
 
     def __init__(self, bank, index: tuple[int, ...]):
         self.bank, self.index = bank, index
-
-    @property
-    def shape(self) -> tuple[int, ...]:
-        return tuple(self.bank.shape[len(self.index):])
-
-    @property
-    def dtype(self) -> np.dtype:
-        return np.dtype(self.bank.dtype)
 
     @property
     def ndim(self) -> int:
