@@ -362,7 +362,6 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
     looped = _streamed_memory_loop()
     init = jax.jit(looped.init)
 
-    @ShapedAlike
     def draw(seed):
         tokens = ids(length=6, seed=seed)
         cotangent = jax.random.normal(jax.random.key(seed + 1), (*tokens.shape, VOCAB))
@@ -374,7 +373,7 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
         with chosen(**FUSED_MIXES):
             return held(*drawn)
 
-    assert_as_exact(fused, dew_path(jax.jit(_stepped(looped))), draw,
+    assert_as_exact(fused, dew_path(jax.jit(_stepped(looped))), ShapedAlike(draw),
                     "a streamed memory loop's fused launches", seeds=8,
                     truth_fn=jax.jit(_stepped(looped.clone(dtype=jnp.float64))))
 

@@ -562,11 +562,12 @@ def saved_kind[Loaded: Pretrained](run: SavedRun, kind: type[Loaded], source: st
                                    reader: str, *, released: bool = False) -> type[Loaded]:
     """The bundle `run`'s step is a source as, told by its record before any of its weights is read: its
     task's own where its task declares one (`ReleasedTask.source_kind`, a decision task's), else its model's
-    (`dew.interop.pretrained.recorded_bundle`); or, `released`, the bundle its release loads as (`run_plan`),
-    which a decoder's family's layout states by the model's fields alone (a masked run's of a family that
-    writes no mask id reads as a plain decoder). Every reader of a saved run asks it, `source` and `reader`
+    (`dew.interop.pretrained.recorded_bundle`); or, `released`, the bundle its release loads as (`run_plan`):
+    a model attending both ways as the config its family's layout writes reads back, a plain decoder where the
+    family states no mask id. Every reader of a saved run asks it, `source` and `reader`
     the ones a refusal names: a run that is no `kind`, or whose record names no model of Dew's."""
     from dew.inference.tasks import saved_model
+    from dew.interop.hf_decoders import translate_config
     from dew.interop.layouts import Unwritable, source_layout
     from dew.interop.pretrained import decoder_kind, recorded_bundle
     from dew.objectives.base import ReleasedTask
@@ -577,9 +578,11 @@ def saved_kind[Loaded: Pretrained](run: SavedRun, kind: type[Loaded], source: st
         found = task.source_kind(run)
     elif "model" in run.record:
         model = saved_model(run.record, None).build()
-        found, decoder, _ = recorded_bundle(run, model)
-        if released and decoder is not None and not isinstance(source_layout(model), Unwritable):
-            found = decoder_kind(vars(decoder))
+        found = recorded_bundle(run, model).kind
+        # No causal decoder reads as a masked one, so none is laid out, its tree traced, to be asked.
+        if released and vars(model).get("causal") is False and not isinstance(
+                layout := source_layout(model), Unwritable):
+            found = decoder_kind(translate_config(layout.config))
     else:
         raise ValueError(f"{source} is a {run.objective.__name__} run, which records no model of Dew's and "
                          "declares no task a run starts from")
