@@ -21,6 +21,7 @@ import contextlib
 import dataclasses
 import errno
 import hashlib
+import io
 import json
 import logging
 import os
@@ -38,7 +39,7 @@ import numpy as np
 from filelock import FileLock
 from flax import linen as nn
 
-from dew._files import replacing, write_atomically
+from dew._files import Unlocking, locked, replacing, reserved, write_atomically
 from dew.batch import Variables
 from dew.nn.progress import Progress
 from dew.nn.protocols import Layered
@@ -80,12 +81,14 @@ class Fetch:
         return all(entry.reading.done() for entry in self.entries)
 
 
-def next_read(fetches: Iterable[Fetch | None]) -> None:
-    """Return once one more of `fetches`' reads is done, at once where none is in flight: what a server with
-    nothing else to do waits for."""
-    if reading := [entry.reading for fetch in fetches if fetch is not None for entry in fetch.entries
-                   if not entry.reading.done()]:
+def next_read(fetches: Iterable[Fetch | None]) -> bool:
+    """Return once one more of `fetches`' reads is done, at once where none is in flight, and whether one
+    was: what a server with nothing else to do waits for."""
+    reading = [entry.reading for fetch in fetches if fetch is not None for entry in fetch.entries
+               if not entry.reading.done()]
+    if reading:
         wait(reading, return_when=FIRST_COMPLETED)
+    return bool(reading)
 
 
 class NoRoom(OSError):
@@ -243,15 +246,11 @@ class PrefixStore:
         checksum = 0
         for part in parts:
             checksum = zlib.crc32(part, checksum)
-        size = CHECKED + sum(part.size for part in parts)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with replacing(path, durable=False) as temporary:
-                self._cleared(size, temporary)
-                with open(temporary, "r+b") as file:
-                    for part in parts:
-                        file.write(part)
-                    file.write(checksum.to_bytes(CHECKED, "little"))
+            with self._room(path, CHECKED + sum(part.size for part in parts)) as file:
+                for part in parts:
+                    file.write(part)
+                file.write(checksum.to_bytes(CHECKED, "little"))
             self._held.add(name)
         except NoRoom as failure:
             if not self._full:
@@ -262,41 +261,64 @@ class PrefixStore:
         finally:
             self._writing.discard(name)
 
-    def _cleared(self, size: int, temporary: os.PathLike[str]) -> None:
-        """Take `size` more bytes of the store for the file `temporary`, once the entries least recently read,
-        of every server's directory, gave way to them: `NoRoom` where they leave none. Every server that
-        shares the store counts in one record under one lock, each write its bytes before it writes them and
-        its file as long as it will be, so another's walk counts them too. A write that failed or a file
-        removed since leaves the record more than the store holds, never less, and the next walk counts it
-        again. An eviction leaves an eighth of the store free, so a full one walks its files once in that many
-        bytes written."""
+    @contextlib.contextmanager
+    def _room(self, path: Path, size: int) -> Iterator[io.BufferedWriter]:
+        """A file to write `size` bytes to, the store's room for them taken (`_cleared`), published as `path`
+        once the block ends, or gone where it raises. It is held locked until it is published, that under the
+        store's lock, so no server's eviction ever finds it free, as it finds one a crash left (`_live`)."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.ExitStack() as publishing, replacing(path, durable=False) as temporary:
+            with Unlocking(temporary, "r+") as file:
+                locked(file)
+                self._cleared(size, file)
+                writer = io.BufferedWriter(file)
+                yield writer
+                writer.detach()
+                publishing.enter_context(self._locked())
+
+    def _locked(self) -> FileLock:
+        """The lock every server that shares the store counts and evicts under."""
+        return FileLock(str(self.path / ".prefix.lock"))
+
+    def _cleared(self, size: int, file: Unlocking) -> None:
+        """Take `size` more bytes of the store for the new `file`, once the entries least recently read, of
+        every server's directory, gave way to them: `NoRoom` where they leave none. Every server that shares
+        the store counts in one record under one lock, each write its bytes before it writes them and its
+        file's blocks taken of the disk then (`reserved`), so another's reading of the disk's free bytes and
+        its walk both count them (row 19528: a file only as long as it would be took none, and two writes at
+        once each found the one's room free). A write that failed or a file removed since leaves the record
+        more than the store holds, never less, and the next walk counts it again. An eviction leaves an
+        eighth of the store free, so a full one walks its files once in that many bytes written."""
         from dew.data.retention import DISK_HEADROOM
 
         record = self.path / ".prefix.bytes"
-        with FileLock(str(self.path / ".prefix.lock")):
+        with self._locked():
             spare = shutil.disk_usage(self.path).free - DISK_HEADROOM
             try:
                 held = int(record.read_text())
             except (FileNotFoundError, ValueError):
                 held = None
             if held is None or size > spare or (self.most is not None and held + size > self.most):
-                held, most = self._evicted(size, spare, Path(temporary))
+                held, most = self._evicted(size, spare)
                 if held + size > most:
                     write_atomically(record, str(held), durable=False)
                     raise NoRoom(errno.ENOSPC, "the prefix store has no room for an entry", str(self.path))
-            os.truncate(temporary, size)
+            reserved(file, size)
             write_atomically(record, str(held + size), durable=False)
 
-    def _evicted(self, size: int, spare: int, writing: Path) -> tuple[int, int]:
+    def _evicted(self, size: int, spare: int) -> tuple[int, int]:
         """The bytes the store's files hold and the most they may, the disk having `spare` more to give, once
-        those least recently read gave way where `size` more, the file `writing`'s, do not fit."""
-        files = sorted(found for found in _files(self.path) if found[-1] != writing)
+        those least recently read gave way where `size` more do not fit: entries, and writes a crash left,
+        none a server still makes (`_live`)."""
+        files = sorted(_files(self.path))
         held = sum(found for _, found, _ in files)
         most = held + spare if self.most is None else min(self.most, held + spare)
         if held + size > most:
             for _, found, path in files:
                 if held + size <= most - most // 8:
                     break
+                if WRITING.fullmatch(path.name) and _live(path):
+                    continue
                 # A server that reads a damaged file removes it, under no lock.
                 with contextlib.suppress(OSError):
                     path.unlink(missing_ok=True)
@@ -318,17 +340,32 @@ WRITING = re.compile(r"\.dew-[0-9a-f]+\.tmp")
 """A write in progress, or one a crash left (`dew._files.replacing`)."""
 
 
+def _live(path: Path) -> bool:
+    """Whether some server still makes the write in progress at `path`, which it holds locked as long as it
+    does (`PrefixStore._room`), where nobody holds one a crash left."""
+    try:
+        with Unlocking(path, "r+") as file:
+            locked(file, wait=False)
+    except BlockingIOError:
+        return True
+    except OSError:
+        # Published, or gone, since the store was walked.
+        return True
+    return False
+
+
 def _files(root: Path) -> Iterator[tuple[int, int, Path]]:
     """Every file of the store at `root`, its last read and its bytes first, and none of any other's under it:
-    a path given may hold more than the store. One gone meanwhile is none."""
+    a path given may hold more than the store. One gone meanwhile is none, and so is a write that has taken no
+    room yet, which holds none and is not locked until it does."""
     for directory in root.iterdir():
         if not IDENTITY.fullmatch(directory.name) or not directory.is_dir():
             continue
         for path in directory.iterdir():
             if ENTRY.fullmatch(path.name) or WRITING.fullmatch(path.name):
                 with contextlib.suppress(OSError):
-                    found = path.stat()
-                    yield found.st_mtime_ns, found.st_size, path
+                    if (found := path.stat()).st_size:
+                        yield found.st_mtime_ns, found.st_size, path
 
 
 def _reported(written: Future[None]) -> None:
@@ -356,12 +393,15 @@ def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind,
     """The name of everything a prefix's keys depend on but its tokens: the settings of `model`, over a pool
     of whatever size, split over whatever rows, and the code that computes with them; the numerics in effect,
     which a server calls this under as its steps trace (`generation.numerics`, and JAX's own matmul precision,
-    which numerics that name no product's leave); the point of its run it serves (`progress`); the values of
+    which numerics that name no product's leave), and the kernels a block or a run names for its ops
+    (`dew.kernels.use`), whose keys are on par with the picks' and not their bits (row 19529); the point of
+    its run it serves (`progress`); the values of
     the `variables` as they are served, an adapter's among them; the PRNG implementation of the rows' keys
     where the cache rounds by them (`prng`, else None); the tokens past a page its keys read
     (`dew.inference.pages.Pages.lookahead`); and the `shapes` an entry's leaves take. Refused where a setting
     has no statement another process could make of it (`dew._stated.stated`). Every process of the job calls
     it together, but for a server on one process's devices, `alone`, which asks no other."""
+    from dew import _cache
     from dew._code import whole_digest
     from dew._stated import Unestablished, stated
     from dew.checkpoints._integrity import _digest as tree_digest
@@ -371,7 +411,8 @@ def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind,
     assert isinstance(model, Layered), "a paged model declares its cache's layout"
     alike = model.with_kv_cache(dataclasses.replace(model.kv_cache, pages=None, groups=1))
     point = jax.device_get(progress) if alone else collective_host(progress, phase="the served progress")
-    settings = [alike, numerics(), jax.config.jax_default_matmul_precision, point, prng, lookahead]
+    settings = [alike, numerics(), jax.config.jax_default_matmul_precision, _cache.KERNEL_CHOICES.value,
+                point, prng, lookahead]
     try:
         served = stated(settings, "a prefix store's settings", installed=True)
     except Unestablished as refused:

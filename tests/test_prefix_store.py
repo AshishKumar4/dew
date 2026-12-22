@@ -17,6 +17,7 @@ from model_support import attending, decoder, initialized
 from serving_support import assert_same_draws, assert_same_generation
 from test_serving import paged_rows
 
+from dew import kernels
 from dew.inference import PagedKV, Server, TextGeneration
 from dew.inference.prefix_store import PrefixStore, store_identity
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -227,10 +228,10 @@ def test_a_reload_whose_store_cannot_open_leaves_the_server_on_the_weights_it_ha
 
 
 def test_a_stores_directory_is_named_by_all_that_its_keys_depend_on():
-    """A model's settings, the precision and the point of its run it is served at, its weights' values, the
-    tokens past a page its keys read, the implementation its rounding keys are of and the shapes a page takes
-    each name another directory, as does a function the model holds by what it closes over, and an equal model
-    over equal weights the same one, whatever pool its cache is laid in."""
+    """A model's settings, the precision, the kernels named for its ops and the point of its run it is served
+    at, its weights' values, the tokens past a page its keys read, the implementation its rounding keys are
+    of and the shapes a page takes each name another directory, as does a function the model holds by what
+    it closes over, and an equal model over equal weights the same one, whatever pool its cache is laid in."""
     def scaled(by):
         return lambda value: value * by
 
@@ -253,6 +254,9 @@ def test_a_stores_directory_is_named_by_all_that_its_keys_depend_on():
             task.model, task.variables, shapes=wider), of(task.model, nudged)]
     with run_precision(Numerics(forms="accurate")):
         names.append(named())
+    for scan in ("plain", "scanned"):
+        with kernels.use(layer_scan=scan):
+            names.append(named())
     # Another than the tests' own processes run at (`lane_environment`'s "highest").
     with jax.default_matmul_precision("tensorfloat32"):
         names.append(named())
@@ -274,15 +278,18 @@ def test_a_quantized_models_directory_is_its_recipes():
 
 
 @attending("reference")
-def test_servers_built_under_other_numerics_share_no_directory(tmp_path):
-    """Two servers of one task, which states no precision, over one store, the second built inside a run's
-    accurate forms: each keeps a directory of its own, since its steps trace under what was in effect as it
-    was built."""
+def test_servers_built_under_other_numerics_or_kernels_share_no_directory(tmp_path):
+    """Three servers of one task, which states neither, over one store, the second built inside a run's
+    accurate forms and the third inside a block that names a kernel: each keeps a directory of its own, since
+    its steps trace under what was in effect as it was built (row 19529: the third read the first's pages,
+    another kernel's)."""
     task = served("attention")
     opened(task, tmp_path)
     with run_precision(Numerics(forms="accurate")):
         opened(task, tmp_path)
-    assert len([path for path in tmp_path.iterdir() if path.is_dir()]) == 2
+    with kernels.use(layer_scan="plain"):
+        opened(task, tmp_path)
+    assert len([path for path in tmp_path.iterdir() if path.is_dir()]) == 3
 
 
 @pytest.mark.distributed
@@ -329,6 +336,46 @@ def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
     assert {ord("b"), ord("f")} <= left and ord("a") not in left, left
     assert sum(path.stat().st_size for path in tmp_path.glob("*/*")) <= 5 * size
     assert store.wants("page", b"c") and not store.wants("page", b"b")
+
+
+def test_a_write_in_flight_takes_its_room_from_every_server_and_none_takes_it_back(tmp_path, monkeypatch):
+    """Two stores bounded by their disk alone, which has room for one entry and a half beyond the headroom:
+    while the one writes, the other finds its room taken, stores nothing and leaves the write as it is, which
+    is then there whole. The disk's free bytes are those its files' blocks leave, as a filesystem counts them
+    (row 19528: a file made longer took no block until it was written, so each found the room free)."""
+    from dew.data.retention import DISK_HEADROOM
+
+    page = np.arange(1 << 16, dtype=np.uint8)
+    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, *page.shape), np.uint8)}}
+    real = shutil.disk_usage
+
+    def disk(path):
+        used = sum(file.stat().st_blocks * 512 for file in tmp_path.rglob("*") if file.is_file())
+        return real(path)._replace(free=DISK_HEADROOM + 3 * page.size // 2 - used)
+
+    monkeypatch.setattr(shutil, "disk_usage", disk)
+    one, another = (PrefixStore(tmp_path, None, room=8) for _ in range(2))
+    for index, store in enumerate((one, another)):
+        store.use(store.opening(f"{index}" * 32, shapes))
+    first, second = tmp_path / ("0" * 32) / "page-61", tmp_path / ("1" * 32) / "page-62"
+    with one._room(first, page.size) as file:
+        another.put("page", b"b", [page])
+        another.flush()
+        assert not second.exists()
+        file.write(page.tobytes())
+    assert first.read_bytes() == page.tobytes()
+
+
+def test_a_write_a_crash_left_gives_way_to_an_entry(tmp_path):
+    """A store full of what a server that died was writing evicts it for the next entry."""
+    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
+    store = PrefixStore(tmp_path, 5 * 20, room=8)
+    store.use(store.opening("0" * 32, shapes))
+    left = tmp_path / ("0" * 32) / ".dew-00.tmp"
+    left.write_bytes(bytes(5 * 20))
+    store.put("page", b"a", [np.zeros((4, 4), np.uint8)])
+    store.flush()
+    assert [path.name for path in left.parent.iterdir()] == ["page-61"]
 
 
 def test_a_store_of_one_entry_holds_the_last_one_written(tmp_path):

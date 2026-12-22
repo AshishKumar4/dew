@@ -114,7 +114,7 @@ from dew.inference.engine import (
     settled,
 )
 from dew.inference.pages import laid
-from dew.inference.prefix_store import Kind, Opening, next_read, store_identity
+from dew.inference.prefix_store import Kind, Opening, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
     SHARED_PAGES_FROM,
@@ -1298,9 +1298,10 @@ class Server:
             if self.keyed:
                 # A cached memory rounds by the request's own key (`dew.nn.kv_cache.ROUNDING_KEYS`), so the
                 # state after a prefix is that key's: the prefix is shared only under one key, a
-                # continuation's past its first folded again (`row_keys`).
-                hasher.update(b"seed" if isinstance(seed, int) else b"key")
-                hasher.update(np.asarray(seed).tobytes() + np.int64(fold).tobytes())
+                # continuation's past its first folded again (`row_keys`). An array's bits are read once
+                # they are there (`Row.named`), by no submit.
+                hasher.update(b"seed" + np.asarray(seed).tobytes() if isinstance(seed, int) else b"key")
+                hasher.update(np.int64(fold).tobytes())
                 if continuation:
                     hasher.update(b"continuation" + np.int64(continuation).tobytes())
             if context is not None:
@@ -1318,7 +1319,7 @@ class Server:
                 hasher.update(tokens[:reach].tobytes())
             salt = hasher.digest()
         return Row(tokens, budget, seed, fold, Ticket(), context=context, salt=salt, groups=groups,
-                    adapter=chosen, passes=passes)
+                   unkeyed=self.keyed and not isinstance(seed, int), adapter=chosen, passes=passes)
 
     def _book_capture(self, slot: int, row: Row) -> None:
         """Keep the state the call leaves in `slot` where the row's piece ends at a boundary it keeps
@@ -1375,10 +1376,10 @@ class Server:
             holding = any(held["holding"] for held in said)
             if not (holding or any(held["retiring"] for held in said)):
                 # Work is left that no seating took (a request queued after the seating read the queue, or one
-                # whose prefix the store is reading) and no slot a step frees: the next step seats it, no call
-                # driving no row (row 17725's review).
+                # whose prefix the store is reading or whose key is still computed) and no slot a step frees:
+                # the next step seats it, no call driving no row (row 17725's review).
                 self._settle()
-                next_read(row.fetch for row in list(self._waiting.queue))
+                self.rows.awaited(self._waiting.queue)
                 return
             # Requests wait, and no row runs anywhere, the slots they would take held only until the last
             # call's draws there are read or a finished row's state is kept: read them, keep those states,
