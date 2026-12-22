@@ -364,13 +364,59 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
     _check_recurrence_and_extended_composites(rng)
 
 
-def test_dew_public_kernel_seams_emit_rime_composites():
-    """Dew's public selectors route eligible ops to `rime.*` composites and preserve named Pallas/Mosaic."""
+def _check_seam_numerical_parity(rng: np.random.Generator, x: jax.Array, g: jax.Array, w: jax.Array) -> None:
+    from dew.nn import norms
+    from dew.nn.kernels import generation
+
+    # 1. BF16 injected RMSNorm rounds `branch * inject` to stream dtype before adding `x`.
+    x_inj = jnp.full((1, 64), -1.0, jnp.bfloat16)
+    br_inj = jnp.full((1, 64), 1.5, jnp.bfloat16)
+    sc_inj = jnp.full((1,), 0.666, jnp.float32)
+    y_inj, st_inj, _ = composites.row_norm_fwd(
+        x_inj, weight=jnp.ones((64,), jnp.bfloat16), branch=br_inj, inject=sc_inj,
+        kind="rmsnorm", residual="injected", eps=1e-6)
+    np.testing.assert_array_equal(np.asarray(st_inj), np.zeros((1, 64), np.float32))
+    np.testing.assert_array_equal(np.asarray(y_inj), np.zeros((1, 64), np.float32))
+
+    # 2. BF16 gated RMSNorm (`gate first, rounded` and `gate after, rounded`) matches Dew portable.
+    if composites.rime_composites_supported():
+        for form in ("gate first, rounded", "gate after, rounded"):
+            def gated_ref(xi, gi, wi, form=form):
+                return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
+                                                  implementation="xla", form=form)
+
+            def gated_rime(xi, gi, wi, form=form):
+                with generation.assumed("sm100"):
+                    return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
+                                                      implementation="rime", form=form)
+
+            y_ref, pb_ref = jax.vjp(gated_ref, x, g, w)
+            y_got, pb_got = jax.vjp(gated_rime, x, g, w)
+            np.testing.assert_array_equal(np.asarray(y_got), np.asarray(y_ref))
+            cot = jnp.asarray(rng.standard_normal(x.shape), jnp.bfloat16)
+            for dg_got, dg_ref in zip(pb_got(cot), pb_ref(cot), strict=True):
+                assert_rows_near(np.asarray(dg_got, np.float32), np.asarray(dg_ref, np.float32),
+                                 f"gated_bwd_{form}", scaled=5e-2)
+
+    # 3. `gather_row(kind="gather_sum")` starts FP32 sum at `initial` and adds routes in order.
+    r_ord = jnp.asarray([[1.0, 1.0], [-1.0, -1.0]], jnp.float32)
+    t_ord = jnp.asarray([[0, 1]], jnp.int32)
+    i_ord = jnp.full((1, 2), np.float32(2.0 ** -25), jnp.float32)
+    got_ord = composites.gather_row(r_ord, t_ord, kind="gather_sum", initial=i_ord)
+    np.testing.assert_array_equal(np.asarray(got_ord), np.zeros((1, 2), np.float32))
+
+
+def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
+    """Dew's public selectors route eligible ops to `rime.*` on post34 and fall back cleanly on post31."""
+    import platform
+    import sys
+
     from dew.nn import activations, hyper_connections, linear, norms
     from dew.nn.kernels import gated_read, generation, norm_swiglu, routed, router, short_conv
 
     assert issubclass(gated_read.GatedReadRows, norm_swiglu._Blends)
-    assert composites.rime_composites_supported()
+    if sys.platform == "linux" and platform.machine() == "x86_64":
+        assert composites.rime_composites_supported()
 
     rng = np.random.default_rng(19302)
     x = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
@@ -387,25 +433,30 @@ def test_dew_public_kernel_seams_emit_rime_composites():
     tc = jnp.asarray(rng.standard_normal((128, 4)), jnp.float32)
     bc = jnp.asarray(rng.standard_normal((128,)), jnp.float32)
 
-    def run_seams(xi, wi, gi, ui, ski, lgi, tbi, lni, mxi, rti, xci, tci, bci):
+    def run_public(xi, wi, gi, ui, ski, xci, tci, bci):
         with generation.assumed("sm100"):
             y_norm = norms.rms_normalized(
                 xi, wi, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False, fp32_statistics=True)
             y_sw = activations.gated_product("swiglu")(gi, ui)
             y_sk = hyper_connections.softmax_sinkhorn(ski, 4, 1e-6)
-            y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane, kernel="rime")
-            rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True, kernel="rime")
-            yg = routed.gather_sum(xi, tbi, name="seam_gather", kernel="rime")
             yc = linear.causal_conv1d(xci, tci, activation=True, bias=bci, dtype=jnp.bfloat16)
-            return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
+            return y_norm, y_sw, y_sk, yc
 
-    outs = _assert_emits_rime(
-        run_seams, x, w, g, u, sk, logits, tbl, lanes, mix, rate, xc, tc, bc,
-        expected_names={
-            "row_norm_fwd", "swiglu", "sinkhorn", "mhc_stream_mix",
-            "router", "gather_row", "depthwise_conv1d_fwd",
-        })
-    assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
+    def run_seams(xi, wi, gi, ui, ski, lgi, tbi, lni, mxi, rti, xci, tci, bci):
+        y_norm, y_sw, y_sk, yc = run_public(xi, wi, gi, ui, ski, xci, tci, bci)
+        y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane, kernel="rime")
+        rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True, kernel="rime")
+        yg = routed.gather_sum(xi, tbi, name="seam_gather", kernel="rime")
+        return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
+
+    if composites.rime_composites_supported():
+        outs = _assert_emits_rime(
+            run_seams, x, w, g, u, sk, logits, tbl, lanes, mix, rate, xc, tc, bc,
+            expected_names={
+                "row_norm_fwd", "swiglu", "sinkhorn", "mhc_stream_mix",
+                "router", "gather_row", "depthwise_conv1d_fwd",
+            })
+        assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
 
     # Named Pallas/Mosaic routes stay honored (never intercepted by Rime), and mixed-dtype
     # CrossPassMemory (`lanes` bf16 + `total` fp32) / wider `initial` in `routed_sum` stay on Pallas.
@@ -415,8 +466,9 @@ def test_dew_public_kernel_seams_emit_rime_composites():
         assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32)) == "pallas"
         with generation.chosen(routed_sum="pallas"):
             assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
-        with generation.chosen(routed_sum="rime"):
-            assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) != "rime"
+        if composites.rime_composites_supported():
+            with generation.chosen(routed_sum="rime"):
+                assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
         with generation.chosen(swiglu="pallas", rms_norm="pallas", routed_sum="pallas",
                                memory_blend="pallas", router="fused", short_conv="mosaic_gpu"):
             assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
@@ -425,42 +477,17 @@ def test_dew_public_kernel_seams_emit_rime_composites():
             assert routed.routed_kernel(x, tbl) == "pallas"
             assert short_conv.CONV.kernel("mosaic_gpu") is not None
 
-    # Numerical parity witnesses:
-    # 1. BF16 injected RMSNorm rounds `branch * inject` to stream dtype before adding `x`.
-    x_inj = jnp.full((1, 64), -1.0, jnp.bfloat16)
-    br_inj = jnp.full((1, 64), 1.5, jnp.bfloat16)
-    sc_inj = jnp.full((1,), 0.666, jnp.float32)
-    y_inj, st_inj, _ = composites.row_norm_fwd(
-        x_inj, weight=jnp.ones((64,), jnp.bfloat16), branch=br_inj, inject=sc_inj,
-        kind="rmsnorm", residual="injected", eps=1e-6)
-    np.testing.assert_array_equal(np.asarray(st_inj), np.zeros((1, 64), np.float32))
-    np.testing.assert_array_equal(np.asarray(y_inj), np.zeros((1, 64), np.float32))
-
-    # 2. BF16 gated RMSNorm (`gate first, rounded` and `gate after, rounded`) matches Dew portable.
-    for form in ("gate first, rounded", "gate after, rounded"):
-        def gated_ref(xi, gi, wi, form=form):
-            return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
-                                              implementation="xla", form=form)
-
-        def gated_rime(xi, gi, wi, form=form):
-            with generation.assumed("sm100"):
-                return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
-                                                  implementation="rime", form=form)
-
-        y_ref, pb_ref = jax.vjp(gated_ref, x, g, w)
-        y_got, pb_got = jax.vjp(gated_rime, x, g, w)
-        np.testing.assert_array_equal(np.asarray(y_got), np.asarray(y_ref))
-        cot = jnp.asarray(rng.standard_normal(x.shape), jnp.bfloat16)
-        for dg_got, dg_ref in zip(pb_got(cot), pb_ref(cot), strict=True):
-            assert_rows_near(np.asarray(dg_got, np.float32), np.asarray(dg_ref, np.float32),
-                             f"gated_bwd_{form}", scaled=5e-2)
-
-    # 3. `gather_row(kind="gather_sum")` starts FP32 sum at `initial` and adds routes in order.
-    r_ord = jnp.asarray([[1.0, 1.0], [-1.0, -1.0]], jnp.float32)
-    t_ord = jnp.asarray([[0, 1]], jnp.int32)
-    i_ord = jnp.full((1, 2), np.float32(2.0 ** -25), jnp.float32)
-    got_ord = composites.gather_row(r_ord, t_ord, kind="gather_sum", initial=i_ord)
-    np.testing.assert_array_equal(np.asarray(got_ord), np.zeros((1, 2), np.float32))
+    # Fallback contract (post31 / non-linux-x86_64): public seams select Pallas/Mosaic/Fused without Rime.
+    with monkeypatch.context() as mp:
+        mp.setattr(composites, "rime_composites_supported", lambda: False)
+        with generation.assumed("sm100"):
+            assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
+            assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
+            assert norm_swiglu.sinkhorn_kernel("auto", sk, 4) == "pallas"
+            assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
+        fb_calls = kernel_calls(jax.jit(run_public).lower(x, w, g, u, sk, xc, tc, bc))
+        assert not any(call.kind == "rime" for call in fb_calls), fb_calls
+    _check_seam_numerical_parity(rng, x, g, w)
 
 
 @COMPILES_ON_CPU
@@ -498,13 +525,14 @@ def test_rime_composites_survive_checkify_and_round_pre_act():
         rw, ri, rs = composites.router(lgi, top_k=4, renormalize=True, emit_counts=False)
         return y_n, rw, ri, rs
 
-    checked_fn = checkify.checkify(checked_step, errors=checkify.user_checks)
-    err, c_outs = _assert_emits_rime(
-        checked_fn, x, w, logits, expected_names={"row_norm_fwd", "router"})
-    err.throw()
-    ref_outs = jax.jit(checked_step)(x, w, logits)
-    for got, ref in zip(c_outs, ref_outs, strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+    if composites.rime_composites_supported():
+        checked_fn = checkify.checkify(checked_step, errors=checkify.user_checks)
+        err, c_outs = _assert_emits_rime(
+            checked_fn, x, w, logits, expected_names={"row_norm_fwd", "router"})
+        err.throw()
+        ref_outs = jax.jit(checked_step)(x, w, logits)
+        for got, ref in zip(c_outs, ref_outs, strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
 
     # `round_pre_act=True` rounds `(gate, up)` AND `act(gate)` to `output_dtype` before `* up`
     # (matching `activations.gated_product`: BF16 `gate=0.5, up=1.5 -> 0.46484375`, not `0.466796875`).

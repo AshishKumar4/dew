@@ -121,14 +121,6 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
     return select(ROUTED, case).kernel
 
 
-def routed_launch(rows: jax.Array, *operands: jax.Array, output=None) -> bool:
-    """Whether a routed sum over `rows` (and its table and weights, `operands`) runs on a fused launch."""
-    table, *rest = operands
-    weights = rest[0] if len(rest) >= 1 else None
-    initial = rest[1] if len(rest) >= 2 else None
-    return routed_kernel(rows, table, weights, initial=initial, output=output) in ('rime', 'pallas')
-
-
 def interpreted() -> bool:
     """Whether the rows' launches interpret: where the platform their code is chosen for is no GPU's
     (`generation.backend`: an interpreted assumption's placed CPU), not where a step traces for an assumed

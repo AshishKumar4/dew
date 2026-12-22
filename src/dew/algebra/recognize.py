@@ -791,7 +791,7 @@ def _norm_candidates(index: fusion.Index, row: jcore.Var, output: jcore.Var, wei
                             functools.partial(gated, implementation='xla'),
                             lambda activation=activation: norm_swiglu.gated_rms_kernel(
                                 "auto", typed(row), typed(gate), None if weight is None else typed(weight),
-                                dtype, activation) == "pallas")
+                                dtype, activation) in ("rime", "pallas"))
         return
     added = index.producer.get(row)
     streams: list[tuple[jcore.Var, ...] | None] = [None]
@@ -817,9 +817,10 @@ def _norm_candidates(index: fusion.Index, row: jcore.Var, output: jcore.Var, wei
         outputs = (row, output) if stream is not None else (output,)
 
         def taken(stream=stream) -> bool:
-            return norm_swiglu.rms_kernel("auto", typed(row), None if weight is None else typed(weight),
-                                          dtype, fp32_statistics=True,
-                                          branch=None if stream is None else typed(stream[1])) == "pallas"
+            return norm_swiglu.rms_kernel(
+                "auto", typed(row), None if weight is None else typed(weight), dtype,
+                fp32_statistics=True,
+                branch=None if stream is None else typed(stream[1])) in ("rime", "pallas")
 
         yield Candidate(operands, outputs, normed, functools.partial(normed, implementation='xla'), taken)
 
