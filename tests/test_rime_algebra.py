@@ -30,8 +30,6 @@ from dew._rime.algebra import (
     decode_checked_dag,
     func_id,
     rel_id,
-    rewrite,
-    var,
 )
 from dew.algebra import (
     carry,
@@ -48,6 +46,18 @@ from dew.algebra import (
     terms,
 )
 from dew.nn import activations
+
+
+def _pattern(name: str, sort: str = "Term") -> dict:
+    return {"kind": "var", "name": name, "sort": sort}
+
+
+def _negated(operand: dict, params: dict) -> dict:
+    return {"kind": "call", "op": "TermUnary", "args": [operand, {"kind": "str", "value": "neg"}, params]}
+
+
+def _rewrite(left: dict, right: dict) -> dict:
+    return {"kind": "rewrite", "lhs": left, "rhs": right, "when": []}
 
 
 def test_algebra_runs_end_to_end_without_python_egglog():
@@ -220,11 +230,11 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     )
     # Behavioral witness for runtime-compiled rules: double negation splices when enabled,
     # and stays untouched when omitted.
-    x_var, p_var = var("x", Term), var("p", int)
+    x_var, p_var = _pattern("x"), _pattern("p", "i64")
     runtime_rs = rules.Rules.declared(
         "test_runtime_compile",
         "exact",
-        (rules.RuleFamily("double neg", (rewrite(x_var.unary("neg", p_var).unary("neg", p_var)).to(x_var),),
+        (rules.RuleFamily("double neg", (_rewrite(_negated(_negated(x_var, p_var), p_var), x_var),),
                           rules.Drawn(((4,),))),),
         "test",
     )
@@ -884,21 +894,19 @@ def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_p
         assert out.shape == (4,) and out.dtype == jnp.float32
         assert np.array_equal(np.asarray(out), np.full((4,), 8.0, dtype=np.float32))
 
-    # 2. Runtime rule compiler checks declared PatternVar sorts and rejects unbound RHS vars.
-    x_int = var("x", int)
-    y_term = var("y", Term)
-    p_term = var("p", Term)
+    # 2. Runtime rule compiler checks its variables' declared sorts and rejects unbound RHS vars.
+    x_int, y_term, p_term = _pattern("x", "i64"), _pattern("y"), _pattern("p")
     with pytest.raises(ValueError):
         rules.Rules.declared(
             "bad_sort_rule", "exact",
-            (rules.RuleFamily("bad sort", (rewrite(x_int.unary("neg", p_term)).to(x_int),),
+            (rules.RuleFamily("bad sort", (_rewrite(_negated(x_int, p_term), x_int),),
                               rules.Drawn(((4,),))),),
             "test",
         )
     with pytest.raises(ValueError):
         rules.Rules.declared(
             "bad_unbound_rule", "exact",
-            (rules.RuleFamily("unbound", (rewrite(var("a", Term)).to(y_term),),
+            (rules.RuleFamily("unbound", (_rewrite(_pattern("a"), y_term),),
                               rules.Drawn(((4,),))),),
             "test",
         )
