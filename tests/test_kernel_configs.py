@@ -2112,6 +2112,40 @@ def test_a_gathered_products_every_range_stream_is_priced_at_its_gathers(gradien
     assert walks[1] > 3 * walks[0], walks
 
 
+def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
+    """A decoder's q/k/v input gradient arms on a GH200 (apart, joined, side by side chained through fp32),
+    priced as the walk prices each launch with its stores' bytes: side by side cheaper than joined where it
+    ran faster and dearer where it ran slower, as measured."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
+    step = pricing.step_seconds(tile, target, (2, 2), issued=jnp.bfloat16)
+
+    def launch(contraction: int, depth: int, width: int, stored: float) -> float:
+        walk = pricing.gmm_walk(tile, pricing.family_of(tile, jnp.bfloat16), rows=depth, called=depth,
+                                width=width, depth=contraction, groups=None).priced(
+            operand_bytes=contraction * (depth + width) * 2, held=depth, width=width, stored=stored,
+            uniform_depth=True, itemsizes=(2, 2), multiprocessors=target.multiprocessors, step_seconds=step,
+            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds)
+        return walk.seconds(1) + target.launch_seconds
+
+    def arms(rows: int, hidden: int, widths: tuple[int, ...]) -> dict[str, float]:
+        total = sum(widths)
+        forward = launch(hidden, rows, total, 2)
+        grads = sum(launch(rows, hidden, width, 2) for width in widths)
+        # Side by side: the input gradient's products chained last first, each adding the last's fp32 sum.
+        chain = [launch(width, rows, hidden, 4 + 4 * bool(at) if at < len(widths) - 1 else 2 + 4)
+                 for at, width in enumerate(widths[::-1])]
+        copies = 2 * 2 * 2 * (hidden * total + rows * total) / target.memory_rate
+        return {"beside": forward + sum(chain) + grads,
+                "joined": forward + launch(total, rows, hidden, 2) + launch(rows, hidden, total, 2) + copies}
+
+    ran_faster = {(2048, 2560, (8192, 1024, 1024)): True, (2048, 4096, (4096, 1024, 1024)): True,
+                  (12288, 4096, (4096, 1024, 1024)): False}
+    for (rows, hidden, widths), beside_faster in ran_faster.items():
+        priced = arms(rows, hidden, widths)
+        assert (priced["beside"] < priced["joined"]) == beside_faster, (rows, hidden, priced)
+
+
 def test_a_build_stating_its_gpus_kind_derives_from_that_parts_facts_and_loads_on_that_kind_alone():
     """A build that states the kind of GPU it compiled for (a host's own topology's) takes that part's facts
     within its generation (`built_target`: a GH200's own, not the canonical H100's),
