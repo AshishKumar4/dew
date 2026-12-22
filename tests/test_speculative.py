@@ -456,6 +456,19 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
 
 
+def test_a_staged_verify_takes_the_fused_token_where_a_lone_tokens_wave_would_not():
+    """On a B300 (148 SMs), a gated delta net's state of 8 rows by 32 value heads 128 wide fills more than
+    a wave: a decode call's one token runs the step alone, and a staged call's tokens (a verify's) the fused
+    token, which steps them in one launch, each state read and written once a call (row 19394: a staged
+    call chose as a lone token does, and ran a launch a token)."""
+    from dew.nn.kernels import generation
+    from dew.nn.linear import decode_kernel
+
+    state = jax.ShapeDtypeStruct((8, 32, 128, 128), jnp.float32)
+    with generation.assumed("sm103"):
+        assert decode_kernel(state, groups=16, fuses=True) == "step"
+        assert decode_kernel(state, groups=16, fuses=True, tokens=4) == "fused"
+
 def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) run through the kernel a
     decode token takes on a GPU (`held_scan`'s `token`, `decode_kernel`), every token of the call in its one

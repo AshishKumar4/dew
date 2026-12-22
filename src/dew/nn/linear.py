@@ -1149,17 +1149,18 @@ def stepped_per_shard(hooks: recurrence.Hooks, state: jax.Array, query: jax.Arra
 
 
 def decode_kernel(state: jax.Array | jax.ShapeDtypeStruct, *, groups: int, fuses: bool,
-                  normed: bool = True) -> str:
+                  normed: bool = True, tokens: int = 1) -> str:
     """The kernel a decode token over `state` `[B, Hv, Dk, Dv]` runs on the target, as the decode selector
     reports it (`DELTA_DECODE`) of the state each shard steps (`stepped_per_shard`, `grouped_heads`: the
     value heads split whole where the split divides the `groups` they read, a delta rule's key heads or
     Mamba-2's B and C groups): a caller that has its conv and gates for the fused step to take (`fuses`),
-    and a gated norm over a head with them (`normed`; Mamba2's norms its groups after the step)."""
+    and a gated norm over a head with them (`normed`; Mamba2's norms its groups after the step), over its
+    call's `tokens` (a staged call's, `kv_cache.staged`; a decode call's one)."""
     rows, heads = grouped_heads((state.shape[0], 1, state.shape[1], state.shape[-1]), groups)
     mesh = jax.sharding.get_abstract_mesh()
     rows, heads = (math.prod(mesh.shape[axis] for axis in mesh_axes(axes)) for axes in (rows, heads))
     shard = (state.shape[0] // rows, state.shape[1] // heads, *state.shape[2:])
-    return select(DELTA_DECODE, DecodeCase(shard, jnp.dtype(state.dtype), fuses, normed)).kernel
+    return select(DELTA_DECODE, DecodeCase(shard, jnp.dtype(state.dtype), fuses, normed, tokens)).kernel
 
 
 @jax.tree_util.register_dataclass
@@ -1336,12 +1337,13 @@ def decode_delta_rule(query, key, value, g, beta, state=None, *, starts=None):
 class DecodeCase:
     """A gated delta net's decode token as the decode selector reads it (`DELTA_DECODE`): its state's
     `[rows, heads, Dk, Dv]` `shape` on a shard (`decode_kernel`) and `dtype`, and whether the caller has a
-    conv, gates and a gated norm for the fused step to take (`fuses`)."""
+    conv, gates and a gated norm for the fused step to take (`fuses`), over its call's `tokens`."""
 
     shape: tuple[int, ...]
     dtype: np.dtype
     fuses: bool
     normed: bool = True
+    tokens: int = 1
 
 
 def _step_fits(case: DecodeCase, *, fused: bool) -> bool:
@@ -1386,12 +1388,14 @@ step's values one block a head, as its conv's history and its gated norm read a 
 
 
 def _decode_preferred(case: DecodeCase) -> str:
-    """A fused norm assigns a whole value head to a program. Hide the extra
-    conv and gate work in an underfilled wave, using the local state shape."""
+    """A fused norm assigns a whole value head to a program. A call's one token hides the extra conv and gate
+    work in an underfilled wave, by the local state shape; a call of several (a staged verify's) steps them
+    all in one launch (`recurrence.steps`), each state read and written once a call where the step reads and
+    writes it once a token, whatever the waves its heads fill (row 19394)."""
     rows, heads, _, _ = case.shape
     if case.fuses and case.normed and _step_fits(case, fused=True):
         sms = generation.gpu_target().multiprocessors
-        if sms and rows * heads <= sms:
+        if case.tokens > 1 or (sms and rows * heads <= sms):
             return 'fused'
     return 'step'
 
@@ -1742,7 +1746,7 @@ class GatedDeltaNet(nn.Module):
         (`decode_gated_delta_rule`), or the portable recurrence ('xla')."""
         state = jax.ShapeDtypeStruct((x.shape[0], self.num_v_heads, self.head_k_dim, self.head_v_dim),
                                      self._stored(operand)[0])
-        return decode_kernel(state, groups=self.num_k_heads, fuses=fuses)
+        return decode_kernel(state, groups=self.num_k_heads, fuses=fuses, tokens=x.shape[1])
 
     @property
     def _gates(self) -> recurrence.Gates:
