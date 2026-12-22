@@ -37,16 +37,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew import _cache, quantization
 from dew.batch import Variables
-from dew.mesh import (
-    EXPERT_AXIS,
-    STAGE_AXIS,
-    LayoutRefused,
-    LogicalAxes,
-    batch_axes,
-    logical_spec,
-    mesh_axes,
-    spec_axes,
-)
+from dew.mesh import EXPERT_AXIS, STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, mesh_axes, spec_axes
 from dew.nn import categorical
 from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
@@ -79,6 +70,7 @@ from .expert_exchange import (
     _token_pairs,
     exchange_share,
     exchange_updates,
+    exchanged_rows,
     overflow_rounds,
     round_exchange,
     wired_round,
@@ -135,8 +127,10 @@ from .sharding import (
     constrained,
     declared,
     explicit_placement,
+    held_manual,
     on_shards,
     pipeline_stages,
+    placed_back,
     placed_for_map,
     typed_mesh,
     whole_along,
@@ -1526,7 +1520,7 @@ def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, paramete
         out = jnp.zeros((*indices.shape, width), output_dtype)
         spec = P(*logical_spec((*positions, None), indices.shape), None)
     if not jax.sharding.get_abstract_mesh().empty:
-        (out,) = placed_for_map((spec,), (constrained(out, spec),), spec_axes(spec))
+        (out,) = placed_for_map((spec,), (constrained(out, spec),), held_manual(spec_axes(spec)))
     return out, tuple(jnp.zeros(each.shape, each.dtype) for each in observed)
 
 
@@ -1656,33 +1650,21 @@ def _dispatched[Parameters](
         return _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes,
                                groups=groups, gathered_project=gathered_project, combined=combined,
                                dropped=capacity is not None, mesh=mesh)
-    rows = x.shape[0]
-    if exchanging:
-        # Each expert shard sends tokens of its own: the rows are padded until
-        # every axis `activation_batch` takes splits them (`batch_axes`), and
-        # the padding routes to the sentinel.
-        share = math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
-        padding = ((0, -rows % share),)
-        x = jnp.pad(x, padding + ((0, 0),) * (x.ndim - 1))
-        routed = padding + ((0, 0),) * (indices.ndim - 1)
-        indices = jnp.pad(indices, routed, constant_values=groups)
-        if input_weights is not None:
-            input_weights = jnp.pad(input_weights, routed)
-        if initial is not None:
-            initial = jnp.pad(initial, padding + ((0, 0),) * (initial.ndim - 1))
-    positions_axes = ('activation_batch', 'activation_length')[:x.ndim - 1]
-    tokens = logical_spec((*positions_axes, 'activation_embed'), x.shape)
-    routing = logical_spec((*positions_axes, None), indices.shape)
-    manual = spec_axes(tokens)
+    rows, positions = x.shape[0], ('activation_batch', 'activation_length')[:x.ndim - 1]
+    held_rows = exchanged_rows((x, indices, input_weights, initial), positions,
+                               (EXPERT_AXIS,) if exchanging else None, groups)
+    (x, indices, input_weights, initial), (placed_tokens, placed_routing) = held_rows[:2]
+    (tokens, routing), spread = held_rows.mapped, held_rows.spread
+    split = spec_axes(tokens)
     # A pipeline's vmapped stage dimension must be manual. With one stage
     # there is no pipeline or corresponding cotangent reduction.
     if pipeline_stages() > 1 and STAGE_AXIS not in mesh.manual_axes:
-        manual.add(STAGE_AXIS)
-    if not exchanging and not manual and mesh.size > 1:
-        # Empty `axis_names=set()` in `jax.shard_map` maps all mesh axes, replicating weights across tensor.
+        split.add(STAGE_AXIS)
+    if not split and mesh.size > 1:
         return _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes,
                                groups=groups, gathered_project=gathered_project, combined=combined,
                                dropped=capacity is not None, mesh=mesh)
+    manual = held_manual(split)  # The one set the parameters' specs, operands' placement and map read.
     # Where every axis the map holds is Explicit, a parameter's spec is its type's (`_parameter_specs`).
     explicit = manual <= set(mesh.explicit_axes)
     stored, experts = _parameter_specs(parameters, parameter_axes, manual, explicit=explicit)
@@ -1713,7 +1695,7 @@ def _dispatched[Parameters](
     counted = sizes if not exchanging and whole else None
 
     # The axes splitting the routed rows, a pipeline's stage none of them (its stages run other layers).
-    rows_axes = tuple(sorted(manual - {STAGE_AXIS}))
+    rows_axes = tuple(sorted(split - {STAGE_AXIS}))
 
     def body(x, indices, parameters, input_weights, initial, sizes):
         specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
@@ -1744,6 +1726,9 @@ def _dispatched[Parameters](
         body, mesh=mesh, axis_names=manual, in_specs=(tokens, routing, held, weighted, started, counts),
         out_specs=(tokens if combined else P(*routing, None), P()), check_vma=False)(
             x, indices, parameters, input_weights, initial, counted)
+    if spread:
+        projected = held_rows.back(
+            placed_back(placed_tokens if combined else P(*placed_routing, None), projected))
     return projected[:rows], observed
 
 

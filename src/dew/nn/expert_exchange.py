@@ -16,14 +16,15 @@ import jax.numpy as jnp
 from flax.typing import Dtype
 from jax.core import ShapedArray, eval_jaxpr
 from jax.custom_derivatives import zero_from_primal
+from jax.sharding import PartitionSpec as P
 
-from dew.mesh import EXPERT_AXIS
+from dew.mesh import EXPERT_AXIS, batch_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
 
 from .derivatives import Realization, Statement, bind
 from .expert_routes import _inverted, expert_order
 from .kernels import formats, generation, projections
 from .programs import holes
-from .sharding import varying_like
+from .sharding import rows_over, varying_like
 
 __all__ = ["exchange_share"]
 
@@ -652,3 +653,91 @@ def _staged(function: Callable, *example):
         return jax.tree.unflatten(structure, eval_jaxpr(closed.jaxpr, held, *jax.tree.leaves(arguments)))
 
     return call, list(closed.consts), tuple(closed.out_avals), structure
+
+
+type Rows = tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]
+"""An exchange's operands: its tokens, their routes, their input weights and their initial term."""
+
+
+class ExchangeRows(NamedTuple):
+    """A dispatch's rows as its map takes them (`exchanged_rows`): its operands, its tokens' and routes'
+    specs as the rules place them (`placed`) and as its map splits them (`mapped`), the exchange axes its
+    rows spread over beside the rules' (`spread`), and each leading shard's rows before its spread's padding
+    and after (`kept`, `held`)."""
+
+    operands: Rows
+    placed: tuple[P, P]
+    mapped: tuple[P, P]
+    spread: tuple[str, ...]
+    kept: int
+    held: int
+
+    def back(self, projected: jax.Array) -> jax.Array:
+        """The map's output `projected` at the rows the rules place, each leading shard's spread padding cut
+        where it lies, its rows never moving from their shard."""
+        if self.held == self.kept:
+            return projected
+        shards = projected.shape[0] // self.held
+        cut = projected.reshape(shards, self.held, *projected.shape[1:])[:, :self.kept]
+        return cut.reshape(shards * self.kept, *projected.shape[1:])
+
+
+def exchanged_rows(operands: Rows, positions: tuple[str, ...], axes: tuple[str, ...] | None,
+                   sentinel: int) -> ExchangeRows:
+    """A dispatch's rows (`moe._dispatched`, `ExchangeRows`): where it exchanges over `axes` (None where it
+    does not), padded to the split of the axes `activation_batch` takes, and its rows also split over each of
+    `axes` the tokens lie whole over (a layout keeping the activations whole beside experts split), so no two
+    devices send one row: each leading shard's rows padded where they lie to that split (`spread_padded`), so
+    a shard's rows never move to another, its output cut back there (`ExchangeRows.back`). Padding goes to
+    the `sentinel`. Tokens a layout splits over an exchange axis on any dimension (a long sequence's length)
+    spread over none (row 19573)."""
+    x, indices = operands[:2]
+    mesh = jax.sharding.get_abstract_mesh()
+
+    def specs(rows: int) -> tuple[P, P]:
+        return (logical_spec((*positions, 'activation_embed'), (rows, *x.shape[1:])),
+                logical_spec((*positions, None), (rows, *indices.shape[1:])))
+
+    if axes is None:
+        placed = specs(x.shape[0])
+        return ExchangeRows(operands, placed, placed, (), x.shape[0], x.shape[0])
+    operands = padded_rows(*operands, share=math.prod(mesh.shape[axis] for axis in batch_axes(mesh)),
+                           sentinel=sentinel)
+    placed = specs(operands[0].shape[0])
+    spread = tuple(axis for axis in axes if axis not in spec_axes(placed[0]))
+    shards = math.prod(mesh.shape[axis] for axis in mesh_axes(spec_partitions(placed[0], 1)[0]))
+    kept = operands[0].shape[0] // shards
+    share = math.prod(mesh.shape[axis] for axis in spread)
+    held = -(-kept // share) * share
+    if held != kept:
+        operands = spread_padded(operands, shards, held, sentinel)
+    mapped = (rows_over(placed[0], spread), rows_over(placed[1], spread))
+    return ExchangeRows(operands, placed, mapped, spread, kept, held)
+
+
+def spread_padded(operands: Rows, shards: int, held: int, sentinel: int) -> Rows:
+    """`operands` whose rows lie in `shards` leading shards, each shard's rows padded where they lie to
+    `held`, its routes' padding to the `sentinel`."""
+    def padded(operand: jax.Array, value: int = 0) -> jax.Array:
+        rows = operand.reshape(shards, operand.shape[0] // shards, *operand.shape[1:])
+        rows = jnp.pad(rows, ((0, 0), (0, held - rows.shape[1]), *((0, 0),) * (operand.ndim - 1)),
+                       constant_values=value)
+        return rows.reshape(shards * held, *operand.shape[1:])
+
+    x, indices, input_weights, initial = operands
+    return (padded(x), padded(indices, sentinel), None if input_weights is None else padded(input_weights),
+            None if initial is None else padded(initial))
+
+
+def padded_rows(x: jax.Array, indices: jax.Array, input_weights: jax.Array | None, initial: jax.Array | None,
+                *, share: int, sentinel: int) -> Rows:
+    """An exchange's operands, each expert shard sending tokens of its own (`moe._dispatched`): their rows
+    padded until every axis `activation_batch` takes splits them (`share` devices, `batch_axes`), the padding
+    routed to the `sentinel` past the last group."""
+    padding = ((0, -x.shape[0] % share),)
+
+    def padded(operand: jax.Array, value: int = 0) -> jax.Array:
+        return jnp.pad(operand, padding + ((0, 0),) * (operand.ndim - 1), constant_values=value)
+
+    return (padded(x), padded(indices, sentinel), None if input_weights is None else padded(input_weights),
+            None if initial is None else padded(initial))
