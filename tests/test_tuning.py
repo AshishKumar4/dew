@@ -83,6 +83,18 @@ def launched(program) -> list[list]:
             for eqn in equations(program.jaxpr) if eqn.primitive.name == "pallas_call"]
 
 
+def stored_here(text: str) -> str:
+    """The picks `text` (a store's JSON) written where this process reads its device's (`kernel_picks_path`,
+    beside its compilation cache): the path."""
+    from dew import _cache
+    from dew._files import write_atomically
+
+    path = _cache.kernel_picks_path(json.loads(text)["device_kind"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_atomically(path, text)
+    return path
+
+
 def with_foreign(text: str) -> str:
     """Also offer an unknown kernel and one missing an operand from its current signature."""
     stored = json.loads(text)
@@ -940,6 +952,20 @@ def test_a_sweep_prices_a_pulled_launch_by_the_program_it_times():
     assert alone is not None and pulled is not None and pulled.seconds > alone.seconds, (alone, pulled)
 
 
+def test_a_launch_and_its_pullback_are_ranked_as_two_sweeps():
+    """One recurrence bound alike, run forward alone and pulled back: their timings are never ranked against
+    each other (`_sweep_group_id`), whose programs differ."""
+    from test_recurrence_mosaic import resource_operands
+
+    from dew.nn.kernels.templates.recurrence import template as recurrence
+
+    operands = resource_operands("qwen3.5-27b-gdn", jnp.bfloat16, 1, 256)
+    with generation.assumed("sm90"):
+        forward, pulled = (tuning_run._sweep_group_id(op.keyed(op.bind(*operands, None, bound=1.0)))
+                           for op in (recurrence.MOSAIC, dataclasses.replace(recurrence.MOSAIC, pulled=True)))
+    assert forward != pulled
+
+
 @lowers("sm90")
 def test_sweep_pricing_includes_xla_padding_and_excludes_unpriceable_replays_from_calibration():
     """`tuning_run._priced` accounts for candidate-dependent XLA padding/casts via `programs.flattened` +
@@ -1554,6 +1580,20 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis(shipped):
         tuning_run._Calibration([], baseline=shipped), B300, "gemm", profile=half_b300,
     )
     assert ranked[0] == "dram", ranked
+
+
+@lowers("sm100")
+def test_a_sweeps_idle_clocks_are_dropped_before_their_median(priced_gemms, shipped):
+    """A B300 sweep whose configs ran at 300 MHz, idle, and at 2032 MHz is calibrated at 2032: the idle
+    reading leaves before the median, which half of each would put at 1166."""
+    from dew._rime import facts
+
+    ba, *_ = priced_gemms
+    calibration = tuning_run._Calibration([], baseline=shipped, profile=facts.silicon_profile(B300))
+    with generation.assumed("sm103"):
+        tuning_run._record_measured_calibration(calibration, B300, "gemm", (), ba.op, ba, {},
+                                                {"idle": 300.0, "active": 2032.0})
+    assert calibration.profile is not None and calibration.profile.measured_clock_mhz == 2032.0
 
 
 @lowers("sm103")

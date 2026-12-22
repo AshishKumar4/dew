@@ -1051,6 +1051,25 @@ def test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100():
     assert tensors <= MAMBA_STEP_TEMPORARIES, f"{tensors:.2f} bf16 [B, S, D] tensors of temporaries"
 
 
+def test_fast_selective_replays_a_nonfinite_state_sum_inside_its_channel_block():
+    """Two large positive terms overflow before four finite terms cancel in the public readout, on two
+    channels of 128, each in its own repair program's group (`selective.REPAIRED`): those two walked again
+    exactly, the rest read as the ordinary scan left them."""
+    rows, length, channels, states = 1, 128, selective.block_scan.THREADS, 8
+    large = np.float32(2. ** 127)
+    x = jnp.zeros((rows, length, channels), jnp.float32)
+    flagged = np.isin(np.arange(channels), [5, 77])[:, None]
+    held = jnp.where(flagged, jnp.array([large] * 4 + [-large] * 4), 1.)
+    h = jnp.broadcast_to(held, (rows, channels, states))
+    c = jnp.ones((rows, length, states), jnp.float32)
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='fast')):
+        out, final = jax.jit(functools.partial(_routed_selective, affine=True))(
+            x, jnp.ones_like(x), jnp.zeros((channels, states)), jnp.zeros_like(c), c,
+            jnp.zeros(channels), h)
+    np.testing.assert_array_equal(out, np.broadcast_to(np.where(flagged[:, 0], 0., states), out.shape))
+    np.testing.assert_array_equal(final, h)
+
+
 def test_fast_selective_repairs_the_blocks_its_forward_flags_and_replays_them_backward():
     """The fast forms' flags reach the backward (`Scan.native_io`'s stored table): channel 5's rate `A = -3
     2^126` passes fp32's range in base 2 (`A log2(e)` is `-inf`), so its forward's ordinary decays `exp2(dt A

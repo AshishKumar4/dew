@@ -574,16 +574,27 @@ def test_the_seeded_bf16_ssd_training_step_compiles_for_an_a100():
     assert mosaic_failures(records) == [], records
 
 
+QUERY_KEY = "recurrence_query_key"
+"""The SSD's query/key gradients' launch."""
+
+
+def _ssd_bound(batch: int, length: int, heads: int, value_width: int, groups: int, key_width: int, *,
+               dtype: jnp.dtype, documents: bool):
+    q = k = jax.ShapeDtypeStruct((batch, length, groups, key_width), dtype)
+    v = jax.ShapeDtypeStruct((batch, length, heads, value_width), dtype)
+    g = jax.ShapeDtypeStruct((batch, length, heads), jnp.float32)
+    beta = jax.ShapeDtypeStruct((batch, length, heads), jnp.float32)
+    starts = jax.ShapeDtypeStruct((batch, length), jnp.bool_) if documents else None
+    return template.MOSAIC.bind(q, k, v, g, beta, None, starts, delta=False, rounded=True)
+
+
 def test_a_spilled_query_key_launch_narrows_its_own_block_alone():
     """The seeded bf16 SSD's training on an A100 whose query/key launch a compile spills with no producer or
     residency rung left (rows 14261, 14264): the call derives legal tiles that walk a narrower value block in
     that launch, and every other launch as it was."""
-    (batch, length, heads, width, groups, state), _, dtype, documents = seeded_case("bf16")
-    shape, target = jax.ShapeDtypeStruct, generation.gpu_target("sm80")
-    keys, gates = shape((batch, length, groups, state), dtype), shape((batch, length, heads), jnp.float32)
-    starts = shape((batch, length), jnp.bool_) if documents else None
-    bound = template.MOSAIC.bind(keys, keys, shape((batch, length, heads, width), dtype), gates, gates, None,
-                                 starts, delta=False, rounded=True)
+    shape, _, dtype, documents = seeded_case("bf16")
+    target = generation.gpu_target("sm80")
+    bound = _ssd_bound(*shape, dtype=dtype, documents=documents)
 
     def launches() -> tuple:
         tiles = template.MOSAIC.derived(bound, target)
@@ -593,30 +604,52 @@ def test_a_spilled_query_key_launch_narrows_its_own_block_alone():
 
     with refusals.scope(), generation.assumed(target):
         tiles, before = launches()
-        refusals.refuse_launch(template.MOSAIC, bound, tiles, {"recurrence_query_key"})
+        refusals.refuse_launch(template.MOSAIC, bound, tiles, {QUERY_KEY})
         _, after = launches()
-    spilled, narrowed = before.pop("recurrence_query_key"), after.pop("recurrence_query_key")
+    spilled, narrowed = before.pop(QUERY_KEY), after.pop(QUERY_KEY)
     assert narrowed.block < spilled.block and spilled.block % narrowed.block == 0, (spilled, narrowed)
     assert after == before
 
 
-def test_a_nemotron_ssd_derives_its_tiles_under_an_fsdp_mesh_and_in_fp16():
-    """Nemotron-H 4B's SSD on an A100 under the fast forms: its chunks are priced by their launches under the
-    caller's FSDP mesh, its axis automatic, each traced as a device's launch runs (`launches.priced_trace`),
-    never under that mesh, whose automatic axes a launch refuses; and in fp16, whose gradient the port
-    trains, its tiles derive at its forward's price, no backward traced (row 16126)."""
-    shape = jax.ShapeDtypeStruct
+def test_a_refused_keys_split_derives_its_unsplit_tiles():
+    """Nemotron-H 4B's bf16 SSD on an sm80 under the fast forms, whose walk takes its key head's blocks in
+    programs apart past one wave (`template.Mosaic._split`, row 15695): with the split tiles refused (a
+    compile past their rungs, `_chunked`'s round), the derivation takes the unsplit tiles it allowed, at the
+    same value block, never offering the refused split again (row 15746: each round rebuilt it from the
+    unsplit tiles). A round refuses the training call's tiles as its derivation gives them, the joined
+    tiles less a forward alone's own (`Tiles.forward`).
 
-    def bound(dtype):
-        keys, gates = shape((1, 4096, 8, 128), dtype), shape((1, 4096, 96), jnp.float32)
-        return template.MOSAIC.bind(keys, keys, shape((1, 4096, 96, 80), dtype), gates, gates, None, None,
-                                    delta=False, rounded=True)
+    The same call in fp16, whose forward the template takes and whose gradient the port trains
+    (`recurrence_chunk.SCAN`, `Mosaic.trains`), derives its tiles at its forward's price, tracing no backward
+    the template refuses (row 16126's review: its derivation raised `mosaic_rule`'s refusal).
 
-    target = generation.gpu_target("sm80")
+    Its chunks, 64 and 128 both legal, are priced by their launches under the caller's FSDP mesh, its axis
+    automatic: traced as each device's launch runs inside its `manual_map` (`launches.priced_trace`), never
+    under that mesh, whose automatic axes a launch refuses (`sharding.per_shard`: a gated delta net's step
+    over eight compile-only H100s raised there)."""
+    sm80 = generation.gpu_target("sm80")
+    bound = _ssd_bound(1, 4096, 96, 80, 8, 128, dtype=jnp.bfloat16, documents=False)
     fast = dataclasses.replace(generation.numerics(), forms="fast")
     fsdp = jax.sharding.AbstractMesh((2,), ("fsdp",), axis_types=(jax.sharding.AxisType.Auto,))
-    with refusals.scope(), generation.assumed(target), generation.run_precision(fast):
+    with refusals.scope(), generation.assumed(sm80), generation.run_precision(fast):
         with jax.sharding.use_abstract_mesh(fsdp):
-            assert template.MOSAIC.derived(bound(jnp.bfloat16), target) is not None
-        half = bound(jnp.float16)
-        assert template.MOSAIC.derived(half, target) is not None and not template.MOSAIC.trains(half, target)
+            split = template.MOSAIC.derived(bound, sm80)
+        assert split is not None and split.split_keys, split
+        half = _ssd_bound(1, 4096, 96, 80, 8, 128, dtype=jnp.float16, documents=False)
+        assert template.MOSAIC.derived(half, sm80) is not None and not template.MOSAIC.trains(half, sm80)
+        trained = dataclasses.replace(split, forward=None)
+        unsplit = template.MOSAIC._derive(bound, sm80, split.chunk, training=True, refused={trained})
+        assert unsplit is not None and not unsplit.split_keys and unsplit.block_v == split.block_v, unsplit
+
+        # Spill the short chunk's query/key walk down to its narrowest block. A compile's refusal of
+        # every such launch does not exhaust the device's resources at the next chunk length.
+        seen = set()
+        offered = split
+        while offered is not None and offered.chunk == split.chunk:
+            assert offered not in seen, offered
+            seen.add(offered)
+            refusals.refuse_launch(template.MOSAIC, bound, offered, {QUERY_KEY})
+            for rung in template.MOSAIC.rungs(bound, offered):
+                refusals.refuse_launch(template.MOSAIC, bound, rung, {QUERY_KEY})
+            offered = template.MOSAIC.derived(bound, sm80)
+        assert offered is not None and offered.chunk > split.chunk, seen

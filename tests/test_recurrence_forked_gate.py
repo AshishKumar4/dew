@@ -8,13 +8,21 @@ import functools
 import jax
 import jax.numpy as jnp
 import pytest
-from generation_support import COMPILES_ON_CPU
+from generation_support import COMPILES_ON_CPU, lowers
 from kernel_compile import each_build, mosaic_failures, spill_roles, spills
 from recurrence_gate_support import compiled_rung
-from test_recurrence_mosaic import RATED, RESOURCE_SHAPES, _form, _ran, _skipped, resource_operands
+from test_recurrence_mosaic import (
+    RATED,
+    RESOURCE_SHAPES,
+    _certified_bodies,
+    _form,
+    _ran,
+    _skipped,
+    resource_operands,
+)
 
 from dew.nn.kernels import chunked_launch, generation
-from dew.nn.kernels.templates import refusals
+from dew.nn.kernels.templates import refusals, report
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop_backward, template
 
 pytestmark = pytest.mark.kernel
@@ -138,3 +146,24 @@ def _forked_ladder(target: str, name: str, training: bool, build: str) -> None:
             roles = spill_roles(found)
             refusals.refuse_launch(template.MOSAIC, bound, tiles,
                                  {kernel: roles.get(kernel) for kernel in spilling})
+
+
+@lowers('sm90')
+def test_a_write_gated_training_calls_start_certifies_its_consumers_spill_three_times_at_most():
+    """The unrounded write gate's forked training call (`forked_case`, no delta rule) at its derived tiles on
+    a compile-only H100, certified as reverse mode runs it (`tuning.KernelOp._certified`): its scores'
+    backward, which spills 16 bytes in its consumers' code at its producer's least, is certified there, at
+    its consumers' statement's share, and at a program fewer, which holds; every other kernel once, none
+    kept spilled. From its producer's top down, every rung spilled more in its consumers, and the ladder
+    compiled about a hundred rounds of the launch before the program fewer (row 6744)."""
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    _, bound, tiles, _ = forked_case('sm90', 'a write gate', training=True)
+    before = {id(certified) for certified in report.certifications()}
+    with (refusals.scope(), generation.assumed('sm90'), refusals.certifying(compile_only_gpus('sm90')[0]),
+          refusals.pulled()):
+        template.MOSAIC._certified(bound, tiles)
+    bodies = _certified_bodies([each for each in report.certifications() if id(each) not in before])
+    spilling = bodies.pop('recurrence_scores_back')
+    assert len(spilling) <= 3 and not spilling[-1].refused, spilling
+    assert bodies and all(len(found) == 1 and not found[-1].refused for found in bodies.values()), bodies
