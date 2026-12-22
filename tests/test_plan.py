@@ -686,37 +686,39 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
         assert list(pool.map(of, range(2))) == [[], []]
 
 
-def test_a_swiglu_decoder_offers_its_gated_product_and_a_short_room_lowers_nothing_to_price_it():
-    """A SwiGLU decoder's step at a rung keeping nothing names no gated product; its producer offers it as it
-    traces (`residuals.offer`), priced off that trace as a rung keeping it prices the name
+def test_a_swiglu_feed_forward_offers_its_gated_product_and_a_short_room_lowers_nothing_to_price_it():
+    """A SwiGLU feed-forward's step at a rung keeping nothing names no gated product; its producer offers it
+    as it traces (`residuals.offer`), priced off that trace as a rung keeping it prices the name
     (`keeping.priced_saves`). A planner whose room a miss left short of the product keeps nothing and lowers
     no step to price it; one with the room keeps it at that price (row 19356: a lowering, certified whole,
     made to price a residual and discarded where the room was smaller than it)."""
     from types import SimpleNamespace
 
-    from dew.nn.residuals import Residual
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.residuals import Residual, recomputing
     from dew.training.keeping import named_saves, priced_saves, saving
     from dew.training.ladder import Rung
     from dew.training.planning import FitSearch
 
-    model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=1, mlp_features=16,
-                              max_seq_len=8, remat=REMAT_POLICIES["full"])
-    tokens = jax.ShapeDtypeStruct((2, 8), jnp.int32)
-    params = jax.eval_shape(lambda: model.init(jax.random.key(0), jnp.zeros(tokens.shape, tokens.dtype)))
+    layer = GatedMLP(hidden_features=16, out_features=8, dtype=jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((32, 8), jnp.bfloat16)
+    params = jax.eval_shape(lambda: layer.init(jax.random.key(0), jnp.zeros(rows.shape, rows.dtype)))
 
-    def step(stepped: CausalTransformer):
-        def loss(weights, given):
-            return stepped.apply(weights, rows_of(given)).astype(jnp.float32).sum()
-        return jax.make_jaxpr(jax.grad(loss))(params, tokens).jaxpr
+    def step(retained: tuple[str, ...]):
+        def loss(weights, x):
+            return layer.apply(weights, rows_of(x)).astype(jnp.float32).sum()
+        with recomputing((), retained=retained):
+            return jax.make_jaxpr(jax.grad(loss))(params, rows).jaxpr
 
-    # The rung the decoder's blocks install keeps what its policy saves (`recomputing`).
-    plain, keeping_product = step(model), step(saving((model,), [Residual.GATED_PRODUCT])[0])
+    plain, keeping_product = step(()), step((Residual.GATED_PRODUCT,))
     named, offers = priced_saves(plain, 1.0)
     assert Residual.GATED_PRODUCT not in named and Residual.GATED_PRODUCT in offers, (named, offers)
     assert Residual.GATED_PRODUCT not in priced_saves(keeping_product, 1.0)[1]
     held = named_saves(keeping_product, 1.0)[Residual.GATED_PRODUCT][0]
-    assert offers[Residual.GATED_PRODUCT][0] == held > 0, (offers, held)
+    assert offers[Residual.GATED_PRODUCT][0] == held == 32 * 16 * 2, (offers, held)
     # A place already saving each name the step marks, the product the one value left to keep beside them.
+    model = CausalTransformer(vocab_size=8, emb_features=8, num_layers=1, num_heads=1, mlp_features=8,
+                              max_seq_len=4, remat=REMAT_POLICIES["full"])
     place = Rung(saving((model,), list(named)), None, fused=False, xla_defaults=False, narrow=False)
     # A search holding no lowering: one made to price the product would raise.
     search = SimpleNamespace(gather=lambda value: [value])
