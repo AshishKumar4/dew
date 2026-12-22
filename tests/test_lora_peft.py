@@ -616,10 +616,13 @@ def test_a_scanned_decode_of_trained_experts_reads_its_banks_where_they_lie():
     with compiling_for("sm103", _device("sm103")):
         lowered = jax.jit(step).trace(held, cache, jax.ShapeDtypeStruct((1, 1), jnp.int32)).lower()
         compiled = lowered.compile()
-    stack = ((layers, experts, width, hidden), "bf16")
+    # Every layer's experts one stack, read at the iteration's layer.
+    stack = ((layers * experts, width, hidden), "bf16")
     assert any(call.signature[0].count(stack) == 2 for call, _ in kernel_launches(lowered))
+    views = {"parameter", "bitcast", "get-tuple-element"}
     made = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
-            if sorted(size for size in each.proto.shape.dimensions if size > 1) == [experts, width, hidden]]
+            if each.opcode not in views
+            and sorted(size for size in each.proto.shape.dimensions if size > 1) == [experts, width, hidden]]
     assert not made, [each.name for each in made]
 
 
@@ -628,32 +631,58 @@ def test_a_scanned_decode_of_trained_experts_reads_its_banks_where_they_lie():
 def test_trained_experts_on_an_expert_mesh_compute_and_learn_as_their_merged_banks_do():
     """Experts an adapter trains whole, run by an exchange over four devices of one expert each: each device
     multiplies the rows routed to the trained experts it owns by their own matrices, so the logits are the
-    merged banks' on that mesh, and each trained expert's gradient, summed over the devices, is its row of
-    the merged bank's."""
+    merged banks' on that mesh bit for bit, and each trained expert's gradient, summed over the devices and
+    the exchange's rounds, is on par with its row of the merged bank's (check 1 against float64)."""
     from dew.training import MeshSpec
 
     decoder = Pretrained.load(MIXTRAL, dtype="float32")
-    tokens = jnp.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
     spec = LoRA(rank=2, modules=("w2",), trained=("experts.3.w1", "experts.1.w1"))
     adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
-    variables = {**adapter.variables, "params": _kept_moved(adapter.variables["params"])}
-    merged = adapter.merge(variables)
+    gates = [(layer, "mlp", "experts", "gate_proj") for layer in ("layers_0", "layers_1")]
+    mesh = MeshSpec(expert=4).build(jax.devices()[:4])
+    held = jnp.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
 
-    def loss(model, tree, params):
-        logits = model.apply({**tree, "params": params}, tokens)
-        return jnp.sum(jnp.sin(logits)), logits
+    def draw(seed):
+        rng = np.random.default_rng([31, seed])
+        params = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: leaf + rng.normal(0.0, 0.1, leaf.shape).astype(leaf.dtype)
+            if path[-1].key == lora.KEPT_EXPERTS else leaf, adapter.variables["params"])
+        variables = {**adapter.variables, "params": params}
+        return variables, adapter.merge(variables), rng.integers(0, 32, held.shape).astype(np.int32)
 
-    def run(model, tree):
-        return jax.jit(jax.value_and_grad(functools.partial(loss, model, tree), has_aux=True))(tree["params"])
+    def stepped(model):
+        def loss(params, rest, tokens):
+            logits = model.apply({**rest, "params": params}, tokens)
+            return jnp.sum(jnp.sin(logits)), logits
 
-    with jax.set_mesh(MeshSpec(expert=4).build(jax.devices()[:4])):
-        (_, adapted), learned = run(adapter.model, variables)
-        (_, whole), banks = run(decoder.model, merged)
-    np.testing.assert_array_equal(adapted, whole)
-    for layer in ("layers_0", "layers_1"):
-        gate = (layer, "mlp", "experts", "gate_proj")
-        np.testing.assert_array_equal(_leaf(learned, (*gate, lora.KEPT_EXPERTS)),
-                                      _leaf(banks, (*gate, "kernel"))[[1, 3]])
+        return jax.jit(jax.value_and_grad(loss, has_aux=True))
+
+    adapted, merged, wide = (stepped(model) for model in (
+        adapter.model, decoder.model, decoder.model.clone(dtype=jnp.float64)))
+
+    def banked(run, variables, tokens):
+        """The gradients of the trained experts, their rows of the merged banks'."""
+        (_, logits), learned = run(variables["params"], {}, tokens)
+        return logits, {gate[0]: _leaf(learned, (*gate, "kernel"))[[1, 3]] for gate in gates}
+
+    def dew(variables, whole, tokens):
+        rest = {name: tree for name, tree in variables.items() if name != "params"}
+        with jax.set_mesh(mesh):
+            (_, logits), learned = adapted(variables["params"], rest, tokens)
+            np.testing.assert_array_equal(logits, banked(merged, whole, tokens)[0])
+        return {gate[0]: _leaf(learned, (*gate, lora.KEPT_EXPERTS)) for gate in gates}
+
+    def reference(variables, whole, tokens):
+        with jax.set_mesh(mesh):
+            return banked(merged, whole, tokens)[1]
+
+    def truth(variables, whole, tokens):
+        with jax.enable_x64(new_val=True):
+            return banked(wide, jax.tree.map(lambda leaf: jnp.asarray(np.asarray(leaf), jnp.float64), whole),
+                          tokens)[1]
+
+    assert_as_exact(as_given(dew), as_given(reference), draw, "trained experts' gradients over an exchange",
+                    seeds=16, truth_fn=as_given(truth))
 
 
 def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_experts_own(tmp_path):
