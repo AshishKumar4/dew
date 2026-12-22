@@ -572,10 +572,15 @@ def of_kind[Loaded: Pretrained](bundle: Pretrained, kind: type[Loaded], source: 
     """`bundle`, as `kind`'s `reader` read it from `source`; refused, naming the kind that reads it, where it
     is another's."""
     if not isinstance(bundle, kind):
-        read = type(bundle).__name__
-        raise TypeError(f"{source} is a {read} source, not a {kind.__name__}; load it with {read}.{reader} "
-                        f"or Pretrained.{reader}")
+        raise another_kind(type(bundle), kind, source, reader)
     return bundle
+
+
+def another_kind(found: type[Pretrained], kind: type[Pretrained], source: str | Path,
+                 reader: str) -> TypeError:
+    """The refusal of `source`, a `found` source, by `kind`'s `reader`."""
+    return TypeError(f"{source} is a {found.__name__} source, not a {kind.__name__}; load it with "
+                     f"{found.__name__}.{reader} or Pretrained.{reader}")
 
 
 def released_source(name_or_dir: str | Path, asked: bool | None, **release) -> tuple[str | Path, bool]:

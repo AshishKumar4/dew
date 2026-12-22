@@ -43,8 +43,8 @@ _MIMO_ROUTES = Table(
 
 def _resolved(vision: Mapping[str, object], used: set[str], record: NativeFields[MiMoVision]
               ) -> NativeFields[MiMoVision]:
-    """Read the fields a config may leave out or null, each as what stands for it: the key heads as the heads,
-    the image channels as `in_chans`, no sinks, and no windowed block."""
+    """Read the fields a config may leave out, each as what stands for it: the key heads as the heads, and, a
+    null alike, the image channels as `in_chans`, no sinks, and no windowed block."""
     used.update((*_RESOLVED, "in_chans"))
     channels = vision.get("in_channels")
     record["num_key_value_heads"] = _records.integer(
