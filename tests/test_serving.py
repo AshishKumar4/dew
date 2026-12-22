@@ -1827,8 +1827,8 @@ def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
 
 @pytest.mark.mesh(devices=2)
 def test_a_prompt_no_cut_makes_room_for_beside_a_prefill_mesh_fails_after_few_steps_compiled():
-    """A prompt whose rows no device of the server's own has room for however short its piece, beside a prefill
-    mesh that has: the request fails for want of room once the piece was judged whole, cut and at its
+    """A prompt whose rows no device of the server's own has room for however short its piece, beside a
+    prefill mesh that has: the request fails for want of room once the piece was judged whole, cut and at its
     shortest, not at each half between."""
     from dew.inference.serving_kernel import AdmittedSize, Piece
     from dew.training.ahead import stand_in_gpus
