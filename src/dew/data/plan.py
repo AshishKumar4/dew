@@ -1284,11 +1284,29 @@ holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`). A
 positions it saves and compares them as it restores one (`lowered_alike`), on the read it makes there."""
 
 
+def plan_alike(plan: Plan, saved: Mapping[str, object], resume: DataResume, noted: Mapping[str, str]) -> bool:
+    """Whether `plan` makes again the rows a saved plan `saved` made (`Plan.check`), the rules its lowering
+    takes (`noted`, `LOWERED`) among them, without restoring a reader: a restart's carry of the phases it
+    finished (row 19276), which its position's admission then reads once."""
+    try:
+        plan.check(saved, resume=resume)
+    except PlanChanged:
+        return False
+    return not lowered_differing(saved, noted)
+
+
+def lowered_differing(saved: Mapping[str, object], noted: Mapping[str, str]) -> list[str]:
+    """The rules a read's lowering takes (`LOWERED`) a saved plan states otherwise than the read's own
+    (`noted`)."""
+    held = record(saved.get("rules", {}), "saved data plan rules")
+    return [name for name in LOWERED if held.get(name) != noted.get(name)]
+
+
 def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None:
     """Refuse a saved plan whose rules a read's lowering takes (`LOWERED`) are not those this read's lowered
     datasets took (`noted`), naming each: its rows come next otherwise."""
     held = record(saved.get("rules", {}), "saved data plan rules")
-    differ = [name for name in LOWERED if held.get(name) != noted.get(name)]
+    differ = lowered_differing(saved, noted)
     if differ:
         read = "; ".join(f"{name} {held.get(name)!r} where this read takes {noted.get(name)!r}"
                          for name in differ)

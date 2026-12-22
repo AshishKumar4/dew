@@ -31,9 +31,10 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
-from dew.batch import FROZEN, PROBES, at_path, merge, placed_at, select, thaw
+from dew.batch import FROZEN, PROBES, Variables, at_path, merge, placed_at, select, thaw
 from dew.distributed.batches import batch_shardings
 from dew.distributed.host import transfer
 from dew.distributed.placement import placed_shapes
@@ -49,11 +50,11 @@ from dew.inference.banks import (
     one_layer,
     without_banks,
 )
-from dew.nn.backbones.decoder_stack import DecoderBank
+from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
 from dew.nn.backbones.layer_names import layer_index
 from dew.nn.inspection import unscaled, unscaling
-from dew.nn.kernels.options import Option, owned_program, program
-from dew.training.memory import compiled_if_it_fits, step_options
+from dew.nn.kernels.options import Option, abstract_signature, owned_program, program
+from dew.training.memory import at_effort, compiled_if_it_fits, step_options
 from dew.training.transaction import Realization, discovered_probes, placed_as_rows, refuse_unread_probes
 
 if TYPE_CHECKING:
@@ -106,6 +107,15 @@ def _within(sites, collection: str) -> tuple[DecoderBank, ...]:
     """The `sites` below `collection`, seen from the variables it holds."""
     return tuple(dataclasses.replace(site, root=site.root[1:])
                  for site in sites if site.root[:1] == (collection,))
+
+
+def _parted(rows: list[Variables]) -> tuple[list[Variables], list[Variables]]:
+    """A frozen run's rows (`one_layer`'s) as the leaves every row holds, and apart, each row's others."""
+    leaves = [flatten_dict(row) for row in rows]
+    every = set(leaves[0]).intersection(*leaves[1:])
+    return ([unflatten_dict({keys: held[keys] for keys in every}) for held in leaves],
+            [unflatten_dict({keys: leaf for keys, leaf in held.items() if keys not in every})
+             for held in leaves])
 
 
 def frozen_trees(variables, sites):
@@ -292,6 +302,35 @@ def on_mesh(mesh: Mesh | AbstractMesh):
     return jax.sharding.use_abstract_mesh(mesh) if isinstance(mesh, AbstractMesh) else jax.set_mesh(mesh)
 
 
+def _already_on(tree, mesh: Mesh | AbstractMesh) -> bool:
+    """Whether every leaf of `tree` already resides on (or is abstractly placed on) `mesh`."""
+    leaves = jax.tree.leaves(tree)
+    if not leaves:
+        return False
+    mesh_devices = None if isinstance(mesh, AbstractMesh) else frozenset(mesh.devices.flat)
+    for leaf in leaves:
+        sharding = getattr(leaf, "sharding", None)
+        if sharding is None:
+            return False
+        if isinstance(mesh, AbstractMesh):
+            if not isinstance(sharding, NamedSharding) or sharding.mesh != mesh:
+                return False
+        elif (mesh_devices is None or not isinstance(sharding, jax.sharding.Sharding)
+              or not (frozenset(sharding.device_set) <= mesh_devices)):
+            return False
+    return True
+
+
+@dataclasses.dataclass(frozen=True)
+class HostPlan:
+    """The streamed host execution `streaming.streamed` admitted, handed to `HostRun` startup so it is built
+    and compiled once (row 19178), keyed by what admitted it; its prepared split batches are the
+    execution's own (`HostExecution._admitted_prepares`)."""
+
+    key: tuple
+    execution: HostExecution
+
+
 class HostExecution:
     """Runs one objective evaluation and its pullback on the accelerator.
 
@@ -310,24 +349,55 @@ class HostExecution:
         self.sites, self.own = sites, _own(sites)
         self.device = device
         self.split = split
-        self._pre_transformed = bool(device) and split > 1
+        self._pre_transformed = False
+        self._admitted_prepares: dict[object, tuple[jax.stages.Compiled, tuple[Batch, ...], object]] = {}
         self.unstack = functools.partial(program(logical, static_argnames="sites"), sites=self.own)
         self._stacked = program(_stack)
 
-    def prepare_split(self, batch):
-        """Transform all `self.split` microbatches once on the accelerator and compute one logical step
-        admission verdict before any host microbatch advances (`prepare_split_batch`, row 18804)."""
+    def prepare_program(self):
+        """Shared `host_prepare:{split}` `OuterProgram` used by both streamed admission and `HostRun`."""
         from dew.training._candidates import prepare_split_batch
 
-        moved = _Collected(self) if isinstance(jax.tree.leaves(batch)[0], jax.ShapeDtypeStruct) else self
+        return self.objective.program(
+            f"host_prepare:{self.split}",
+            functools.partial(prepare_split_batch, self.device, self.objective, split=self.split),
+            holds=self.device,
+        )
+
+    def admits_split_batch(self, batch) -> tuple[bool, tuple[Batch, ...] | None, jax.ShapeDtypeStruct | None]:
+        """Determine abstractly whether `self.device` + `split > 1` produces a whole-step device admission
+        verdict (`Objective.admit_device`). When `admitted is None`, transforms remain inline inside
+        `forward` with zero `host_prepare` compile or batch round-trip (row 19177)."""
+        if not self.device or self.split <= 1:
+            self._pre_transformed = False
+            return False, None, None
+        with on_mesh(self.accelerator):
+            placed = _Abstract().placed(batch, batch_shardings(self.accelerator, batch))
+            prepared_micros, admitted = jax.eval_shape(self.prepare_program(), placed)
+        needed = admitted is not None
+        self._pre_transformed = needed
+        return needed, (prepared_micros if needed else None), admitted
+
+    def prepare_split(self, batch, *, keep_on_device: bool = True):
+        """Transform all `self.split` microbatches once on the accelerator and compute one logical step
+        admission verdict before any host microbatch advances (`prepare_split_batch`, rows 18804, 19177).
+        When `keep_on_device=True`, prepared microbatches stay on `self.accelerator` and only the scalar
+        `admitted` verdict transfers to `self.cpu`."""
+        is_abstract = isinstance(jax.tree.leaves(batch)[0], jax.ShapeDtypeStruct)
+        moved = _Collected(self) if is_abstract else self
         with on_mesh(self.accelerator):
             placed = moved.placed(batch, batch_shardings(self.accelerator, batch))
-            prep = self.objective.program(
-                f"host_prepare:{self.split}",
-                functools.partial(prepare_split_batch, self.device, self.objective, split=self.split),
-                holds=self.device,
-            )
-            prepared, admitted = prep(placed)
+            cached = self._admitted_prepares.get(abstract_signature(placed))
+            if cached is not None:
+                executable, prepared_shapes, admitted_shape = cached
+                if is_abstract:
+                    prepared, admitted = prepared_shapes, admitted_shape
+                else:
+                    prepared, admitted = executable(placed)
+            else:
+                prepared, admitted = self.prepare_program()(placed)
+        if keep_on_device:
+            return prepared, moved._moved(admitted, self.cpu)
         return moved._moved((prepared, admitted), self.cpu)
 
     def forward(self, step: Mapping[str, Option]):
@@ -346,8 +416,10 @@ class HostExecution:
         step's forward and pullback take too, so the two differ by the host boundary alone: the
         tokens each accelerator device steps of `batch`, whether the step trains next to frozen
         weights, and the accelerator's devices: the resident step's own (`memory.step_options`) on the
-        accelerator's mesh."""
-        return dict(step_options(self.objective, batch, variables, self.accelerator, self.gathered) or {})
+        accelerator's mesh, at XLA's default effort (`memory.at_effort`), since a host step's plan holds no
+        place to read it again without XLA's effort, which holds more."""
+        own = step_options(self.objective, batch, variables, self.accelerator, self.gathered)
+        return dict(at_effort(own, pipelined=False) or {})
 
     def snapshot(self, variables, *, moved=None):
         """The declared stacks as banks, everything else as it is stored, each moved by `moved` (this
@@ -381,10 +453,11 @@ class HostExecution:
         """`tree` moved where `placement` places it (`transfer`)."""
         return transfer(tree, placement)
 
-    def _assembled(self, variables, placement, sites, moved):
+    def _assembled(self, variables, placement, sites, moved, *, frozen: bool = False):
         """`snapshot` of `variables` placed by `placement`: the stacks of `sites` in their own tree as
         banks, each nested root's (`DecoderBank.root`) assembled the same way in the collection holding
-        it, and everything else as it is stored, each moved by `moved` (`placed`, `_stack_rows`)."""
+        it, a `frozen` tree's (a nested root's, which trains nothing), and everything else as it is stored,
+        each moved by `moved` (`placed`, `_stack_rows`)."""
         nested, own = _nested(sites), _own(sites)
         whole, placement = thaw(variables), thaw(placement)
         weights = {"params": whole["params"]}
@@ -398,23 +471,37 @@ class HostExecution:
 
         def bank(site, first: int, count: int, name: str):
             """A group's bank from the state: its rows stacked on the CPU into the bank's placement
-            (`_stack_rows`) over the frozen bank the state holds, or its one layer placed as it is."""
+            (`_stack_rows`) over the frozen bank the state holds, or its one layer placed as it is. A
+            `frozen` tree's leaves only some of its rows hold (a teacher's own rows of a leaf it shares with
+            its student at its other layers, `dew.objectives.distillation`) are read where they lie, a row
+            each (`LAYER_ROWS`), not stacked into a second bank of them each step (row 19304)."""
             banks = in_namespace(weights, site.namespace)["params"]
             rows = [one_layer(weights, index, namespace=site.namespace)
                     for index in range(first, first + count)]
             held = {"params": banks[name]} if count > 1 and name in banks else {}
-            if not rows[0]:
+            if not any(rows):
                 return held or None
-            spread = _bank_shardings(one_layer(places, first, namespace=site.namespace),
-                                     self.accelerator, count)
+
+            def spread(index: int, tree, layers: int):
+                laid = flatten_dict(one_layer(places, index, namespace=site.namespace))
+                return _bank_shardings(unflatten_dict({keys: laid[keys] for keys in flatten_dict(tree)}),
+                                       self.accelerator, layers)
             if count == 1:
-                return moved.placed(rows[0], spread)
-            return merge(held, jax.tree_util.tree_map_with_path(
-                lambda path, sharding, *leaves: moved._stack_rows(leaves, sharding), spread, *rows))
+                return moved.placed(rows[0], spread(first, rows[0], 1))
+            rows, apart = _parted(rows) if frozen else (rows, [{}] * count)
+            if rows[0]:
+                held = merge(held, jax.tree_util.tree_map_with_path(
+                    lambda path, sharding, *leaves: moved._stack_rows(leaves, sharding),
+                    spread(first, rows[0], count), *rows))
+            if any(apart):
+                held = {**held, LAYER_ROWS: {"params": rowed(
+                    [moved.placed(row, spread(first + offset, row, 1)).get("params", {})
+                     for offset, row in enumerate(apart)])}}
+            return held
 
         return {**merge(store, assembled(own, bank)),
                 **{collection: self._assembled(variables[collection], placement[collection],
-                                               _within(sites, collection), moved)
+                                               _within(sites, collection), moved, frozen=True)
                    for collection in nested if collection in variables}}
 
     def _stack_rows(self, rows, sharding):
@@ -473,26 +560,29 @@ class HostExecution:
         primal = [leaf for leaf, known in zip(leaves, held, strict=True) if not known]
         frozen = [leaf for leaf, known in zip(leaves, held, strict=True) if known]
         with on_mesh(self.accelerator):
-            batch = moved.placed(batch, batch_shardings(self.accelerator, batch))
+            if not (self._pre_transformed and _already_on(batch, self.accelerator)):
+                batch = moved.placed(batch, batch_shardings(self.accelerator, batch))
             here = moved._moved(step.replace(ema=None), self.accelerator).replace(ema=ema)
             if here.example_index is not None:
                 here = here.replace(example_index=moved.rows(here.example_index, batch))
         rest = {name: tree for name, tree in store.items() if name != "params"}
         return primal, frozen, rest, batch, here, (treedef, held)
 
-    def compiled_prepare(self, batch) -> tuple[jax.stages.Compiled | None, Batch]:
-        """Compile the full-logical-batch GPU `prepare` executable over abstract `batch` shapes and return
-        `(executable, prepared_microbatch_shapes)` for streamed admission and pricing (row 19022)."""
-        from dew.training._candidates import prepare_split_batch
-
+    def compiled_prepare(self, batch) -> tuple[jax.stages.Compiled | None, Batch | None]:
+        """Compile the shared `host_prepare:{split}` GPU executable when `admit_device` needs whole-step
+        split admission, caching the executable for reuse by `HostRun` (rows 19022, 19177, 19178)."""
+        needed, prepared_micros, admitted = self.admits_split_batch(batch)
+        if not needed or prepared_micros is None:
+            return None, None
         with on_mesh(self.accelerator):
             placed = _Abstract().placed(batch, batch_shardings(self.accelerator, batch))
-            prep = owned_program(
-                functools.partial(prepare_split_batch, self.device, self.objective, split=self.split))
-            prepared_micros, _ = jax.eval_shape(prep, placed)
+            prep = self.prepare_program()
             refusals: list[Exception] = []
             executable = compiled_if_it_fits(prep.lower(placed), prep.options, refusals,
                                              relower=lambda: prep.lower(placed))
+            if executable is not None:
+                self._admitted_prepares[abstract_signature(placed)] = (
+                    executable, prepared_micros, admitted)
         return executable, prepared_micros[0]
 
     def compiled_whole(self, variables, batch, step) -> tuple[jax.stages.Compiled | None, tuple]:
@@ -594,7 +684,8 @@ def banked_frozen(objective, variables, stack, release=None):
     """`variables` with each scanned run's shared leaves of every frozen tree (`frozen_trees`) stacked
     into one bank (`dew.inference.banks.banked`), the runs `objective`'s stacks declare (`stack_sites`):
     `stack(rows, path)` is given each bank's path from the root of `variables`, and
-    `release(tree, namespace, index, keys, bank)` the path of the frozen tree a row left.
+    `release(tree, namespace, index, keys, row)` the path of the frozen tree a row left and its row of the
+    bank.
 
     That is the shape a placement and a checkpoint template take, and the
     arrays the state holds."""
@@ -627,18 +718,21 @@ def placed_host(objective, fresh: Callable[[], TrainState], state_mesh: Mesh,
         if trees:
             # A scanned run's frozen rows become its bank here and the bank lands where it stays
             # resident before the next is stacked, so the host holds one bank in transit, not the
-            # stack; the rows' pages are let go as it lands and the held tree holds the placed bank
-            # where each row was. An objective placed this way holds banks at its rows afterwards and
-            # does not seed a second trainer.
+            # stack; the rows' pages are let go as it lands and the held tree holds the bank's row
+            # (`StoredRow`) where each row was, of the row's shape (row 19303): the objective holds
+            # each bank once, and draws and seeds another run as before (`dew.objectives.drawn`).
             def stack(rows, path):
                 target = at_path(shardings.variables, path)
                 assert isinstance(target, jax.sharding.Sharding), path
-                bank = place_leaf(jnp.stack(rows), target)
-                for row in rows:
-                    evict(np.asarray(row))
+                # Stacked on the host, whatever memory each row lies in: a held tree an earlier run placed
+                # holds some rows on the host and some on the device (a shared layer it pruned stays).
+                read = [np.asarray(row) for row in rows]
+                bank = place_leaf(np.stack(read), target)
+                for row in read:
+                    evict(row)
                 return bank
 
-            def release(tree, namespace, index, keys, bank):
+            def release(tree, namespace, index, keys, row):
                 # The rows sit under the held tree's own frozen split when it came split, or under its
                 # params when init split it; a nested model's, under its own params (`frozen_trees`).
                 node = (None if held is None else held.get(FROZEN, held.get("params")) if tree == (FROZEN,)
@@ -646,7 +740,7 @@ def placed_host(objective, fresh: Callable[[], TrainState], state_mesh: Mesh,
                 for component in (*namespace, f"layers_{index}", *keys[:-1]):
                     node = node.get(component) if isinstance(node, dict) else None
                 if isinstance(node, dict) and keys[-1] in node:
-                    node[keys[-1]] = bank
+                    node[keys[-1]] = row
             state = dataclasses.replace(
                 state, variables=banked_frozen(objective, state.variables, stack, release))
     params = stream(state.variables, shardings.variables, held)

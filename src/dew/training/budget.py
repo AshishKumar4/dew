@@ -16,7 +16,7 @@ from dew._records import JSON, is_share, recorded_duration, share
 from dew.data.dataset import Loader
 from dew.objectives.base import Metric, TrainingScalar
 from dew.scores import Summary
-from dew.training.cadence import Cadence, Counted
+from dew.training.cadence import AtSteps, Cadence, Counted, parse_step_list
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,12 +120,22 @@ class Plateau:
 
 def every_step(value: Cadence | str, steps: int | None, tokens: int | None, accumulation: int, *,
                name: str, examples: int | None = None) -> Cadence:
-    """`value`, a cadence of steps or a share of the run such as `5%` (`dew._records.share`), resolved
-    once against the run's planned length: a share of `steps` microsteps, `accumulation` an update,
-    the whole updates nearest it and at least one; of a token budget alone, a cadence of that many
-    committed tokens (`Counted`); of a run bounded to `examples` no pass counts steps ahead of, a cadence
-    of that many consumed examples. A share of a run with no planned length is refused by
-    `name`."""
+    """`value`, a cadence of steps, an explicit list of them (`parse_step_list`) or a share of the run such
+    as `5%`, resolved once against the run's planned length (`every_point`)."""
+    if not isinstance(value, str):
+        return value
+    if (explicit := parse_step_list(value)) is not None:
+        return explicit
+    return every_point(value, steps, tokens, accumulation, name=name, examples=examples)
+
+
+def every_point(value: int | Counted | str, steps: int | None, tokens: int | None, accumulation: int, *,
+                name: str, examples: int | None = None) -> int | Counted:
+    """`value`, one point of the run in steps or a share of it such as `5%` (`dew._records.share`), resolved
+    once against the run's planned length: a share of `steps` microsteps, `accumulation` an update, the
+    whole updates nearest it and at least one; of a token budget alone, that many committed tokens
+    (`Counted`); of a run bounded to `examples` no pass counts steps ahead of, that many consumed examples.
+    A share of a run with no planned length is refused by `name`."""
     if not isinstance(value, str):
         return value
     if not is_share(value):
@@ -142,7 +152,9 @@ def every_step(value: Cadence | str, steps: int | None, tokens: int | None, accu
 
 
 def recorded(cadence: Cadence | str | datetime.timedelta) -> JSON:
-    """`cadence` as a run's plan records it: its steps, its committed tokens or its duration."""
+    """`cadence` as a run's plan records it: its steps, explicit step list, committed tokens or duration."""
+    if isinstance(cadence, AtSteps):
+        return {"steps": list(cadence.steps)}
     if isinstance(cadence, Counted):
         return {cadence.clock: cadence.every}
     if isinstance(cadence, datetime.timedelta):

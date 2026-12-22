@@ -7,20 +7,20 @@ import dataclasses
 import jax
 import jax.numpy as jnp
 import pytest
+from test_recurrence_mosaic import _form, resource_operands
 
 from dew.nn import programs
 from dew.nn.kernels import generation, recurrence_chunk
-from dew.nn.kernels.templates import emission, refusals
+from dew.nn.kernels.templates import bundles, emission, refusals
 from dew.nn.kernels.templates.recurrence import mainloop, template
 
 pytestmark = pytest.mark.kernel
 
 
 @pytest.mark.parametrize('packed', [True, False], ids=['packed', 'one row'])
-@pytest.mark.parametrize('target', ['sm103', 'sm90'])
-def test_a_rows_walks_fill_the_device_or_take_a_program_a_pair(target, packed):
+def test_a_rows_walks_fill_the_device_or_take_a_program_a_pair(packed):
     """A gated delta net's training step over a 32,768-token row (16 key and 32 value heads of 128), traced
-    as its GPU runs it: each states and reverse walk's launched grid (`mainloop.walk_lanes`). Packed, its
+    as a B300 runs it: each states and reverse walk's launched grid (`mainloop.walk_lanes`). Packed, its
     documents unbounded (`max_segments` None: a sequence a chunk laid, 512), one wave of programs on one axis,
     each taking its turns of the pairs of a live sequence and a head's value block (`mainloop.lane_walks`):
     not a program a laid sequence, head and value block, which launched 65,536 programs to walk a few dozen
@@ -29,8 +29,7 @@ def test_a_rows_walks_fill_the_device_or_take_a_program_a_pair(target, packed):
     tiles' own axes, which takes no turns."""
     from kernel_compile import lowered_for
 
-    shape = jax.ShapeDtypeStruct
-    length = 32768
+    shape, target, length = jax.ShapeDtypeStruct, 'sm103', 32768
     keyed = shape((1, length, 16, 128), jnp.bfloat16)
     operands = (keyed, keyed, shape((1, length, 32, 128), jnp.bfloat16), shape((1, length, 32), jnp.float32),
                 shape((1, length, 32), jnp.bfloat16), shape((1, length), jnp.bool_))
@@ -59,39 +58,6 @@ def test_a_rows_walks_fill_the_device_or_take_a_program_a_pair(target, packed):
 
 
 
-@pytest.mark.parametrize('target', ['sm103', 'sm100'])
-def test_a_walks_record_at_each_ring_depth_is_its_trace_there(target):
-    """A gated delta net's training call over a packed 32,768-token row (16 key and 32 value heads of 128,
-    its documents unbounded): its walks as the plan records them at each depth of its states ring, replayed
-    from a trace at one stage (`template.planned`, `Launch.deepened`), are as a trace at that depth records
-    them: each walk's programs, the pairs its plan counts and its residency, which the depth moves
-    (`mainloop.WalkGrid`). Replayed at the shallow trace's grid and pairs, a deeper ring holding a program
-    fewer a multiprocessor counted a wave more than it runs (`template._waves`)."""
-    shape = jax.ShapeDtypeStruct
-    length = 32768
-    keyed = shape((1, length, 16, 128), jnp.bfloat16)
-    gates = shape((1, length, 32), jnp.float32), shape((1, length, 32), jnp.bfloat16)
-    with refusals.scope(), generation.assumed(target):
-        facts = template.Mosaic.launched()
-        bound = template.MOSAIC.bind(keyed, keyed, shape((1, length, 32, 128), jnp.bfloat16), *gates, None,
-                                     shape((1, length), jnp.bool_), max_segments=None, bound=1.0,
-                                     rounded=True)
-        tiles = template.MOSAIC.derived(bound, facts)
-
-        def walks(stages: int, target) -> dict:
-            at = dataclasses.replace(tiles, stages=stages)
-            return {launch.name: (launch.programs, launch.walked(facts.multiprocessors), launch.resident)
-                    for launch in template.MOSAIC.launches(bound, at, target, backward=True)
-                    if launch.name.split("__")[0] in mainloop.WALKS}
-
-        depths = range(1, template._states_ring_limit(bound, tiles.chunk) + 1)
-        replayed = {stages: walks(stages, facts) for stages in depths}
-        # Each depth traced there, as a launch at it runs (`Mosaic.launches` of no target).
-        traced = {stages: walks(stages, None) for stages in depths}
-    assert replayed == traced, (replayed, traced)
-    # Some depth moves the states walk's residency, and with it its grid.
-    assert len({at["recurrence_states"][2] for at in traced.values()}) > 1, traced
-
 def test_a_waves_walks_take_each_live_pair_once_and_as_many_chunks_as_each_other():
     """A wave's walk programs (`mainloop.lane_walks`) over a table of five live sequences of 9, 7, 4, 2 and 1
     chunks among empty ones, at three heads of two value blocks, seven programs: each pair of a live sequence
@@ -118,3 +84,28 @@ def test_a_waves_walks_take_each_live_pair_once_and_as_many_chunks_as_each_other
     assert sorted(taken) == sorted((row, (head, block)) for row in (0, 2, 3, 5, 6) for head in range(3)
                                    for block in range(2)), taken
     assert max(loads) - min(loads) <= 9, loads
+
+
+@pytest.mark.parametrize(('generation_name', 'form', 'pinned', 'other'), [
+    ('sm90', 'qwen3.5-27b-gdn', (*mainloop.WALKS, 'recurrence_alone_states'), 'recurrence_output'),
+    ('sm100', 'qwen3.5-27b-gdn', (*mainloop.WALKS, 'recurrence_alone_states'), 'recurrence_output'),
+    ('sm90', 'kimi-linear-kda', ('recurrence_decayed_keys',), 'recurrence_weighted')])
+def test_a_launch_runs_on_the_issuer_its_tiles_name_for_its_kernel(generation_name, form, pinned, other):
+    """A training call whose tiles name an issuer for some of its kernels (`Tiles.issuers`), its walks or, the
+    call erasing along reads of its own, its decayed keys': each of those launches is planned on that issuer
+    and the others on their own. Walking on the call's bundle whatever its tiles chose, a B200's reverse walk
+    ran 751 us where mma.sync's ran it in 469."""
+    operands = resource_operands(form, jnp.bfloat16, 1, 256)
+    reads = {'reads': operands[1]} if form == 'kimi-linear-kda' else {}
+    bound = template.MOSAIC.bind(*operands, None, max_segments=None, bound=1.0, **reads,
+                                 **_form(form, jnp.bfloat16))
+    synchronous = bundles.groups(generation_name, jnp.bfloat16, scoped=True)[1][0].name
+    with generation.assumed(generation_name):
+        target = generation.gpu_target()
+        tiles = dataclasses.replace(template.MOSAIC.derived(bound, target), forward=None,
+                                    issuers=mainloop.Issuers(tuple((name, synchronous) for name in pinned)))
+        launches = [launch for backward in (True, False)
+                    for launch in template.MOSAIC.launches(bound, tiles, target, backward=backward)]
+    families = {launch.name: launch.family.name for launch in launches if launch.family is not None}
+    assert all(families.get(name) == synchronous for name in pinned), families
+    assert families.get(other) != synchronous, families

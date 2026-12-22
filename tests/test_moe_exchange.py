@@ -572,22 +572,20 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
     class _RecipeProject:
         accepts_mxfp8 = recipe == "mxfp8"
 
-        def __init__(self, expected_mx: bool | None = None, seen_mx: list[bool] | None = None):
-            self.expected_mx = expected_mx
-            self.seen_mx = seen_mx
+        def __init__(self, expected_mx: bool | None = None, gain: jax.Array | None = None):
+            # One expecting `MxFp8` rows takes them alone (`MxFp8Only`), an inference callback's form.
+            self.expected_mx, self.gain, self.mxfp8_only = expected_mx, gain, expected_mx is True
 
         def __call__(self, rows, sizes, ids, banks):
             del ids
             is_mx = isinstance(rows, formats.MxFp8)
-            if self.seen_mx is not None:
-                self.seen_mx.append(is_mx)
             if self.expected_mx is not None:
                 assert is_mx is self.expected_mx, (
                     f"expected MxFp8={self.expected_mx}, got {type(rows).__name__}")
             with projection_role("experts"):
                 out = projections.recipe_projection(rows, banks, sizes, out_dtype=x.dtype)
             assert out is not None, "the recipe takes the experts"
-            return out, ()
+            return out if self.gain is None else (out * self.gain).astype(out.dtype), ()
 
     project = _RecipeProject()
 
@@ -615,11 +613,10 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
             _check_wired_capacity(dispatched, mesh=mesh, placed=placed, given=given, banks=banks,
                                   x=x, landed=landed, recipe=recipe, capacity=capacity)
             if recipe == "mxfp8":
-                # Row 18808 / 18922: differentiated training never traces the wired MxFp8 arm, while forward
-                # wired execution passes typed `MxFp8` rows directly without decoding.
-                seen_mx: list[bool] = []
+                # Rows 18808, 18922, 19144: differentiated training never traces the wired MxFp8 arm, while
+                # typed-only forward MXFP8 inference never traces the inactive raw-row arm.
                 mx_only = jax.jit(jax.shard_map(
-                    functools.partial(make_dispatched(_RecipeProject(seen_mx=seen_mx)), wire="mxfp8",
+                    functools.partial(make_dispatched(_RecipeProject(expected_mx=True)), wire="mxfp8",
                                       capacity=capacity),
                     mesh=mesh, in_specs=P("expert"), out_specs=P("expert"), check_vma=False))
                 plain_map = jax.shard_map(
@@ -631,8 +628,17 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
                     argnums=(0, 1)))
                 x_sh, b_sh = jax.device_put(x, placed), jax.device_put(banks, placed)
                 mx_only(x_sh, given[0], b_sh, given[1])
-                assert True in seen_mx, seen_mx
                 plain_only(x_sh, b_sh)
+
+                # A typed-only callback closing over a scalar its jitted forward traces stages no raw-row arm:
+                # a traced capture is no derivative's (row 19144's review).
+                def gained(r, i, b, w, gain, capacity=capacity):
+                    return jax.shard_map(
+                        functools.partial(make_dispatched(_RecipeProject(expected_mx=True, gain=gain)),
+                                          wire="mxfp8", capacity=capacity),
+                        mesh=mesh, in_specs=P("expert"), out_specs=P("expert"), check_vma=False)(r, i, b, w)
+
+                jax.jit(gained)(x_sh, given[0], b_sh, given[1], jnp.float32(2.0))
     if recipe == "mxfp8" and exchange == "rows":
         _check_pipelined_overflow_closure_gain()
 
@@ -751,12 +757,10 @@ def _check_warmed_jit_mxfp8_raw_only_gain(pipe_mesh, idx_raw, rng) -> None:
                     assert isinstance(self.meta, _MetaDict) and isinstance(self.items, _MetaList)
                     (cur_bank,) = params
                     local_ids = jnp.clip(expert_ids % cur_bank.shape[0], 0, cur_bank.shape[0] - 1)
-                    if isinstance(rows, formats.MxFp8):
-                        return jnp.einsum("nd,nde->ne", rows.decoded(jnp.bfloat16),
-                                          cur_bank[local_ids]).astype(jnp.bfloat16), ()
-                    raw = jnp.einsum("nd,nde->ne", rows, cur_bank[local_ids]).astype(jnp.float32)
                     bound = ambient_gain.get()
                     assert bound is not None
+                    inputs = rows.decoded(jnp.bfloat16) if isinstance(rows, formats.MxFp8) else rows
+                    raw = jnp.einsum("nd,nde->ne", inputs, cur_bank[local_ids]).astype(jnp.float32)
                     return (self.helper(raw) * gain_in * bound).astype(jnp.bfloat16), ()
 
             tok = ambient_gain.set(ctx_in)

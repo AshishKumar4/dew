@@ -93,7 +93,8 @@ class Candidate:
     arguments: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
     """Total argument bytes including the placed batch, by device."""
     traced: jcore.Jaxpr | None = None
-    """Trace supplying named residuals for the forecast."""
+    """Trace supplying named residuals for the forecast, and the residuals its producers offered
+    (`keeping.priced_saves`)."""
     share: float = 1.0
     """The share of a microbatch's rows a device holds, its batch's leading leaf as placed."""
     queued: int = 0

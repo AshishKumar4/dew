@@ -1460,19 +1460,19 @@ class OuterProgram:
     def compiled_with(
         self, args: tuple, kwargs: dict, *,
         lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered],
-        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+        pool_gather: Callable[[_records.JSON], list] | None = None,
     ) -> jax.stages.Compiled:
-        """`compiled` lowering through `lower_with` (e.g. `tuning_run.tune`) without importing `tuning_run`
-        into `options.py`'s store digest closure (row 18968)."""
+        """`compiled` lowering (and any spill relowering) through `lower_with` (e.g. `tuning_run.tune`)
+        without importing `tuning_run` into `options.py`'s store digest closure (rows 18968, 19211)."""
         executable, _, accepted = self._compiled_digested(
-            args, kwargs, lower_with=lower_with, relower_context=relower_context)
+            args, kwargs, lower_with=lower_with, pool_gather=pool_gather)
         _facts.replay(accepted.reads)
         return executable
 
     def _compiled_digested(
         self, args: tuple, kwargs: dict, joined: _Trace | None = None, *,
         lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
-        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+        pool_gather: Callable[[_records.JSON], list] | None = None,
     ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`compiled`, the digest its collection holds it by within `collecting` (None elsewhere, and for a
         program none can state), its kept program's jit, the launches refused as it traced
@@ -1482,14 +1482,14 @@ class OuterProgram:
         compiled, which `dew.training.compiler.HostStartup` reads by backend."""
         with spanning(self.called) as span:
             executable, digest, settled = self._compiled_spanned(
-                span, args, kwargs, joined, lower_with=lower_with, relower_context=relower_context)
+                span, args, kwargs, joined, lower_with=lower_with, pool_gather=pool_gather)
             span.executable = executable
         return executable, digest, settled
 
     def _compiled_spanned(
         self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None, *,
         lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
-        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+        pool_gather: Callable[[_records.JSON], list] | None = None,
     ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
         from dew.nn.kernels.templates import compiling
@@ -1533,10 +1533,12 @@ class OuterProgram:
         kept_from: list[jax.stages.Lowered] = []
 
         def relower_fn() -> jax.stages.Lowered:
-            with relower_context():
+            if lower_with is None:
                 return self._relowered(args, kwargs, relowered)
+            return lower_with(lambda: self._relowered(args, kwargs, relowered))
 
-        executable = compiling.compiled(lowered, relower=relower_fn, first=first, kept_from=kept_from)
+        executable = compiling.compiled(
+            lowered, relower=relower_fn, first=first, kept_from=kept_from, pool_gather=pool_gather)
         span.built = True
         # The program kept, a relowering's past the trace its refused config is in, or its own.
         settled = _accepted(kept_from, lowered, relowered, refused, reads)

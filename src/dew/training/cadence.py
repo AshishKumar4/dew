@@ -34,5 +34,37 @@ class Counted:
         return before < self.every <= now
 
 
-type Cadence = int | Counted | None
-"""When something recurs in a run: every that many steps, on a counted clock, or never."""
+@dataclasses.dataclass(frozen=True)
+class AtSteps:
+    """Explicit step-list evaluation cadence firing on each positive step in `steps` (e.g. `AtSteps((2, 4))`
+    or CLI `--trainer.eval-every steps:2,4`)."""
+
+    steps: tuple[int, ...]
+
+    def __post_init__(self):
+        normalized = tuple(sorted({int(step) for step in self.steps}))
+        if not normalized or normalized[0] < 1:
+            raise ValueError(f"AtSteps requires positive step numbers, got {self.steps!r}")
+        object.__setattr__(self, "steps", normalized)
+
+    def due(self, step: int) -> bool:
+        """Whether `step` is one of the scheduled evaluation steps."""
+        return step in self.steps
+
+    def before(self, limit: int | None) -> bool:
+        """Whether at least one scheduled step falls strictly before `limit`."""
+        return limit is None or self.steps[0] < limit
+
+
+def parse_step_list(value: str) -> AtSteps | None:
+    """Parse `'steps:a,b,...'` into `AtSteps`; returns None when `value` is not a step-list literal."""
+    if not value.startswith("steps:"):
+        return None
+    parts = [part.strip() for part in value[6:].split(",") if part.strip()]
+    if not parts or any(not part.isdecimal() or int(part) < 1 for part in parts):
+        raise ValueError(f"step list cadence must be positive integers 'steps:a,b,...', got {value!r}")
+    return AtSteps(tuple(int(part) for part in parts))
+
+
+type Cadence = int | Counted | AtSteps | None
+"""When something recurs in a run: every that many steps, on a counted clock, at explicit steps, or never."""

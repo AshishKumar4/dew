@@ -16,7 +16,8 @@ from tool_support import load
 @pytest.mark.parametrize(("model", "layouts", "seeds", "window"), [
     ("dense_dpo", ("fsdp4",), 64, 1),
     ("jepa", ("data4_explicit",), 128, 2),
-    ("looped_gathered", ("fsdp4", "fsdp2_explicit"), 64, 1),
+    # A dense loop's block read gathered over the axes its tokens split too: fsdp beside a sequence split.
+    ("looped_gathered", ("fsdp4", "fsdp2_explicit", "fsdp2_sequence2"), 64, 1),
     ("mla_dpo", ("sequence4",), 16, 1),
 ])
 def test_each_layout_of_a_model_matches_one_device_or_is_refused(model, layouts, seeds, window, tmp_path):

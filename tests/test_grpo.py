@@ -780,10 +780,19 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         centered_heads_valid(float_heads)
     with pytest.raises(ValueError):
         centering.admit(float_heads)
-    # Rows 19088, 19089, 19191: `aligned_local_chunks` preserves per-shard coordinates (including diagonal
-    # 2x2 data x sequence shards) and reshards complementary partial shardings onto a common ownership plan,
-    # while `Field.bounded` checks device batches with a 2-scalar reduction outside `executable_only`.
+    _check_aligned_local_chunks_and_bounded_media()
+
+    # Sparse `Observe(1000, ...)` with `DeviceStep` does not drain `read_taken` on non-due steps.
+    _check_sparse_observe_device_step_drains()
+
+
+def _check_aligned_local_chunks_and_bounded_media() -> None:
+    """Rows 19088, 19089, 19191, 19282: `aligned_local_chunks` preserves per-shard coordinates (including
+    diagonal 2x2 data x sequence shards) and reshards complementary partial shardings onto a common ownership
+    plan, decided as one answer for the pool, while `Field.bounded` checks device batches with a 2-scalar
+    reduction outside `executable_only`."""
     from types import SimpleNamespace
+    from typing import NamedTuple
 
     from dew.inputs.spec import Field
     from dew.nn import inputs as inputs_mod
@@ -794,23 +803,34 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
     img_key = MEDIA_INDEX_FIELDS[0]
     tok_arr = jnp.asarray([[1, 2, 99, 4], [3, 4, 5, 6], [6, 7, 8, 99], [9, 10, 11, 12]], jnp.int32)
     img_idx = np.asarray([[-1, -1, 0, -1], [-1, -1, -1, -1], [-1, -1, -1, 1], [-1, -1, -1, -1]], np.int32)
+
+    class Device(NamedTuple):
+        id: int
+        process_index: int
+
+    def held(values, indices, processes=(0, 0)):
+        # An array split over a pool, its shards `indices`, one a device, each on its process: those of this
+        # process (0) addressable.
+        placed = dict(zip((Device(index, process) for index, process in enumerate(processes)), indices,
+                          strict=True))
+        return SimpleNamespace(
+            shape=values.shape, ndim=values.ndim, size=values.size, dtype=values.dtype,
+            is_fully_addressable=False,
+            sharding=SimpleNamespace(devices_indices_map=lambda shape: placed),
+            addressable_shards=[SimpleNamespace(index=index, data=values[index])
+                                for device, index in placed.items() if device.process_index == 0])
+
     # Diagonal 2x2 shards: row block 0..2 owns cols 0..2, row block 2..4 owns cols 2..4 (different columns!).
-    fake_diag_tok = SimpleNamespace(
-        shape=tok_arr.shape, ndim=tok_arr.ndim, size=tok_arr.size, dtype=tok_arr.dtype,
-        is_fully_addressable=False,
-        addressable_shards=[
-            SimpleNamespace(index=(slice(0, 2), slice(0, 2)), data=tok_arr[:2, :2]),
-            SimpleNamespace(index=(slice(2, 4), slice(2, 4)), data=tok_arr[2:, 2:]),
-        ],
-    )
-    fake_partial_media = SimpleNamespace(
-        shape=img_idx.shape, ndim=img_idx.ndim, size=img_idx.size, dtype=img_idx.dtype,
-        is_fully_addressable=False,
-        addressable_shards=[
-            SimpleNamespace(index=(slice(0, 2), slice(0, 4)), data=img_idx[:2]),
-            SimpleNamespace(index=(slice(2, 4), slice(0, 4)), data=img_idx[2:]),
-        ],
-    )
+    fake_diag_tok = held(tok_arr, [(slice(0, 2), slice(0, 2)), (slice(2, 4), slice(2, 4))])
+    fake_partial_media = held(img_idx, [(slice(0, 2), slice(0, 4)), (slice(2, 4), slice(0, 4))])
+    # Row 19282: whether a companion reshards is the pool's one answer, read off every process's shards: a
+    # process whose own shards line up (process 0's companion holds every row) reshards beside a peer whose do
+    # not (process 1's holds the rows of process 0's anchor shard), as that peer does.
+    rows = [(slice(0, 2), slice(0, 4)), (slice(2, 4), slice(0, 4))]
+    anchor_pooled = held(tok_arr, rows, processes=(0, 1))
+    assert inputs_mod._owned_alike(anchor_pooled, held(img_idx, rows, processes=(0, 1)), 2)
+    lined_here = held(img_idx, [(slice(0, 4), slice(0, 4)), rows[0]], processes=(0, 1))
+    assert not inputs_mod._owned_alike(anchor_pooled, lined_here, 2)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(inputs_mod, "_is_partial_array",
                    lambda obj: obj is fake_diag_tok or obj is fake_partial_media)
@@ -830,9 +850,13 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
     b_data = jax.device_put(jnp.asarray(img_idx), sh_data)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(inputs_mod, "_is_partial_array", lambda obj: isinstance(obj, jax.Array))
+        # This process holds its first shard alone, as a pool of one device a process holds it.
         mp.setattr(inputs_mod, "_dedup_shards",
                    lambda arr: {tuple(p.start or 0 for p in arr.addressable_shards[0].index): (
                        arr.addressable_shards[0].index, arr.addressable_shards[0])})
+        mp.setattr(inputs_mod, "_owned_boxes", lambda leaf, axes: {
+            device.id: [inputs_mod._slice_bounds(index, leaf.shape, axes)]
+            for device, index in leaf.sharding.devices_indices_map(leaf.shape).items()})
         comp_chunks = aligned_local_chunks({"a": a_seq, "b": b_data})
     assert len(comp_chunks) == 1
     sl0, ch0 = comp_chunks[0]
@@ -844,9 +868,6 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
     field_mm.bounded(mi)
     with executable_only():
         field_mm.bounded(mi)
-
-    # Sparse `Observe(1000, ...)` with `DeviceStep` does not drain `read_taken` on non-due steps.
-    _check_sparse_observe_device_step_drains()
 
 
 def _check_sparse_observe_device_step_drains() -> None:

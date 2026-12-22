@@ -120,7 +120,9 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
         return None if jump.rung == release else 1
 
     fake.jumped, fake.asked_jump = jumped, asked_jump
+    # Its start asks no other effort (`at_default_effort`: one compiling at a single device's).
     fake.at, fake.floored = (lambda rung: None), (lambda *args: None)
+    fake.at_default_effort = lambda start, ask: None
     split, _ = FitSearch.jumps(fake, start, None, narrow=True, group=None, candidates=(1,), named=["start"],
                                ask=None, parted=lambda rung: None)
     assert split == 1 and fake.asked == [start, release, recomputing], fake.asked
@@ -589,6 +591,140 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
                            + rows_of(x).sum())(jnp.ones((8, 4), jnp.float32), jnp.ones((8, 4), jnp.float32))
     state = state.jaxpr
     assert named_saves(state, 0.5) == {}
+
+
+def _mx_projection_step(retained: tuple[str, ...], generation: str = "sm100"):
+    """An MX projection's step (its product and both gradients) over a B200's shapes, traced for a GPU of
+    `generation` with `retained` the names its rung keeps (`recomputing`)."""
+    from dew.nn.kernels import generation as gpus, projections
+    from dew.nn.residuals import recomputing
+
+    shapes = ((384, 256), (1, 256, 128), (384, 128))
+    blocks = jnp.asarray([3], jnp.int32)
+
+    def step(x, w, cotangent):
+        project = functools.partial(projections.mxfp8_projection, group_blocks=blocks, out_dtype=jnp.bfloat16)
+        out, pull = jax.vjp(project, rows_of(x), w)
+        return out, pull(cotangent)
+
+    with (recomputing((), retained=retained), gpus.assumed(generation),
+          jax.default_device(gpus.compile_only_gpus(generation)[0])):
+        return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
+
+
+def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_split_and_its_matrixs_whole():
+    """A rung keeping an MX projection's codes (`Residual.MX_CODES`, `RematPolicy(save=("mx_codes",))`), on a
+    B200: the walk prices the rows' codes, coded transposed off the rows' lead, at a split's share of the
+    rows, and the matrix's codes whole at every split (`keeping.CODED`), where it read the name as unpriced
+    and no plan weighed it against the room it takes."""
+    from dew.nn.residuals import Residual
+    from dew.training.keeping import named_saves
+
+    jaxpr = _mx_projection_step((Residual.MX_CODES,))
+    priced = {ratio: named_saves(jaxpr, 1.0, ratio)[Residual.MX_CODES][0] for ratio in (1.0, 0.5)}
+    rows = 2 * (priced[1.0] - priced[0.5])
+    matrix = priced[1.0] - rows
+    assert 384 * 256 <= rows < 2 * 384 * 256 and 256 * 128 <= matrix < 2 * 256 * 128, priced
+
+
+def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_keeps_them():
+    """An MX projection's step at a rung keeping nothing codes none of its operands for its backward in its
+    forward (`projections._held_codes`), so its trace marks no codes; its producer offers them as it traces
+    (`residuals.offer`, a step keeping them offering none), priced off that trace as a rung keeping them
+    prices them (`keeping.priced_saves`): the rows' codes at a split's share, the matrix's whole. A planner
+    keeping beside a place's saves chooses them within its room off the offer, lowering no step to price
+    them (`FitSearch.kept`, rows 19320, 19329, 19356), asking nothing where no producer offered; over a
+    pool, the names every process keeps, a peer without room offering none."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from dew.nn.residuals import Residual
+    from dew.training.keeping import named_saves, priced_saves
+    from dew.training.ladder import Rung
+    from dew.training.planning import FitSearch
+
+    model = CausalTransformer(vocab_size=8, emb_features=8, num_layers=1, num_heads=1, mlp_features=8,
+                              max_seq_len=4, remat=REMAT_POLICIES["full"])
+    place = Rung((model,), None, fused=False, xla_defaults=False, narrow=False)
+    plain, keeping_codes = (_mx_projection_step(names) for names in ((), (Residual.MX_CODES,)))
+    named, offers = priced_saves(plain, 1.0)
+    assert Residual.MX_CODES not in named and Residual.MX_CODES in offers, (named, offers)
+    assert Residual.MX_CODES not in priced_saves(keeping_codes, 1.0)[1]
+    # An H100's MX product decodes its gradient's operands off the template, holding no codes at any rung,
+    # so it offers none, its route asked of shapes alone (row 19329).
+    assert Residual.MX_CODES not in priced_saves(_mx_projection_step((), "sm90"), 1.0)[1]
+    # The offer holds what keeping them holds, at every split's share of the rows.
+    for ratio in (1.0, 0.5):
+        assert (priced_saves(plain, 1.0, ratio)[1][Residual.MX_CODES][0]
+                == named_saves(keeping_codes, 1.0, ratio)[Residual.MX_CODES][0])
+    held = offers[Residual.MX_CODES][0]
+
+    def kept(gather, room: int, traced=plain) -> list[tuple[str, int]]:
+        # A search holding no lowering: one priced off another step would raise.
+        search = SimpleNamespace(gather=gather)
+        return FitSearch.kept(search, place, SimpleNamespace(traced=traced, share=1.0), room, 1.0)
+
+    assert kept(lambda value: [value], 1 << 40) == [(Residual.MX_CODES, held)]
+    assert kept(lambda value: [value], held - 1) == []
+    # A step no producer offered a name of (row 19329): nothing asked.
+    unoffered = jax.make_jaxpr(lambda x: x * 2)(jax.ShapeDtypeStruct((4, 4), jnp.float32)).jaxpr
+    assert kept(lambda value: [value], 1 << 40, unoffered) == []
+
+    meeting, said, rooms = threading.Barrier(2), [None, None], (1 << 40, 0)
+
+    def of(rank: int) -> list[tuple[str, int]]:
+        def gather(value):
+            said[rank] = value
+            meeting.wait(timeout=60)
+            heard = list(said)
+            meeting.wait(timeout=60)
+            return heard
+        return kept(gather, rooms[rank])
+
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(of, range(2))) == [[], []]
+
+
+def test_a_swiglu_feed_forward_offers_its_gated_product_and_a_short_room_lowers_nothing_to_price_it():
+    """A SwiGLU feed-forward's step at a rung keeping nothing names no gated product; its producer offers it
+    as it traces (`residuals.offer`), priced off that trace as a rung keeping it prices the name
+    (`keeping.priced_saves`). A planner whose room a miss left short of the product keeps nothing and lowers
+    no step to price it; one with the room keeps it at that price (row 19356: a lowering, certified whole,
+    made to price a residual and discarded where the room was smaller than it)."""
+    from types import SimpleNamespace
+
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.residuals import Residual, recomputing
+    from dew.training.keeping import named_saves, priced_saves, saving
+    from dew.training.ladder import Rung
+    from dew.training.planning import FitSearch
+
+    layer = GatedMLP(hidden_features=16, out_features=8, dtype=jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((32, 8), jnp.bfloat16)
+    params = jax.eval_shape(lambda: layer.init(jax.random.key(0), jnp.zeros(rows.shape, rows.dtype)))
+
+    def step(retained: tuple[str, ...]):
+        def loss(weights, x):
+            return jnp.asarray(layer.apply(weights, rows_of(x)), jnp.float32).sum()
+        with recomputing((), retained=retained):
+            return jax.make_jaxpr(jax.grad(loss))(params, rows).jaxpr
+
+    plain, keeping_product = step(()), step((Residual.GATED_PRODUCT,))
+    named, offers = priced_saves(plain, 1.0)
+    assert Residual.GATED_PRODUCT not in named and Residual.GATED_PRODUCT in offers, (named, offers)
+    assert Residual.GATED_PRODUCT not in priced_saves(keeping_product, 1.0)[1]
+    held = named_saves(keeping_product, 1.0)[Residual.GATED_PRODUCT][0]
+    assert offers[Residual.GATED_PRODUCT][0] == held == 32 * 16 * 2, (offers, held)
+    # A place already saving each name the step marks, the product the one value left to keep beside them.
+    model = CausalTransformer(vocab_size=8, emb_features=8, num_layers=1, num_heads=1, mlp_features=8,
+                              max_seq_len=4, remat=REMAT_POLICIES["full"])
+    place = Rung(saving((model,), list(named)), None, fused=False, xla_defaults=False, narrow=False)
+    # A search holding no lowering: one made to price the product would raise.
+    search = SimpleNamespace(gather=lambda value: [value])
+    candidate = SimpleNamespace(traced=plain, share=1.0)
+    assert FitSearch.kept(search, place, candidate, held - 1, 1.0) == []
+    assert FitSearch.kept(search, place, candidate, held, 1.0) == [(Residual.GATED_PRODUCT, held)]
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():

@@ -8,7 +8,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
 import jax.extend.core as jcore
@@ -21,7 +21,7 @@ from dew.nn import programs
 from dew.nn.backbones.decoder_block import RematPolicy, Rematted
 from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
 from dew.nn.protocols import RecomputeStatement, StatesRecompute
-from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, RESIDUALS, Residual
+from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, RESIDUALS, Residual, offered_p
 
 MICROBATCH_ROWS = "microbatch_rows"
 """The name the step gives each array of the microbatch it reads (`dew.training.distributed.microbatch`): the
@@ -253,9 +253,20 @@ def named_saves(jaxpr: jcore.Jaxpr, share: float, ratio: float = 1.0) -> dict[st
     logical shares, a device's buffers' authority its compile's (`dew.training.live_buffers`), at `ratio`
     of the traced rows (a finer split's), a value the rows lead only beside a fill of their extent charged
     whole (`_leans_on_fill`)."""
+    return priced_saves(jaxpr, share, ratio)[0]
+
+
+def priced_saves(jaxpr: jcore.Jaxpr, share: float, ratio: float = 1.0
+                 ) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]]]:
+    """`jaxpr`'s names priced as `named_saves` prices them, and the residuals its producers offered as they
+    traced it (`dew.nn.residuals.offer`: one they keep only where its rung keeps its name, a gated
+    feed-forward's product or an MX product's codes), each priced alike: the residual's rows those of the
+    value its producer marked, its width and dtype the offer's, and the operations making that value took,
+    so a planner chooses what to keep off the step it traced, lowering no other step (row 19356)."""
     provenance = _Provenance(share, ratio)
     provenance.walk(jaxpr, {var: Value() for var in jaxpr.invars}, 1, local=False)
-    return {named: each for named, each in provenance.found.items() if named not in provenance.unproven}
+    return ({named: each for named, each in provenance.found.items() if named not in provenance.unproven},
+            {named: each for named, each in provenance.offers.items() if named not in provenance.unproven})
 
 
 class _Provenance:
@@ -265,14 +276,18 @@ class _Provenance:
     def __init__(self, share: float, ratio: float):
         self.share, self.ratio = share, ratio
         self.found: dict[str, tuple[int, int]] = {}
+        # The residuals the step's producers offered (`dew.nn.residuals.offer`), priced as `found`'s names.
+        self.offers: dict[str, tuple[int, int]] = {}
         self.unproven: set[str] = set()
-        self.seen: set[Value] = set()
+        self.seen: set[tuple[Value, bool]] = set()
         self.makers: dict[Value, jcore.JaxprEqn] = {}
         # Each value the rows lead, by the elements of its leading axis a row holds there (`_rows_out`),
         # seeded where the step names its microbatch (`MICROBATCH_ROWS`).
         self.rowed: dict[Value, int] = {}
         # Each value alike along its leading axis, a fill of it the rows do not lead (`_rows_out`).
         self.filled: set[Value] = set()
+        # Each value the rows reach, led by them or not: what a coded name's values scale with (`CODED`).
+        self.reached: set[Value] = set()
         # Each value the rows lead only as a fill of their extent beside them does (`_rows_out`), its bytes
         # charged whole at another split: a fill's leading extent may be the rows' or a fixed one, alike in a
         # trace.
@@ -300,6 +315,8 @@ class _Provenance:
             leaning: frozenset[int] = frozenset()
             if equation.primitive is jcore.primitives.name_p:
                 self.named(equation, values, times, local=local, pricing=pricing)
+            elif equation.primitive is offered_p:
+                self.named(equation, values, times, local=local, pricing=pricing, offered=True)
             elif name in ("scan", "shard_map") or called is not None:
                 leaning = self.entered(equation, called, values, times, local=local, pricing=pricing)
             elif name == "cond":
@@ -309,23 +326,33 @@ class _Provenance:
             self.made(equation, values, leaning)
 
     def named(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value], times: int, *, local: bool,
-              pricing: bool) -> None:
-        """A name on a value: the microbatch's seeds the rows; any other prices it where the rows lead it."""
+              pricing: bool, offered: bool = False) -> None:
+        """A name on a value: the microbatch's seeds the rows; any other prices it where the rows lead it, and
+        a coded name's (`CODED`) where they reach it, at the rows' scale, or where they do not, whole at every
+        split (a matrix's codes). An `offered` residual's (`dew.nn.residuals.offer`) is priced alike, as wide
+        as its offer says, beside the names (`offers`)."""
         held = _token(values, equation.invars[0])
         values[equation.outvars[0]] = held
         aval, named = equation.invars[0].aval, equation.params["name"]
+        if offered and isinstance(aval, ShapedArray):
+            aval = ShapedArray((*aval.shape[:-1], equation.params["width"]), equation.params["dtype"])
+        coded = named in CODED and held not in self.rowed
         if named == MICROBATCH_ROWS:
             self.rowed[held] = 1
-        elif pricing and (not isinstance(aval, ShapedArray) or held not in self.rowed):
+        elif pricing and (not isinstance(aval, ShapedArray) or (held not in self.rowed and not coded)):
             self.unproven.add(named)
-        elif pricing and held not in self.seen and isinstance(aval, ShapedArray):
-            self.seen.add(held)
+        elif pricing and (held, offered) not in self.seen and isinstance(aval, ShapedArray):
+            # A value its names price once, and once more where a producer offers a residual beside it.
+            self.seen.add((held, offered))
             maker = self.makers.get(held)
-            total = self.found.get(named, (0, 0))
-            held_bytes = int(math.prod(aval.shape) * aval.dtype.itemsize * (1 if local else self.share)
-                             * (1 if held in self.tainted else self.ratio))
-            self.found[named] = (total[0] + times * held_bytes,
-                                 total[1] + times * (0 if maker is None else _made(maker)))
+            priced = self.offers if offered else self.found
+            total = priced.get(named, (0, 0))
+            scaled = held in self.reached if coded else held not in self.tainted
+            shared = 1 if local or (coded and not scaled) else self.share
+            held_bytes = int(math.prod(aval.shape) * aval.dtype.itemsize * shared
+                             * (self.ratio if scaled else 1))
+            priced[named] = (total[0] + times * held_bytes,
+                             total[1] + times * (0 if maker is None else _made(maker)))
 
     def entered(self, equation: jcore.JaxprEqn, called: jcore.Jaxpr | None, values: dict[jcore.Var, Value],
                 times: int, *, local: bool, pricing: bool) -> frozenset[int]:
@@ -382,9 +409,12 @@ class _Provenance:
             returns.append([None if each is None else self.rowed.get(each) for each in returned])
             leaning.update(index for index, each in enumerate(returned) if each in self.tainted)
             alike = [fill and each in self.filled for fill, each in zip(alike, returned, strict=True)]
+        reaches = self.reaches(equation.invars[1:], values)
         for index, out in enumerate(equation.outvars):
             values[out] = made = Value()
             self.makers[made] = equation
+            if reaches:
+                self.reached.add(made)
             led = {each[index] for each in returns} - {None}
             if len(led) == 1:
                 self.rowed[made] = led.pop()
@@ -419,9 +449,12 @@ class _Provenance:
             if kept == carried:
                 break
             carried = kept
+        reaches = self.reaches(operands, values)
         for index, (out, led) in enumerate(zip(equation.outvars, carried, strict=True)):
             values[out] = made = Value()
             self.makers[made] = equation
+            if reaches:
+                self.reached.add(made)
             if led is not None:
                 self.rowed[made] = led
                 if index in leaning:
@@ -436,10 +469,17 @@ class _Provenance:
         if led is not None:
             self.rowed[given] = led
         held = values.get(operand) if isinstance(operand, jcore.Var) else None
+        if held in self.reached or held in self.rowed:
+            self.reached.add(given)
         if held in self.tainted:
             self.tainted.add(given)
         if invariant and held in self.filled:
             self.filled.add(given)
+
+    def reaches(self, operands: Sequence, values: dict[jcore.Var, Value]) -> bool:
+        """Whether the rows reach any of `operands` (`reached`), led by them or not."""
+        return any(isinstance(var, jcore.Var) and (values.get(var) in self.reached
+                                                   or values.get(var) in self.rowed) for var in operands)
 
     def made(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value],
              leaning: frozenset[int] = frozenset()) -> None:
@@ -451,11 +491,14 @@ class _Provenance:
         fills = [isinstance(var, jcore.Var) and values.get(var) in self.filled for var in equation.invars]
         # A result of a value the rows lead only beside a fill (`tainted`), or of one beside such a fill.
         leans = any(isinstance(var, jcore.Var) and values.get(var) in self.tainted for var in equation.invars)
+        reaches = self.reaches(equation.invars, values)
         for index, out in enumerate(equation.outvars):
             if out in values:
                 continue
             values[out] = made = Value()
             self.makers[made] = equation
+            if reaches:
+                self.reached.add(made)
             if any(each is not None for each in operands) and (
                     led := _rows_out(equation, operands, index, fills)) is not None:
                 self.rowed[made] = led
@@ -508,6 +551,16 @@ def unkept(modules: Sequence[nn.Module]) -> tuple[nn.Module, ...]:
     return tuple(base(module) for module in modules)
 
 
+def unmade(named: Mapping[str, tuple[int, int]], kept: frozenset[str], offered: Mapping[str, object]
+           ) -> tuple[str, ...]:
+    """Each name a step's producers offered as they traced it (`priced_saves`' offers: one they make only
+    where its rung keeps it, an MX projection's codes or a gated feed-forward's product, and would have made
+    there) that its named values (`named_saves`, `named`) hold none of and its save lists keep none of
+    (`kept`), which a planner prices off the offer (rows 19320, 19356); a name no producer of the step
+    offered is one no trace keeping it would make, so none is asked (row 19329)."""
+    return tuple(sorted(name for name in offered if name not in named and name not in kept))
+
+
 def chosen(offered: Sequence[tuple[str, int, int]], room: int) -> list[tuple[str, int]]:
     """The names of `offered` (each with a device's bytes and the operations its making takes) kept within
     `room`, the most operations a byte first, while their bytes stay within it: those a remat policy may
@@ -528,6 +581,12 @@ class MarksResiduals(Protocol):
     """A model that names the values its layers can mark for their backward (`dew.nn.residuals.Residual`)."""
 
     def marked_residuals(self) -> frozenset[str]: ...
+
+
+CODED: frozenset[str] = frozenset({Residual.MX_CODES})
+"""The names whose values recode an operand element for element (`dew.nn.residuals`: an MX projection's codes
+and their scales), whose bytes scale with the rows where the rows reach the operand, led by them or not (a
+projection's rows coded transposed), and are whole at every split where they do not (its matrix's)."""
 
 
 RECURRENT: frozenset[str] = frozenset({Residual.SCAN, Residual.CONV, Residual.DELTA_PROJ, *DELTA_RESIDUALS,

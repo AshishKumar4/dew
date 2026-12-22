@@ -363,7 +363,7 @@ def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
     a balance window: the second continues the corpus past the rows the first trained as the balance dealt
     them (`compile._drawn_order`), so no row trains twice — both for fresh contiguous dealing and for
     indexed `Phases` resumed mid-window from a legacy `row-shard-strata` checkpoint before the boundary
-    (row 19267)."""
+    (row 19267), and restarted past the boundary from that run's position (row 19276)."""
     from dew import _position
     from dew.data.pipeline import Phases
 
@@ -412,6 +412,24 @@ def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
             for b0, b1 in zip(itertools.islice(r0, 4), itertools.islice(r1, 4), strict=True)
         ]
         assert got_split == [sorted(step) for step in leg_rest[3:]]
+
+    # A restart (`PhasedStream.restarted`, a relaxed resume's whose active phase changed) from the run's
+    # position at the boundary, where the finished phase still stands current (`at`), or one step past it,
+    # carries phase 0's saved plan in its cursor: phase 0 is ordered under its legacy dealing and phase 1
+    # continues past the rows phase 0 trained as dealt, none of them again (row 19276).
+    with contextlib.closing(indexed.train(DataPartition())) as bounded:
+        bounded.set_state(mid_p0)
+        list(itertools.islice(bounded, 2))
+        at_boundary = bounded.get_state()
+    for steps, saved in ((3, at_boundary), (4, mid_p1)):
+        with contextlib.closing(indexed.train(DataPartition())) as again:
+            cursor = again.restarted(steps, saved)
+            assert json.loads(cursor)[_position.ENVELOPE]["plan"]["phases"][0]["rules"]["balance"] == (
+                WorkBalance.LEGACY_DEALING)
+            again.set_state(cursor)
+            continued = {index for batch in itertools.islice(again, 4)
+                         for index in np.asarray(batch["index"]).tolist()}
+        assert continued.isdisjoint(index for step in leg_all[:3] for index in step), (steps, continued)
 
 
 def kept(row: dict) -> bool:
@@ -562,6 +580,12 @@ def _check_streamed_phased_legacy_dealing() -> None:
         got_srest = [np.asarray(b["index"]).tolist() for b in itertools.islice(sres, 2)]
     assert got_s1 + got_srest == p1_expected
     assert json.loads(chained_phased)[_position.STEP_PHASES]["identities"] == after_p0_ids
+    # A restart (`StepPhases.restarted`, a relaxed resume's) past the legacy-dealt phase keeps the dealing
+    # that phase's identity matched in the run's position (`matched_dealings`, row 19276), and reads on.
+    with contextlib.closing(sdata.train(DataPartition())) as again:
+        again.set_state(again.restarted(4, after_p0))
+        assert json.loads(again.get_state())[_position.STEP_PHASES]["identities"][0] == after_p0_ids[0]
+        assert len(list(itertools.islice(again, 2))) == 2
     with contextlib.closing(sdata.train(DataPartition())) as sres2:
         sres2.set_state(chained_phased)
         assert [np.asarray(b["index"]).tolist() for b in itertools.islice(sres2, 2)] == p1_expected[1:]
@@ -1967,6 +1991,24 @@ def test_a_phased_read_refusing_a_later_phases_windows_reads_on_in_the_phase_it_
             running.set_state(json.dumps(earlier(json.loads(state))).encode())
         assert "rules.windows" in why.value.differs, why.value.differs
         assert indices(running, 4) == whole[1:]
+
+    # A restart past a finished phase an earlier Dew saved under no windows rule, its phases one global order
+    # (`Phases`, `PhasedStream.restarted`), carries no plan of that phase, whose lowering this run reads
+    # otherwise (`reads_alike`), so the restart's own cursor restores and reads on (row 19276).
+    from dew.data.pipeline import Phases
+
+    ordered = compile(Pipeline(Phases((Pipeline(Memory(corpus(100)), name="b").shuffle(3, window=8).repeat(),
+                                       Pipeline(Memory(corpus(0)), name="a").repeat()), (2, None))).batch(4),
+                      read="indexed", loading=READ)
+    with contextlib.closing(ordered.train(DataPartition())) as saving:
+        indices(saving, 3)
+        saved = saving.get_state()
+    past = json.dumps(earlier(json.loads(saved))).encode()
+    assert any(held.get("windows") == "pass-remainder" for held in plan_rules(saved))
+    assert not any(held.get("windows") for held in plan_rules(past))
+    with contextlib.closing(ordered.train(DataPartition())) as again:
+        again.set_state(again.restarted(3, past))
+        assert len(indices(again, 2)) == 2
 
 
 class Stated(pygrain.MapDataset):

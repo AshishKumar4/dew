@@ -1673,22 +1673,25 @@ class OneCycle(Peaked):
         if not 0 < rise < last:
             raise ValueError(f"a one-cycle schedule over {steps} steps with warmup fraction "
                              f"{self.warmup_fraction} has no rise or no fall; give it more steps")
-        return {"rise": rise, "last": last}
+        # Its fall's length taken where its rise is, on the host: from the two rounded to float32 as a state's
+        # operands it is another number (101 steps rising 90%: 100 less 89.9), which a run stepping the
+        # schedule a plain callable computed (an Optax `WrappedScheduleState`'s) read as this one.
+        return {"rise": rise, "last": last, "fall": last - rise}
 
     def values(self, horizons: Mapping[str, Horizon], rates: Rates | None = None
                ) -> optax.Schedule:
         rates = self.rates() if rates is None else rates
         # A fresh stated state's horizons are none (`_Rate.init`): its rate there is never stepped at.
-        rise, last = horizons["rise"], horizons["last"]
+        rise, last, fall = horizons["rise"], horizons["last"], horizons["fall"]
         held = jnp.where(jnp.asarray(rise) > 0, rise, 1)
+        falling = jnp.where(jnp.asarray(fall) > 0, fall, 1)
         # Each phase a half cosine (`anneal`); torch's own form put the run's first rate 25 times further
         # from float64 than optax's cosine decay.
         def value(count) -> jax.Array:
             # The default float: float32 in a run, float64 where a test reads the definition under x64.
             step = jnp.minimum(jnp.asarray(count, float), last)
-            fall = jnp.where(last - rise > 0, last - rise, 1)
             return jnp.where(step <= rise, anneal(rates['init_value'], rates['peak_value'], step, held),
-                             anneal(rates['peak_value'], rates['end_value'], step - rise, fall))
+                             anneal(rates['peak_value'], rates['end_value'], step - rise, falling))
 
         return value
 
