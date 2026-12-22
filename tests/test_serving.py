@@ -26,7 +26,6 @@ from serving_support import (
     assert_served_as_exact,
     assert_served_through_its_cache_as_exact,
     assert_served_to_the_bit,
-    projections_priced,
 )
 from sharded import assert_sharded
 
@@ -1394,23 +1393,6 @@ def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_
     recurrent = decoder("recurrent").clone(max_seq_len=SHARED_PAGES_FROM)
     laid = served_layout(TextGeneration(recurrent, initialized(recurrent)), SHARED_PAGES_FROM)
     assert laid is not None and laid.page_size is None
-
-
-@pytest.mark.parametrize("strategy", [None, Speculative(block=3)], ids=["sampled", "speculative"])
-def test_every_projection_a_served_step_traces_is_priced_in_a_portable_context(strategy):
-    """A paged server's admitting and decoding steps, sampled and drawing speculative blocks: every projection
-    their programs trace reads a portable price context (`options.price_context`), none left without one by
-    what a step states of its cache's reads (the slots its rows reach, `kv_cache.reaching`) and writes (a
-    staged verify), so its kernels' prices and lowerings are kept and read across processes."""
-    model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=2)
-    lone = TextGeneration(model, initialized(model, jnp.ones((1, 4), jnp.int32)),
-                          sampling=Sampling(temperature=0.0, strategy=strategy))
-    with projections_priced() as priced:
-        server = Server.from_task(lone, slots=2, capacity=64, cache=PagedKV(page_size=4, pages=40))
-        tickets = [server.submit(prompt, 9, key=key) for key, prompt in enumerate([(1, 2, 3, 4, 5), (6, 7)])]
-        server.run()
-    assert all(ticket.result() is not None for ticket in tickets)
-    assert priced and None not in priced, len(priced)
 
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():

@@ -297,6 +297,31 @@ def test_a_solvers_model_call_keeps_its_portable_context_within_marked_arithmeti
     assert None not in (*outside, marked) and marked != outside[0]
 
 
+@pytest.mark.parametrize("block", [None, 3], ids=["sampled", "speculative"])
+def test_every_projection_a_served_step_traces_is_priced_in_a_portable_context(block):
+    """A paged server's admitting and decoding steps, sampled and drawing speculative blocks: every projection
+    their programs trace reads a portable price context (`options.price_context`), none left without one by
+    what a step states of its cache's reads (the slots its rows reach, `kv_cache.reaching`) and writes (a
+    staged verify), so its kernels' prices and lowerings are kept and read across processes."""
+    from model_support import decoder, initialized
+    from serving_support import projections_priced
+
+    from dew.inference import TextGeneration
+    from dew.inference.serving import PagedKV, Server
+    from dew.sampling import Sampling, Speculative
+
+    model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=2)
+    lone = TextGeneration(model, initialized(model, jnp.ones((1, 4), jnp.int32)),
+                          sampling=Sampling(
+                              temperature=0.0, strategy=None if block is None else Speculative(block=block)))
+    with projections_priced() as priced:
+        server = Server.from_task(lone, slots=2, capacity=64, cache=PagedKV(page_size=4, pages=40))
+        tickets = [server.submit(prompt, 9, key=key) for key, prompt in enumerate([(1, 2, 3, 4, 5), (6, 7)])]
+        server.run()
+    assert all(ticket.result() is not None for ticket in tickets)
+    assert priced and None not in priced, len(priced)
+
+
 class _Attached:
     """A GPU of a running backend as a parent's step holds it: `device`'s platform, kind and id, on another
     host's process, its client no compile-only runtime's (`_devices.deviceless`)."""
