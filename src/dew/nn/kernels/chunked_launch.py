@@ -15,7 +15,7 @@ read them alike.
 import dataclasses
 import functools
 from collections.abc import Mapping
-from typing import ClassVar, NamedTuple
+from typing import ClassVar, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -767,24 +767,34 @@ class ForkedChunks:
         return entry_write(jnp.moveaxis(key, 1, 2), jnp.moveaxis(value, 1, 2), weighed[..., None, None])
 
 
+PrefixForm = Literal["fp32", "float64", "compensated"]
+"""How a chunk's decay prefix accumulates forward (`recurrence.cumulated`): summed and scaled in fp32, fla's
+own (a call taking the fast forms' numbers); in float64 and rounded once to fp32; or that float64 sum as its
+fp32 rounding beside the remainder below it, two outputs (`algebra.apart`)."""
+
+
 def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, scale: float | None,
-                   reverse: bool):
-    """fla's `chunk_local_cumsum_scalar_kernel` (fla/ops/utils/cumsum.py:33-73) for one chunk of one
-    head, of each column of a gate per key dimension (fla's vector kernel, :90-133) too: forward, fla's
-    inclusive cumulative sum over its tokens and its `scale`, in float64 and rounded once to fp32 (fla's
-    fp32 sum and its fp32 scaling put Kimi delta attention's final memory farther from float64, against
-    fla's recorded torch's, than this does); every kernel takes the difference
-    of two positions as a range's exponent. With a second output (`rest`), the float64 sum's remainder
-    below its fp32 rounding, so a range's exponent is the his' difference and the los' (`algebra.apart`):
-    a steep step's rounding otherwise loses the mild steps after it. `reverse`, the decay's gradient,
-    sums from the end token by token in fp32, as fla's reverse cumulative sum does; under the run's accurate
-    forms (`generation.exact_sums`) compensated, each running sum a `(hi, lo)` pair (`compensated_add`)
-    stored rounded once."""
+                   reverse: bool, form: PrefixForm):
+    """fla's `chunk_local_cumsum_scalar_kernel` (fla/ops/utils/cumsum.py:33-73) for one chunk of one head, of
+    each column of a gate per key dimension (fla's vector kernel, :90-133) too: forward, fla's inclusive
+    cumulative sum over its tokens and its `scale`, in its `form` (`PrefixForm`): in fp32 as fla's for a call
+    taking the fast forms' numbers (row 19562), else in float64 and rounded once to fp32 (fla's fp32 sum and
+    its fp32 scaling put Kimi delta attention's final memory farther from float64, against fla's recorded
+    torch's, than this does); every kernel takes the difference of two positions as a range's exponent.
+    Compensated, a second output (`rest`), the float64 sum's remainder below its fp32 rounding, so a range's
+    exponent is the his' difference and the los' (`algebra.apart`): a steep step's rounding otherwise loses
+    the mild steps after it. `reverse`, the decay's gradient, sums from the end token by token in fp32, as
+    fla's reverse cumulative sum does; under the run's accurate forms (`generation.exact_sums`) compensated,
+    each running sum a `(hi, lo)` pair (`compensated_add`) stored rounded once."""
     start, count = _chunk_of(chunk_ref, chunk, aligned)
     if not reverse:
         @pl.when(count > 0)
         def _():
             tokens = read_rows(_rows(s_ref, start, chunk), count)
+            if form == "fp32":
+                total = jnp.cumsum(tokens.astype(jnp.float32), axis=0)
+                write_rows(_rows(o_ref, start, chunk), count, total if scale is None else total * scale)
+                return
             with jax.enable_x64():
                 total = jnp.cumsum(tokens.astype(jnp.float64), axis=0)
                 total = total if scale is None else total * scale
@@ -818,7 +828,7 @@ def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, sc
 class ChunkLocalCumsum(_Launch):
     """`recurrence.cumulated`'s launch (tuning.KernelOp), fla's `chunk_local_cumsum`."""
 
-    revision: int = 2
+    revision: int = 3
 
     NAME = "cumulated"
     KEYS, VALUES = None, None
@@ -826,7 +836,7 @@ class ChunkLocalCumsum(_Launch):
 
     def _fwd(self, g: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
              scale: float | None, reverse: bool, interpret: bool, config: Tiles,
-             compensated: bool = False, return_residuals: bool = False):
+             form: PrefixForm = "float64", return_residuals: bool = False):
         spans = Sequences(chunk_spans, sequence_spans)
         batch, length, heads, *columns = (int(size) for size in g.shape)
         aligned = _aligned(spans, batch, length, chunk)
@@ -834,10 +844,12 @@ class ChunkLocalCumsum(_Launch):
         blocks = [min(64, width) for width in columns]
         tiles = [width // block for width, block in zip(columns, blocks, strict=True)]
         spec = pl.BlockSpec((batch * length, None, *blocks), lambda i_t, h, *i_k: (0, h, *i_k))
+        compensated = form == "compensated"
         outputs = 1 + compensated
         out = triton_call(
             config, interpret,
-            functools.partial(_cumsum_kernel, chunk=chunk, aligned=aligned, scale=scale, reverse=reverse),
+            functools.partial(_cumsum_kernel, chunk=chunk, aligned=aligned, scale=scale, reverse=reverse,
+                              form=form),
             grid=(spans.chunks.shape[0], heads, *tiles),
             in_specs=[_CHUNK, spec], out_specs=[spec] * outputs,
             out_shape=[jax.ShapeDtypeStruct((batch * length, heads, *columns), jnp.float32)] * outputs,

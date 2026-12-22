@@ -108,34 +108,36 @@ def test_a_gated_delta_net_on_fla_matches_it_on_xla(dtype):
                     truth_fn=on(wide, port=False))
 
 
-@pytest.mark.parametrize(("per_key", "dtype", "precision", "forms", "bound", "words", "separated"), [
-    (False, jnp.bfloat16, "default", "fast", None, 1, False),
-    (False, jnp.float32, "default", "fast", None, 1, False),
-    (False, jnp.float32, "highest", "fast", None, 2, True),
-    (True, jnp.bfloat16, "default", "fast", None, 1, False),
-    (True, jnp.float32, "default", "fast", None, 1, False),
-    (True, jnp.float32, "highest", "fast", None, 2, True),
-    (True, jnp.float32, "highest", "fast", -5.0, 1, True),
-    (True, jnp.bfloat16, "default", "accurate", -5.0, 1, True),
-    (True, jnp.bfloat16, "default", "accurate", None, 1, True),
-    (True, jnp.float32, "default", "accurate", None, 2, True)],
+@pytest.mark.parametrize(("per_key", "dtype", "precision", "forms", "bound", "form"), [
+    (False, jnp.bfloat16, "default", "fast", None, "fp32"),
+    (False, jnp.float32, "default", "fast", None, "fp32"),
+    (False, jnp.float32, "highest", "fast", None, "compensated"),
+    (True, jnp.bfloat16, "default", "fast", None, "fp32"),
+    (True, jnp.float32, "default", "fast", None, "fp32"),
+    (True, jnp.float32, "highest", "fast", None, "compensated"),
+    (True, jnp.float32, "highest", "fast", -5.0, "float64"),
+    (True, jnp.bfloat16, "default", "accurate", -5.0, "float64"),
+    (True, jnp.bfloat16, "default", "accurate", None, "float64"),
+    (True, jnp.float32, "default", "accurate", None, "compensated")],
     ids=["gated delta rule bf16", "gated delta rule fp32 rounded", "gated delta rule fp32 whole",
          "kimi delta attention bf16", "kimi delta attention fp32 rounded", "kimi delta attention fp32 whole",
          "kimi delta attention fp32 whole bounded", "kimi delta attention bf16 accurate bounded",
          "kimi delta attention bf16 accurate", "kimi delta attention fp32 accurate"])
 def test_a_port_call_reads_its_decay_prefix_in_the_templates_words_and_form(per_key, dtype, precision, forms,
-                                                                            bound, words, separated):
+                                                                            bound, form):
     """A port call's training (`fla_rule`'s forward and reverse) on an A100 cumulates its decay's prefix in
     the words the template's rule gives its call (`fla_gdn.prefix_limbs`, `mainloop.prefix_limbs`): one,
     fla's, where it takes the run's fast forms' numbers (`recurrence_chunk.fast_rounding`: a 16-bit call's
     under the fast forms, an fp32 call's at the default precision, its products TF32 as fla's), where a
     layer's decay bound holds a chunk's prefix (Kimi delta attention's -5 a token) or where a 16-bit call's
     decays a key dimension are clamped; two, compensated, for an fp32 call's unbounded decays its run keeps
-    whole. Its decays are each one fp32 exponent of the prefix's differences, no launch reading a low part
-    (`g_lo`), where it takes the fast forms' numbers alone; under the accurate forms, or at 'highest', every
-    launch reading the prefix reads its words separated, one word's too, as the template's
-    (`mainloop.Call.plain_decays`; row 17525)."""
+    whole. Where it takes the fast forms' numbers its one word is summed and scaled in fp32 as fla's, no
+    float64 value in its launch (row 19562), and its decays are each one fp32 exponent of the prefix's
+    differences, no launch reading a low part (`g_lo`); under the accurate forms, or at 'highest', its one
+    word is summed in float64 and rounded once, and every launch reading the prefix reads its words
+    separated, one word's too, as the template's (`mainloop.Call.plain_decays`; row 17525)."""
     from dew.nn.numerics import Numerics
+    from dew.nn.programs import equations
 
     q, k, v, g, beta, *_ = support.delta_operands(0, 1, 64, 1, 1, 64, 64, dtype, per_key=per_key)
 
@@ -145,13 +147,18 @@ def test_a_port_call_reads_its_decay_prefix_in_the_templates_words_and_form(per_
 
     with (generation.assumed("sm80"), generation.run_precision(Numerics(forms=forms)),
           jax.default_matmul_precision(precision), tuning.seen() as launches):
-        jax.eval_shape(jax.grad(loss, argnums=tuple(range(5))), q, k, v, g, beta)
+        traced = jax.make_jaxpr(jax.grad(loss, argnums=tuple(range(5))))(q, k, v, g, beta)
     cumulated = [launch.arguments.arguments for launch in launches
                  if isinstance(launch.op, chunked_launch.ChunkLocalCumsum)
                  and not launch.arguments.arguments["reverse"]]
-    assert [1 + held["compensated"] for held in cumulated] == [words], cumulated
+    assert [held["form"] for held in cumulated] == [form], cumulated
+    sums = [launch for launch in equations(traced.jaxpr) if launch.primitive.name == "pallas_call"
+            and "cumulated" in str(launch.params.get("name_and_src_info", ""))]
+    widths = {str(var.aval.dtype) for launch in sums for each in equations(launch.params["jaxpr"])
+              for var in each.outvars}
+    assert widths and ("float64" in widths) == (form != "fp32"), widths
     lows = [launch.arguments.arguments["g_lo"] for launch in launches if "g_lo" in launch.arguments.arguments]
-    assert lows and all((low is not None) == separated for low in lows), [launch.op for launch in launches]
+    assert lows and all((low is not None) == (form != "fp32") for low in lows), [each.op for each in launches]
 
 
 @pytest.mark.parametrize("width", [192, 256])

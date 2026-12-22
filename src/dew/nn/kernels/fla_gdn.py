@@ -60,7 +60,7 @@ from dew.nn.residuals import Residual
 
 RCP_LN2 = 1 / math.log(2)
 """1 / ln 2, fla's RCP_LN2 (whose 1.4426950216 rounds to the same fp32): its kernels take the cumulated
-decay in base 2 and exponentiate with exp2; the prefix converts in float64 (`recurrence.cumulated`)."""
+decay in base 2 and exponentiate with exp2; the prefix converts in its form (`recurrence.cumulated`)."""
 
 WIDEST = 128
 """The widest values each of the port's calls takes: its tiles are proven at the 0.8B's and 9B's
@@ -103,23 +103,12 @@ def _low_row(gl_ref, index):
     return None if gl_ref is None else _row(gl_ref, index)
 
 
-def _low_at(kernel: Callable, at: int, low) -> Callable:
-    """`kernel`, its prefix's low part's ref its `at`-th: given where the call carries a low part (`low`),
-    None in its place where it carries none (the fast forms', `bind_port`), its launch's operands one
-    fewer."""
-    if low is not None:
-        return kernel
-
-    @functools.wraps(kernel)
-    def without_low(*refs):
-        return kernel(*refs[:at], None, *refs[at:])
-
-    return without_low
-
-
-def _with_low(low) -> tuple:
-    """The low part's operand where the call carries one (`_flat`'s), none where it does not."""
-    return () if low is None else _flat(low)
+def _decays(g, g_lo, spec) -> tuple[tuple, tuple]:
+    """The decay's prefix as one launch input, its operand and its block spec alike: its whole part beside its
+    fraction where the call carries one (`g_lo`; None, the fast forms', where it carries none, `bind_port`),
+    each `_flat` and blocked by `spec`, which its kernel reads as one pair of refs `(g_ref, gl_ref)`, the
+    fraction's None where it carries none (row 19564)."""
+    return (*_flat(g), None if g_lo is None else _flat(g_lo)[0]), (spec, None if g_lo is None else spec)
 
 
 def _weighted_values(v_ref, u_ref, beta, inverse, start, taken, *, chunk: int, bv: int, exact: bool,
@@ -163,7 +152,7 @@ def _issue(exact: bool, *, ieee: bool = False):
     return lambda name, left, right: _dot(left, right, exact=exact, ieee=ieee)
 
 
-def _kkt_solve_kernel(chunk_ref, k_ref, g_ref, beta_ref, gl_ref, a_ref, *, chunk: int, aligned: bool,
+def _kkt_solve_kernel(chunk_ref, k_ref, decay_refs, beta_ref, a_ref, *, chunk: int, aligned: bool,
                       sub: int, bk: int, exact: bool):
     """fla's `chunk_gated_delta_rule_fwd_kkt_solve_kernel` (fla/ops/gated_delta_rule/chunk_fwd.py:40-
     321) for one chunk of one head: `(I + A)^-1` for `A = tril(beta_s (k_s . k_t) exp2(g_s - g_t), -1)`,
@@ -172,6 +161,7 @@ def _kkt_solve_kernel(chunk_ref, k_ref, g_ref, beta_ref, gl_ref, a_ref, *, chunk
     diagonal block; and neighbouring inverses merge as `-X_i A_ij X_j`, the merge's products at
     `_dot`'s default precision, fla's. The pairs' decays are the separated prefix's
     (`_paired`)."""
+    g_ref, gl_ref = decay_refs
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
 
     @pl.when(taken > 0)
@@ -226,16 +216,17 @@ class KktSolve(_Launch):
              return_residuals: bool = False):
         geometry = laid(k, beta, chunk_spans, sequence_spans, chunk)
         gated = geometry.gates()
+        decays, decayed = _decays(g, g_lo, gated)
         solved = triton_call(
             config, interpret,
-            _low_at(functools.partial(_kkt_solve_kernel, chunk=chunk, aligned=geometry.aligned, sub=sub,
-                                      bk=min(config.bk, geometry.width), exact=interpret), 4, g_lo),
+            functools.partial(_kkt_solve_kernel, chunk=chunk, aligned=geometry.aligned, sub=sub,
+                              bk=min(config.bk, geometry.width), exact=interpret),
             grid=(geometry.spans.chunks.shape[0], geometry.value_heads),
-            in_specs=[_CHUNK, geometry.keys(), gated, gated, *[gated] * (g_lo is not None)],
+            in_specs=[_CHUNK, geometry.keys(), decayed, gated],
             out_specs=geometry.headed(chunk),
             out_shape=jax.ShapeDtypeStruct((geometry.tokens, geometry.value_heads, chunk), k.dtype),
             name="fla_kkt_solve",
-        )(geometry.spans.chunks, *_flat(k, g, beta), *_with_low(g_lo))
+        )(geometry.spans.chunks, *_flat(k), decays, *_flat(beta))
         return solved.reshape(*k.shape[:2], geometry.value_heads, chunk), None
 
 
@@ -251,12 +242,13 @@ def kkt_solve(k, g, beta, *, g_lo=None, chunk: int = 64, sub: int = 16, spans: S
     return spanned(_KKT_SOLVE, k, g, g_lo, beta, chunk=chunk, spans=spans, sub=sub, interpret=interpret)
 
 
-def _w_u_kernel(chunk_ref, k_ref, v_ref, beta_ref, a_ref, g_ref, gl_ref, w_ref, u_ref, *, chunk: int,
+def _w_u_kernel(chunk_ref, k_ref, v_ref, beta_ref, a_ref, decay_refs, w_ref, u_ref, *, chunk: int,
                 aligned: bool, bk: int, bv: int, exact: bool):
     """fla's `recompute_w_u_fwd_kernel` (fla/ops/gated_delta_rule/wy_fast.py:39-103) for one chunk
     of one head: `u = A (v * beta)` and `w = A (k * beta * exp2(g))`, each operand rounded to its
     input dtype before the product and `A`'s product with `v` at IEEE fp32 (`allow_tf32=False`);
     `exp2(g)` of the separated prefix (`algebra.raised`)."""
+    g_ref, gl_ref = decay_refs
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
 
     @pl.when(taken > 0)
@@ -292,18 +284,18 @@ class RecomputeWU(_Launch):
         geometry = laid(k, v, chunk_spans, sequence_spans, chunk)
         spans, batch, length, _, width, value_heads, columns, _, tokens, aligned = geometry
         headed, gate = geometry.headed, geometry.gates()
+        decays, decayed = _decays(g, g_lo, gate)
         w, u = triton_call(
             config, interpret,
-            _low_at(functools.partial(_w_u_kernel, chunk=chunk, aligned=aligned, bk=min(bk, width),
-                                      bv=min(bv, columns), exact=interpret), 6, g_lo),
+            functools.partial(_w_u_kernel, chunk=chunk, aligned=aligned, bk=min(bk, width),
+                              bv=min(bv, columns), exact=interpret),
             grid=(spans.chunks.shape[0], value_heads),
-            in_specs=[_CHUNK, geometry.keys(), headed(columns), gate, headed(chunk), gate,
-                      *[gate] * (g_lo is not None)],
+            in_specs=[_CHUNK, geometry.keys(), headed(columns), gate, headed(chunk), decayed],
             out_specs=[headed(width), headed(columns)],
             out_shape=[jax.ShapeDtypeStruct((tokens, value_heads, width), k.dtype),
                        jax.ShapeDtypeStruct((tokens, value_heads, columns), v.dtype)],
             name="fla_recompute_w_u",
-        )(spans.chunks, *_flat(k, v, beta, a, g), *_with_low(g_lo))
+        )(spans.chunks, *_flat(k, v, beta, a), decays)
         return (w.reshape(batch, length, value_heads, width), u.reshape(v.shape)), None
 
 
@@ -340,7 +332,7 @@ def _kept_rows(g, low, last, slices):
     return [_raised(part(g, i), part(low, i))[:, None] for i in range(slices)]
 
 
-def _h_kernel(span_ref, k_ref, u_ref, w_ref, g_ref, h0_ref, gl_ref, h_ref, corrected_ref, ht_ref, *,
+def _h_kernel(span_ref, k_ref, u_ref, w_ref, decay_refs, h0_ref, h_ref, corrected_ref, ht_ref, *,
               chunk: int, aligned: bool, length: int, exact: bool, per_key: bool = False):
     """fla's `chunk_gated_delta_rule_fwd_kernel_h_blockdim64` (fla/ops/common/chunk_delta_h.py:50-
     343) for one sequence's head and `BV` value columns, its chunks in order. The memory is fp32 in
@@ -353,6 +345,7 @@ def _h_kernel(span_ref, k_ref, u_ref, w_ref, g_ref, h0_ref, gl_ref, h_ref, corre
     `per_key` is fla's USE_GK branch: `g_ref` holds a decay per key dimension `[T, K]`, which gates
     the memory's rows by `exp2(g_last)` and not the values, whose keys carry their own decay. A row's
     first sequence starts from its initial memory and its last stores the final one."""
+    g_ref, gl_ref = decay_refs
     span = _span(span_ref, length, chunk, aligned)
     start, count, base, entered = span.first, span.tokens, span.base, span.entered
     memory, takes, gives = span.memory, span.takes, span.gives
@@ -416,16 +409,17 @@ def _walk(k, w, v, g, g_lo, state, chunk_spans, sequence_spans, *, chunk, interp
     if g.ndim == 4:
         options["per_key"] = True
     rows = memory(batch)
+    decays, decayed = _decays(g, g_lo, gate)
     if adjoint is None:
         name, kernel = "fla_chunk_fwd_h", _h_kernel
-        inputs = [span, keys, values, weights, gate, rows, *[gate] * (g_lo is not None)]
-        operands = [spans.spans, *_flat(k, v, w, g), state, *_with_low(g_lo)]
+        inputs = [span, keys, values, weights, decayed, rows]
+        operands = [spans.spans, *_flat(k, v, w), decays, state]
         storage, corrected = k.dtype, v.dtype
     else:
         q, local, scale = adjoint
         name, kernel = "fla_chunk_bwd_dhu", functools.partial(_dhu_kernel, scale=scale)
-        inputs = [span, keys, keys, weights, gate, rows, values, values, *[gate] * (g_lo is not None)]
-        operands = [spans.spans, *_flat(q, k, w, g), state, *_flat(v, local), *_with_low(g_lo)]
+        inputs = [span, keys, keys, weights, decayed, rows, values, values]
+        operands = [spans.spans, *_flat(q, k, w), decays, state, *_flat(v, local)]
         storage, corrected = q.dtype, local.dtype
     outputs = [memory(count), values, rows]
     shapes = [jax.ShapeDtypeStruct((count, heads, width, columns), storage),
@@ -435,7 +429,7 @@ def _walk(k, w, v, g, g_lo, state, chunk_spans, sequence_spans, *, chunk, interp
         outputs[1], outputs[2] = outputs[2], outputs[1]
         shapes[1], shapes[2] = shapes[2], shapes[1]
     return triton_call(
-        config, interpret, _low_at(functools.partial(kernel, **options), len(operands), g_lo), name=name,
+        config, interpret, functools.partial(kernel, **options), name=name,
         grid=(columns // bv, spans.spans.shape[0] * heads), in_specs=inputs,
         out_specs=outputs, out_shape=shapes)(*operands)
 
@@ -475,7 +469,7 @@ def chunk_fwd_h(k, w, u, g, h0, *, g_lo=None, chunk: int = 64, spans: Sequences 
     return spanned(_CHUNK_FWD_H, k, w, u, g, g_lo, h0, chunk=chunk, spans=spans, interpret=interpret)
 
 
-def _dhu_kernel(span_ref, q_ref, k_ref, w_ref, g_ref, dht_ref, do_ref, dv_ref, gl_ref, dh_ref, dh0_ref,
+def _dhu_kernel(span_ref, q_ref, k_ref, w_ref, decay_refs, dht_ref, do_ref, dv_ref, dh_ref, dh0_ref,
                 dv2_ref, *, chunk: int, aligned: bool, length: int, scale: float, exact: bool,
                 per_key: bool = False):
     """fla's `chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64` (chunk_delta_h.py:359-669) for one
@@ -489,6 +483,7 @@ def _dhu_kernel(span_ref, q_ref, k_ref, w_ref, g_ref, dht_ref, do_ref, dv_ref, g
     and neither `dv2` nor the queries, which carry their own decay, are gated; the query product
     stays in q's dtype. A row's last sequence starts from the final
     memory's gradient and its first stores the initial memory's."""
+    g_ref, gl_ref = decay_refs
     span = _span(span_ref, length, chunk, aligned)
     start, count, base, left = span.first, span.tokens, span.base, span.left
     memory, takes, gives = span.memory, span.takes, span.gives
@@ -604,12 +599,13 @@ def chunk_bwd_dhu(q, k, w, g, dht, do, dv, *, scale: float, g_lo=None, chunk: in
                    scale=scale, interpret=interpret)
 
 
-def _dv_local_kernel(chunk_ref, q_ref, k_ref, g_ref, do_ref, gl_ref, dv_ref, *, chunk: int, aligned: bool,
+def _dv_local_kernel(chunk_ref, q_ref, k_ref, decay_refs, do_ref, dv_ref, *, chunk: int, aligned: bool,
                      scale: float, bk: int, bv: int, exact: bool):
     """fla's `chunk_bwd_kernel_dv_local` (fla/ops/common/chunk_o.py:452-526) for one chunk of one
     head: the corrected values' gradient from the chunk's own output, `dv = A do` with
     `A[s, t] = scale (k_s . q_t) exp2(g_t - g_s)` for `s <= t`, cast to `do`'s dtype for the product; its
     pairs' decays the separated prefix's (`_paired`)."""
+    g_ref, gl_ref = decay_refs
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
 
     @pl.when(taken > 0)
@@ -647,16 +643,17 @@ class ChunkBwdDvLocal(_Launch):
         geometry = laid(q, do, chunk_spans, sequence_spans, chunk)
         spans, _, _, _, width, value_heads, columns, _, tokens, aligned = geometry
         keys, values, gate = geometry.keys(), geometry.headed(columns), geometry.gates()
+        decays, decayed = _decays(g, g_lo, gate)
         dv = triton_call(
             config, interpret,
-            _low_at(functools.partial(_dv_local_kernel, chunk=chunk, aligned=aligned, scale=scale,
-                                      bk=min(bk, width), bv=min(bv, columns), exact=interpret), 5, g_lo),
+            functools.partial(_dv_local_kernel, chunk=chunk, aligned=aligned, scale=scale, bk=min(bk, width),
+                              bv=min(bv, columns), exact=interpret),
             grid=(spans.chunks.shape[0], value_heads),
-            in_specs=[_CHUNK, keys, keys, gate, values, *[gate] * (g_lo is not None)],
+            in_specs=[_CHUNK, keys, keys, decayed, values],
             out_specs=values,
             out_shape=jax.ShapeDtypeStruct((tokens, value_heads, columns), do.dtype),
             name="fla_chunk_bwd_dv_local",
-        )(spans.chunks, *_flat(q, k, g, do), *_with_low(g_lo))
+        )(spans.chunks, *_flat(q, k), decays, *_flat(do))
         return dv.reshape(do.shape), None
 
 
@@ -689,7 +686,7 @@ def _split_dot(a, b, *, exact: bool):
     return sum(_dot(left, right, exact=exact) for left in parts(a) for right in parts(b))
 
 
-def _dqkwg_kernel(chunk_ref, q_ref, k_ref, v_ref, g_ref, h_ref, do_ref, dh_ref, dv_ref, gl_ref, dq_ref,
+def _dqkwg_kernel(chunk_ref, q_ref, k_ref, v_ref, decay_refs, h_ref, do_ref, dh_ref, dv_ref, dq_ref,
                   dk_ref, dw_ref, dp_ref, dg_ref, *, chunk: int, aligned: bool, scale: float, bv: int,
                   exact: bool):
     """fla's `chunk_bwd_kernel_dqkwg` (fla/ops/common/chunk_o.py:159-331) for one chunk of one key
@@ -705,6 +702,7 @@ def _dqkwg_kernel(chunk_ref, q_ref, k_ref, v_ref, g_ref, h_ref, do_ref, dh_ref, 
     and round to their dtype once, where fla rounds each value head's and sums them after. The heads
     are a loop, not unrolled, so a program holds one head's accumulators at a time. The memory the
     chunk enters and its gradient where it leaves are read at their slots (`Sequences`)."""
+    g_ref, gl_ref = decay_refs
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
     entered = chunk_ref[tables.column(ChunkSpan, "entered")]
     left = chunk_ref[tables.column(ChunkSpan, "left")]
@@ -787,14 +785,14 @@ class ChunkBwdDqkwg(_Launch):
         keys = pl.BlockSpec((tokens, None, bk), lambda i_k, i_h, i_t: (0, i_h, i_k))
         values = pl.BlockSpec((tokens, group, columns), lambda i_k, i_h, i_t: (0, i_h, 0))
         memory = pl.BlockSpec((h.shape[0], group, bk, columns), lambda i_k, i_h, i_t: (0, i_h, i_k, 0))
-        gates = pl.BlockSpec((tokens, group), lambda i_k, i_h, i_t: (0, i_h))
+        decays, decayed = _decays(g, g_lo, pl.BlockSpec((tokens, group), lambda i_k, i_h, i_t: (0, i_h)))
         dq, dk, dw, dp, dg = triton_call(
             config, interpret,
-            _low_at(functools.partial(_dqkwg_kernel, chunk=chunk, aligned=aligned, scale=scale, bv=bv,
-                                      exact=interpret), 9, g_lo),
+            functools.partial(_dqkwg_kernel, chunk=chunk, aligned=aligned, scale=scale, bv=bv,
+                              exact=interpret),
             grid=(width // bk, key_heads, spans.chunks.shape[0]),
-            in_specs=[pl.BlockSpec((None, 4), lambda i_k, i_h, i_t: (i_t, 0)), keys, keys, values, gates,
-                      memory, values, memory, values, *[gates] * (g_lo is not None)],
+            in_specs=[pl.BlockSpec((None, 4), lambda i_k, i_h, i_t: (i_t, 0)), keys, keys, values, decayed,
+                      memory, values, memory, values],
             out_specs=[keys, keys, pl.BlockSpec((tokens, group, bk), lambda i_k, i_h, i_t: (0, i_h, i_k)),
                        pl.BlockSpec((None, tokens, group, chunk), lambda i_k, i_h, i_t: (i_k, 0, i_h, 0)),
                        pl.BlockSpec((None, tokens, group), lambda i_k, i_h, i_t: (i_k, 0, i_h))],
@@ -804,7 +802,7 @@ class ChunkBwdDqkwg(_Launch):
                        jax.ShapeDtypeStruct((width // bk, tokens, value_heads, chunk), jnp.float32),
                        jax.ShapeDtypeStruct((width // bk, tokens, value_heads), jnp.float32)],
             name="fla_chunk_bwd_dqkwg",
-        )(spans.chunks, *_flat(q, k, v, g), h, *_flat(do), dh, *_flat(dv), *_with_low(g_lo))
+        )(spans.chunks, *_flat(q, k, v), decays, h, *_flat(do), dh, *_flat(dv))
         terms = dp.sum(0).reshape(*g.shape, chunk), dg.sum(0).reshape(g.shape)
         return (dq.reshape(q.shape), dk.reshape(k.shape), dw.reshape(w.shape), terms), None
 
@@ -854,7 +852,7 @@ def _exactly(x, mask, exact: bool):
     return _dot(x, mask, exact=True) if exact else _dot(x, mask, exact=False, ieee=True)
 
 
-def _wy_bwd_kernel(chunk_ref, k_ref, v_ref, beta_ref, g_ref, a_ref, dw_ref, du_ref, dp_ref, da_ref, gl_ref,
+def _wy_bwd_kernel(chunk_ref, k_ref, v_ref, beta_ref, decay_refs, a_ref, dw_ref, du_ref, dp_ref, da_ref,
                    *refs, chunk: int, aligned: bool, bk: int, bv: int, group: int | None, exact: bool):
     """fla's `prepare_wy_repr_bwd_kernel` (fla/ops/gated_delta_rule/wy_fast.py:119-243) for one
     chunk of one head. With `X = (I + L)^-1` (fla's `A`), `w = X (k beta exp2(g))` and
@@ -870,6 +868,7 @@ def _wy_bwd_kernel(chunk_ref, k_ref, v_ref, beta_ref, g_ref, a_ref, dw_ref, du_r
     which the caller sums and rounds once. The decay's gradient is each token's own, summed once
     (`_summed_back`) of this kernel's pair terms and the query side's (`dp_ref`, `da_ref`,
     `chunk_bwd_dqkwg`'s), added pair by pair."""
+    g_ref, gl_ref = decay_refs
     earlier_ref = refs[0] if group else None
     dk_ref, dv_ref, db_ref, dg_ref = refs[bool(group):]
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
@@ -966,15 +965,14 @@ class PrepareWyReprBwd(_Launch):
         spans, batch, length, key_heads, width, value_heads, columns, group, tokens, aligned = geometry
         headed, gate, keys = geometry.headed, geometry.gates(), geometry.keys()
         earlier = () if dk is None else (dk,)
+        decays, decayed = _decays(g, g_lo, gate)
         parts, dv, db, dg = triton_call(
             config, interpret,
-            _low_at(functools.partial(_wy_bwd_kernel, chunk=chunk, aligned=aligned, bk=min(bk, width),
-                                      bv=min(bv, columns), group=group if earlier else None,
-                                      exact=interpret), 10, g_lo),
+            functools.partial(_wy_bwd_kernel, chunk=chunk, aligned=aligned, bk=min(bk, width),
+                              bv=min(bv, columns), group=group if earlier else None, exact=interpret),
             grid=(spans.chunks.shape[0], value_heads),
-            in_specs=[_CHUNK, keys, headed(columns), gate, gate, headed(chunk), headed(width),
-                      headed(columns), headed(chunk), gate, *[gate] * (g_lo is not None),
-                      *(keys for _ in earlier)],
+            in_specs=[_CHUNK, keys, headed(columns), gate, decayed, headed(chunk), headed(width),
+                      headed(columns), headed(chunk), gate, *(keys for _ in earlier)],
             out_specs=[headed(width), headed(columns), gate, gate],
             # A group's parts stay fp32 until their sum rounds once.
             out_shape=[jax.ShapeDtypeStruct((tokens, value_heads, width),
@@ -983,7 +981,7 @@ class PrepareWyReprBwd(_Launch):
                        jax.ShapeDtypeStruct((tokens, value_heads), beta.dtype),
                        jax.ShapeDtypeStruct((tokens, value_heads), g.dtype)],
             name="fla_prepare_wy_repr_bwd",
-        )(spans.chunks, *_flat(k, v, beta, g, a, dw, du, pairs, after), *_with_low(g_lo), *_flat(*earlier))
+        )(spans.chunks, *_flat(k, v, beta), decays, *_flat(a, dw, du, pairs, after, *earlier))
         dk = parts.reshape(batch, length, key_heads, group, width).sum(3).astype(k.dtype) if group > 1 else \
             parts.reshape(k.shape)
         return (dk, dv.reshape(v.shape), db.reshape(beta.shape), dg.reshape(g.shape)), None
@@ -1008,7 +1006,7 @@ def prepare_wy_repr_bwd(k, v, beta, g, a, dw, du, dk=None, *, terms, g_lo=None, 
                    spans=spans, interpret=interpret)
 
 
-def _o_kernel(chunk_ref, q_ref, k_ref, v_ref, h_ref, g_ref, gl_ref, o_ref, *, chunk: int, aligned: bool,
+def _o_kernel(chunk_ref, q_ref, k_ref, v_ref, h_ref, decay_refs, o_ref, *, chunk: int, aligned: bool,
               scale: float, bk: int, exact: bool):
     """fla's `chunk_fwd_kernel_o` (fla/ops/common/chunk_o.py:43-147) for one chunk of one head and
     `BV` value columns: `o = scale * ((q h) exp2(g) + tril((q k^T) exp2(g_s - g_t)) v)`, the key
@@ -1016,6 +1014,7 @@ def _o_kernel(chunk_ref, q_ref, k_ref, v_ref, h_ref, g_ref, gl_ref, o_ref, *, ch
     product, as fla does. fp32 products are IEEE here (`_dot`'s `ieee`), where the other kernels take
     fla's one TF32: the output reads them directly, and TF32x3 loses an fp32 call's scores their fp32
     reference's precision. The memory the chunk enters is read at its slot (`Sequences`)."""
+    g_ref, gl_ref = decay_refs
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
     entered = chunk_ref[tables.column(ChunkSpan, "entered")]
 
@@ -1058,18 +1057,18 @@ class ChunkFwdO(_Launch):
         bk, bv = config.bk, config.bv
         geometry = laid(q, v, chunk_spans, sequence_spans, chunk)
         spans, _, _, _, width, value_heads, columns, _, tokens, aligned = geometry
-        keyed, valued, gated = geometry.keys(blocked=True), geometry.values(bv), geometry.gates(blocked=True)
+        keyed, valued = geometry.keys(blocked=True), geometry.values(bv)
+        decays, decayed = _decays(g, g_lo, geometry.gates(blocked=True))
         out = triton_call(
             config, interpret,
-            _low_at(functools.partial(_o_kernel, chunk=chunk, aligned=aligned, scale=scale, bk=min(bk, width),
-                                      exact=interpret), 6, g_lo),
+            functools.partial(_o_kernel, chunk=chunk, aligned=aligned, scale=scale, bk=min(bk, width),
+                              exact=interpret),
             grid=(columns // bv, spans.chunks.shape[0], value_heads),
-            in_specs=[BLOCKED_CHUNK, keyed, keyed, valued, geometry.memories(h.shape[0], bv), gated,
-                      *[gated] * (g_lo is not None)],
+            in_specs=[BLOCKED_CHUNK, keyed, keyed, valued, geometry.memories(h.shape[0], bv), decayed],
             out_specs=valued,
             out_shape=jax.ShapeDtypeStruct((tokens, value_heads, columns), jnp.float32 if wide else v.dtype),
             name="fla_chunk_fwd_o",
-        )(spans.chunks, *_flat(q, k, v), h, *_flat(g), *_with_low(g_lo))
+        )(spans.chunks, *_flat(q, k, v), h, decays)
         return out.reshape(v.shape), None
 
 
@@ -1140,15 +1139,16 @@ def bind_port(keyed: KeyDecay | None = None):
         spans = sequences(q.shape[0], q.shape[1], cu_seqlens, chunk=chunk)
         from dew.nn.kernels.recurrence_chunk import fast_rounding
 
-        words = prefix_limbs(g, q.dtype, chunk, decay_bound)
-        prefix = checkpoint_name(recurrence.cumulated(g, scale=RCP_LN2, chunk=chunk, spans=spans,
-                                                      compensated=words == 2, interpret=interpret),
+        words, rounded = prefix_limbs(g, q.dtype, chunk, decay_bound), fast_rounding(q.dtype)
+        # Where the call takes the fast forms' numbers its prefix is one word summed and scaled in fp32
+        # (`prefix_limbs`), its decays each one fp32 exponent of the prefix's differences, as fla's; else its
+        # words separated, each exponent exact (`algebra.decay_form`, the template's
+        # `mainloop.Call.plain_decays`), one word's too.
+        form = "fp32" if rounded else "compensated" if words == 2 else "float64"
+        prefix = checkpoint_name(recurrence.cumulated(g, scale=RCP_LN2, chunk=chunk, spans=spans, form=form,
+                                                      interpret=interpret),
                                  Residual.DELTA_DECAY)
-        # Its decays: each one fp32 exponent of the prefix's differences where the call takes the fast forms'
-        # numbers, as fla's; else of its words separated, each exponent exact (`algebra.decay_form`, the
-        # template's `mainloop.Call.plain_decays`), one word's too.
-        g, low = (prefix, None) if fast_rounding(q.dtype) else algebra.separated(
-            *(prefix if words == 2 else (prefix,)))
+        g, low = (prefix, None) if rounded else algebra.separated(*(prefix if words == 2 else (prefix,)))
         launch: dict = {"chunk": chunk, "spans": spans, "interpret": interpret, "g_lo": low}
         if keyed is None:
             scores, a = None, kkt_solve(k, g, beta, **launch)

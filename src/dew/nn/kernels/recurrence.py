@@ -1056,20 +1056,21 @@ def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last
 
 
 def cumulated(g, *, chunk: int = 64, scale: float | None = None, reverse: bool = False,
-              compensated: bool = False, spans: "chunked_launch.Sequences | None" = None,
+              form: "chunked_launch.PrefixForm" = "float64", spans: "chunked_launch.Sequences | None" = None,
               interpret: bool = False):
     """The chunked recurrences' first stage, their decay's prefix: `g` `[B, T, H]`, or `[B, T, H, K]`
     per key dimension, cumulated within each chunk of `chunk` tokens of each sequence (`spans`, the
     rows where None), fp32: fla's `chunk_local_cumsum`
     (cumsum.py:262-341), `scale` RCP_LN2 for the forward's base-2 decay, `reverse` for its gradient.
-    Forward is the prefix summed and scaled in float64 and rounded once (fla's is plain fp32), whose
-    difference between two positions every kernel takes as a range's exponent, or where `compensated`
-    its `(hi, lo)` halves, the remainder below the rounding too (`algebra.apart`); `reverse` the sums
+    Forward is the prefix in its `form` (`chunked_launch.PrefixForm`): summed and scaled in fp32 as fla's
+    ('fp32', a call taking the fast forms' numbers, row 19562), in float64 and rounded once ('float64'), or
+    its `(hi, lo)` halves, the remainder below the rounding too ('compensated', `algebra.apart`); every kernel
+    takes its difference between two positions as a range's exponent; `reverse` the sums
     from the end in fp32 as fla's, compensated and each rounded once under the run's accurate forms
     (`generation.exact_sums`). fla autotunes only `num_warps` over 1, 2, 4 and 8 here."""
     from . import chunked_launch
 
     batch, length = g.shape[:2]
     spans = chunked_launch.sequences(batch, length, chunk=chunk) if spans is None else spans
-    return chunked_launch.CHUNK_LOCAL_CUMSUM(g, *spans, chunk=chunk, scale=scale, reverse=reverse,
-                                             compensated=compensated, interpret=interpret)
+    return chunked_launch.CHUNK_LOCAL_CUMSUM(g, *spans, chunk=chunk, scale=scale, reverse=reverse, form=form,
+                                             interpret=interpret)
