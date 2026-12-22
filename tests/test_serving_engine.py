@@ -523,13 +523,14 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first():
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("lie", ["here", "on another device", "in another order", "one on the host"])
 def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
-    """A packed leaf handed as its members (`engine.Members`) beside a leaf of its own: on the server's
+    """A packed leaf handed as its members (`projections.Members`) beside a leaf of its own: on the server's
     device, on another, over the server's devices in another order (a trainer's mesh of another shape, which
     one program cannot read while it writes the server's), or one of them on the host. Both land where the
     server's lie, each value rounded once, and the arrays handed in stay as they were."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec, SingleDeviceSharding
 
-    from dew.inference.engine import Members, reloaded
+    from dew.inference.engine import reloaded
+    from dew.nn.projections import Members
 
     first, second = jax.devices()[:2]
 

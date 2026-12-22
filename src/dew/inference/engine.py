@@ -20,20 +20,24 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
 from jax.experimental.layout import Format
-from jax.sharding import NamedSharding
+from jax.sharding import Mesh, NamedSharding
 
 from dew import _cache
 from dew._coordination import agreed, agreeing_apart, stop_at_exit
 from dew.batch import Variables
+from dew.nn.projections import Members
+
+if TYPE_CHECKING:
+    from jaxlib._jax import Device
 
 _log = logging.getLogger(__name__)
 
@@ -104,14 +108,6 @@ def normalized(variables: Variables, served: Variables, *, place: bool = False) 
                             for new, old in zip(incoming, jax.tree.leaves(served), strict=True)])
 
 
-class Members:
-    """A packed leaf as its members (`dew.nn.projections.pack_projections`), one beside another on its last
-    axis, for the one write that joins them where the leaf is served (`reloaded`)."""
-
-    def __init__(self, leaves: Sequence[jax.Array | np.ndarray]) -> None:
-        self.leaves = tuple(leaves)
-
-
 def _placed(new, old, borrowed: bool, form: Format | None = None):
     """Cast and take ownership in one write, on `form` where the kind reads the leaf in a physical layout of
     its own: a cast written straight into its placement and layout (`_cast_into`) where the leaf lies on its
@@ -124,13 +120,14 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
         old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None)
     target = placement.sharding if isinstance(placement, Format) else placement
     if isinstance(new, Members):
-        if not all(isinstance(leaf, jax.Array) for leaf in new.leaves):
+        arrays = [leaf for leaf in new.leaves if isinstance(leaf, jax.Array)]
+        if len(arrays) < len(new.leaves):
             joined = np.concatenate([np.asarray(leaf, old.dtype) for leaf in new.leaves], axis=-1)
-        elif any(_apart(leaf, target) for leaf in new.leaves):
-            joined = _cast_into(jnp.dtype(old.dtype), None)(*new.leaves)
+        elif any(_apart(leaf, target) for leaf in arrays):
+            joined = _cast_into(jnp.dtype(old.dtype), None)(*arrays)
         else:
-            return _cast_into(jnp.dtype(old.dtype), placement)(*new.leaves)
-        return _placed(joined, old, True, form)
+            return _cast_into(jnp.dtype(old.dtype), placement)(*arrays)
+        return _placed(joined, old, borrowed=True, form=form)
     if not isinstance(new, jax.Array):
         return jax.device_put(np.array(new, dtype=old.dtype, copy=None if borrowed else True), placement)
     if _apart(new, target):
@@ -151,9 +148,10 @@ def _apart(leaf: jax.Array, target: jax.sharding.Sharding | None) -> bool:
     return target is not None and leaf.committed and _in_order(leaf.sharding) != _in_order(target)
 
 
-def _in_order(sharding: jax.sharding.Sharding) -> list[jax.Device]:
+def _in_order(sharding: jax.sharding.Sharding) -> list[Device]:
     """`sharding`'s devices in the order a program over them runs in."""
-    return list(sharding.mesh.devices.flat if isinstance(sharding, NamedSharding) else sharding.device_set)
+    mesh = sharding.mesh if isinstance(sharding, NamedSharding) else None
+    return list(mesh.devices.flat if isinstance(mesh, Mesh) else sharding.device_set)
 
 
 @functools.cache

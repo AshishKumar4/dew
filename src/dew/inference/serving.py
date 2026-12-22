@@ -103,7 +103,7 @@ from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
-from dew.inference.engine import Members, Waiting, checked, normalized, reloaded, settled
+from dew.inference.engine import Waiting, checked, normalized, reloaded, settled
 from dew.inference.prefix_store import Kind, Opening, next_read, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
@@ -155,7 +155,7 @@ from dew.nn.kernels.options import shapes_of
 from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, leaf_name, row_axis
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
-from dew.nn.projections import pack_projections, packed_layout
+from dew.nn.projections import Members, pack_projections, packed_layout
 from dew.nn.protocols import CrossAttending, ProjectionGroup, StagedStacks
 from dew.nn.visibility import with_served_blocks
 from dew.sampling.decoding import Finishing, LogitsTransform, StopStrings
