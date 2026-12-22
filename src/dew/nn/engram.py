@@ -491,7 +491,7 @@ class ShardedTable(nn.Module):
         embed = Embedded(self.parts, self.rows // self.parts, self.features, name='embed')
         table = embed.stacked()
         read_in: DTypeLike = table.dtype if dtype is None else dtype
-        looked = (host_rows(table, ids, read_in, embed.slice_axes()) if on_host(table)
+        looked = (host_rows(table, ids, read_in, table_axes(self.parts)) if on_host(table)
                   else table_rows(table.reshape(self.rows, self.features), ids, read_in))
         if (held := embed.kept()) is None:
             return looked
