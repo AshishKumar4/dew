@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
-from flax.typing import Dtype
 
 from dew.nn.continuum import HeadTerms, HeadTransform, _head_growth, _squared_norm, continuum_modules
 from dew.nn.dense import Dense, packed_ternary, watched_or_owned
@@ -142,8 +141,10 @@ def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]
     width = decoder.logits_width
     if decoder.tie_embeddings:
         table = decoder.embed_tokens.embedding
-        compute = tied_compute(decoder)
-        if rounds_to_bf16(x.dtype if compute is None else compute, decoder.precision):
+        # The product's operands the model's compute dtype's, whatever the states arrive in (a loop's wide
+        # final states), as the untied head's and the output table's (`head_table`) take them.
+        compute = x.dtype if decoder.dtype is None else decoder.dtype
+        if rounds_to_bf16(compute, decoder.precision):
             # The product's bf16 operand, through the step's copy where it holds one (`copies.read_narrow`).
             table = read_narrow(decoder.embed_tokens, 'embedding', table, jnp.bfloat16)
         logits = head_product('...d,vd->...v', x, table[:width], decoder.precision, compute=compute)
@@ -232,15 +233,6 @@ def variables_admit_output_table(decoder: CausalTransformer, variables: Mapping)
     return True
 
 
-def tied_compute(decoder: CausalTransformer) -> Dtype | None:
-    """The dtype whose operands a tied head's product takes, its logits' and its output table's alike
-    (`head_product`'s `compute`): the model's compute dtype, whatever the states arrive in (a loop's wide
-    final states), as an untied head's; but a head that scales its states (`logits_scaling`) multiplies
-    them as `head_states` leaves them, in at least fp32, as its checkpoints' logits were computed (None:
-    the states' own)."""
-    return None if decoder.logits_scaling != 1.0 else decoder.dtype
-
-
 def output_table(decoder: CausalTransformer) -> OutputTable | None:
     """Return the head as the matrix `logits_from_hidden` contracts, read from the bound variables
     (`head_table`). None where no matrix alone is the head: no head (`vocab_head`), past a `head_transform`
@@ -288,8 +280,7 @@ def head_table(decoder: CausalTransformer) -> OutputTable:
     copy = None if held is None or decoder.dtype is None else copied(*held, matrix, decoder.dtype)
     return OutputTable(matrix, decoder.tie_embeddings,
                        _scored(decoder.head_bias_value if decoder.head_bias else None, width),
-                       decoder.final_logit_softcap, decoder.precision,
-                       compute=tied_compute(decoder) if decoder.tie_embeddings else decoder.dtype,
+                       decoder.final_logit_softcap, decoder.precision, compute=decoder.dtype,
                        input_quantizer=(None if decoder.tie_embeddings
                                         else quantizer(decoder, decoder.lm_head)),
                        scale=_scored(token_gains(decoder), width), projection=projection,

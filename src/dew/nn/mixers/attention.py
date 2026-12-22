@@ -123,7 +123,7 @@ from dew.nn.qsa import (
 )
 from dew.nn.residuals import QKV_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, axis_halves, axis_tables, rotary_freqs, rotate, rotation_prologue
-from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, constrain, declared, explicit_spec
+from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, auto_part, constrain, declared, explicit_spec
 from dew.nn.short_conv_site import ShortConvs, ShortConvSite
 from dew.nn.value_experts import RoutedValues
 from dew.nn.visibility import windowed
@@ -230,11 +230,13 @@ def _keys_valid(metadata: AttentionMetadata | None, batch: int, keys: int) -> ja
 
 
 def _splits_heads(heads: jax.Array, axes: LogicalAxes) -> bool:
-    """Whether a mesh axis splits `heads` `[B, S, heads, D]` along its heads: as its type places it where an
-    Explicit axis does (`explicit_spec`), else as `axes` place it (`logical_spec`)."""
-    placed = explicit_spec(heads)
-    spec = placed.spec if placed is not None else logical_spec(axes, heads.shape)
-    return (*spec, None, None, None)[2] is not None
+    """Whether a mesh axis splits `heads` `[B, S, heads, D]` along its heads: an Explicit one its type places
+    there (`explicit_spec`), or an Auto one its constraint does (`logical_spec` over the Auto axes,
+    `auto_part`, as `constrain` places it), either beside the other."""
+    placed, mesh = explicit_spec(heads), jax.sharding.get_abstract_mesh()
+    specs = ((() if placed is None else (placed.spec,))
+             + (() if mesh.empty else (auto_part(logical_spec(axes, heads.shape), mesh),)))
+    return any((*spec, None, None, None)[2] is not None for spec in specs)
 
 
 class _Groups(NamedTuple):

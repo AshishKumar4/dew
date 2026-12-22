@@ -2271,9 +2271,9 @@ def test_a_bf16_tied_heads_logits_are_its_output_tables(head):
     """A bf16 decoder whose head is tied to its embeddings, handed float32 final states (a looped stack
     leaves them wide; a head scaling its states, `logits_scaling`, divides them in float32): its logits
     (`logits_from_hidden`) are its output table's (`OutputTable.logits`, the chunked loss's head) bit for
-    bit at the default precision, a loop's product of bf16 operands, a scaled head's of the states as they
-    are (the tied head followed the states and its table the model's dtype: a loss trained other logits
-    than a draw sampled)."""
+    bit at the default precision, each a product of the model's compute dtype's operands, as an untied
+    head's and the reference's bf16 head are (a tied head that followed its states and a table that took
+    the model's dtype trained other logits than a draw sampled)."""
     from test_loop import tiny
 
     model = tiny(num_layers=4, dtype="bfloat16", tie_embeddings=True, **head)
