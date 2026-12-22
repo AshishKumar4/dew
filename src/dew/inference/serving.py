@@ -79,15 +79,16 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import itertools
 import logging
 import math
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import CancelledError
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -103,20 +104,32 @@ from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
-from dew.inference.engine import Timed, Waiting, checked, laid_formats, normalized, reloaded, settled
-from dew.inference.pages import Pages
+from dew.inference.engine import (
+    Timed,
+    Waiting,
+    checked,
+    compiled_behind,
+    laid_formats,
+    normalized,
+    reloaded,
+    settled,
+)
+from dew.inference.pages import Pages, laid
 from dew.inference.serving_kernel import (
     Admission,
     Bindings,
     Dense,
+    Dispatched,
     Draws,
+    Formats,
     Placement,
+    Slots,
     StateTypes,
     Step,
     admitted_types,
+    compiled_for,
     contiguous_paths,
     decode_programs,
-    dispatched,
     entry_programs,
     entry_shapes,
     grown_program,
@@ -133,6 +146,7 @@ from dew.inference.serving_kernel import (
     row_state,
     split_donated,
     state_programs,
+    state_shapes,
     state_shardings,
     table_program,
 )
@@ -161,7 +175,13 @@ from dew.nn.inputs import (
     request_key,
 )
 from dew.nn.kernels import generation
-from dew.nn.kernels.options import Fetched, OuterProgram, compiler_options, program as outer_program
+from dew.nn.kernels.options import (
+    Fetched,
+    OuterProgram,
+    compiler_options,
+    program as outer_program,
+    shapes_of,
+)
 from dew.nn.kv_cache import (
     GROUPS,
     ROUNDING_KEYS,
@@ -386,7 +406,9 @@ class PagedKV:
     pages: int | None = None
     """The pool's pages over the model's own layout, a pool at its most from the first step; None, a pool
     that starts at every slot's `SHARED_PAGES_FROM` slots of pages and doubles as its rows' draws reach them,
-    to a row's capacity of pages for every slot, which never preempts a row."""
+    to a row's capacity of pages for every slot. Each size's programs compile behind the steps before the pool
+    grows to it, or all before serving (`Server.prepare`); a row that needs its pages sooner preempts the one
+    seated last, as in a pool at its most."""
     layout: KVCache | None = None
     """The pool's layout (`dew.nn.kv_cache.KVCache`) as it states it in place of the model's: its format
     (`quantized`, None unquantized), its offload, its page size (None, `PAGE_SIZE`) and its pool; None, the
@@ -424,6 +446,39 @@ class PagedKV:
                 raise ValueError(f"{name} must be a positive integer, got {value!r}")
         if type(self.host_pages) is not int or self.host_pages < 0:
             raise ValueError(f"host_pages must be a non-negative integer, got {self.host_pages!r}")
+
+
+class PoolPrograms(NamedTuple):
+    """What a server runs over its cache at one size of its pool (`Server._programs`)."""
+
+    model: nn.Module
+    """The model over the pool."""
+    formats: Formats
+    state: tuple[Slots, Slots]
+    """The state's shapes in `formats`, as a step takes it (`state_shapes`)."""
+    chosen: Step | None
+    """The decoding step whose compile chose `formats`, where it takes the state as it leaves it
+    (`resident_formats`): the step of no reach and no count of passes."""
+    decoding: Step
+    admitting: Step
+    """The steps that compile one executable a placement and an admission's size (`Dispatched`)."""
+    movers: dict[str, Callable]
+    """The programs that move the state's pages, tables and row states (`Server._mover_programs`), where they
+    are compiled ahead of the pool."""
+    grown: dict[int, Callable]
+    """The program that moves a smaller pool's state onto this one, by a group's pages of it."""
+
+    def taken(self, placement: Placement, admission: Admission | None) -> Step:
+        """The step a call of `placement` and `admission` runs."""
+        if admission is not None:
+            return self.admitting
+        plain = not placement.counted and placement.reach is None
+        return self.chosen if plain and self.chosen is not None else self.decoding
+
+
+_POOLED_SERVERS = itertools.count()
+"""The servers made over several processes, each made on every one, so its number is the same on each: what
+names its stream of agreements (`agreeing_apart`)."""
 
 
 type ServedCache = DenseKV | PagedKV
@@ -586,10 +641,30 @@ class Server:
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
             self._lay_weights()
-            self._compile_steps(model, rows, shapes, decode_steps, transforms, stopping, grammar, progress)
             self._types = types
+            from dew.nn.kernels import tuning_run
+
+            self._tuned_picks = generation.triton_runs() or tuning_run._on_its_tpu()
+            self._over = self._programs(model, shapes)
             self._open()
-            self._move_programs(self._formats)
+            # Each run by its executable, as the steps are.
+            self._movers: dict[str, Callable] = {
+                name: Fetched(program) for name, program in self._mover_programs(self._over.formats).items()}
+        self._ready: dict[int, PoolPrograms] = {}
+        """What the server runs over each larger size of its pool, by a group's pages, compiled before the
+        pool grows to it (`prepare`)."""
+        self._ahead: tuple[int, threading.Thread, Future[PoolPrograms]] | None = None
+        """The size compiling behind the steps, its thread and what it settles (`_compile_ahead`)."""
+        self._agreed_ready = False
+        """Whether every process held a larger pool's programs ready as the last step agreed
+        (`_larger_ready`)."""
+        self._extent = 0
+        """The most slots a row held once the last call ran, on any process (`_seated`'s `reach`)."""
+        self._stream = f"serving-pool-ahead/{next(_POOLED_SERVERS)}" if self.pooled else None
+        """The stream its compiles behind the steps agree in, over several processes (`_compile_ahead`)."""
+        self._calls: dict[Hashable, tuple[Placement, Admission | None]] = {}
+        """Each kind of call the steps have made, its admission as shapes, which a larger pool's programs are
+        compiled for."""
 
     def _lay_weights(self) -> None:
         """The weights in the layout the step reads them (`parameter_formats`), each written there once, and
@@ -625,33 +700,28 @@ class Server:
         step's reach hold."""
         return call_writes(self.decode_steps, self.rows.placement.plan)
 
-    def _compile_steps(self, model: nn.Module, rows: Rows, shapes, decode_steps: int,
-                       transforms: tuple[LogitsTransform, ...], stopping: Finishing,
-                       grammar: Grammar | None, progress: Progress) -> None:
-        """Resolve serving formats and build decoding/admitting dispatchers once during `__init__`."""
-        from dew.nn.kernels import generation as kernel_generation, tuning_run
-
+    def _programs(self, model: nn.Module, shapes: Slots) -> PoolPrograms:
+        """The programs the server's steps run over a state of `shapes`, `model`'s: its layout-choosing decode
+        step compiled (`resident_formats`), every other at its first call or before it (`_compiled_for`)."""
         offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
-        self._tuned_picks = kernel_generation.triton_runs() or tuning_run._on_its_tpu()
         formats, chosen = resident_formats(
-            model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
-            state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
-            stopping, grammar, progress, self.sampling.head, pooled=self.pooled, weights=self._weight_formats,
-            bindings=self._bindings)
-        step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options(),
-                                                   weights=self._weight_formats)
-        self._step = self._dispatch(step_prog)
-        self._admitting = self._dispatch(admitting_prog)
-        if chosen is not None:
-            # The compile that chose the layout is the decoding step: compiling it again at the
-            # formats would repeat the server's largest compile (`resident_formats`).
-            self._step = chosen
-        self._formats = formats
+            model, self.variables, self.pad_id, self.rows.placement, self.decode_steps, shapes,
+            state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, self.transforms,
+            self.stopping, self.grammar, self.progress, self.sampling.head, pooled=self.pooled,
+            weights=self._weight_formats, bindings=self._bindings)
+        step, admitting = (Dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled,
+                                      bindings=self._bindings, contiguous=self._contiguous)
+                           for program in decode_programs(formats, self._admitted, compiler_options(),
+                                                          weights=self._weight_formats))
+        # The compile that chose the layout is the decoding step: compiling it again at the
+        # formats would repeat the server's largest compile (`resident_formats`).
+        return PoolPrograms(model, formats, state_shapes(shapes, formats), chosen, step, admitting, {}, {})
 
-    def _dispatch(self, program: OuterProgram) -> Step:
-        """Build a step dispatcher honoring this server's tuning-pick and pooled-collective policy."""
-        return dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled, bindings=self._bindings,
-                          contiguous=self._contiguous)
+    def _shapes_over(self, model: nn.Module) -> Slots:
+        """The shapes of the server's state over `model`'s cache (`opened`)."""
+        return jax.eval_shape(functools.partial(
+            opened, model, pad_id=self.pad_id, slots=self.slots, capacity=self.capacity,
+            plan=self.rows.placement.plan, impl=self.prng, types=self._types), self.variables)
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -672,10 +742,10 @@ class Server:
     def _open(self) -> None:
         """Open the cache in the formats the step reads it in (`opened_in`), every slot free, and the store of
         row states beside it (`_keep_states`)."""
-        self._resident, self._carried = split_donated(opened_in(self._formats)(
+        self._resident, self._carried = split_donated(opened_in(self._over.formats)(
             self.model, self.variables, self.pad_id, self.slots, self.capacity, self.rows.placement.plan,
             self.prng, self._types))
-        self._keep_states(self._formats)
+        self._keep_states()
         self._released = False
 
     def release(self) -> None:
@@ -734,10 +804,11 @@ class Server:
         self._prefilled = prefilling(self._prefill)
         self._prefill_variables = _on_mesh(self.variables, mesh)
 
-    def _keep_states(self, formats) -> None:
+    def _keep_states(self) -> None:
         """Open the store of row states a shared prefix is read with, where the rows keep state beside
         their pages (`PagedRows.stateful`), and the host tiers' stores, every entry free: its slots and
-        entries are padded to fixed sizes. The programs that move them are the server's (`_move_programs`)."""
+        entries are padded to fixed sizes. The programs that move them are the server's
+        (`_mover_programs`)."""
         self._states: Variables | None = None
         """Each row state leaf (`row_state`) with its slot axis holding the groups' `States` entries,
         placed as the slots are; None where rows keep none."""
@@ -788,31 +859,134 @@ class Server:
         if isinstance(rows, PagedRows) and rows.pages[0].host:
             self._host = {}
 
-    @functools.cached_property
-    def _counted_programs(self) -> tuple[Step, Step]:
-        """The decoding and admitting steps that run each row at its own count of a looped model's passes
-        (`Dense.counted`), and the decoding steps that read their rows to a reach (`Dense.reach`), over the
-        state's formats as the server's own steps: made at the first step that runs one, and kept, one
-        executable a placement (`dispatched`) until the pool grows (`_grow_pool`)."""
-        step, admitting = decode_programs(self._formats, self._admitted, compiler_options(),
-                                         weights=self._weight_formats)
-        return self._dispatch(step), self._dispatch(admitting)
-
-    def _move_programs(self, formats) -> None:
-        """The programs that move row states between the cache and their store (`state_programs`), the
-        store's entries and the pool's pages to and from the host (`entry_programs`, `page_programs`) and a
-        drawing row's grown pages into its table (`table_program`), each run by its executable as the steps
-        are (`Fetched`): made by the placements alone, which every opening of its cache (`_open`) keeps, and
-        again for a grown pool's (`_grow_pool`)."""
+    def _mover_programs(self, formats: Formats) -> dict[str, OuterProgram]:
+        """The programs that move row states between the cache in `formats` and their store
+        (`state_programs`), the store's entries and the pool's pages to and from the host (`entry_programs`,
+        `page_programs`) and a drawing row's grown pages into its table (`table_program`), by name: made by
+        the placements alone, which every opening of its cache (`_open`) keeps."""
+        movers: dict[str, OuterProgram] = {}
         if self._states is not None:
-            self._restored, self._captured = map(Fetched, state_programs(formats, self._states))
+            movers["restored"], movers["captured"] = state_programs(formats, self._states)
             if self._host_states is not None:
-                self._read_entries, self._written_entries = map(Fetched, entry_programs(self._states,
-                                                                                        self._admitted))
+                movers["read_entries"], movers["written_entries"] = entry_programs(
+                    self._states, self._admitted)
         if self._host is not None:
-            self._read_pages, self._written_pages = map(Fetched, page_programs(formats, self._admitted))
+            movers["read_pages"], movers["written_pages"] = page_programs(formats, self._admitted)
         if isinstance(self.rows, PagedRows):
-            self._written_tables = Fetched(table_program(formats, self._admitted, self.groups))
+            movers["written_tables"] = table_program(formats, self._admitted, self.groups)
+        return movers
+
+    def _mover_calls(self, resident: Slots, carried: Slots) -> dict[str, tuple]:
+        """What each of the programs that read or write the pool (`_mover_programs`) is called with, as
+        shapes, over a state of `resident` and `carried`: each call pads its places to one size."""
+        def places(*shape: int, placed: NamedSharding | None = None) -> jax.ShapeDtypeStruct:
+            return jax.ShapeDtypeStruct(shape, jnp.int32, sharding=placed)
+
+        calls: dict[str, tuple] = {}
+        if self._states is not None:
+            states = shapes_of(self._states)
+            calls["restored"] = (resident, carried, states, places(self.slots), places(self.slots))
+            calls["captured"] = (states, resident, carried, places(self.admission), places(self.admission))
+        assert isinstance(self.rows, PagedRows)
+        if self._host is not None:
+            width = self.admission * self.rows.width
+            share = width // self.groups
+            held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
+                (self.groups, *leaf.shape), leaf.dtype, sharding=self._admitted),
+                page_shapes(resident, carried, share))
+            calls["read_pages"] = (resident, carried, places(width))
+            calls["written_pages"] = (resident, carried, places(self.groups, share), held)
+        grown = places(self.slots * self.rows.needed(self.written), placed=self._admitted)
+        calls["written_tables"] = (resident, carried, grown, grown, grown)
+        return calls
+
+    def _compiled_for(self, over: PoolPrograms, calls: Iterable[tuple[Placement, Admission | None]]) -> None:
+        """Compile `over`'s steps for `calls`, each a placement and its admission's shapes, before any
+        runs."""
+        for placement, admission in calls:
+            step = over.taken(placement, admission)
+            if isinstance(step, Dispatched):
+                step.prepared(over.model, shapes_of(self.variables), self.pad_id, placement,
+                              self.decode_steps, *over.state, admission, self.transforms, self.stopping,
+                              self.grammar, self.progress, self.sampling.head)
+
+    def _compiled_over(self, part: int, calls: Iterable[tuple[Placement, Admission | None]],
+                       smaller: Mapping[int, PoolPrograms]) -> PoolPrograms:
+        """What the server runs over a pool of `part` pages a group, compiled for `calls`, its movers and the
+        move onto it from each of the `smaller` sizes, by a group's pages, so a pool that grows to it compiles
+        nothing. It reads what the server's steps leave as it is, so it runs beside them."""
+        assert isinstance(self.model, Layered)
+        model = self.model.with_kv_cache(dataclasses.replace(
+            self.model.kv_cache, pages=laid(part) * self.groups))
+        over = self._programs(model, self._shapes_over(model))
+        self._compiled_for(over, calls)
+        self._compiled_movers(over)
+        for count, held in smaller.items():
+            over.grown[count] = self._move_onto(over, held)
+        return over
+
+    def _compiled_movers(self, over: PoolPrograms) -> None:
+        """Compile the programs that read or write `over`'s pool (`_mover_calls`), before any runs."""
+        made = self._mover_programs(over.formats)
+        for name, arguments in self._mover_calls(*over.state).items():
+            over.movers[name] = compiled_for(made[name], *arguments)
+
+    def _move_onto(self, over: PoolPrograms, held: PoolPrograms) -> Callable:
+        """The program that moves the state over `held`'s pool onto `over`'s larger one (`grown_program`),
+        compiled: it takes the weights and the state."""
+        return compiled_for(grown_program(over.formats), over.model, shapes_of(self.variables), self.pad_id,
+                            self.slots, self.capacity, self.rows.placement.plan, self.prng, self._types,
+                            self.groups, joined(*held.state))
+
+    def prepare(self, prompts: Iterable[int] = ()) -> None:
+        """Compile now what serving would compile as it met it: the decoding step at every reach its rows'
+        slots take (`Dense.reach`), the admitting step for prompts of these token counts, `prompts`, at every
+        number of them it seats a step, and both over every size the server's pool grows to
+        (`PagedKV.pages`), with the moves between them. A served step of those then compiles nothing, however
+        far its rows draw. A prompt carrying image or block groups, or a count of passes of its own, still
+        compiles at its first step. A program a size: name the prompts' lengths that matter. Serialize it
+        with `step`, as `reload` is; over several processes every process prepares alike."""
+        base = self.rows.placement
+        reaches: list[int] = []
+        reach = self._reached(1)
+        while reach is not None:
+            reaches.append(reach)
+            reach = self._reached(reach + 1)
+        widths = sorted({width for length in prompts for width in self._widths(length)})
+        share = self.admission // self.groups
+        counts = sorted({admission_share(waiting, share) for waiting in range(1, share + 1)})
+        with self._context():
+            calls = [(dataclasses.replace(base, reach=reach), None) for reach in (None, *reaches)]
+            for width in widths:
+                for count in counts:
+                    admission = self._admit([[] for _ in range(self.groups)], count, width, [])
+                    if self.prefill_mesh is not None:
+                        assert admission is not None
+                        admission = self._prefilled_elsewhere(admission, base)
+                    calls.append((base, shapes_of(admission)))
+            self._compiled_for(self._over, calls)
+            if not isinstance(self.rows, PagedRows):
+                return
+            self._compiled_movers(self._over)
+            self._movers.update(self._over.movers)
+            smaller = {self.rows.pages[0].count: self._over}
+            while (part := self._wanted(1, held=max(smaller))) > max(smaller):
+                if (over := self._ready.get(part)) is None:
+                    over = self._ready[part] = self._compiled_over(part, calls, smaller)
+                else:
+                    self._compiled_for(over, calls)
+                smaller[part] = over
+            self._agreed_ready = bool(self._ready)
+
+    def _widths(self, length: int) -> set[int]:
+        """The widths the admitting steps of a prompt of `length` tokens take (`_admitted_width`): its whole's
+        or its pieces', and where a request may share an earlier one's prefix, whatever is left of it."""
+        chunk = self.rows.chunk
+        longest = length if chunk is None else min(length, chunk)
+        pieces = {longest, length if chunk is None else length % chunk or longest}
+        if self.reuses_prefixes:
+            pieces.update(range(1, longest + 1))
+        return {self._admitted_width(piece) for piece in pieces if piece}
 
     @contextlib.contextmanager
     def _context(self) -> Iterator[None]:
@@ -1251,6 +1425,7 @@ class Server:
                 # A pool its rows' pages outgrow grows on every process, which then seat again (`_seated`).
                 self._grow_pool(part)
                 continue
+            self._agreed_ready = all(held["ready"] for held in said)
             if not any(held["busy"] for held in said):
                 # Nothing to run anywhere: the host reads the last call's draws, and the slots of rows
                 # withdrawn are free for the next seating (row 17650: held until a step that ran, an empty
@@ -1309,12 +1484,12 @@ class Server:
             # A state giving way goes to the host, and one a seated row reads comes back, before restores.
             self._moved_states(state_spills, state_uploads)
             if restores:
-                self._resident, self._carried = self._restored(
+                self._resident, self._carried = self._movers["restored"](
                     self._resident, self._carried, self._states, *_padded(restores, self.slots, 0))
                 self._restores = []
             if any(held["tables"] for held in booked):
-                self._resident, self._carried = self._written_tables(self._resident, self._carried,
-                                                                     *self._placed(tables))
+                self._resident, self._carried = self._movers["written_tables"](
+                    self._resident, self._carried, *self._placed(tables))
             # Each row at its own count of a looped model's passes while a seated row on any process gives
             # one, the one program of every count, compiled at the first (`Dense.counted`); a decoding step at
             # the reach its rows' slots take (`_reached`).
@@ -1323,9 +1498,11 @@ class Server:
             placement = dataclasses.replace(self.rows.placement, counted=counted, reach=reach)
             if admission is not None and self.prefill_mesh is not None:
                 admission = self._prefilled_elsewhere(admission, placement)
-            step, admitting = (self._counted_programs if counted or reach is not None
-                               else (self._step, self._admitting))
-            program = step if admission is None else admitting
+            program = self._over.taken(placement, admission)
+            call = placement, None if admission is None else tuple(
+                leaf.shape for leaf in jax.tree.leaves(admission))
+            if call not in self._calls:
+                self._calls[call] = placement, shapes_of(admission)
             for row in self._rows.values():
                 row.held = row.due
             error, (self._resident, self._carried, draws) = program(
@@ -1333,9 +1510,12 @@ class Server:
                 self._resident, self._carried, admission, self.transforms, self.stopping, self.grammar,
                 self.progress, self.sampling.head)
             if captures:
-                self._states = self._captured(self._states, self._resident, self._carried,
-                                              *_padded(captures, self.admission, 1))
+                self._states = self._movers["captured"](self._states, self._resident, self._carried,
+                                                        *_padded(captures, self.admission, 1))
                 self._captures = []
+        self._extent = max(held["reach"] for held in said)
+        if ahead := max(held["ahead"] for held in said):
+            self._compile_ahead(ahead)
         self.steps += self.decode_steps
         self._settle()
         # The call just made draws nothing at a withdrawn row's slot (`_stopped`), and the one before it has
@@ -1353,8 +1533,9 @@ class Server:
         entry)`, `_kept_history`), an admission's width of them a call of the capture's one program, and free
         the slots their capture held (`_holding`)."""
         for start in range(0, len(finished), self.admission):
-            self._states = self._captured(self._states, self._resident, self._carried,
-                                          *_padded(finished[start:start + self.admission], self.admission, 1))
+            self._states = self._movers["captured"](
+                self._states, self._resident, self._carried,
+                *_padded(finished[start:start + self.admission], self.admission, 1))
         self._finished = []
         self._holding.clear()
 
@@ -1445,12 +1626,13 @@ class Server:
             return
 
         def write(pages: np.ndarray, held: Variables) -> None:
-            self._resident, self._carried = self._written_pages(self._resident, self._carried, pages, held)
+            self._resident, self._carried = self._movers["written_pages"](
+                self._resident, self._carried, pages, held)
 
         assert isinstance(self.rows, PagedRows)
         self._host_moves(spills, uploads, self._host, self.rows.pages[0].host,
                          phase="the prefix cache's spilled pages",
-                         read=lambda pages: self._read_pages(self._resident, self._carried, pages),
+                         read=lambda pages: self._movers["read_pages"](self._resident, self._carried, pages),
                          write=write, shapes=lambda count: page_shapes(self._resident, self._carried, count))
 
     def _moved_states(self, spills: Sequence[tuple[int, int]], uploads: Sequence[tuple[int, int]]) -> None:
@@ -1462,12 +1644,13 @@ class Server:
         states = self._states
 
         def write(entries: np.ndarray, held: Variables) -> None:
-            self._states = self._written_entries(self._states, entries, held)
+            self._states = self._movers["written_entries"](self._states, entries, held)
 
         assert isinstance(self.rows, PagedRows) and self.rows.pages[0].states is not None
         self._host_moves(spills, uploads, self._host_states, self.rows.pages[0].states.host.slots,
                          phase="the prefix cache's spilled row states",
-                         read=lambda entries: self._read_entries(self._states, entries), write=write,
+                         read=lambda entries: self._movers["read_entries"](self._states, entries),
+                         write=write,
                          shapes=lambda count: entry_shapes(states, count))
 
     def _host_moves(self, spills: Sequence[tuple[int, int]], uploads: Sequence[tuple[int, int]],
@@ -1594,7 +1777,9 @@ class Server:
         Before it seats, each drawing row takes the pages its next call's draws reach (`_grown`), a pool at
         its most preempting the rows seated last. Where a pool that grows lacks them, or lacks a waiting
         request's while a slot is free, it seats nothing more and asks for the part that holds them (`part`,
-        0 for none), which every process grows its pool to before it seats again (`step`). `reach` is the
+        0 for none), which every process grows its pool to before it seats again (`step`): once every process
+        has a larger pool's programs ready (`_grows`), a waiting request keeping its place until then unless
+        nothing runs. `ahead` is the part to compile behind the steps (`_foreseen`). `reach` is the
         most slots one of its rows holds once the call runs, which a decoding step reads to
         (`Dense.reach`)."""
         retired = self._retired()
@@ -1611,7 +1796,8 @@ class Server:
                             for slot, row in self._rows.items()) for group in range(self.groups)]
         seated = [] if part else self.rows.seat(self._waiting.queue, free, room, self._claimed)
         if (not part and isinstance(self.rows, PagedRows) and self.rows.short
-                and self.rows.pages[0].count < self.rows.most):
+                and self.rows.pages[0].count < self.rows.most
+                and (self._grows or not (self._rows or seated or self._retiring or self._holding))):
             part = self._wanted(self.rows.short)
         # After seating: a request another thread submitted while the queue
         # was read is seated too, and is admitted after it was submitted.
@@ -1645,17 +1831,19 @@ class Server:
         return pending, {"busy": busy, "waiting": max(map(len, pending)), "widest": widest, "fields": fields,
                          "restores": [list(pair) for pair in self._restores], "counted": counted,
                          "retired": retired, "running": bool(self._rows), "retiring": bool(self._retiring),
-                         "holding": bool(self._holding), "part": part,
+                         "holding": bool(self._holding), "part": part, "ready": self._larger_ready(),
+                         "ahead": self._foreseen(),
                          "reach": max((row.due for row in self._rows.values()), default=0)}
 
     def _grown(self, retired: list[int]) -> int:
         """Each drawing row's slots once the next call runs (`Row.due`: the slots its call writes,
         `written`, to its most), oldest seated first, and over a paged cache the pages they reach
         (`PagedRows.grow`). Where its group's part lacks them, a pool that grows asks for the part that
-        holds them (returned; 0 where none is asked, and `_seated` seats nothing more), and one at its most
-        preempts the row its group seated last (`_preempted`), the row itself where none was seated after
-        it, as vLLM's scheduler preempts its newest request: a pool never holds less than a lone row's most
-        (`PagedRows.refuse`)."""
+        holds them (returned; 0 where none is asked, and `_seated` seats nothing more), and one at its most,
+        or whose larger size still compiles behind the steps (`_grows`), preempts the row its group seated
+        last (`_preempted`), as vLLM's scheduler preempts its newest request. A row none was seated after
+        asks a pool that grows whether or not its programs are ready, and at its most gives way itself: a
+        pool never holds less than a lone row's most (`PagedRows.refuse`)."""
         rows = self.rows
         short = [0] * self.groups
         for slot, row in sorted(self._rows.items(), key=lambda pair: pair[1].seat):
@@ -1665,11 +1853,11 @@ class Server:
             if not isinstance(rows, PagedRows):
                 continue
             while not rows.grow(row):
-                if rows.pages[row.group].count < rows.most:
-                    short[row.group] += rows.needed(row.due) - len(row.pages)
-                    break
                 last = max(((other, held) for other, held in self._rows.items() if held.group == row.group),
                            key=lambda pair: pair[1].seat)
+                if rows.pages[row.group].count < rows.most and (self._grows or last[0] == slot):
+                    short[row.group] += rows.needed(row.due) - len(row.pages)
+                    break
                 self._preempted(*last, retired)
                 if last[0] == slot:
                     break
@@ -1702,7 +1890,7 @@ class Server:
     def _reached(self, extent: int) -> int | None:
         """The reach of a decoding step whose rows hold at most `extent` slots after it (`Dense.reach`): the
         least power of two from `SHARED_PAGES_FROM` that holds them, so a server compiles a handful of
-        decoding steps over its life, each once (`_counted_programs`); None, every slot, at the capacity or
+        decoding steps over its life, each once (`Dispatched`); None, every slot, at the capacity or
         where the cache reads none less (`_reaches`)."""
         if not self._reaches:
             return None
@@ -1712,36 +1900,97 @@ class Server:
         return None if reach >= self.capacity else reach
 
     def _grow_pool(self, part: int) -> None:
-        """Grow each group's part of the pool to `part` pages, every process together (`step`): the ledgers'
-        new pages free (`Pages.extend`), the model over the larger pool, the server's programs compiled over
-        its state (`_compile_steps`, `_move_programs`), and the state moved onto it, every page where its
-        table names it (`grown_program`); the steps of the old pool's reaches and counts go with it."""
-        assert isinstance(self.rows, PagedRows) and isinstance(self.model, Layered)
-        for pages in self.rows.pages:
-            pages.extend(part)
-        model = self.model.with_kv_cache(dataclasses.replace(self.model.kv_cache,
-                                                             pages=self.rows.pages[0].pool * self.groups))
-        _log.info("a server's pool grew to %d pages a group of rows, as its rows' draws reached them", part)
+        """Grow each group's part of the pool to `part` pages or the least size past it compiled already,
+        every process together (`step`): the ledgers' new pages free (`Pages.extend`), the server's programs
+        those over the larger pool (`_taken_over`), and the state moved onto it, every page where its table
+        names it (`grown_program`); the old pool's programs go with it."""
+        assert isinstance(self.rows, PagedRows)
+        held, ahead = self.rows.pages[0].count, () if self._ahead is None else (self._ahead[0],)
+        part = min((size for size in (*self._ready, *ahead) if size >= part), default=part)
         with self._context():
-            shapes = jax.eval_shape(functools.partial(
-                opened, model, pad_id=self.pad_id, slots=self.slots, capacity=self.capacity,
-                plan=self.rows.placement.plan, impl=self.prng, types=self._types), self.variables)
-            self._compile_steps(model, self.rows, shapes, self.decode_steps, self.transforms, self.stopping,
-                                self.grammar, self.progress)
-            held = joined(self._resident, self._carried)
-            self._resident, self._carried = split_donated(grown_program(self._formats)(
-                model, self.variables, self.pad_id, self.slots, self.capacity, self.rows.placement.plan,
-                self.prng, self._types, self.groups, held))
-            self.model = model
-            self._move_programs(self._formats)
-        self.__dict__.pop("_counted_programs", None)
+            over = self._taken_over(part)
+            if held not in over.grown:
+                over.grown[held] = self._move_onto(over, self._over)
+            for pages in self.rows.pages:
+                pages.extend(part)
+            _log.info("a server's pool grew to %d pages a group of rows, as its rows' draws reached them",
+                      part)
+            self._resident, self._carried = split_donated(
+                over.grown[held](self.variables, joined(self._resident, self._carried)))
+        self.model, self._over = over.model, over
+        self._movers.update(over.movers)
+        self._ready = {size: larger for size, larger in self._ready.items() if size > part}
+        self._agreed_ready = bool(self._ready)
 
-    def _wanted(self, short: int) -> int:
-        """The pages a group's part of a growing pool holds to take on `short` more: its own, doubled until it
-        does, so a pool grows a handful of times over a server's life, at most its most
+    def _taken_over(self, part: int) -> PoolPrograms:
+        """The programs over a pool of `part` pages a group: those compiled before it grew (`prepare`,
+        `_compile_ahead`, waited for where they still compile), else compiled here."""
+        if part in self._ready:
+            return self._ready[part]
+        if self._ahead is not None:
+            (size, thread, compiled), self._ahead = self._ahead, None
+            thread.join()
+            if size == part:
+                return compiled.result()
+        assert isinstance(self.rows, PagedRows)
+        return self._compiled_over(part, self._foreseen_calls(), {self.rows.pages[0].count: self._over})
+
+    def _compile_ahead(self, part: int) -> None:
+        """Compile what the server runs over a pool of `part` pages a group behind its steps, on a thread of
+        its own (`compiled_behind`), for the calls it has made (`_foreseen_calls`), so the pool grows to it
+        with no step waiting. Every process starts it at one step, and its agreements are a stream of their
+        own."""
+        assert isinstance(self.rows, PagedRows)
+        compiling = functools.partial(self._compiled_over, part, self._foreseen_calls(),
+                                      {self.rows.pages[0].count: self._over})
+        thread, compiled = compiled_behind(self._context, compiling, name="serving-pool-ahead",
+                                           stream=self._stream)
+        compiled.add_done_callback(lambda ended: ended.exception() is None or _log.warning(
+            "a server's pool of %d pages a group did not compile behind its steps; its rows draw on in the "
+            "pool it has", part, exc_info=ended.exception()))
+        self._ahead = part, thread, compiled
+
+    def _foreseen_calls(self) -> list[tuple[Placement, Admission | None]]:
+        """The calls the server has made, and the decoding steps its rows come to over a larger pool: at the
+        reach their slots take now (`_extent`), at the one past it, and at every slot."""
+        reach = self._reached(self._extent)
+        further = None if reach is None else self._reached(reach + 1)
+        return [*self._calls.values(), *((dataclasses.replace(self.rows.placement, reach=reach), None)
+                                         for reach in dict.fromkeys((None, reach, further)))]
+
+    def _foreseen(self) -> int:
+        """The size to compile behind the steps now, by a group's pages, 0 for none: where a waiting request
+        lacks pages the size that holds it, and else the next one once a group's rows hold half its part, a
+        size's own lead over the next, as each doubles the one before it."""
+        rows = self.rows
+        if (not isinstance(rows, PagedRows) or self._ahead is not None or self._ready
+                or rows.pages[0].count >= rows.most):
+            return 0
+        if rows.short:
+            return self._wanted(rows.short)
+        return self._wanted(1) if any(2 * pages.available < pages.count for pages in rows.pages) else 0
+
+    @property
+    def _grows(self) -> bool:
+        """Whether the pool may grow with no step waiting on a compile: a larger one's programs ready here, or
+        over several processes, which take each step's choices together, on every one as the last step
+        agreed."""
+        return self._agreed_ready if self.pooled else self._larger_ready()
+
+    def _larger_ready(self) -> bool:
+        """Whether this process holds a larger pool's programs compiled: none where the compile behind its
+        steps failed, whose failure a row that cannot draw on without them raises (`_taken_over`)."""
+        if self._ready:
+            return True
+        compiled = None if self._ahead is None else self._ahead[2]
+        return compiled is not None and compiled.done() and compiled.exception() is None
+
+    def _wanted(self, short: int, held: int | None = None) -> int:
+        """The pages a group's part of a growing pool holds to take on `short` more than `held`, its own where
+        None: doubled until it does, so a pool grows a handful of times over a server's life, at most its most
         (`PagedRows.most`)."""
         assert isinstance(self.rows, PagedRows)
-        held = wanted = self.rows.pages[0].count
+        held = wanted = self.rows.pages[0].count if held is None else held
         while wanted < held + short and wanted < self.rows.most:
             wanted *= 2
         return min(wanted, self.rows.most)
@@ -1792,6 +2041,13 @@ class Server:
                 settled(ticket, CancelledError("the request was withdrawn while it ran"))
         return left
 
+    def _admitted_width(self, longest: int) -> int:
+        """The width an admission whose widest piece holds `longest` tokens is padded to."""
+        # The capacity is whole tiles, not a bucket, so a piece's width bucket can pass it.
+        width = min(shape_bucket(longest, 64), self.capacity)
+        chunk = self.rows.chunk
+        return min(width, chunk) if chunk is not None and longest <= chunk else width
+
     def _admit(self, pending: list[list[tuple[int, Row]]], waiting_most: int, longest: int,
                grouped: list[str]) -> Admission | None:
         """This step's admission of the `pending` pieces (`_seated`), at the shape every process agreed
@@ -1808,10 +2064,7 @@ class Server:
         # This process's rows of the admission, its groups' in order (`_local_groups`).
         chosen = [(position * share + index, slot, row) for position, group in enumerate(self._local)
                   for index, (slot, row) in enumerate(pending[group])]
-        # The capacity is whole tiles, not a bucket, so a piece's width bucket can pass it.
-        width = min(shape_bucket(longest, 64), self.capacity)
-        if self.rows.chunk is not None and longest <= self.rows.chunk:
-            width = min(width, self.rows.chunk)
+        width = self._admitted_width(longest)
         count, capacity = share * len(self._local), self.capacity
         tokens = np.zeros((count, width), np.int32)
         valid = np.zeros((count, width), bool)

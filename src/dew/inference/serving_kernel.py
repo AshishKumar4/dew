@@ -11,6 +11,7 @@ scheduler in `serving` only feeds and reads them.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import logging
@@ -451,7 +452,7 @@ def prefill_program() -> OuterProgram:
 def prefilling(program: OuterProgram) -> Callable[..., tuple[DecoderState, jax.Array]]:
     """`program` (`prefill_program`) as a server calls it: its executables, one for each placement, size of
     admission and trace context, stating the mesh's own copy of the weights settled as a step's state
-    theirs (`settled_executable`, `dispatched`; row 17550)."""
+    theirs (`settled_executable`, `Dispatched`; row 17550)."""
     executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
 
     def prefilled(model, params, pad_id, placement, admission, progress):
@@ -1020,7 +1021,7 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
     state in `formats` (an input left at the default layout reads a row-major leaf as one), so it takes the
     state its own outputs leave; else None. An executable takes its jit's dynamic arguments alone, so
     the static ones, the same every call of one server, are dropped; each call runs inside the `running`
-    blocks it runs in, as `dispatched`'s (`OuterProgram.ran`), `settled` whether it states its weights
+    blocks it runs in, as `Dispatched`'s (`OuterProgram.ran`), `settled` whether it states its weights
     settled (`settled_executable`)."""
     resident, carried = compiled.input_formats[0][1:3]
 
@@ -1289,43 +1290,63 @@ def opened_in(formats: Formats) -> OuterProgram:
     return outer_program(opened, static_argnums=(0, 2, 3, 4, 5, 6, 7), out_shardings=formats)
 
 
-def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool = False,
-               bindings: Bindings | None = None, contiguous: frozenset[tuple[str, ...]] = frozenset()
-               ) -> Step:
+class Dispatched:
     """`program`, a server's step, as a `Step` that runs its executables (`settled_executable`), one
     for each size of admission its bucketing pads to and each trace context it runs in (`Fetched`'s), called
     with the dynamic arguments alone: a server's weights, cache and policies keep their shapes and placements
     from call to call, so no step's Python walks them to build jit's dispatch key. When `read_picks` is set,
     local servers (`pooled=False`) lower under `tuning.reading()` with zero pool collective, while pooled
-    servers (`pooled=True`) settle every admission/count bucket's picks across the pool in lockstep."""
-    import contextlib
+    servers (`pooled=True`) settle every admission/count bucket's picks across the pool in lockstep. An
+    executable compiles at its first call, or before it (`prepared`)."""
 
-    from dew.nn.kernels import tuning
+    def __init__(self, program: OuterProgram, *, read_picks: bool = False, pooled: bool = False,
+                 bindings: Bindings | None = None, contiguous: frozenset[tuple[str, ...]] = frozenset()):
+        self.program, self.read_picks, self.pooled = program, read_picks, pooled
+        self.bindings, self.contiguous = bindings, contiguous
+        self._executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
 
-    executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
-
-    def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
-             grammar, progress, head=0):
+    def prepared(self, *arguments) -> tuple[jax.stages.Compiled, bool]:
+        """The executable a call with `arguments` (`_stepped`'s, arrays or their shapes) runs, compiled where
+        it is not yet, and whether it states its weights settled."""
         # A server's head (`Sampling.head`) is one for its life, and static: a program a head. Its placement
         # is static too, and varies (a decoding step's reach, `Dense.reach`; a count of passes a row runs).
+        placement, admission, head = arguments[3], arguments[7], arguments[12]
         key = (placement, _admitted_size(admission), jax_config.trace_context(), head)
+        if (held := self._executables.get(key)) is None:
+            held = self._executables[key] = self._compiled(arguments)
+        return held
+
+    def _compiled(self, arguments: tuple) -> tuple[jax.stages.Compiled, bool]:
+        from dew.nn.kernels import tuning, tuning_run
+
+        if self.read_picks and self.pooled:
+            return settled_executable(
+                functools.partial(tuning_run.tuned_compiled, self.program, collective=True), arguments,
+                contiguous=self.contiguous)
+        with tuning.reading() if self.read_picks else contextlib.nullcontext():
+            return settled_executable(self.program.executable, arguments, contiguous=self.contiguous)
+
+    def __call__(self, model, params, pad_id, placement, steps, resident, carried, admission, transforms,
+                 stopping, grammar, progress, head=0):
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
                      stopping, grammar, progress, head)
-        held = executables.get(key)
-        if held is None:
-            if read_picks and pooled:
-                from dew.nn.kernels import tuning_run
+        executable, settled = self.prepared(*arguments)
+        return _invoke(self.program, executable, self.bindings, arguments, settled)
 
-                held = executables[key] = settled_executable(
-                    functools.partial(tuning_run.tuned_compiled, program, collective=True), arguments,
-                    contiguous=contiguous)
-            else:
-                with tuning.reading() if read_picks else contextlib.nullcontext():
-                    held = executables[key] = settled_executable(program.executable, arguments,
-                                                                contiguous=contiguous)
-        executable, settled = held
-        return _invoke(program, executable, bindings, arguments, settled)
-    return step
+
+def compiled_for(program: OuterProgram, *arguments) -> Callable:
+    """`program` as a server calls it with arguments like these, arrays or their shapes, its executable
+    compiled here, before any call (`Fetched` compiles its at the first): each call hands the arguments that
+    are not static, alone."""
+    executable = program.executable(*arguments)
+    return lambda *dynamic: program.invoked(executable, arguments, {}, *dynamic)
+
+
+def state_shapes(shapes: Slots, formats: Formats) -> tuple[Slots, Slots]:
+    """A state of `shapes` lying in `formats`, as shapes alone, split as a step takes it (`split_donated`):
+    what a step's or a mover's executable over it compiles from, no state allocated."""
+    return split_donated(jax.tree.map(lambda leaf, form: jax.ShapeDtypeStruct(
+        leaf.shape, leaf.dtype, sharding=form), shapes, formats))
 
 
 def decode_programs(formats: Formats, rows: NamedSharding | None, options: dict[str, Option], *,

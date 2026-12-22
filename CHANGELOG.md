@@ -21,6 +21,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   request is admitted, seated and grown by its write footprint, its prompt and every draw but its last, so a
   prompt that fills a pool's pages with a budget of one fits them; each part of a pool lays one null page
   beside the pages `PagedKV` names, which every table entry past a row's pages names.
+- A page pool grows without its steps waiting on a compile. `Server.prepare(prompts)` compiles before serving
+  what the steps for prompts of those lengths run, at every reach and every size the pool grows to; otherwise
+  the next size compiles on a background thread while the server serves, and a row that needs pages sooner
+  preempts the one seated last. A QSA layer over a paged cache scores its windows where the pool keeps them,
+  through each row's page table and up to its last key, where each decoding step gathered every row's first.
 - A gathered loop whose step holds bf16 compute copies of its fp32 masters gathers each matrix's copy
   alone, its gradient still summed and reduce-scattered in fp32: the master gathered beside it, which no
   forward read, was a collective XLA kept (a 12-layer block's attention and feed-forward masters, whole in
