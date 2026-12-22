@@ -55,7 +55,12 @@ def masked_source(request):
 
 
 @attending("xla")
+@pytest.mark.parametrize("masked_source", ["dream-tiny", "llada2-tiny"], indirect=True)
 def test_masked_training_resume_publish_and_run_pipeline(masked_source, tmp_path):
+    """A masked run resumes to the run that never stopped, is served live, averaged and converted, and
+    publishes its source, which generates as the run does: over a dense decoder walking whole rows, and one of
+    experts walking a block at a time. What loading, packing and exporting each family's source asks is
+    `test_a_masked_task_packs_its_projections_as_a_decoder_does`'s, over every one."""
     source, prompt = masked_source
     model = source.model.clone(dtype=jnp.bfloat16)
     # A nondefault walk must survive the run record. The published source's own default is checked below.

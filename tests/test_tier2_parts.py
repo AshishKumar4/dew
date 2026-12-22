@@ -14,7 +14,14 @@ import jax
 import numpy as np
 import pytest
 import torch
-from interop_support import assert_pads_as, clearing_selections, token_draw, torch_logits, transformers_model
+from interop_support import (
+    assert_pads_as,
+    assert_restores,
+    clearing_selections,
+    token_draw,
+    torch_logits,
+    transformers_model,
+)
 from model_support import attending
 from reference_error import as_given, assert_as_exact
 
@@ -309,7 +316,7 @@ def test_a_model_of_known_parts_loads_natively_from_its_own_code(sources, tmp_pa
     off its source's own table, the nn.Embedding the code builds with padding_idx=config.pad_token_id
     (ledger 1593), its lookup's gradient that table's (`assert_pads_as`); and it saves under its source's
     config and tensor names (each tensor at its stored name, the experts fused as stored), which load from
-    parts again to the same logits."""
+    parts again to the same model and weights."""
     from transformers import AutoModelForCausalLM
 
     from dew.interop.safetensors_io import header_specs
@@ -344,10 +351,8 @@ def test_a_model_of_known_parts_loads_natively_from_its_own_code(sources, tmp_pa
     loaded.save(destination)
     assert header_specs(destination / "model.safetensors").keys() == header_specs(
         directory / "model.safetensors").keys()
-    restored = Pretrained.load(destination, dtype="float32", trust_remote_code=True)
-    ids = np.random.default_rng(1607).integers(0, TINY["vocab_size"], (2, 12)).astype(np.int32)
-    np.testing.assert_array_equal(np.asarray(restored.model.apply(restored.variables, ids)),
-                                  np.asarray(loaded.model.apply(loaded.variables, ids)))
+    assert_restores(loaded.model, loaded.variables,
+                    Pretrained.load(destination, dtype="float32", trust_remote_code=True))
 
 
 _LOADED = """
@@ -1049,7 +1054,7 @@ def test_a_remote_constructor_returning_transformers_classes_is_probed_at_its_de
 def test_a_released_prediction_depth_is_left_unread_and_its_copies_follow_the_trunk(tmp_path):
     """GLM-4.7-Flash's release stores a prediction depth past its trunk, which its own code builds none
     of and its load leaves unread: a load reads the trunk alone, whether it keeps the depth or not
-    (`prediction_depths=0`), and computes the same logits; the depth's copies of the table and head are
+    (`prediction_depths=0`), the same model and weights; the depth's copies of the table and head are
     the trunk's, so a save after the table changes writes the copy that reloads. A tensor under the depth
     that is none of its own and no block's is refused; a depth stored with fused experts loads
     too, its fused tensors kept whole (ledger 3141)."""
@@ -1066,9 +1071,7 @@ def test_a_released_prediction_depth_is_left_unread_and_its_copies_follow_the_tr
     kept = Pretrained.load(tmp_path / "release", dtype="float32")
     trunk = Pretrained.load(tmp_path / "release", dtype="float32",
                             prediction_depths=0)
-    ids = np.random.default_rng(0).integers(0, config.vocab_size, (2, 12)).astype(np.int32)
-    np.testing.assert_array_equal(np.asarray(kept.model.apply(kept.variables, ids)),
-                                  np.asarray(trunk.model.apply(trunk.variables, ids)))
+    assert_restores(trunk.model, trunk.variables, kept)
     table = kept.variables["params"]["embed_tokens"]["embedding"]
     kept.save(tmp_path / "saved", variables={**kept.variables, "params": {
         **kept.variables["params"], "embed_tokens": {"embedding": np.asarray(table) * 2}}})
@@ -1083,8 +1086,7 @@ def test_a_released_prediction_depth_is_left_unread_and_its_copies_follow_the_tr
     model.save_pretrained(tmp_path / "fused")
     with_prediction_depth(tmp_path / "fused", config.num_hidden_layers, config.hidden_size, fused=True)
     fused = Pretrained.load(tmp_path / "fused", dtype="float32")
-    np.testing.assert_array_equal(np.asarray(fused.model.apply(fused.variables, ids)),
-                                  np.asarray(trunk.model.apply(trunk.variables, ids)))
+    assert_restores(trunk.model, trunk.variables, fused)
     fused.save(tmp_path / "fused-saved")
     gate_up = f"model.layers.{config.num_hidden_layers}.mlp.experts.gate_up_proj"
     with (safe_open(tmp_path / "fused" / "model.safetensors", "np") as source,

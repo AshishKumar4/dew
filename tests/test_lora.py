@@ -30,7 +30,7 @@ import optax
 import pytest
 from affine_run import Replaying
 from flax import linen as nn
-from interop_support import extract_fixture, tiny_pipeline
+from interop_support import assert_restores, extract_fixture, tiny_pipeline
 from model_support import assert_forwards_alike, attending, flat_tree
 from reference_error import (
     as_given,
@@ -278,14 +278,12 @@ def test_a_source_fine_tunes_through_its_own_adapted_bundle(decoder, reference, 
     read = LoRA.load(source.model, source.variables, tmp_path / "adapter", layouts=source.layouts)
     for name, leaf in flat_tree(thaw(read.variables)).items():
         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(flat_tree(trained)[name]), err_msg=name)
-    # The export is the merged weights in the source's layout, so the reload
-    # computes exactly what the source model computes on them; how close the
-    # merge is to the adapted forward is the PEFT parity test's to bound.
+    # The export is the merged weights in the source's layout, so the reload is
+    # the source model over them; how close the merge is to the adapted forward
+    # is the PEFT parity test's to bound.
     tuned.save(tmp_path / "merged", variables=state.variables)
-    reloaded = Pretrained.load(tmp_path / "merged", dtype="float32")
-    ids = jnp.asarray(tokens)
-    np.testing.assert_array_equal(np.asarray(reloaded.model.apply(reloaded.variables, ids)),
-                                  np.asarray(source.model.apply(tuned.adapter.merge(state.variables), ids)))
+    assert_restores(source.model, tuned.adapter.merge(state.variables),
+                    Pretrained.load(tmp_path / "merged", dtype="float32"))
 
     # A source that ships a tokenizer hands its processor to the objective.
     processor = RunProcessor(ByteTokenizer())
