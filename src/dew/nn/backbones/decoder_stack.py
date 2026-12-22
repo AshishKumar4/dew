@@ -1310,7 +1310,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     return x
 
 
-def _applied[Hidden: (jax.Array, Carried)](run: DecoderBlock, store, read, state, cache, hidden: Hidden,
+def _applied[Hidden: (jax.Array, Carried)](run: nn.Module, store, read, state, cache, hidden: Hidden,
                      per_layer_slice, *, opened: bool | list[str], train: bool, decode: bool,
                      attention_metadata) -> tuple[Hidden, dict]:
     """One layer of `run` applied in a scope of its own: `read` its read-only variables, `state`
@@ -1326,7 +1326,7 @@ def _applied[Hidden: (jax.Array, Carried)](run: DecoderBlock, store, read, state
                     if bound.is_mutable_collection(name)}
 
 
-def _opened(run: DecoderBlock, spec: LayerSpec, probed: list[tuple[LayerSpec, list[str]]], read, state,
+def _opened(run: nn.Module, spec: LayerSpec, probed: list[tuple[LayerSpec, list[str]]], read, state,
             cache, hidden, per_layer_slice, *, store, train: bool, decode: bool,
             attention_metadata) -> list[str]:
     """The collections a run applied in a scope of its own opens: those its caller
