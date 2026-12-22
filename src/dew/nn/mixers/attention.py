@@ -830,7 +830,8 @@ class CausalSelfAttention(nn.Module):
         # kernel (`dew.kernels.use(rms_norm=...)`, a norm's `implementation`) and it takes either side: each
         # norm then runs its own call (row 19397: the named kernel was passed over).
         def taken(rows, heads, weight, axes) -> bool:
-            return rms_kernel(rows.implementation, heads, weight, heads.dtype, True, axes=axes) != 'xla'
+            return rms_kernel(rows.implementation, heads, weight, heads.dtype, fp32_statistics=True,
+                              axes=axes) != 'xla'
 
         named = (generation.kernel_named(generation.Choice.RMS_NORM) not in (None, 'xla')
                  or any(rows.implementation not in ('auto', 'xla') for rows in (read, kept_rows) if rows))

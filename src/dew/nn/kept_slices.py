@@ -235,11 +235,11 @@ def beside_kept(project: KeepsExperts, kept: KeptSite, tokens: jax.Array | Gathe
         # as it serves alone (row 19395: the bank's run and the kept experts' each took a scale of its own,
         # every adapter's rows the same).
         # A variant's rows, counted as the dispatch counts its groups, every other variant's empty.
-        def others(variant: int) -> Groups:
+        def other_variants(variant: int) -> Groups:
             return Groups(tuple(group for group in range(kept.count) if group % kept.variants != variant),
                           kept.count)
 
-        runs = [projected(others(variant).parted(sizes, ids.shape[0])[0], plain,
+        runs = [projected(other_variants(variant).parted(sizes, ids.shape[0])[0], plain,
                           (*kept.variant_banks(banks, matrices, own, variant), *rest))
                 for variant in range(kept.variants)]
         out = functools.reduce(jnp.add, (out for out, _ in runs))
