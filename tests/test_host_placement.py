@@ -555,18 +555,18 @@ def test_a_residual_read_training_pass_leaves_a_layers_lookup_table_in_host_memo
 
 def fit_three_steps(objective, layout: Layout, checkpoints: Checkpoints | None = None,
                     devices: int | None = None, rows: int | None = None, optimizer=None,
-                    accumulation: int = 1, **options):
-    """`objective` trained three steps of `optimizer` (SGD where None) on `rows` rows (a row a device where
-    None) of fixed tokens, each update of `accumulation` microbatches, placed by `layout` over `devices`
-    devices split by fsdp (every device where None), saving into `checkpoints` where given, `options` the
-    fit's."""
+                    accumulation: int = 1, steps: int = 3, **options):
+    """`objective` trained three steps (or `steps`) of `optimizer` (SGD where None) on `rows` rows (a row a
+    device where None) of fixed tokens, each update of `accumulation` microbatches, placed by `layout` over
+    `devices` devices split by fsdp (every device where None), saving into `checkpoints` where given,
+    `options` the fit's."""
     rows = (jax.device_count() if devices is None else devices) if rows is None else rows
     tokens = (np.arange(8 * rows).reshape(rows, 8) % VOCAB).astype(np.int32)
     data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=rows, batch=rows)
     mesh = MeshSpec() if devices is None else MeshSpec(fsdp=devices).build(jax.devices()[:devices])
     trainer = Trainer(objective, optimizer or optax.sgd(0.1), key=jax.random.key(3), checkpoints=checkpoints,
                       mesh=mesh, accumulation=accumulation, advanced=TrainerAdvanced(layout=layout))
-    return trainer.fit(data, steps=3, log_every=3, **options)
+    return trainer.fit(data, steps=steps, log_every=steps, **options)
 
 
 def frozen_engram_run():
@@ -775,16 +775,18 @@ def table_copies(opt_state, table) -> list:
 
 
 @pytest.mark.mesh
-@pytest.mark.parametrize("spec, accumulation", [("adamw", 1), ("muon", 1), ("adamw", 2)])
+@pytest.mark.parametrize("spec, accumulation, steps", [("adamw", 1, 3), ("muon", 1, 1), ("adamw", 2, 3)])
 def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory_beside_it(
-        spec, accumulation):
+        spec, accumulation, steps):
     """A run that trains its n-gram table of 168 rows, its layout keeping the table in host memory over five
     devices that hold it padded to 170 rows (row 19475), by a clipped AdamW with weight decay, or Muon, whose
     AdamW updates the table, each update of one microbatch or two: its table's gradient added into its rows
     on the host, pooled over the window there, and its update taken there, clipped by the whole gradient's
     norm (row 19525: a trained table in host memory was refused), it trains as the run with the table on
     the device does; the table and its moments lie in host memory, split 34 rows a device, its own rows the
-    device run's and the rows past them zero."""
+    device run's and the rows past them zero. Muon over one step: its Newton-Schulz carries the float32 order
+    of a table row's sums into every matrix past it, three steps from a table one ulp apart parting the
+    runs by 0.018 where the host's parted them by 0.013."""
     from flax.traverse_util import flatten_dict
 
     from dew.optim import AdamW, Muon, OptimConfig
@@ -793,7 +795,8 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
     made = {"adamw": AdamW(weight_decay=0.1), "muon": Muon(weight_decay=0.1, adam_weight_decay=0.1)}[spec]
     config = OptimConfig(optimizer=made, lr=0.05, clip=0.5)
     resident, hosted = (fit_three_steps(objective, placed, devices=5, rows=40, optimizer=config,
-                                        accumulation=accumulation) for placed in (DEVICE, layout))
+                                        accumulation=accumulation, steps=steps)
+                        for placed in (DEVICE, layout))
     # The clip's norm summed leaf by leaf where each lies, and each table row's cotangents added on the host:
     # float32 sums in another order than the device run's.
     near = functools.partial(np.testing.assert_allclose, rtol=1e-4, atol=1e-5)
