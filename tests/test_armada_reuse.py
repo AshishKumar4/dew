@@ -344,16 +344,27 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
 
     def red_run() -> None:
         monkeypatch.setenv("FAIL", "1")
+        verdict.unlink()
         if writer == "controller":
             monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
-            monkeypatch.setenv("DEW_OUTBOX_REVOCATION", "1")
+            monkeypatch.setenv("DEW_OUTBOX_EPOCHS", "1")
         epochs = {key: body for key, body in stored.items() if "-epochs/" in key}
-        rows = armada_task(ci, monkeypatch, verdict, policy="off")
+        record, told = ci.run_keys.record, []
+
+        def recording(*args, **named):
+            # What the agent would read of an attempt ended here, its rows graded and not yet recorded.
+            told.append(json.loads(verdict.read_text())["rows"] if verdict.is_file() else [])
+            return record(*args, **named)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(ci.run_keys, "record", recording)
+            rows = armada_task(ci, monkeypatch, verdict, policy="off")
         assert [row["exitCode"] for row in rows] == [1, 0, 0]
         if writer == "controller":
             assert {key: body for key, body in stored.items() if "-epochs/" in key} == epochs
+            assert [row["pending_revocations"] for row in told[0]] == [rows[0]["pending_revocations"]]
             controller_begins(stored, rows[:1])
-            monkeypatch.delenv("DEW_OUTBOX_REVOCATION")
+            monkeypatch.delenv("DEW_OUTBOX_EPOCHS")
             monkeypatch.delenv("DEW_REQUIRED_OUTBOX_STORE")
         monkeypatch.delenv("FAIL")
 
