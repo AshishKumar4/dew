@@ -18,8 +18,8 @@ from dew.checkpoints._state_trees import (
     _at,
     _averages_of,
     _power_profiles,
+    _located_profiles,
     _profile_location,
-    _profile_node,
     _replace_profile_averages,
     _tree_of,
     _with,
@@ -111,7 +111,7 @@ def _in_payloads(tree: Mapping, profiles: TreePath | None,
     rest = dict(tree)
     payloads: dict[str, dict] = {MODEL: {}, PROFILES: {}, RESUME: {}}
     held = None if profiles is None else _at(rest, profiles)
-    at, found = _profile_node(held, node)
+    at, found = _located_profiles(held, node)
     if profiles is not None and found is not None:
         # Their place in the optimizer state holds no leaf, which every reader of a step's trees keeps.
         payloads[PROFILES] = {'averages': _averages_of(found)}
