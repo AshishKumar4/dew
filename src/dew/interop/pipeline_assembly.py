@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from jax.sharding import Mesh
 
     from dew.distributed.placement import Layout, MeshSpec
+    from dew.interop.layouts import Table
 
 
 def native_variables(parts: Mapping[str, Mapping[str, ParamTree]]) -> dict[str, dict[str, ParamTree]]:
@@ -479,21 +480,19 @@ def pipeline_denoiser(directory: Path, *, dtype: str | None) -> _Denoiser:
     return builder(config, directory, dtype=dtype)
 
 
-def _transformer_source(
-    directory: Path, path_of: Callable[[str, int], tuple[str, ...] | None]
-) -> tuple[
+def _transformer_source(directory: Path, routes: Table) -> tuple[
     Callable[[str, bool, StoredWeights | None, bool], tuple[Variables, tuple[WeightLayout, ...]]],
     Callable[[Mapping[str, tuple[int, ...]]], tuple[WeightLayout, ...]],
 ]:
     """Read a transformer denoiser's parameters, and their layouts, from its
-    component, each where its family's `path_of(name, rank)` places it;
+    component, each where its family's `routes` place it;
     `lazy` leaves them `SourceLeaf`s for a placement to read. Beside it, the
     same layouts from the stored shapes alone (`_Denoiser.plan`)."""
     from dew.interop import diffusion
 
     weights = _component_weights(directory, "transformer", functools.partial(diffusion.read_transformer,
-                                                                             path_of=path_of))
-    return weights, functools.partial(diffusion.transformer_layouts, path_of=path_of)
+                                                                             routes=routes))
+    return weights, functools.partial(diffusion.transformer_layouts, routes=routes)
 
 
 def _component_weights(
@@ -536,7 +535,7 @@ def _sd3_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoi
     stored position buffer in its own frozen collection."""
     from dew.interop import diffusion
 
-    fields = diffusion.sd3_fields(config, dtype=dtype)
+    fields = diffusion.TRANSFORMERS["sd3"].fields(config, dtype=dtype)
     model = fields.value
 
     def weights(
@@ -559,8 +558,8 @@ def _sd3_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoi
 
 @dataclass(frozen=True)
 class _Family:
-    """A published transformer read by its family's fields and tensor routes (`diffusion.<family>_fields`,
-    `<family>_path`), conditioned on `text` of its model and laid out as its pipeline lays its latents:
+    """A published transformer read by its family's fields and tensor routes (`diffusion.TRANSFORMERS`),
+    conditioned on `text` of its model and laid out as its pipeline lays its latents:
     each geometry read from the built model, the sample size from its config."""
 
     family: str
@@ -576,11 +575,12 @@ class _Family:
     def __call__(self, config: dict, directory: Path, *, dtype: str | None) -> _Denoiser:
         from dew.interop import diffusion
 
-        fields = getattr(diffusion, f"{self.family}_fields")(config, dtype=dtype)
+        published = diffusion.TRANSFORMERS[self.family]
+        fields = published.fields(config, dtype=dtype)
         model = fields.value
         return _transformer_denoiser(
             f"{self.family}_transformer", model, fields, config, dtype,
-            *_transformer_source(directory, getattr(diffusion, f"{self.family}_path")), self.text(model),
+            *_transformer_source(directory, published.routes), self.text(model),
             patch=self.patch(model), latent_input=self.latent_input(model),
             sample_size=self.sample_size(config), context_width=self.context_width(model),
             pipeline=self.pipeline(model), origin=self.origin, frames=self.frames)
@@ -790,10 +790,10 @@ def _t5_tower(directory: Path, compute, component: str, tokens: int, *, param_dt
     encoder, a Flux directory's second one; `tokens` is the sequence budget
     the pipeline pads to.
     """
-    from dew.interop.text_encoders import _t5_path, t5_embedding, translate_t5_config
+    from dew.interop.text_encoders import t5_path, t5_embedding, translate_t5_config
 
     return _conditioning_tower(
-        directory, component, translate_t5_config, _t5_path, compute,
+        directory, component, translate_t5_config, t5_path, compute,
         lambda tower, pinned, _: T5Segment(tower, pinned.transformers(), component, tokens, files=pinned),
         params=params, param_dtype=param_dtype, lazy=lazy, stored=stored, weights=weights,
         validate=t5_embedding)
@@ -807,7 +807,7 @@ def _wan_conditioning(directory: Path, compute, *, tokens: int,
     """Build Wan's conditioner (`_EncoderText`): the UMT5 encoder, its tokenizer, the parameters and their
     layouts; it embeds no guidance, and retains no tensor."""
     del guidance
-    from dew.interop.text_encoders import _t5_path, t5_embedding, translate_t5_config
+    from dew.interop.text_encoders import t5_path, t5_embedding, translate_t5_config
 
     def umt5(config):
         if config.get("model_type") != "umt5":
@@ -819,7 +819,7 @@ def _wan_conditioning(directory: Path, compute, *, tokens: int,
         return WanConditioner(tower, pinned.transformers(), held, str(directory), tokens=tokens,
                               param_dtype=param_dtype, tokenizer_files=pinned)
     encoder, _, layouts, config = _conditioning_tower(
-        directory, "text_encoder", umt5, _t5_path, compute, conditioner, params=params,
+        directory, "text_encoder", umt5, t5_path, compute, conditioner, params=params,
         param_dtype=param_dtype, lazy=lazy, stored=stored, weights=weights, validate=t5_embedding)
     return encoder, layouts, {}, {"text_encoder": config}
 
@@ -1052,18 +1052,18 @@ def _image_safety(directory: Path, compute, *, param_dtype: str = "float32",
 
 
 def _text_head_path(name: str):
-    from dew.interop.text_encoders import _text_path
+    from dew.interop.text_encoders import text_path
     if name == "text_projection.weight":
         return ("text_projection", "kernel")
-    path = _text_path(name)
+    path = text_path(name)
     return None if path is None else ("text_model", *path)
 
 
 def _safety_path(name: str):
-    from dew.interop.text_encoders import _clip_path
+    from dew.interop.text_encoders import clip_path
     if name.startswith(("concept_embeds", "special_care_embeds")):
         return (name,)
-    return _clip_path(name.removeprefix("vision_model."))
+    return clip_path(name.removeprefix("vision_model."))
 
 
 class PipelineParts(TypedDict):

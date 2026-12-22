@@ -1089,13 +1089,13 @@ def language_model_quantization(hf_config: Mapping[str, object], record: Wrapper
     return quantization
 
 
-def language_model_names(names: Collection[str], read: Callable[[str], Stored], record: WrapperFields,
-                         checked: Checked = NOTHING_CHECKED) -> dict[str, str]:
+def language_model_names(names: Collection[str], read: Callable[[str], Stored],
+                         record: WrapperFields) -> dict[str, str]:
     """Each tensor name of a wrapper's language model, as its text family reads it, to the wrapper's
     name of it (`wrapper_route`). The media towers' names are not among them, nor read, nor a bundle's
     decoder tensors that serve its media alone (`DecoderFamily.wrapper_media_suffixes`): only the
     language model's spellings of one tensor are compared."""
-    return _wrapper_sources(names, read, record, checked, text_only=True)[0]["language_model"]
+    return _wrapper_sources(names, read, record, text_only=True)[0]["language_model"]
 
 
 def _language_router(record: WrapperFields) -> Callable[[str], str | None]:

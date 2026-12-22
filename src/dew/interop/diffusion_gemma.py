@@ -331,12 +331,11 @@ def published_config(model: DiffusionGemma) -> Mapping[str, object]:
     return config
 
 
-def release_layout(block: DiffusionGemma, model: nn.Module,
-                   config: Mapping[str, object] | None = None) -> SourceLayout | Unwritable:
+def release_layout(block: DiffusionGemma, model: nn.Module) -> SourceLayout | Unwritable:
     """The layout a DiffusionGemma `block` (`model` itself, or the adapter over it whose factors its export
     merges) is written in (`dew.interop.layouts.source_layout`): transformers'
-    DiffusionGemmaForBlockDiffusion's, its config the one `published_config` writes (or `config`, a loaded
-    source's own) and its tensors the bundle's own export (`export_weights`), where that class builds what
+    DiffusionGemmaForBlockDiffusion's, its config the one `published_config` writes and its tensors the
+    bundle's own export (`export_weights`), where that class builds what
     the model publishes; else what it cannot hold: a field it would rebuild otherwise, or a part it builds
     that the model has none of (`_unbuildable`), which exports as the run's native release
     (`dew.interop.releases.native_plan`)."""
@@ -359,7 +358,7 @@ def release_layout(block: DiffusionGemma, model: nn.Module,
                                         export_adapter=export_weights)
         return bundle.bound(model, variables).export()
 
-    return SourceLayout(published if config is None else config, {}, tensors)
+    return SourceLayout(published, {}, tensors)
 
 
 def _unbuildable(config: Mapping[str, object]) -> list[str]:

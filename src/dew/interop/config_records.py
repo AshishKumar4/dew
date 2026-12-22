@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 
+from dew import _records
 from dew.registry import Configured, configured, from_record
 
 
@@ -43,6 +44,18 @@ def native_fields[**Fields, Value](constructor: Callable[Fields, Value]
         return NativeFields(constructor, kwargs)
 
     return recorded
+
+
+def flag(config: Mapping[str, object], name: str, *, default: bool) -> bool:
+    """One boolean diffusers config field, read as diffusers reads it: a
+    missing field is the class's default, and a null one is False, since
+    diffusers only tests the value's truth (a null `flip_sin_to_cos` embeds
+    sin first although the default is True). SDXL's UNets store
+    `upcast_attention: null`."""
+    if name not in config:
+        return default
+    value = config[name]
+    return False if value is None else _records.boolean(value, name)
 
 
 # written from transformers' base config (tools/gen_hf_metadata.py)

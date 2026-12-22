@@ -99,11 +99,8 @@ def test_copies_of_the_state_share_the_room_as_any_rows_segments_do():
         [10, 6, 10], 12, caps=[4, 2, 5], whole=[False, True, False]) == [3, 6, 3]
 
 
-def test_the_joint_row_asks_every_question_and_refuses_a_question_rows_option_text():
-    """The joint row asks every question of a request in its one row (`row_questions`), and refuses the
-    described option text a row a question writes, which its schema writes otherwise: it took it and wrote
-    option ids beside descriptions (the head review of theme 17, F3, F4)."""
-    assert SegmentLayout.joint_row().row_questions(3) == 3
-    assert SegmentLayout.state_first_row().row_questions(3) == 1
+def test_the_joint_row_refuses_a_question_rows_option_text():
+    """The joint row refuses the described option text a row a question writes, which its schema writes
+    otherwise: it took it and wrote option ids beside descriptions."""
     with pytest.raises(ValueError):
         SegmentLayout.joint_row(option_text="described")

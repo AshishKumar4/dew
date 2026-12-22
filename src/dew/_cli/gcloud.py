@@ -262,11 +262,8 @@ class Tpu:
             emit(f"{self.name} is {state}")
             time.sleep(POLL_SECONDS)
 
-    def fanout(self, jobs: Sequence[tuple[int, str]], *, capture: bool = False,
-               ssh_flags: Sequence[str] = ()) -> list[subprocess.CompletedProcess[str]]:
+    def fanout(self, jobs: Sequence[tuple[int, str]], *,
+               capture: bool = False) -> list[subprocess.CompletedProcess[str]]:
         """Run one remote command per worker, prefixing output with the worker."""
-        prepared = [
-            (f"[worker {index}] ", self.ssh_argv(str(index), command, ssh_flags))
-            for index, command in jobs
-        ]
+        prepared = [(f"[worker {index}] ", self.ssh_argv(str(index), command)) for index, command in jobs]
         return self.gcloud.fanout(prepared, capture=capture)
