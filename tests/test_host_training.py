@@ -620,10 +620,22 @@ def streaming_data():
 
 
 @functools.cache
+def state_need() -> int:
+    """The decoder's state between steps in the given layout, a stand-in H100's bytes (`Layout.validate`'s
+    `device_bytes`), which a run weighs as it places it, before it traces a step."""
+    from dew.training.ahead import stand_in_gpus
+
+    with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), 80 * 2 ** 30):
+        roomy = streaming_decoder(optimizer=STREAMING_ADAM)
+        roomy.place()
+    return max(roomy.validation.device_bytes.values())
+
+
+@functools.cache
 def streaming_needs() -> tuple[int, int, int]:
     """The decoder's needs of a stand-in H100's allocator limit (`memory_limited_to`, `stand_in_gpus`) as the
     planner's own checks read them, each a stated limit less the headroom its check found: its state between
-    steps in the given layout (`Layout.validate`'s `device_bytes`), which the fit refuses first; the step that
+    steps in the given layout (`state_need`), which the fit refuses first; the step that
     streams its parameters from the host (its fit check, `Choice.streamed_headroom`), weighed on devices that
     hold the state alone, where no device plan is held to keep (a held plan no datasheet prices, a float32
     step's, compiles no streamed step); and the device plan's compiled rung (its plan's probe) on roomy
@@ -642,7 +654,8 @@ def streaming_needs() -> tuple[int, int, int]:
         roomy.fit(streaming_data(), steps=1, log_every=100)
     assert roomy.validation is not None
     (fitted,) = [probe for probe in roomy.plan["probes"] if probe["fits"]]
-    state = max(roomy.validation.device_bytes.values())
+    state = state_need()
+    assert max(roomy.validation.device_bytes.values()) == state
     with (assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), memory_limited_to(state)),
           contextlib.suppress(PlanRefused, LayoutRefused)):
         held = streaming_decoder(optimizer=STREAMING_ADAM)
@@ -725,7 +738,7 @@ def test_a_fit_its_devices_hold_no_plan_of_tries_its_optimizer_state_on_the_host
     from dew.training.ahead import stand_in_gpus
     from dew.training.planning import PlanRefused
 
-    state, *_ = streaming_needs()
+    state = state_need()
     limit = state - (state // short if short else 0)
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), memory_limited_to(limit)):
         refused = streaming_decoder(optimizer=STREAMING_ADAM)
