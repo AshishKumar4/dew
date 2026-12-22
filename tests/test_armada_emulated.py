@@ -320,16 +320,16 @@ def _assert_emulated_device_class_and_deferred_publish(
         )
         return ci.Processes((0, "", False, "", set(), set(), {}), [], [], 1, [f"{emu_f}::test_e"], {})
 
-    def fake_epoch_ran_in(_py, row_, held, _common, _tok, _began, _until):
+    def fake_epoch_ran_in(_py, row_name, held, _common, _tok, _began, _until):
         seen_record_classes.append(held)
-        events.append(f"record:{row_['name']}")
+        events.append(f"record:{row_name}")
         assert out_pub.is_file()
         pre_publish_snaps.append([
             (r["name"], r["exitCode"], r.get("kind"))
             for r in json.loads(out_pub.read_text())["rows"]
         ])
-        recorded_bytes[row_["name"]] = emu_path.read_bytes()
-        return ("epoch-1", None)
+        recorded_bytes[row_name] = emu_path.read_bytes()
+        return "epoch-1"
 
     try:
         with monkeypatch.context() as mp:
@@ -397,7 +397,7 @@ def _assert_emulated_device_class_and_deferred_publish(
 
 def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str) -> None:
     """Verify a failing aggregate verdict flush never skips mandatory red epoch revocation (row 19207)."""
-    revoked_red: list[tuple[str, int]] = []
+    revoked_red: list[str] = []
     with monkeypatch.context() as mp:
         mp.setenv("DEW_XLA_CACHE_TOKEN", "tok")
         mp.setenv("DEW_XLA_CACHE_URL", "https://cache.invalid")
@@ -419,10 +419,8 @@ def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str)
             ci.run_keys.followed, "recorded",
             lambda *_a: {emu_f: {"depends": [emu_f], "reads": [], "peak": None, "shares": 0, "pools": 0}},
         )
-        mp.setattr(
-            ci.run_keys, "epoch_ran_in",
-            lambda _py, row_, *_a: (revoked_red.append((row_["name"], row_["exitCode"])), None)[1],
-        )
+        mp.setattr(ci.run_keys, "revoked", lambda _py, name, *_a: (revoked_red.append(name), "f" * 32)[1])
+        mp.setattr(ci.run_keys, "written", lambda *_a, **_kw: True)
 
         def fail_flush() -> None:
             raise OSError("ENOSPC")
@@ -449,7 +447,7 @@ def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str)
                 "3.12", [emu_f], "", tmp_path / "red-unit2.json", 60.0, "off", 5.0, "common", {},
                 held_class="emulated-h100",
             )
-    assert revoked_red == [(f"3.12:{emu_f}", 1), (f"3.12:{emu_f}", 1), (f"3.12:{emu_f}", 1)]
+    assert revoked_red == [f"3.12:{emu_f}"] * 3
 
 
 def _assert_emulated_preflight_expiry(

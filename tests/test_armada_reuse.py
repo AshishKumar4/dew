@@ -4,6 +4,7 @@ lookups over tasks of the target's, and a task reuses each kept row it finds fre
 inputs a row is keyed by, which a planner's clean checkout and a task's carried one read alike."""
 
 import json
+import os
 import shutil
 import sys
 from collections.abc import Callable
@@ -308,8 +309,18 @@ def flaky_row(root: Path) -> tuple[Path, str]:
     return root / "tests/test_a.py", flaky
 
 
+def controller_begins(stored: dict[str, bytes], rows: list[dict]) -> None:
+    """trainci's controller answering each red's request: the epoch it named begun after earlier reds."""
+    for asked in (each for row in rows for each in row["pending_revocations"]):
+        before = json.loads(stored["/" + asked["key"]])
+        stored["/" + asked["key"]] = json.dumps({
+            "epoch": asked["epoch"], "base": before.get("base") or before["epoch"],
+            "reds": [*before.get("reds", ()), asked["epoch"]]}).encode()
+
+
+@pytest.mark.parametrize("writer", ["task", "controller"])
 def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not(
-        ci, tmp_path, monkeypatch, cache_worker):
+        ci, tmp_path, monkeypatch, cache_worker, writer):
     """A red of a row on another tree, whose change it executed (a train's breaking head), leaves this tree's
     earlier green standing: every input that red ran on is kept with it (`records.red_key`), and here one of
     them differs; a red that kept no evidence, or no digest of an input to tell them apart, revokes, and the
@@ -317,7 +328,9 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     revokes every green run of it recorded before it, on that class and those shared inputs: a plan finds none
     by any executed set, a green run of another tree after the red brings back none of this tree's earlier
     green runs, and a task handed a plan's kept token from before the red runs the row (review, 2026-11-12: a
-    red that executed another set revoked nothing by its own key)."""
+    red that executed another set revoked nothing by its own key). Each holds whichever begins a red's epoch
+    (`writer`): the task, or trainci's controller for one its outbox has authority over, which the task leaves
+    every epoch to."""
     _, stored, _ = cache_worker
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     test_a, flaky = flaky_row(tmp_path)
@@ -328,12 +341,26 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     whole, revoked = ["tests/test_a.py tests/test_b.py tests/test_c.py"], ["tests/test_a.py",
                                                                          "tests/test_b.py tests/test_c.py"]
     assert planned() == whole and len(entries) == 1
+
+    def red_run() -> None:
+        monkeypatch.setenv("FAIL", "1")
+        if writer == "controller":
+            monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
+            monkeypatch.setenv("DEW_OUTBOX_REVOCATION", "1")
+        epochs = {key: body for key, body in stored.items() if "-epochs/" in key}
+        rows = armada_task(ci, monkeypatch, verdict, policy="off")
+        assert [row["exitCode"] for row in rows] == [1, 0, 0]
+        if writer == "controller":
+            assert {key: body for key, body in stored.items() if "-epochs/" in key} == epochs
+            controller_begins(stored, rows[:1])
+            monkeypatch.delenv("DEW_OUTBOX_REVOCATION")
+            monkeypatch.delenv("DEW_REQUIRED_OUTBOX_STORE")
+        monkeypatch.delenv("FAIL")
+
     # Another tree, its change in the module the red executes: red there, this tree's green stands here.
-    monkeypatch.setenv("FAIL", "1")
     module.write_text(here + "BROKEN = 1\n")
-    assert [row["exitCode"] for row in armada_task(ci, monkeypatch, verdict, policy="off")] == [1, 0, 0]
+    red_run()
     module.write_text(here)
-    monkeypatch.delenv("FAIL")
     assert planned() == whole
     # The same red with its evidence gone: it revokes.
     evidence = {key: body for key, body in stored.items() if "-reds/" in key}
@@ -360,9 +387,7 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     stored[green] = kept
     assert planned() == whole
     # The flaky red, on these very inputs: it revokes.
-    monkeypatch.setenv("FAIL", "1")
-    assert [row["exitCode"] for row in armada_task(ci, monkeypatch, verdict, policy="off")] == [1, 0, 0]
-    monkeypatch.delenv("FAIL")
+    red_run()
     assert planned() == revoked
     # Another tree's green run after the red, then this tree again: it brings back none of this tree's green
     # runs from before the red.
