@@ -567,14 +567,15 @@ class Layout:
             else sharding, getattr(placement, field), getattr(state, field)) for field in self.host})
         if not self.host_parameters:
             return hosted
-        trained = {"params": getattr(hosted, "variables", {}).get("params", {})}
+        trained = {"params": state.variables.get("params", {})}
         paths = [(at, _variable_path(at)) for at, _ in jax.tree_util.tree_flatten_with_path(trained)[0]]
-        if tables := [path for at, path in paths if looked_up(at) and host_selected(self.host_parameters, path)]:
-            raise ValueError(
-                f"host_parameters keeps the trained lookup tables {tables[:3]} in pinned host memory, where a "
-                f"fit's layers read a table by its rows and its step's gradient of it lies on the device (row "
-                f"19525); keep a frozen base's table there (a LoRA run's, dew.batch.FROZEN), or train the "
-                f"table on the device")
+        if tables := [path for at, path in paths
+                      if looked_up(at) and host_selected(self.host_parameters, path)]:
+            raise LayoutRefused(
+                f"host_parameters keeps the trained lookup tables {tables[:3]} in pinned host memory, "
+                f"where a fit's layers read a table by its rows and its step's gradient of it lies on the "
+                f"device (row 19525); keep a frozen base's table there (a LoRA run's, dew.batch.FROZEN), "
+                f"or train the table on the device")
         return self._on_host(hosted)
 
     def shardings[TreeT](self, mesh: Mesh, tree: TreeT) -> Placement[TreeT]:
