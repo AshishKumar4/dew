@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, Self, cast, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -384,7 +384,7 @@ type TreePath = tuple[str, ...]
 
 @runtime_checkable
 class _NamedTupleLike(Protocol):
-    """A NamedTuple, an optimizer's state among them, replaced field by field (`_replaced`)."""
+    """A NamedTuple, an optimizer's state among them, replaced field by field (`_with`)."""
 
     def _replace(self, **kwargs) -> Self: ...
 
@@ -405,26 +405,26 @@ def _at(tree, path: TreePath):
     return tree
 
 
-def _with(tree, path: TreePath, value):
-    """`tree` with its subtree at `path` (`_at`) replaced by `value`, every container on the way copied."""
+def _with[Tree](tree: Tree, path: TreePath, value) -> Tree:
+    """`tree` with its subtree at `path` (`_at`) replaced by `value`, every container on the way copied as the
+    kind it is: a mapping (one made where `tree` is None), a NamedTuple, a sequence of states (an
+    optimizer's chain) or a dataclass."""
     if not path:
         return value
     name, rest = path[0], path[1:]
     if tree is None or isinstance(tree, Mapping):
-        return {**(tree or {}), name: _with(None if tree is None else tree.get(name), rest, value)}
-    return _replaced(tree, name, _with(_at(tree, (name,)), rest, value))
-
-
-def _replaced(node, name: str, child) -> Any:
-    """`node`, a dataclass, a NamedTuple or a sequence of states (an optimizer's chain), with its field or
-    entry `name` `child`."""
-    if isinstance(node, list | tuple) and not isinstance(node, _NamedTupleLike):
-        entries = list(node)
+        held = {**(tree or {}), name: _with(None if tree is None else tree.get(name), rest, value)}
+        return cast(Tree, held)
+    child = _with(_at(tree, (name,)), rest, value)
+    if isinstance(tree, _NamedTupleLike):
+        return tree._replace(**{name: child})
+    if isinstance(tree, list | tuple):
+        entries = list(tree)
         entries[int(name)] = child
-        return type(node)(entries)
-    if isinstance(node, _NamedTupleLike):
-        return node._replace(**{name: child})
-    return dataclasses.replace(node, **{name: child})
+        return cast(Tree, type(tree)(entries))
+    if dataclasses.is_dataclass(tree) and not isinstance(tree, type):
+        return cast(Tree, dataclasses.replace(tree, **{name: child}))
+    raise TypeError(f"a {type(tree).__name__} holds no field {name!r} to replace")
 
 
 def _named(path: TreePath) -> str:
