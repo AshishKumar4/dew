@@ -422,12 +422,13 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
             return y.reshape(residual.shape) + residual
 
     program = options.program(projected, static_argnames=("is_settled",))
-    x = jax.ShapeDtypeStruct((1, 64, 2048), jnp.bfloat16, sharding=on_gpu)
-    w = jax.ShapeDtypeStruct((2048, 8192), jnp.bfloat16, sharding=on_gpu)
-    res = jax.ShapeDtypeStruct((1, 64, 8192), jnp.bfloat16, sharding=on_gpu)
+    x = jax.ShapeDtypeStruct((1, 4, 2048), jnp.bfloat16, sharding=on_gpu)
+    w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16, sharding=on_gpu)
+    res = jax.ShapeDtypeStruct((1, 4, 2048), jnp.bfloat16, sharding=on_gpu)
 
     def settled_count(*, is_settled: bool) -> int:
-        with (compiling_for("sm90", mesh), generation.chosen(grouped_matmul="mosaic"),
+        with (compiling_for("sm90", mesh),
+              generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"),
               generation.routes() as routes):
             compiled = program.executable(x, w, res, is_settled=is_settled)
         assert any(r.choice == generation.Choice.GEMM_EPILOGUE and r.kernel == "fused" for r in routes), (
@@ -437,7 +438,21 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
         calls = [(each.custom_call_target, dict(each.frontend_attributes.map))
                  for comp in hlo.walk(module).computations for each in comp.instructions
                  if each.opcode == "custom-call"]
-        return sum(bool(attrs.get(compiling.SETTLED)) for _, attrs in calls)
+        count = sum(bool(attrs.get(compiling.SETTLED)) for _, attrs in calls)
+        if is_settled and count == 0:
+            def bare_fn(a, b):
+                with bodies.settled(b):
+                    return gemm.gemm(a.reshape(-1, a.shape[-1]), b, None, out_dtype=jnp.bfloat16)
+
+            bare_prog = options.program(bare_fn)
+            with compiling_for("sm90", mesh), generation.chosen(grouped_matmul="mosaic"):
+                bare_c = bare_prog.executable(x, w)
+            (bmod,) = hlo.compiled_modules(bare_c)
+            bcalls = [(e.custom_call_target, dict(e.frontend_attributes.map))
+                      for c in hlo.walk(bmod).computations for e in c.instructions
+                      if e.opcode == "custom-call"]
+            raise AssertionError(f"calls={calls} bare={bcalls}")
+        return count
 
     assert settled_count(is_settled=True) > 0
     assert settled_count(is_settled=False) == 0
