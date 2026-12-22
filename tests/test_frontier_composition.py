@@ -696,10 +696,20 @@ def _check_adapted_site_evidence(lowered, compiled, raw_calls, calls: set[str], 
              + [c for c in raw_calls if c.name.split("__")[0] == "dew_gmm"
                 and any(_is_low(sh, dt) for sh, dt in c.signature[0])
                 and any(_is_b_weight(sh) and dt == "bf16" for sh, dt in c.signature[0])])
-    rev_a = [(ops, res) for ops, res in dots
-             if any(sh in ((knots, width, rank), (width, knots, rank)) for sh, _ in res)
-             and any(len(sh) >= 2 and 0 < math.prod(sh[:-1]) <= local_rows and sh[-1] == width
-                     for sh, _ in ops)]
+    def _is_a_weight(sh: tuple[int, ...]) -> bool:
+        return (sh in ((knots, width, rank), (width, knots, rank), (knots, rank, width),
+                       (width, depth), (depth, width))
+                or sh[-2:] in ((width, depth), (depth, width))
+                or sh[-3:] in ((knots, width, rank), (width, knots, rank), (knots, rank, width)))
+
+    rev_a = ([(ops, res) for ops, res in dots
+              if any(_is_a_weight(sh) for sh, _ in res)
+              and any(len(sh) >= 2 and 0 < math.prod(sh[:-1]) <= local_rows and sh[-1] == width
+                      for sh, _ in ops)]
+             + [c for c in raw_calls if c.name.split("__")[0] == "dew_tgmm"
+                and any(len(sh) >= 2 and 0 < math.prod(sh[:-1]) <= local_rows and sh[-1] == width
+                        for sh, _ in c.signature[0])
+                and any(_is_a_weight(sh) for sh, _ in c.signature[1])])
     rev_b = ([(ops, res) for ops, res in dots
               if any(_is_b_weight(sh) for sh, _ in res)
               and any(_is_low(sh, dt) for sh, dt in ops)]

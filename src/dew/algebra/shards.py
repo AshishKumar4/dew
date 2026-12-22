@@ -165,18 +165,53 @@ def laid_window(region: Region, shards: Shards | None, inputs: Sequence[jcore.Va
         return jax.make_jaxpr(made)(*typed).jaxpr
 
 
+_VIEW_PRIMS = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p, jax.lax.slice_p)
+_ALIAS_NAMES = frozenset({"name", "sharding_constraint", "pvary", "optimization_barrier"})
+
+
+def _is_settled_alias(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` preserves the exact bytes of its single array operand (same-element-count shape
+    views or metadata moves)."""
+    if (len(equation.invars) != 1 or len(equation.outvars) != 1
+            or (equation.primitive not in _VIEW_PRIMS and equation.primitive.name not in _ALIAS_NAMES)):
+        return False
+    src, out = equation.invars[0], equation.outvars[0]
+    return (isinstance(src, jcore.Var) and isinstance(src.aval, ShapedArray)
+            and isinstance(out.aval, ShapedArray) and src.aval.dtype == out.aval.dtype
+            and math.prod(src.aval.shape) == math.prod(out.aval.shape))
+
+
+def _while_const_and_kept_carry(equation: jcore.JaxprEqn, body: jcore.Jaxpr) -> list[tuple[int, int]]:
+    """`(outer_operand_idx, body_invar_idx)` pairs for `while_p` constants and unchanged carry slots."""
+    cond_n = int(equation.params["cond_nconsts"])
+    body_n = int(equation.params["body_nconsts"])
+    cond_jaxpr = equation.params["cond_jaxpr"].jaxpr
+    body_jaxpr = equation.params["body_jaxpr"].jaxpr
+    carry_start = cond_n + body_n
+    pairs: list[tuple[int, int]] = []
+    if body is cond_jaxpr:
+        pairs.extend((i, i) for i in range(cond_n))
+        for k in range(len(equation.invars) - carry_start):
+            if body_jaxpr.outvars[k] is body_jaxpr.invars[body_n + k]:
+                pairs.append((carry_start + k, cond_n + k))
+    elif body is body_jaxpr:
+        pairs.extend((cond_n + i, i) for i in range(body_n))
+        for k in range(len(equation.invars) - carry_start):
+            if body_jaxpr.outvars[k] is body_jaxpr.invars[body_n + k]:
+                pairs.append((carry_start + k, body_n + k))
+    return pairs
+
+
 def settled_vars(jaxpr: jcore.Jaxpr, initial: frozenset[jcore.Var] = frozenset()) -> frozenset[jcore.Var]:
     """Outer `jcore.Var`s of `jaxpr` recorded as settled (`derivatives.marked` -> `settled`) on any marked
-    span or nested call/map/control-flow reading them directly, plus same-element-count shape-only views
-    (`reshape`/`squeeze`/`broadcast_in_dim`/`slice` over size-1 axes, e.g. `as_groups` -> `xla_mainloop`'s
-    `rhs[0]` after opening a bound GEMM launch, row 17550)."""
+    span or nested call/map/control-flow reading them directly, plus bidirectional same-bytes views/moves
+    (`reshape`/`squeeze`/`broadcast_in_dim`/`slice` over size-1 axes and metadata moves, row 17550)."""
     from jax._src import shard_map
 
     from dew.nn import derivative_kinds
     from dew.nn.programs import is_inlined_call, scan_counts
 
     whole = jax.sharding.PartitionSpec()
-    view_prims = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p, jax.lax.slice_p)
     found: set[jcore.Var] = set(initial)
 
     def inner_bindings(equation: jcore.JaxprEqn, operands: Sequence[jcore.Var | None]
@@ -204,6 +239,15 @@ def settled_vars(jaxpr: jcore.Jaxpr, initial: frozenset[jcore.Var] = frozenset()
                 if mapping:
                     out.append((body, mapping))
             return out
+        if prim is jax.lax.while_p:
+            out = []
+            for key in ("cond_jaxpr", "body_jaxpr"):
+                body = equation.params[key].jaxpr
+                mapping = {id(body.invars[bi]): op for oi, bi in _while_const_and_kept_carry(equation, body)
+                           if (op := operands[oi]) is not None}
+                if mapping:
+                    out.append((body, mapping))
+            return out
         if not is_inlined_call(prim):
             return []
         bodies = list(jcore.jaxprs_in_params(equation.params))
@@ -226,6 +270,9 @@ def settled_vars(jaxpr: jcore.Jaxpr, initial: frozenset[jcore.Var] = frozenset()
                     found.add(var)
         for body, mapping in inner_bindings(equation, operands):
             for inner in body.eqns:
+                if (_is_settled_alias(inner) and isinstance(src := inner.invars[0], jcore.Var)
+                        and (mapped := mapping.get(id(src))) is not None):
+                    mapping[id(inner.outvars[0])] = mapped
                 mapped_ops = [None if isinstance(atom, jcore.Literal) else mapping.get(id(atom))
                               for atom in inner.invars]
                 if any(op is not None for op in mapped_ops):
@@ -234,15 +281,14 @@ def settled_vars(jaxpr: jcore.Jaxpr, initial: frozenset[jcore.Var] = frozenset()
     for equation in jaxpr.eqns:
         collect(equation, [None if isinstance(atom, jcore.Literal) else atom for atom in equation.invars])
     if found:
+        for equation in reversed(jaxpr.eqns):
+            if _is_settled_alias(equation) and equation.outvars[0] in found:
+                src = equation.invars[0]
+                assert isinstance(src, jcore.Var)
+                found.add(src)
         for equation in jaxpr.eqns:
-            if (equation.primitive in view_prims and len(equation.invars) == 1
-                    and len(equation.outvars) == 1 and isinstance(src := equation.invars[0], jcore.Var)
-                    and src in found):
-                out = equation.outvars[0]
-                if (isinstance(src.aval, ShapedArray) and isinstance(out.aval, ShapedArray)
-                        and src.aval.dtype == out.aval.dtype
-                        and math.prod(src.aval.shape) == math.prod(out.aval.shape)):
-                    found.add(out)
+            if _is_settled_alias(equation) and equation.invars[0] in found:
+                found.add(equation.outvars[0])
     return frozenset(found)
 
 
@@ -268,6 +314,9 @@ def inner_settled_places(equation: jcore.JaxprEqn, body: jcore.Jaxpr,
     if prim is jax.lax.cond_p:
         return tuple(idx for idx, atom in enumerate(equation.invars[1:])
                      if isinstance(atom, jcore.Var) and atom in settled)
+    if prim is jax.lax.while_p:
+        return tuple(sorted(bi for oi, bi in _while_const_and_kept_carry(equation, body)
+                            if isinstance(atom := equation.invars[oi], jcore.Var) and atom in settled))
     if len(equation.invars) == len(body.invars):
         return tuple(idx for idx, atom in enumerate(equation.invars)
                      if isinstance(atom, jcore.Var) and atom in settled)

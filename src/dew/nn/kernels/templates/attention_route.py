@@ -434,6 +434,24 @@ def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
                for kept in (False, True))
 
 
+def holds_backward_rotary(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
+                          hooks: Hooks) -> tuple[bool, bool]:
+    """Whether Mosaic backward stores absorb inverse-RoPE + scale pullback for `(hooks.query, hooks.key)`."""
+    natural, accurate = run_forms()
+    if accurate or generation.backend() != "gpu":
+        return False, False
+    q_rot, k_rot = rotary_pullback(hooks.query), rotary_pullback(hooks.key)
+    if q_rot is None and k_rot is None:
+        return False, False
+    if generation.kernel_named(generation.Choice.ATTENTION_MAINLOOP) not in (None, "mosaic"):
+        return False, False
+    from dew.nn.kernels.templates import attention_mosaic_scores
+
+    plain_hooks = dataclasses.replace(hooks, query=NO_HOOK, key=NO_HOOK, output=NO_HOOK)
+    return attention_mosaic_scores.backward_rotary_held(
+        query, key, value, spans, plain_hooks, natural=natural, query_rotary=q_rot, key_rotary=k_rot)
+
+
 @overload
 def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
              config: _Config, *, residuals: Literal[False]) -> jax.Array: ...

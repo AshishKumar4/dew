@@ -1244,8 +1244,10 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
         read = gated_read.rewritten(read, _base=base)
     # A bound launch, an Algebra span or a laid call a product's region reaches across opened first
     # (`fusion.opened_launches`): its bodies, rewritten within, would hold its statement no more.
-    made = _within(fusion.opened_launches(read, _base=base, settled=settled) if kernels else read,
-                   accurate, saturation, kernels, _scope=_scope, _settled=settled)
+    if kernels:
+        read = fusion.opened_launches(read, _base=base, settled=settled)
+        settled = shards.settled_vars(read, settled)
+    made = _within(read, accurate, saturation, kernels, _scope=_scope, _settled=settled)
     if _saturating(accurate):
         spans: list[_Span] = []
         opened = _opened(made, spans)
