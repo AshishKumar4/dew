@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_arithmetic import ahead_on_the_host
+from arm_store import ShapedAlike
 from attention_oracle import attention_on_par, exact_attention
 from contract_support import normal_drawn
 from generation_support import COMPILES_ON_CPU
@@ -68,6 +69,7 @@ def a_decode_call_naming_cudnn_differentiates_under_deterministic_ops():
 
         return jax.jit(jax.grad(attend, argnums=(0, 1, 2)))
 
+    @ShapedAlike
     def draw(seed):
         streams = jax.random.split(jax.random.key(seed), 3)
         return tuple(jax.random.normal(stream, shape, jnp.bfloat16)

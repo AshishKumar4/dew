@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from blockwise_matrix import CUBLASLT_PRECISION, cublaslt_shares
 from generation_support import INTERPRETS
 from low_precision_support import routed
@@ -199,6 +200,7 @@ def _shares_hold_check_1(cell: grouped_cells.Blockwise, label: str, *,
     # a seed exceeded it).
     bank = codes(np.random.default_rng(4518), (groups, width, depth))
 
+    @ShapedAlike
     def draw(seed):
         # NumPy's, as a site's draws are (a GPU tier's prepare computes on no device).
         rng = np.random.default_rng(4519 + seed)

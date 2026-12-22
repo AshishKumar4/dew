@@ -6,6 +6,7 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
+from arm_store import ShapedAlike
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.attention import scaled_dot_product_attention
@@ -172,6 +173,9 @@ def exact_attention(q, k, v, s=None, *, softcap=None, keep=None, anchored: bool 
 
 def attention_on_par(fused, reference, draw, label: str, *, keep=None, softcap=None, truth=None, split=tuple,
                      seeds: int = ATTENTION_SEEDS):
+    # The oracle's keep mask is one call's, so every seed's draw has its shapes.
+    draw = ShapedAlike(draw)
+
     def batched(fn):
         def run(*arrays):
             if arrays[0].ndim == 4:

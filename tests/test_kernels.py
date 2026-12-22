@@ -19,7 +19,6 @@ import numpy as np
 import pytest
 import tier_wire
 from arm_arithmetic import ahead_on_the_host, drawn_on_the_host
-from arm_store import ShapedAlike
 from attention_oracle import ATTENTION_SEEDS, attention_and_grads, attention_on_par, exact_attention, kept
 from contract_support import normal_drawn
 from reference_error import assert_as_exact, with_gradients
@@ -320,7 +319,6 @@ def packed_sequences_attend_within_themselves_as_far_from_float64_as_one_at_a_ti
     window = (63, 0 if causal else 63) if sunk else (-1, -1)
     ids = np.repeat(np.arange(1, len(lengths) + 1), lengths)[None]
 
-    @ShapedAlike
     def draw(seed):
         rows = int(starts[-1])
         streams = np.random.default_rng([0x9AC, seed])

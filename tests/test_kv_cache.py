@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from flax import linen as nn
 from generation_support import INTERPRETS
 from model_support import TINY_DECODER
@@ -59,6 +60,7 @@ def the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention(width, so
     table = np.asarray([[2, 0], [0, 3]], np.int32)
     lengths = np.asarray([21, 32], np.int32)
 
+    @ShapedAlike
     def draw(seed):
         keys = jax.random.split(jax.random.fold_in(jax.random.key(3 + width), seed), 5)
         q = jax.random.normal(keys[0], (2, 4, width), jnp.bfloat16)

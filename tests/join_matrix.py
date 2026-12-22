@@ -32,6 +32,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from arm_store import ShapedAlike
 from kernel_matrix import AXES, matrix_cell, traced_routes
 from reference_error import with_gradients
 from test_joined import assert_joined_as_exact, drawing, row_joins
@@ -166,6 +167,7 @@ def a_joined_layers_training_step_is_on_par(case: tuple[str, ...]) -> None:
                                   params)
         return params
 
+    @ShapedAlike
     def draw(seed):
         # The layer's parameters drawn with each seed's inputs, the same each draw: a GPU tier's prepare,
         # whose device computes nothing, reaches the site with nothing computed (row 10990).
