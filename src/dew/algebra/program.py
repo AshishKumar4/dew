@@ -1134,20 +1134,21 @@ def _within(jaxpr: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, k
     equations = []
     # A region's body rewritten in place (a manual mesh's in its own scope, `_entered`), an opened Algebra
     # span's own bodies rewritten, its math left to the region it opens into (`_opened`).
+    def region(equation: jcore.JaxprEqn, body: jcore.Jaxpr, _number: int, cleaned: bool,
+               mapping: jcore.JaxprEqn | None) -> jcore.Jaxpr:
+        scope = (_scope if mapping is None
+                 else _mapped_scope(_scope, mapping, accurate, saturation, kernels))
+        inner_settled = shards.inner_settled_places(equation, body, _settled) if kernels else ()
+        return _closed(body, accurate, saturation, kernels, _cleaned=cleaned, _scope=scope,
+                       _settled=inner_settled)
+
+    def opened(equation: jcore.JaxprEqn, body: jcore.Jaxpr, _number: int) -> jcore.Jaxpr:
+        inner_places = shards.inner_settled_places(equation, body, _settled) if kernels else ()
+        inner_vars = frozenset(body.invars[i] for i in inner_places if i < len(body.invars))
+        return _within(body, accurate, saturation, kernels, _scope=_scope, _settled=inner_vars)
+
     for equation in jaxpr.eqns:
-        def region(body: jcore.Jaxpr, _number: int, cleaned: bool, mapping: jcore.JaxprEqn | None,
-                   equation: jcore.JaxprEqn = equation) -> jcore.Jaxpr:
-            scope = _scope if mapping is None else _mapped_scope(_scope, mapping, accurate, saturation, kernels)
-            inner_settled = shards.inner_settled_places(equation, body, _settled) if kernels else ()
-            return _closed(body, accurate, saturation, kernels, _cleaned=cleaned, _scope=scope,
-                           _settled=inner_settled)
-
-        def opened(body: jcore.Jaxpr, _number: int, equation: jcore.JaxprEqn = equation) -> jcore.Jaxpr:
-            inner_places = shards.inner_settled_places(equation, body, _settled) if kernels else ()
-            inner_vars = frozenset(body.invars[i] for i in inner_places if i < len(body.invars))
-            return _within(body, accurate, saturation, kernels, _scope=_scope, _settled=inner_vars)
-
-        params = _entered(equation, region, opened)
+        params = _entered(equation, functools.partial(region, equation), functools.partial(opened, equation))
         if any(params[name] is not value for name, value in equation.params.items()):
             equation = with_bodies_of(equation, params)
             changed = True
@@ -1239,7 +1240,7 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
         from dew.algebra import gated_read, shards
 
         outer_settled = frozenset(read.invars[i] for i in _settled if i < len(read.invars))
-        settled = outer_settled | shards.settled_vars(read)
+        settled = shards.settled_vars(read, outer_settled)
         read = gated_read.rewritten(read, _base=base)
     # A bound launch, an Algebra span or a laid call a product's region reaches across opened first
     # (`fusion.opened_launches`): its bodies, rewritten within, would hold its statement no more.

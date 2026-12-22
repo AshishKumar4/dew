@@ -611,6 +611,11 @@ def _indexed_rows(sides: tuple[Side, ...], table: jax.Array) -> tuple[Side, ...]
                  if 'rows' in side.axes else side for side in sides)
 
 
+def _settled_gemm(settled: bool, lhs, rhs, *args, **kwargs):
+    with bodies.settled(rhs) if settled else contextlib.nullcontext():
+        return gemm.gemm(lhs, rhs, *args, **kwargs)
+
+
 def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gather: bool, has_scatter: bool,
              declared: tuple, settled_rhs: bool, *fusions):
     """The fusible product: its operands from their fusions, its consumers (`fusions`' last) as the
@@ -638,16 +643,13 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     operand_bytes = float(rows_count * lhs.shape[-1] * lhs.dtype.itemsize + rhs.size * rhs.dtype.itemsize)
     collected = _PRICED.get()
 
-    def _settled():
-        return bodies.settled(rhs) if settled_rhs else contextlib.nullcontext()
-
     def bare(**hooks):
         # The product as its unfused path launches it, at its declared result, with `hooks`.
-        with _settled():
-            return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
-                             precision=precision, gather=gather, scatter=scatter, compute=compute,
-                             interpret_on_cpu=interpret_on_cpu,
-                             stages=stages if hooks or compute is not None else (), **hooks)
+        return _settled_gemm(
+            settled_rhs, lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
+            precision=precision, gather=gather, scatter=scatter, compute=compute,
+            interpret_on_cpu=interpret_on_cpu,
+            stages=stages if hooks or compute is not None else (), **hooks)
 
     def weighed(call):
         # `call()`'s value, whether its launch keeps the residency of the same launch of the bare product
@@ -705,12 +707,12 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
 
     def hooked():
         # A last stage's stores (its codes, its partials) no product's: the launch sums as the product does.
-        with _settled():
-            return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, epilogue=Hook(epilogue, sides),
-                             out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
-                             out_dtypes=dtypes if several else None, precision=precision, compute=compute,
-                             gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
-                             named=(None,) * outputs + names, stages=(Choice.GEMM_EPILOGUE, *stages), **prologue)
+        return _settled_gemm(
+            settled_rhs, lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, epilogue=Hook(epilogue, sides),
+            out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
+            out_dtypes=dtypes if several else None, precision=precision, compute=compute,
+            gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
+            named=(None,) * outputs + names, stages=(Choice.GEMM_EPILOGUE, *stages), **prologue)
 
     if collected is None:
         consumed = hooked()

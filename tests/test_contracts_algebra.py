@@ -434,9 +434,13 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
             routes)
         compiling.settled_reads(compiled)
         (module,) = hlo.compiled_modules(compiled)
-        return sum(bool(dict(each.frontend_attributes.map).get(compiling.SETTLED))
-                   for comp in hlo.walk(module).computations for each in comp.instructions
-                   if each.opcode == "custom-call")
+        calls = [(each.custom_call_target, dict(each.frontend_attributes.map))
+                 for comp in hlo.walk(module).computations for each in comp.instructions
+                 if each.opcode == "custom-call"]
+        count = sum(bool(attrs.get(compiling.SETTLED)) for _, attrs in calls)
+        if is_settled:
+            assert count > 0, (routes, calls)
+        return count
 
     assert settled_count(is_settled=True) > 0
     assert settled_count(is_settled=False) == 0

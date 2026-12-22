@@ -697,7 +697,7 @@ def _check_adapted_site_evidence(lowered, compiled, raw_calls, calls: set[str], 
                 and any(_is_low(sh, dt) for sh, dt in c.signature[0])
                 and any(_is_b_weight(sh) and dt == "bf16" for sh, dt in c.signature[0])])
     rev_a = [(ops, res) for ops, res in dots
-             if any(sh == (knots, width, rank) for sh, _ in res)
+             if any(sh in ((knots, width, rank), (width, knots, rank)) for sh, _ in res)
              and any(len(sh) >= 2 and 0 < math.prod(sh[:-1]) <= local_rows and sh[-1] == width
                      for sh, _ in ops)]
     rev_b = ([(ops, res) for ops, res in dots

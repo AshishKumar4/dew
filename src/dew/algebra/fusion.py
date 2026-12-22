@@ -108,7 +108,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     from dew.algebra import hooked, leaves, recognize, region_names, statistics, xla_dots
     from dew.nn.kernels import launches
 
-    settled = settled | shards.settled_vars(jaxpr)
+    settled = shards.settled_vars(jaxpr, settled)
     mapped = generation.triton_runs() and launches.interpreting() is None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)) and not hooked.anchored(jaxpr):
         maps = leaves.leaf_maps(Index(jaxpr), set()) if mapped else []
@@ -171,7 +171,7 @@ def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | No
 
     if not recognize.binds_any(jaxpr, (*PRODUCTS, derivative_kinds.marked_call_p)):
         return jaxpr
-    return _opened_where_fused(jaxpr, choice_context(_base), settled | shards.settled_vars(jaxpr))
+    return _opened_where_fused(jaxpr, choice_context(_base), shards.settled_vars(jaxpr, settled))
 
 
 def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable],
@@ -198,6 +198,7 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable],
     trial, owned = _canonical(*_opened(jaxpr, meanings), launches)
     if not any(product_form(equation) for equation in trial.eqns):
         return jaxpr
+    settled = shards.settled_vars(trial, settled)
     index = Index(trial)
     products, _ = eligible(index, _base=base)
     opened = set().union(*owned.values())

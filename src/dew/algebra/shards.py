@@ -10,6 +10,7 @@ its matrix and its rowless sides whole on every device, as a model's projection 
 from __future__ import annotations
 
 import contextlib
+import math
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -163,16 +164,19 @@ def laid_window(region: Region, shards: Shards | None, inputs: Sequence[jcore.Va
         return jax.make_jaxpr(made)(*typed).jaxpr
 
 
-def settled_vars(jaxpr: jcore.Jaxpr) -> frozenset[jcore.Var]:
+def settled_vars(jaxpr: jcore.Jaxpr, initial: frozenset[jcore.Var] = frozenset()) -> frozenset[jcore.Var]:
     """Outer `jcore.Var`s of `jaxpr` recorded as settled (`derivatives.marked` -> `settled`) on any marked
-    span or nested call/map/control-flow reading them directly without an intervening op (row 17550)."""
+    span or nested call/map/control-flow reading them directly, plus same-element-count shape-only views
+    (`reshape`/`squeeze`/`broadcast_in_dim`/`slice` over size-1 axes, e.g. `as_groups` -> `xla_mainloop`'s
+    `rhs[0]` after opening a bound GEMM launch, row 17550)."""
     from jax._src import shard_map
 
     from dew.nn import derivative_kinds
     from dew.nn.programs import is_inlined_call
 
     whole = jax.sharding.PartitionSpec()
-    found: set[jcore.Var] = set()
+    view_prims = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p, jax.lax.slice_p)
+    found: set[jcore.Var] = set(initial)
 
     def inner_bindings(equation: jcore.JaxprEqn, operands: Sequence[jcore.Var | None]
                        ) -> list[tuple[jcore.Jaxpr, dict[int, jcore.Var]]]:
@@ -228,6 +232,16 @@ def settled_vars(jaxpr: jcore.Jaxpr) -> frozenset[jcore.Var]:
 
     for equation in jaxpr.eqns:
         collect(equation, [None if isinstance(atom, jcore.Literal) else atom for atom in equation.invars])
+    if found:
+        for equation in jaxpr.eqns:
+            if (equation.primitive in view_prims and len(equation.invars) == 1
+                    and len(equation.outvars) == 1 and isinstance(src := equation.invars[0], jcore.Var)
+                    and src in found):
+                out = equation.outvars[0]
+                if (isinstance(src.aval, jax.core.ShapedArray) and isinstance(out.aval, jax.core.ShapedArray)
+                        and src.aval.dtype == out.aval.dtype
+                        and math.prod(src.aval.shape) == math.prod(out.aval.shape)):
+                    found.add(out)
     return frozenset(found)
 
 

@@ -1192,9 +1192,14 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
         for idx, (got, want) in enumerate(zip(jax.tree.leaves((got_out, got_grads)),
                                               jax.tree.leaves((ref_out, ref_packed)), strict=True)):
             g, t = np.asarray(got, np.float64), np.asarray(want, np.float64)
-            assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]),
-                             f"packed vs separate leaf={idx} shape={got.shape} dtype={dtype} policy={policy}",
-                             scaled=tol)
+            g2, t2 = g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1])
+            at_max = int(np.argmax(np.abs(g2 - t2)))
+            r_i, c_i = divmod(at_max, g2.shape[-1])
+            assert_rows_near(
+                g2, t2,
+                f"packed vs separate leaf={idx} shape={got.shape} dtype={dtype} policy={policy} "
+                f"at=({r_i},{c_i}) g={g2[r_i, c_i]:.6g} t={t2[r_i, c_i]:.6g}",
+                scaled=tol)
 
     # Numbered pack through a language-model refinement objective on compile-only sm103.
     rule = ResidualReads(1, TimeReads(3), adapter_rank=8)
