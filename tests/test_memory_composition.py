@@ -716,6 +716,21 @@ def test_a_request_under_a_key_still_computed_is_served_waiting_for_none(monkeyp
         computing.setattr(type(jax.random.key_data(key)), "is_ready", lambda array: False)
         assert reused() == 0
     assert reused() > 0
+    # A pool of twelve pages of eight, four of them the prompt's own and eight a longer row's: the request
+    # finds no page to be seated in while its key is computed, and shares its prefix once both are there.
+    server = Server.from_task(task, slots=2, capacity=64, cache=PagedKV(page_size=8, pages=12,
+                                                                       prefix_cache=True))
+    assert reused() == 0
+    before = server.prefix_hits
+    with monkeypatch.context() as computing:
+        computing.setattr(type(jax.random.key_data(key)), "is_ready", lambda array: False)
+        server.submit("2" * 57, 2, key=1)
+        waiting = server.submit(prompt, 2, key=key)
+        server.step()
+        assert (server.occupancy, server.queued) == (1, 1)
+    server.run()
+    assert_same_draws(waiting.result(), alone)
+    assert server.prefix_hits > before
 
 
 NORMED_RUNG = "minimal_with_normed_delta_proj_scan_and_conv"

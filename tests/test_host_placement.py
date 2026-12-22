@@ -637,6 +637,7 @@ def test_a_prefix_stores_name_of_a_host_table_is_that_of_its_own_rows_however_ma
     model, _, hosted, (table,) = looked_up_model("engram")
     flat = flatten_dict(hosted["params"])
     own = flat[table]
+    assert isinstance(own, jax.Array)
 
     def named(rows, tables=NO_TABLES):
         variables = {**hosted, "params": unflatten_dict({**flat, table: jax.device_put(rows, own.sharding)})}
@@ -707,11 +708,11 @@ def test_a_server_of_a_runs_host_table_its_devices_do_not_divide_draws_and_reloa
                 np.testing.assert_array_equal(mine, theirs)
             held = table_of(server.variables)
             assert held.shape[0] == rows and held.sharding.memory_kind == "pinned_host", held.sharding
-        assert apart._apart is not None
+        assert apart.programs.apart is not None
         served = table_of(apart.variables)
         assert not [array for array in (served, *(shard.data for shard in served.addressable_shards))
                     if isinstance(array, ArrayImpl) and array._npy_value is not None]
-        copied = table_of(apart._apart.variables)
+        copied = table_of(apart.programs.apart.variables)
         assert copied.shape[0] == 168 and copied.sharding.memory_kind == "pinned_host", copied.sharding
         assert {shard.data.shape[0] for shard in copied.addressable_shards} == {56}
 
@@ -931,6 +932,19 @@ def test_a_distillations_shared_frozen_table_kept_on_the_host_is_one_copy_both_m
     assert len(pinned) == 1, pinned
 
 
+def test_a_wider_table_reloaded_over_one_in_host_memory_is_rounded_into_host_memory():
+    """A trainer's fp32 table on the device, reloaded over a bf16 one served from host memory
+    (`engine.reloaded`): it lands there, each value rounded once."""
+    from dew.inference.engine import reloaded
+
+    device = jax.sharding.make_single_device_sharding(jax.devices()[0])
+    trained = jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(8, 4) / 3, device)
+    served = jax.device_put(jnp.zeros((8, 4), jnp.bfloat16), device.with_memory_kind("pinned_host"))
+    table = reloaded({"table": trained}, {"table": served})["table"]
+    assert table.sharding == served.sharding and table.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(table, trained.astype(jnp.bfloat16))
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_prefill_mesh_keeps_a_lookup_table_in_host_memory_as_its_server_does():
     """A server that prefills on a mesh of its own over a decoder whose n-gram table lies in host memory: the
@@ -948,8 +962,8 @@ def test_a_prefill_mesh_keeps_a_lookup_table_in_host_memory_as_its_server_does()
                               prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
     prompts = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
     for reloads in range(2):
-        assert server._apart is not None
-        kept = [leaf for leaf in jax.tree.leaves(server._apart.variables) if on_host(leaf)]
+        assert server.programs.apart is not None
+        kept = [leaf for leaf in jax.tree.leaves(server.programs.apart.variables) if on_host(leaf)]
         assert len(kept) == len(tables)
         tickets = [server.submit(prompt, 8, key=key) for key, prompt in enumerate(prompts)]
         server.run()

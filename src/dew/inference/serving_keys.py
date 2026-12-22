@@ -55,7 +55,8 @@ def row_keys(keys: tuple[jax.Array, ...], seeds: jax.Array, seeded: jax.Array, f
     submitting it launched nothing (each submit's own small programs left the RTX 4080 idle between serving
     steps). A row that is a request's continuation `c` past its first (`TextGeneration.n`) folds its key by
     `c` again, as `continuation_keys` folds a call's row's. The server lays every key on one device first
-    (`Server._row_keys`), so one executable takes each admission of as many rows, whichever came with keys."""
+    (`Programs.row_keys`), so one executable takes each admission of as many rows, whichever came with
+    keys."""
     def folded(row: jax.Array, fold: jax.Array, continuation: jax.Array) -> jax.Array:
         key = jax.random.fold_in(jax.random.wrap_key_data(row, impl=impl), fold)
         again = jax.random.key_data(jax.random.fold_in(key, continuation))
