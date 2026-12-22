@@ -225,13 +225,13 @@ def test_a_runs_loop_leaving_its_passes_to_its_search_parses_reads_back_and_resu
         run(remat=remat).check_resume(parsed.record())
 
 
-def test_a_saved_runs_step_list_names_its_clock_and_an_earlier_clockless_list_reads_only_where_unambiguous(
-        tmp_path):
+def test_a_saved_runs_step_list_names_its_clock_and_an_earlier_clockless_list_loads_stating_none(tmp_path):
     """A run's step list held as its clocked record (`AtSteps`): the command line's `steps:2,4` and
     `updates:2,4` each saved with its clock and loaded as written; a list an earlier Dew saved without its
-    clock (a `steps:` literal, or an `AtSteps` record holding none) loads on the clock both name where one
-    batch makes an update, and is refused where an update adds up more (row 19499: it loaded as committed
-    updates whatever its run counted)."""
+    clock (a `steps:` literal, or an `AtSteps` record holding none) loads stating none, whatever the run's
+    accumulation, as a batch that commits no update (no target tokens, a loss scale's rejected step) sets a
+    run's batches apart from its updates at any (row 19499: it loaded as committed updates whatever its run
+    counted; row 19531: as committed updates where one batch made an update), and saves as it loaded."""
     import itertools
     import json
 
@@ -253,8 +253,7 @@ def test_a_saved_runs_step_list_names_its_clock_and_an_earlier_clockless_list_re
         record = {**saved, "fields": {**saved["fields"], "trainer": stated}}
         (tmp_path / str(index)).mkdir()
         (tmp_path / str(index) / "run.json").write_text(json.dumps(record))
-        if accumulation is None:
-            assert RunConfig.load(str(tmp_path / str(index))).trainer.eval_every == AtSteps((2, 4))
-        else:
-            with pytest.raises(ValueError):
-                RunConfig.load(str(tmp_path / str(index)))
+        loaded = RunConfig.load(str(tmp_path / str(index)))
+        assert loaded.trainer.eval_every == AtSteps((2, 4), None), (earlier, accumulation)
+        loaded.save(str(tmp_path / f"again-{index}"))
+        assert RunConfig.load(str(tmp_path / f"again-{index}")).trainer.eval_every == AtSteps((2, 4), None)

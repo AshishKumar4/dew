@@ -37,6 +37,12 @@ that step, where it prefills its whole prompt there and no row state goes with
 the page (`Pages.reserve`'s `whole`): the step writes every row's keys before
 any attention reads them, so a later prompt names the page as it would a cached
 one rather than waiting a step for it.
+
+
+A prefix store (`dew.inference.prefix_store.PrefixStore`) keeps pages, and the states read with them, in files
+past both: a page is written there the first time a later prompt reads it, and as its device page is
+reclaimed, whether or not a host slot takes it; and a prompt whose pages the store read comes back from it as
+from a host slot.
 """
 
 from __future__ import annotations
@@ -47,6 +53,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
+
+from dew.inference.prefix_store import Entry, PrefixStore
 
 
 def prefix_hashes(tokens: np.ndarray, page_size: int, pages: int, salt: bytes = b"",
@@ -135,10 +143,12 @@ class States:
     slots in host memory. The least recently used entry gives way to a new state, going to a host slot
     first where the store keeps any (its own free one, or the least recently used one's), from which a
     prompt sharing its prefix reads it back into an entry (`entry`); an entry whose page is reclaimed
-    goes with it. The moves a step owes go out with its page copies (`Transfers`)."""
+    goes with it. A state goes to the server's prefix store `store` as its pages do, and comes back from it.
+    The moves a step owes go out with its page copies (`Transfers`)."""
 
-    def __init__(self, count: int, host: int = 0) -> None:
+    def __init__(self, count: int, host: int = 0, store: PrefixStore | None = None) -> None:
         self.count = count
+        self.store = store
         self._free: deque[int] = deque(range(count))
         self._by_hash: OrderedDict[bytes, int] = OrderedDict()
         self.host = HostTier(host)
@@ -156,10 +166,25 @@ class States:
         self.transfers = Transfers()
         """The moves owed: an entry giving way, out to its host slot; then a host state back into an entry."""
 
+    @property
+    def offloads(self) -> bool:
+        """Whether its states leave the device, to host slots or to the store."""
+        return bool(self.host.slots) or self.store is not None
+
     def __contains__(self, digest: bytes) -> bool:
-        """Whether a state after `digest`'s page is held: in an entry, or in a host slot an entry can
-        take it back into."""
-        return digest in self._by_hash or (digest in self.host and self._vacant())
+        """Whether a state after `digest`'s page is held: in an entry, or in a host slot or the store's
+        memory (`PrefixStore.arrived`) where an entry can take it back."""
+        return digest in self._by_hash or ((digest in self.host or self._arrived(digest) is not None)
+                                           and self._vacant())
+
+    def _arrived(self, digest: bytes) -> Entry | None:
+        return None if self.store is None else self.store.arrived("state", digest)
+
+    def _keep(self, entry: int, digest: bytes) -> None:
+        """Owe the store the state in `entry`, where it keeps none of `digest`'s yet and no move owed this
+        step is still to write the entry."""
+        if self.store is not None and entry not in self._pinned and self.store.wants("state", digest):
+            self.transfers.stores.append((entry, digest))
 
     def _vacant(self) -> bool:
         """Whether an entry can take a state: a free one, one not kept for the step, or a history's (whose
@@ -169,15 +194,22 @@ class States:
 
     def entry(self, digest: bytes) -> int:
         """The entry holding the state after `digest`'s page, now the most recently used, kept until the
-        step's moves are made: a host state comes back into one (`Transfers.uploads`)."""
+        step's moves are made: a host state, or one the store read, comes back into one (`Transfers`)."""
         if digest in self._by_hash:
             self._by_hash.move_to_end(digest)
             entry = self._by_hash[digest]
             self._transient.discard(entry)
-        else:
+            self._keep(entry, digest)
+        elif digest in self.host:
             slot = self.host.read(digest)
             entry = self._vacated()
             self.transfers.uploads.append((slot, entry))
+            self._by_hash[digest] = entry
+        else:
+            arrived = self._arrived(digest)
+            assert arrived is not None, "a state read is one held"
+            entry = self._vacated()
+            self.transfers.uploads.append((arrived, entry))
             self._by_hash[digest] = entry
         self._pinned.add(entry)
         return entry
@@ -217,33 +249,37 @@ class States:
             if entry in self._pinned:
                 self.withdrawn.add(entry)
             return entry
+        self._keep(entry, digest)
         slot = self.host.kept(digest)
         if slot is not None:
             self.transfers.spills.append((entry, slot))
         return entry
 
     def drop(self, digest: bytes) -> None:
-        """Forget the state after `digest`'s page, whose page is reclaimed."""
+        """Forget the state after `digest`'s page, whose page is reclaimed: the store's alone from here on,
+        but a history's, which no store keeps."""
         entry = self._by_hash.pop(digest, None)
         if entry is not None:
+            if entry not in self._transient:
+                self._keep(entry, digest)
             self._transient.discard(entry)
             self._free.append(entry)
         self.host.drop(digest)
 
     def drained(self) -> Transfers:
-        """The moves owed before the next step's restores, spills first; the kept entries and the host
-        slots the uploads read are free again after them."""
+        """The moves owed before the next step's restores; the kept entries and the host slots the uploads
+        read are free again after them."""
         owed, self.transfers = self.transfers, Transfers()
         self.host.drained()
         self._pinned.clear()
         return owed
 
     def forget(self) -> None:
-        """Hold no state: the weights that wrote them are replaced."""
+        """Hold no state, and owe no copy of one: the weights that wrote them are replaced."""
+        self.drained()
         self._free.extend(self._by_hash.values())
         self._by_hash.clear()
         self.host.forget()
-        self._pinned.clear()
         self._transient.clear()
         self.withdrawn.clear()
 
@@ -251,13 +287,18 @@ class States:
 @dataclass
 class Transfers:
     """The copies of a device store's places, a pool's pages or its row states' entries (`States`), a step
-    owes before its program runs: `spills`, (place, host slot) pairs whose place is reclaimed and goes to the
-    host first; then `uploads`, (host slot, place) pairs a seated prompt reads back from the host into a fresh
-    place."""
+    owes before its program runs. Out first, as the step found them: `spills`, (place, host slot) pairs of
+    places reclaimed, and `stores`, (place, digest) pairs the prefix store keeps. Then back: `uploads`,
+    (source, place) pairs a seated prompt reads into a fresh place, from a host slot or from the entry the
+    prefix store read for it, in the order they were owed: a place owed twice holds the last."""
 
     spills: list[tuple[int, int]] = field(default_factory=list)
-    uploads: list[tuple[int, int]] = field(default_factory=list)
+    stores: list[tuple[int, bytes]] = field(default_factory=list)
+    uploads: list[tuple[int | Entry, int]] = field(default_factory=list)
 
+
+OFF_DEVICE = -1
+"""A prefix page held off the device alone (`Pages._off_device`), in place of its index there."""
 
 NULL_PAGE = 0
 """The page every table entry past its row's own pages names (vLLM's null block): a page of each part of a
@@ -272,12 +313,13 @@ def laid(count: int) -> int:
 
 class Pages:
     """Free, held and cached pages of one pool of `count` pages of `size` slots, with `host` page slots in
-    host memory that a reclaimed prefix page goes to (`Transfers`), and with `states` the row states a
-    shared prefix is read with (`States`), a prefix on the host read as deep as one is kept. Its pages are
-    numbered from one: its part of the pool lays `pool` pages, the null page (`NULL_PAGE`) before them."""
+    host memory that a reclaimed prefix page goes to (`Transfers`), the server's prefix store `store` where
+    it keeps one, and with `states` the row states a shared prefix is read with (`States`), a prefix on the
+    host read as deep as one is kept. Its pages are numbered from one: its part of the pool lays `pool`
+    pages, the null page (`NULL_PAGE`) before them."""
 
     def __init__(self, count: int, size: int, *, prefix_cache: bool, states: States | None = None,
-                 host: int = 0, lookahead: int = 0) -> None:
+                 host: int = 0, lookahead: int = 0, store: PrefixStore | None = None) -> None:
         self.size = size
         self.lookahead = lookahead
         """The tokens past a page that its keys depend on, each page's hash naming them beside its own: a
@@ -289,13 +331,15 @@ class Pages:
         self.prefix_cache = prefix_cache
         self.states = states
         self.host = host
+        self.store = store
         self._on_host = HostTier(host)
         """Prefix pages held in host slots, by their hash."""
         self.transfers = Transfers()
         """The copies owed before the next step's program (`drained`)."""
-        self._landing: dict[int, tuple[int, bytes]] = {}
-        """The device pages an owed upload writes, each with the host slot it reads and its page's hash:
-        reclaimed before the copy, such a page's keys are still the slot's, which keeps them."""
+        self._landing: dict[int, tuple[int | Entry, bytes]] = {}
+        """The device pages an owed copy back writes, each with the host slot or the store's entry it reads
+        and its page's hash: reclaimed before the copy, such a page's keys are still the slot's, which keeps
+        them, or the store's."""
         self._free: deque[int] = deque(range(NULL_PAGE + 1, count + 1))
         self._holders = np.zeros(count + 1, np.int32)
         self._cached: OrderedDict[int, None] = OrderedDict()
@@ -318,6 +362,11 @@ class Pages:
     def pool(self) -> int:
         """The pages its part of the pool lays (`laid`)."""
         return laid(self.count)
+
+    @property
+    def offloads(self) -> bool:
+        """Whether its pages leave the device, to host slots or to the store."""
+        return bool(self.host) or self.store is not None
 
     @property
     def available(self) -> int:
@@ -344,12 +393,21 @@ class Pages:
         return self._matched(prompt, salt)[0]
 
     def _located(self, digest: bytes) -> int | None:
-        """The page `digest` names: on the device its index, in a host slot the slot's index negated past
-        one (`-1 - slot`); None for none."""
+        """The page `digest` names: on the device its index; off it (`_off_device`) the negated one past the
+        device's; None for none."""
         page = self._by_hash.get(digest, self._this_step.get(digest))
-        if page is None and digest in self._on_host:
-            page = -1 - self._on_host.slot(digest)
-        return page
+        return OFF_DEVICE if page is None and self._off_device(digest) is not None else page
+
+    def holds(self, digest: bytes) -> bool:
+        """Whether the pool holds `digest`'s page, on the device or in a host slot."""
+        return digest in self._by_hash or digest in self._on_host
+
+    def _off_device(self, digest: bytes) -> int | Entry | None:
+        """Where a copy of `digest`'s page comes back from: its host slot, or the entry the store read for a
+        waiting prompt (`PrefixStore.arrived`); None for neither."""
+        if digest in self._on_host:
+            return self._on_host.slot(digest)
+        return None if self.store is None else self.store.arrived("page", digest)
 
     def _matched(self, prompt: np.ndarray, salt: bytes) -> tuple[list[int], bytes | None, int]:
         """`shared`'s pages, the digest of the last of them (None for none) and the prompt tokens they
@@ -366,6 +424,16 @@ class Pages:
             if self.states is None or digest in self.states:
                 depth, last = len(pages), digest
         return pages[:depth], last, depth * self.size
+
+    def promised(self, prompt: np.ndarray, salt: bytes = b"") -> int:
+        """The full pages `prompt` shares under `salt` once each row still writing some of them has (`waits`):
+        those it shares now where it is read with a row state, which no row has promised yet."""
+        shared = self._matched(prompt, salt)[2] // self.size
+        if not self.prefix_cache or self.states is not None:
+            return shared
+        names = self.names(prompt, self.whole(len(prompt) - 1), salt)
+        return next((depth for depth, digest in enumerate(names)
+                     if self._located(digest) is None and digest not in self._writing), len(names))
 
     def waits(self, prompt: np.ndarray, salt: bytes = b"") -> bool:
         """Whether `prompt`, under `salt`, shares its next full page past those it can name with a row that
@@ -403,13 +471,19 @@ class Pages:
             self._hold(page)
         entry = None if self.states is None or last is None else self.states.entry(last)
         hashes = self.names(prompt, self.whole(len(prompt)), salt) if self.prefix_cache else []
-        # A page on the host comes back into a fresh device page, named by its hash there again; every
+        for digest, page in zip(hashes, shared, strict=False):
+            if self._by_hash.get(digest) == page and page not in self._landing:
+                # Read by a second prompt, its keys are ones to keep past the device and the server.
+                self._keep(page, digest)
+        # A page off the device comes back into a fresh device page, named by its hash there again; every
         # host copy the row reads leaves the host's ledger first, so no spill the fresh pages cause evicts it.
-        landing = {index: (-1 - page, hashes[index]) for index, page in enumerate(shared) if page < 0}
-        for _, digest in landing.values():
-            self._on_host.read(digest)
-        pages = [page if index not in landing else self._uploaded(*landing[index])
-                 for index, page in enumerate(shared)]
+        landing = {digest: self._off_device(digest)
+                   for digest, page in zip(hashes, shared, strict=False) if page == OFF_DEVICE}
+        for digest, source in landing.items():
+            if isinstance(source, int):
+                self._on_host.read(digest)
+        pages = [self._landed(landing[digest], digest) if page == OFF_DEVICE else page
+                 for digest, page in zip(hashes, shared, strict=False)]
         fresh = [self._take() for _ in range(needed - len(pages))]
         writing = tuple(digest for digest in hashes[len(shared):]
                         if digest not in self._by_hash and digest not in self._this_step)
@@ -436,11 +510,18 @@ class Pages:
         self._holders = np.concatenate([self._holders, np.zeros(count - self.count, np.int32)])
         self.count = count
 
-    def _uploaded(self, slot: int, digest: bytes) -> int:
-        """A fresh device page that host `slot`'s copy of `digest`'s page is read back into, held."""
+    def _keep(self, page: int, digest: bytes) -> None:
+        """Owe the prefix store the keys of `digest`'s `page`, where it keeps none of them yet."""
+        if self.store is not None and self.store.wants("page", digest):
+            self.transfers.stores.append((page, digest))
+
+    def _landed(self, source: int | Entry | None, digest: bytes) -> int:
+        """A fresh device page that the copy of `digest`'s page in `source` (`_off_device`) is read back into,
+        held."""
+        assert source is not None, "a page off the device is held somewhere"
         page = self._take()
-        self.transfers.uploads.append((slot, page))
-        self._landing[page] = (slot, digest)
+        self.transfers.uploads.append((source, page))
+        self._landing[page] = (source, digest)
         self._by_hash[digest] = page
         self._hash_of[page] = digest
         return page
@@ -503,19 +584,19 @@ class Pages:
                 self._free.append(page)
 
     def forget(self) -> None:
-        """Share no page written so far: the keys it holds came from other weights.
+        """Share no page written so far: the keys it holds came from other weights, and a copy owed of one,
+        to the store that would name it by the next weights or to the host, is made no more.
 
         Cached pages return to the free list; held pages stay with their
         rows, unnamed, and are freed when those rows release them.
         """
+        self.drained()
         self._free.extend(self._cached)
         self._cached.clear()
         self._by_hash.clear()
         self._hash_of.clear()
-        self._this_step.clear()
         self._transient.clear()
         self._on_host.forget()
-        self._landing.clear()
         if self.states is not None:
             self.states.forget()
 
@@ -534,10 +615,11 @@ class Pages:
             del self._by_hash[digest]
             landing = self._landing.pop(page, None)
             if landing is not None:
-                # Its upload has not run: the host slot keeps the page as it was.
-                slot, _ = landing
-                self.transfers.uploads.remove((slot, page))
-                self._on_host.unread(digest, slot)
+                # Its copy back has not run: the host slot, or the store, keeps the page as it was.
+                source, _ = landing
+                self.transfers.uploads.remove((source, page))
+                if not isinstance(source, Entry):
+                    self._on_host.unread(digest, source)
             elif (page in self._transient or not self._spilled(page, digest)) and self.states is not None:
                 self.states.drop(digest)
             self._transient.discard(page)
@@ -546,8 +628,10 @@ class Pages:
 
     def _spilled(self, page: int, digest: bytes) -> bool:
         """Keep reclaimed `page`'s keys in a host slot under `digest`, a free slot or the least recently used
-        one's, whose page is forgotten; whether a slot took it (none where every slot is read by an owed
-        upload, or the pool keeps no host tier). A state kept after the page (`States`) stays with it."""
+        one's, whose page is forgotten, and in the prefix store; whether a slot took it (none where every slot
+        is read by an owed upload, or the pool keeps no host tier). A state kept after the page (`States`)
+        stays with it."""
+        self._keep(page, digest)
         slot = self._on_host.kept(digest)
         if slot is None:
             return False

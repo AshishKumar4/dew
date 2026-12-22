@@ -38,7 +38,7 @@ from jax.core import ShapedArray
 from model_support import attending, float64_twin
 from placement_parity import layouts_agree, x64
 from process_support import run_pool
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, assert_rows_near
 from selection_margins import MARGIN, top_margin
 
 from dew.data.dataset import Loader
@@ -421,10 +421,10 @@ TABLES = {"engram": {}, "per-layer embedding": {"ple_conv_kernel_size": 2, "tabl
 layers' of their own sizes, which no scanned run stacks."""
 
 
-def looked_up_model(kind: str, dtype="float32"):
+def looked_up_model(kind: str, dtype="float32", **options):
     """A decoder of three layers whose second looks n-grams up in a table of its own (and its third, where
-    `kind` names two), its weights, those with the tables alone in host memory, as `Layout.host_parameters`
-    names them, and the tables' paths."""
+    `kind` names two), built with `options` beside (a `loop`), its weights, those with the tables alone in
+    host memory, as `Layout.host_parameters` names them, and the tables' paths."""
     from flax.traverse_util import flatten_dict, path_aware_map
 
     from dew.nn.engram import Engram
@@ -434,7 +434,7 @@ def looked_up_model(kind: str, dtype="float32"):
                        "n_heads": 2, "head_dim": 4, "compressed_vocab_size": VOCAB, **TABLES[kind]})
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=3, num_heads=2,
                          mlp_features=32, max_seq_len=32, dtype=dtype, engram=lookup,
-                         hyper_connections=HyperConnections(hc_mult=2, head="weighted"))
+                         hyper_connections=HyperConnections(hc_mult=2, head="weighted"), **options)
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
     tables = [path for path in flatten_dict(variables["params"])
               if "engram" in path and path[-1] == "embedding"]
@@ -502,6 +502,172 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     assert any(not np.array_equal(new, old) for new, old in zip(after, before, strict=True))
 
 
+def test_a_residual_read_training_pass_leaves_a_layers_lookup_table_in_host_memory():
+    """A loop whose passes read their residuals, its layers in host memory and one of them looking n-grams
+    up in a frozen table there, differentiated as a training step differentiates it (row 19419: each
+    training pass brought the table to the device whole with its layer): no array of the table's entries
+    crosses to the device, and its gradient is the one over weights on the device."""
+    from flax.traverse_util import flatten_dict, path_aware_map, unflatten_dict
+
+    from dew.nn import programs
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    loop = Loop(2, layers=(0, 3), step_norm=False, rule=ResidualReads(1, TimeReads(3)))
+    model, variables, _, (table,) = looked_up_model("engram", loop=loop)
+    def placed(path, leaf):
+        held = str(path[0]).startswith("layers_")
+        return jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host")) if held else leaf
+
+    hosted = path_aware_map(placed, variables["params"])
+    tokens = jnp.arange(8, dtype=jnp.int32)[None] % VOCAB
+
+    def loss(trained, frozen):
+        params = unflatten_dict({**flatten_dict(frozen), **flatten_dict(trained)})
+        return jnp.sum(model.apply({**variables, "params": params}, tokens, train=True) ** 2)
+
+    def split(params):
+        flat = flatten_dict(params)
+        return ({path: leaf for path, leaf in flat.items() if path != table},
+                {path: leaf for path, leaf in flat.items() if path == table})
+
+    def gradient(params):
+        trained, frozen = (unflatten_dict(part) for part in split(params))
+        return jax.grad(loss)(trained, frozen)
+
+    traced = jax.make_jaxpr(gradient)(hosted)
+    crossed = {eq.outvars[0].aval.shape for eq in programs.equations(traced.jaxpr)
+               if eq.primitive.name == "device_put" and isinstance(eq.outvars[0].aval, ShapedArray)
+               and eq.outvars[0].aval.memory_space is jax.memory.Space.Device}
+    # Its layers' other weights cross as each pass reads them; the table's rows alone.
+    assert crossed and np.shape(flatten_dict(variables["params"])[table]) not in crossed, crossed
+    # Its gradient the resident one's, but for the order the fetched passes sum their rows in.
+    mine, theirs = (gradient(held) for held in (hosted, variables["params"]))
+    for got, want in zip(jax.tree.leaves(mine), jax.tree.leaves(theirs), strict=True):
+        assert_rows_near(np.reshape(got, (1, -1)), np.reshape(want, (1, -1)), "residual-read gradient",
+                         scaled=1e-5)
+
+
+def fit_three_steps(objective, layout: Layout):
+    """`objective` trained three steps of SGD on a row a device of fixed tokens, placed by `layout`."""
+    rows = jax.device_count()
+    tokens = (np.arange(8 * rows).reshape(rows, 8) % VOCAB).astype(np.int32)
+    data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=rows, batch=rows)
+    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3),
+                      advanced=TrainerAdvanced(layout=layout))
+    return trainer.fit(data, steps=3, log_every=3)
+
+
+def test_a_fit_keeping_a_trained_lookup_table_in_host_memory_is_refused_naming_it():
+    """A run that trains its n-gram table, its layout keeping that table in host memory, is refused as its
+    step is placed, a layout it does not run (`LayoutRefused`): its layers read a table there by its rows,
+    and the step's gradient of it lies on the device (row 19525), where the step failed on its gradient's
+    memory space."""
+    from dew.mesh import LayoutRefused
+    from dew.objectives.lm import LMObjective
+
+    model, variables, _, tables = looked_up_model("engram")
+    objective = LMObjective(model, 7, variables=variables, ema_decay=None)
+    layout = dataclasses.replace(DEVICE, host_parameters=("/".join(("params", *tables[0])),))
+    with pytest.raises(LayoutRefused):
+        fit_three_steps(objective, layout)
+
+
+@pytest.mark.parametrize("coded", [False, True], ids=["float", "coded"])
+def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_device(coded):
+    """A LoRA run over a decoder whose n-gram table its frozen base holds, or holds as its rows' codes
+    (`quantization.coded_tables`), its layout keeping that table in host memory (`Layout.host_parameters`
+    over the frozen collection, `Layout.hosted`; row 19339: a fit's placement read no pattern, and a layer
+    fetched a frozen base's table whole): it trains the factors the run with every weight on the device
+    trains, exactly, and its table stays in host memory through it."""
+    from dew.batch import FROZEN
+    from dew.lora import LoRA
+    from dew.nn.dense import QUANTIZATION
+    from dew.objectives.lm import LMObjective
+    from dew.quantization import coded_tables
+
+    model, variables, _, tables = looked_up_model("engram")
+    adapter = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=0)
+    held = (coded_tables(adapter.variables, sites=("/".join(tables[0][:-1]),)) if coded
+            else adapter.variables)
+    objective = LMObjective(adapter.model, 7, variables=held, ema_decay=None)
+    table = (QUANTIZATION if coded else FROZEN, *tables[0])
+    resident = fit_three_steps(objective, DEVICE)
+    hosted = fit_three_steps(objective, dataclasses.replace(DEVICE, host_parameters=("/".join(table),)))
+    assert identical(hosted.variables["params"], resident.variables["params"])
+    kinds = {tuple(jax.tree_util.keystr((key,), simple=True) for key in path): leaf.sharding.memory_kind
+             for path, leaf in jax.tree_util.tree_leaves_with_path(hosted.variables)}
+    pinned = {path for path, kind in kinds.items() if kind == "pinned_host"}
+    assert pinned and {path[:len(table)] for path in pinned} == {table}, kinds
+
+
+def test_a_distillations_shared_frozen_table_kept_on_the_host_is_one_copy_both_models_read():
+    """A distillation whose student holds its n-gram table frozen and shares it with its teacher
+    (`shared_frozen`), its layout keeping that table in host memory: the run holds one copy of it there, the
+    teacher's tree none, and trains the student exactly as the run with the table on the device, both models
+    reading their rows from it (row 19339)."""
+    from dew.batch import FROZEN, freeze
+    from dew.objectives import DistillationObjective
+    from dew.objectives.lm import LMObjective
+
+    model, variables, _, tables = looked_up_model("engram")
+    path = tuple(tables[0])
+    student = freeze(variables, lambda at: tuple(at[1:]) != path)
+    objective = DistillationObjective(LMObjective(model, 7, variables=student, ema_decay=None),
+                                      LMObjective(model, 7, variables=variables, ema_decay=None),
+                                      shared_frozen=(path,))
+    resident = fit_three_steps(objective, DEVICE)
+    table = "/".join((FROZEN, *path))
+    hosted = fit_three_steps(objective, dataclasses.replace(DEVICE, host_parameters=(table,)))
+    assert identical(objective.student_variables(hosted.variables)["params"],
+                     objective.student_variables(resident.variables)["params"])
+    pinned = [jax.tree_util.keystr(at) for at, leaf in jax.tree_util.tree_leaves_with_path(hosted.variables)
+              if leaf.sharding.memory_kind == "pinned_host"]
+    assert len(pinned) == 1, pinned
+
+
+def test_a_wider_table_reloaded_over_one_in_host_memory_is_rounded_into_host_memory():
+    """A trainer's fp32 table on the device, reloaded over a bf16 one served from host memory
+    (`engine.reloaded`): it lands there, each value rounded once."""
+    from dew.inference.engine import reloaded
+
+    device = jax.sharding.make_single_device_sharding(jax.devices()[0])
+    trained = jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(8, 4) / 3, device)
+    served = jax.device_put(jnp.zeros((8, 4), jnp.bfloat16), device.with_memory_kind("pinned_host"))
+    table = reloaded({"table": trained}, {"table": served})["table"]
+    assert table.sharding == served.sharding and table.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(table, trained.astype(jnp.bfloat16))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_prefill_mesh_keeps_a_lookup_table_in_host_memory_as_its_server_does():
+    """A server that prefills on a mesh of its own over a decoder whose n-gram table lies in host memory: the
+    copy of the weights there keeps the table in host memory too (it lay in that mesh's device memory whole),
+    after a reload as before, and each request draws what it draws over a table on the device."""
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.nn.host_memory import on_host
+    from dew.training import MeshSpec
+
+    model, variables, hosted, tables = looked_up_model("engram")
+    greedy = Sampling(temperature=0.0)
+    lone = TextGeneration(model, variables, sampling=greedy)
+    server = Server.from_task(TextGeneration(model, hosted, sampling=greedy), slots=2, capacity=32,
+                              prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+    prompts = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
+    for reloads in range(2):
+        assert server.programs.apart is not None
+        kept = [leaf for leaf in jax.tree.leaves(server.programs.apart.variables) if on_host(leaf)]
+        assert len(kept) == len(tables)
+        tickets = [server.submit(prompt, 8, key=key) for key, prompt in enumerate(prompts)]
+        server.run()
+        for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
+            np.testing.assert_array_equal(np.asarray(ticket.result().tokens),
+                                          np.asarray(lone(prompt[None], 8, key=key).tokens))
+        if not reloads:
+            server.reload(variables)
+
+
 @COMPILES_ON_CPU
 def test_a_host_tables_lookup_compiles_for_a_gpu_with_the_table_left_in_host_memory():
     """The rows of a 65536-row table in host memory (`host_memory.rows_at`), compiled by XLA for a B300: the
@@ -560,3 +726,41 @@ def test_a_host_table_split_over_a_mesh_reads_the_rows_the_whole_table_holds():
             lookup = functools.partial(host_rows, dtype=jnp.float32, axes=axes)
             looked = jax.jit(lookup)(table, placed)
         np.testing.assert_array_equal(np.asarray(looked), whole[ids])
+
+
+def test_a_coded_table_reads_every_id_as_its_decoded_rows_on_the_host_the_device_and_a_mesh():
+    """A table held as its rows' codes (`quantization.coded_tables`, `formats.CodedRows`), read by `rows_at`
+    on the host and on the device, and by `blocks.host_rows` split over a mesh's tensor axis: each id's row
+    its codes times its row's scale (the table decoded whole, read there), a negative id counted from its end
+    and one past either end NaN through its scale, as a float table's (row 19339)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.blocks import host_rows
+    from dew.nn.host_memory import rows_at
+    from dew.quantization import coded_tables
+    from dew.training import MeshSpec
+
+    rng = np.random.default_rng(19339)
+    table = rng.standard_normal((24, 8)).astype(np.float32)
+    stored = coded_tables({"params": {"embed": {"embedding": table}}}, sites=("embed",))
+    coded = stored["quantization"]["embed"]["embedding"]
+    decoded = np.asarray(coded.decoded())
+    ids = jnp.asarray([[0, 23, -1], [-24, 24, -25]])
+    on_device = jax.tree.map(lambda leaf: jax.device_put(leaf, jax.devices()[0]), coded)
+    on_host = jax.tree.map(lambda leaf: jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host")),
+                           on_device)
+    for where, held in (("device", on_device), ("pinned_host", on_host)):
+        got = np.asarray(jax.jit(rows_at)(held, ids))
+        np.testing.assert_array_equal(got[0], decoded[[0, 23, 23]])
+        np.testing.assert_array_equal(got[1, 0], decoded[0])
+        assert np.isnan(got[1, 1:]).all(), where
+    mesh = MeshSpec(tensor=2).build(jax.devices()[:4])
+    real = rng.integers(-24, 24, (2, 6)).astype(np.int32)
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split = NamedSharding(mesh, PartitionSpec("tensor"), memory_kind="pinned_host")
+        hosted = jax.tree.map(lambda leaf: jax.device_put(np.asarray(leaf), split), coded)
+        placed = jax.device_put(real, NamedSharding(mesh, PartitionSpec("data")))
+        lookup = functools.partial(host_rows, dtype=jnp.float32, axes=("vocab", None))
+        looked = jax.jit(lookup)(hosted, placed)
+    np.testing.assert_array_equal(np.asarray(looked), decoded[real])

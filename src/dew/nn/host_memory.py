@@ -28,6 +28,7 @@ from numpy.lib.array_utils import normalize_axis_tuple
 from typing_extensions import TypeIs
 
 from dew.mesh import explicit_placement
+from dew.nn.kernels.formats import CodedRows
 
 from .derivatives import Realization, Statement, bind, differentiable, zero_cotangent
 
@@ -43,17 +44,18 @@ def on_host(tree) -> bool:
 
 LOOKUP_TABLES = (("engram", "embed", "embedding"), ("engram", "shards", "embed", "embedding"))
 """Where a decoder layer's n-gram lookup keeps its table, below the layer (`dew.nn.engram.EngramLayer`'s,
-and the parts of `PLELayer`'s `ShardedTable`): the one leaf of a layer its module reads by its rows."""
+and the parts of `PLELayer`'s `ShardedTable`): the one leaf of a layer its module reads by its rows, in any
+collection (a frozen base's, or as its rows' codes, `formats.CodedRows`, in `QUANTIZATION`)."""
 
 
 def fetched_with_layers(params) -> bool:
     """Whether a stack brings any of `params` to the device with their layer: any in host memory but a table
     its layer looks rows up in (`LOOKUP_TABLES`)."""
-    return any(on_host(leaf) and not _looked_up(at)
-               for at, leaf in jax.tree_util.tree_leaves_with_path(params))
+    return any(on_host(leaf) and not looked_up(at)
+               for at, leaf in jax.tree_util.tree_leaves_with_path(params, is_leaf=_coded))
 
 
-def _looked_up(at: tuple) -> bool:
+def looked_up(at: tuple) -> bool:
     """Whether the parameter at `at` is a table read by its rows (`LOOKUP_TABLES`), which stays in host memory
     and sends those rows alone (`rows_at`)."""
     from .sharding import parameter_path
@@ -64,10 +66,15 @@ def _looked_up(at: tuple) -> bool:
 
 def fetched_layer(variables):
     """A layer's read-only `variables` in device memory (`fetched`), but its table read by its rows, which
-    stays where it lies (`LOOKUP_TABLES`)."""
-    return {collection: jax.tree_util.tree_map_with_path(
-        lambda at, leaf: leaf if _looked_up(at) else fetched(leaf), tree)
-        if collection == "params" else fetched(tree) for collection, tree in variables.items()}
+    stays where it lies (`LOOKUP_TABLES`), in whichever collection holds it: its parameters, or a frozen
+    base's (`dew.batch.FROZEN`, a LoRA run's), whose table a training step reads by its rows alike."""
+    return jax.tree_util.tree_map_with_path(
+        lambda at, leaf: leaf if looked_up(at) else fetched(leaf), dict(variables), is_leaf=_coded)
+
+
+def _coded(leaf) -> bool:
+    """Whether `leaf` is a table held as its rows' codes (`formats.CodedRows`), one table at its path."""
+    return isinstance(leaf, CodedRows)
 
 
 def fetched(tree):
@@ -122,25 +129,37 @@ def fetched_at(tree, index: Index | tuple[Index, ...], axis: int | tuple[int, ..
     return jax.tree.map(entry, tree)
 
 
-def rows_at(table: jax.Array, ids: jax.Array) -> jax.Array:
+def rows_at(table: jax.Array | CodedRows, ids: jax.Array) -> jax.Array:
     """`table[ids]` in device memory, `table` `[..., D]` read as the rows its leading axes count in order: a
     table in device memory by a gather there; one in host memory by the host's own gather of those rows
     (`compute_on`), its ids sent to the host and the rows alone brought back, the copy issued and not waited
     for, as `fetched`'s is. Either way a negative id counts from the table's end and one past it reads NaN
     (`jnp.take`): the device settles a host table's ids, as a host computation compares with no constant of
-    the device's memory."""
-    def taken(table: jax.Array, ids: jax.Array, mode: str | None = None) -> jax.Array:
-        return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0, mode=mode)
+    the device's memory. A coded table (`formats.CodedRows`) reads its rows' codes and scales so, decoded in
+    float32 where they land, an id past it NaN through its scale (row 19339)."""
+    count = math.prod(table.shape[:-1])
+    places = jnp.where(ids < 0, ids + count, ids)
+    real = (places >= 0) & (places < count)
+    held = jnp.where(real, places, 0)
+    if isinstance(table, CodedRows):
+        codes, scales = (_held_rows_of(part, held) for part in (table.codes, table.scales))
+        return codes.astype(jnp.float32) * jnp.where(real[..., None], scales.astype(jnp.float32), jnp.nan)
+    if not on_host(table):
+        return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0)
+    return jnp.where(real[..., None], _held_rows_of(table, held), jnp.nan)
+
+
+def _held_rows_of(table: jax.Array | np.ndarray, ids: jax.Array) -> jax.Array:
+    """`table`'s rows at `ids`, each a row it holds, in device memory: gathered on the host where it lies
+    there (`compute_on`), the ids sent and the rows alone brought back, else on the device."""
+    def taken(table: jax.Array | np.ndarray, ids: jax.Array) -> jax.Array:
+        return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0, mode="clip")
 
     if not on_host(table):
         return taken(table, ids)
-    host, count = jax.memory.Space.Host, math.prod(table.shape[:-1])
-    places = jnp.where(ids < 0, ids + count, ids)
-    real = (places >= 0) & (places < count)
-    on_the_host = compute_on(compute_type="device_host", out_memory_spaces=host)
-    gathered = on_the_host(functools.partial(taken, mode="clip"))
-    rows = fetched(gathered(table, jax.device_put(jnp.where(real, places, 0), host)))
-    return jnp.where(real[..., None], rows, jnp.nan)
+    host = jax.memory.Space.Host
+    gathered = compute_on(compute_type="device_host", out_memory_spaces=host)(taken)
+    return fetched(gathered(table, jax.device_put(ids, host)))
 
 
 class HeldRow:

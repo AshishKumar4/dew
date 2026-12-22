@@ -1382,43 +1382,59 @@ def _group_rows(fragment: ds.FileFragment) -> np.ndarray:
 
 
 class _TableRows:
-    """A table's rows as a read hands them on, one at a time: a row's list of numbers (a document's token
-    ids) as a NumPy array of them in its column's dtype, copied off the table's buffer so no row holds the
-    table's memory, and every other value as Arrow spells it in Python (a list that holds a null among
-    them, an absent list None). A row's token ids are then one array, which a loading worker hands on as
-    one buffer and a pack lays out as it is, where a Python list of them crossed a number at a time and was
-    turned back into an array (row 16800)."""
+    """A table's rows as a read hands them on, one at a time, each value as Arrow spells it in Python
+    (`pa.Table.to_pylist`'s): its columns held chunk by chunk as the read gave them, so a read of a few of
+    its rows copies no column whole (row 19532); a list of numbers (a document's token ids) read off its
+    chunk's buffer into NumPy's Python list of them, the numbers and their Python types Arrow's, where Arrow
+    made a scalar of each (row 16800), and a list still, which a step extends as one (`row["ids"] + [eos]`,
+    row 19534)."""
 
     def __init__(self, table: pa.Table):
         self.rows = table.num_rows
-        self._columns = {name: _column_values(column.combine_chunks())
+        self._columns = {name: _column_values(column)
                          for name, column in zip(table.column_names, table.columns, strict=True)}
 
     def __getitem__(self, index: int) -> Batch:
         return {name: value(index) for name, value in self._columns.items()}
 
 
-type _Value = np.ndarray | Batch | list | str | bytes | int | float | bool | None
-"""A row's value as `_TableRows` hands it on: a list of numbers' array, else Arrow's Python value of it."""
+type _Value = Batch | list | str | bytes | int | float | bool | None
+"""A row's value as `_TableRows` hands it on: Arrow's Python value of it."""
 
 
-def _column_values(column: pa.Array) -> Callable[[int], _Value]:
-    """`column`'s value at a row (`_TableRows`): a list of numbers that holds no null as a NumPy array, any
-    other value as Arrow spells it in Python."""
+def _column_values(column: pa.ChunkedArray) -> Callable[[int], _Value]:
+    """`column`'s value at a row (`_TableRows`) as Arrow spells it in Python: a list of integers or of 32- or
+    64-bit floats off its chunk's buffer (`_listed`), the chunk's read prepared as a row of it is first
+    read; any other value Arrow's own."""
     kind = column.type
     if not ((pa.types.is_list(kind) or pa.types.is_large_list(kind)) and (
-            pa.types.is_integer(kind.value_type) or pa.types.is_floating(kind.value_type))):
+            pa.types.is_integer(kind.value_type) or kind.value_type in (pa.float32(), pa.float64()))):
         return lambda index: column[index].as_py()
-    values, offsets = column.values, column.offsets.to_numpy()
-    numbers = values.fill_null(0).to_numpy()
-    nulls = values.is_null().to_numpy(zero_copy_only=False)
-    absent = column.is_null().to_numpy(zero_copy_only=False)
+    starts = np.cumsum([0, *(len(chunk) for chunk in column.chunks)])
+    prepared: dict[int, Callable[[int], _Value]] = {}
+
+    def value(index: int) -> _Value:
+        chunk = int(np.searchsorted(starts, index, side="right")) - 1
+        if chunk not in prepared:
+            prepared[chunk] = _listed(column.chunk(chunk))
+        return prepared[chunk](index - int(starts[chunk]))
+
+    return value
+
+
+def _listed(chunk: pa.ListArray | pa.LargeListArray) -> Callable[[int], _Value]:
+    """A list column's `chunk`'s value at a row: its numbers' Python list off the chunk's buffer, a list that
+    holds a null and an absent one (None) as Arrow spells them."""
+    values, offsets = chunk.values, chunk.offsets.to_numpy()
+    numbers = values.fill_null(0).to_numpy() if values.null_count else values.to_numpy()
+    nulls = values.is_null().to_numpy(zero_copy_only=False) if values.null_count else None
+    absent = chunk.is_null().to_numpy(zero_copy_only=False) if chunk.null_count else None
 
     def value(index: int) -> _Value:
         start, stop = offsets[index], offsets[index + 1]
-        if absent[index] or nulls[start:stop].any():
-            return column[index].as_py()
-        return numbers[start:stop].copy()
+        if (absent is not None and absent[index]) or (nulls is not None and nulls[start:stop].any()):
+            return chunk[index].as_py()
+        return numbers[start:stop].tolist()
 
     return value
 

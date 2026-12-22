@@ -272,7 +272,7 @@ def test_a_request_whose_block_no_device_has_room_for_fails_and_no_other_waits_o
         server.run()
     with pytest.raises(MemoryError):
         tickets[0].result()
-    assert not any(call.size.fields for call in server._calls.values() if call.size is not None)
+    assert not any(call.size.fields for call in server.programs.calls.values() if call.size is not None)
     assert_same_draws(tickets[1].result(), lone([plain], NEW, key=1))
 
 
@@ -319,7 +319,7 @@ def test_a_block_goes_unpadded_where_its_devices_have_no_room_to_pad_it():
 
     def needs(width: int) -> int:
         size = AdmittedSize(1, Piece(width), (BLOCKS_FIELD,))
-        return sum(roomy._terms(size))
+        return sum(roomy.programs.terms(size)[0])
 
     roomy, held = serving(), blocked_prompt(300, 200, 3)
     assert needs(200) < needs(256)
@@ -327,7 +327,7 @@ def test_a_block_goes_unpadded_where_its_devices_have_no_room_to_pad_it():
         server = serving()
         ticket = server.submit(held, NEW, key=0)
         server.run()
-    assert 200 in {call.size.piece.width for call in server._calls.values() if call.size is not None}
+    assert 200 in {call.size.piece.width for call in server.programs.calls.values() if call.size is not None}
     assert_same_draws(ticket.result(), lone(held, NEW, key=0))
 
 
@@ -354,7 +354,7 @@ def test_a_row_that_fits_its_prefill_mesh_waits_on_no_other_rows_piece():
 
     def needs(piece: Piece, *fields: str) -> int:
         size = AdmittedSize(1, piece, fields)
-        return sum(server._terms(size))
+        return sum(server.programs.terms(size)[0])
 
     each = max(needs(Piece(64, 1024, continues=True)), needs(Piece(256, 256), BLOCKS_FIELD))
     both = needs(Piece(256, 1024, continues=True), BLOCKS_FIELD)
@@ -396,15 +396,15 @@ def test_two_prompts_alike_but_in_what_their_groups_are_each_run_their_own_step(
             # Both seated, one a step, hold the pool whole: its next size, compiled behind them, is ready.
             server.step()
             server.step()
-            assert server._ahead is not None
-            server._ahead[2].result()
+            assert server.programs.ahead is not None
+            server.programs.ahead[2].result()
         server.run()
         for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
             assert_same_draws(ticket.result(), lone(prompt, 24, key=key))
 
     drawn(0, growing=True)
     assert pool.count > begun and not server.preempted
-    kinds = [call.size.fields for call in server._calls.values() if call.size is not None]
+    kinds = [call.size.fields for call in server.programs.calls.values() if call.size is not None]
     assert set(kinds) == {("image_groups",), (BLOCKS_FIELD,)}
     with compiled_on_this_thread() as compiled:
         drawn(2)

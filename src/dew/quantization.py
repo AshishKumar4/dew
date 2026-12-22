@@ -88,6 +88,7 @@ from dew.nn.dense import (
 )
 from dew.nn.derivatives import contracted, straight_through, surrogate, with_tangents_formed
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, fp4_codes, fp8_block_cast, fp8_blocks_on_host, fp8_codes
+from dew.nn.kernels.formats import CodedRows
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
@@ -610,6 +611,41 @@ def decoded_frozen_fp8(variables: Variables) -> Variables:
     decoded = {name: tree for name, tree in variables.items() if name != QUANTIZATION}
     decoded["params"] = unflatten_dict({**flatten_dict(dict(variables.get("params", {}))), **kernels})
     return {**decoded, QUANTIZATION: unflatten_dict(rest)} if rest else decoded
+
+
+def coded_tables(variables: Variables, *, sites: Sequence[str]) -> Variables:
+    """`variables` with each frozen lookup table of `sites` (`/`-joined paths of the modules holding one as
+    their `embedding`, under `params` or a frozen base's `FROZEN`: an n-gram table's `layers_1/engram/embed`)
+    held as its rows' codes (`formats.CodedRows`: one E4M3 block a row, `fake_quant.fp8_block_cast`, a host
+    array's cast on the host) in `QUANTIZATION` at its module's path, its parameter gone, which its lookup
+    reads by its rows and decodes where they land (`dew.nn.host_memory.rows_at`, row 19339): a byte a weight
+    where four were, a host table's codes and scales alone crossing. A site of no such table is refused by
+    its name; frozen, its lookup takes no gradient in it."""
+    from dew.batch import FROZEN
+
+    trees = {name: flatten_dict(dict(variables[name])) for name in ("params", FROZEN) if name in variables}
+    held = {}
+    for site in sorted({tuple(part for part in site.split("/") if part) for site in sites}):
+        path = (*site, "embedding")
+        owner = next((name for name, tree in trees.items() if path in tree), None)
+        if owner is None:
+            raise ValueError(f"no lookup table at {'/'.join(site)}: its module holds no embedding under "
+                             f"params or {FROZEN}")
+        held[path] = _coded_table(meta.unbox(trees[owner].pop(path)))
+    coded = {**flatten_dict(dict(variables.get(QUANTIZATION, {}))), **held}
+    return {**variables, **{name: unflatten_dict(tree) for name, tree in trees.items()},
+            QUANTIZATION: unflatten_dict(coded)}
+
+
+def _coded_table(table: jax.Array | np.ndarray) -> CodedRows:
+    """`table` `[..., D]` as its rows' codes (`formats.CodedRows`, `coded_tables`): each row one E4M3 block,
+    cast where the table lies (a host array's on the host, `fp8_blocks_on_host`)."""
+    width = table.shape[-1]
+    if isinstance(table, jax.Array):
+        codes, scales = fp8_block_cast(table.reshape(-1, width), (1, width))
+    else:
+        codes, scales = fp8_blocks_on_host(np.asarray(table).reshape(-1, width), (1, width))
+    return CodedRows(codes.reshape(table.shape), scales.reshape(*table.shape[:-1], 1))
 
 
 @dataclasses.dataclass(frozen=True)

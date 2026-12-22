@@ -122,7 +122,10 @@ def every_step(value: Cadence | str, steps: int | None, tokens: int | None, accu
                name: str, examples: int | None = None) -> Cadence:
     """`value`, a cadence of steps, an explicit list of them (`parse_step_list`) or a share of the run such
     as `5%`, resolved once against the run's planned length (`every_point`). A list's steps are the run's
-    committed updates (`AtSteps`)."""
+    committed updates or its steps (`AtSteps`), a list stating neither refused by `name` (`AtSteps.counted`).
+    """
+    if isinstance(value, AtSteps):
+        value.counted(name)
     if not isinstance(value, str):
         return value
     if (explicit := parse_step_list(value)) is not None:
@@ -156,7 +159,7 @@ def recorded(cadence: Cadence | str | datetime.timedelta) -> JSON:
     """`cadence` as a run's plan records it: its steps, explicit step list on its clock (committed updates or
     steps, `AtSteps.clock`, row 19485), committed tokens or duration."""
     if isinstance(cadence, AtSteps):
-        return {cadence.clock: list(cadence.steps)}
+        return {cadence.counted("a step list"): list(cadence.steps)}
     if isinstance(cadence, Counted):
         return {cadence.clock: cadence.every}
     if isinstance(cadence, datetime.timedelta):

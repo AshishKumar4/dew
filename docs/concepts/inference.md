@@ -307,6 +307,8 @@ Calling the server with a batch submits every prompt, steps until they all finis
 | `PagedKV.prefix_cache` | Share the full prompt pages of an earlier request that began with the same tokens, and a finished request's whole history (its prompt and every draw its cache holds) with a later prompt that continues it, its full pages. Needs a paged cache. None, the default, keeps it wherever the layout pages and the model computes a split prompt as a whole one; a request draws what it draws without it. |
 | `prefill_mesh` | Prefill the admitted prompts on a mesh of their own, as disaggregated serving does: the server keeps a copy of its weights there and moves each admission's prefilled rows to the decoding mesh, where they decode. Every cache takes it: a prompt that goes on from its own pieces (`chunk`) or an earlier prompt's pages is sent what its row holds so far, so a prompt cut into many pieces sends its earlier pages with each. |
 | `PagedKV.host_pages` | Keep that many more prefix pages in host memory: a cached page the pool reclaims is copied to the host first, and a request that shares it reads it back into a fresh page before its prefill. Needs `prefix_cache`. A model whose rows keep a state beside their pages sends a state that gives way to the host too, as many states as the bytes of `host_pages` pages hold. |
+| `PagedKV.prefix_store` | Keep prefix pages in files under this local directory, for this server and the next ones over the same model and weights. See [below](#keeping-prefixes-on-disk). Needs `prefix_cache`. |
+| `PagedKV.store_bytes` | The most bytes `prefix_store` holds; the least recently read pages give way. By default it fills its disk up to 2 GiB of free space. |
 | `decode_steps` | Decode iterations per device call (default 1). |
 
 A server compiles a step the first time it needs one: for each number and width of prompts it admits together, for each power of two its rows' lengths reach, and for each size its page pool grows to. `server.prepare(prompts)` compiles them before serving, `prompts` the token counts to expect or prompts themselves, so no later step of those waits on a compile. A prompt that carries image or block groups compiles a step of its own, so name one of each kind you serve:
@@ -316,6 +318,21 @@ server.prepare([128, 512, 2048])
 ```
 
 Without it, a pool that names no `pages` compiles its next size, for the steps it has run and the prompts that wait, on a background thread once its rows hold half of the current one, and the steps go on in the pool they have. If a row needs more pages before that size is ready, the row seated last gives up its pages and prefills again later, with the same draws.
+
+### Keeping prefixes on disk
+
+`PagedKV(prefix_store=path)` keeps the prefix cache in files, so it holds more than memory does and outlives the server:
+
+```python
+server = Server.from_task(task, slots=16, capacity=8192,
+                          cache=PagedKV(prefix_cache=True, prefix_store="/mnt/ssd/prefixes", store_bytes=2**40))
+```
+
+A page is written the first time a second request reads it, and when the device needs its room, so prompts that never repeat are written only as they are pushed out. Writing happens behind the steps. If more pages wait than two calls can read out, the extra ones are skipped and offered again later.
+
+A request whose prefix is on disk waits for its pages to be read, while the requests behind it take the other free slots. A request with nothing on disk doesn't wait. The host tier (`host_pages`) is optional: without one, pages go straight between the device and the disk.
+
+Each set of weights has its own directory, named by the weights' values, the model's settings, the precision, the kernels named for its ops (`dew.kernels.use`) and the point of training it is served at, the kind of its devices, and the code that runs it. So a server never reads pages that other weights, settings, code or kinds of GPU computed, `Server.reload` switches directories, and an upgrade of Dew or jaxlib starts an empty one, as does serving on another kind of GPU. All CPUs count as one kind, so two CPU servers with different instruction sets share pages, whose values can differ in their last bits. Servers can share a store: an entry that another server evicted, or that a crash or a disk damaged, is computed again. Together they hold no more than `store_bytes`, and they never touch a file under the path that isn't the store's. A model with a setting no other process could name, such as a function typed into a notebook, is refused.
 
 A decoder tells the server what its layers allow through `dew.nn.protocols.Serving`: `inference_projection_groups` names the projection groups a decode step reads packed (a model that does not decode autoregressively names none), `cache_rebuild_position` is where LongRoPE's cached keys go stale, which refuses paged and mixed serving, `mixed_admission_refusal` says why one mixed prefill-and-decode forward would compute differently, and `split_prefill_refusal` says why a prompt must be prefilled whole, which refuses `chunk` and `prefix_cache`. `CausalTransformer` implements it. A custom decoder that does not implement it packs no projections (`dew.nn.projections.projection_groups`) and runs prefill and decode as separate forwards (`dew.inference.serving_kernel.mixed_refusal`), and the server takes its prefill as safe to split (`dew.inference.serving`), so a decoder whose prefill depends on seeing the prompt whole implements `Serving` and says so in `split_prefill_refusal`. A task loaded from a source or a saved run packs a decoder's projection groups once, after placing its weights, and keeps one copy. A task over a live objective's weights packs them inside each generation's compiled call, outside its per-token step, and frees them when the call returns. A group packs only where its members share one placement that leaves their output axis whole, so a tensor-parallel layout that splits the heads keeps the query, key and value apart. A server serves the weights its task holds, and `reload` packs a canonical tree as the served one is packed.
 

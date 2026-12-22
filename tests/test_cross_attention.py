@@ -422,7 +422,7 @@ def test_a_servers_room_counts_the_contexts_an_admission_brings():
                               capacity=128)
     assert server.cross is not None
     _, features, dtype = server.cross
-    one, two = (server._terms(AdmittedSize(rows, Piece(64))) for rows in (1, 2))
+    (one,), (two,) = (server.programs.terms(AdmittedSize(rows, Piece(64))) for rows in (1, 2))
     assert two[1] - one[1] >= cross.context_length * features * np.dtype(dtype).itemsize
 
 
