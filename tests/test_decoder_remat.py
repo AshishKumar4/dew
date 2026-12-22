@@ -32,6 +32,7 @@ from dew.nn.sharding import pipeline_microbatches
 from dew.objectives.base import Step, model_rngs
 from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance
+from dew.training.keeping import RECURRENT
 from dew.training.transaction import write_back
 
 SHAPES = {
@@ -44,6 +45,10 @@ SHAPES = {
               "per_layer_input_dim": 8, "laurel_rank": 4},
     "mla": {"mixer": {"class": "mla", "fields": {"q_lora_rank": 16, "kv_lora_rank": 8,
                       "qk_nope_head_dim": 4, "qk_rope_head_dim": 4, "v_head_dim": 4}}},
+    "hybrid": {"layer_types": ("linear_attention", "full_attention") * 2, "kinds": {"linear_attention": {
+        "mixer": {"class": "gated_delta_net", "fields": {
+            "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 6,
+            "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4}}}}},
 }
 
 
@@ -245,11 +250,20 @@ def assert_recomputed_blocks_train_the_same_model(shape, *, scan):
                 jax.tree.leaves(after["moe"]), jax.tree.leaves(moved["moe"]), strict=True))
 
 
-NAMED = [name for name in REMAT_POLICIES if name != 'full']
+def _policy_cases() -> list[tuple[str, str, bool]]:
+    """Every named policy but `full` on a decoder that makes the values it names: one naming a recurrence's
+    (`RECURRENT`) on the hybrid of gated delta nets and attention, plain or scanned by turns, every other on
+    the dense decoder, both ways."""
+    named = {name: {*policy.save, *policy.offload, *policy.recompute}
+             for name, policy in REMAT_POLICIES.items() if name != "full"}
+    recurrent = [name for name, values in named.items() if values & RECURRENT]
+    return ([("dense", name, scan) for name in named if name not in recurrent for scan in (False, True)]
+            + [("hybrid", name, place % 2 == 1) for place, name in enumerate(recurrent)])
 
-POLICY_SEEDS = 8
-"""Check 1's declared seeds for a named policy's loss and gradients against `full`'s (`seeds_for`,
-paired)."""
+
+POLICY_SEEDS = {"dense": 8, "hybrid": 32}
+"""Check 1's declared seeds for a named policy's loss and gradients against `full`'s, by its decoder
+(`seeds_for`, paired)."""
 
 
 def gradient_step(model):
@@ -272,10 +286,10 @@ def gradient_step(model):
 
 
 @functools.cache
-def against_full(scan):
-    """`full`'s decoder, its draws, and its step compiled once for every policy: the reference arm and,
-    in float64, the truth."""
-    full = model_for("dense", remat="full")
+def against_full(shape, scan):
+    """`full`'s decoder of `shape`, its draws, and its step compiled once for every policy: the reference arm
+    and, in float64, the truth."""
+    full = model_for(shape, remat="full")
     initialized = jax.jit(lambda key: nn.unbox(full.init(key, batch()["text"][:, :-1])))
 
     def draw(seed):
@@ -287,28 +301,16 @@ def against_full(scan):
             arm(jax.jit(gradient_step(full.clone(dtype=jnp.float64)))))
 
 
-WEIGHED_POLICY = ("all_but_delta_memory", False)
-"""The policy whose unweighted check stays undecided at POLICY_SEEDS, weighed in a test of its own
-(`test_the_all_but_delta_memory_policy_trains_the_same_model_as_full`)."""
-
-POLICY_CONDITIONING = 512
-"""The weighed check's declared seeds for `WEIGHED_POLICY` (`seeds_for(..., conditioning=True)` on the fleet,
-under the high-level calls' rounding rule)."""
-
-
-@pytest.mark.parametrize(("policy", "scan"), [(name, scan) for name in NAMED for scan in (False, True)
-                                              if (name, scan) != WEIGHED_POLICY])
-def test_named_policies_train_the_same_model_as_full(policy, scan):
-    """`assert_policy_trains_the_same_model_as_full` over every named policy, plain and scanned (each went
-    red in CI), but `WEIGHED_POLICY`."""
-    assert_policy_trains_the_same_model_as_full(policy, scan)
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=512, conditioning_per_task=128)
-def test_the_all_but_delta_memory_policy_trains_the_same_model_as_full():
-    """`assert_policy_trains_the_same_model_as_full` over `WEIGHED_POLICY`, its weighed check's 512 seeds
-    drawn in map tasks of their own."""
-    assert_policy_trains_the_same_model_as_full(*WEIGHED_POLICY, conditioning=POLICY_CONDITIONING)
+@pytest.mark.parametrize(("shape", "policy", "scan"), _policy_cases())
+def test_named_policies_train_the_same_model_as_full(shape, policy, scan):
+    """Saved and offloaded residuals feed the backward pass the values the recomputation would have produced,
+    dropout and MTP included: over drawn decoders and keys, a named policy's loss, gradients and metrics on
+    par with `full`'s, both from `full`'s float64 run (check 1)."""
+    with stacked(scan):
+        full, draw, reference, truth = against_full(shape, scan)
+        assert_as_exact(gradient_step(full.clone(remat=policy)), reference, draw,
+                        f"{policy} against full, a {shape} decoder, scan {scan}", seeds=POLICY_SEEDS[shape],
+                        truth_fn=truth)
 
 
 def test_a_rungs_recomputed_names_key_the_traces_that_read_them():
@@ -381,18 +383,6 @@ def test_a_rung_keeping_its_attentions_context_replays_none_of_its_attention(run
     assert products(rung) < products(twin), (rung, twin)
     if saved >= set(MLP_RESIDUALS):
         assert products(rung) == products(None), rung
-
-
-def assert_policy_trains_the_same_model_as_full(policy, scan, *, conditioning=None):
-    """Saved and offloaded residuals feed the backward pass the values the
-    recomputation would have produced, dropout and MTP included: over drawn
-    decoders and keys, a named policy's loss, gradients and metrics on par
-    with `full`'s, both from `full`'s float64 run (check 1)."""
-    with stacked(scan):
-        full, draw, reference, truth = against_full(scan)
-        assert_as_exact(gradient_step(full.clone(remat=policy)), reference, draw,
-                        f"{policy} against full, scan {scan}", seeds=POLICY_SEEDS, truth_fn=truth,
-                        conditioning=conditioning)
 
 
 @pytest.mark.parametrize("scan", ["plain", "scanned"])

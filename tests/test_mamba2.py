@@ -208,10 +208,12 @@ def test_a_grouped_norms_statistics_come_from_its_scans_output_launch(order, for
         return Mamba2(emb_features=32, num_heads=heads, head_dim=width, state_size=64, n_groups=2,
                       conv_kernel=4, norm_groups=2, norm_order=order, dtype=dtype)
 
+    initialized = jax.jit(layer(jnp.float32).init)
+
     def draw(seed):
         hidden = np.random.default_rng(np.random.SeedSequence([seed, 15329])).standard_normal((1, tokens, 32))
         hidden = jnp.asarray(hidden, jnp.float32)
-        return layer(jnp.float32).init(jax.random.key(seed), hidden), hidden
+        return initialized(jax.random.key(seed), hidden), hidden
 
     def on(kernel, compute):
         def run(variables, hidden):
@@ -474,10 +476,12 @@ def test_a_layer_trains_with_its_rows_split_over_an_explicit_axis():
         return Mamba2(emb_features=32, num_heads=4, head_dim=64, state_size=16, n_groups=2, conv_kernel=4,
                       dtype=dtype)
 
+    initialized = jax.jit(layer(jnp.float32).init)
+
     def draw(seed):
         rng = np.random.default_rng(np.random.SeedSequence([seed, 15340]))
         hidden, cotangent = (jnp.asarray(rng.standard_normal((2, 32, 32)), jnp.float32) for _ in range(2))
-        return layer(jnp.float32).init(jax.random.key(seed), hidden), hidden, cotangent
+        return jax.device_get(initialized(jax.random.key(seed), hidden)), hidden, cotangent
 
     def run(dtype):
         return with_gradients(lambda variables, hidden: layer(dtype).apply(

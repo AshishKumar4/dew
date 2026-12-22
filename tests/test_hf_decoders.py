@@ -623,7 +623,8 @@ def test_glm5_prediction_index_reuse_does_not_change_forward_or_sft(glm5_next_so
         jax.tree.leaves(actual_grad), jax.tree.leaves(expected_grad), strict=True
     ):
         np.testing.assert_array_equal(actual_leaf, expected_leaf)
-    np.testing.assert_array_equal(enabled.apply(source.variables, ids), disabled.apply(source.variables, ids))
+    np.testing.assert_array_equal(*(jax.jit(model.apply)(source.variables, ids)
+                                    for model in (enabled, disabled)))
 
 
 def assert_padded_speculation_is_greedy(source) -> None:

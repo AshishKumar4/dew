@@ -76,7 +76,7 @@ def test_the_layer_runs_the_selection_and_matches_its_masked_kernel():
     def masked(variables, hidden):
         return layer.apply(variables, hidden, mutable=["qk"])[0]
 
-    assert_as_exact(jax.jit(partial(layer.apply, variables)), jax.jit(partial(masked, variables)),
+    assert_as_exact(jax.jit(partial(layer.apply, variables)), dew_path(jax.jit(partial(masked, variables))),
                     hidden_draw, 'sparse layer', seeds=SEEDS['sparse layer'],
                     truth_fn=partial(masked, widened(variables)))
 
@@ -110,7 +110,7 @@ def test_an_adapter_dropping_out_kv_b_proj_keeps_the_masked_kernel():
         return adapted.apply(variables, hidden, rngs=rngs, mutable=["qk"])[0]
 
     assert_as_exact(jax.jit(lambda hidden: adapted.apply(variables, hidden, rngs=rngs)),
-                    jax.jit(partial(masked, variables)), hidden_draw, 'dropped-out adapter',
+                    dew_path(jax.jit(partial(masked, variables))), hidden_draw, 'dropped-out adapter',
                     seeds=SEEDS['dropped-out adapter'], truth_fn=partial(masked, widened(variables)))
 
 

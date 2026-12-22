@@ -16,7 +16,7 @@ import pytest
 from arm_arithmetic import ahead_on_the_host
 from flax import linen as nn
 from interop_support import vae_tree
-from reference_error import as_given, assert_as_exact, torch_with_gradients, widened, with_gradients
+from reference_error import as_given, assert_as_exact, dew_path, torch_with_gradients, widened, with_gradients
 
 from dew.nn.autoencoders.vae import FlaxEncoder
 from dew.nn.conv import Conv
@@ -340,5 +340,5 @@ def test_a_hilbert_uvit_computes_the_raster_uvits_image(rng):
         held, steps, given = widened((params, temb, context))
         return raster.clone(dtype=jnp.float64).apply(held, x, steps, given)
 
-    assert_as_exact(image(hilbert), image(raster), draw, "a Hilbert UViT's image", seeds=UVIT_SEEDS,
+    assert_as_exact(image(hilbert), dew_path(image(raster)), draw, "a Hilbert UViT's image", seeds=UVIT_SEEDS,
                     truth_fn=truth)

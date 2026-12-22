@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact, recording
+from reference_error import assert_as_exact, dew_path, recording
 from rl_support import TinyHead
 
 from dew.data import Loading, Memory, presets
@@ -236,7 +236,7 @@ def test_packed_shared_prefix_dpo_and_ppo_critic_run_on_explicit_sequence_mesh()
 
     init_dpo = jax.jit(obj.init)
     assert_as_exact(
-        as_given(dpo_sharded), run_dpo_ref,
+        as_given(dpo_sharded), dew_path(run_dpo_ref),
         lambda seed: (init_dpo(jax.random.key(seed)), init_dpo(jax.random.key(seed + 100))),
         "packed shared-prefix DPO on explicit sequence=2", seeds=DPO_SEEDS, truth_fn=run_dpo_truth)
 
@@ -275,7 +275,7 @@ def test_packed_shared_prefix_dpo_and_ppo_critic_run_on_explicit_sequence_mesh()
             lambda g: jax.device_put(g, jax.devices()[0]), grads)
 
     assert_as_exact(
-        as_given(ppo_sharded), run_ppo_ref,
+        as_given(ppo_sharded), dew_path(run_ppo_ref),
         lambda seed: (init_ppo(jax.random.key(seed)),),
         "packed shared-prompt PPO critic on explicit sequence=2", seeds=16, truth_fn=run_ppo_truth)
     _check_packed_ppo_loss_and_fsdp_sequence_dpo(mesh)
