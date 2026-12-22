@@ -464,22 +464,16 @@ def test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host():
 
 
 def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
-    """XLA's ragged dot reading each group's `[width, depth]` matrix (`xla_ragged_dot(transposed=True)`)
-    contracts the depth where it lies: the product of the matrices swapped first, bit for bit, and a grouped
-    GEMM's training step on its reference route lowered for a TPU forms no transpose of a matrix stack, which
-    XLA:TPU, compiling a reference as written (its simplifier off), lowers none of (row 12127: the input
-    gradient's matrices swapped first raised UNIMPLEMENTED HLO transpose on a v5e)."""
+    """A grouped GEMM's training step on its reference route (XLA's ragged dot) lowered for a TPU forms no
+    transpose of a matrix stack, which XLA:TPU, compiling a reference as written (its simplifier off), lowers
+    none of (row 12127: the input gradient's matrices swapped first raised UNIMPLEMENTED HLO transpose on a
+    v5e): its ragged dot reads each group's `[width, depth]` matrix where it lies (`xla_ragged_dot`'s
+    `transposed`), the product of the matrices swapped first, bit for bit."""
     from gemm_matrix import AXES, REFERENCE, _call, _mesh, _spec
     from jax.extend.mlir import ir
     from reference_error import with_gradients
 
     from dew.nn.kernels.lowered import read_operations
-
-    rng = np.random.default_rng(12127)
-    rows, matrices = (jnp.asarray(rng.normal(size=shape), jnp.float32) for shape in ((12, 8), (3, 6, 8)))
-    sizes = jnp.asarray([5, 0, 7], jnp.int32)
-    np.testing.assert_array_equal(xla_products.xla_ragged_dot(rows, matrices, sizes, transposed=True),
-                                  xla_products.xla_ragged_dot(rows, jnp.swapaxes(matrices, 1, 2), sizes))
 
     case = dict(zip(AXES["gemm"], ("v5e", "mosaic", "grouped", "n-major", "row-scale", "bfloat16"),
                     strict=True))
@@ -496,3 +490,14 @@ def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
 
     swapped = read_operations(lowered, stack_transposed)
     assert not swapped, swapped
+
+    # The reference route's transposed read of a grouped matrix stack equals its read of the stack swapped.
+    rng = np.random.default_rng(12127)
+    rows, matrices = (jnp.asarray(rng.normal(size=shape), jnp.float32) for shape in ((12, 8), (3, 6, 8)))
+    sizes = jnp.asarray([5, 0, 7], jnp.int32)
+
+    def product(matrix, transposed: bool):
+        with generation.chosen(grouped_matmul="xla"):
+            return gemm.gemm(rows, matrix, sizes, transpose_rhs=transposed, out_dtype=jnp.float32)
+
+    np.testing.assert_array_equal(product(matrices, True), product(jnp.swapaxes(matrices, 1, 2), False))
