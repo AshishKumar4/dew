@@ -13,7 +13,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19372, 19380, 19475]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19475]
 - P0 findings. [16706, 19543]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
@@ -37,7 +37,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Models and interop
 
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19571, 19572, 19573]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
@@ -68,6 +67,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19571, 19572, 19573, 19586, 19587]
 - P0 findings. [16709]
 - Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
