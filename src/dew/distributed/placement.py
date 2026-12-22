@@ -43,6 +43,7 @@ from dew.mesh import (
     mesh_axes,
     spec_axes,
 )
+from dew.nn.expert_routes import expert_axes
 from dew.nn.sharding import boxed, boxed_axes, current_boxes, declared_axes, ruled_boxes, spec_partitions
 from dew.state import VARIABLE_FIELDS
 
@@ -800,7 +801,8 @@ class Layout:
         held: list[tuple[str, frozenset[int], int]] = []
         flat = jax.tree_util.tree_flatten_with_path(state)[0]
         # The axes of `mesh` that split some variable, a mixture's experts' own split on their dimension
-        # apart: each device holds its experts whole, which no step gathers (`dew.nn.moe`).
+        # apart where its dispatch exchanges their rows over it (`expert_routes.expert_axes`: the expert
+        # axis, fsdp, or both): each device holds its experts whole, which no step gathers (`dew.nn.moe`).
         split: set[str] = set()
         # A variable's declared axes alone (`_within_variables`), read once for the experts' banks, the axes
         # no rule names (`_unbound`) and the parameters placed by shape (`_by_shape`): a leaf outside the
@@ -814,9 +816,9 @@ class Layout:
             sharding = leaf.sharding
             if sharding.mesh == mesh and _within_variables(path) is not None:
                 entries = spec_partitions(sharding.spec, leaf.ndim)
-                apart = mesh_axes(entries[banks[index]]) if index in banks else ()
-                split |= {axis for axis in spec_axes(sharding.spec)
-                          if not (axis == EXPERT_AXIS and axis in apart)}
+                apart = (set(mesh_axes(entries[banks[index]]))
+                         & set(expert_axes(leaf.shape[banks[index]], mesh)) if index in banks else set())
+                split |= {axis for axis in spec_axes(sharding.spec) if axis not in apart}
             # A sharding that names no memory places in its devices' default, their own.
             kind = sharding.memory_kind or "device"
             shard = sharding.shard_shape(leaf.shape)

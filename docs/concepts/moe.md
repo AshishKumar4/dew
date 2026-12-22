@@ -50,7 +50,7 @@ Every layer here routes to two of four experts, and the logits keep the usual `(
 | `shared_features`, `shared_gate` | `0`, `False` | Width of one dense shared expert every token takes, and a learned sigmoid gate on it. |
 | `parallel` | `False` | Gemma 4's placement: experts beside the dense MLP. |
 | `implementation` | `'auto'` | Grouped matmul kernel: `'auto'`, `'xla'` or `'pallas'`. |
-| `dispatch` | `'auto'` | `'exchange'` (expert parallelism) on an expert mesh that divides the experts, `'global'` otherwise; or either by name. |
+| `dispatch` | `'auto'` | `'exchange'` (expert parallelism) where the mesh axes the experts split over (the expert axis, fsdp, or both) hold more than one device, `'global'` otherwise; or either by name. |
 | `capacity_factor` | `None` | Per-expert slot capacity; `None` keeps every selected slot. |
 | `hash_layers`, `latent_features`, `latent_norm`, `media_bias` | | DeepSeek V4 hash routing, Kimi K3 latent experts, DeepSeek-V4.1's media bias. |
 
@@ -84,7 +84,7 @@ The choice is the same on a mesh. The experts run inside the dispatch's `shard_m
 
 The `expert` mesh axis splits the expert dimension across devices. Dense parameter dimensions can use FSDP or tensor placement on their own; [Distributed training](distributed.md) covers the global batch and layout requirements.
 
-`dispatch='auto'`, the default, exchanges where the mesh has an `expert` axis larger than one that divides the number of experts, so each device keeps its own experts in place, and dispatches globally everywhere else: on a 4-way expert mesh, a global step gathered every expert's weights to every device (200,704 bytes for eight 64-wide experts) where the exchange moved 4,096.
+`dispatch='auto'`, the default, exchanges over the mesh axes the layout rules split the experts over: the `expert` axis and `fsdp` together where both divide the number of experts, else either. Each device keeps its own experts in place, and the layer dispatches globally where those axes hold one device. On a 4-way expert mesh, a global step gathered every expert's weights to every device (200,704 bytes for eight 64-wide experts) where the exchange moved 4,096. An FSDP-only mesh exchanges over `fsdp` the same way, where it used to gather every layer's experts for each use.
 
 `dispatch='global'` sorts and gathers tokens on the device that already holds them. On a mesh, each device routes its own tokens through every expert, so every layout computes each token once.
 

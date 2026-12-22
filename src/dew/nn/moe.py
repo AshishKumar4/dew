@@ -37,16 +37,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew import _cache, quantization
 from dew.batch import Variables
-from dew.mesh import (
-    EXPERT_AXIS,
-    STAGE_AXIS,
-    LayoutRefused,
-    LogicalAxes,
-    batch_axes,
-    logical_spec,
-    mesh_axes,
-    spec_axes,
-)
+from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, batch_axes, logical_spec, mesh_axes, spec_axes
 from dew.nn import categorical
 from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
@@ -80,6 +71,7 @@ from .expert_exchange import (
     exchange_share,
     exchange_updates,
     overflow_rounds,
+    padded_rows,
     round_exchange,
     wired_round,
 )
@@ -91,7 +83,9 @@ from .expert_parameters import (
     _parameter_specs,
     _read_parameter,
     _read_wide,
+    banks_placed_over,
     over_experts,
+    own_split,
     recipe_takes_experts,
 )
 from .expert_routes import (
@@ -107,6 +101,7 @@ from .expert_routes import (
     _sums_after,
     _whole_rows,
     capacity_positions,
+    expert_axes,
     expert_order,
     expert_sizes,
     gathered,
@@ -158,8 +153,9 @@ EXPERT_DISPATCHES = ('auto', 'global', 'exchange')
 
 
 def exchanges(num_experts: int, shards: int) -> bool:
-    """Whether `num_experts` experts over `shards` expert shards exchange their tokens: an expert axis
-    greater than one that divides them, each shard holding whole experts."""
+    """Whether `num_experts` experts over `shards` expert shards exchange their tokens: the devices of the
+    axes the rules split them over (`expert_routes.expert_axes`: the expert axis, fsdp, or both), more than
+    one and dividing them, each shard holding whole experts."""
     return shards > 1 and not num_experts % shards
 
 
@@ -1378,18 +1374,18 @@ def expert_dispatch[Parameters](
     Otherwise `input_weights` scale each expert's input, as Llama 4 does. `x` is `[batch, length, width]` or
     `[tokens, width]`.
 
-    `dispatch='auto'`, the default, is `'exchange'` on an expert mesh axis greater
-    than one that divides the experts, where the experts stay in place, and
-    `'global'` on any other (ledger 1711: on a 4-way expert mesh, global
-    gathered 200,704 bytes of eight experts' weights a step, exchange moved
-    4,096). `dispatch='global'` routes the tokens where they are, in a `shard_map` that
-    holds them as the residual stream does, so each device runs its own rows
-    through every expert on device-local rows, as the Pallas kernels need
-    (MaxText's `sparse_matmul_route_and_compute`). `'exchange'` is expert
-    parallelism with the expert axis manual: each device sends each shard
-    owning experts its slots' rows in one `ragged_all_to_all` and takes them
-    back in another (`_exchange_shard`), keeping every slot; a combined
-    dispatch's tokens each once to each shard holding any of its experts, its
+    `dispatch='auto'`, the default, is `'exchange'` where the axes the rules split the experts over
+    (`expert_axes`: the expert axis, fsdp, or both) and their parameters are placed over
+    (`banks_placed_over`: a bank the layout keeps whole, none) hold more than one device, where the experts
+    stay in place, and `'global'` on any other (ledger 1711: on a 4-way expert mesh, global gathered
+    200,704 bytes of eight experts' weights a step, exchange moved 4,096; rows 16442, 16509: an FSDP8 step
+    gathered every layer's 256 experts, 24.4% of its time). `dispatch='global'` routes the tokens where they
+    are, in a `shard_map` that holds them as the residual stream does, so each device runs its own rows
+    through every expert on device-local rows, as the Pallas kernels need (MaxText's
+    `sparse_matmul_route_and_compute`).
+    `'exchange'` is expert parallelism with the exchange's axes manual: each device sends each shard owning
+    experts its slots' rows in one `ragged_all_to_all` and takes them back in another (`_exchange_shard`),
+    keeping every slot; a combined dispatch's tokens each once to each shard holding any of its experts, its
     slots summed there and one row a token returned (`_exchange_combined`);
     rows the batch axes do not divide are padded. Parameters enter in their stored shards and are
     gathered inside, so gradients leave reduce-scattered.
@@ -1422,11 +1418,15 @@ def expert_dispatch[Parameters](
     _checked_dispatch(x, indices, input_weights, initial, dispatch=dispatch, combined=combined, wire=wire)
     with typed_mesh(x):
         mesh = jax.sharding.get_abstract_mesh()
-        shards = mesh.shape.get(EXPERT_AXIS, 1)
+        # The axes the rules split the experts over (`expert_axes`: the expert axis, fsdp, or both) that their
+        # parameters are placed over (`banks_placed_over`: a bank the layout keeps whole splits over none).
+        axes = banks_placed_over(parameters, parameter_axes, expert_axes(num_experts, mesh), mesh)
+        shards = math.prod(mesh.shape[axis] for axis in axes)
         dispatch = resolved_dispatch(dispatch, num_experts, shards)
         if dispatch == 'exchange' and not initializing and not exchanges(num_experts, shards):
-            raise LayoutRefused("exchange dispatch needs an expert mesh axis greater than one "
-                             "that divides num_experts")
+            raise LayoutRefused("exchange dispatch needs mesh axes greater than one that the rules split "
+                                "num_experts over (`expert_axes`: the expert axis, fsdp, or both) and the "
+                                "experts' parameters are placed over (`banks_placed_over`)")
         if (wire is None and dispatch == 'exchange' and not initializing and bool(_cache.EXPERT_WIRE.value)
                 and parameter_axes and expert_bank(parameter_axes[0])
                 and isinstance(parameters, tuple) and parameters
@@ -1452,7 +1452,7 @@ def expert_dispatch[Parameters](
         routing = indices if sizes is None else (indices, sizes)
         run = functools.partial(
             _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts, variants=each,
-            dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
+            axes=axes, dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
             capacity=capacity, gathered_project=gathered_project, combined=combined, wire=wire,
             wire_dtype=wire_dtype)
         if pipeline_stages() > 1:
@@ -1601,16 +1601,18 @@ def _dispatched[Parameters](
         x: jax.Array, indices: jax.Array | tuple[jax.Array, jax.Array], parameters: Parameters,
         input_weights: jax.Array | None, initial: jax.Array | None = None, *,
         parameter_axes: Sequence[LogicalAxes],
-        num_experts: int, variants: int, dispatch: str, output_dtype: Dtype, initializing: bool,
-        capacity: int | None,
+        num_experts: int, variants: int, axes: tuple[str, ...], dispatch: str, output_dtype: Dtype,
+        initializing: bool, capacity: int | None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
         combined: bool = False, wire: str | None = None, wire_dtype: Dtype | None = None) -> Projected:
     """Dispatch the checked routes, their counts where supplied, and the selected local or exchange map, the
-    routes each a group's: an expert's, or one of its `variants`' (`expert_dispatch`)."""
+    routes each a group's: an expert's, or one of its `variants`' (`expert_dispatch`); an exchange over the
+    `axes` the experts split over (`expert_axes`), each device's experts the run its linear index over them
+    names."""
     indices, sizes = indices if isinstance(indices, tuple) else (indices, None)
     groups = num_experts * variants
     mesh = jax.sharding.get_abstract_mesh()
-    shards = mesh.shape.get(EXPERT_AXIS, 1)
+    shards = math.prod(mesh.shape[axis] for axis in axes)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
     all_manual = set(mesh.axis_names) <= set(mesh.manual_axes)
     if not exchanging and (initializing or mesh.empty or all_manual):
@@ -1633,18 +1635,9 @@ def _dispatched[Parameters](
                                dropped=capacity is not None, initial=initial)
     rows = x.shape[0]
     if exchanging:
-        # Each expert shard sends tokens of its own: the rows are padded until
-        # every axis `activation_batch` takes splits them (`batch_axes`), and
-        # the padding routes to the sentinel.
         share = math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
-        padding = ((0, -rows % share),)
-        x = jnp.pad(x, padding + ((0, 0),) * (x.ndim - 1))
-        routed = padding + ((0, 0),) * (indices.ndim - 1)
-        indices = jnp.pad(indices, routed, constant_values=groups)
-        if input_weights is not None:
-            input_weights = jnp.pad(input_weights, routed)
-        if initial is not None:
-            initial = jnp.pad(initial, padding + ((0, 0),) * (initial.ndim - 1))
+        x, indices, input_weights, initial = padded_rows(x, indices, input_weights, initial, share=share,
+                                                         sentinel=groups)
     positions_axes = ('activation_batch', 'activation_length')[:x.ndim - 1]
     tokens = logical_spec((*positions_axes, 'activation_embed'), x.shape)
     routing = logical_spec((*positions_axes, None), indices.shape)
@@ -1661,17 +1654,18 @@ def _dispatched[Parameters](
     reads = [output_dtype if expert_bank(axes) else None for axes in parameter_axes]
     owned = [num_experts // shards if exchanging and over_experts(axes) else None for axes in parameter_axes]
     if exchanging:
-        # A device projects its own experts: a bank split over the expert axis as it is, or one held whole
-        # with its sum over that axis still to take (a gathered loop's copy) read at its own experts.
-        if not all(EXPERT_AXIS in {*mesh_axes(entry.partitions[0] if entry.partitions else None),
-                                   *entry.reduced} for entry in experts):
-            raise LayoutRefused("exchange dispatch holds each device's own experts, so every "
-                             "expert parameter splits its expert dimension over the expert "
-                             f"axis; the rule table places them {stored}")
+        # A device projects its own experts: a bank split over the exchange's axes as it is, or over a leading
+        # part of them and held whole over the rest with its sum over them still to take (a gathered loop's
+        # copy), read at its own experts (`own_split`).
+        if any(own_split(entry, axes) is None for entry in experts):
+            raise LayoutRefused("exchange dispatch holds each device's own experts, so every expert "
+                                f"parameter splits its expert dimension over the exchange's axes {axes}, "
+                                "or a leading part of them and sums over the rest; the rule table places "
+                                f"them {stored}")
         # A combined dispatch's tokens each sent once to each shard holding any of its experts, its slots
         # summed there (`_exchange_combined`); any other's slots each sent (`_exchange_shard`).
         inner = functools.partial(_exchange_combined if combined else _exchange_shard, project,
-                                  num_experts=groups, shards=shards, output_dtype=output_dtype,
+                                  num_experts=groups, axes=axes, output_dtype=output_dtype,
                                   capacity=capacity, wire=wire, wire_dtype=wire_dtype)
     else:
         inner = functools.partial(_sorted_locally, project, num_experts=groups,
@@ -1688,15 +1682,16 @@ def _dispatched[Parameters](
     def body(x, indices, parameters, input_weights, initial, sizes):
         specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
         leaves = jax.tree.leaves(parameters, is_leaf=_layered)
+        read = [_read_parameter(*leaf, axes) for leaf in zip(leaves, specs, reads, owned, strict=True)]
         # A device sorting its own rows projects them once (`_sorted_locally`), so its products quantize under
         # the whole layer's current scales, their peaks taken over the rows' axes inside each product
         # (`projections.rows_split_over`); an exchange's rounds, as many as each group's routing takes, state
-        # none.
-        with projections.rows_split_over(() if exchanging else rows_axes):
+        # none. An adapter's groups read where they lie at this device's index over the exchange's axes
+        # (`expert_routes.Groups.first`).
+        with (projections.rows_split_over(() if exchanging else rows_axes),
+              _cache.EXCHANGED(new_value=axes if exchanging else ())):
             projected, observed = inner(
-                x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
-                                               [_read_parameter(*leaf) for leaf in
-                                                zip(leaves, specs, reads, owned, strict=True)]),
+                x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered), read),
                 input_weights, **({} if sizes is None else {"sizes": sizes}),
                 **({} if initial is None else {"initial": initial}))
         # The largest magnitudes over every device's rows.
@@ -1796,10 +1791,10 @@ def _sorted_locally[Parameters](
 def _exchange_shard[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
         x: jax.Array, indices: jax.Array, parameters: Parameters,
-        input_weights: jax.Array | None, *, num_experts: int, shards: int,
+        input_weights: jax.Array | None, *, num_experts: int, axes: tuple[str, ...],
         output_dtype: Dtype, capacity: int | None, wire: str | None = None,
         wire_dtype: Dtype | None = None) -> Projected:
-    """Run one device's share of `expert_dispatch`'s exchange, inside its
+    """Run one device's share of `expert_dispatch`'s exchange over `axes`, inside its
     shard_map, its projections' largest magnitudes the largest over its rounds.
 
     The device sorts its slots by expert and sends each shard its run of them
@@ -1823,6 +1818,7 @@ def _exchange_shard[Parameters](
     quantization (`Wired`), quantized once before the rounds.
     """
     tokens = x.reshape(-1, x.shape[-1])
+    shards = math.prod(map(jax.lax.axis_size, axes))
     slots, per_shard = indices.size, num_experts // shards
     # The most slots one device sends one shard.
     most = slots if capacity is None else min(slots, math.prod(indices.shape[:-2]) * per_shard * capacity)
@@ -1843,13 +1839,13 @@ def _exchange_shard[Parameters](
     # Every device's slots for every expert, `[sender, expert]` (a dropped slot's sentinel expert sorts last
     # and is sent to no shard), and its slots for every shard, `[sender, receiver]`.
     counts = jax.lax.all_gather(jnp.bincount(experts, length=num_experts + 1)[:num_experts].astype(jnp.int32),
-                                EXPERT_AXIS, tiled=False)
+                                axes, tiled=False)
     rounds = -(-jnp.max(counts.reshape(shards, shards, per_shard).sum(-1)) // share)
 
     def runs_of(start: int | jax.Array) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array]]:
         # A round's runs: each sender's next `share` rows of its run to every shard, from `start` into it, and
         # where they land grouped by expert.
-        landed = _landed(counts, start, share)
+        landed = _landed(counts, start, share, axes=axes)
         return landed.sent, landed.received, (landed.groups, landed.grouped)
 
     expert_dtype = experts.dtype
@@ -1868,15 +1864,16 @@ def _exchange_shard[Parameters](
         return computed.astype(output_dtype), observed
 
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
-                                 slots=slots, landing_rows=shards * share, updates=updates, wire=wire,
-                                 wire_dtype=wire_dtype, project=project)
+                                 slots=slots, landing_rows=shards * share, updates=updates, axes=axes,
+                                 wire=wire, wire_dtype=wire_dtype, project=project)
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
 
 
 def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array], parameters,
             rounds: jax.Array, *, share: int, most: int, slots: int, landing_rows: int, updates: int | None,
-            wire: str | None, wire_dtype: Dtype | None, project: Callable) -> Projected:
+            axes: tuple[str, ...], wire: str | None, wire_dtype: Dtype | None,
+            project: Callable) -> Projected:
     """An exchange's rounds (`_exchange_shard`, `_exchange_combined`), its `slots` rows sent from `routed()`
     (every slot's row, in the order the exchange sends them; under a `wire`, rounded to `wire_dtype` when
     stated before encoding as its recipe's quantization, `Wired`, matching the first projection's compute
@@ -1902,24 +1899,24 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
         sent, received, held_runs = runs_of(0)
         if wire is not None:
             return wired_round(read_projected, send, leaves, wide, sent, received, held_runs,
-                               landing_rows=landing_rows, slots=slots, updates=updates,
+                               landing_rows=landing_rows, slots=slots, updates=updates, axes=axes,
                                wire=wire, wire_dtype=wire_dtype, wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
         return round_exchange(read_projected, send, leaves, wide, sent, received, held_runs,
-                              landing_rows=landing_rows, slots=slots, updates=updates)
+                              landing_rows=landing_rows, slots=slots, updates=updates, axes=axes)
 
     return overflow_rounds(runs_of, read_projected, routed, rounds, leaves, wide,
                            slots=slots, landing_rows=landing_rows, most_rounds=-(-most // share),
-                           share=share, updates=updates, wire=wire, wire_dtype=wire_dtype,
+                           share=share, updates=updates, axes=axes, wire=wire, wire_dtype=wire_dtype,
                            wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
 
 
 def _exchange_combined[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
         x: jax.Array, indices: jax.Array, parameters: Parameters, input_weights: jax.Array,
-        initial: jax.Array | None = None, *, num_experts: int, shards: int, output_dtype: Dtype,
+        initial: jax.Array | None = None, *, num_experts: int, axes: tuple[str, ...], output_dtype: Dtype,
         capacity: int | None, wire: str | None = None, wire_dtype: Dtype | None = None) -> Projected:
-    """Run one device's share of a combined exchange (`expert_dispatch`'s `combined`), inside its shard_map:
-    each token's row sent once to each shard holding any of its experts (a pair,
+    """Run one device's share of a combined exchange (`expert_dispatch`'s `combined`) over `axes`, inside its
+    shard_map: each token's row sent once to each shard holding any of its experts (a pair,
     `expert_exchange._token_pairs`), not once a slot, in a `ragged_all_to_all`; each shard projects every slot
     it holds from those rows where they landed, sums a pair's slots there by their weights
     (`combined.weighted`, in at least fp32) and sends that partial sum back rounded to the output dtype, one
@@ -1938,6 +1935,7 @@ def _exchange_combined[Parameters](
     (`Wired`)."""
     tokens = x.reshape(-1, x.shape[-1])
     count, top_k = tokens.shape[0], indices.shape[-1]
+    shards = math.prod(map(jax.lax.axis_size, axes))
     per_shard, slots = num_experts // shards, indices.size
     experts = indices.reshape(count, top_k)
     most = slots if capacity is None else min(slots, math.prod(indices.shape[:-2]) * per_shard * capacity)
@@ -1959,10 +1957,10 @@ def _exchange_combined[Parameters](
     peer = jnp.minimum(experts.ravel()[slot_order] // per_shard, shards - 1)
     index = paired.in_run[paired.placed.ravel()[slot_order]]
     weights = _permute(input_weights.reshape(-1), slot_order, _inverted(slot_order))
-    rounds = jax.lax.pmax(paired.taken, EXPERT_AXIS)
+    rounds = jax.lax.pmax(paired.taken, axes)
     landing, held = shards * share, shards * (share + reach - 1)
     moves, updates = exchange_updates(share, shards), exchange_updates(share + reach - 1, num_experts)
-    me = jax.lax.axis_index(EXPERT_AXIS)
+    me = jax.lax.axis_index(axes)
 
     def runs_of(start: int | jax.Array
                 ) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]]:
@@ -1978,27 +1976,25 @@ def _exchange_combined[Parameters](
         # expert and where its round's slots start, `[sender, ...]`.
         table = jax.lax.all_gather(jnp.concatenate([sending[:shards], paired.base + before[:shards],
                                                     counts[:num_experts], window[None]]).astype(jnp.int32),
-                                   EXPERT_AXIS, tiled=False)
+                                   axes, tiled=False)
         sizes, starts = table[:, :shards], table[:, shards:2 * shards]
         lands = jnp.cumsum(sizes, axis=0) - sizes
         sent = Runs(starts[me], sizes[me], lands[me])
         received = Runs(lands[:, me], sizes[:, me], starts[:, me])
         return sent, received, (table, lands, before, peer, index)
 
-    expert_dtype = experts.dtype
-
     def projected(rows: jax.Array | formats.MxFp8, params_and_weights,
                   runs: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]) -> Projected:
         """Project a round's landed pairs' slots and sum each pair's weighted slots in at least fp32."""
         cur_parameters, cur_weights = params_and_weights
-        cur_me = jax.lax.axis_index(EXPERT_AXIS)
+        cur_me = jax.lax.axis_index(axes)
         table, lands, before, cur_peer, cur_index = runs
-        landed = _landed(table[:, 2 * shards:-1], 0, share + reach - 1, table[:, -1])
+        landed = _landed(table[:, 2 * shards:-1], 0, share + reach - 1, table[:, -1], axes=axes)
         place = _ragged(lands[cur_me, cur_peer] + cur_index - before[cur_peer], jnp.zeros((held,), jnp.int32),
-                        landed.sent, landed.received, updates=updates)
+                        landed.sent, landed.received, updates=updates, axes=axes)
         weight = _exchanged(cur_weights, jnp.zeros((held,), cur_weights.dtype), landed.sent, landed.received,
-                            updates=updates)
-        grouped = landed.grouped.astype(expert_dtype)
+                            updates=updates, axes=axes)
+        grouped = landed.grouped.astype(experts.dtype)
         real = jnp.arange(held, dtype=jnp.int32) < jnp.sum(landed.groups)
         # Each landed row's slots, sorted by row, at most `reach` a row: a row past its slots reads the
         # padding slot past the round's (`held`), whose projection no sum reads and which weighs nothing.
@@ -2026,8 +2022,8 @@ def _exchange_combined[Parameters](
         return sums.astype(output_dtype), observed
 
     returned, observed = _rounds(runs_of, projected, routed, (parameters, weights), rounds, share=share,
-                                 most=most, slots=slots, landing_rows=landing, updates=moves, wire=wire,
-                                 wire_dtype=wire_dtype, project=project)
+                                 most=most, slots=slots, landing_rows=landing, updates=moves, axes=axes,
+                                 wire=wire, wire_dtype=wire_dtype, project=project)
     # Each token's pairs' sums after its initial term, a slot leading no pair weighing nothing.
     combined = _combined_routes(returned, paired.lead.astype(jnp.float32), paired.order, paired.inverse,
                                 None if initial is None else initial.reshape(count, -1))

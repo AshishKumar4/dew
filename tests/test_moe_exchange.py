@@ -102,13 +102,16 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
     mesh = spec.build(jax.devices()[:4])
     if spec.fsdp > 1 and (shape["batch"] % mesh.size == 0 or dispatch == "exchange"):
         # The forward sends bf16 operands, the exchange's rows padded to the mesh before they split. The
-        # gather's tangent carries fp32 master directions.
+        # gather's tangent carries fp32 master directions. An exchange over every device, its experts split
+        # over the expert axis and fsdp together (`expert_routes.expert_axes`), gathers none of its banks
+        # (rows 16442, 16509).
         params, values = draw(0)
         with jax.set_mesh(mesh):
             graph = jax.make_jaxpr(layer.clone(dtype=jnp.bfloat16).apply)(params, values, weights, indices)
         moves = {eq.invars[0].aval.dtype for eq in equations(graph)
                  if eq.primitive is jax.lax.all_gather_p and eq.invars[0].aval.ndim == 3}
-        assert moves == {jnp.dtype(jnp.bfloat16)}
+        everywhere = dispatch == "exchange" and shape["experts"] % mesh.size == 0
+        assert moves == (set() if everywhere else {jnp.dtype(jnp.bfloat16)})
 
     def dropping(parameters, x):
         with jax.set_mesh(mesh):
@@ -190,7 +193,7 @@ def test_an_exchange_cut_into_updates_moves_each_row_where_its_whole_run_moves_i
     cotangent = jax.device_put(jax.random.normal(jax.random.key(1), (4 * 4 * share, width)), rows)
     expected, expected_vjp = jax.vjp(functools.partial(moved, exchange=whole), operand)
     for updates in (None, 1, 2, 3, 8):
-        exchange = functools.partial(_exchanged, updates=updates)
+        exchange = functools.partial(_exchanged, updates=updates, axes=("expert",))
         cut, cut_vjp = jax.vjp(functools.partial(moved, exchange=exchange), operand)
         assert np.array_equal(np.asarray(cut), np.asarray(expected)), updates
         pulled, wanted = cut_vjp(cotangent)[0], expected_vjp(cotangent)[0]
@@ -233,7 +236,7 @@ def _exchange_shard_of(project):
     from dew.nn.moe import _exchange_shard
 
     def shard(x, indices, scales, weights):
-        return _exchange_shard(project, x, indices, scales, weights, num_experts=4, shards=4,
+        return _exchange_shard(project, x, indices, scales, weights, num_experts=4, axes=("expert",),
                                output_dtype=x.dtype, capacity=None)[0]
 
     return shard
@@ -450,8 +453,8 @@ def test_a_combined_exchange_sends_a_token_once_a_shard_and_sums_its_slots_there
         return rows * scales[jnp.minimum(ids, scales.shape[0] - 1)][:, None], ()
 
     def combined(x, indices, scales, weights, initial):
-        return _exchange_combined(project, x, indices, scales, weights, initial, num_experts=8, shards=4,
-                                  output_dtype=x.dtype, capacity=None)[0]
+        return _exchange_combined(project, x, indices, scales, weights, initial, num_experts=8,
+                                  axes=("expert",), output_dtype=x.dtype, capacity=None)[0]
 
     placed = jax.sharding.NamedSharding(mesh, P("expert"))
     mapped = jax.jit(jax.shard_map(combined, mesh=mesh, in_specs=P("expert"), out_specs=P("expert")))
@@ -593,7 +596,7 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
 
     def make_dispatched(proj):
         def dispatched(x, indices, banks, weights, *, wire, capacity):
-            common = {"num_experts": 8, "shards": 4, "output_dtype": x.dtype, "capacity": capacity,
+            common = {"num_experts": 8, "axes": ("expert",), "output_dtype": x.dtype, "capacity": capacity,
                       "wire": wire}
             if exchange == "rows":
                 return _exchange_shard(proj, x, indices, banks, weights.astype(x.dtype), **common)[0]
@@ -1125,7 +1128,7 @@ def test_an_exchange_that_may_overflow_holds_across_its_layers_what_one_that_can
 
     def stack(x, indices, scales, *, capacity):
         def layer(x, scale):
-            out = _exchange_shard(project, x, indices, scale, None, num_experts=top_k, shards=4,
+            out = _exchange_shard(project, x, indices, scale, None, num_experts=top_k, axes=("expert",),
                                   output_dtype=x.dtype, capacity=capacity)[0]
             return x + jnp.mean(out, axis=1), None
         return jax.lax.scan(layer, x, scales)[0]
@@ -1175,7 +1178,7 @@ def test_an_exchange_compiled_for_eight_b300s_holds_as_much_whatever_rounds_it_m
 
     def stack(x, indices, weights, ups, downs, *, capacity):
         def layer(x, banks):
-            out = exchange(project, x, indices, banks, weights, num_experts=experts, shards=shards,
+            out = exchange(project, x, indices, banks, weights, num_experts=experts, axes=("expert",),
                            output_dtype=x.dtype, capacity=capacity)[0]
             return x + (out if dispatch == "combined" else jnp.mean(out, axis=1).astype(x.dtype)), None
         return jax.lax.scan(layer, x, (ups, downs))[0]
@@ -1186,7 +1189,7 @@ def test_an_exchange_compiled_for_eight_b300s_holds_as_much_whatever_rounds_it_m
                 return stack(x, indices, weights, ups, downs, capacity=capacity)
             for idx in range(layers):
                 out = exchange(project, x, indices, (ups[idx], downs[idx]), weights, num_experts=experts,
-                               shards=shards, output_dtype=x.dtype, capacity=capacity)[0]
+                               axes=("expert",), output_dtype=x.dtype, capacity=capacity)[0]
                 x = x + (out if dispatch == "combined" else jnp.mean(out, axis=1).astype(x.dtype))
             return x
 
@@ -1296,8 +1299,8 @@ def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_r
         return rows * scales[jnp.minimum(ids, scales.shape[0] - 1)][:, None].astype(rows.dtype), ()
 
     def combined(x, indices, scales, weights):
-        return _exchange_combined(project, x, indices, scales, weights, num_experts=2 * shards, shards=shards,
-                                  output_dtype=x.dtype, capacity=None)[0]
+        return _exchange_combined(project, x, indices, scales, weights, num_experts=2 * shards,
+                                  axes=("expert",), output_dtype=x.dtype, capacity=None)[0]
 
     loss = _squares_summed(jax.shard_map(combined, in_specs=P("expert"), out_specs=P("expert")))
 
@@ -1352,3 +1355,136 @@ def test_a_routers_int16_experts_sort_as_one_radix_sort_on_a_gpu():
     assert not [each for each in held_seq if "sort" in {each.op, *each.fused}]
     gathers = [each for each in held_seq if each.op == "all-gather"]
     assert gathers and all(math.prod(each.dims) <= 2 * 256 for each in gathers), gathers
+
+
+FSDP_EXCHANGES = {"fsdp": (("fsdp", 4),), "expert and fsdp": (("expert", 2), ("fsdp", 2))}
+"""Meshes whose rules split a bank's experts over fsdp (`expert_routes.expert_axes`): alone, and beside the
+expert axis."""
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("axes", FSDP_EXCHANGES.values(), ids=FSDP_EXCHANGES)
+def test_a_bank_split_over_fsdp_exchanges_its_rows_and_gathers_no_expert(axes):
+    """An expert layer whose rules split its experts over fsdp (`expert_routes.expert_axes`), its step lowered
+    for four H100s: its default dispatch exchanges its slots' rows over those axes, forward and back (a ragged
+    all-to-all), and gathers none of a bank's experts, where an FSDP8 step gathered every layer's experts for
+    each use (rows 16442, 16509: 24.4% of the step), and an exchange over the expert axis alone gathered its
+    experts' fsdp shards."""
+    from jax.sharding import PartitionSpec as P
+    from kernel_compile import Expected, lowered_for
+    from moe_support import exchange_read
+
+    from dew.nn.kernels.lowered import read_operations, typed
+
+    layer = ExpertMLP(8, 32, 16, activation="relu2", dtype=jnp.bfloat16)
+    names = tuple(name for name, _ in axes)
+    shapes = (jax.ShapeDtypeStruct((64, 16), jnp.bfloat16), jax.ShapeDtypeStruct((64, 2), jnp.float32),
+              jax.ShapeDtypeStruct((64, 2), jnp.int32))
+    params = jax.eval_shape(lambda: nn.unbox(layer.init(jax.random.key(0), *(
+        jnp.zeros(shape.shape, shape.dtype) for shape in shapes))))
+
+    def loss(params, x, weights, indices):
+        return jnp.sum(jnp.square(jnp.asarray(layer.apply(params, x, weights, indices), jnp.float32)))
+
+    def read(operation):
+        # The exchange's operations, and a gather of a bank's experts, `[experts, in, out]`: whole, or some
+        # devices' (an exchange over the expert axis alone gathered its experts' fsdp shards).
+        if (found := exchange_read(operation)) is not None:
+            return found
+        if operation.name == "stablehlo.all_gather":
+            ((gathered, _),) = typed(operation.results)
+            return ("bank gathered", gathered) if len(gathered) == 3 else None
+        return None
+
+    placed = Expected(axes, (P(names),) * 4, frozenset())
+    found = read_operations(lowered_for(jax.grad(loss), (params, *shapes), "sm90", placed), read)
+    assert [entry for entry in found if entry[0] == "exchange"], found
+    assert not [entry for entry in found if entry[0] == "bank gathered"], found
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("axes", FSDP_EXCHANGES.values(), ids=FSDP_EXCHANGES)
+def test_an_exchange_over_fsdp_computes_and_learns_as_the_global_dispatch_does(axes):
+    """An expert layer exchanging its rows over the axes its rules split its experts over, fsdp among them
+    (`FSDP_EXCHANGES`), each device's experts the run its linear index over them names: its outputs and every
+    gradient are the global dispatch's, exactly (small integers through a squared ReLU), where an exchange
+    over fsdp was refused (an expert axis of more than one device alone exchanged)."""
+    from jax.sharding import PartitionSpec as P
+
+    mesh = jax.make_mesh(tuple(size for _, size in axes), tuple(name for name, _ in axes),
+                         axis_types=(jax.sharding.AxisType.Explicit,) * len(axes), devices=jax.devices()[:4])
+    names = tuple(name for name, _ in axes)
+    rng = np.random.default_rng(16509)
+    x = jnp.asarray(rng.integers(-2, 3, (16, 8)), jnp.float32)
+    indices = jnp.asarray(rng.integers(0, 8, (16, 2)), jnp.int32)
+    weights = jnp.asarray(rng.integers(1, 3, (16, 2)), jnp.float32)
+    layers = {dispatch: ExpertMLP(8, 8, 8, activation="relu2", dispatch=dispatch, dtype=jnp.float32)
+              for dispatch in ("exchange", "global")}
+    shapes = nn.unbox(layers["global"].init(jax.random.key(0), x, weights, indices))
+    params = jax.tree.map(lambda leaf: jnp.asarray(rng.integers(-1, 2, leaf.shape), leaf.dtype), shapes)
+    scales = jnp.asarray(rng.integers(0, 3, (16, 8)), jnp.float32)
+
+    def learned(layer):
+        def loss(params, x):
+            out = layer.apply(params, x, weights, indices)
+            return jnp.sum(out * scales), out
+
+        placed = jax.sharding.NamedSharding(mesh, P(names))
+        with jax.set_mesh(mesh):
+            (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(
+                jax.device_put(params, placed), jax.device_put(x, placed))
+        return jax.tree.map(np.asarray, (out, grads))
+
+    exchanged, alone = learned(layers["exchange"]), learned(layers["global"])
+    jax.tree.map(np.testing.assert_array_equal, exchanged, alone)
+
+
+def _layer_gathers(axes: tuple[tuple[str, int], ...], experts: int) -> tuple[int | None, int | None]:
+    """A two-layer decoder of `experts` experts placed over four devices on a mesh of `axes` as a run lays
+    it: the bytes its step combines its all-gathers up to (`gathered_layer_bytes`), and those of the same
+    placement with its banks (an entry of each expert leading, `over_experts`) unsplit; its banks split."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.batch import unboxed
+    from dew.distributed.placement import Layout
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.expert_parameters import over_experts
+    from dew.nn.sharding import boxed, declared_axes
+    from dew.objectives.lm import LMObjective
+    from dew.training.memory import gathered_layer_bytes, splits_parameter
+
+    mesh = MeshSpec(**dict(axes)).build(jax.devices()[:4])
+    model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2, mlp_features=64,
+                              max_seq_len=16, mixture=Mixture(experts=experts, top_k=2))
+    decoder = LMObjective(model, 16)
+    shapes = unboxed(jax.eval_shape(decoder.init, jax.random.key(0)))
+    with boxed(decoder.parameter_axes):
+        laid = Layout(min_shard=1).shardings(mesh, shapes)
+        banks = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: leaf.ndim > 1 and over_experts(declared_axes(path, leaf.ndim) or ()), shapes)
+
+    def placed(unsplit: bool):
+        return jax.tree.map(lambda leaf, sharding, bank: jax.ShapeDtypeStruct(
+            leaf.shape, leaf.dtype, sharding=NamedSharding(mesh, P()) if unsplit and bank else sharding),
+            shapes, laid, banks)
+
+    split_banks = [leaf for leaf, bank in zip(jax.tree.leaves(placed(unsplit=False)), jax.tree.leaves(banks),
+                                              strict=True) if bank and splits_parameter(leaf)]
+    assert split_banks, laid
+    return (gathered_layer_bytes(decoder, placed(unsplit=False)),
+            gathered_layer_bytes(decoder, placed(unsplit=True)))
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("axes", FSDP_EXCHANGES.values(), ids=FSDP_EXCHANGES)
+def test_a_bank_its_dispatch_exchanges_weighs_on_a_steps_gathers_as_an_unsplit_one(axes):
+    """A decoder whose rules split its experts over fsdp exchanges its banks' rows and gathers none of them
+    (`expert_routes.expert_axes`): the bytes its step combines its all-gathers up to, its largest layer's
+    (`gathered_layer_bytes`), are those of the same placement with its banks unsplit, where every bank was
+    charged as gathered whole (row 16509). Six experts on two expert devices by two fsdp split over the
+    expert axis alone, their banks' width over fsdp, which each use gathers: there they count."""
+    exchanged, unsplit = _layer_gathers(axes, 4)
+    assert exchanged == unsplit is not None, (exchanged, unsplit)
+    widths, unsplit = _layer_gathers((("expert", 2), ("fsdp", 2)), 6)
+    assert widths is not None and unsplit is not None and widths > unsplit, (widths, unsplit)
