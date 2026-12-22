@@ -157,17 +157,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     reading = None if initial is None else bank
     fixed, read_weights = ((), None) if reading is None else (reading.fixed, reading.weights)
     rows = None if reading is None else rows
-    # The call's metadata and the publications the layers before the run left (`store`, which its layers
-    # only read, `decoder_stack._run_store`: a provider's keys and values), operands of the span's rule.
-    arrays, given_of = holes((attention_metadata, store),
-                             lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
-
-    def metadata_of(given):
-        return given_of(given)[0]
-
-    def store_of(given):
-        held = given_of(given)[1]
-        return None if held is None else dict(held)
+    arrays, given_of, metadata_of, store_of = _span_operands(attention_metadata, store)
 
     # What a sub-block reads that a derivative moves (a cross-attention's context, a provider's keys and
     # values).
@@ -242,6 +232,24 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         for key, subtree in tree.items():
             run.put_variable(name, key, subtree)
     return endpoints[-1] if state is None else _closed(stream, state, endpoints, bundle=bundle)
+
+
+def _span_operands(attention_metadata, store):
+    """The call's metadata and the publications the layers before a span's run left (`store`, which its
+    layers only read, `decoder_stack._run_store`: a provider's keys and values) as the span's rule takes
+    them: their arrays, operands of the rule (`holes`), the two rebuilt from a list of those
+    (`given_of`), and each apart, a store a dict of its own, as a layer handed one writes into it."""
+    arrays, given_of = holes((attention_metadata, store),
+                             lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
+
+    def metadata_of(given):
+        return given_of(given)[0]
+
+    def store_of(given):
+        held = given_of(given)[1]
+        return None if held is None else dict(held)
+
+    return arrays, given_of, metadata_of, store_of
 
 
 def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed, count: int,
