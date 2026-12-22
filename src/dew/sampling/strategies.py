@@ -36,7 +36,7 @@ from dew.nn.block_draft import CheckedPasses
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling import decoding
-from dew.sampling.decoding import Finish, Kept, LogitsChain, StepState, where_they_lie
+from dew.sampling.decoding import Finish, Kept, LogitsChain, StepState, in_shard, where_they_lie
 from dew.sampling.guided import Grammar
 from dew.sampling.trees import DraftTree, TreeBlock, TreeDraft, TreeShape
 
@@ -1224,10 +1224,9 @@ def less(target: jax.Array, draft: Kept, rows: jax.Array) -> jax.Array:
             return counts if vocab is None else lax.psum(counts, vocab)
 
         peak, total, shifted = categorical.partition(target, vocab)
-        width = target.shape[-1]
-        places = ids - (0 if vocab is None else lax.axis_index(vocab) * width)
-        own = (places >= 0) & (places < width)
-        at = jnp.arange(target.shape[0])[:, None], jnp.where(own, places, 0)
+        each, slots = jnp.arange(target.shape[0])[:, None], in_shard(ids, vocab, target.shape[-1])
+        own = slots != DROPPED
+        at = each, jnp.where(own, slots, 0)
         held = summed(jnp.where(own, shifted[at], 0))
         left = jnp.maximum(held / total[:, None] - categorical.probabilities(scores), 0.0)
         # Left at a token of the draft's, or at one the target gives a chance beside them.
@@ -1235,7 +1234,7 @@ def less(target: jax.Array, draft: Kept, rows: jax.Array) -> jax.Array:
         remains = jnp.any(left > 0, axis=-1) | (given > jnp.sum(held > 0, axis=-1))
         scale = (peak + jnp.log(total))[:, None]
         put = jnp.where(rows & remains[:, None], jnp.log(left) + scale, target[at])
-        return target.at[at[0], jnp.where(own, places, DROPPED)].set(put, mode="drop")
+        return target.at[each, slots].set(put, mode="drop")
 
     return where_they_lie(target, corrected, draft.ids, draft.scores, rows[:, None])
 

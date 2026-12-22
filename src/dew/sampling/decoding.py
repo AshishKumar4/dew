@@ -515,6 +515,14 @@ def highest(values: jax.Array, k: int, vocab, width: int) -> tuple[jax.Array, ja
     return top, jnp.take_along_axis(at, chosen, axis=1)
 
 
+def in_shard(places: jax.Array, vocab, width: int) -> jax.Array:
+    """Where a vocabulary's `places` lie among the `width` entries a shard holds of it over the axes `vocab`
+    names (None: the whole vocabulary), `DROPPED` for another shard's."""
+    if vocab is not None:
+        places = places - lax.axis_index(vocab) * width
+    return jnp.where((places >= 0) & (places < width), places, DROPPED)
+
+
 def _kept_rows(values: jax.Array, k: int, excluded_mass, vocab, width: int) -> jax.Array:
     """`top_k_top_p_kept` of the rows `values` `[rows, w]`, the vocabulary's entries a shard holds over the
     axes `vocab` names (None: the whole vocabulary, `width` entries)."""
@@ -621,6 +629,19 @@ class Typical(_Numerical):
 
     @staticmethod
     def apply(mass: float, state: StepState, logits: jax.Array) -> jax.Array:
+        def filtered(values: jax.Array, vocab) -> jax.Array:
+            if vocab is None:
+                return Typical.kept(mass, values)
+            # Its order is of each score's distance from its row's entropy: the row whole, then the shard's.
+            row = lax.all_gather(values, vocab, axis=1, tiled=True)
+            return lax.dynamic_slice_in_dim(Typical.kept(mass, row), lax.axis_index(vocab) * values.shape[-1],
+                                            values.shape[-1], axis=1)
+
+        return where_they_lie(logits, filtered)
+
+    @staticmethod
+    def kept(mass: float, logits: jax.Array) -> jax.Array:
+        """`logits` `[rows, vocab]`, whole rows, filtered."""
         normalized = jax.nn.log_softmax(logits)
         entropy = categorical.entropy(logits)[..., None]
         shifted = jnp.abs(-normalized - entropy)
@@ -706,16 +727,19 @@ class TopH(_Numerical):
 
     @staticmethod
     def apply(fraction: float, state: StepState, logits: jax.Array) -> jax.Array:
-        head, index = lax.top_k(logits, min(100, logits.shape[-1]))
-        normalized = head - jax.scipy.special.logsumexp(head, axis=-1, keepdims=True)
-        probabilities = jax.nn.softmax(normalized)
-        budget = -jnp.sum(jnp.maximum(normalized, jnp.finfo(head.dtype).min) * probabilities,
-                          axis=-1, keepdims=True) * fraction
-        selected = jnp.cumsum(-probabilities * jnp.log(probabilities), axis=-1) <= budget
-        selected = selected.at[:, 0].set(True)
-        rows = jnp.arange(logits.shape[0])[:, None]
-        keep = jnp.zeros(logits.shape, bool).at[rows, index].set(selected)
-        return jnp.where(keep, logits, FILTER)
+        def filtered(values: jax.Array, vocab) -> jax.Array:
+            head, index = highest(values, 100, vocab, logits.shape[-1])
+            normalized = head - jax.scipy.special.logsumexp(head, axis=-1, keepdims=True)
+            probabilities = jax.nn.softmax(normalized)
+            budget = -jnp.sum(jnp.maximum(normalized, jnp.finfo(head.dtype).min) * probabilities,
+                              axis=-1, keepdims=True) * fraction
+            selected = jnp.cumsum(-probabilities * jnp.log(probabilities), axis=-1) <= budget
+            selected = selected.at[:, 0].set(True)
+            rows, slots = jnp.arange(values.shape[0])[:, None], in_shard(index, vocab, values.shape[-1])
+            keep = jnp.zeros(values.shape, bool).at[rows, slots].set(selected, mode="drop")
+            return jnp.where(keep, values, FILTER)
+
+        return where_they_lie(logits, filtered)
 
 
 @struct.dataclass
