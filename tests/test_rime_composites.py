@@ -923,8 +923,8 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
             rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
             tot12 = jax.ShapeDtypeStruct((8, 64), jnp.bfloat16)
             assert norm_swiglu.blend_kernel("auto", lanes12, mix12, rate12, tot12) == "rime"
-            bf16_rows = jax.ShapeDtypeStruct((2048, 96), jnp.bfloat16)
-            bf16_tbl = jax.ShapeDtypeStruct((256, 8), jnp.int32)
+            bf16_rows = jax.ShapeDtypeStruct((4096 * 8, 96), jnp.bfloat16)
+            bf16_tbl = jax.ShapeDtypeStruct((4096, 8), jnp.int32)
             assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
             with generation.assumed("sm90"):
                 assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
@@ -973,8 +973,8 @@ def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
     for call in rime_steps:
         in_types, out_types = call.signature
         assert in_types and out_types, call
-        assert all(op.shape[0] == expected_rows for op in in_types if len(op.shape) >= 2), in_types
-        assert all(res.shape[0] == expected_rows for res in out_types if len(res.shape) >= 2), out_types
+        assert all(shape[0] == expected_rows for shape, _ in in_types if len(shape) >= 2), in_types
+        assert all(shape[0] == expected_rows for shape, _ in out_types if len(shape) >= 2), out_types
     compiled = lowered.compile()
     assert collective_axes(compiled) == frozenset(), collective_axes(compiled)
     bins = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "rec_step" in b.kernel]

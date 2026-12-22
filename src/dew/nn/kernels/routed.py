@@ -72,7 +72,7 @@ def _preferred(case: RoutedCase) -> str:
     """The B200's unweighted pull matched the fused XLA reduction. Compare the
     scheduled waves including repeated table reads against a single pass. The
     weighted combine's reverse has a separate dot and conversion and stays on XLA."""
-    from .templates import resources, rows
+    from .templates import rows
 
     if case.pull is None or not case.placed or not case.whole:
         return 'xla'
@@ -88,12 +88,11 @@ def _preferred(case: RoutedCase) -> str:
     indices = count * table.dtype.itemsize
     streamed = tokens * (width * column_bytes + indices)
     if _rime_rows.rime_planned(case, _rime_routed_plan):
-        # Native `rime.gather_row` launches one 256-thread CTA per token on sm80+ across any
-        # column width, independent of Mosaic's `tcgen05` and 128-column tile restrictions.
-        max_resident = max(1, resources.thread_programs(target, 256, 40))
-        resident = max(1, min(max_resident, math.ceil(tokens / target.multiprocessors)))
-        slots = target.multiprocessors * resident
-        scheduled = -(-tokens // slots) * slots * (width * column_bytes + indices)
+        # Native `rime.gather_row` launches one CTA per token on sm80+ across any width,
+        # independent of Mosaic's `tcgen05` and 128-column tile restrictions.
+        scheduled = -(-tokens // target.multiprocessors) * target.multiprocessors * (
+            width * column_bytes + indices
+        )
         if scheduled <= generation.PARITY * streamed:
             return 'rime'
     if 'tcgen05' not in target.architecture.issuers:
