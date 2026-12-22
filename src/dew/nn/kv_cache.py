@@ -61,12 +61,7 @@ from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
 from dew.nn.kernels.selection import Kernel, Op, Requirement, decided
 from dew.nn.kernels.templates.hooks import Hook
-from dew.nn.precision import (
-    correctly_rounded_divide,
-    declares_fp32_products,
-    exact_float32,
-    float32_einsum,
-)
+from dew.nn.precision import correctly_rounded_divide, declares_fp32_products, exact_float32, float32_einsum
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import manual_map, sequence_shards

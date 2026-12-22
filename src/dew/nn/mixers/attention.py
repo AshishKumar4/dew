@@ -1005,10 +1005,9 @@ class CausalSelfAttention(nn.Module):
         query, gate, projected_kv = self._query(x, sites=call.site_inputs, normed=normed)
         reference = call.reference
         if reference is not None:
-            # The reference's queries, through the same projection, norms and rotation, each beside the call's
-            # own head, so one attention reads both (`ReadsReference`).
+            # The reference's queries, through the same projection, norms (`_step_normed`'s too) and rotation,
+            # each beside the call's own head, so one attention reads both (`ReadsReference`).
             self._refuse_reference(attention_metadata, decode)
-            # Normed as the call's own heads are: by `_step_normed` with them where they are normed together.
             referenced, _, _ = self._query(reference.x, keys=False, normed=normed)
             query = constrain(paired_heads(query, referenced), HEADS)
         held = None
