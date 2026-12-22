@@ -420,6 +420,33 @@ def test_a_warm_up_within_a_block_compiling_at_once_is_refused():
     assert server.programs == ()
 
 
+def test_a_dropped_server_frees_its_cache_at_once():
+    """A server nothing names any more frees its cache as its last name goes, not once Python's cycle
+    collector runs, so one built over the same name, or a trainer's step after it, has the room."""
+    import gc
+    import weakref
+
+    from model_support import decoder, initialized
+
+    from dew.inference import Server, TextGeneration
+    from dew.sampling import Sampling
+
+    model = decoder("attention").clone(max_seq_len=64)
+    server = Server.from_task(TextGeneration(model, initialized(model, jnp.ones((1, 4), jnp.int32)),
+                                             sampling=Sampling(temperature=0.0)), slots=2, capacity=64)
+    server.submit([1, 2, 3], 4, key=0)
+    server.run()
+    held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.cache)]
+    assert held
+    gc.collect()
+    gc.disable()
+    try:
+        del server
+        assert not any(leaf() is not None for leaf in held)
+    finally:
+        gc.enable()
+
+
 def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
     """`engine.reloaded` places each leaf straight into its server's format (`formats`, a one-row server's
     depth-contiguous kernels), cast to the served dtype in that one write: a trainer's fp32 kernel lands in
@@ -445,6 +472,110 @@ def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
 
     placed = laid_formats(owned, formats)
     assert reloaded(owned, served, borrowed=True, formats=placed)["kernel"] is kernel
+
+
+def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first():
+    """A bf16 server handed a trainer's fp32 weights, no run of layers stacked and its projection groups held
+    packed: as it starts to write them where it serves them, no array lives that did not before the reload
+    (row 19308: every leaf was cast first, and every group packed, a second copy of the weights and more), and
+    it draws then what a server built on those weights draws."""
+    import gc
+
+    from model_support import decoder, initialized
+    from serving_support import assert_same_draws
+
+    from dew.inference import Server, TextGeneration
+    from dew.nn.projections import projection_groups
+    from dew.sampling import Sampling
+
+    model = decoder()
+
+    def served(params) -> Server:
+        rounded = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), params)
+        return Server.from_task(TextGeneration(model, rounded, sampling=Sampling(temperature=0.0)), slots=1,
+                                capacity=model.max_seq_len)
+
+    def live() -> int:
+        """The bytes of every array that lives."""
+        gc.collect()
+        return sum(leaf.nbytes for leaf in jax.live_arrays())
+
+    changed = initialized(model, key=1)
+    assert projection_groups(model, changed)
+    server = served(initialized(model))
+    agreed, writing = server.programs.agreed, []
+
+    def watched(phase, operation, said):
+        writing.append(live())
+        return agreed(phase, operation, said)
+
+    server.programs.agreed = watched
+    before = live()
+    server.reload(changed)
+    assert writing[0] == before
+    built = served(changed)
+    drawn, alone = (each.submit([1, 2, 3], 4, key=7) for each in (server, built))
+    server.run()
+    built.run()
+    assert_same_draws(drawn.result(), alone.result())
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("lie", ["here", "on another device", "in another order", "one on the host"])
+def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
+    """A packed leaf handed as its members (`projections.Members`) beside a leaf of its own: on the server's
+    device, on another, over the server's devices in another order (a trainer's mesh of another shape, which
+    one program cannot read while it writes the server's), or one of them on the host. Both land where the
+    server's lie, each value rounded once, and the arrays handed in stay as they were."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
+
+    from dew.inference.engine import reloaded
+    from dew.nn.projections import Members
+
+    first, second = jax.devices()[:2]
+
+    def over(*devices):
+        """Rows split over `devices`, in their order."""
+        return NamedSharding(Mesh(np.asarray(devices), ("rows",)), PartitionSpec("rows"))
+
+    here = over(first, second) if lie == "in another order" else make_single_device_sharding(first)
+    there = {"on another device": make_single_device_sharding(second),
+             "in another order": over(second, first)}.get(lie, here)
+    whole = np.arange(40, dtype=np.float32).reshape(4, 10) / 3
+    left, right = whole[:, :4], whole[:, 4:]
+    members = [jax.device_put(left, there),
+               right if lie == "one on the host" else jax.device_put(right, there)]
+    handed = {"kernel": Members(members), "bias": jax.device_put(whole, there)}
+    served = {name: jax.device_put(jnp.zeros((4, 10), jnp.bfloat16), here) for name in handed}
+    for leaf in reloaded(handed, served).values():
+        assert leaf.dtype == jnp.bfloat16 and leaf.sharding == here
+        np.testing.assert_array_equal(leaf, jnp.asarray(whole).astype(jnp.bfloat16))
+    np.testing.assert_array_equal(np.concatenate(members, axis=-1), whole)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("held", [2, 1], ids=["another order", "fewer devices"])
+def test_a_reloaded_leaf_outlives_the_one_handed_in_where_both_hold_a_device(held):
+    """A trainer's leaf of the served dtype, whole on each of two devices, reloaded onto the same two in
+    another order or onto one of them: the server owns what it serves, so the trainer's array may go as soon
+    as `reloaded` returns."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.inference.engine import reloaded
+
+    first, second = jax.devices()[:2]
+
+    def whole(*devices):
+        return NamedSharding(Mesh(np.asarray(devices), ("rows",)), PartitionSpec())
+
+    values = np.arange(32, dtype=np.float32).reshape(4, 8)
+    trained = jax.device_put(jnp.asarray(values, jnp.bfloat16), whole(second, first))
+    target = whole(*(first, second)[:held])
+    served = jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), target)
+    kept = reloaded({"kernel": trained}, {"kernel": served})["kernel"]
+    trained.delete()
+    assert kept.sharding == target
+    np.testing.assert_array_equal(kept, values)
 
 
 @pytest.mark.mesh(devices=2)

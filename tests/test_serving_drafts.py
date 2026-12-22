@@ -142,8 +142,9 @@ def test_pieces_alone_are_one_program_whatever_the_blocks_they_run_beside_none_o
     lone = drafting("depths", block=6, price=0.4)
     server = Server.from_task(lone, slots=2, capacity=64, admission=1, chunk=3)
     server.prepare([14])
-    alone = {held for size, compiled in server._over.admits.items() if size.alone for held in compiled}
-    beside = {held for size, compiled in server._over.admits.items() if not size.alone for held in compiled}
+    admits = server.programs.over.admits
+    alone = {held for size, compiled in admits.items() if size.alone for held in compiled}
+    beside = {held for size, compiled in admits.items() if not size.alone for held in compiled}
     assert alone == {(64, 6)} and len(beside) > 1
 
 
@@ -217,7 +218,7 @@ def test_speculative_rows_over_pages_prefill_in_pieces_of_a_token():
                               cache=PagedKV(page_size=4, pages=32, prefix_cache=False))
     requests = [([*SHARED, 4], 9), ([5, 6], 7)]
     tickets = served(server, requests)
-    assert {call.size.piece.width for call in server._calls.values() if call.size is not None} == {1}
+    assert {call.size.piece.width for call in server.programs.calls.values() if call.size is not None} == {1}
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
 
@@ -314,7 +315,7 @@ def test_a_priced_draft_deepens_as_it_pays_and_draws_the_same_at_any_width(decod
         assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
     if decode_steps == 1:
         # The steps that admit prompts beside the rows among them (row 19427).
-        admitting = [call.size is not None for call in server._calls.values()
+        admitting = [call.size is not None for call in server.programs.calls.values()
                      if (call.placement.width or 6) < 6]
         assert True in admitting and False in admitting
 

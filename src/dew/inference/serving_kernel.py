@@ -1704,7 +1704,7 @@ class Dispatched:
 
     def dropped(self, *arguments) -> None:
         """Keep no executable for a call with `arguments`, which its next compiles again: one a peer process
-        failed to compile, so that every process holds the same (`Server._drained`)."""
+        failed to compile, so that every process holds the same (`Programs.drained`)."""
         self._executables.pop(self._key(arguments), None)
 
     def _compiled(self, arguments: tuple) -> tuple[jax.stages.Compiled, bool]:
@@ -1773,7 +1773,7 @@ def decode_programs(formats: Formats, rows: NamedSharding | None, options: dict[
 
 
 class PoolPrograms(NamedTuple):
-    """What a server runs over its cache at one size of its pool (`Server._programs`)."""
+    """What a server runs over its cache at one size of its pool (`Programs.made`)."""
 
     model: nn.Module
     """The model over the pool."""
@@ -1790,8 +1790,8 @@ class PoolPrograms(NamedTuple):
     admitting: Step
     """The steps that compile one executable a placement and an admission's size (`Dispatched`)."""
     movers: dict[str, Callable]
-    """The programs that move the state's pages, tables and row states (`Server._mover_programs`), where they
-    are compiled ahead of the pool."""
+    """The programs that move the state's pages, tables and row states (`Programs._mover_programs`), where
+    they are compiled ahead of the pool."""
     grown: dict[int, Callable]
     """The program that moves a smaller pool's state onto this one, by a group's pages of it."""
     decodes: set[tuple[int, int]]
@@ -1800,9 +1800,9 @@ class PoolPrograms(NamedTuple):
     admits: dict[AdmittedSize, set[tuple[int, int]]]
     """The admitting steps compiled of each size, by the same two."""
     placed: dict[AdmittedSize, tuple[tuple[int, int, int] | None, ...]]
-    """The bytes each admitting step places on each mesh it runs on (`Server._terms`), as its compiles state
+    """The bytes each admitting step places on each mesh it runs on (`Programs.terms`), as its compiles state
     them (`dew.telemetry.room.admission`); None where one states none. What room the devices have for them is
-    read as it is admitted (`Server._fits`)."""
+    read as it is admitted (`Programs._fits`)."""
     lent: OuterProgram | None
     """The program that lends its rows to a prefill on a mesh of its own (`lending_program`), where the
     server prefills on one."""

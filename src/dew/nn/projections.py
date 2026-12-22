@@ -214,8 +214,30 @@ def _declared_over(model: Serving, signature: _Signature
     return tuple((group, tuple(paths)) for group, paths in sites.items())
 
 
-def pack_projections(variables: Variables, groups: Sequence[ProjectionGroup]) -> Variables:
-    """Move the concatenation of constant serving weights out of the decode step.
+type _Array = jax.Array | np.ndarray
+
+
+@dataclasses.dataclass(frozen=True)
+class Members:
+    """A packed leaf as its group's members' `leaves`, one beside another on its last axis, for the one write
+    that joins them where the leaf is served (`dew.inference.engine.reloaded`)."""
+
+    leaves: Sequence[_Array]
+
+
+def _concatenated(leaves: Sequence[_Array]) -> _Array:
+    """`leaves` concatenated on their last axis where they are: a compiled call's arrays in it, host
+    arrays on the host, and a group of host and device members on the host, its device members read
+    there, so the packed leaf is placed once where its caller places it (row 10822)."""
+    if any(isinstance(leaf, np.ndarray) for leaf in leaves):
+        return np.concatenate([np.asarray(leaf) for leaf in leaves], axis=-1)
+    return jnp.concatenate(leaves, axis=-1)
+
+
+def pack_projections(variables: Variables, groups: Sequence[ProjectionGroup],
+                     join: Callable[[Sequence[_Array]], _Array | Members] = _concatenated) -> Variables:
+    """Move the concatenation of constant serving weights out of the decode step, each group's members joined
+    by `join`, on their last axis where they are by default (`_concatenated`).
 
     A group `variables` already hold packed is left as it is, and `variables`
     are returned themselves when no group is left to pack.
@@ -230,19 +252,7 @@ def pack_projections(variables: Variables, groups: Sequence[ProjectionGroup]) ->
                 variables, group):
             raise ValueError(f"{'/'.join(group.path)}'s {', '.join(group.members)} quantize their one "
                              f"input apart, which {group.packed} cannot")
-    return _joined(variables, groups)
-
-
-type _Array = jax.Array | np.ndarray
-
-
-def _concatenated(leaves: Sequence[_Array]) -> _Array:
-    """`leaves` concatenated on their last axis where they are: a compiled call's arrays in it, host
-    arrays on the host, and a group of host and device members on the host, its device members read
-    there, so the packed leaf is placed once where its caller places it (row 10822)."""
-    if any(isinstance(leaf, np.ndarray) for leaf in leaves):
-        return np.concatenate([np.asarray(leaf) for leaf in leaves], axis=-1)
-    return jnp.concatenate(leaves, axis=-1)
+    return _joined(variables, groups, join)
 
 
 def _through_host(leaves: Sequence[jax.Array], joined: Callable[[list[np.ndarray]], np.ndarray],
@@ -322,7 +332,7 @@ def _leading_whole(sharding: jax.sharding.Sharding, count: int) -> jax.sharding.
 
 
 def _joined(variables: Variables, groups: Sequence[ProjectionGroup],
-            join: Callable[[Sequence[_Array]], _Array] = _concatenated) -> Variables:
+            join: Callable[[Sequence[_Array]], _Array | Members] = _concatenated) -> Variables:
     """`variables` with each of `groups`, unpacked, joined into its packed projection by `join` and
     its members' input quantization moved to it: array operations alone by default, so a compiled
     call can run them (`packed_in_call`) once `pack_projections` or `pending` has checked the
@@ -348,7 +358,8 @@ def _joined(variables: Variables, groups: Sequence[ProjectionGroup],
 
 
 def _packed_leaf(leaves: Sequence[_Array | jax.ShapeDtypeStruct],
-                 join: Callable[[Sequence[_Array]], _Array]) -> _Array | jax.ShapeDtypeStruct:
+                 join: Callable[[Sequence[_Array]], _Array | Members]
+                 ) -> _Array | Members | jax.ShapeDtypeStruct:
     """A group's members' `leaves` packed on their last axis by `join`; members held as their shapes alone (a
     load without its weights) pack to the shape of that packed leaf, in their placement, joining nothing."""
     arrays = [leaf for leaf in leaves if not isinstance(leaf, jax.ShapeDtypeStruct)]
