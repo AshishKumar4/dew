@@ -19,7 +19,7 @@ import time
 import types
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from itertools import accumulate, pairwise
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 import grain.python as pygrain
 import jax
@@ -80,7 +80,7 @@ from dew.scores import Summary
 from dew.state import TrainState, occupied
 from dew.telemetry.profile import Profiler, region
 from dew.training.budget import Pause, Plateau, every_step, recorded
-from dew.training.cadence import Cadence, Counted
+from dew.training.cadence import AtSteps, Cadence, Counted
 from dew.training.cooldown import Branch, Cooldowns
 from dew.training.diloco import regrouped
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
@@ -157,6 +157,21 @@ def declarations(suites: Mapping[str, EvalSuite], metrics: Sequence[Metric],
 
 EVAL_AT_CHECKPOINT = "checkpoint"
 """Sentinel `eval_every='checkpoint'` coupling evaluation directly to `run.checkpoint_due` (row 18907)."""
+
+
+class Scoring(NamedTuple):
+    """What one step's evaluation scores and for whom (`FitPlan.scoring`), decided once at the step's
+    boundary and read unchanged by its evaluation (`suites`) and its save (`ranks`, `stops`)."""
+
+    scored: bool
+    """Whether the step's save is scored (`FitPlan.scores_at_save`): its evaluation runs for it."""
+    suites: tuple[str, ...] | None
+    """The suites the step's evaluation runs, every suite where None: those its cadences make due and those
+    its save asks for (`FitPlan.saved_suites`), none where it is scored for no policy."""
+    ranks: tuple[bool, ...]
+    """Whether each of the run's `best` policies ranks the step's evaluation."""
+    stops: bool
+    """Whether the run's `stop` counts it."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -282,6 +297,8 @@ class FitPlan:
         """Whether the cadence `every` falls before the run's end."""
         if every == EVAL_AT_CHECKPOINT:
             return self._before_end(self.checkpoint_every)
+        if isinstance(every, AtSteps):
+            return every.before(self.steps)
         if isinstance(every, Counted):
             length = {"tokens": self.tokens, "examples": self.dataset.examples}[every.clock]
             return length is None or every.every < length
@@ -291,10 +308,12 @@ class FitPlan:
     def falls(every: Cadence | str | datetime.timedelta, step: int,
               counts: Mapping[str, tuple[int, int]] | None = None, *,
               checkpoint_due: bool = False) -> bool:
-        """Whether a cadence of steps (`int`), a counted clock (`Counted`), or `eval_every='checkpoint'`
-        falls on `step`; a duration or none never does here."""
+        """Whether a cadence of steps (`int`), explicit step list (`AtSteps`), a counted clock (`Counted`),
+        or `eval_every='checkpoint'` falls on `step`; a duration or none never does here."""
         if every == EVAL_AT_CHECKPOINT:
             return checkpoint_due
+        if isinstance(every, AtSteps):
+            return every.due(step)
         if isinstance(every, Counted):
             return every.due(counts or {})
         return isinstance(every, int) and bool(every) and step % every == 0
@@ -308,7 +327,8 @@ class FitPlan:
                      dict[str, EvalSuite]]:
         """`fit`'s log, validation and checkpoint cadences, its `checkpoints`' local one
         (`Checkpoints.local_every`), and its suites' (`validation_suites`), each
-        written as steps, a duration, `'checkpoint'` (`eval_every`), or a share of the run such as "5%"."""
+        written as steps, a list of steps (`AtSteps`, `steps:a,b`; a log's cadence recurs), a duration,
+        `'checkpoint'` (`eval_every`), or a share of the run such as "5%"."""
         def cadence(value, name: str) -> Cadence:
             return every_step(value, steps, tokens, accumulation, name=name, examples=examples)
 
@@ -321,7 +341,7 @@ class FitPlan:
 
         log_every, eval_every, checkpoint_every = written
         logged = cadence(log_every, "log_every")
-        if not logged:
+        if not logged or isinstance(logged, AtSteps):
             raise ValueError(f"log_every must be a positive cadence, got {log_every!r}")
         saved = checkpoint_every if isinstance(checkpoint_every, datetime.timedelta) else cadence(
             checkpoint_every, "checkpoint_every")
@@ -396,32 +416,76 @@ class FitPlan:
 
     def scores_at_save(self, *, paused: bool) -> bool:
         """Whether a checkpoint written between evaluations is scored (`saved_suites`; rows 15980, 15993,
-        18907): a deliberate pause scores wherever the run validates; a periodic cadence save scores only
-        when a `best` or `stop` ranks the run and no separate `eval_every` cadence already owns evaluation
-        (pass `eval_every='checkpoint'` to evaluate on every checkpoint save)."""
+        18907, 19145, 19330): a deliberate pause scores wherever the run validates; a periodic cadence save
+        scores where a policy needs it to rank anything before the end (`_scorers`)."""
         if paused:
             return bool(self.best or self.stop or self.validation)
-        return not self.cadenced and bool(self.best or self.stop)
+        return any(self._scorers(paused=False))
 
     def saved_suites(self, *, paused: bool) -> tuple[str, ...] | None:
         """The suites a checkpoint written between evaluations scores where it is scored (`scores_at_save`):
-        what its policies read, never every suite where they name some: its `best`'s splits, or with none,
-        in a run that restores its best or at a pause, its first suite, whose loss ranks the run's steps
-        (`rankings`), and its `stop`'s split; a summary named among them by the splits it weighs
-        (`Summary.weights`); none for a training scalar, which the step's evaluation carries. Every suite
-        (None) where a `best` scores the fit's scores in code (`Best.score`), which names none."""
-        if any(selection.score is not None for selection in self.best):
+        what the policies scoring it read (`_scorers`, `_read`), never every suite where they name some; with
+        no `best`, in a run that restores its best or at a pause, its first suite, whose loss ranks the run's
+        steps (`rankings`). Every suite (None) where a policy scoring it ranks in code over its suites
+        (`Best.score`)."""
+        scorers = self._scorers(paused=paused)
+        reads = [self._read(selection) for selection, scores in zip(self._policies, scorers, strict=True)
+                 if scores]
+        if any(read is None for read in reads):
             return None
-        summaries = {summary.name: summary for summary in self.summaries}
         first = not self.best and bool(self.validation) and (paused or self.restore_best)
-        named: set[str] = {next(iter(self.suites))} if first else set()
-        for selection in (*self.best, *(() if self.stop is None else (self.stop,))):
-            if selection.split == Summary.SPLIT:
-                named.update(score.rpartition("/")[0] for score in summaries[str(selection.metric)].weights)
-            elif selection.split is not None:
-                named.add(selection.split)
+        named = {name for read in reads if read is not None for name in read}
+        named.update((next(iter(self.suites)),) if first else ())
         return tuple(name for name in self.suites if name in named)
 
+    def scoring(self, due: Sequence[str], evaluating: bool, *, saved: bool, paused: bool) -> Scoring:
+        """What a step's evaluation scores and for whom (`Scoring`), decided at its boundary: the suites `due`
+        and those a `saved` step's save asks of it where it is scored (`scores_at_save`, `saved_suites`), and
+        the policies that rank or count it, every one where it is `evaluating` by a cadence (or the end,
+        `Trainer._saves`'s own), whose scores a policy reads, a missing one read as missing
+        (`MetricScores`), else those the save is scored for (`_scorers`), a `paused` one's every policy: none
+        ranks or stops on scores it never asked of a save (row 19330)."""
+        scored = saved and self.scores_at_save(paused=paused)
+        every = (True,) * len(self._policies)
+        policies = self._scorers(paused=paused) if scored and not evaluating else every
+        asked = self.saved_suites(paused=paused) if scored else ()
+        return Scoring(scored, None if asked is None else tuple(dict.fromkeys((*due, *asked))),
+                       policies[:len(self.best)], all(policies[len(self.best):]))
+
+    @property
+    def _policies(self) -> tuple[Best | Plateau, ...]:
+        """The run's `best` policies, then its `stop`: what a save is scored for (`_scorers`)."""
+        return (*self.best, *(() if self.stop is None else (self.stop,)))
+
+    def _scorers(self, *, paused: bool) -> tuple[bool, ...]:
+        """Whether a checkpoint written between evaluations is scored for each of the run's policies
+        (`_policies`), by what that policy reads (`_read`): at a pause, every policy; at a periodic save,
+        those whose own evaluations rank no step before the end (rows 15980, 18907, 19330): one reading a
+        training scalar, which the step's evaluation carries (row 15993), and one reading a suite that runs
+        on no cadence (row 19145). A policy whose suites all run on cadences ranks the steps their
+        evaluations score, a winner among them saved there (`Checkpoints._candidates`), and a periodic save
+        between them stays a recovery save, scored by none and evaluating nothing, whatever another
+        policy's needs are."""
+        reads = [self._read(selection) for selection in self._policies]
+        if paused:
+            return (True,) * len(reads)
+        return tuple(read == () or any(suite.every is None for suite in (
+            self.suites.values() if read is None else (self.suites[name] for name in read)))
+            for read in reads)
+
+    def _read(self, selection: Best | Plateau) -> tuple[str, ...] | None:
+        """The suites a policy reads: every suite (None) for a score in code (`Best.score`), which names
+        none, a run of no suite's reading its training reports alone (none); a summary's, the suites among
+        the splits it weighs (`Summary.weights`); its split where that is a suite; none for a training
+        scalar."""
+        if isinstance(selection, Best) and selection.score is not None:
+            return None if self.suites else ()
+        if selection.split == Summary.SPLIT:
+            summary = next(each for each in self.summaries if each.name == str(selection.metric))
+            return tuple(dict.fromkeys(name for score in summary.weights
+                                       if (name := score.rpartition("/")[0]) in self.suites))
+        split = selection.split
+        return (split,) if split is not None and split in self.suites else ()
 
 
 _FULL: list[int] = []
@@ -1367,9 +1431,7 @@ def restarted(stream: object, fresh: Position | None, saved: bytes | None, step:
     every boundary kept where the run's progress places it (`StepPhases.restarted`,
     `PhasedStream.restarted`, `RampedStream.restarted`). A run bounded in examples keeps its bound on its
     own count (`FitPlan.finished`). Refused where the stream keeps no position."""
-    if isinstance(stream, StepPhases):
-        start = stream.restarted(step)
-    elif isinstance(stream, PhasedStream | RampedStream):
+    if isinstance(stream, StepPhases | PhasedStream | RampedStream):
         start = stream.restarted(step, saved)
     elif fresh is not None:
         start = fresh
@@ -1420,8 +1482,8 @@ class FitArguments(TypedDict, total=False):
     examples: int | None
     max_tokens: int | None
     log_every: int | str | Counted
-    eval_every: int | str | Counted | None
-    checkpoint_every: int | str | Counted | datetime.timedelta | None
+    eval_every: int | str | Counted | AtSteps | None
+    checkpoint_every: int | str | Counted | AtSteps | datetime.timedelta | None
     checkpoint_final: bool
     scored_to: str | os.PathLike[str] | None
     metrics: Sequence[Metric]

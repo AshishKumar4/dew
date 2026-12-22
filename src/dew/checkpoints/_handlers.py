@@ -8,11 +8,26 @@ import jax
 import numpy as np
 import orbax.checkpoint as ocp
 from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import DEFAULT_CONCURRENT_GB
-from orbax.checkpoint._src.serialization.types import CompressionSpec
+from orbax.checkpoint._src.serialization.types import CompressionSpec, ZstdCompression
 from orbax.checkpoint.checkpoint_manager import AsyncOptions
 
-from dew.checkpoints._planes import PlaneCodec
+from dew.checkpoints._planes import _DEFAULT_FALLBACK, PlaneCodec
 from dew.checkpoints.submesh import PlaneNumpyArrays, SubmeshArrays
+
+BLOSC_CODEC: CompressionSpec = _DEFAULT_FALLBACK
+"""Stock-Orbax Blosc Zstd-1 BITSHUFFLE codec readable directly by plain Orbax without Dew."""
+
+
+def codec_for(name: str) -> CompressionSpec | PlaneCodec:
+    """Resolve a configured checkpoint codec name (`'plane'`/`'planes'`, `'blosc'`, or `'zstd'`) to its
+    `Checkpoints.codec` (row 19138)."""
+    if name in ("plane", "planes"):
+        return CODEC
+    if name == "blosc":
+        return BLOSC_CODEC
+    if name == "zstd":
+        return ZstdCompression()
+    raise ValueError(f"checkpoint_codec must be 'plane', 'blosc', or 'zstd', got {name!r}")
 
 REPLICA_SLICE_BYTES = 1 << 20
 """The least a replica writes of an array whose copies the save's devices hold (Orbax's
@@ -64,9 +79,11 @@ def _handler(codec: CompressionSpec | PlaneCodec = CODEC, **options) -> ocp.PyTr
     budget = DEFAULT_CONCURRENT_GB * 10**9
     options = {"enable_pinned_host_transfer": True,
                "type_handler_registry": _types(plane_codec=plane_codec, concurrent_bytes=budget), **options}
-    return ocp.PyTreeCheckpointHandler(**options, handler_impl=ocp.BasePyTreeCheckpointHandler(
-        compression_spec=orbax_codec, save_concurrent_bytes=budget, restore_concurrent_bytes=budget,
-        **options))
+    return ocp.PyTreeCheckpointHandler(
+        **options,
+        handler_impl=ocp.BasePyTreeCheckpointHandler(
+            compression_spec=orbax_codec, save_concurrent_bytes=budget, restore_concurrent_bytes=budget,
+            **options))
 
 
 ORDERED_DIRECTORIES = AsyncOptions(create_directories_asynchronously=False)

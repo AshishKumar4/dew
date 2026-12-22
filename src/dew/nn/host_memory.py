@@ -18,10 +18,12 @@ from collections.abc import Callable, Sequence
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax import struct
 from jax._src import core as jax_core
 from jax.core import ShapedArray
 from jax.dtypes import float0
 from numpy.lib.array_utils import normalize_axis_tuple
+from typing_extensions import TypeIs
 
 from dew.mesh import explicit_placement
 
@@ -87,6 +89,37 @@ def fetched_at(tree, index: Index | tuple[Index, ...], axis: int | tuple[int, ..
         return jax.lax.squeeze(fetched(jax.lax.dynamic_slice(leaf, starts, sizes)), held)
 
     return jax.tree.map(entry, tree)
+
+
+class BankRow(struct.PyTreeNode):
+    """A row of a bank read where it lies: the bank whole, as an operand, and the row's index along its
+    leading axes, static, read in device memory by whatever reads it (`fetched_row`). A tree may hold a
+    layer's leaf so where another tree's bank holds it (a distillation's teacher sharing its student's
+    frozen rows, `dew.objectives.distillation`; a placed objective's held rows, `dew.objectives.drawn`), so
+    no second bank of those rows is made; its shape is the row's."""
+
+    bank: jax.Array
+    index: tuple[int, ...] = struct.field(pytree_node=False)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return tuple(self.bank.shape[len(self.index):])
+
+    @property
+    def dtype(self) -> np.dtype:
+        return np.dtype(self.bank.dtype)
+
+
+def bank_row(value) -> TypeIs[BankRow]:
+    """Whether `value` is a bank's row read where it lies (`BankRow`): a tree map's leaf (`is_leaf`)."""
+    return isinstance(value, BankRow)
+
+
+def fetched_row(tree):
+    """`tree` in device memory (`fetched`), each bank's row it holds (`BankRow`) its row of the bank,
+    fetched alone (`fetched_at`)."""
+    return jax.tree.map(lambda leaf: fetched_at(leaf.bank, leaf.index, tuple(range(len(leaf.index))))
+                        if bank_row(leaf) else fetched(leaf), tree, is_leaf=bank_row)
 
 
 def placed_like(leaf: jax.Array, value: jax.Array) -> jax.Array:

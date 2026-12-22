@@ -42,7 +42,7 @@ from ..attention_residuals import PassRead, PeriodReads, ReadBank, SpanCarry, Sp
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..expert_parameters import BANKED_EXPERTS, at_iteration, experts_apart, holds_experts
-from ..host_memory import fetched, fetched_at, on_host
+from ..host_memory import fetched, fetched_at, fetched_row, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
@@ -165,26 +165,31 @@ parameters, which each iteration reads where it lies (`_rows_read`), where a sta
 The collection holds each run's rows by the collection they join."""
 
 
-def _rowed(trees: Sequence) -> dict:
-    """A run's layers of a collection it reads a row an iteration (`LAYER_ROWS`), in run order."""
+def rowed(trees: Sequence) -> dict:
+    """A run's layers of a collection it reads a row an iteration (`LAYER_ROWS`), in run order: what a run's
+    `LAYER_ROWS` collection holds for that collection."""
     return {LAYER_ROWS: {str(offset): tree for offset, tree in enumerate(trees)}}
 
 
-def _row_containers(tree, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], list]]:
-    """Every run's rows `tree` holds (`_rowed`), by its path, each run's rows in order."""
+def row_containers(tree, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], list]]:
+    """Every run's rows `tree` holds (`rowed`), by its path, each run's rows in order."""
     if not isinstance(tree, Mapping):
         return []
     if set(tree) == {LAYER_ROWS}:
         rows = tree[LAYER_ROWS]
         return [(path, [rows[str(offset)] for offset in range(len(rows))])]
-    return [found for name, value in tree.items() for found in _row_containers(value, (*path, name))]
+    return [found for name, value in tree.items() for found in row_containers(value, (*path, name))]
 
 
 def _rows_read(tree, index: jax.Array):
     """`tree` with every run's rows read at the iteration's `index`: one switch, each branch returning its
-    row of every run as it lies, so no copy of the run is stacked and the step reads one layer's."""
-    found = _row_containers(tree)
-    branches = [functools.partial(lambda held, offset: [rows[offset] for rows in held], offset=offset)
+    row of every run in device memory (`fetched_row`), so no copy of the run is stacked and the step reads
+    one layer's. A row may lie in host memory beside one on the device, or be another bank's row read where
+    it lies (`BankRow`, a teacher's row its student's bank holds): fetched in its branch, every branch
+    returns its row alike, and the bank enters the switch whole, as an operand."""
+    found = row_containers(tree)
+    branches = [functools.partial(lambda held, offset: [fetched_row(rows[offset]) for rows in held],
+                                  offset=offset)
                 for offset in range(len(found[0][1]))]
     # Named so the scan's body recomputes them in the backward from the index (`_rows_recomputed`): kept,
     # each iteration's rows would stack the run a second time among the scan's residuals.
@@ -1241,7 +1246,9 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
         raise ValueError("disk streaming is inference-only")
     fetching = not periodic and (
         streaming or banked or any(on_host(run.variables.get('params', {})) for run in runs))
-    if not fetching or train:
+    # A run reading rows where they lie (`LAYER_ROWS`: a teacher's rows its student's bank holds) scans,
+    # each iteration reading its row (`_rows_read`); the prefetch below reads banks alone.
+    if not fetching or train or any(LAYER_ROWS in run.variables for run in runs):
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
                              kv_store=kv_store, per_layer_input=per_layer_input,
                              attention_metadata=attention_metadata,
@@ -1905,7 +1912,7 @@ class StackView:
             if rows is None:
                 continue
             if stack is None:
-                _placed(runs, group.keys, _rowed(rows))
+                _placed(runs, group.keys, rowed(rows))
                 continue
             shape = group.staged if staged else group.stacked
             stacked = jax.tree.map(lambda *leaves, shape=shape: stack(list(leaves), shape), *rows)
@@ -1953,6 +1960,16 @@ class StackView:
                 seen.add(held)
                 keys, rows = held
                 yield keys, rows, functools.reduce(lambda node, key: node[key], keys, tree)
+
+    def run_of(self, layer: str) -> tuple[tuple[str, ...], int, tuple[str, ...]] | None:
+        """Where the view's scan reads stored layer `layer` in a run (`_groups`): the run's keys below the
+        stack, the layer's row of it and the run's layers in their rows' order; None for a layer it reads on
+        its own (`run_at` where a tree holds the run)."""
+        located = self._by_layer.get(layer)
+        if located is None:
+            return None
+        group, row = located
+        return group.keys, row, tuple(group.layers)
 
     def run_at(self, tree: Mapping, layer: str, *,
                top_only: bool = False) -> tuple[tuple[str, ...], tuple[int, ...]] | None:

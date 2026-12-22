@@ -82,13 +82,14 @@ def make_objective():
 
 
 def build_trainer(name, checkpoint_base, fsdp=1, tracker=None, local_dir=None,
-                  local_every=None):
-    """The trainer a recipe would build, at the smallest size that still shards."""
+                  local_every=None, codec=None):
+    """The trainer a recipe would build, at the smallest size that still shards, its checkpoints coded by
+    `codec` where given (`dew.checkpoints.PlaneCodec`)."""
     return Trainer(
         make_objective(), optax.adam(1e-3), key=jax.random.key(0),
         mesh=MeshSpec(fsdp=fsdp), advanced=SHARDED,
         checkpoints=Checkpoints(str(checkpoint_dir(checkpoint_base, name)), keep=4,
-                                local_directory=local_dir, local_every=local_every),
+                                local_directory=local_dir, local_every=local_every, codec=codec),
         tracker=tracker)
 
 
@@ -507,8 +508,11 @@ def failing_local_directory(checkpoints, directory: Path | None, step: int):
 
 
 def mode_fit(args) -> dict:
+    from dew.checkpoints import PlaneCodec
+
     trainer = build_trainer(args.name, args.run_dir, args.fsdp_size,
-                            local_dir=args.local_dir, local_every=args.local_every)
+                            local_dir=args.local_dir, local_every=args.local_every,
+                            codec=PlaneCodec(min_bytes=1024) if args.plane_codec else None)
     checkpoints = trainer.checkpoints
     assert checkpoints is not None
     # Where the checkpoint on disk left this run, read before fit trains past it.
@@ -2356,6 +2360,8 @@ def parse_args(argv=None):
     parser.add_argument("--block-after", type=int,
                         help="batches to hand out before waiting to be killed")
     parser.add_argument("--notify", help="the FIFO told once the source blocks with its checkpoints landed")
+    parser.add_argument("--plane-codec", action="store_true",
+                        help="fit's checkpoints coded in planes (`PlaneCodec`), each leaf of 1 KiB or more")
     parser.add_argument("--fail-local-save", type=int,
                         help="this process's local save at this step fails in the background, as "
                              "orbax's tmp directory creation once did (FileExistsError)")

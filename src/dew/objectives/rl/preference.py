@@ -33,7 +33,14 @@ from dew.data.preferences import (
     window_shape,
 )
 from dew.inputs import Field, InputSpec
-from dew.layout import Coordinates, Forks, coordinates, scored_targets, window_predecessors
+from dew.layout import (
+    Coordinates,
+    Forks,
+    coordinates,
+    head_projected_lengths,
+    scored_targets,
+    window_predecessors,
+)
 from dew.mesh import anchor_mesh_scope, explicit_placement, mesh_axes, spec_partitions, sums_taken
 from dew.nn.flops import document_fork_lengths, forked_flops
 from dew.nn.inspection import watched_positions
@@ -314,12 +321,11 @@ class DPOObjective(TokenScorer):
             real[:, :-finals], None if documents is None else documents[:, :-finals], parents)
 
     def _head_lengths(self, batch: Batch) -> np.ndarray:
-        """Valid target-to-predecessor edges per window projected by the full LM head before completion
-        masking (row 19121): differs from trunk input tokens when shared prefixes or multi-final windows
-        gather predecessor states."""
-        ids, real, documents, _, _, predecessors = self._window_host_geometry(batch)
-        scored = scored_targets(np, ids, self.pad_id, real, documents, 0, predecessors=predecessors)
-        return np.sum(scored > 0, axis=-1, dtype=np.int64)
+        """Real hidden-state rows per window projected by the full LM head before completion masking
+        (rows 19121, 19212), reusing `_window_host_geometry`'s `predecessors` directly."""
+        ids, real, documents, finals, parents, predecessors = self._window_host_geometry(batch)
+        return head_projected_lengths(
+            ids, self.pad_id, real, documents, finals, parents, held=self.pairs, predecessors=predecessors)
 
     def real_lengths(self, batch: Batch) -> np.ndarray:
         """Real input tokens per preference document before the finals tail (row 17758)."""

@@ -32,10 +32,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
+from flax.traverse_util import unflatten_dict
 from flax.typing import Dtype, PrecisionLike
 
 from dew._records import JSON, NUMBERS, ROUNDS, RUNS, TRAINS
-from dew.batch import Variables, merge
+from dew.batch import Variables, leaves_by_path, merge
 from dew.layout import Coordinates, cached_coordinates, prefix_sum, token_coordinates
 from dew.nn.continuum import (
     HeadTerms,
@@ -59,6 +60,7 @@ from ..dspark import DSpark
 from ..engram import Engram, EngramHashes
 from ..flops import counted_flops, parameter_flops
 from ..gemma3n import AltUp, clamped_predictions, rescale_to
+from ..host_memory import bank_row
 from ..hyper_connections import (
     Carried,
     HyperConnections,
@@ -115,7 +117,16 @@ from .decoder_block import (
 )
 from .decoder_cache import named_caches, trunk_cache
 from .decoder_fields import refuse_unbuildable, settle_fields, softmax_attention_layers
-from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_collections, split_stages
+from .decoder_stack import (
+    LAYER_ROWS,
+    DecoderBank,
+    Loop,
+    StackView,
+    StageSplit,
+    banked_collections,
+    row_containers,
+    split_stages,
+)
 from .embeddings import prepared_embeddings
 from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
@@ -1806,13 +1817,31 @@ class CausalTransformer(LinearProducts):
         collections = {name: tree for name, tree in self.variables.items() if name != _INTERMEDIATES}
 
         def shapes(index: int) -> dict:
-            variables = {}
+            variables, rowed = {}, []
             for collection, tree in collections.items():
+                if collection == LAYER_ROWS:
+                    # A run's rows read where they lie (`decoder_stack._rows_read`), each its row's leaves
+                    # in the collection it joins, a bank's row (`BankRow`) by the row's shape.
+                    held = banks.run_at(tree, f'layers_{index}', top_only=True)
+                    if held is not None:
+                        keys, (row,) = held
+                        rowed += [(joined, rows[row]) for (joined,), rows in
+                                  row_containers(functools.reduce(lambda node, key: node[key], keys, tree))]
+                    continue
                 places = banks.locations(tree, f'layers_{index}', *views, banked=True)
                 found = [jax.tree.map(lambda leaf, rows=rows: jax.ShapeDtypeStruct(
                     leaf.shape[len(rows):], leaf.dtype), subtree) for _, rows, subtree in places]
                 if found:
                     variables[collection] = functools.reduce(merge, found)
+            for joined, row in rowed:
+                laid = leaves_by_path(variables.get(joined, {}))
+                read = leaves_by_path(jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
+                                                   row, is_leaf=bank_row))
+                for keys, leaf in read.items():
+                    if keys in laid and laid[keys].shape != leaf.shape:
+                        raise ValueError(f"layer {index} holds {'/'.join((joined, *keys))} in a bank and in "
+                                         f"its row at the shapes {laid[keys].shape} and {leaf.shape}")
+                variables[joined] = unflatten_dict({**read, **laid})
             return variables
 
         return tuple(reader.shapes() if reader is not None else shapes(index)

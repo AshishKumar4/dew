@@ -44,12 +44,15 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from flax import linen as nn
+from flax.traverse_util import flatten_dict, unflatten_dict
 from typing_extensions import TypeVar
 
 from dew._records import JSON, UNREAD, checkpoint_training_envelope
 from dew.artifacts import Artifacts
-from dew.batch import LOOP_PASSES, Batch, Variables, without
+from dew.batch import FROZEN, LOOP_PASSES, Batch, Variables, at_path, merge, placed_at, thaw, without
 from dew.nn import categorical
+from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
+from dew.nn.host_memory import BankRow, bank_row, on_host
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import LoopGathering, OutputTable, StatesVocabulary, logits_width
 from dew.objectives.base import (
@@ -65,6 +68,7 @@ from dew.objectives.base import (
     Step,
     head_tile_of,
 )
+from dew.objectives.drawn import held_read
 from dew.objectives.routing import ExpertBalance, RoutedStatistics, reduce_routed
 
 Loss = TypeVar("Loss", bound=Ratio | RoutedStatistics, default=Ratio | RoutedStatistics)
@@ -157,6 +161,109 @@ def _refuse_other_tokenizers(student: str, teacher: str) -> None:
                          f"{student}: the term compares one id's probabilities on both sides")
 
 
+class _ShapedLeaf(Protocol):
+    shape: tuple[int, ...]
+    dtype: jnp.dtype
+
+
+def _leaf_spec(leaf: _ShapedLeaf | nn.Partitioned) -> tuple[tuple[int, ...], jnp.dtype]:
+    """`(shape, dtype)` of a parameter leaf (array, `ShapeDtypeStruct`, `HostSource`, or `Partitioned` box)
+    without reading or materializing host-backed storage."""
+    target = leaf.value if isinstance(leaf, nn.Partitioned) else leaf
+    return tuple(int(dim) for dim in target.shape), jnp.dtype(target.dtype)
+
+
+def _shared_leaf(variables: Variables, path: Sequence[str]):
+    """The student's leaf at `path` a distillation shares with its teacher (`shared_frozen`): under its
+    frozen collection, or among its parameters where a view holds it there (a fresh draw's tree, a host
+    step's thawed snapshot, `dew.batch.thaw`)."""
+    frozen = variables.get(FROZEN)
+    held = frozen if isinstance(frozen, Mapping) else variables.get("params")
+    return at_path(held, path) if isinstance(held, Mapping) else None
+
+
+def _beside(tree: Variables, leaves: Variables) -> Variables:
+    """`tree` with `leaves` merged into its `params`."""
+    return {**tree, "params": merge(tree.get("params", {}), leaves)}
+
+
+def _site_of(sites: Sequence[DecoderBank], path: tuple[str, ...]) -> DecoderBank | None:
+    """The stack of `sites` whose layers hold the leaf at `path` (a layer's, below the stack's namespace)."""
+    return next((site for site in sites if path[:len(site.namespace)] == site.namespace
+                 and len(path) > len(site.namespace) + 1), None)
+
+
+def _student_row(params: Variables, path: tuple[str, ...], sites: Sequence[DecoderBank]):
+    """The student's leaf at `path` where its tree holds the layer in a run's bank (a host step's snapshot,
+    `dew.training.execution.HostExecution.snapshot`): its row of the bank read where it lies (`BankRow`),
+    located by the student's stack view (`StackView.locations`, its `sites`); None where none holds it."""
+    site = _site_of(sites, path)
+    if site is None:
+        return None
+    frozen, depth = params.get(FROZEN), len(site.namespace)
+    tree = frozen if isinstance(frozen, Mapping) else params.get("params", {})
+    for _, rows, node in site.view.locations(at_path(tree, site.namespace) or {}, path[depth]):
+        if rows and (bank := at_path(node, path[depth + 1:])) is not None:
+            return jax.tree.map(lambda leaf, rows=rows: BankRow(leaf, rows), bank)
+    return None
+
+
+def _joined_run(teacher: Variables, namespace: tuple[str, ...], keys: tuple[str, ...],
+                layers: tuple[str, ...], shared: Mapping[int, Mapping[tuple[str, ...], object]]) -> Variables:
+    """`teacher`'s tree with the leaves `shared` holds of one run's rows (by row, each by its keys in its
+    layer) joined into the run as its scan reads it: a leaf every row of which is its row of one bank in its
+    order (`BankRow`, the student's run banked alike) the bank whole, the run's own; any other, with the
+    run's rows its tree holds apart (on their layers, or read in place, `LAYER_ROWS`), its rows read where
+    they lie, a row each, so no second bank of them is made (row 19304)."""
+    params, at = teacher.get("params", {}), (*namespace, *keys)
+    held = at_path(teacher.get(LAYER_ROWS, {}), (*at, "params", LAYER_ROWS)) or {}
+    rows = [{**flatten_dict(dict(held.get(str(row), {}))),
+             **flatten_dict(dict(at_path(params, (*namespace, layer)) or {}))}
+            for row, layer in enumerate(layers)]
+    params = _without_pruned(params, [(*namespace, layer) for layer in layers])
+    bank: dict[tuple[str, ...], object] = dict(flatten_dict(dict(at_path(params, at) or {})))
+    for inner in dict.fromkeys(inner for row in shared.values() for inner in row):
+        given = [shared.get(row, {}).get(inner) for row in range(len(layers))]
+        whole = given[0].bank if isinstance(given[0], BankRow) else None
+        if whole is not None and whole.shape[0] == len(layers) and all(
+                isinstance(row, BankRow) and row.bank is whole and row.index == (offset,)
+                for offset, row in enumerate(given)):
+            bank[inner] = whole
+            continue
+        for row, leaf in zip(rows, given, strict=True):
+            if leaf is not None:
+                row[inner] = leaf
+    if bank:
+        params = placed_at(params, at, unflatten_dict(bank))
+    joined = {**teacher, "params": params}
+    if any(rows):
+        joined[LAYER_ROWS] = placed_at(teacher.get(LAYER_ROWS, {}), at,
+                                       {"params": rowed([unflatten_dict(row) for row in rows])})
+    return joined
+
+
+def _without_pruned(tree: Variables, paths: Sequence[tuple[str, ...]]) -> Variables:
+    """Copy `tree` omitting every leaf path in `paths`, dropping any parent mapping that becomes empty."""
+    by_head: dict[str, list[tuple[str, ...]]] = {}
+    for path in paths:
+        by_head.setdefault(path[0], []).append(path[1:])
+    kept: Variables = {}
+    for key, value in tree.items():
+        rest = by_head.get(key)
+        if not rest:
+            kept[key] = value
+            continue
+        if any(not sub for sub in rest):
+            continue
+        if isinstance(value, Mapping):
+            child = _without_pruned(value, rest)
+            if child:
+                kept[key] = child
+        else:
+            kept[key] = value
+    return kept
+
+
 def prediction_of(statistics: Ratio | RoutedStatistics) -> Ratio:
     """The token statistics a loss's `statistics` hold (`Objective.predict`): a `Ratio` itself, routed
     statistics' prediction beside their router terms."""
@@ -210,6 +317,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         ce_gate: categorical.TokenGate = "none",
         additive: bool = False,
         student_validation: bool = False,
+        shared_frozen: Sequence[Sequence[str]] = (),
     ):
         """Build a distillation of `teacher` into `student` over one batch.
 
@@ -244,21 +352,21 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         Each of `alpha`, `temperature` and `beta` is a constant or an
         `optax.Schedule` of the step. A constant outside its range (alpha in
         [0, 1], temperature above 0, beta at least 0) raises `ValueError`.
+
+        `shared_frozen` names leaf paths that the student holds frozen (`FROZEN`)
+        and that the teacher holds under the same path in its `params`, such as a
+        shared embedding or Engram table. The run holds one copy, the student's,
+        and the teacher reads it there, so a large frozen table is never held
+        twice: a layer's leaf too where a host layout banks the student's stack,
+        its run's bank whole or its row read in place. A path that is not a frozen
+        leaf of the student's, that is also
+        trainable, or whose teacher leaf has another shape or dtype raises
+        `ValueError`.
         """
         if divergence not in ("full", "selected"):
             raise ValueError(f"divergence is full or selected, not {divergence!r}")
         if ce_gate not in ("none", "entropy_top20", "entropy_full", "probability"):
             raise ValueError(f"ce_gate is none, entropy_top20, entropy_full or probability, not {ce_gate!r}")
-        if ce_gate != "none":
-            from dew.objectives.lm.objective import LMObjective
-
-            candidate: object = student
-            if isinstance(candidate, LMObjective) and (
-                candidate.pass_weights is not None or candidate.exit_entropy is not None
-            ):
-                raise ValueError(
-                    "ce_gate cannot be combined with student pass_weights or exit_entropy"
-                )
         if divergence == "selected" and ce_gate in ("entropy_top20", "entropy_full"):
             raise ValueError(f"ce_gate={ce_gate!r} requires full vocabulary logits (divergence='full')")
         if divergence == "selected" and (callable(temperature) or temperature != 1):
@@ -290,6 +398,12 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         self.ce_gate: categorical.TokenGate = ce_gate
         self.additive = additive
         self.student_validation = student_validation
+        normalized_shared = tuple(sorted({tuple(str(part) for part in path) for path in shared_frozen}))
+        if any(not path for path in normalized_shared):
+            raise ValueError(
+                "shared_frozen entries must be non-empty leaf paths under FROZEN / teacher['params']"
+            )
+        self.shared_frozen: tuple[tuple[str, ...], ...] = normalized_shared
         self.features = tuple((teacher_layer, student_layer) for teacher_layer, student_layer in features)
         if not self.features and beta:
             raise ValueError(
@@ -436,11 +550,114 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         self.student.restore_head(tile, fused=fused)
         self.teacher.restore_head(tile, fused=False)
 
+    def _prune_teacher(self, teacher: Variables) -> Variables:
+        """`teacher`'s tree without the leaves it shares with the student's frozen ones (`shared_frozen`),
+        and without its `params` where those were all it held of them."""
+        if not self.shared_frozen or "params" not in teacher:
+            return teacher
+        remaining = _without_pruned(teacher["params"], self.shared_frozen)
+        if remaining:
+            return {**teacher, "params": remaining}
+        return {name: value for name, value in teacher.items() if name != "params"}
+
+    def _validate_shared(self, student: Variables, teacher: Variables | None, *,
+                         require_teacher_leaves: bool, drawn: bool = False) -> None:
+        """Refuse a `shared_frozen` path that is no frozen leaf of the student's (`FROZEN`; a fresh draw's,
+        `drawn`, holding its frozen leaves among its parameters, `_shared_leaf`), is trainable there too, or
+        that the teacher holds as another leaf, by shape and dtype (`_leaf_spec`, no host leaf read); one
+        `teacher` holds none of where its leaves are `require_teacher_leaves`."""
+        if not self.shared_frozen:
+            return
+        frozen = student.get(FROZEN)
+        if not drawn and not isinstance(frozen, Mapping):
+            raise ValueError("shared_frozen shares the student's frozen leaves, and it holds none (FROZEN)")
+        student_params = student.get("params")
+        teacher_params = teacher.get("params") if isinstance(teacher, Mapping) else None
+        for path in self.shared_frozen:
+            s_leaf = _shared_leaf(student, path)
+            if s_leaf is None or isinstance(s_leaf, Mapping):
+                raise ValueError(f"shared_frozen path {'/'.join(path)!r} is no frozen leaf of the student's")
+            if (isinstance(frozen, Mapping) and isinstance(student_params, Mapping)
+                    and at_path(student_params, path) is not None):
+                raise ValueError(f"shared_frozen path {'/'.join(path)!r} cannot also be trainable in params")
+            t_leaf = at_path(teacher_params, path) if isinstance(teacher_params, Mapping) else None
+            if t_leaf is None:
+                if require_teacher_leaves:
+                    raise ValueError(
+                        f"shared_frozen path {'/'.join(path)!r} is missing from teacher['params']")
+                continue
+            if isinstance(t_leaf, Mapping):
+                raise ValueError(f"shared_frozen path {'/'.join(path)!r} is not a leaf in teacher['params']")
+            s_spec, t_spec = _leaf_spec(s_leaf), _leaf_spec(t_leaf)
+            if s_spec != t_spec:
+                raise ValueError(
+                    f"shared_frozen path {'/'.join(path)!r} differs between student FROZEN {s_spec} "
+                    f"and teacher['params'] {t_spec}")
+
+    def _shared_leaves(self, params: Variables) -> Variables:
+        """The `shared_frozen` leaves at their paths, by reference, each read where the student's tree holds
+        it: at its path (`_shared_leaf`), or in a run's bank (a placed run's, a host step's snapshot), its row
+        read where it lies (`_student_row`)."""
+        leaves: dict[tuple[str, ...], object] = {}
+        sites: tuple[DecoderBank, ...] | None = None
+        for path in self.shared_frozen:
+            leaf = _shared_leaf(params, path)
+            if leaf is None:
+                if sites is None:
+                    sites = self.student.bank_sites(thaw(self.student_variables(params)))
+                leaf = _student_row(params, path, sites)
+            if leaf is None or isinstance(leaf, Mapping):
+                raise ValueError(f"shared_frozen path {'/'.join(path)!r} is missing from the student's tree")
+            leaves[path] = leaf
+        return unflatten_dict(leaves)
+
+    def _teacher_sites(self, teacher: Variables, shared: Variables) -> tuple[DecoderBank, ...]:
+        """The teacher's stacks over its own tree beside the student's leaves it reads (`shared`,
+        `_shared_leaves`), each by its layer's shape: one plan of its runs for the banks a host layout makes
+        of its tree and for its step's join of them (`_teacher_variables`)."""
+        shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), shared,
+                              is_leaf=bank_row)
+        return self.teacher.bank_sites(_beside(teacher, shapes))
+
+    def _teacher_variables(self, params: Variables) -> Variables:
+        """The teacher's variables as its step's model reads them, its `shared_frozen` leaves the student's
+        own (`_shared_leaves`): each at its path, or where the teacher's layers are fetched from host memory,
+        in the run its scan fetches the layer in (`_teacher_sites`, `StackView.run_of`), whatever its own tree
+        holds of that run (`_joined_run`): stacked from the layers' paths, the run would be a second bank of
+        them (row 19304). Read as values: a frozen row a host step's snapshot stacks beside its run's moving
+        rows lies in a bank its pullback differentiates, which the teacher trains none of."""
+        teacher = params[TEACHER]
+        if not self.shared_frozen:
+            return teacher
+        shared = self._shared_leaves(jax.lax.stop_gradient(self.student_variables(params)))
+        if not on_host((teacher, shared)):
+            return _beside(teacher, held_read(shared))
+        sites = self._teacher_sites(teacher, shared)
+        runs: dict[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], dict[int, dict]] = {}
+        apart: dict[tuple[str, ...], object] = {}
+        for path, leaf in flatten_dict(shared).items():
+            site = _site_of(sites, path)
+            located = None if site is None else site.view.run_of(path[len(site.namespace)])
+            if site is None or located is None:
+                apart[path] = held_read(leaf)
+                continue
+            keys, row, layers = located
+            held = runs.setdefault((site.namespace, keys, layers), {})
+            held.setdefault(row, {})[path[len(site.namespace) + 1:]] = leaf
+        joined = _beside(teacher, unflatten_dict(apart))
+        for (namespace, keys, layers), held in runs.items():
+            joined = _joined_run(joined, namespace, keys, layers, held)
+        return joined
+
     def held_variables(self) -> Variables | None:
-        """Return the student's held tree, if any, with the teacher's under `teacher`."""
+        """Return the student's held tree, if any, with the teacher's under `teacher` (omitting any
+        `shared_frozen` leaves so host-backed storage never streams duplicates)."""
         held = dict(self.student.held_variables() or {})
         teacher = self.teacher.held_variables()
         if teacher is not None:
+            if self.shared_frozen:
+                self._validate_shared(held, teacher, require_teacher_leaves=True)
+                teacher = self._prune_teacher(teacher)
             held[TEACHER] = teacher
         return held or None
 
@@ -449,11 +666,32 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         names none of from its own: an empty one draws both anew, as a draw of their axes asks
         (`Objective.parameter_axes`; row 17556: it drew each over its held, unboxed tree, whose axes a rank-3
         expert bank lost)."""
-        held = dict(self.held_variables() or {}) if variables is None else dict(variables)
-        teacher_held = held.pop(TEACHER, {} if variables is not None and not variables else None)
+        fresh_draw = variables is not None and not variables
+        if variables is None:
+            student_held = self.student.held_variables()
+            teacher_held = self.teacher.held_variables()
+        else:
+            held = dict(variables)
+            teacher_held = held.pop(TEACHER, {} if fresh_draw else None)
+            student_held = held
         student_key, teacher_key, projection_key = jax.random.split(key, 3)
-        tree = {**self.student.init(student_key, held or None if variables is None else held),
-                TEACHER: self.teacher.init(teacher_key, teacher_held)}
+        student_tree = self.student.init(student_key, student_held)
+        if self.shared_frozen and not fresh_draw and teacher_held is not None:
+            self._validate_shared(student_tree, teacher_held, require_teacher_leaves=variables is None)
+            # The teacher's held tree handed whole, its shared leaves the student's own, so its init draws
+            # none of them; then held without them (`_prune_teacher`): one copy, the student's.
+            given = _beside(self._prune_teacher(teacher_held), self._shared_leaves(student_tree))
+            teacher_tree = self._prune_teacher(self.teacher.init(teacher_key, given))
+        elif self.shared_frozen:
+            # A teacher drawn anew: each leaf it shares drawn as the student's is, refused otherwise, then
+            # held as the student's alone; the student's frozen leaves among its parameters where it is drawn
+            # anew too (`fresh_draw`, its axes' draw).
+            drawn = self.teacher.init(teacher_key, teacher_held)
+            self._validate_shared(student_tree, drawn, require_teacher_leaves=True, drawn=fresh_draw)
+            teacher_tree = self._prune_teacher(drawn)
+        else:
+            teacher_tree = self.teacher.init(teacher_key, teacher_held)
+        tree = {**student_tree, TEACHER: teacher_tree}
         if not self.features:
             return tree
         # A pair's widths decide whether it needs a projection, which only
@@ -479,9 +717,11 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         """The student's stacks over its own tree, and the frozen teacher's below its collection
         (`DecoderBank.root`), which a host layout banks where they lie, so the teacher's layers reach the
         device one at a time as the student's do."""
-        return (*self.student.bank_sites(self.student_variables(store)),
-                *(replace(site, root=(TEACHER, *site.root))
-                  for site in self.teacher.bank_sites(store[TEACHER])))
+        teacher = store[TEACHER]
+        teacher_sites = () if "params" not in teacher else tuple(
+            replace(site, root=(TEACHER, *site.root))
+            for site in self._teacher_sites(teacher, self._shared_leaves(store)))
+        return (*self.student.bank_sites(self.student_variables(store)), *teacher_sites)
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
         """The student's runs a pipeline over `stages` stacks (`Objective.stage_sites`), which its tree,
@@ -578,10 +818,11 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         # through more than its head, row 10983). Each head is read whether or not, so what it is is known
         # before a tile rung asks.
         student_variables = self.student_variables(params)
+        teacher_variables = self._teacher_variables(params)
         tables = None
         if self.divergence == "full":
             own = self.student.output_table(student_variables)
-            theirs = self.teacher.output_table(params[TEACHER])
+            theirs = self.teacher.output_table(teacher_variables)
             tables = None if own is None or theirs is None or not self._reads_heads() else (own, theirs)
         whole = self.divergence == "full" and tables is None
         # The frozen teacher runs its own passes: the count a run drew for the student's microbatch
@@ -591,11 +832,16 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         student_step, teacher_step = self._student_step(step), replace(step, ema=None, training=False)
         student_layers = tuple(student_layer for _, student_layer in self.features)
         if tables is None:
-            statistics, aux, student = self.student.predict(
-                student_variables, batch, student_step, train=step.training, layers=student_layers,
-                logits=whole)
+            if self.ce_gate == "none":
+                statistics, aux, student = self.student.predict(
+                    student_variables, batch, student_step, train=step.training, layers=student_layers,
+                    logits=whole)
+            else:
+                statistics, aux, student = self.student.predict(
+                    student_variables, batch, student_step, train=step.training, layers=student_layers,
+                    logits=whole, ce_gate=self.ce_gate)
             with _teacher_numerics(in_recipe=self._teacher_in_recipe):
-                _, _, teacher = self.teacher.predict(params[TEACHER], taught, teacher_step, train=False,
+                _, _, teacher = self.teacher.predict(teacher_variables, taught, teacher_step, train=False,
                                                      layers=layers, logits=whole)
             if (student.logits is not None and teacher.logits is not None
                     and student.logits.shape[-1] != teacher.logits.shape[-1]):
@@ -610,7 +856,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         from dew.objectives.lm.chunked import head_distillation
 
         with _teacher_numerics(in_recipe=self._teacher_in_recipe):
-            final, states = self.teacher.final_states(params[TEACHER], taught, teacher_step, layers=layers)
+            final, states = self.teacher.final_states(teacher_variables, taught, teacher_step, layers=layers)
         # Where its final or a paired layer's states are not finite the teacher gives nothing there.
         kept = functools.reduce(jnp.logical_and, (jnp.all(jnp.isfinite(state), axis=-1) for state in states),
                                 jnp.all(jnp.isfinite(final), axis=-1))
@@ -624,9 +870,14 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             return head_distillation(hidden, tables[0], targets, weights, final, tables[1], kept, temperature,
                                      tile=tile, predict=predict, gate=self.ce_gate)
 
-        statistics, aux, student = self.student.predict(
-            student_variables, batch, student_step, train=step.training, layers=student_layers, logits=False,
-            terms=terms)
+        if self.ce_gate == "none":
+            statistics, aux, student = self.student.predict(
+                student_variables, batch, student_step, train=step.training, layers=student_layers,
+                logits=False, terms=terms)
+        else:
+            statistics, aux, student = self.student.predict(
+                student_variables, batch, student_step, train=step.training, layers=student_layers,
+                logits=False, terms=terms, ce_gate=self.ce_gate)
         assert student.distilled is not None
         teacher = Prediction(None, student.distilled.reference_losses, student.weights, states, final=final)
         return statistics, aux, student, teacher
@@ -639,49 +890,6 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         if self.feature_loss == "cosine":
             return optax.cosine_distance(student, teacher, epsilon=1e-6)
         return jnp.mean(jnp.square(student - teacher), axis=-1)
-
-    def _gated_student_terms(
-        self, student: Prediction, statistics: Ratio, aux: Aux[Effects], batch: Batch,
-        weights: jax.Array, counted: jax.Array, dtype: jnp.dtype,
-    ) -> tuple[jax.Array, jax.Array, tuple[Ratio, ...], dict[str, jax.Array | Pooled]]:
-        """Apply detached `ce_gate` to student CE while keeping non-CE terms (`z_loss`, MTP) on their
-        original ungated mass."""
-        if self.ce_gate == "none":
-            return statistics.total, statistics.mass, (), {}
-        if student.distilled is not None and student.distilled.gate is not None:
-            gate = student.distilled.gate.astype(dtype)
-        elif self.ce_gate == "probability":
-            gate = categorical.token_gate(student.losses[..., None], student.losses, self.ce_gate)
-        else:
-            assert student.logits is not None
-            gate = categorical.token_gate(student.logits, student.losses, self.ce_gate)
-        gated_weights = weights * gate
-        student_lm = self._student_lm()
-        student_mass = statistics.mass
-        retained_non_ce: tuple[Ratio, ...] = ()
-        if student_lm is not None and student_lm.token_weights is not None:
-            orig_held, _, _, normalized_tw = student_lm._targets_weighed(weights, batch, dtype)
-            orig_ce_total = self.row_mean(orig_held(student.losses), batch, weights=weights).total
-            gated_held, _, gated_mass_of, _ = student_lm._targets_weighed(gated_weights, batch, dtype)
-            gated_ce = self.row_mean(gated_held(student.losses), batch, weights=gated_weights).total
-            non_ce_total = statistics.total - orig_ce_total
-            if normalized_tw:
-                _, student_mass = gated_mass_of(lambda weigh: weigh(student.losses))
-                student_total = gated_ce
-                retained_non_ce = (Ratio(non_ce_total, statistics.mass),)
-            else:
-                student_total = gated_ce + non_ce_total
-        else:
-            raw_ce = aux.pooled.get("ce")
-            orig_ce_total = (raw_ce.total if isinstance(raw_ce, Ratio)
-                             else self.row_mean(student.losses, batch, weights=weights).total)
-            gated_ce = self.row_mean(student.losses, batch, weights=gated_weights).total
-            student_total = gated_ce + (statistics.total - orig_ce_total)
-        gate_metrics: dict[str, jax.Array | Pooled] = {
-            "distill/gate_mean": Ratio(self.row_mean(gate, batch, weights=weights).total, counted),
-            "distill/gated_ce": Ratio(gated_ce, student_mass),
-        }
-        return student_total, student_mass, retained_non_ce, gate_metrics
 
     def loss(self, variables: Variables, batch: Batch, step: Step
              ) -> tuple[Ratio | RoutedStatistics, Aux[Effects]]:
@@ -731,12 +939,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                                  weights=scored).total
             estimate = self.row_mean(jax.lax.stop_gradient(ratio), batch, weights=scored).total
         anchored = alpha * temperature ** 2 * soft
-        student_total, student_mass, retained_non_ce, gate_metrics = self._gated_student_terms(
-            student, statistics, aux, batch, weights, counted, dtype)
         # The student's own metrics with their statistics, and each term the ratio its mean is over the
         # student's targets, which a split step pools.
         reported: dict[str, jax.Array | Pooled] = {
-            **aux.metrics, **aux.pooled, **gate_metrics, "distill/alpha": alpha,
+            **aux.metrics, **aux.pooled, "distill/alpha": alpha,
             "distill/temperature": temperature,
             "distill/kl": Ratio(estimate, counted),
             "distill/soft_loss": Ratio(temperature ** 2 * soft, counted),
@@ -757,19 +963,17 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             anchored = anchored + beta * feature
             reported.update({"distill/beta": beta, "distill/feature": Ratio(feature, counted)})
         student_scale = 1 if self.additive else (1 - alpha)
-        scaled_non_ce = tuple(replace(term, total=student_scale * term.total) for term in retained_non_ce)
         if isinstance(routed, RoutedStatistics):
             # The teacher's terms a term of their own over the student's targets' count, beside its loss of
             # its own mass, whatever that is (its targets' probability weights: `ProbabilityWeights`).
-            own = replace(statistics, total=student_scale * student_total, mass=student_mass)
-            mixed = replace(routed, prediction=own,
-                            auxiliary=(*routed.auxiliary, *scaled_non_ce, Ratio(anchored, counted)))
-        elif scaled_non_ce:
-            own = replace(routed, total=student_scale * student_total, mass=student_mass)
-            mixed = RoutedStatistics(own, auxiliary=(*scaled_non_ce, Ratio(anchored, counted)))
+            own = replace(statistics, total=student_scale * statistics.total)
+            scaled_extra = tuple(replace(term, total=student_scale * term.total)
+                                 for term in routed.prediction_terms)
+            mixed = replace(routed, prediction=own, prediction_terms=scaled_extra,
+                            auxiliary=(*routed.auxiliary, Ratio(anchored, counted)))
         else:
             # One mass, the student's targets' count, for its own loss and the teacher's terms.
-            mixed = replace(routed, total=student_scale * student_total + anchored, mass=student_mass)
+            mixed = replace(routed, total=student_scale * statistics.total + anchored)
         return mixed, replace(aux, metrics=reported)
 
     def reduce_loss(self, stats: Ratio | RoutedStatistics) -> tuple[jax.Array, jax.Array]:

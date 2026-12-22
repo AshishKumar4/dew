@@ -23,7 +23,7 @@ import jax
 import jax.numpy as jnp
 from flax import linen as nn
 
-from dew.batch import Variables
+from dew.batch import Variables, thaw
 from dew.nn.protocols import AffineHead, LogitsWidth, OutputTable, StatesVocabulary, head_table, logits_width
 from dew.objectives.base import Effects, Loss, Objective, ProgramModule
 from dew.objectives.lm.chunked import (
@@ -116,11 +116,11 @@ class HeadedObjective(Objective[Loss, Effects]):
         return self._read_head(variables)
 
     def _read_head(self, params) -> OutputTable | None:
-        """Its model's head over `params` as one matrix (`head_table`), None where no matrix alone is: past
-        a nonlinear head transform, beside an adapter's factors, in place of a frozen FP8 kernel. What a
-        trace finds of the head is kept, which `head_program` reads (row 11677: two readers recorded it
-        apart)."""
-        head = head_table(self.model, params)
+        """Its model's head over `params` as one matrix (`head_table`), its frozen leaves among them (`thaw`:
+        a frozen tied embedding is the head too), None where no matrix alone is: past a nonlinear head
+        transform, beside an adapter's factors, in place of a frozen FP8 kernel. What a trace finds of the
+        head is kept, which `head_program` reads (row 11677: two readers recorded it apart)."""
+        head = head_table(self.model, thaw(params))
         self._head_matrix = (self.model, head is not None)
         return head
 

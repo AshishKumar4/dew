@@ -502,11 +502,14 @@ def _loaded_paths[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> set
     reads it (`stored_layers`), its shapes alone traced (row 15196: compared as stored, every layer of such
     a store was classed drawn fresh, kept narrow or narrowed)."""
     from dew.nn.backbones.layer_names import stored_layers
+    from dew.objectives.drawn import held_read, held_traced
 
     held = objective.held_variables() or {}
     if "params" not in held:
         return set()
-    laid = jax.eval_shape(lambda tree: stored_layers(objective, tree), {"params": held["params"]})
+    # A placed run's rows (`held_traced`) traced as the rows they are, none read.
+    laid = jax.eval_shape(lambda tree: stored_layers(objective, held_read(tree)),
+                          {"params": held_traced(held["params"])})
     return {path for path, _ in jax.tree_util.tree_leaves_with_path(laid["params"])}
 
 

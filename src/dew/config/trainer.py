@@ -40,7 +40,7 @@ from dew.nn.sharding import Link
 from dew.quantization import Quantization
 from dew.registry import record_argument
 from dew.training.budget import Horizon, Pause, Plateau, budget_tokens, run_steps
-from dew.training.cadence import Counted
+from dew.training.cadence import AtSteps, Counted, parse_step_list
 from dew.training.cooldown import Cooldowns
 from dew.training.diloco import DiLoCo
 from dew.training.inspection import Inspection
@@ -68,27 +68,40 @@ PASSES = "passes"
 start, which records and logs what it became (docs/design/training.md, cadences). `epoch`, written, is
 strict: a run whose data counts no pass refuses it."""
 
+CHECKPOINT_CADENCE = "checkpoint"
+"""Evaluation-only cadence coupling validation directly to each checkpoint tick."""
+
+_BASE_CADENCES = ("epoch", PASSES)
+_EVAL_CADENCES = ("epoch", PASSES, CHECKPOINT_CADENCE)
+
 _AT_END = "100%"
 """What `PASSES` resolves to where the data counts no pass: the run's end, a share of its planned length."""
 
 
-def _cadence_argument(*, timed: bool = True):
-    """A cadence's command-line form: steps, `epoch`, `passes`, a share of the run such as `5%`, None, and
-    with `timed` a duration such as `30m`."""
+def _cadence_argument(*, timed: bool = True, names: tuple[str, ...] = _BASE_CADENCES,
+                      step_list: bool = False):
+    """A cadence's command-line form: steps, `names` (`epoch`, `passes`, and `checkpoint` for `eval_every`
+    alone), a share of the run such as `5%`, optional `steps:a,b,...` list (`step_list`), None, and with
+    `timed` a duration such as `30m`."""
     def read(given):
         value = given[0]
         if value == 'None':
             return None
-        if value in ('epoch', PASSES) or is_share(value):
+        if value in names or is_share(value):
+            return value
+        if step_list and value.startswith("steps:"):
+            parse_step_list(value)
             return value
         return int(value) if value.isdecimal() or not timed else duration(value)
+    named = "|".join((*names, *(("steps:a,b",) if step_list else ())))
     return tyro.constructors.PrimitiveConstructorSpec(
         nargs=1,
-        metavar="STEPS|DURATION|SHARE%|epoch|passes" if timed else "STEPS|SHARE%|epoch|passes",
+        metavar=f"STEPS|DURATION|SHARE%|{named}" if timed else f"STEPS|SHARE%|{named}",
         instance_from_str=read,
-        is_instance=lambda value: value is None or isinstance(value, (int, str, datetime.timedelta)),
+        is_instance=lambda value: value is None or isinstance(value, (int, str, datetime.timedelta, AtSteps)),
         str_from_instance=lambda value: [
-            recorded_duration(value) if isinstance(value, datetime.timedelta) else str(value)
+            recorded_duration(value) if isinstance(value, datetime.timedelta)
+            else f"steps:{','.join(map(str, value.steps))}" if isinstance(value, AtSteps) else str(value)
         ],
     )
 
@@ -195,6 +208,10 @@ class TrainerConfig:
     and waits for room for the run's last; "raise" ends the run."""
     checkpoint_wait: float = 3600.0
     """The seconds the run's last checkpoint waits for room (`checkpoint_faults`); 0 raises at once."""
+    checkpoint_codec: Literal["plane", "planes", "blosc", "zstd"] = "plane"
+    """Lossless storage codec for checkpoint arrays (`Checkpoints.codec`): `"plane"` (default; alias
+    `"planes"`) writes ZipNN-style bit-plane Zarr arrays readable by Dew and `dew export`, while `"blosc"`
+    and `"zstd"` write stock-Orbax Zarr arrays readable directly by plain Orbax without Dew."""
     resume: Resume = "auto"
     """Whether the run continues its directory's latest checkpoint: where there is one, "require" for a
     job that must not start afresh, or "never" for one that must not continue another (`Trainer.fit`)."""
@@ -241,7 +258,9 @@ class TrainerConfig:
     `--trainer.cooldowns.at 20% 40% --trainer.cooldowns.length 20%`."""
     log_every: Annotated[int | str, _cadence_argument(timed=False)] = 100
     """The steps between logs, or a share of the run such as "1%" (`eval_every`)."""
-    eval_every: Annotated[int | str | None, _cadence_argument(timed=False)] = PASSES
+    eval_every: Annotated[
+        int | str | AtSteps | None, _cadence_argument(timed=False, names=_EVAL_CADENCES, step_list=True)
+    ] = PASSES
     """The steps between validation passes.
 
     It is a number of steps, "epoch" for one pass over the data, "passes" (the default) for each pass's
@@ -251,8 +270,10 @@ class TrainerConfig:
     none of (a stream without a record count, a decision table a steps-bounded run reads) raises a
     ValueError, since the run can find no pass's end.
     """
-    checkpoint_every: Annotated[int | str | datetime.timedelta | None, _cadence_argument()] = PASSES
-    """The steps between checkpoints, with the same choices as `eval_every`, or a duration such as 30m.
+    checkpoint_every: Annotated[int | str | AtSteps | datetime.timedelta | None,
+                                _cadence_argument(step_list=True)] = PASSES
+    """The steps between checkpoints, with the same choices as `eval_every` but `checkpoint`, or a duration
+    such as 30m.
 
     A stream whose iterator cannot report its read position must train with None;
     the trainer refuses any other value for it.
@@ -387,12 +408,12 @@ class TrainerConfig:
                              "offline W&B run cannot reach; track online to publish")
         if isinstance(self.log_every, str) and not is_share(self.log_every):
             raise ValueError(f"--trainer.log-every is steps or a share such as 1%, not {self.log_every!r}")
-        if (isinstance(self.eval_every, str) and self.eval_every not in ('epoch', PASSES, 'checkpoint')
-                and not is_share(self.eval_every)):
-            raise ValueError(f"--trainer.eval-every is steps, epoch, passes, checkpoint or a share such as "
-                             f"5%, not {self.eval_every!r}")
-        if (isinstance(self.checkpoint_every, str) and self.checkpoint_every not in ('epoch', PASSES)
-                and not is_share(self.checkpoint_every)):
+        if (isinstance(self.eval_every, str) and self.eval_every not in _EVAL_CADENCES
+                and not is_share(self.eval_every) and parse_step_list(self.eval_every) is None):
+            raise ValueError(f"--trainer.eval-every is steps, epoch, passes, checkpoint, steps:a,b or a "
+                             f"share such as 5%, not {self.eval_every!r}")
+        if (isinstance(self.checkpoint_every, str) and self.checkpoint_every not in _BASE_CADENCES
+                and not is_share(self.checkpoint_every) and parse_step_list(self.checkpoint_every) is None):
             object.__setattr__(self, 'checkpoint_every', duration(self.checkpoint_every))
         if self.stop is not None and not isinstance(self.stop, Pause | Plateau):
             # A record's stop no class reads (`registry._unnamed` keeps it as written) would train to the
@@ -485,10 +506,13 @@ class TrainerConfig:
         """The checkpoints of the run `name` in `checkpoint_dir` (`directory`), or in `directory` where
         given (a saved run read where it lies), keeping `keep`, with its local tier under `name` in
         `local_directory`, so runs sharing a local disk resume each only its own."""
+        from dew.checkpoints._handlers import codec_for
+
         return Checkpoints(self.directory(name) if directory is None else directory, keep=self.keep,
                            local_directory=None if self.local_directory is None else os.path.join(
                                self.local_directory, name), local_every=self.local_every,
-                           faults=self.checkpoint_faults, wait=self.checkpoint_wait)
+                           faults=self.checkpoint_faults, wait=self.checkpoint_wait,
+                           codec=codec_for(self.checkpoint_codec))
 
     def source_placement(self, *, frozen: bool) -> SourcePlacement:
         """Where a run that starts from a source (`Pretrained.load`) reads it: the load's keywords,
@@ -531,12 +555,13 @@ class TrainerConfig:
         # A window the run ends inside is never committed, as the trainer counts its updates.
         return None if steps is None else steps // self.update_batches(dataset)
 
-    def eval_interval(self, dataset: Loader) -> int | str | Counted | None:
+    def eval_interval(self, dataset: Loader) -> int | str | Counted | AtSteps | None:
         """Return the steps between validation passes over `data`, or None for never."""
         return self.interval(self.eval_every, dataset, "--trainer.eval-every")
 
-    def checkpoint_interval(self, dataset: Loader) -> int | str | Counted | datetime.timedelta | None:
-        """Return the steps, or a recorded duration such as 30m, between checkpoints."""
+    def checkpoint_interval(self, dataset: Loader
+                            ) -> int | str | Counted | AtSteps | datetime.timedelta | None:
+        """Return the steps, the steps listed, or a recorded duration such as 30m, between checkpoints."""
         value = self.checkpoint_every
         if isinstance(value, datetime.timedelta):
             if value.total_seconds() <= 0:
@@ -544,15 +569,18 @@ class TrainerConfig:
             return value
         return self.interval(self.checkpoint_every, dataset, "--trainer.checkpoint-every")
 
-    def interval(self, value, dataset: Loader, option: str) -> int | str | Counted | None:
+    def interval(self, value, dataset: Loader, option: str) -> int | str | Counted | AtSteps | None:
         """A cadence (`eval_every`, `checkpoint_every`, a split's `RunConfig.val_every`) the command
         line's `option` (`--trainer.eval-every`) sets, resolved against `dataset`: steps for `epoch`, or
         the source examples a pass holds where the run reads its epochs as passes over them
         (`Loader.epochs`, `Loader.pass_examples`); for `passes`, the same where the run counts its data's
         passes, and the run's end (`_AT_END`) where it counts none, which it logs; steps, a share of the
         run (which `fit` resolves) or None as given."""
-        if value is None or isinstance(value, int) or value == "checkpoint" or is_share(value):
+        if (value is None or isinstance(value, int | AtSteps)
+                or value == CHECKPOINT_CADENCE or is_share(value)):
             return value
+        if isinstance(value, str) and (explicit := parse_step_list(value)) is not None:
+            return explicit
         # A pass of a read with no record count, as a run of its epochs or one counting its passes reads it
         # (`dew.data.compile`'s `count_passes`).
         passed = dataset.pass_examples

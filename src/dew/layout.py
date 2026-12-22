@@ -896,6 +896,54 @@ def scored_targets(xp, tokens, pad_id: int | None, attention_mask, segment_ids, 
     return counted
 
 
+def head_target_lengths(
+    tokens: np.ndarray,
+    pad_id: int | None,
+    real: np.ndarray,
+    documents: np.ndarray | None,
+    finals: int = 1,
+    parents: np.ndarray | None = None,
+    *,
+    held: int | None = None,
+    predecessors: np.ndarray | None = None,
+) -> np.ndarray:
+    """Host valid target-to-predecessor edge counts per row across GRPO, PPO, and DPO (rows 19121,
+    19212): handles shared-prefix forks and multi-final preference windows uniformly, reusing
+    caller-computed `predecessors` when supplied."""
+    if predecessors is None and documents is not None and (parents is not None or finals > 1):
+        forks = None
+        if parents is not None:
+            fork_held = max(parents.shape[1] // 2, 1) if held is None else held
+            forks = Forks(parents, depth=1, held=fork_held)
+            max_segments = parents.shape[1]
+        else:
+            max_segments = max(1, int(documents.max())) if documents.size else 1
+        predecessors = window_predecessors(documents, finals, forks, max_segments, xp=np)
+    scored = scored_targets(np, tokens, pad_id, real, documents, 0, predecessors=predecessors)
+    return np.sum(scored > 0, axis=-1, dtype=np.int64)
+
+
+def head_projected_lengths(
+    tokens: np.ndarray,
+    pad_id: int | None,
+    real: np.ndarray,
+    documents: np.ndarray | None,
+    finals: int = 1,
+    parents: np.ndarray | None = None,
+    *,
+    held: int | None = None,
+    predecessors: np.ndarray | None = None,
+) -> np.ndarray:
+    """Host real hidden-state rows projected by the full LM head per row (rows 19121, 19212): when
+    predecessor gathering runs (`predecessors`/`parents`/`finals > 1`), counts the real gathered
+    target-to-predecessor rows (`head_target_lengths`); otherwise counts every real input state in
+    `real[:, :-1]`, including real document-end states whose next slot is padding or another document."""
+    if predecessors is None and not (documents is not None and (parents is not None or finals > 1)):
+        return np.sum(real[:, :-1], axis=-1, dtype=np.int64)
+    return head_target_lengths(
+        tokens, pad_id, real, documents, finals, parents, held=held, predecessors=predecessors)
+
+
 __all__ = [
     "SCAN_BLOCKS",
     "Coordinates",

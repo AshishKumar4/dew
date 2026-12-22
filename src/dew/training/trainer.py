@@ -121,6 +121,7 @@ from dew.training._fit import (
     FitRun,
     HandedSplits,
     Resumed,
+    Scoring,
     Start,
     _rollout_admitted,
     _rollout_resumed,
@@ -151,7 +152,7 @@ from dew.training._fit import (
 )
 from dew.training._written import read_taken, reported_outcome, saved_checkpoint
 from dew.training.budget import Horizon, Pause, Plateau
-from dew.training.cadence import Counted
+from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
 from dew.training.cooldown import Cooldowns, check_branches
 from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
@@ -1241,10 +1242,11 @@ class Trainer(Generic[Loss, Effects]):
         from, which the run's checkpoints are. `cooldowns` branch the run into cooldowns, each scored by
         every suite as `cooldown/<split>/<metric>` and discarded (`dew.training.cooldown.Cooldowns`).
 
-        Every `checkpoint_every` steps (or "5%", `FitPlan.cadences`), the state and data position are written;
-        `checkpoint_final=True` also writes the final state, independently of that cadence. A duration is
-        checked at each `log_every` step, so they are written at the first log step after that much time, and
-        every `checkpoints.local_every` steps to the local directory. A preemption notice (a scheduler's
+        Every `checkpoint_every` steps (or "5%", or at the steps an `AtSteps` lists, `FitPlan.cadences`), the
+        state and data position are written; `checkpoint_final=True` also writes the final state,
+        independently of that cadence. A duration is checked at each `log_every` step, so they are written at
+        the first log step after that much time, and every `checkpoints.local_every` steps to the local
+        directory. A preemption notice (a scheduler's
         SIGTERM; `PreemptionNotice`) stops the run at the next step every process agrees on, or where the
         update window that step is inside closes. That step's state and data position are written, the final
         validation is skipped, and fit raises `Preempted`, which ends the program with status 143 unless
@@ -1350,8 +1352,8 @@ class Trainer(Generic[Loss, Effects]):
         examples: int | None = None,
         max_tokens: int | None = None,
         log_every: int | str | Counted = 100,
-        eval_every: int | str | Counted | None = None,
-        checkpoint_every: int | str | Counted | datetime.timedelta | None = None,
+        eval_every: int | str | Counted | AtSteps | None = None,
+        checkpoint_every: int | str | Counted | AtSteps | datetime.timedelta | None = None,
         checkpoint_final: bool = True,
         metrics: Sequence[Metric] = (),
         preview: bool = False,
@@ -2080,7 +2082,7 @@ class Trainer(Generic[Loss, Effects]):
             (evaluation_due or pausing) and run.ends_here(interval))
         paused = not ending and pausing
         saving = not ending and (paused or run.checkpoint_due)
-        scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
+        scoring = plan.scoring(due, evaluation_due, saved=paused or run.checkpoint_due, paused=paused)
         # A preemption or evaluation failure before the branch completes resumes this step to run it first
         # (`Checkpoints.cooling`); at the run's last step, after its final save (`_wind_down`). Points due
         # together are one branch.
@@ -2090,18 +2092,18 @@ class Trainer(Generic[Loss, Effects]):
         branch = None if branch_due is None else branch_due.pending(current, self.accumulation)
         observe_due = plan.observe is not None and (plan.observe.due(current) or ending)
         if (bool(self.phase_passes.device)
-                and (branch is not None or evaluation_due or scored or saving or observe_due)):
+                and (branch is not None or evaluation_due or scoring.scored or saving or observe_due)):
             read_taken(self, run)
             interval.check_finite(current, self._display)
         if branch is not None and checkpoints is not None:
             # Kept once at the step boundary, agreed across processes before any due save, midway evaluation,
             # or cooldown wait makes the step look complete without its pending branch (rows 17837, 18747).
             agreed("cooldown record", lambda: checkpoints.cooling(branch))
-        if not ending and (evaluation_due or scored or branch is not None):
+        if not ending and (evaluation_due or scoring.scored or branch is not None):
             self._landed_first(plan, run, interval, state, position, due=saving, full=paused)
-        if not ending and (evaluation_due or scored):
-            evaluation_due, state = self._midway(plan, run, interval, state, shardings, position, due,
-                                                 evaluation_due=evaluation_due, scored=scored, paused=paused)
+        if not ending and (evaluation_due or scoring.scored):
+            evaluation_due, state = self._midway(plan, run, interval, state, shardings, position,
+                                                 evaluation_due=evaluation_due, scoring=scoring)
         evaluated = run.evaluation
         scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
         if ending:
@@ -2118,7 +2120,7 @@ class Trainer(Generic[Loss, Effects]):
         stopping = paused or cut or (not ending and run.notice.reached() and not occupied(state.window))
         if not ending:
             self._saves(plan, run, interval, state, position, scores, evaluation_due=evaluation_due,
-                        full=stopping)
+                        full=stopping, scoring=scoring)
         if plan.observe:
             with run.held():
                 plan.observe.at(current, state)
@@ -2167,18 +2169,16 @@ class Trainer(Generic[Loss, Effects]):
                                   {**plan.dataset.statistics(), **interval.consumption(self._shape.examples)})
 
     def _midway(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
-                shardings: Placement[TrainState], position, due: Sequence[str], *, evaluation_due: bool,
-                scored: bool, paused: bool) -> tuple[bool, TrainState]:
-        """The step's midway evaluation, of the suites `due` and those its save's scores read (`scored`),
-        after any due saves have landed at the shared step boundary (`_landed_first`): whether it scored a
-        due evaluation (`evaluation_due`), and the state back. An evaluation of suites whose programs no warm
-        or earlier evaluation compiled at this rung compiles them on the live path, beside the step's buffers
-        and the communicators' outside XLA's pool, where no warm beside training could (`_warmed`; row 17535:
-        an 8 x B300 run's first one ran out of memory with no checkpoint behind it): the step saved whole and
-        landed first, else not run."""
+                shardings: Placement[TrainState], position, *, evaluation_due: bool,
+                scoring: Scoring) -> tuple[bool, TrainState]:
+        """The step's midway evaluation, of the suites its `scoring` runs, after any due saves have landed at
+        the shared step boundary (`_landed_first`): whether it scored a due evaluation (`evaluation_due`), and
+        the state back. An evaluation of suites whose programs no warm or earlier evaluation compiled at this
+        rung compiles them on the live path, beside the step's buffers and the communicators' outside XLA's
+        pool, where no warm beside training could (`_warmed`; row 17535: an 8 x B300 run's first one ran out
+        of memory with no checkpoint behind it): the step saved whole and landed first, else not run."""
         checkpoints, current = self.checkpoints, run.current
-        ranked = plan.saved_suites(paused=paused) if scored else ()
-        names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
+        names = scoring.suites
         rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
         run.wait_for_evaluation(interval)
         if checkpoints is not None and not run.scores_compiled(rung, suites):
@@ -2213,18 +2213,21 @@ class Trainer(Generic[Loss, Effects]):
 
     def _saves(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position,
                scores: Mapping[str, float], *, evaluation_due: bool, final: bool = False,
-               full: bool = False) -> None:
-        """Resolve cadence, ranking, stopping and unconditional final saves in one place; with `full`,
-        the step's save holds the whole state and the data position, as a pause's must."""
+               full: bool = False, scoring: Scoring | None = None) -> None:
+        """Resolve cadence, ranking, stopping and unconditional final saves in one place; with `full`, the
+        step's save holds the whole state and the data position, as a pause's must. `scores` rank and count
+        for the policies the step's `scoring` names (`FitPlan.scoring`), every one at the end's evaluation."""
         checkpoints, current = self.checkpoints, run.current
         ranked = checkpoints is None or checkpoints.keep.ranked
-        ranking = rankings(plan.best, scores, validation=next(iter(plan.suites)) if plan.validation else None,
+        scoring = scoring or plan.scoring((), evaluating=True, saved=False, paused=False)
+        ranking = rankings(plan.best, scores, scoring.ranks,
+                           validation=next(iter(plan.suites)) if plan.validation else None,
                            declared=plan.declared, objective=self.objective, implicit=ranked)
         if plan.held_best and evaluation_due:
             run.best.offer(ranking, dataclasses.replace(state, compute=None))
         winners = checkpoints._candidates(ranking) if (
             evaluation_due and checkpoints is not None and (plan.checkpoint_every or plan.best)) else ()
-        if not run.stopped and scores and plan.plateaued(run, scores):
+        if not run.stopped and scores and scoring.stops and plan.plateaued(run, scores):
             self._take(plan, run, interval, state, unlogged=True)
             run.stopped = True
             run.stop_control['stop_reason'] = 'validation plateau'
@@ -2270,8 +2273,6 @@ class Trainer(Generic[Loss, Effects]):
                 and all(rank.weights_only for rank in winners) and not run.ends_here(interval))
         if persistent:
             run.last_checkpoint, run.saved = time.perf_counter(), (current, frozenset(scores))
-        elif run.checkpoint_due and isinstance(plan.checkpoint_every, datetime.timedelta):
-            run.last_checkpoint = time.perf_counter()
 
     def _wind_down(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                    shardings: Placement[TrainState], position, profiler: Profiler | None) -> TrainState:

@@ -38,6 +38,7 @@ from dew.nn.programs import (
     ordered_reshape,
     own_preset,
 )
+from dew.nn.residuals import offered_p
 
 
 def canonical(closed: jcore.Jaxpr) -> jcore.Jaxpr:
@@ -246,9 +247,10 @@ def _folded(equation: jcore.JaxprEqn, operands: list) -> list | None:
     return None if made is None else [np.broadcast_to(np.asarray(made[0]), shape)]
 
 
-VALUE_IDENTITIES = (primitives.name_p,)
-"""The equations whose value is their operand's (a checkpoint's name), which `_normal` reads through: what
-they change is a schedule, never the value compared. A gradient's stop is no identity (`BARRIERS`)."""
+VALUE_IDENTITIES = (primitives.name_p, offered_p)
+"""The equations whose value is their operand's (a checkpoint's name, a residual its producer offers beside
+it, `dew.nn.residuals.offer`), which `_normal` reads through: what they change is a schedule or a plan's
+price, never the value compared. A gradient's stop is no identity (`BARRIERS`)."""
 
 
 NARROW = frozenset(map(jnp.dtype, (jnp.bfloat16, jnp.float16)))

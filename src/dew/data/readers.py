@@ -100,6 +100,11 @@ class _Host(_CheckpointableMapping):
             raise TypeError("host-stage parent has no global order")
         return self._global.order
 
+    def reads_alike(self, plan: Mapping[str, object], records: int) -> bool:
+        if self._global is None:
+            raise TypeError("host-stage parent has no global plan")
+        return self._global.reads_alike(plan, records)
+
 
 class _CanonicalPass(Iterator[Batch]):
     def __init__(self, reader: Reader, partition: DataPartition, batch: int):
@@ -333,6 +338,17 @@ class _PerShare(Forwarding, Iterator[Batch]):
         """Its positions naming `rules`, the rules its read's lowering took (`dew.data.plan.lowered`)."""
         self._named_record = self._plan_record if not rules else SharedMapping.of(
             dict(lowered(dict(self._plan_record), rules)))
+
+    def reads_alike(self, plan: Mapping[str, object], records: int) -> bool:
+        """Whether this share's read makes again the rows a saved `plan` made (`plan_alike`), lowered under
+        its dealing to name its rules, none of it started or restored; a share's read lowers alike at any
+        record (`records`)."""
+        from dew.data.balance import plan_dealing
+        from dew.data.plan import plan_alike
+
+        del records
+        made = self._open(balance_dealing=plan_dealing(plan))
+        return plan_alike(self._base_plan, plan, self._resume, made.rules)
 
     def set_state(self, state: bytes) -> None:
         # Read whole before its kind is compared with this read's: a damaged position is damage, never the
