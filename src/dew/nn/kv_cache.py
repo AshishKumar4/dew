@@ -272,8 +272,27 @@ def stated(spec: Mapping[str, object], name: str, shape: tuple[int, ...],
 
 
 _STAGED: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_staged_decode", default=False)
-_HELD: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("dew_held_rows", default=None)
 """Whether a decode call keeps each state it overwrites after every token it feeds (`staged`)."""
+_HELD: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("dew_held_rows", default=None)
+_REACH: contextvars.ContextVar[int | None] = contextvars.ContextVar("dew_cache_reach", default=None)
+"""The slots of each row a call's reads take at most (`reaching`), None for every slot the cache holds."""
+
+
+@contextlib.contextmanager
+def reaching(slots: int | None) -> Iterator[None]:
+    """Within the block, every read of a cache's stores (`KVStore`) takes each row's first `slots` slots
+    alone: a paged pool's through each row's first pages of its table, a dense cache's slot leaves
+    (`SlotLeaf`) their entries within them. A serving step whose rows hold at most `slots` tokens after it
+    (the server's host knows each row's extent) reads, scores and attends that much, not the whole capacity:
+    a QSA layer's indexer scores `slots / ratio` windows, and one whose rows hold no more than its budget
+    reads every key as plain attention does. None reads every slot. The caller states it, a static choice of
+    its program: no row writes or reads past it."""
+    token = _REACH.set(slots)
+    try:
+        yield
+    finally:
+        _REACH.reset(token)
+
 
 STAGED = "staged_cache"
 """The collection a staged call (`staged`) keeps each cache leaf it overwrites in, after every token it
@@ -1136,6 +1155,14 @@ class KVStore:
         """The layer's leaf `name`, read where its run's bank holds it, if one does (`Banked`)."""
         return cache_leaf(self.module, name)
 
+    def _table(self) -> jax.Array:
+        """A paged store's rows' tables `[rows, pages]` as its reads take them: each row's first pages that
+        hold the slots the call reaches (`reaching`), every page a row holds where it reaches them all. A
+        write indexes the whole table (`_paged`), so a token past the reach is never silently dropped."""
+        table, reach = self._get(TABLE), _REACH.get()
+        assert self.layout.page_size is not None, "only a paged store keeps a table"
+        return table if reach is None else table[:, :-(-reach // self.layout.page_size)]
+
     def _put(self, name: str, value: jax.Array | Banked) -> None:
         if not self.opening:
             self.module.put_variable("cache", name, value)
@@ -1322,16 +1349,19 @@ class KVStore:
         `[rows, K]` alone, `[rows, K, *shape]`, read through its pages where it is paged (no read of its
         other entries)."""
         held = self._get(name)
+        per, reach = dict(self.slot_leaves)[name].per, _REACH.get()
         if self.layout.page_size is None:
             if at is None:
+                # The runs within the call's reach alone (`reaching`): no entry past it is read.
+                held = held if reach is None else held[:, :reach // per]
                 return held if rows is None else held[rows]
             return _at_rows(held, at, rows)
-        per, size = dict(self.slot_leaves)[name].per, self.layout.page_size
+        size = self.layout.page_size
         if at is None:
             if size % per == 0:
                 return _gather_pages(held, self._tables(rows), 1)[:, :, 0]
             # Entries of runs a page boundary splits lie in their closing slots' pages, not in entry order.
-            count = self._get(TABLE).shape[1] * size // per
+            count = self._table().shape[1] * size // per
             at = jnp.broadcast_to(jnp.arange(count, dtype=jnp.int32),
                                   (self.rows if rows is None else rows.shape[0], count))
         page, offset = _entry_at(at, per, size)
@@ -1349,7 +1379,7 @@ class KVStore:
     def _tables(self, rows: jax.Array | None) -> jax.Array:
         """The rows' tables `[rows, pages a row]` indexing the whole pool (`_absolute`), of `rows` where
         given."""
-        table = self._absolute(self._get(TABLE))
+        table = self._absolute(self._table())
         return table if rows is None else table[rows]
 
     def _gathered_slots(self, name: str, scale_name: str, slots: jax.Array, rows: jax.Array | None
@@ -1424,7 +1454,7 @@ class KVStore:
         stored = self._get(name)
         scale = None if self.layout.quantized is None else self._get(scale_name)
         if self.layout.page_size is not None:
-            table = self._get(TABLE)
+            table = self._table()
             table, groups = (table, self.layout.groups) if rows is None else (table[rows], 1)
             stored = _gather_pages(stored, table, groups)
             scale = None if scale is None else _gather_pages(scale, table, groups)
@@ -1486,7 +1516,7 @@ class KVStore:
             keys, values = (pools[0], pools[-1]) if held is not None else self.read()
             return attention_decode.attend(query, keys, values, spans, hooks, interpret=interpret,
                                            sources=sources, scales=held, bounds=bounds)
-        table = self._absolute(self._get(TABLE))[sources]
+        table = self._absolute(self._table())[sources]
         # `[KV, P, page]` at each call row's pages: `[B, KV, keys]` (`template_quantized`'s).
         scales = None if held is None else (_rows_ordered(held[0], table), _rows_ordered(held[1], table))
         return attention_decode.attend(query, pools[0], pools[-1], spans, hooks, interpret=interpret,
@@ -1505,7 +1535,7 @@ class KVStore:
 
     def _gathered(self, pool: jax.Array) -> jax.Array:
         """Every row's slots of `pool` `[heads, pages, page_size, ...]`, as `[rows, capacity, heads, ...]`."""
-        return _gather_pages(pool, self._get(TABLE), self.layout.groups)
+        return _gather_pages(pool, self._table(), self.layout.groups)
 
     def case(self, query: jax.Array, *, softcap: float | None, arithmetic: bool, named: str,
              windowed: bool = False, sinks: bool = False) -> PagedCase:
@@ -1552,7 +1582,7 @@ class KVStore:
     def _slots(self) -> int:
         """The keys each row reads: its table's slots of pages, or a compact cache's capacity."""
         if self.layout.page_size is not None:
-            return self._get(TABLE).shape[1] * self.layout.page_size
+            return self._table().shape[1] * self.layout.page_size
         return self._get(self.payloads[0][0]).shape[1]
 
     def decode(self, query: jax.Array, lengths: jax.Array, kernel: PagedKernel,
@@ -1605,7 +1635,7 @@ class KVStore:
         bounded = (self._get(BOUND),) if kernel == 'template' else ()
         paged = self.layout.page_size is not None
         # A dense cache's rows its own, no table: its row indices stand in for one (unread).
-        table = self._absolute(self._get(TABLE)) if paged else jnp.zeros((query.shape[0], 0), jnp.int32)
+        table = self._absolute(self._table()) if paged else jnp.zeros((query.shape[0], 0), jnp.int32)
         arrays = (query, pools[0], pools[-1], lengths, table, *given, *sunk, *bounded, *scales)
         specs, queries = decode_specs(query.shape, paged=paged, starts=bool(given), sinks=bool(sunk),
                                       held=len(bounded) + len(scales))

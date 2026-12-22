@@ -7,6 +7,34 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A served row takes its pages as its draws reach them, as vLLM's blocks are taken, so short requests hold
+  short rows; a pool whose `PagedKV` names no `pages` starts at every slot's crossover of pages and doubles
+  as its rows need, and a pool at its most preempts the row seated last, which prefills its prompt and draws
+  again and draws on from them, its key, step, history and grammar as they were. `Server.from_task` with no
+  `cache` pages a model's rows itself where they are at least the crossover's (`SHARED_PAGES_FROM`) and the
+  model keeps keys to page. A decoding step reads each row to the power of two its slots reach, so a QSA
+  layer within its budget decodes as plain paged attention and a longer context scores its own windows, not
+  the capacity's. `Server.preempted` counts the rows preempted. Speculative blocks (`Speculative`) serve
+  over pages too, a server's own or a named `PagedKV` without a prefix cache: each row takes the pages its
+  call's blocks reach, a block's rejected keys left past its cursor in its own pages for its next block to
+  write again, and a preempted row seats again holding its last draw unfed, as its next block feeds it. A
+  request is admitted, seated and grown by its write footprint, its prompt and every draw but its last, so a
+  prompt that fills a pool's pages with a budget of one fits them; each part of a pool lays one null page
+  beside the pages `PagedKV` names, which every table entry past a row's pages names.
+- A gathered loop whose step holds bf16 compute copies of its fp32 masters gathers each matrix's copy
+  alone, its gradient still summed and reduce-scattered in fp32: the master gathered beside it, which no
+  forward read, was a collective XLA kept (a 12-layer block's attention and feed-forward masters, whole in
+  fp32, every step).
+- `LoRA.trained` (`--lora.trained`, PEFT's `modules_to_save`) trains modules of the base whole beside
+  the factors (a head, a looped decoder's `loop_bridge`): they train, merge, record, save under their own
+  names with `modules_to_save` in the config, and load back. An adapter adapts an expert bank
+  (`ExpertLinear`, `[experts, in, out]`), each expert its own factors (`[experts, in, r]`,
+  `[experts, r, out]`, split over the experts' axis as the bank is) added through the dispatch's grouped
+  products; a source that writes each expert apart (Mixtral's `experts.3.w1`) saves and loads each
+  expert's factors under its own PEFT names, and merging adds each expert's update into its own matrix.
+- A residual-read loop's later evaluations can bridge from the pass before (`ResidualReads.bridge_init`,
+  `bridge_rank`): each entry moves by its knots' gate toward the previous pass's end, aligned by a
+  calibrated map its caller sets and a trainable low-rank refinement.
 - How a batch's token fields lay out its rows moves from `dew.batch` to `dew.layout`: `Coordinates`,
   `coordinates`, `Forks`, `SegmentBound`, the document spans, starts and ranks, the prefix scans and
   blocks, the token-field readers (`token_layout`, `laid_coordinates`, `real_slots`, ...) and

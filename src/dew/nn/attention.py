@@ -1453,10 +1453,13 @@ def forward_mode_attention():
         yield
 
 
-def _named_context(out, resolved: str, output_hook, dropout_seed, mask_fill):
-    """Tag attention `out` with `Residual.CONTEXT` unless ungated template attention already tagged it with
-    `ATTENTION_KEPT` in the active rung's matching save/offload tier."""
-    coalesced = (resolved == 'template' and output_hook is None and dropout_seed is None
+def _named_context(out, resolved: str, output_hook, dropout_seed, mask_fill, quantized: str | None):
+    """Tag attention `out` with `Residual.CONTEXT` unless the template's differentiated forward
+    (`attention_route._attend_forward`) already tagged it `ATTENTION_KEPT` in the active rung's matching
+    save/offload tier: an ungated call the template runs as its own attention, not a quantized model's
+    (`quantized`, `quantized_rule`: `attention_quantized.attend`, whose forward keeps no `ATTENTION_KEPT`,
+    its context the rung's to save or offload as named, row 19290)."""
+    coalesced = (resolved == 'template' and not quantized and output_hook is None and dropout_seed is None
                  and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
                  and coalesced_context())
     return out if coalesced else checkpoint_name(out, Residual.CONTEXT)
@@ -1578,7 +1581,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         out = _filled(ran, filled, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
                       softcap=softcap, precision=precision, dropping=dropout_seed is not None)
     out = out if hooked or output_hook is None else _output_applied(out, output_hook)
-    return _named_context(out, resolved, output_hook, dropout_seed, mask_fill) if context_named else out
+    return _named_context(out, resolved, output_hook, dropout_seed, mask_fill,
+                          quantized_rule(sinks is not None, bool(dropout_rate))) if context_named else out
 
 
 class _Arms(NamedTuple):

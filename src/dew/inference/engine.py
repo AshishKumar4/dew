@@ -173,6 +173,12 @@ class Waiting[T]:
             self.check()
             self.queue.append(request)
 
+    def returned(self, request: T) -> None:
+        """Queue `request` first, under the lock a submission appends under: one a step took and gave back (a
+        row a full pool preempted, `dew.inference.Server`), older than every request waiting."""
+        with self._lock:
+            self.queue.appendleft(request)
+
     def check(self) -> None:
         """Refuse a submission or a step once the kind failed, naming the failure."""
         if self.failure is not None:

@@ -825,7 +825,8 @@ def _named_gather(operand: jax.Array, *, spec: jax.sharding.PartitionSpec) -> ja
 
 
 def narrowly(move: Callable[[jax.Array], jax.Array], operand: jax.Array,
-             dtype: jax.typing.DTypeLike | None, *, copied: bool = False) -> jax.Array:
+             dtype: jax.typing.DTypeLike | None, *, copied: bool = False, copy: jax.Array | None = None
+             ) -> jax.Array:
     """`move(operand)`, a move of `operand`'s elements between devices (a gather: no arithmetic), its bits in
     `dtype` alone where `dtype` is a float narrower than `operand`'s: its value `operand` rounded to `dtype`
     and held in `operand`'s dtype, what a reader computing in `dtype` reads of it bit for bit, and its
@@ -835,25 +836,29 @@ def narrowly(move: Callable[[jax.Array], jax.Array], operand: jax.Array,
     (`gathered_over`). `copied`, where a step's copy of `operand` takes the narrowing's place once a plan
     holds one (a looped block's gathered read, handed the copy): the cast is a narrowing read
     (`NARROW_READ`), which a plan copies; else (a dispatch's gather, which reads the master) it is none, so no
-    plan holds a copy no read takes (row 16824)."""
+    plan holds a copy no read takes (row 16824). `copy`, the step's copy of `operand` in `dtype` where the
+    caller holds one (`dew.nn.copies`, `operand`'s cast bit for bit): moved in the cast's place, so no read
+    of `operand` moves it, its derivative still `operand`'s and none the copy's."""
     if dtype is None or not narrower(jnp.dtype(dtype), operand.dtype):
         return move(operand)
-    return _narrow_move(move, operand, jnp.dtype(dtype), copied)
+    return _narrow_move(move, operand, jnp.dtype(dtype), copied, copy)
 
 
 def _moved_narrow(move: Callable[[jax.Array], jax.Array], operand: jax.Array, dtype: jnp.dtype,
-                  copied: bool) -> jax.Array:
+                  copied: bool, copy: jax.Array | None) -> jax.Array:
     from dew.nn.protocols import NARROW_READ
 
-    # The narrowing a step's copy of the operand would stand in for, marked on the cast itself where it does.
-    with jax.named_scope(NARROW_READ) if copied else contextlib.nullcontext():
-        narrowed = operand.astype(dtype)
-    return move(narrowed).astype(operand.dtype)
+    if copy is None:
+        # The narrowing a step's copy of the operand would stand in for, marked on the cast itself where it
+        # does.
+        with jax.named_scope(NARROW_READ) if copied else contextlib.nullcontext():
+            copy = operand.astype(dtype)
+    return move(copy).astype(operand.dtype)
 
 
 _narrow_move = bind(
     Statement("test_a_stored_expert_primal_holds_every_order", nondiff_argnums=(0, 2, 3),
-              meaning=lambda move, operand, dtype, copied: move(operand)),
+              meaning=lambda move, operand, dtype, copied, copy: move(operand)),
     Realization(_moved_narrow, kind=KernelGlue()))
 
 
@@ -917,7 +922,8 @@ def constrained[T](x: T, spec: jax.sharding.PartitionSpec | Callable[[], jax.sha
 
 
 def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Collection[str], *,
-                  reduced: bool = True, dtype: jax.typing.DTypeLike | None = None) -> jax.Array:
+                  reduced: bool = True, dtype: jax.typing.DTypeLike | None = None,
+                  copy: jax.Array | None = None) -> jax.Array:
     """`x`, placed as `spec`, gathered whole over `axes`, Explicit axes of the mesh in context
     (`explicit_over`), and a matrix reduced over them (`PartitionSpec`'s `reduced`): every device holds the
     one copy, and a gradient reaching it through a product stays unreduced, each use's partial sum added
@@ -928,7 +934,9 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     split reads, which JAX types no reduced operand of), is held replicated over `axes`, so each of its uses
     reduces its gradient as an Auto axis would. `dtype`, the narrower float a reduced matrix's every reader
     computes it in where the caller knows one: its shards gathered in it (`narrowly`), the copy what those
-    readers read and its partial sums still added and reduce-scattered in `x`'s dtype.
+    readers read and its partial sums still added and reduce-scattered in `x`'s dtype; `copy`, a step's copy
+    of `x` in `dtype` (`dew.nn.copies`), gathered in its place (`narrowly`'s `copy`), so `x` itself never
+    moves however its reads read it.
     `x` is first placed over the Explicit axes as `spec` places it there (from a type placing it on the
     mesh the step traces): what `dew.nn.backbones.looping`'s gathered block reads."""
     mesh = jax.sharding.get_abstract_mesh()
@@ -936,7 +944,8 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     dropped = {axes} if isinstance(axes, str) else set(axes)
     aligned = handed_aligned_spec(spec, dropped & explicit)
     assert aligned is not None
-    placed = jax.sharding.reshard(x, kept_axes(aligned, explicit.__contains__))
+    lying = kept_axes(aligned, explicit.__contains__)
+    placed = jax.sharding.reshard(x, lying)
     kept = kept_axes(aligned, (explicit - dropped).__contains__)
     if x.ndim < 2 or not reduced:
         return jax.sharding.reshard(placed, kept)
@@ -966,12 +975,15 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
         _entry(tuple(axis for axis in mesh_axes(entry) if axis in shared_retained))
         for entry in placed_parts), reduced=frozenset(stacked))
 
-    def gathered(shard):
-        # A step's copy takes this narrowing's place once a plan holds one (`narrowly`'s `copied`).
-        return narrowly(functools.partial(_all_gathered, spec=own), shard, dtype, copied=True)
+    def gathered(shard, *copied):
+        # A step's copy takes this narrowing's place once a plan holds one (`narrowly`'s `copied`), and
+        # moves in its place where the caller hands it (`copy`).
+        return narrowly(functools.partial(_all_gathered, spec=own), shard, dtype, copied=True,
+                        copy=copied[0] if copied else None)
 
-    return jax.shard_map(gathered, in_specs=in_spec, out_specs=out_spec, axis_names=mapped,
-                         check_vma=False)(placed)
+    operands = (placed,) if copy is None else (placed, jax.sharding.reshard(copy, lying))
+    return jax.shard_map(gathered, in_specs=(in_spec,) * len(operands), out_specs=out_spec,
+                         axis_names=mapped, check_vma=False)(*operands)
 
 
 def stacked_axes(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Collection[str]
@@ -2008,25 +2020,26 @@ ADAPTER_RANK = "adapter_rank"
 
 LOW_RANK_FACTORS = ("lora_A", "lora_B")
 """The low-rank factors an adapted module holds beside its kernel (`dew.lora`): `lora_A` of shape
-`[in..., r]` and `lora_B` of `[r, out...]`, which it declares with the kernel's axes on each one's side
-of the rank (`factor_axes`)."""
+`[in..., r]` and `lora_B` of `[r, out...]`, an expert bank's each expert's (`[experts, in, r]` and
+`[experts, r, out]`), which it declares with the kernel's axes on each one's side of the rank
+(`factor_axes`)."""
 
 
-def factor_axes(kernel: LogicalAxes, factor: str, ndim: int) -> LogicalAxes | None:
+def factor_axes(kernel: LogicalAxes, factor: str, ndim: int, *, batch: int = 0) -> LogicalAxes | None:
     """The axes of a layer's low-rank `factor` (`LOW_RANK_FACTORS`) of `ndim` dimensions, under a
-    kernel declared `kernel`: `lora_A`'s are the kernel's leading `ndim - 1` axes, its inputs, then
-    `ADAPTER_RANK`; `lora_B`'s `ADAPTER_RANK` then the kernel's trailing `ndim - 1`, its outputs; none
-    under a kernel its module names no axes of (`kernel` empty). Read off the factor alone, so a tree
-    holding one factor without the other (an optimizer's masked partition, a parameter group) declares
-    it as the whole adapter does."""
-    sides = ndim - 1
+    kernel declared `kernel` whose leading `batch` axes each factor holds too (an expert bank's experts):
+    `lora_A`'s are those and the kernel's input axes after them, then `ADAPTER_RANK`; `lora_B`'s those,
+    `ADAPTER_RANK`, then the kernel's trailing output axes; none under a kernel its module names no axes
+    of (`kernel` empty). Read off the factor alone, so a tree holding one factor without the other (an
+    optimizer's masked partition, a parameter group) declares it as the whole adapter does."""
+    sides = ndim - 1 - batch
     if not kernel:
         return None
-    if not 0 < sides < len(kernel):
+    if not 0 < sides < len(kernel) - batch:
         raise ValueError(f"a {factor} of {ndim} dimensions does not split a kernel declared {kernel}")
     if factor == "lora_A":
-        return (*kernel[:sides], ADAPTER_RANK)
-    return (ADAPTER_RANK, *kernel[len(kernel) - sides:])
+        return (*kernel[:batch + sides], ADAPTER_RANK)
+    return (*kernel[:batch], ADAPTER_RANK, *kernel[len(kernel) - sides:])
 
 
 def looked_up(path, ndim: int) -> bool:

@@ -280,6 +280,30 @@ class WeightLayout:
         value = value.reshape(self.shape)
         return value if self.dtype is None else value.astype(self.dtype)
 
+    def restored(self, tensor: np.ndarray, shapes: Sequence[tuple[int, ...]]) -> list[np.ndarray]:
+        """The leaves of `shapes`, each of `paths` in order (an expert's slice of each, past its expert
+        axis, where `expert_index` is set), whose export is `tensor`: `export`'s inverse, its padding
+        dropped, its transpose undone and its concatenation split, each leaf's share of every chunk its
+        own where it interleaves them (`chunks`)."""
+        if tensor.shape != self.shape:
+            raise ValueError(f"{self.name} stores {self.shape}, not {tensor.shape}")
+        if len(shapes) != len(self.paths):
+            raise ValueError(f"{self.name} is built of {len(self.paths)} leaves, not {len(shapes)}")
+        axis = 0 if self.concatenate is None else self.concatenate % len(shapes[0])
+        sizes = [shape[axis] for shape in shapes]
+        joined = (*shapes[0][:axis], sum(sizes), *shapes[0][axis + 1:])
+        order = self.transpose or tuple(range(len(joined)))
+        moved = tuple(joined[index] for index in order)
+        value = np.asarray(tensor).reshape(-1)[:math.prod(moved)].reshape(moved) if self.padded else (
+            np.asarray(tensor).reshape(moved))
+        value = value.transpose(np.argsort(order))
+        if self.concatenate is None:
+            return [value.reshape(shapes[0])]
+        runs = self.chunks or 1
+        value = value.reshape(*joined[:axis], runs, -1, *joined[axis + 1:])
+        parts = np.split(value, np.cumsum([size // runs for size in sizes])[:-1], axis=axis + 1)
+        return [part.reshape(shape) for part, shape in zip(parts, shapes, strict=True)]
+
     def restore(self, tensor: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
         """Return the leaf of `shape` whose export is `tensor`.
 

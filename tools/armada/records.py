@@ -180,6 +180,7 @@ class Epoch(str):
 
     base: str | None = None
     reds: tuple[str, ...] = ()
+    outbox_gens: tuple[int, ...] = ()
 
 
 RED_CHAIN = 16
@@ -225,6 +226,9 @@ def epoch(python: str, row_name: str, held: str, common: str, token: str,
     if isinstance(reds, list) and reds and all(isinstance(red, str) for red in reds) and (
             found.get("base") is None or isinstance(found.get("base"), str)):
         current.base, current.reds = found.get("base"), tuple(reds)
+    outbox_gens = found.get("outbox_gens")
+    if isinstance(outbox_gens, list) and all(isinstance(g, int) and not isinstance(g, bool) for g in outbox_gens):
+        current.outbox_gens = tuple(outbox_gens)
     return current, tag
 
 
@@ -276,6 +280,8 @@ def begun(python: str, row_name: str, held: str, common: str, token: str, after:
             if len(reds) > RED_CHAIN:
                 base, reds = reds[-RED_CHAIN - 1], reds[-RED_CHAIN:]
             body.update(base=base, reds=reds)
+        if prior is not None and (kept_gens := getattr(prior, "outbox_gens", ())):
+            body["outbox_gens"] = list(kept_gens)
         try:
             with store(token).request("PUT", epoch_key(python, row_name, held, common), headers=condition,
                                       body=json.dumps(body).encode(), until=until):

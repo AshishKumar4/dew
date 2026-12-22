@@ -32,7 +32,14 @@ from affine_run import Replaying
 from flax import linen as nn
 from interop_support import extract_fixture, tiny_pipeline
 from model_support import assert_forwards_alike, attending, flat_tree
-from reference_error import as_given, assert_as_exact, indexed_recording, recording, widened
+from reference_error import (
+    as_given,
+    assert_as_exact,
+    assert_fp32_reduction_bound,
+    indexed_recording,
+    recording,
+    widened,
+)
 from safetensors.numpy import load_file
 from tool_support import run_from
 
@@ -945,3 +952,157 @@ def test_an_adapted_dense_on_a_gpu_takes_its_inputs_forward_mode_derivative_thro
         out, tangent = jax.eval_shape(tangent_of, x)
     assert ("low_rank", "fused") in {(route.choice, route.kernel) for route in found}, found
     assert out.shape == tangent.shape == (3, 6)
+
+
+def _looped_experts(**loop) -> CausalTransformer:
+    """A two-layer decoder 32 wide of four experts, two a token, looped three passes (`Loop`'s `loop` fields
+    beside), each later pass entered through a bridge from the pass before it (`ResidualReads.bridge_init`,
+    the loop's `loop_bridge`)."""
+    from model_support import TINY_DECODER
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import PassReads, ResidualReads
+
+    rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
+    return CausalTransformer(**{"vocab_size": 37, **TINY_DECODER, "tie_embeddings": False,
+                                "mixture": Mixture(experts=4, top_k=2),
+                                "loop": Loop(3, step_norm=False, rule=rule, **loop)})
+
+
+def test_an_adapter_naming_one_tensor_of_a_module_trains_it_beside_its_frozen_siblings():
+    """`LoRA.trained` naming one tensor of a module (`gate.pass_delta`, a looped mixture's router's offsets
+    by pass, `Loop.router_deltas`) trains that tensor alone, PEFT's `modules_to_save` naming it: its router's
+    kernel beside it stays the frozen base's, as no entry names the module whole; an entry naming the module
+    (`gate`) trains both; and one naming a model's own tensor (`loop_keys`) trains it beside its others."""
+    model = _looped_experts(router_deltas=True)
+    tokens = np.asarray(jax.random.randint(jax.random.key(0), (2, 8), 0, 37))
+    variables = nn.unbox(model.init(jax.random.key(1), tokens))
+    spec = LoRA(rank=2, modules=("gate_proj", "up_proj", "down_proj"), trained=("gate.pass_delta",))
+    alone = spec.apply(model, variables, key=0)
+    assert alone.trained, alone.trained
+    assert {name.rpartition(".")[2] for name in alone.trained} == {"pass_delta"}, alone.trained
+    whole = dataclasses.replace(spec, trained=("gate",)).apply(model, variables, key=0)
+    assert {"pass_delta", "kernel"} <= {name.rpartition(".")[2] for name in whole.trained}, whole.trained
+    # A model's own tensor (a residual-read loop's identity keys) beside its own others (its core keys).
+    from model_support import TINY_DECODER
+
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    rule = ResidualReads(1, TimeReads(2), identity_keys=True, core_read=True)
+    keyed = CausalTransformer(**{"vocab_size": 37, **TINY_DECODER,
+                                 "loop": Loop(2, step_norm=False, rule=rule)})
+    held = nn.unbox(keyed.init(jax.random.key(1), tokens))
+    assert {"loop_keys", "loop_core_keys"} <= set(held["params"]), sorted(held["params"])
+    own = LoRA(rank=2, modules=("q_proj",), trained=("loop_keys",)).apply(keyed, held, key=0)
+    assert set(own.trained) == {"loop_keys"}, own.trained
+
+
+@attending("reference")
+def test_an_adapter_over_a_shared_expert_mixtures_banks_adds_its_zero_update_to_nothing():
+    """A mixture whose routes are summed after its shared experts' output (`Mixture.shared_features`: the
+    down projection's combine starts from it, `combined.Combined`'s `initial`), adapted at its banks, each
+    `B` zero as LoRA draws it: computes the base model's output bit for bit, the update joining each expert's
+    rows before their one combine (row 19312: the update's own combine added the shared output again). A
+    fused gated MLP named over the adapted banks is refused by name, as no fused product holds an update
+    (row 19313: it ran apart unsaid)."""
+    from model_support import TINY_DECODER
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.selection import KernelRefused
+
+    model = CausalTransformer(**{"vocab_size": 37, **TINY_DECODER, "tie_embeddings": False,
+                                 "mixture": Mixture(experts=4, top_k=2, shared_features=32)})
+    tokens = np.asarray(jax.random.randint(jax.random.key(0), (2, 8), 0, 37))
+    variables = nn.unbox(model.init(jax.random.key(1), tokens))
+    adapter = LoRA(rank=2, modules=("experts.gate_proj", "experts.up_proj", "experts.down_proj")).apply(
+        model, variables, key=0)
+    assert adapter.targets and all(path[-2] == "experts" for path in adapter.targets), adapter.targets
+    base = model.apply(variables, tokens)
+    np.testing.assert_array_equal(adapter.model.apply(adapter.variables, tokens), base)
+    with generation.chosen(gated_mlp="fused"), pytest.raises(KernelRefused) as refused:
+        adapter.model.apply(adapter.variables, tokens)
+    assert refused.value.first.code == "unadapted"
+
+
+def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_merges_and_saves_them(
+        tmp_path):
+    """An adapter over a looped decoder's expert banks (`ExpertLinear`: each expert its own factors, its
+    update two more of the dispatch's grouped products) that trains the loop's bridge and the layers'
+    routers whole (`LoRA.trained`, PEFT's `modules_to_save`): the Trainer moves every bank's factors, the
+    routers and the bridge's gate and refinement under AdamW's weight decay, its inputs dropped
+    (`LoRA.dropout`, a key a device's rows), and leaves the frozen base and the bridge's calibration (the
+    model's constants, which no optimizer holds) bitwise; its merge adds each
+    expert's update into its own matrix of the bank (`W_e + s A_e B_e`, within two float32 reductions of
+    its float64 sum) and keeps the trained leaves as trained; its record rebuilds it; and saved as PEFT
+    writes it (each bank's factors `[experts, r, in]` and `[experts, out, r]`, the bridge's tensors beside
+    them and named in `modules_to_save`), it loads over the base onto the model the Trainer left."""
+    from flax import traverse_util
+
+    from dew.registry import from_record, to_record
+
+    model = _looped_experts()
+    tokens = np.asarray(jax.random.randint(jax.random.key(0), (2, 9), 0, 37))
+    variables = nn.unbox(model.init(jax.random.key(1), tokens[:, :-1]))
+    adapter = LoRA(rank=2, modules=("gate_proj", "up_proj", "down_proj"), dropout=0.1,
+                   trained=("loop_bridge", "gate")).apply(model, variables, key=0)
+    banks = {path[1:] for path in adapter.targets if path[-2] == "experts"}
+    assert banks and len(banks) == len(adapter.targets), adapter.targets
+    routers = {name for name in adapter.trained if ".mlp.gate." in name}
+    assert routers and {name.partition(".")[0] for name in set(adapter.trained) - routers} == {"loop_bridge"}
+
+    rows = 2 * jax.device_count()
+    objective = LMObjective(adapter.model, tokens.shape[1] - 1, variables=adapter.variables, ema_decay=None)
+    trainer = Trainer(objective, optax.adamw(0.05, weight_decay=0.5), key=jax.random.key(3), mesh=MeshSpec(),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=2**30)))
+    initial = trainer.initial_state()
+    data = Loader(train=lambda partition: iter([{"text": tokens[np.arange(rows) % 2]}] * 3), val=None,
+                  records=rows, batch=rows)
+    state = trainer.fit(data, steps=3, log_every=3)
+    assert "align_matrix" in state.variables["constants"]["loop_bridge"]
+    for before, after in zip(*(jax.tree.leaves((tree.variables[FROZEN], tree.variables["constants"]))
+                               for tree in (initial, state)), strict=True):
+        np.testing.assert_array_equal(before, after)
+    before, after = (traverse_util.flatten_dict(tree.variables["params"]) for tree in (initial, state))
+    moved = {path for path in after if not np.array_equal(before[path], after[path])}
+    wanted = ({(*bank, factor) for bank in banks for factor in lora.FACTORS}
+              | {("loop_bridge", name) for name in ("gate_logit", "adapter_a", "adapter_b")}
+              | {tuple(name.split(".")) for name in routers if name.endswith(".kernel")})
+    assert wanted <= moved, sorted(wanted - moved)
+
+    trained = jax.tree.map(np.asarray, state.variables)
+    adapted = adapter.model.apply(trained, tokens[:, :-1])
+    merged = traverse_util.flatten_dict(adapter.merge(trained)["params"])
+    held = traverse_util.flatten_dict(thaw(trained)["params"])
+    for bank in banks:
+        kernel, a, b = (np.asarray(held[(*bank, name)], np.float64) for name in ("kernel", *lora.FACTORS))
+        scale = adapter.scale(adapter.targets[("params", *bank)])
+        # Each expert's sum of its rank's products, its kernel and its scale's product rounded beside them.
+        summed = kernel + scale * np.einsum("eir,ero->eio", a, b)
+        assert_fp32_reduction_bound(merged[(*bank, "kernel")], summed,
+                                    np.abs(kernel) + abs(scale) * np.einsum("eir,ero->eio", abs(a), abs(b)),
+                                    terms=a.shape[-1] + 2)
+    for path in wanted - {(*bank, factor) for bank in banks for factor in lora.FACTORS}:
+        np.testing.assert_array_equal(merged[path], held[path])
+    bank = sorted(banks)[0]
+
+    record = lora.installed_adapter(adapter.model)
+    assert from_record(lora.AdapterRecord, to_record(record, lora.AdapterRecord)) == record and record.trained
+    rebuilt = Adapter.recorded(record.apply(model), trained, record)
+    np.testing.assert_array_equal(rebuilt.model.apply(trained, tokens[:, :-1]), adapted)
+
+    adapter.save(trained, tmp_path)
+    config = json.loads((tmp_path / lora.PEFT_CONFIG).read_text())
+    assert config["modules_to_save"] == ["gate", "loop_bridge"], config
+    written = load_file(tmp_path / lora.PEFT_WEIGHTS)
+    name = lora.PEFT_PREFIX + ".".join(bank)
+    for factor in lora.FACTORS:
+        np.testing.assert_array_equal(written[f"{name}.{factor}.weight"],
+                                      np.transpose(held[(*bank, factor)], (0, 2, 1)))
+    np.testing.assert_array_equal(written[lora.PEFT_PREFIX + "loop_bridge.gate_logit"],
+                                  held[("loop_bridge", "gate_logit")])
+    loaded = LoRA.load(model, variables, tmp_path)
+    assert loaded.targets == adapter.targets and loaded.trained.keys() == adapter.trained.keys()
+    np.testing.assert_array_equal(loaded.model.apply(loaded.variables, tokens[:, :-1]), adapted)
