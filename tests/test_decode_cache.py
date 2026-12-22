@@ -39,16 +39,19 @@ SELECTING = {
                               "indexer_compress_ratio": 2}, {}),
     "qsa-watched": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 32,
                                       "indexer_compress_ratio": 2}, {}),
+    "qsa-alibi": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 16,
+                                    "indexer_compress_ratio": 2},
+                  {"position_embedding": "alibi", "num_nextn_predict_layers": 0}),
 }
 """Each mixer that selects among its cached keys by an indexer's own: its fields, and its decoder's. The
 k-pool keeps more pools than 32 slots hold, and six of QSA's queries more keys than a cache of 96; the
-watched one's budget holds every window of 32 slots, not of 96."""
+watched one's budget holds every window of 32 slots, not of 96; a biased one writes its selection out."""
 
 
 @attending("reference")
-@pytest.mark.parametrize("block", [None, 6], ids=["sampled", "speculative"])
-@pytest.mark.parametrize("page_size", [None, 4], ids=["dense", "paged"])
-@pytest.mark.parametrize("kind", list(SELECTING))
+@pytest.mark.parametrize("kind, page_size, block", [
+    *((kind, page_size, block) for kind in SELECTING if kind != "qsa-alibi" for page_size in (None, 4)
+      for block in (None, 6)), ("qsa-alibi", None, None)])
 def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot(kind, page_size, block):
     """A decoder whose layers select among their cached keys by an indexer's, over a cache of 96 slots, its
     prefill, its steps and its blocks of six candidates reading its rows' first 32 (`kv_cache.reaching`, a
@@ -71,8 +74,8 @@ def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_
 
     name, fields, overrides = SELECTING[kind]
     model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "max_seq_len": 96}, dtype="float32",
-                              mixer=mixers.build(name, **fields), num_nextn_predict_layers=1,
-                              kv_cache=KVCache(page_size=page_size), **overrides)
+                              mixer=mixers.build(name, **fields), kv_cache=KVCache(page_size=page_size),
+                              **{"num_nextn_predict_layers": 1, **overrides})
     params = model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32))
     policy = Sampling(temperature=0.0, strategy=None if block is None else Speculative(block=block))
     transforms, finishing, plan = policy.components()
