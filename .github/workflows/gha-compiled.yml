@@ -1,0 +1,102 @@
+name: Keep the test shards' compiled programs
+
+# A train's test shards (train-gha.yml) only read the caches of compiled programs: an unlanded or red commit writes none.
+# The commit a train tested is main's next tip as it is, so this push finds the shards run that tested it, by the commit
+# its title names, and joins the programs its shards left to their CPU classes' caches (tools/armada/compiled.py).
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: gha-compiled
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+      classes: ${{ steps.find.outputs.classes }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/train-gha.yml/runs?event=workflow_dispatch&per_page=100"
+          run=$(gh api "$runs" | jq -r --arg title "train-gha shards ${GITHUB_SHA::9}-shards-" \
+            '[.workflow_runs[] | select(.display_title | startswith($title))][0].id // empty')
+          classes='[]'
+          if [ -n "$run" ]; then
+            classes=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" --jq '.artifacts[].name' |
+              sed -n 's/^compiled-\(.*\)-[0-9]*$/\1/p' | sort -u | jq -Rnc '[inputs]')
+          fi
+          echo "run ${run:-none} left programs of $classes"
+          { echo "run=$run"; echo "classes=$classes"; } >> "$GITHUB_OUTPUT"
+
+  keep:
+    needs: find
+    if: needs.find.outputs.classes != '[]'
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      # One class at a time, its older programs dropped once its new are saved: past the repository's 10 GB GitHub
+      # would drop what was read longest ago, the environments and fixtures before the programs just restored here.
+      max-parallel: 1
+      matrix:
+        class: ${{ fromJson(needs.find.outputs.classes) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            tools/armada/compiled.py
+            uv.lock
+            locks/cpu.txt
+          sparse-checkout-cone-mode: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew-programs
+          key: &kept compiled-${{ matrix.class }}-${{ hashFiles('uv.lock', 'locks/cpu.txt') }}-${{ github.sha }}
+          restore-keys: |
+            compiled-${{ matrix.class }}-${{ hashFiles('uv.lock', 'locks/cpu.txt') }}-
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ needs.find.outputs.run }}
+          github-token: ${{ github.token }}
+          pattern: compiled-${{ matrix.class }}-*
+          path: ${{ runner.temp }}/left
+      - name: Join them to the class's programs
+        shell: bash
+        run: python3 tools/armada/compiled.py join ~/.cache/dew-programs "$KEPT_BYTES" "$RUNNER_TEMP"/left/*/compiled.tar
+        env:
+          # A class's programs plain, a twelfth of it as GitHub compresses them: the six classes share the
+          # repository's 10 GB with the environments and fixtures, 7 GB, that every shard starts from.
+          KEPT_BYTES: "4000000000"
+      - uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew-programs
+          key: *kept
+      - name: Drop the class's older programs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLASS: ${{ matrix.class }}
+          KEPT: *kept
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=compiled-$CLASS-&ref=$GITHUB_REF&per_page=100" --jq \
+            '.actions_caches | if any(.key == env.KEPT) then .[] | select(.key != env.KEPT) | .id else empty end' |
+            xargs -rI{} gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/{}"
