@@ -516,11 +516,12 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
     model, variables, _, tables = looked_up_model("engram")
     adapter = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=0)
     objective = LMObjective(adapter.model, 7, variables=adapter.variables, ema_decay=None)
-    tokens = (np.arange(16).reshape(2, 8) % VOCAB).astype(np.int32)
+    rows = jax.device_count()
+    tokens = (np.arange(8 * rows).reshape(rows, 8) % VOCAB).astype(np.int32)
     table = (FROZEN, *tables[0])
 
     def trained(layout: Layout):
-        data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=2, batch=2)
+        data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=rows, batch=rows)
         trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3),
                           advanced=TrainerAdvanced(layout=layout))
         return trainer.fit(data, steps=3, log_every=3)
