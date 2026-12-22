@@ -116,16 +116,18 @@ dtypes = pytest.mark.parametrize("dtype", DTYPES)
 def test_a_token_models_every_read_is_its_forward_and_writes_no_cache(name):
     """A token model's `logits`, its `logits_from_hidden`, its `output_table` contraction and its logits at
     another cache capacity agree bit for bit with its forward (its `logits` at both checkpoint dtypes for
-    decoders), neither `logits` nor `hidden_states` writes a `cache` or alters an allocated decode cache, and a
-    decoder's gradients through `logits` are its forward's, bit for bit. The reads a claim compares are one
+    decoders), neither `logits` nor `hidden_states` writes a `cache` or alters an allocated decode cache, and
+    a decoder's gradients through `logits` are its forward's, bit for bit. The reads a claim compares are one
     program's, where the same computation is one: op by op they were most of the test."""
     source, rows = loaded(name), tokens(name)
     model, variables = source.model, source.variables
     sized = model.with_cache_capacity(CAPACITY)
     table = model.apply(variables, method="output_table")
     # The matrix a loss contracts is one of the variables' own arrays, no copy of it.
-    assert table is None or any(table.matrix is leaf for leaf in jax.tree.leaves(variables))
-    cache = _programs(name, "model", tuple(_decoding(name).items())).allocated(variables) if model.causal else None
+    assert table is None or (isinstance(table, OutputTable)
+                             and any(table.matrix is leaf for leaf in jax.tree.leaves(variables)))
+    cache = (_programs(name, "model", tuple(_decoding(name).items())).allocated(variables)
+             if model.causal else None)
 
     @jax.jit
     def read(variables, cache):
@@ -140,7 +142,9 @@ def test_a_token_models_every_read_is_its_forward_and_writes_no_cache(name):
         reads["logits"] += [model.apply(variables, states, method="logits_from_hidden"),
                             sized.apply(variables, rows, method="logits")]
         if table is not None:
-            reads["logits"].append(model.apply(variables, method="output_table").logits(states))
+            traced = model.apply(variables, method="output_table")
+            assert isinstance(traced, OutputTable)
+            reads["logits"].append(traced.logits(states))
         if name in DECODERS:
             reads["logits"].append(model.apply(variables, rows))
         return reads, left
@@ -581,14 +585,15 @@ def test_a_denoiser_reads_the_text_interval_and_time_it_declares(architecture, r
     most of the test (ledger 3908).
     """
     model, sample, time, rest, conditions = denoiser(architecture, rng)
-    spanned, duration = isinstance(model, IntervalModel), jnp.full_like(time, 0.25)
+    texted, spanned, scaled = (isinstance(model, kind) for kind in (RequiresText, IntervalModel, TimeScaled))
+    duration = jnp.full_like(time, 0.25)
 
     def drawn(model, *given, **named):
         return model.init(rng, sample, time, *given, **named)
 
     # The variables' shapes, which a call is refused over as it is traced.
     shaped = jax.eval_shape(lambda: drawn(model, *rest, **conditions))
-    if isinstance(model, RequiresText):
+    if texted:
         text = conditions.get(model.text_keyword, rest[0] if rest else None)
         with pytest.raises(TypeError):
             jax.eval_shape(lambda variables: model.apply(variables, sample, time), shaped)
@@ -611,7 +616,7 @@ def test_a_denoiser_reads_the_text_interval_and_time_it_declares(architecture, r
     with pytest.raises(ValueError if spanned else TypeError):
         jax.eval_shape(lambda variables: called(model.clone(interval=False) if spanned else model, variables,
                                                 time, duration=duration), shaped)
-    if not spanned and not isinstance(model, TimeScaled):
+    if not spanned and not scaled:
         return
     model = model.clone(interval=True) if spanned else model
 
@@ -622,11 +627,11 @@ def test_a_denoiser_reads_the_text_interval_and_time_it_declares(architecture, r
             variables = moved_draw(model)
             spans = [called(model, variables, time, **given) for given in (
                 {}, {"duration": jnp.zeros_like(time)}, {"duration": duration})]
-        if isinstance(model, TimeScaled):
+        if scaled:
             # A model may keep its scale among its variables, so each scale's are its own draw.
-            scaled = [(model.clone(time_scale=scale), unit) for scale, unit in ((16.0, 1.0), (2.0, 8.0))]
+            units = [(model.clone(time_scale=scale), unit) for scale, unit in ((16.0, 1.0), (2.0, 8.0))]
             scales = [called(each, moved_draw(each), unit * time,
-                             **({"duration": unit * duration} if spanned else {})) for each, unit in scaled]
+                             **({"duration": unit * duration} if spanned else {})) for each, unit in units]
         return spans, scales
 
     spans, scales = reads(time, duration)
