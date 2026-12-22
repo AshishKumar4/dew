@@ -534,9 +534,9 @@ def conv_pieces(conv: Conv, key_heads: int, value_heads: int, key_width: int,
 def _split(convolved, conv: Conv, key_heads: int, value_heads: int, key_width: int, value_width: int):
     """A conv's channels `[rows, C]` as the queries and keys `[rows, Hk, Dk]` and the values `[rows, Hv,
     Dv]` they hold (`conv_pieces`): the one splitter the reference's conv and its one-tap form share."""
-    rows = convolved.shape[0]
+    leading = convolved.shape[:-1]
     pieces = conv_pieces(conv, key_heads, value_heads, key_width, value_width)
-    return tuple(convolved[:, first:first + heads * width].reshape(rows, heads, width)
+    return tuple(convolved[..., first:first + heads * width].reshape(*leading, heads, width)
                  for first, heads, width in (pieces[name] for name in 'qkv'))
 
 
@@ -810,24 +810,31 @@ def _values_erased(hooks: Hooks, given: dict, state, query, key, value, work):
     return jnp.sum(transposed * query[..., None, :], axis=-1), jnp.swapaxes(transposed, -1, -2)
 
 
-def _one_tap(hooks: Hooks, conv: Conv, operands: Step, given: dict, dtype, *, outputs: bool = True):
-    """`step` of a one-tap `conv`: its token scaled by the taps and activated in at least fp32, as the
-    launch's prologue sums one term, kept in that precision as the prologue keeps it, then the launch
-    without a conv, the output in the token's dtype unless `dtype` names another, the empty history
-    returned as it came; without `outputs` (a fold's), the state-only launch and no output."""
+def _untapped(hooks: Hooks, conv: Conv, operands: Step, given: dict) -> tuple[Hooks, Step]:
+    """A one-tap `conv`'s tokens (a decode token's `[rows, C]`, or a staged call's `[rows, S, C]`) scaled
+    by the taps and activated in at least fp32, as the launch's prologue sums one term, kept in that
+    precision as the prologue keeps it: the hooks and operands of the launch without a conv that steps
+    them, their history none, no token's depending on another's."""
     token = given['token']
     value_heads, key_width, value_width = given['state'].shape[1:]
     key_heads = _pieces(value_heads, key_width, value_width, token.shape[-1])
     work = at_least_fp32(token.dtype)
     pre = token.astype(work) * given['taps'][:, 0].astype(work)
     if conv.bias:
-        pre = pre + short_conv.conv_bias(given['conv_bias'].astype(work), (token.shape[0],))
+        pre = pre + short_conv.conv_bias(given['conv_bias'].astype(work), token.shape[:-1])
     query, key, value = _split(_activated(pre, conv), conv, key_heads, value_heads, key_width, value_width)
-    unconvolved = dataclasses.replace(operands, token=None, held=None, taps=None, conv_bias=None,
-                                      query=query, key=key, value=value)
+    return dataclasses.replace(hooks, conv=None), dataclasses.replace(
+        operands, token=None, held=None, taps=None, conv_bias=None, query=query, key=key, value=value)
+
+
+def _one_tap(hooks: Hooks, conv: Conv, operands: Step, given: dict, dtype, *, outputs: bool = True):
+    """`step` of a one-tap `conv` (`_untapped`), then the launch without a conv, the output in the token's
+    dtype unless `dtype` names another, the empty history returned as it came; without `outputs` (a fold's),
+    the state-only launch and no output."""
+    bare, unconvolved = _untapped(hooks, conv, operands, given)
     # The launch alone: the outer binding (`step`, `steps`) owns its meaning.
-    out, _, state = _launched(dataclasses.replace(hooks, conv=None), unconvolved,
-                              dtype=token.dtype if dtype is None else dtype, outputs=outputs)
+    out, _, state = _launched(bare, unconvolved, dtype=given['token'].dtype if dtype is None else dtype,
+                              outputs=outputs)
     return out, given['held'], state
 
 
@@ -883,14 +890,30 @@ def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outpu
         given = _joined(rows, parameters)
         if _referenced(hooks):
             return portable(rows, parameters)
-        if _held_whole(hooks, given):
-            return _launched(hooks, given, dtype=dtype, tokens=True, last=last, outputs=outputs)
-        return _in_turn(functools.partial(_launched, hooks, dtype=dtype, outputs=outputs), given, last=last,
-                        outputs=outputs)
+        held = given.held
+        if hooks.conv is not None and held is not None and held.shape[1] == 0:
+            # A one-tap conv's every token scaled first (`_untapped`), no history between them: the call's
+            # tokens stepped as one call without a conv, in one launch where it holds (row 19462: each token
+            # a launch of its own, its state read and written a token).
+            bare, unconvolved = _untapped(hooks, hooks.conv, given, read(hooks, given))
+            out, _, state = _stepped_tokens(bare, unconvolved, dtype=given.token.dtype if dtype is None
+                                            else dtype, last=last, outputs=outputs)
+            histories = held if last else jnp.broadcast_to(held, (state.shape[0], *held.shape))
+            return out, histories, state
+        return _stepped_tokens(hooks, given, dtype=dtype, last=last, outputs=outputs)
 
     stepped = bind(Statement("test_the_decode_step_holds_every_order", meaning=portable),
                    Realization(launched, launch=True))
     return stepped(*_parted(operands))
+
+
+def _stepped_tokens(hooks: Hooks, given: Step, *, dtype, last: bool, outputs: bool):
+    """`steps`' launches of `given`: one over every token where a program's shared memory holds its block
+    of the state (`_held_whole`), else a launch a token (`_in_turn`)."""
+    if _held_whole(hooks, given):
+        return _launched(hooks, given, dtype=dtype, tokens=True, last=last, outputs=outputs)
+    return _in_turn(functools.partial(_launched, hooks, dtype=dtype, outputs=outputs), given, last=last,
+                    outputs=outputs)
 
 
 def _in_turn(stepped, operands: Step, *, last: bool = False, outputs: bool = True):

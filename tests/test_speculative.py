@@ -521,6 +521,40 @@ def test_a_staged_verify_takes_the_fused_token_where_a_lone_tokens_wave_would_no
         assert decode_kernel(state, groups=16, fuses=True) == "step"
         assert decode_kernel(state, groups=16, fuses=True, tokens=4) == "fused"
 
+
+def test_a_one_tap_staged_verify_and_its_commit_step_their_tokens_in_one_launch():
+    """A gated delta net of a one-tap conv (`linear_conv_kernel_dim=1`, no history between its tokens), its
+    fused token named, lowered for an sm103: a staged verify of three tokens and a commit folding a part of
+    them each step their tokens in one launch a layer (`recurrence_steps`, the commit's state-only), every
+    token's conv scaled first, and none a launch a token (row 19462: its zero-width history held no block,
+    and each token ran a launch of its own, the state read and written a token)."""
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import reached_calls
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.sampling.text import decode_ops, prefill_state
+
+    mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
+                               linear_value_head_dim=128, linear_conv_kernel_dim=1)
+    model = decoder().clone(mixer=mixer, max_seq_len=16)
+    rows, block = 4, 3
+    ids = jnp.ones((rows, 8), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids)
+    state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(ids),
+                                                        decode_ops(model, params, 0, None))[0], params)
+
+    def committing(params, state, tokens, kept):
+        ops = decode_ops(model, params, 0, None)
+        after = ops.verify(state, tokens, jnp.ones(tokens.shape, bool), rebuilds=False, staging=True)[0]
+        return ops.commit(state, after, kept).cache
+
+    with generation.assumed("sm103"), generation.chosen(delta_decode="fused"):
+        lowered = jax.jit(committing).trace(params, state, jnp.zeros((rows, block), jnp.int32),
+                                            jnp.ones(rows, jnp.int32)).lower(lowering_platforms=("cuda",))
+    names = sorted({call.name.split("__l")[0] for call in reached_calls(lowered) if call.kind == "mosaic_gpu"
+                    and call.name.startswith("recurrence_step")})
+    assert names == ["recurrence_steps", "recurrence_steps_state"], names
+
 def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) run through the kernel a
     decode token takes on a GPU (`held_scan`'s `token`, `decode_kernel`), every token of the call in its one
