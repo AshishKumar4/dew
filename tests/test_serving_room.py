@@ -170,9 +170,10 @@ def test_each_group_of_a_mesh_moves_its_pages_and_states_on_its_own_devices():
     share = paged_rows(server).width
     places = jax.ShapeDtypeStruct((server.groups, share), jnp.int32)
     calls["read_entries"] = (programs.states, places)
-    calls["written_entries"] = (programs.states, places, jax.tree.map(
-        lambda leaf: jax.ShapeDtypeStruct((server.groups, *leaf.shape), leaf.dtype, sharding=programs._admitted),
-        entry_shapes(programs.states, share)))
+    held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
+        (server.groups, *leaf.shape), leaf.dtype, sharding=programs._admitted),
+        entry_shapes(programs.states, share))
+    calls["written_entries"] = (programs.states, places, held)
     for name in ("read_pages", "written_pages", "read_entries", "written_entries"):
         assert not collectives(made[name].executable(*calls[name])), name
 
