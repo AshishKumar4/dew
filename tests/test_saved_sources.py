@@ -2,6 +2,7 @@
 release `dew export` writes of the run's checkpoint (`dew.interop.saved_sources`), or a diffusion run's
 own sampling task, at the step its selection pins, which its record names."""
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -272,10 +273,7 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
     state, _ = trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
     source = tmp_path / "runs" / "first"
     assert not source_layout(saved_model(SavedRun.pinned(str(source)).record, None).build())
-    builds, build = [], ModelConfig.build
-    with monkeypatch.context() as counted:
-        counted.setattr(ModelConfig, "build",
-                        lambda config, **derived: builds.append(config) or build(config, **derived))
+    with counted_builds(monkeypatch) as builds:
         loaded = Pretrained.load(str(source), max_seq_len=2 * SEQ)
     # Built once to tell the run's kind and write its release, and once at the cache asked (row 19551).
     assert loaded.model.max_seq_len == 2 * SEQ and len(builds) == 2
@@ -366,14 +364,23 @@ class PluginBundle(Pretrained):
         raise ReadByPlugin
 
 
-class PluginTask:
-    """A plugin's saved task: a release of its own (`plan`), and the bundle a run starts from it as."""
-
-    plan = ReleasePlan.__new__(ReleasePlan)
+class SourceTask:
+    """A plugin's saved task that names the bundle a run starts from its native release as, and publishes no
+    release of its own."""
 
     @classmethod
     def from_saved(cls, run, **placing):
         return cls()
+
+    @classmethod
+    def source_kind(cls, run):
+        return PluginBundle
+
+
+class PluginTask(SourceTask):
+    """One that publishes a release of its own too (`plan`)."""
+
+    plan = ReleasePlan.__new__(ReleasePlan)
 
     @classmethod
     def unstated(cls, run):
@@ -382,9 +389,15 @@ class PluginTask:
     def release_plan(self):
         return self.plan
 
-    @classmethod
-    def source_kind(cls, run):
-        return PluginBundle
+
+@contextlib.contextmanager
+def counted_builds(monkeypatch):
+    """The models built of their records meanwhile (`ModelConfig.build`)."""
+    builds, build = [], ModelConfig.build
+    with monkeypatch.context() as counted:
+        counted.setattr(ModelConfig, "build",
+                        lambda config, **derived: builds.append(config) or build(config, **derived))
+        yield builds
 
 
 @pytest.mark.shared_setup("native_release_run")
@@ -399,7 +412,10 @@ def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(
     bundle of a family's layout, which refused the subclass, so no run continued it). The run itself reads as
     the same kind of source, built by its own task's reader, a subclass's among them, and is refused as
     another kind before it exports. Under a plugin's task it is exported by that task's own plan and read by
-    the bundle that task names (row 19550: a renamed method left such a task a generic release)."""
+    the bundle that task names (row 19550: a renamed method left such a task a generic release); under one
+    that publishes no release, its release is its model's in its family's layout, which that bundle is refused
+    before anything is exported (row 19567). A load at another cache size builds its backbone once, at that
+    size (row 19569)."""
     from dew.decision import DecisionObjective
     from dew.decision.sources import PretrainedDecision
     from dew.inference.models import ReleasedRun
@@ -422,6 +438,12 @@ def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(
         assert run_plan(SavedRun.pinned(str(source))) is PluginTask.plan
         with pytest.raises(ReadByPlugin):
             Pretrained.from_run(str(source))
+        patch.setattr(DecisionObjective, "saved_task", SourceTask)
+        with pytest.raises(ReadByPlugin):
+            Pretrained.from_run(str(source))
+        with pytest.raises(TypeError):
+            PluginBundle.load(str(source))
+        assert not (tmp_path / "unwritten" / "dew" / RELEASES).exists()
     assert isinstance(read_back, PretrainedDecision) and read_back.named_encoder == "named"
     monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
     saved = SavedRun.pinned(str(source))
@@ -431,10 +453,13 @@ def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(
     export_run(dataclasses.replace(saved, record={**saved.record, "model": to_record(subclass, ModelConfig)}),
                release)
     run = ReleasedRun.of(str(release))
-    loaded = PretrainedDecision.from_saved(run)
-    assert type(loaded.model) is Doubled and loaded.model.loop == Loop(2)
     shapes = PretrainedDecision.from_saved(dataclasses.replace(run, shapes=True))
     assert type(shapes.model) is Doubled
+    capacity = 2 * shapes.model.max_seq_len
+    with counted_builds(monkeypatch) as builds:
+        loaded = PretrainedDecision.load(str(release), max_seq_len=capacity)
+    assert type(loaded.model) is Doubled and loaded.model.loop == Loop(2)
+    assert loaded.model.max_seq_len == capacity and len(builds) == 1
     assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(shapes.variables))
     with pytest.raises(ValueError):
         loaded.export()

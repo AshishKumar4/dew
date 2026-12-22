@@ -115,14 +115,34 @@ def export_admitted(run: SavedRun, destination: str | Path, *, ema: bool | None 
             agreed_reading(lambda: _write_held(Path(target), run, ema) if publishes else None)
 
 
+def family_model(run: SavedRun, built: RunModel | None = None
+                 ) -> tuple[RunModel, SourceLayout] | Unwritable:
+    """`run`'s model, `built` where its caller built it, and its family's source layout
+    (`dew.interop.layouts.source_layout`), where that is what its release is written in; else why it is not:
+    its task publishes a release of its own (`ReleasedTask`), it records no model of Dew's, or no family's
+    layout states the one it records. Read off its record before its weights are: what the release is written
+    as (`run_plan`) and what a load of it reads it as (`saved_source`)."""
+    from dew.interop.layouts import Unwritable
+    from dew.objectives.base import ReleasedTask
+
+    task = run.objective.saved_task
+    if task is not None and issubclass(task, ReleasedTask):
+        return Unwritable("its task publishes a release of its own")
+    if "model" not in run.record:
+        return Unwritable("its run records no model of Dew's: its task rebuilds its own")
+    built = RunModel.of(run) if built is None else built
+    layout = built.layout
+    return layout if isinstance(layout, Unwritable) else (built, layout)
+
+
 def run_plan(run: SavedRun, *, ema: bool | None = None, mesh: MeshSpec | Mesh | None = None,
              layout: Layout | None = None, built: RunModel | None = None) -> ReleasePlan:
     """`run`'s release (`dew.interop.releases`): its task's own where it publishes one that states the run's
     model (`ReleasedTask.unstated`, a decision task's format), else the model in its family's source layout
-    where the family's layout states it (`dew.interop.layouts.source_layout`, `Pretrained.from_saved`), else
-    the run's native release, its step's declaration and variables beside the files its task keeps by the
-    step, which `dew.pipeline` loads as the run, and which states why no layout writes the model. Which of
-    them is read off the run's record before its weights are, its model `built` where its caller built it."""
+    where the family's layout states it (`family_model`, `Pretrained.from_saved`), else the run's native
+    release, its step's declaration and variables beside the files its task keeps by the step, which
+    `dew.pipeline` loads as the run, and which states why no layout writes the model. Which of them is read
+    off the run's record before its weights are, its model `built` where its caller built it."""
     from dew.interop.layouts import Unwritable
     from dew.interop.releases import ReleasePlan, native_plan
     from dew.objectives.base import ReleasedTask
@@ -134,12 +154,12 @@ def run_plan(run: SavedRun, *, ema: bool | None = None, mesh: MeshSpec | Mesh | 
         # Under the numerics its step trained in, as every load of the run builds it (`SavedRun.formed`).
         plan = why if why is not None else run.formed(
             task.from_saved(run, ema=ema, mesh=mesh, layout=layout)).release_plan()
-    elif "model" in run.record:
-        built = RunModel.of(run) if built is None else built
-        plan = built.layout if isinstance(built.layout, Unwritable) else built.bundle.kind.from_built(
-            built, ema=ema, mesh=mesh, layout=layout, param_dtype=None, on_host=False).release_plan()
+    elif isinstance(written := family_model(run, built), Unwritable):
+        plan = written
     else:
-        plan = Unwritable("its run records no model of Dew's: its task rebuilds its own")
+        model, _ = written
+        plan = model.bundle.kind.from_built(model, ema=ema, mesh=mesh, layout=layout, param_dtype=None,
+                                            on_host=False).release_plan()
     if isinstance(plan, ReleasePlan):
         return plan
     records = step_records(json_value(run.record, "artifact"), run.directory, run.step)
@@ -549,12 +569,11 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
         raise ValueError(f"{source} is a run's native release, which builds the model its run recorded; "
                          f"load it without {', '.join(given)}")
     run = replace(ReleasedRun.of(str(source)), shapes=not weights)
-    built = None if max_seq_len is None else RunModel.of(run, dtype, max_seq_len)
-    run = run if built is None else built.run
     # On the host, read into host arrays from storage, so no accelerator holds the weights on the way.
-    return saved_source(run, kind, source, "load", dtype=dtype, built=built).loaded(
+    return saved_source(run, kind, source, "load", dtype=dtype, max_seq_len=max_seq_len).loaded(
         run, ema=None, mesh=mesh, layout=layout, dtype=dtype,
-        param_dtype=None if param_dtype == "auto" else param_dtype, on_host=on_host and weights)
+        param_dtype=None if param_dtype == "auto" else param_dtype, on_host=on_host and weights,
+        max_seq_len=max_seq_len)
 
 
 @dataclass(frozen=True)
@@ -569,8 +588,7 @@ class RunModel:
     @classmethod
     def of(cls, run: SavedRun, dtype: DTypeLike | None = None, max_seq_len: int | None = None) -> Self:
         """`run`'s, computing in `dtype` and decoding through a cache of `max_seq_len` slots where given, as
-        every task sizes it (`dew.inference.tasks.cache_sized`: a learned position table keeps its rows), its
-        run's record then naming the model so sized for a task that builds its own from it (a decision's)."""
+        every task sizes it (`dew.inference.tasks.cache_sized`: a learned position table keeps its rows)."""
         from dew.inference.tasks import cache_sized, saved_model
 
         config = saved_model(run.record, dtype)
@@ -578,9 +596,8 @@ class RunModel:
         if max_seq_len is None:
             return cls(run, config, model)
         model = cache_sized(model, max_seq_len)
-        record = to_record(ModelConfig.from_model(model), ModelConfig)
-        run = replace(run, record={**run.record, "model": record})
-        return cls(run, saved_model(run.record, None), model)
+        sized = to_record(ModelConfig.from_model(model), ModelConfig)
+        return cls(run, saved_model({"model": sized}, None), model)
 
     @functools.cached_property
     def layout(self) -> SourceLayout | Unwritable:
@@ -606,45 +623,51 @@ class SavedSource[Loaded: Pretrained](NamedTuple):
     built: RunModel | None
 
     def loaded(self, run: SavedRun, *, ema: bool | None, mesh: MeshSpec | Mesh | None, layout: Layout | None,
-               dtype: DTypeLike | None, param_dtype: DTypeLike | None, on_host: bool) -> Loaded:
-        """`run`'s step as this kind (`Pretrained.from_saved`)."""
+               dtype: DTypeLike | None, param_dtype: DTypeLike | None, on_host: bool,
+               max_seq_len: int | None) -> Loaded:
+        """`run`'s step as this kind (`Pretrained.from_saved`), its model `built` at the cache it was asked
+        already, else built by the kind's own loader, which is asked for `max_seq_len` slots only where the
+        load is: one that sizes none refuses it."""
         if self.built is None:
+            sized = {} if max_seq_len is None else {"max_seq_len": max_seq_len}
             return self.kind.from_saved(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
-                                        param_dtype=param_dtype, on_host=on_host)
+                                        param_dtype=param_dtype, on_host=on_host, **sized)
         return self.kind.from_built(self.built, ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype,
                                     on_host=on_host)
 
 
 def saved_source[Loaded: Pretrained](run: SavedRun, kind: type[Loaded], source: str | Path, reader: str, *,
-                                     dtype: DTypeLike | None = None, built: RunModel | None = None,
+                                     dtype: DTypeLike | None = None, max_seq_len: int | None = None,
                                      released: bool = False) -> SavedSource[Loaded]:
     """The bundle `run`'s step is a source as, told by its record before any of its weights is read, its model
-    (`built` where its caller built it) computing in `dtype` where given: its task's own where its task names
-    one (`SourcedTask.source_kind`, a decision task's), else its model's (`RunModel.bundle`); or, `released`,
-    the bundle its release loads as (`run_plan`): where its family's layout is that release, a model attending
-    both ways as the config the layout writes reads back, a plain decoder where the family states no mask id.
-    Every reader of a saved run asks it, `source` and `reader` the ones a refusal names: a run that is no
-    `kind`, or whose record names no model of Dew's."""
+    computing in `dtype` through a cache of `max_seq_len` slots where given: its task's own where its task
+    names one (`SourcedTask.source_kind`, a decision task's), else its model's (`RunModel.bundle`); or,
+    `released`, the bundle its release loads as: where its family's layout is that release (`family_model`),
+    whatever its task names, its model's, one attending both ways as the config the layout writes reads back,
+    a plain decoder where the family states no mask id. Every reader of a saved run asks it, `source` and
+    `reader` the ones a refusal names: a run that is no `kind`, or whose record names no model of Dew's."""
     from dew.interop.hf_decoders import translate_config
     from dew.interop.layouts import Unwritable
     from dew.interop.pretrained import decoder_kind
-    from dew.objectives.base import ReleasedTask, SourcedTask
+    from dew.objectives.base import SourcedTask
 
     task = run.objective.saved_task
     found: type[Pretrained]
+    built = None
     if task is not None and issubclass(task, SourcedTask):
-        found, built = task.source_kind(run), None
+        found = task.source_kind(run)
     elif "model" in run.record:
-        built = RunModel.of(run, dtype) if built is None else built
+        built = RunModel.of(run, dtype, max_seq_len)
         found = built.bundle.kind
-        # A task's own release is never its family's layout. No causal decoder reads as a masked one, so none
-        # is laid out, its tree traced, to be asked.
-        if released and not (task is not None and issubclass(task, ReleasedTask)) and vars(
-                built.model).get("causal") is False and not isinstance(built.layout, Unwritable):
-            found = decoder_kind(translate_config(built.layout.config))
     else:
         raise ValueError(f"{source} is a {run.objective.__name__} run, which records no model of Dew's and "
                          "declares no task a run starts from")
+    # A causal decoder's release reads as its run does, so it is not laid out, its tree traced, to be asked.
+    if released and (built is None or vars(built.model).get("causal") is False) and not isinstance(
+            written := family_model(run, built), Unwritable):
+        built, layout = written
+        found = (decoder_kind(translate_config(layout.config))
+                 if vars(built.model).get("causal") is False else built.bundle.kind)
     if not issubclass(found, kind):
         raise another_kind(found, kind, source, reader)
     return SavedSource(found, built)

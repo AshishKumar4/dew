@@ -130,10 +130,12 @@ def write_gguf(
     scaling: float | None = None,
     experts: dict[str, np.ndarray] | None = None,
     alignment: int | None = None,
+    raw: dict[str, np.ndarray] | None = None,
 ) -> None:
     """Write `tensors` as llama.cpp would: metadata, a byte-level BPE vocabulary, and
     every matrix in `qtype` (norms and biases stay F32, as llama.cpp keeps them), and an MoE
-    file's `experts` (`stacked_experts`); each tensor at a multiple of `alignment` bytes where given."""
+    file's `experts` (`stacked_experts`); each tensor at a multiple of `alignment` bytes where given, and
+    `raw` tensors' bytes as they are, stated as `qtype`."""
     writer = gguf.GGUFWriter(str(path), architecture)
     if alignment is not None:
         writer.add_custom_alignment(alignment)
@@ -171,6 +173,8 @@ def write_gguf(
             writer.add_tensor(gguf_name(name), q4_k(*value.shape, rng), raw_dtype=qtype)
         else:
             writer.add_tensor(gguf_name(name), gguf.quants.quantize(value, qtype), raw_dtype=qtype)
+    for name, value in (raw or {}).items():
+        writer.add_tensor(gguf_name(name), value, raw_dtype=qtype)
     for name in extra:
         writer.add_tensor(name, np.ones(HIDDEN // HEADS // 2, np.float32))
     writer.write_header_to_file()

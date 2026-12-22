@@ -155,16 +155,19 @@ class PretrainedDecision(Pretrained):
     @classmethod
     def from_saved(cls, run: "SavedRun", *, ema: bool | None = None, mesh: "MeshSpec | Mesh | None" = None,
                    layout: "Placement | None" = None, dtype: "DTypeLike | None" = None,
-                   param_dtype: "DTypeLike | None" = None, on_host: bool = False) -> Self:
+                   param_dtype: "DTypeLike | None" = None, on_host: bool = False,
+                   max_seq_len: int | None = None) -> Self:
         """The bundle of the task a decision run's step holds (its own `from_saved`, `of`): its head, layout,
-        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`). A run
-        of another task is refused before its weights are read, naming the kind it is (`saved_source`)."""
+        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`), its
+        backbone's cache `max_seq_len` slots where given, which only then is asked of the task. A run of
+        another task is refused before its weights are read, naming the kind it is (`saved_source`)."""
         task = run.objective.saved_task
         if task is None or not issubclass(task, Decide):
             found = saved_source(run, Pretrained, run.directory, "from_run").kind
             raise another_kind(found, cls, run.directory, "from_run")
-        return cls.of(run.formed(task.from_saved(
-            run, ema=ema, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype, on_host=on_host)))
+        sized = {} if max_seq_len is None else {"max_seq_len": max_seq_len}
+        return cls.of(run.formed(task.from_saved(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
+                                                 param_dtype=param_dtype, on_host=on_host, **sized)))
 
     @classmethod
     def of(cls, task: Decide) -> Self:

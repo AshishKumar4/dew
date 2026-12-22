@@ -293,9 +293,9 @@ def unpermute(weight: Stored, heads: int) -> Stored:
 
 def _held(tensor: ReaderTensor, *, values: bool) -> Stored:
     """One tensor in HF layout, its `values` or its shape and dtype alone (`Unread`), no byte read or decoded:
-    float storage as stored, a block format in float32, what gguf-py dequantizes each to. A storage gguf-py
-    holds no codec of, a class of `gguf.quants` by its name (an integer's, a double's), is refused either
-    way."""
+    float storage as stored, a block format in float32, what gguf-py dequantizes each to. A storage its
+    `dequantize` holds no codec of (`gguf.quants._type_traits`, by its tag: an integer's, a double's) is
+    refused either way."""
     from gguf import GGMLQuantizationType, dequantize, quants
 
     kind, shape = tensor.tensor_type, tuple(reversed(tensor.shape.tolist()))
@@ -303,7 +303,7 @@ def _held(tensor: ReaderTensor, *, values: bool) -> Stored:
         stored = tensor.data
     elif kind == GGMLQuantizationType.BF16:
         stored = tensor.data.view(ml_dtypes.bfloat16)
-    elif not hasattr(quants, kind.name):
+    elif kind not in quants._type_traits:
         raise ValueError(f"GGUF tensor {tensor.name!r} is stored as {kind.name}, which gguf-py does not "
                          "decode")
     elif values:

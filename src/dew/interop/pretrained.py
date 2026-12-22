@@ -387,20 +387,22 @@ class Pretrained(decoders.ReleaseRecord):
     @classmethod
     def from_saved(cls, run: SavedRun, *, ema: bool | None = None, mesh: MeshSpec | Mesh | None = None,
                    layout: Layout | None = None, dtype: DTypeLike | None = None,
-                   param_dtype: DTypeLike | None = None, on_host: bool = False) -> Self:
+                   param_dtype: DTypeLike | None = None, on_host: bool = False,
+                   max_seq_len: int | None = None) -> Self:
         """Return the pinned checkpoint `run` (`SavedRun.pinned`), rebuilt from the run's own inference
-        record, in the layout of the architecture the record names, computing in `dtype` and stored in
-        `param_dtype` where given. A decoder no family's layout writes (`dew.interop.layouts.source_layout`)
-        is held in its native layout: the bundle a run starts from, whose `export` refuses with the
-        layout's reason (row 4785); so too a block decoder its published config does not hold (a subclass
-        of DiffusionGemma, `diffusion_gemma.published_config`, row 15974). The kind it is (`saved_source`), a
-        decision run's among them, builds it; another than this one is refused before a weight is read."""
-        found = saved_source(run, cls, str(run.directory), "from_run", dtype=dtype)
+        record, in the layout of the architecture the record names, computing in `dtype`, stored in
+        `param_dtype` and its cache `max_seq_len` slots where given. A decoder no family's layout writes
+        (`dew.interop.layouts.source_layout`) is held in its native layout: the bundle a run starts from,
+        whose `export` refuses with the layout's reason (row 4785); so too a block decoder its published
+        config does not hold (a subclass of DiffusionGemma, `diffusion_gemma.published_config`, row 15974).
+        The kind it is (`saved_source`), a decision run's among them, builds it; another than this one is
+        refused before a weight is read."""
+        found = saved_source(run, cls, str(run.directory), "from_run", dtype=dtype, max_seq_len=max_seq_len)
         if found.built is None and found.kind is cls:
             # Its task names this kind, which has no loader of its own: its model's.
-            found = found._replace(built=RunModel.of(run, dtype))
+            found = found._replace(built=RunModel.of(run, dtype, max_seq_len))
         return found.loaded(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype,
-                            on_host=on_host)
+                            on_host=on_host, max_seq_len=max_seq_len)
 
     @classmethod
     def from_built(cls, built: RunModel, *, ema: bool | None, mesh: MeshSpec | Mesh | None,
