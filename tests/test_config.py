@@ -208,17 +208,16 @@ def test_a_runs_loop_read_gathered_or_where_it_lies_resumes_a_run_that_read_it_o
 
 def test_a_runs_loop_leaving_its_passes_to_its_search_parses_reads_back_and_resumes_either_way():
     """A run's loop leaving its passes' recomputation to its fit search (`Loop(remat="auto")`, row 17771):
-    the command line's `--loop.remat auto` sets it, its record reads back to it (`RunConfig.read`), and, as
-    how its passes recompute is memory alone, it resumes a run whose loop kept or recomputed them, as theirs
-    resume it."""
+    a point's `loop.remat` of 'auto' sets it (`RunConfig.override`, a sweep's and a saved point's way in),
+    its record reads back to it (`RunConfig.read`), and, as how its passes recompute is memory alone, it
+    resumes a run whose loop kept or recomputed them, as theirs resume it."""
     from dew.config.lm import LMRunConfig
     from dew.nn.backbones.decoder_stack import Loop
 
     def run(*, remat) -> LMRunConfig:
         return LMRunConfig(pretrained="decoder", loop=Loop(2, layers=(0, 1), remat=remat))
 
-    parsed = LMRunConfig.cli(["--loop.remat", "auto", "--trainer.multi-host", "False"],
-                             default=run(remat=False))
+    parsed = run(remat=False).override({"loop.remat": "auto"})
     assert parsed.loop == Loop(2, layers=(0, 1), remat="auto"), parsed.loop
     assert LMRunConfig.read(parsed.record()).loop == parsed.loop
     for remat in (False, True):

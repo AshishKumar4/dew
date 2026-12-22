@@ -599,7 +599,7 @@ def test_an_auto_loops_ladder_keeps_its_passes_whole_then_spans_then_recomputes_
     plain = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, mlp_features=16, max_seq_len=8,
                               num_layers=2, remat=minimal)
     auto = plain.clone(loop=Loop(steps=2, remat="auto"))
-    assert from_record(to_record(auto)) == auto
+    assert from_record(CausalTransformer, to_record(auto, CausalTransformer)) == auto
 
     def climbed(model, count):
         places = [model]
