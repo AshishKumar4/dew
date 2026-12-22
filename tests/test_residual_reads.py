@@ -94,7 +94,7 @@ def reached(model, variables, params, tokens, name: str) -> bool:
         logits = jnp.asarray(model.apply({**variables, "params": params}, tokens), jnp.float32)
         return jnp.sum(jnp.square(logits))
 
-    grads = jax.tree_util.tree_flatten_with_path(jax.grad(loss)(params))[0]
+    grads = jax.tree_util.tree_flatten_with_path(jax.jit(jax.grad(loss))(params))[0]
     leaves = [leaf for path, leaf in grads
               if any(str(getattr(key, "key", "")).startswith(name) for key in path)]
     return bool(leaves) and any(np.any(np.asarray(leaf) != 0) for leaf in leaves)
@@ -170,11 +170,13 @@ def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
         ResidualReads(3, PassReads(3)).sub_blocks((0, 2))
     for rule, mutable in ((by_pass, [REFINEMENT]), (by_time, [])):
         model, tokens = decoder(Loop(3, step_norm=False, rule=rule)), ids()
+        variables = jax.eval_shape(model.init, jax.random.key(0), tokens)
         with pytest.raises(ValueError):
-            model.apply(model.init(jax.random.key(0), tokens), tokens, loop_refining=0.5, mutable=mutable)
+            jax.eval_shape(functools.partial(model.apply, loop_refining=0.5, mutable=mutable), variables,
+                           tokens)
     widened = _middle(Loop(2, step_norm=False, rule=by_time), depths=(16, 32))
     with pytest.raises(ValueError):
-        widened.init(jax.random.key(0), jnp.zeros((1, 8, 8, 4)), jnp.zeros((1,)))
+        jax.eval_shape(widened.init, jax.random.key(0), jnp.zeros((1, 8, 8, 4)), jnp.zeros((1,)))
 
 
 def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
@@ -185,7 +187,7 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
                          adapter_rank=4, memory_lanes=2, step_gate=True)
     loop = Loop(1, step_norm=False, rule=rule, sampler="spread", horizon=5)
     looped, tokens = decoder(from_record(Loop, to_record(loop, Loop))), ids(length=4)
-    variables = looped.init(jax.random.key(0), tokens)
+    variables = jax.jit(looped.init)(jax.random.key(0), tokens)
     plain = decoder(None).apply(without_reads(variables), tokens)
     np.testing.assert_array_equal(looped.apply(variables, tokens), plain)
     moved = moved_reads(variables, 1)
@@ -254,8 +256,8 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
     looped = decoder(Loop(3, step_norm=False, rule=rule, sampler="spread", horizon=5)).clone(
         hyper_connections=streams)
     tokens = ids(length=6)
-    variables = moved_reads(looped.init(jax.random.key(0), tokens), 3)
-    logits, sown = looped.apply(variables, tokens, mutable=[REFINEMENT])
+    variables = moved_reads(jax.jit(looped.init)(jax.random.key(0), tokens), 3)
+    logits, sown = jax.jit(functools.partial(looped.apply, mutable=[REFINEMENT]))(variables, tokens)
     walk = sown[REFINEMENT]
     anchor = jnp.asarray(walk["anchor"][0])
     assert anchor.shape == (*tokens.shape, streams.hc_mult, looped.emb_features)
@@ -263,8 +265,10 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
     start = walk["last"][0]
     assert isinstance(start, MemoryBank)
 
+    refined = jax.jit(functools.partial(looped.apply, method="refined"))
+
     def query(tau) -> MemoryBank:
-        updated = looped.apply(variables, anchor, start, tau, tokens, method="refined")
+        updated = refined(variables, anchor, start, tau, tokens)
         assert isinstance(updated, MemoryBank)
         return updated
 
@@ -276,8 +280,8 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
             np.testing.assert_array_equal(queried.point[:, row], same.point[:, row])
             np.testing.assert_array_equal(queried.lanes[:, row], same.lanes[:, row])
 
-    gradients = jax.grad(lambda params: jnp.sum(looped.apply({**variables, "params": params}, tokens)))(
-        variables["params"])
+    gradients = jax.jit(jax.grad(lambda params: jnp.sum(looped.apply(
+        {**variables, "params": params}, tokens))))(variables["params"])
     for name in ("loop_read_0", "loop_shift", "loop_step_gate", "loop_memory"):
         leaves = [np.asarray(leaf) for leaf in jax.tree.leaves(gradients[name])]
         assert all(np.isfinite(leaf).all() for leaf in leaves) and any(leaf.any() for leaf in leaves), name
@@ -285,11 +289,11 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
     crossing = decoder(Loop(2, layers=(1, 3), step_norm=False, rule=ResidualReads(1, TimeReads(3)))).clone(
         num_layers=3, hyper_connections=HyperConnections(hc_mult=4, hc_layers=(0, 2)))
     with pytest.raises(ValueError):
-        crossing.init(jax.random.key(0), tokens)
+        jax.eval_shape(crossing.init, jax.random.key(0), tokens)
 
     exiting = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)), exits=True)).clone(
         hyper_connections=streams)
-    held = moved_reads(exiting.init(jax.random.key(1), tokens), 4)
+    held = moved_reads(jax.jit(exiting.init)(jax.random.key(1), tokens), 4)
     _, exits = exiting.apply(held, tokens, mutable=["exits"])
     assert [jnp.shape(state) for state in exits["exits"]["states"]] == [(*tokens.shape, exiting.emb_features)]
 
@@ -445,9 +449,9 @@ def test_a_watched_read_site_reports_its_read(case):
     looped = decoder(Loop(steps, step_norm=False, rule=rule))
     looped = looped if rung is None else looped.clone(remat=REMAT_POLICIES[rung])
     tokens = ids()
-    variables = looped.init(jax.random.key(0), tokens)
+    variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
     with watching(("loop_read_*",)):
-        _, sown = looped.apply(variables, tokens, mutable=[INSPECTED])
+        _, sown = jax.eval_shape(functools.partial(looped.apply, mutable=[INSPECTED]), variables, tokens)
     watched = jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED))
     reported = [jax.tree_util.keystr(path) for path, _ in watched]
     sites = ("loop_read_0", "loop_read_mlp_0") if sublayers else ("loop_read_0",)
@@ -464,7 +468,7 @@ def test_a_counts_last_pass_reports_its_reads_past_the_passes_it_skips(window):
 
     looped = decoder(Loop(4, step_norm=False, backprop_steps=window, rule=ResidualReads(1, TimeReads(3))))
     tokens = ids()
-    variables = moved_reads(looped.init(jax.random.key(0), tokens), 3)
+    variables = moved_reads(jax.jit(looped.init)(jax.random.key(0), tokens), 3)
 
     @jax.jit
     def reported(variables, count):
@@ -496,7 +500,7 @@ def test_a_loop_memorys_every_table_trains(case):
     messaged loop's among them)."""
     looped = decoder(MEMORIES[case]())
     tokens = ids()
-    variables = looped.init(jax.random.key(0), tokens)
+    variables = jax.jit(looped.init)(jax.random.key(0), tokens)
     # Every loop-owned table drawn away from its start, a message merge's zero up projection among them, which
     # holds a messaged memory apart from the loss at initialization.
     def drawn(path, leaf):
@@ -510,7 +514,7 @@ def test_a_loop_memorys_every_table_trains(case):
     def loss(params):
         return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
 
-    grads = jax.grad(loss)(variables["params"])["loop_memory"]
+    grads = jax.jit(jax.grad(loss))(variables["params"])["loop_memory"]
     still = [jax.tree_util.keystr(path) for path, leaf in jax.tree_util.tree_leaves_with_path(grads)
              if not np.any(np.asarray(leaf))]
     assert not still, still
@@ -524,7 +528,7 @@ def test_a_bridged_loop_trains_its_gate_and_refinement_and_holds_its_calibrated_
     by its gate."""
     rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
     looped, tokens = decoder(Loop(3, step_norm=False, rule=rule)), ids()
-    variables = looped.init(jax.random.key(0), tokens)
+    variables = jax.jit(looped.init)(jax.random.key(0), tokens)
     unbridged = decoder(Loop(3, step_norm=False, rule=dataclasses.replace(rule, bridge_init=None)))
     held = {**variables, "params": {name: leaf for name, leaf in variables["params"].items()
                                     if name != "loop_bridge"}}
@@ -533,7 +537,7 @@ def test_a_bridged_loop_trains_its_gate_and_refinement_and_holds_its_calibrated_
     def loss(params):
         return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
 
-    grads = jax.grad(loss)(variables["params"])["loop_bridge"]
+    grads = jax.jit(jax.grad(loss))(variables["params"])["loop_bridge"]
     trained = {name for name, leaf in grads.items() if np.any(np.asarray(leaf))}
     assert trained == {"gate_logit", "adapter_b"}, trained
 
@@ -613,7 +617,7 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
     looped = decoder(Loop(3, step_norm=False, rule=rule))
     # Unboxed, as a run's state holds its weights (their axes recorded apart).
-    params = nn.unbox(moved_reads(looped.init(jax.random.key(0), ids()), 1)["params"])
+    params = nn.unbox(moved_reads(jax.jit(looped.init)(jax.random.key(0), ids()), 1)["params"])
     optimizer = optax.adam(1e-3)
     grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
     _, moments = optimizer.update(grads, optimizer.init(params), params)
@@ -659,7 +663,7 @@ def test_a_steps_stored_tables_say_the_timing_its_memory_ran_at(tmp_path, writte
 
     rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
     looped = decoder(Loop(3, step_norm=False, rule=rule))
-    params = nn.unbox(moved_reads(looped.init(jax.random.key(0), ids()), 1)["params"])
+    params = nn.unbox(moved_reads(jax.jit(looped.init)(jax.random.key(0), ids()), 1)["params"])
     variables = ({"params": params} if written == "as a run writes it" else
                  _earlier({"params": params}) if written == "before the rename" else
                  {"params": {"head": jnp.zeros((2,), jnp.float32)}, FROZEN: _earlier(params)})
@@ -969,14 +973,16 @@ def test_a_memorys_lanes_move_at_the_row_its_timing_names(walked, timing):
 
     def lanes_of(model, *, recursed: bool):
         # The lanes each evaluation leaves: as the walk sows them, or by the memory's own recursion over
-        # the totals it sows.
+        # the totals it sows; and what the first pass's hold past the lanes its timing begins at, nothing.
         memory = CrossPassMemory(reads.read_at.rows, reads.memory_rows, reads.memory_lanes,
                                  model.emb_features, model.norm_eps, mixed=reads.memory_mixed)
 
         def run(variables, tokens):
             first, estimates = sown(model, variables, tokens)
+            begun = walk(first.pending, [], [], count=reads.memory_lanes, dtype=first.lanes.dtype,
+                         moved=None)[0]
             if not recursed:
-                return estimates.lanes
+                return {"lanes": estimates.lanes, "past begun": first.lanes - begun}
 
             def moved(lanes, total, tau):
                 # Its rows weighed in the lanes' dtype: the float64 truth's are float64's.
@@ -985,14 +991,10 @@ def test_a_memorys_lanes_move_at_the_row_its_timing_names(walked, timing):
                                     method=CrossPassMemory.update)
 
             totals = [estimates.pending[index][0] for index in range(len(taus))]
-            return walk(first.pending, totals, taus, count=reads.memory_lanes, dtype=first.lanes.dtype,
+            left = walk(first.pending, totals, taus, count=reads.memory_lanes, dtype=first.lanes.dtype,
                         moved=moved)[1:]
+            return {"lanes": left, "past begun": jnp.zeros_like(begun)}
         return jax.jit(run)
-
-    tokens = ids()
-    first, _ = sown(looped, moved_reads(looped.init(jax.random.key(0), tokens), 17554), tokens)
-    np.testing.assert_array_equal(np.asarray(first.lanes), np.asarray(walk(
-        first.pending, [], [], count=reads.memory_lanes, dtype=first.lanes.dtype, moved=None)[0]))
 
     assert_as_exact(lanes_of(looped, recursed=False), dew_path(lanes_of(looped, recursed=True)),
                     moved_draw(looped),
@@ -1025,12 +1027,12 @@ def test_a_memorys_update_tables_train_at_the_rows_its_timing_reads(steps, timin
     reads = ResidualReads(1, PassReads(steps), memory_lanes=2, memory_timing=timing)
     looped = decoder(Loop(steps, step_norm=False, rule=reads))
     tokens = ids()
-    variables = moved_reads(looped.init(jax.random.key(0), tokens), 17554)
+    variables = moved_reads(jax.jit(looped.init)(jax.random.key(0), tokens), 17554)
 
     def loss(params):
         return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
 
-    grads = jax.grad(loss)(variables["params"])["loop_memory"]
+    grads = jax.jit(jax.grad(loss))(variables["params"])["loop_memory"]
     still = {name for name, leaf in grads.items() if not np.any(np.asarray(leaf))}
     assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in grads.values())
     last = steps - 2
@@ -1114,7 +1116,7 @@ WALK_SEEDS = 8
 def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     tokens = ids()
-    variables = looped.init(jax.random.key(0), tokens)
+    variables = jax.jit(looped.init)(jax.random.key(0), tokens)
     variables = moved_reads(variables, 2) if moved else variables
     _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
     anchor, first, last, estimates = (jnp.asarray(state[REFINEMENT][name][0])
@@ -1190,7 +1192,7 @@ def test_a_reads_identity_keys_and_core_read_start_silent(fields):
     plain = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     added = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3), **fields)))
     silent = ("identity_query_", "loop_core_read")
-    variables = added.init(jax.random.key(0), tokens)
+    variables = jax.jit(added.init)(jax.random.key(0), tokens)
     variables = {**variables, "params": _zeroed(moved_reads(variables, 3)["params"], silent)}
     held = {**variables, "params": _dropped(variables["params"], (*silent, "loop_keys", "loop_core_keys"))}
     for passes in (2, 1):
@@ -1213,7 +1215,7 @@ def test_a_loops_feed_forwards_read_its_sources_apart_from_its_layers():
     reads = ResidualReads(1, TimeReads(3))
     once = decoder(Loop(2, step_norm=False, rule=reads))
     apart = decoder(Loop(2, step_norm=False, rule=dataclasses.replace(reads, sublayers=True)))
-    variables = apart.init(jax.random.key(0), tokens)
+    variables = jax.jit(apart.init)(jax.random.key(0), tokens)
     held = {**variables, "params": _dropped(variables["params"], ("loop_read_mlp_",))}
     for passes in (2, 1):
         np.testing.assert_array_equal(apart.with_passes(passes).apply(variables, tokens),
@@ -1230,7 +1232,7 @@ def test_a_loops_feed_forwards_read_its_sources_apart_from_its_layers():
     parallel = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
                                     "parallel_residual": True, "loop": apart.loop})
     with pytest.raises(ValueError):
-        parallel.init(jax.random.key(0), tokens)
+        jax.jit(parallel.init)(jax.random.key(0), tokens)
 
 
 @pytest.mark.parametrize("kv_heads", [4, 2], ids=["heads of their own", "grouped query"])
@@ -1254,7 +1256,7 @@ def test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_tra
                                     "num_kv_heads": kv_heads, "loop": dataclasses.replace(loop, rule=rule)})
 
     plain, differenced = model(reads), model(dataclasses.replace(reads, differential_attention=True))
-    variables = differenced.init(jax.random.key(0), tokens)
+    variables = jax.jit(differenced.init)(jax.random.key(0), tokens)
     held = {**variables, "params": _dropped(variables["params"], ("differential_",))}
     for passes in (2, 1):
         np.testing.assert_array_equal(differenced.with_passes(passes).apply(variables, tokens),
@@ -1268,9 +1270,9 @@ def test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_tra
                                   "layer_types": ("linear_attention",) * 2, "kinds": DELTA_NETS,
                                   "loop": differenced.loop})
     with pytest.raises(ValueError):
-        linear.init(jax.random.key(0), tokens)
+        jax.jit(linear.init)(jax.random.key(0), tokens)
     with pytest.raises(ValueError):
-        differenced.clone(attention_dropout_rate=0.1).init(jax.random.key(0), tokens)
+        jax.jit(differenced.clone(attention_dropout_rate=0.1).init)(jax.random.key(0), tokens)
 
 
 def test_a_loops_differential_attention_reads_its_alibi_and_position_biases_over_its_paired_heads():
@@ -1289,7 +1291,7 @@ def test_a_loops_differential_attention_reads_its_alibi_and_position_biases_over
                                         "loop": dataclasses.replace(loop, rule=rule)})
 
         plain, differenced = model(reads), model(dataclasses.replace(reads, differential_attention=True))
-        variables = differenced.init(jax.random.key(0), tokens)
+        variables = jax.jit(differenced.init)(jax.random.key(0), tokens)
         held = {**variables, "params": _dropped(variables["params"], ("differential_",))}
         np.testing.assert_array_equal(differenced.apply(variables, tokens), plain.apply(held, tokens))
 
@@ -1407,7 +1409,7 @@ def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
     values = tuple(jnp.asarray(np.random.default_rng(11713 + source).normal(size=(2, 4, 8)), jnp.float32)
                    for source in range(3))
     at = jnp.ones((1,), jnp.float32)
-    params = read.init(jax.random.key(0), values, at)["params"]
+    params = jax.jit(read.init)(jax.random.key(0), values, at)["params"]
     tables = jax.eval_shape(lambda: read.apply({"params": params}, method=DepthAttention.read_parameters))
     held = sorted(math.prod(leaf.shape) for leaf in jax.tree.leaves(tables))
 
@@ -1868,11 +1870,11 @@ def _middle(loop: Loop | None, depths: tuple[int, int] = (32, 32)) -> Unet:
 def test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its_walk(looped):
     images, noise = jax.random.normal(jax.random.key(1), (2, 8, 8, 4)), jnp.array([0.3, 0.7])
     once = looped(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    variables = moved_reads(once.init(jax.random.key(0), images, noise), 3)
+    variables = moved_reads(jax.jit(once.init)(jax.random.key(0), images, noise), 3)
     np.testing.assert_array_equal(once.apply(variables, images, noise),
                                   looped(None).apply(without_reads(variables), images, noise))
     twice = looped(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    variables = moved_reads(twice.init(jax.random.key(0), images, noise), 4)
+    variables = moved_reads(jax.jit(twice.init)(jax.random.key(0), images, noise), 4)
     _, state = twice.apply(variables, images, noise, mutable=[REFINEMENT])
     anchor, first, last = (jnp.asarray(state[REFINEMENT][name][0]) for name in ("anchor", "first", "last"))
     np.testing.assert_array_equal(
@@ -1941,7 +1943,7 @@ def test_a_refined_query_reads_its_routers_changes_by_pass_as_its_walks_pass_did
     looped = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False, "loop": loop,
                                   "mixture": Mixture(experts=4, top_k=2)})
     tokens = ids()
-    variables = nn.unbox(looped.init(jax.random.key(0), tokens))
+    variables = nn.unbox(jax.jit(looped.init)(jax.random.key(0), tokens))
     flat = flatten_dict(variables["params"])
     deltas = [path for path in flat if path[-1] == "pass_delta"]
     assert deltas, sorted(flat)
@@ -1966,12 +1968,12 @@ def test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_r
     images, noise = jax.random.normal(jax.random.key(1), (1, 8, 8, 4)), jnp.array([0.4])
     condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
     once = _unet(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    variables = moved_reads(once.init(jax.random.key(0), images, noise, conditioning=condition), 5)
+    variables = moved_reads(jax.jit(once.init)(jax.random.key(0), images, noise, conditioning=condition), 5)
     np.testing.assert_array_equal(once.apply(variables, images, noise, conditioning=condition),
                                   _unet(None).apply(without_reads(variables), images, noise,
                                                     conditioning=condition))
     twice = _unet(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
-    variables = twice.init(jax.random.key(0), images, noise, conditioning=condition)
+    variables = jax.jit(twice.init)(jax.random.key(0), images, noise, conditioning=condition)
     called = []
 
     def recorded(next_fn, args, kwargs, context):
@@ -2002,7 +2004,7 @@ def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
     images, noise = jax.random.normal(jax.random.key(1), (1, 8, 8, 4)), jnp.array([0.4])
     condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
     by_pass = _unet(Loop(2, step_norm=False, rule=ResidualReads(1, PassReads(2))))
-    variables = by_pass.init(jax.random.key(0), images, noise, conditioning=condition)
+    variables = jax.jit(by_pass.init)(jax.random.key(0), images, noise, conditioning=condition)
     out, sown = by_pass.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
     assert out.shape == images.shape and sown.get(REFINEMENT, {}) == {}
     assert by_pass.refined_sites() == {}
@@ -2010,28 +2012,6 @@ def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
 
 SPAN_SEEDS = 16
 """Paired draws for a loop whose passes are recomputed, against the same loop keeping its spans' residuals."""
-
-
-@attending("reference")
-def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
-    """A training step of a residual-read loop whose layers draw dropout masks and whose passes are recomputed
-    (`Loop.remat`): each pass's span's reverse applies its sub-blocks again in the run's own scope
-    (`scoped.applied_in_scope`), drawing its forward's masks, so its logits and every gradient are those of
-    the same loop recomputing nothing, whose spans keep their sub-blocks' pullbacks (check 1, row 17115)."""
-    from model_support import with_logit_cotangent
-    from test_loop import VOCAB, _results, drawn, tiny
-
-    loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)))
-    kept = tiny(num_layers=6, dtype="float32", dropout_rate=0.25, loop=loop)
-    recomputed = kept.clone(loop=dataclasses.replace(loop, remat=True))
-
-    def run(model):
-        return _results(functools.partial(model.apply, train=True, rngs={"dropout": jax.random.key(17115)}))
-
-    draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x115)
-    assert_as_exact(run(recomputed), dew_path(run(kept)), draw,
-                    "a recomputed residual-read loop's dropout masks",
-                    seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
 
 
 @pytest.mark.parametrize("mixer", ["attention", "in-context memory"])
@@ -2056,7 +2036,7 @@ def test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no
               {"layer_types": ("memory",) * 6, "kinds": {"memory": LayerKind(mixer=memory)}})
     model = tiny(num_layers=6, dtype="float32", loop=loop, **layers)
     ids = tokens(jax.random.key(1))
-    variables = nn.unbox(model.init(jax.random.key(0), ids))
+    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
     params, count = variables["params"], jnp.int32(6)
 
     def step(streams):
@@ -2064,34 +2044,33 @@ def test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no
             logits = model.apply({**variables, "params": params}, ids, train=True, rngs=streams,
                                  loop_passes=count)
             return jnp.mean(jnp.square(logits))
-        return jax.jit(jax.value_and_grad(loss))
+        return jax.jit(jax.value_and_grad(loss)).lower(params, count).compile()
 
     handed = step({"dropout": jax.random.key(17641), "stochastic_rounding": jax.random.key(17642)})
     bare = step(None)
-    (value, gradients), (bare_value, bare_gradients) = handed(params, count), bare(params, count)
-    np.testing.assert_array_equal(np.asarray(value), np.asarray(bare_value))
-    assert_leaves_equal(gradients, bare_gradients)
-    streamed, unstreamed = (run.lower(params, count).compile().memory_analysis().temp_size_in_bytes
-                            for run in (handed, bare))
+    assert_leaves_equal(handed(params, count), bare(params, count))
+    streamed, unstreamed = (run.memory_analysis().temp_size_in_bytes for run in (handed, bare))
     assert streamed < 1.1 * unstreamed, (streamed, unstreamed)
 
 
 @attending("reference")
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
-def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_under(reads):
-    """A loop whose passes are recomputed (`Loop.remat`), plain or reading residuals, its forward run inside
-    `jax.vjp` under a caller's Flax method interceptor scaling its layers' feed-forwards by a trainable
-    coefficient the loss is differentiated in, its pullback run after the interceptor's block closed: its
-    reverse recomputes each span's sub-blocks by the program its forward staged, intercepted, what that
-    program closes over (the coefficient) an operand of the span's rule (`spanned._staged`), so its logits,
-    every parameter's gradient and the coefficient's are those of the same loop keeping its forward's
-    residuals (check 1; row 17115's review: the reverse applied them under whatever was installed where it
-    ran, here none, and closed over the coefficient again, taking no cotangent of it)."""
+def test_a_recomputed_loops_reverse_runs_the_masks_and_interceptors_its_forward_ran(reads):
+    """A loop whose layers draw dropout masks and whose passes are recomputed (`Loop.remat`), plain or reading
+    residuals, its forward run inside `jax.vjp` under a caller's Flax method interceptor scaling its layers'
+    feed-forwards by a trainable coefficient the loss is differentiated in, its pullback run after the
+    interceptor's block closed: its reverse applies each span's sub-blocks again in the run's own scope
+    (`scoped.applied_in_scope`), drawing its forward's masks, by the program its forward staged, intercepted,
+    what that program closes over (the coefficient) an operand of the span's rule (`spanned._staged`). So its
+    logits, every parameter's gradient and the coefficient's are those of the same loop keeping its forward's
+    residuals (check 1; row 17115 and its review: the reverse applied them under whatever was installed where
+    it ran, here none, and closed over the coefficient again, taking no cotangent of it)."""
     from model_support import with_logit_cotangent
     from test_loop import VOCAB, drawn, tiny
 
     rule = ResidualReads(3, TimeReads(3)) if reads else None
-    kept = tiny(num_layers=6, dtype="float32", loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule))
+    kept = tiny(num_layers=6, dtype="float32", dropout_rate=0.25,
+                loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule))
     recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
 
     def run(model):
@@ -2103,7 +2082,7 @@ def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_und
                     return scale.astype(out.dtype) * out if mlp else out
 
                 with nn.intercept_methods(scaled):
-                    return model.apply(variables, ids, train=True)
+                    return model.apply(variables, ids, train=True, rngs={"dropout": jax.random.key(17115)})
             logits, pull = jax.vjp(forward, variables, scale)
             gradients, d_scale = pull(cotangent.astype(logits.dtype))
             return {"logits": logits, "gradients": gradients, "scale": d_scale}
@@ -2115,7 +2094,7 @@ def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_und
         # The coefficient drawn beside the variables, widened with them for the truth.
         return (*plain(seed), np.float32(1.25 + seed / 64))
     assert_as_exact(run(recomputed), dew_path(run(kept)), draw,
-                    "a recomputed loop's reverse, its forward intercepted",
+                    "a recomputed loop's reverse, its forward masked and intercepted",
                     seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
 
 
@@ -2193,12 +2172,16 @@ def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, wa
     model = tiny(num_layers=6, dtype="float32",
                  loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, remat=True))
     ids = tokens(jax.random.key(3), length=8)
-    variables = model.init(jax.random.key(0), ids)
+    variables = jax.eval_shape(model.init, jax.random.key(0), ids)
 
     def met(*collections) -> set:
+        def traced(*held):
+            return jax.eval_shape(functools.partial(model.apply, train=True, mutable=[*held, *collections]),
+                                  variables, ids)
+
         if watcher == "a watch":
             with watching(("layers_*/mlp",)):
-                sown = model.apply(variables, ids, train=True, mutable=[INSPECTED, *collections])[1]
+                sown = traced(INSPECTED)[1]
             return {jax.tree_util.keystr(path)
                     for path, _ in jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED, {}))}
         paths = set()
@@ -2209,7 +2192,7 @@ def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, wa
             return call(*args, **kwargs)
 
         with nn.intercept_methods(seen):
-            model.apply(variables, ids, train=True, mutable=list(collections))
+            traced()
         return paths
 
     scoped = met("intermediates")
@@ -2308,6 +2291,7 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
         remat_record,
     )
     from dew.nn.backbones.spanned import SPANNED_ENDPOINTS
+    from dew.nn.programs import equations
 
     with pytest.raises(ValueError):
         RematPolicy(save=("o_proj",), spanned_local=False, spanned_chunk=2)
@@ -2337,7 +2321,7 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
 
     tok = ids(length=16, seed=3)
     init = jax.jit(functools.partial(m_ref.init, train=True))
-    variables = moved_reads(init(jax.random.key(3), tok), 3)
+    tree = jax.eval_shape(init, jax.random.key(3), tok)
 
     def _seen_paths(model):
         paths: list[tuple[str, ...]] = []
@@ -2348,32 +2332,18 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
             return call(*args, **kwargs)
 
         with nn.intercept_methods(intercept):
-            out, state = model.apply(variables, tok, train=True, mutable=["aux_losses"])
-        return out, state, paths
+            _, state = jax.eval_shape(functools.partial(model.apply, train=True, mutable=["aux_losses"]),
+                                      tree, tok)
+        return jax.tree.structure(state), paths
 
-    _, st_ref, p_ref = _seen_paths(m_ref)
-    for m_chk in (m_c2, m_c3):
-        _, st_c, p_c = _seen_paths(m_chk)
-        assert p_c == p_ref
-        assert jax.tree.structure(st_c) == jax.tree.structure(st_ref)
+    assert _seen_paths(m_c2) == _seen_paths(m_c3) == _seen_paths(m_ref)
 
-    def _traced(p_):
-        return jnp.sum(jnp.asarray(m_c2.apply({**variables, "params": p_}, tok, train=True), jnp.float32))
+    def _traced(params, rest):
+        return jnp.sum(jnp.asarray(m_c2.apply({**rest, "params": params}, tok, train=True), jnp.float32))
 
-    def _markers(jaxpr):
-        found = set()
-        for eqn in jaxpr.eqns:
-            if eqn.primitive.name == "name":
-                found.add(eqn.params.get("name", ""))
-            for v in eqn.params.values():
-                if hasattr(v, "jaxpr"):
-                    found |= _markers(v.jaxpr)
-                elif hasattr(v, "eqns"):
-                    found |= _markers(v)
-        return found
-
-    traced_vg = jax.make_jaxpr(jax.value_and_grad(_traced))(variables["params"]).jaxpr
-    assert SPANNED_ENDPOINTS in _markers(traced_vg)
+    traced = jax.make_jaxpr(jax.value_and_grad(_traced))(tree["params"], tree).jaxpr
+    assert SPANNED_ENDPOINTS in {eqn.params["name"] for eqn in equations(traced)
+                                 if eqn.primitive.name == "name"}
 
     def draw(seed):
         t = ids(length=16, seed=seed + 10)
@@ -2420,17 +2390,16 @@ def test_a_spanned_local_rung_offloading_a_residual_replays_its_layers_outside_t
           "head_dim": 16, "mlp_features": 128, "dtype": jnp.bfloat16,
           "loop": Loop(steps=4, step_norm=False, remat=True, backprop_steps=4, sampler="exp", rule=rule)}
     tok = ids(length=16, seed=5)
-    variables = CausalTransformer(**kw).init(jax.random.key(5), tok, train=True)
+    tree = jax.eval_shape(functools.partial(CausalTransformer(**kw).init, train=True), jax.random.key(5), tok)
     local = RematPolicy(save=(Residual.O_PROJ,), spanned_local=True, spanned_chunk=2)
 
     def checkpoints(remat: RematPolicy) -> int:
         model = CausalTransformer(**kw, remat=remat)
 
         def loss(params):
-            return jnp.sum(jnp.asarray(model.apply({**variables, "params": params}, tok, train=True),
-                                       jnp.float32))
+            return jnp.sum(jnp.asarray(model.apply({**tree, "params": params}, tok, train=True), jnp.float32))
 
-        traced = jax.make_jaxpr(jax.grad(loss))(variables["params"])
+        traced = jax.make_jaxpr(jax.grad(loss))(tree["params"])
         return sum(eqn.primitive is primitives.remat_p for eqn in equations(traced.jaxpr))
 
     # A span's layers checkpointed apart where the rung keeps none local: the spans run here.
@@ -2454,13 +2423,13 @@ def test_a_spans_reverse_writes_its_finished_offsets_a_slot_a_step(remat):
                               num_kv_heads=2, head_dim=16, mlp_features=128, dtype=jnp.bfloat16,
                               loop=Loop(steps=3, step_norm=False, remat=remat, rule=rule))
     tok = ids(rows=rows, length=length, seed=7)
-    variables = model.init(jax.random.key(7), tok, train=True)
+    tree = jax.eval_shape(functools.partial(model.init, train=True), jax.random.key(7), tok)
 
     def loss(params):
-        logits = model.apply({**variables, "params": params}, tok, train=True)
+        logits = model.apply({**tree, "params": params}, tok, train=True)
         return jnp.sum(jnp.asarray(logits, jnp.float32))
 
-    traced = jax.make_jaxpr(jax.grad(loss))(variables["params"])
+    traced = jax.make_jaxpr(jax.grad(loss))(tree["params"])
     bank = (layers // rule.block_size, rows, length, width)
     shapes = [tuple(getattr(var.aval, "shape", ())) for eqn in equations(traced.jaxpr) for var in eqn.outvars]
     assert bank in shapes
