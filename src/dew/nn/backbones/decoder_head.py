@@ -141,13 +141,12 @@ def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]
     width = decoder.logits_width
     if decoder.tie_embeddings:
         table = decoder.embed_tokens.embedding
-        # The product's operands the model's compute dtype's, whatever the states arrive in (a loop's wide
-        # final states), as the untied head's and the output table's (`head_table`) take them.
-        compute = x.dtype if decoder.dtype is None else decoder.dtype
-        if rounds_to_bf16(compute, decoder.precision):
+        # The product's operands follow the states: wide ones (scaled in fp32, or a loop's) multiply the
+        # table as it is stored, which a released checkpoint's logits were computed by.
+        if rounds_to_bf16(x.dtype, decoder.precision):
             # The product's bf16 operand, through the step's copy where it holds one (`copies.read_narrow`).
             table = read_narrow(decoder.embed_tokens, 'embedding', table, jnp.bfloat16)
-        logits = head_product('...d,vd->...v', x, table[:width], decoder.precision, compute=compute)
+        logits = head_product('...d,vd->...v', x, table[:width], decoder.precision)
     elif decoder.lm_head.features == width or not _scored_alone(decoder):
         # Every column the head stores, its first `width` scored (`output_vocab`).
         logits = decoder.lm_head(x)[..., :width]

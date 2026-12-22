@@ -25,6 +25,7 @@ from dew.nn.residuals import Residual
 
 from .dense import noted_amax
 from .expert_low_rank import LowRankSite
+from .expert_routes import Gathered, expert_sizes
 from .kept_slices import KeptSite, beside_kept, selected_axes
 from .moe import (
     ExpertLinear,
@@ -72,33 +73,44 @@ VALUE_EXPERT_AXES = ('exp', 'embed', 'kv')
 class ValueProjection:
     """`RoutedValues`' projection of its dispatched rows (`moe.expert_dispatch`'s `project`), a record of
     what it reads, so the dispatch's span keys every layer's alike (`moe.ExpertProjection`, row 16953): its
-    grouped product's implementation and precision, the compute dtype, and whether its kernel holds a
-    delayed-scaling NVFP4 history (row 12721), whose tensor scale the parameters it is handed hold after
-    it."""
+    grouped product's implementation and precision, the compute dtype, and whether its one kernel holds a
+    delayed-scaling NVFP4 history (`delayed`, row 12721), whose tensor scale the parameters it is handed
+    hold after it."""
 
     implementation: str
     precision: PrecisionLike
     dtype: Dtype
-    delayed: bool
-    update: LowRankSite | None = None
+    delayed: tuple[bool, ...]
+    updates: tuple[LowRankSite | None, ...] = (None,)
     """An adapter's update of its bank (`ExpertLinear.low_rank`), its factors past the scale."""
     kept: KeptSite | None = None
     """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
+    variants: int = 1
+    """The groups an expert its dispatch counts, an adapter set's one an adapter (`moe.ExpertProjection`)."""
     accepts_mxfp8: ClassVar[bool] = True
+
+    def plain(self) -> ValueProjection:
+        """The projection of rows no adapter's own experts take (`kept_slices.beside_kept`)."""
+        return dataclasses.replace(self, kept=None)
+
+    def alone(self, updates: tuple[LowRankSite | None, ...]) -> ValueProjection:
+        """The projection of rows an adapter's own experts take, a matrix a group, with those groups'
+        `updates`."""
+        return dataclasses.replace(self, kept=None, variants=1, updates=updates)
 
     def __call__(self, tokens, sizes, expert_ids, parameters) -> Projected:
         if self.kept is not None:
-            plain = dataclasses.replace(self, kept=None)
-            return beside_kept(plain, plain, self.kept, 1, tokens, sizes, expert_ids, parameters)
-        held = iter(parameters)
-        kernel, scale = next(held), next(held) if self.delayed else None
-        projected = expert_projection(tokens, kernel, sizes, self.dtype, self.implementation, self.precision,
-                                      tensor_scale=scale)
-        update = None if self.update is None else self.update.bound(held)
-        projected = low_rank_added(projected, tokens, update, sizes, self.dtype, self.implementation,
-                                   self.precision)
+            return beside_kept(self, self.kept, tokens, sizes, expert_ids, parameters)
+        (delayed,), (site,), held = self.delayed, self.updates, iter(parameters)
+        kernel, scale = next(held), next(held) if delayed else None
+        # Rows naming where they land (a part's of the dispatch's, `beside_kept`) come back there.
+        slots = tokens.slots if isinstance(tokens, Gathered) else None
+        projected = expert_projection(tokens, kernel, expert_sizes(sizes, self.variants), self.dtype,
+                                      self.implementation, self.precision, scatter=slots, tensor_scale=scale)
+        projected = low_rank_added(projected, tokens, None if site is None else site.bound(held), sizes,
+                                   self.dtype, self.implementation, self.precision, slots)
         # The largest magnitude among the rows it quantizes, the dispatch's to return.
-        observed = (admitted_amax(tokens, sizes, self.dtype),) if self.delayed else ()
+        observed = (admitted_amax(tokens, sizes, self.dtype),) if delayed else ()
         return silu(checkpoint_name(jnp.asarray(projected), Residual.V_PROJ)), observed
 
 
@@ -135,10 +147,13 @@ class RoutedValues(nn.Module):
         history = self.projection.history
         scales = delayed_scales((history,))
         update = self.projection.low_rank()
-        (kernel,), (kept,) = kept_apart((kernel,), (self.projection.kept(),), (update,), self.spec.experts)
-        project = ValueProjection(self.mixture.implementation, self.precision, compute, history is not None,
-                                  None if update is None else update.site,
-                                  KeptSite.of((kept,), self.spec.experts))
+        variants = self.projection.variants()
+        each = 1 if variants is None else variants.count
+        (kernel,), (kept,) = kept_apart((kernel,), (self.projection.kept(),), (update,), self.spec.experts,
+                                        each)
+        project = ValueProjection(self.mixture.implementation, self.precision, compute,
+                                  (history is not None,), (None if update is None else update.site,),
+                                  KeptSite.of((kept,), self.spec.experts, each), each)
         slots, observed = expert_dispatch(
             project, x, indices, (kernel, *scales, *(() if update is None else update.leaves()),
                                   *(() if kept is None else (kept.values,))),
@@ -147,7 +162,7 @@ class RoutedValues(nn.Module):
              *(() if kept is None else (selected_axes(VALUE_EXPERT_AXES),))),
             num_experts=self.spec.experts, dispatch=self.mixture.dispatch,
             capacity_factor=self.mixture.capacity_factor, initializing=self.is_initializing(),
-            output_dtype=compute, wire_dtype=compute)
+            output_dtype=compute, wire_dtype=compute, variants=variants)
         # What its projection quantized, recorded here, outside the dispatch's transformations.
         for amax in observed:
             noted_amax(self.projection, 'amax_history', amax)

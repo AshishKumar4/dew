@@ -221,6 +221,81 @@ def test_an_adapter_set_whose_adapters_adapt_different_layers_runs_each_rows_own
     assert priced and None not in priced, len(priced)
 
 
+@attending("reference")
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("expert", [1, 4], ids=["one device", "an expert mesh"])
+def test_an_adapter_set_over_expert_banks_runs_each_rows_own_factors_and_experts(expert):
+    """An adapter set of two adapters over a Mixtral source's expert banks, of two ranks and scales: one over
+    every expert's down matrix that trains expert 3's gate whole, one over expert 1's down matrix and every
+    up that trains the gates of experts 0 and 3. Each row's logits are its own adapter's alone, and a base
+    row's the base's, on par with each from float64 (check 1), whichever experts its tokens route to and on
+    an expert mesh's exchange too: every token's update and trained expert its own row's. A server over the
+    set draws each request the tokens its adapter's task alone draws (a set over an expert bank was refused,
+    its factors' experts padded as their rank)."""
+    import contextlib
+    from pathlib import Path
+
+    from arm_arithmetic import widened
+
+    from dew.interop.pretrained import Pretrained
+    from dew.lora import KEPT_EXPERTS, AdapterSet, LoRA
+    from dew.training import MeshSpec
+
+    decoder = Pretrained.load(Path(__file__).resolve().parent / "fixtures" / "hf" / "mixtral-tiny",
+                              dtype="float32")
+    specs = {"first": LoRA(rank=4, modules=("w2",), alpha=4.0, trained=("experts.3.w1",)),
+             "second": LoRA(rank=2, modules=("experts.1.w2", "w3"), alpha=6.0,
+                            trained=("experts.0.w1", "experts.3.w1"))}
+
+    def drawn(spec: LoRA, seed: int):
+        adapter = spec.apply(decoder.model, decoder.variables, key=seed, layouts=decoder.layouts)
+        rng = np.random.default_rng([19344, seed])
+        params = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: leaf + rng.normal(0.0, 0.2, leaf.shape).astype(leaf.dtype)
+            if path[-1].key in ("lora_B", KEPT_EXPERTS) else leaf, adapter.variables["params"])
+        return dataclasses.replace(adapter, variables={**adapter.variables, "params": params})
+
+    each = {name: drawn(spec, seed) for seed, (name, spec) in enumerate(specs.items())}
+    adapters = AdapterSet.of(each)
+    alone = [(adapter.model, adapter.variables) for adapter in each.values()]
+    alone.append((decoder.model, decoder.variables))
+    mesh = MeshSpec(expert=expert).build(jax.devices()[:expert]) if expert > 1 else None
+
+    def draw(seed):
+        return (jax.random.randint(jax.random.key(seed), (3, 6), 1, 30),)
+
+    @as_given
+    def served(tokens):
+        with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh):
+            return np.asarray(jax.jit(lambda ids: adapters.model.apply(
+                adapters.variables, ids, adapters=jnp.asarray([0, 1, -1], jnp.int32)))(jnp.asarray(tokens)))
+
+    def rows(wide: bool):
+        @as_given
+        def logits(tokens):
+            with jax.enable_x64(new_val=wide):
+                return np.stack([np.asarray(
+                    (model.clone(dtype=jnp.float64) if wide else model).apply(
+                        widened(variables) if wide else variables, jnp.asarray(tokens)))[row]
+                    for row, (model, variables) in enumerate(alone)])
+        return logits
+
+    assert_as_exact(served, rows(wide=False), draw, f"an adapter set over expert banks, {expert} device(s)",
+                    seeds=ADAPTED_LAYERS_SEEDS, truth_fn=rows(wide=True))
+    if mesh is not None:
+        return
+    greedy = Sampling(temperature=0)
+    server = Server.from_task(TextGeneration(adapters.model, adapters.variables, sampling=greedy), slots=3,
+                              capacity=16)
+    prompts = ([1, 2, 3], [7, 8, 9], [4, 5, 6])
+    tickets = [server.submit(prompt, 6, key=0, adapter=name)
+               for prompt, name in zip(prompts, (*each, None), strict=True)]
+    server.run()
+    for ticket, prompt, (model, variables) in zip(tickets, prompts, alone, strict=True):
+        np.testing.assert_array_equal(ticket.result().host().tokens, TextGeneration(
+            model, variables, sampling=greedy)([prompt], 6, key=0).host().tokens)
+
+
 BASE_ROW_SEEDS = 8
 """An adapter set's base row against the base model's: one function in two programs, whose errors from
 float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""

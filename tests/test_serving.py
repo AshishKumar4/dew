@@ -356,8 +356,8 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
 def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_launch(dtype, cache):
     """A one-row server's decode step compiled for a B300: its next token's logits read every leaf the
     server's cache holds, so no step writes one for nothing (a bf16 step wrote its values' bound, a reduction
-    and a write a layer, which a paged fp32 cache's decode alone chooses its walk by), and normed query and
-    key heads cost it no more than one launch a layer over a decoder without them."""
+    and a write a layer, which a paged fp32 cache's template decode, named here, alone chooses its walk by),
+    and normed query and key heads cost it no more than one launch a layer over a decoder without them."""
     from jax.sharding import Mesh
     from kernel_compile import compiling_for
 
@@ -378,7 +378,8 @@ def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_l
         def logits(params, cache, ids):
             return served.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])[0]
 
-        with compiling_for("sm103", mesh):
+        paged = {"paged_decode": "template"} if isinstance(cache, PagedKV) else {}
+        with compiling_for("sm103", mesh), generation.chosen(**paged):
             held = jax.eval_shape(lambda params: allocated_cache(served, params, 1), params)
             arguments = (jax.eval_shape(lambda params: params, params), held,
                          jax.ShapeDtypeStruct((1, 1), jnp.int32))
@@ -406,7 +407,8 @@ def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed(b
     model reads packed (`projections.packed_beside`), from its start and through a reload, beside the
     caller's arrays, none given up: its every step read each group's members apart, a launch each, where a
     load's store and a scanned one were packed. A draw's own tree, its leaves boxed with their axes' names,
-    is held so too. It draws what a task draws over the same weights."""
+    is held so too. It draws the tokens a task draws over the same weights, and the reloaded server the same
+    bits."""
     from dew.nn.projections import pending, projection_groups
 
     model = measured_decoder()
@@ -414,14 +416,16 @@ def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed(b
     bound = TextGeneration(model, params if boxes else nn.unbox(params), sampling=GREEDY)
     kept = jax.tree.leaves(bound.variables)
     assert projection_groups(bound.model, bound.variables)
-    server = Server.from_task(bound, slots=2, capacity=64)
+    server, prompts, drawn = Server.from_task(bound, slots=2, capacity=64), ([5, 6, 7], [9, 8]), []
     for _ in range(2):
         assert not pending(bound.model, server.variables)
-        tickets = [server.submit(prompt, 6, key=0) for prompt in ([5, 6, 7], [9, 8])]
+        tickets = [server.submit(prompt, 6, key=0) for prompt in prompts]
         server.run()
-        for ticket, prompt in zip(tickets, ([5, 6, 7], [9, 8]), strict=True):
-            assert_same_generation(ticket.result(), bound([prompt], 6, key=0))
+        drawn.append([ticket.result() for ticket in tickets])
         server.reload(bound.variables)
+    for prompt, first, again in zip(prompts, *drawn, strict=True):
+        np.testing.assert_array_equal(first.host().tokens, bound([prompt], 6, key=0).host().tokens)
+        assert_same_generation(again, first)
     assert not any(leaf.is_deleted() for leaf in kept)
 
 
