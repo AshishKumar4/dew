@@ -694,7 +694,7 @@ def test_a_swiglu_decoder_offers_its_gated_product_and_a_short_room_lowers_nothi
     made to price a residual and discarded where the room was smaller than it)."""
     from types import SimpleNamespace
 
-    from dew.nn.residuals import Residual, recomputing
+    from dew.nn.residuals import Residual
     from dew.training.keeping import named_saves, priced_saves, saving
     from dew.training.ladder import Rung
     from dew.training.planning import FitSearch
@@ -704,13 +704,13 @@ def test_a_swiglu_decoder_offers_its_gated_product_and_a_short_room_lowers_nothi
     tokens = jax.ShapeDtypeStruct((2, 8), jnp.int32)
     params = jax.eval_shape(lambda: model.init(jax.random.key(0), jnp.zeros(tokens.shape, tokens.dtype)))
 
-    def step(retained: tuple[str, ...]):
+    def step(stepped: CausalTransformer):
         def loss(weights, given):
-            return model.apply(weights, rows_of(given)).astype(jnp.float32).sum()
-        with recomputing((), retained=retained):
-            return jax.make_jaxpr(jax.grad(loss))(params, tokens).jaxpr
+            return stepped.apply(weights, rows_of(given)).astype(jnp.float32).sum()
+        return jax.make_jaxpr(jax.grad(loss))(params, tokens).jaxpr
 
-    plain, keeping_product = step(()), step((Residual.GATED_PRODUCT,))
+    # The rung the decoder's blocks install keeps what its policy saves (`recomputing`).
+    plain, keeping_product = step(model), step(saving((model,), [Residual.GATED_PRODUCT])[0])
     named, offers = priced_saves(plain, 1.0)
     assert Residual.GATED_PRODUCT not in named and Residual.GATED_PRODUCT in offers, (named, offers)
     assert Residual.GATED_PRODUCT not in priced_saves(keeping_product, 1.0)[1]
