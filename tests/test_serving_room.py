@@ -164,7 +164,8 @@ def test_each_group_of_a_mesh_moves_its_pages_and_states_on_its_own_devices():
 
     bound = hybrid_task()
     with boxed(decoder_axes(bound.model)):
-        bound = bound.bind(place(bound.variables, MeshSpec().build(), Layout(min_shard=1, tolerance=1.0)))
+        bound = bound.bind(place(bound.variables, MeshSpec().build(jax.devices()[:4]),
+                                 Layout(min_shard=1, tolerance=1.0)))
     server = Server.from_task(bound, slots=8, capacity=64, cache=PagedKV(
         page_size=4, pages=64, prefix_cache=True, prefix_states=8, host_pages=16))
     assert server.groups == 4
