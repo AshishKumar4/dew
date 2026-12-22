@@ -521,7 +521,8 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
     table = (FROZEN, *tables[0])
 
     def trained(layout: Layout):
-        data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=rows, batch=rows)
+        data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=rows,
+                      batch=rows)
         trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3),
                           advanced=TrainerAdvanced(layout=layout))
         return trainer.fit(data, steps=3, log_every=3)
