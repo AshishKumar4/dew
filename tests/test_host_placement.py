@@ -507,8 +507,6 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
     host memory (`Layout.host_parameters` over the frozen collection, `Layout.hosted`; row 19339: a fit's
     placement read no pattern, and a layer fetched a frozen base's table whole): it trains the factors the
     run with every weight on the device trains, exactly, and its table stays in host memory through it."""
-    from flax.traverse_util import flatten_dict
-
     from dew.batch import FROZEN
     from dew.lora import LoRA
     from dew.objectives.lm import LMObjective
@@ -530,7 +528,8 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
     resident = trained(DEVICE)
     hosted = trained(dataclasses.replace(DEVICE, host_parameters=("/".join(table),)))
     assert identical(hosted.variables["params"], resident.variables["params"])
-    kinds = {path: leaf.sharding.memory_kind for path, leaf in flatten_dict(hosted.variables).items()}
+    kinds = {tuple(jax.tree_util.keystr((key,), simple=True) for key in path): leaf.sharding.memory_kind
+             for path, leaf in jax.tree_util.tree_leaves_with_path(hosted.variables)}
     assert {path for path, kind in kinds.items() if kind == "pinned_host"} == {table}, kinds
 
 
