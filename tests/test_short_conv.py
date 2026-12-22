@@ -335,7 +335,8 @@ def test_a_convs_training_step_compiles_spill_free(target, length, packed, piece
 
     operands = (shaped((1, length, channels), dtype), shaped((channels, taps), jnp.float32), documents,
                 *(shaped((1, length, width), dtype) for width, _ in pieces))
-    (record,) = compile_mosaic_kernels([KernelCase(f"a {length}-token conv", lambda: (step, operands))], target)
+    case = KernelCase(f"a {length}-token conv", lambda: (step, operands))
+    (record,) = compile_mosaic_kernels([case], target)
     assert record["kernels"] and not mosaic_failures([record]), mosaic_failures([record])
 
 

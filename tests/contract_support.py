@@ -223,7 +223,8 @@ PLAIN_ORDER_SETS = {name: ORDER_SETS[name] for name in ("first orders", "jvp of 
                                                        "grad of grad")}
 """The orders of a seam whose rule or residuals are its own, a case each. The compositions beside them in
 `ORDER_SETS` are JAX's over the same rule: none found a fault its plain order did not (rows 2650 to 2655, 2712
-and 7874), so the binder's witness and the template rule's hold them for every seam (docs/design/testing.md)."""
+and 7874), so the binder's witness and the template rule's hold them for every seam
+(docs/design/testing.md)."""
 
 PLAIN_ORDERS = tuple(order for orders in PLAIN_ORDER_SETS.values() for order in orders)
 """`PLAIN_ORDER_SETS`' orders in one case."""

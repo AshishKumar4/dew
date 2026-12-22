@@ -556,8 +556,8 @@ def test_the_port_keeps_the_kernel_contract_on_a_mesh(axis, split):
 @COMPILES_ON_CPU
 @lowers("sm80")
 def test_the_seeded_bf16_ssd_training_step_compiles_for_an_a100():
-    """The seeded bf16 SSD training step (`the_template_is_as_exact_as_mamba_ssm`'s) compiled for a compile-only
-    A100: its query/key launch, which spills at its derived value block, narrows that block and holds, where
+    """The seeded bf16 SSD training step (`the_template_is_as_exact_as_mamba_ssm`'s) compiled for a
+    compile-only A100: its query/key launch, which spills at its derived value block, narrows that block and holds, where
     it once refused the call (rows 14261, 14264)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures

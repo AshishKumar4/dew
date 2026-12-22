@@ -68,13 +68,7 @@ from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import (
-    launch_names,
-    mosaic,
-    refusals,
-    report,
-    resources,
-)
+from dew.nn.kernels.templates import launch_names, mosaic, refusals, report, resources
 from dew.nn.kernels.templates.base import Unfitted
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
@@ -574,8 +568,8 @@ def _a_training_call(per_key: bool):
 def test_a_training_calls_launches_state_what_a_steps_planner_reads_of_them(per_key):
     """A bf16 gated delta rule's forward and gradient on an H100's template (traced, compile only), its decay
     a head's or a key dimension's: every output of every launch states each of its dimensions
-    (`outputs.OUTPUT_DIMS`), so a step's live buffers read none unknown; every launch of `TOKEN_LED` states its
-    first output's leading dimension as its token operand's, so the remat keeper offers the memory the rule
+    (`outputs.OUTPUT_DIMS`), so a step's live buffers read none unknown; every launch of `TOKEN_LED` states
+    its first output's leading dimension as its token operand's, so the remat keeper offers the memory the rule
     names (`keeping.named_saves`, row 15861); and under a decay a key dimension the backward reads the scores
     and gated keys its forward kept, forming neither again."""
     import json
@@ -1000,8 +994,8 @@ def test_the_resource_gate_reads_each_launch_of_one_kernel_apart():
 
 @lowers('sm90')
 def test_launches_sharing_a_kernels_trace_each_name_their_own():
-    """The 27B gated delta net's forward on an H100 launched three times in one program: over 4096 tokens at its
-    derived tiles, there again under a residency cap its backward alone reads, and over 4089 tokens, padded
+    """The 27B gated delta net's forward on an H100 launched three times in one program: over 4096 tokens at
+    its derived tiles, there again under a residency cap its backward alone reads, and over 4089 tokens, padded
     to the same chunks. The capped launch reuses the first's kernel bodies, and every kernel's three calls
     carry three launch digests (`launch_names.launching`), so a compile that refuses one refuses its own
     config (row 2941: launches sharing a trace were named for the first)."""

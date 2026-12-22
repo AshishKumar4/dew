@@ -287,8 +287,8 @@ def _most_states(target: str) -> int:
 def test_a_training_step_at_the_most_states_its_walk_holds_compiles_spill_free(target):
     """A selective scan's training step at the most states the template's channel walk holds
     (`_most_states`), the template named and its derived config taken (`Selective.derived`), compiled for an
-    A100, whose walk leaves no register over: no kernel of it spills (`mosaic_failures`), the walk's register model within what
-    ptxas holds, where the route once refused every scan past 16 states."""
+    A100, whose walk leaves no register over: no kernel of it spills (`mosaic_failures`), the walk's
+    register model within what ptxas holds, where the route once refused every scan past 16 states."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -997,8 +997,8 @@ def test_fast_selective_repairs_the_blocks_its_forward_flags_and_replays_them_ba
     """The fast forms' flags reach the backward (`Scan.native_io`'s stored table): channel 5's rate
     `A = -3 2^126` passes fp32's range in base 2 (`A log2(e)` is `-inf`), so its forward's ordinary decays
     `exp2(dt A log2(e))` are NaN at its first token's zero step, the forward flags its block and its repair
-    walks it at `exp(dt A)`, its output finite and falling. The backward replays that block the same way: decays of 1 at the zero step and
-    `e^-3` at the least normal one `2^-126` after it, every gradient finite (its states held at `1/16`, so the
+    walks it at `exp(dt A)`, its output finite and falling. The backward replays that block the same way:
+    decays of 1 at the zero step and `e^-3` at the least normal one `2^-126` after it, every gradient finite (its states held at `1/16`, so the
     step's, four states' `g h A`, is) and C's, `dy h` with only channel 5's output cotangent, its held state
     decayed, `e^(-3 t) / 16` at token `t`: positive and falling while it stays normal at the backward's
     state scale (`selective.STATE_SCALE`). Replayed by the

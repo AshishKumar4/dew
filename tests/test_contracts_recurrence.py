@@ -153,7 +153,8 @@ def assert_chunked_delta_contract(packed: bool, edge: str, taken: str, seeds: in
 
     rule, recurrence = _chunked_delta_arms(packed)
     assert_drawn_contract(rule, draw, DELTA_RULE_EDGES[edge], f"the chunked delta rule {edge}",
-                          truth_fn=recurrence, plain_fn=recurrence, taking=PLAIN_ORDER_SETS[taken], seeds=seeds)
+                          truth_fn=recurrence, plain_fn=recurrence, taking=PLAIN_ORDER_SETS[taken],
+                          seeds=seeds)
 
 
 CHUNKED_DELTA_GEOMETRY = (1, 37, 2, 8)
@@ -504,7 +505,8 @@ def assert_derived_delta_contract(per_key: bool, taken: str) -> None:
     # second order's tens of seconds); the seam's unpartitioned orders are the binder's bound-seam witnesses'
     # (test_contracts_algebra) and its chunk adjoint's, which takes both placements.
     assert_drawn_contract(derived, draw, SCALES[edge], f"the derived delta rule {edge}",
-                          truth_fn=scanned, plain_fn=scanned, taking=PLAIN_ORDER_SETS[taken], placement="mesh")
+                          truth_fn=scanned, plain_fn=scanned, taking=PLAIN_ORDER_SETS[taken],
+                          placement="mesh")
 
 
 DERIVED_DELTA_GEOMETRY = (24, 8, 4, 6)
@@ -632,7 +634,8 @@ def test_a_turned_template_call_holds_every_order(taken):
                 normal_draw(draw_stream(7419, seed, 3, fixture=7421), (1, 40, 1, 2), (1, 1, 6, 2)))
     rule, plainly = _turned_arms()
     assert_drawn_contract(rule, draw, 1.0, "a turned template call",
-                          truth_fn=plainly, plain_fn=plainly, taking=PLAIN_ORDER_SETS[taken], seeds=SIZED_SEEDS)
+                          truth_fn=plainly, plain_fn=plainly, taking=PLAIN_ORDER_SETS[taken],
+                          seeds=SIZED_SEEDS)
 
 
 @functools.cache

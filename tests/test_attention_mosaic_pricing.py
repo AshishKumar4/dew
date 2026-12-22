@@ -1,5 +1,5 @@
-"""Mosaic attention's launches at pinned tiles: a column split, a rewalk and a shared key stream each compute what
-the plain walk does, a refused config steps down, and a packed step states its launches' cost to XLA."""
+"""Mosaic attention's launches at pinned tiles: a column split, a rewalk and a shared key stream each compute
+what the plain walk does, a refused config steps down, and a packed step states its launches' cost to XLA."""
 
 
 import jax
@@ -115,7 +115,8 @@ def test_a_blackwell_training_forward_a_compile_refuses_steps_down_to_a_priced_o
         for _ in range(2):
             refusals.refuse_launch(op, ba, taken, {"attention_forward"})
             taken = op.remaining(ba)
-        assert isinstance(taken, attention_mosaic.Tiles) and op.legal(ba, taken, generation.gpu_target()), taken
+        assert isinstance(taken, attention_mosaic.Tiles), taken
+        assert op.legal(ba, taken, generation.gpu_target()), taken
     assert taken.main_walk() != first.main_walk(), taken
 
 
