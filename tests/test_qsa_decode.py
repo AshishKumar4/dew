@@ -944,9 +944,11 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
             tables = [[shape for shape in shapes if len(shape) == 2] for shapes in operands]
             assert all(any(rows == 2 and 259 <= keys < capacity for rows, keys in held)
                        for held in tables), tables
-        (scored,) = [[shape for shape, _ in call.signature[0]] for call in calls
-                     if call.name == "indexer_scores"]
-        assert scored == [(2, 1, 4, 128), *kept, (2,)], scored
+        (scored_call,) = [call for call in calls if call.name == "indexer_scores"]
+        scored = [shape for shape, _ in scored_call.signature[0]]
+        assert scored == [(2, 1, 4, 128), *kept, (2,), (1,)], scored
+        scored_out = [shape for shape, _ in scored_call.signature[1]]
+        assert scored_out == [(2, 1, 128)], scored_out
 
 
 @COMPILES_ON_CPU

@@ -88,17 +88,18 @@ else, and in a model's draw of its variables (`generation.drawing`, `selection.s
 its own."""
 
 
-def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, live: jax.Array | None = None
-                      ) -> jax.Array | None:
-    """`sum_h relu(q_h . k) * scale` `[B, S, T]` of `query` `[B, S, H, D]` against the keys every query
-    shares, `keys` `[B, T, D]` or a paged cache's where they lie (`PagedEntries`, none gathered), in a launch
-    of its own (`indexer_scores`) where its selector takes it (`INDEXER_SCORES`: a GPU's Pallas Triton, both
-    16-bit), its heads' agreements never in memory: on each shard of the queries' rows where a mesh's
-    automatic axes are active (`sharding.rows_on_mesh`), the keys whole on each, a pool split into the
-    shards' groups each its own part (`_pool_on_shards`). None elsewhere, the agreements `index_agreements`'
-    to sum. A row's keys past its `live` `[B]` first, where given, are no query's: neither read nor scored,
-    zero. A score no derivative reads (a selection's, its mask integers): its operands' tangents stop before
-    the launch, which has no rule for them."""
+def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, live: jax.Array | None = None,
+                      offset: jax.Array | int = 0, window_count: int | None = None) -> jax.Array | None:
+    """`sum_h relu(q_h . k) * scale` `[B, S, chunk]` of `query` `[B, S, H, D]` against the keys every query
+    shares, `keys` `[B, T, D]` or a paged cache's where they lie (`PagedEntries`, none gathered), over slice
+    `[offset, offset + chunk)` (`chunk = T` when `window_count is None`), in a launch of its own
+    (`indexer_scores`) where its selector takes it (`INDEXER_SCORES`: a GPU's Pallas Triton, both 16-bit),
+    its heads' agreements never in memory: on each shard of the queries' rows where a mesh's automatic axes
+    are active (`sharding.rows_on_mesh`), the keys whole on each, a pool split into the shards' groups each
+    its own part (`_pool_on_shards`). None elsewhere, the agreements `index_agreements`' to sum. A row's
+    keys past its `live` `[B]` first, where given, are no query's: neither read nor scored, zero. A score no
+    derivative reads (a selection's, its mask integers): its operands' tangents stop before the launch, which
+    has no rule for them."""
     from dew.nn.kernels.indexer_scores import indexer_scores
 
     stored = keys.pool if isinstance(keys, PagedEntries) else keys
@@ -106,26 +107,32 @@ def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, li
     if select(INDEXER_SCORES, LaunchCase(narrow=narrow)).kernel != 'triton':
         return None
     query, keys = jax.lax.stop_gradient((query, keys))
+    has_offset = not (isinstance(offset, int) and offset == 0)
 
-    def local(query, keys, live):
-        return indexer_scores(query, keys, scale, live=live)
+    def local(query, keys, live, *extra):
+        off = extra[0] if extra else 0
+        return indexer_scores(query, keys, scale, live=live, offset=off, window_count=window_count)
 
+    extra_ops = (jnp.asarray(offset, jnp.int32),) if has_offset else ()
     if not automatic_axes():
-        return local(query, keys.ungrouped() if isinstance(keys, PagedEntries) else keys, live)
+        return local(query, keys.ungrouped() if isinstance(keys, PagedEntries) else keys, live, *extra_ops)
     batch, queries = rows_on_mesh(query)
     held, placed = (_pool_on_shards(keys, batch) if isinstance(keys, PagedEntries)
                     else (keys, P(batch, None, None)))
-    return manual_map(local, (P(batch, queries, None, None), placed, None if live is None else P(batch)),
-                      P(batch, queries, None))(query, held, live)
+    specs = (P(batch, queries, None, None), placed, None if live is None else P(batch),
+             *((P(),) if has_offset else ()))
+    return manual_map(local, specs, P(batch, queries, None))(query, held, live, *extra_ops)
 
 
 def _pool_on_shards(keys: PagedEntries, batch) -> tuple[PagedEntries, PagedEntries]:
     """A paged cache's `keys` as each shard of the rows a mesh lays on `batch` reads them, and their specs:
     where the shards are the pool's groups, each its own part of the pool, which its rows' tables name pages
-    of; else the pool whole on each, the tables naming its pages."""
+    of; else the pool whole on each, the tables naming its pages (handling both rank-3 vectors and rank-2
+    scalar pools such as `INDEX_FIRSTS`)."""
     split = shards_are_groups(keys.groups, batch)
     held = keys.replace(groups=1) if split else keys.ungrouped()
-    return held, held.replace(pool=P(batch if split else None, None, None), table=P(batch, None))
+    pool_spec = P(batch if split else None, *((None,) * (held.pool.ndim - 1)))
+    return held, held.replace(pool=pool_spec, table=P(batch, None))
 
 
 def index_scores(agreements, weights, width: int, precision=None):
@@ -319,6 +326,36 @@ def _top_k_found(scores, keep, *, top_k: int) -> jax.Array:
         mask_least=True, stage_dtype=jnp.int32, held=2, scalars=24)
 
 
+def compact_selected_entries(picked, scores, firsts, kept: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Compact the at-most-`kept` entries where `picked` `[B, Q, M]` is True into `[B, Q, kept]`
+    `(out_scores, out_valid, out_firsts)`, preserving ascending position order."""
+    def local(picked_r, scores_r, firsts_r):
+        batch, queries, _ = picked_r.shape
+        order = jnp.where(picked_r, jnp.cumsum(picked_r, axis=-1, dtype=jnp.int32) - 1, kept)
+        rows = jnp.arange(batch, dtype=jnp.int32)[:, None, None]
+        lanes = jnp.arange(queries, dtype=jnp.int32)[None, :, None]
+        out_scores = jnp.zeros((batch, queries, kept), scores_r.dtype).at[rows, lanes, order].set(
+            scores_r, mode="drop")
+        out_valid = jnp.zeros((batch, queries, kept), jnp.bool_).at[rows, lanes, order].set(
+            picked_r, mode="drop")
+        out_firsts = jnp.full((batch, queries, kept), -1, jnp.int32).at[rows, lanes, order].set(
+            firsts_r, mode="drop")
+        return out_scores, out_valid, out_firsts
+
+    return rows_mapped(local, picked, scores, firsts)
+
+
+def merge_top_k_windows(best_scores, best_valid, best_firsts, chunk_scores, chunk_valid, chunk_firsts,
+                        kept: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Merge running top-`kept` winners (in ascending window-index order) with a subsequent window chunk
+    `[B, Q, C]` under exact IEEE totalOrder with lower-index tie-breaking (`top_k_chosen`)."""
+    all_scores = jnp.concatenate([best_scores, chunk_scores], axis=-1)
+    all_valid = jnp.concatenate([best_valid, chunk_valid], axis=-1)
+    all_firsts = jnp.concatenate([best_firsts, chunk_firsts], axis=-1)
+    picked = top_k_chosen(all_scores, all_valid, kept) != 0
+    return compact_selected_entries(picked, all_scores, all_firsts, kept)
+
+
 def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
     """Each query's keys packed as bits (`KeyBits`, `scaled_dot_product_attention`'s `key_runs`) from its
     selection `chosen` `[B, Q, T]` of a row's entries, `groups` `[B, K]` naming each key's entry (one entry a
@@ -338,6 +375,56 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
     pack = packed_bits if launched else _packed_xla
     return KeyBits(jax.lax.stop_gradient(_packed_on_shards(pack, chosen, groups, own, documents)),
                    documented=documents is not None)
+
+
+def _packed_slots_xla(slots, count, keys: int, documents: tuple[jax.Array, jax.Array]) -> jax.Array:
+    """Pack each query's distinct kept cache `slots` `[B, Q, K]` (first `count` `[B, Q]` live) filtered by
+    `documents` `([B, Q], [B, keys])` directly into `[B, W, Q]` `int32` words in XLA."""
+    from dew.nn.kernels.templates.attention import bits_words
+
+    batch, queries, kept = slots.shape
+    words = bits_words(keys)
+    q_ids, k_ids = documents
+    at = jnp.arange(kept, dtype=jnp.int32)[None, None, :]
+    safe = jnp.clip(slots, 0, max(keys - 1, 0))
+    key_doc = jnp.take_along_axis(k_ids, safe.reshape(batch, queries * kept), axis=1).reshape(
+        batch, queries, kept)
+    live = ((at < count[..., None]) & (slots >= 0) & (slots < keys)
+            & (key_doc == q_ids[..., None]) & (key_doc != 0))
+    word_idx = jnp.where(live, safe // 32, words)
+    bit = jnp.where(live, jax.lax.shift_left(jnp.uint32(1), (safe % 32).astype(jnp.uint32)), jnp.uint32(0))
+
+    def pack_row(w_idx, b_val):
+        q_idx = jnp.broadcast_to(jnp.arange(queries, dtype=jnp.int32)[:, None], w_idx.shape)
+        return jnp.zeros((words, queries), jnp.uint32).at[w_idx, q_idx].add(b_val, mode="drop")
+
+    packed = jax.vmap(pack_row)(word_idx, bit)
+    return jax.lax.bitcast_convert_type(packed, jnp.int32)
+
+
+def selected_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.Array]) -> KeyBits:
+    """Pack compact kept cache `slots` `[B, Q, K]` (`count` `[B, Q]`) into `KeyBits` `[B, W, Q]` filtered by
+    `documents` `([B, Q], [B, keys])` through `SELECTED_BITS` (`packed_slot_bits` on Triton,
+    `_packed_slots_xla` on XLA) on each row/query shard without forming a `[B, Q, G]` selection mask."""
+    from dew.nn.kernels.packed_bits import packed_slot_bits
+
+    launched = select(SELECTED_BITS, LaunchCase(entries=bool(slots.shape[-1]))).kernel == "triton"
+    pack = packed_slot_bits if launched else _packed_slots_xla
+    q_ids, k_ids = documents
+
+    def local(s_l, c_l, q_l, k_l):
+        return pack(s_l, c_l, keys, (q_l, k_l))
+
+    if not automatic_axes():
+        words = (local(slots, count, q_ids, k_ids) if launched
+                 else row_shards(local, slots, count, q_ids, k_ids))
+        return KeyBits(jax.lax.stop_gradient(words), documented=True)
+    batch, queries = rows_on_mesh(slots)
+    by_query, by_key = P(batch, queries), P(batch, None)
+    words = manual_map(
+        local, (P(batch, queries, None), by_query, by_query, by_key), P(batch, None, queries),
+    )(slots, count, q_ids, k_ids)
+    return KeyBits(jax.lax.stop_gradient(words), documented=True)
 
 
 def _laid_keys(values, rows: int, fill: int) -> jax.Array:
