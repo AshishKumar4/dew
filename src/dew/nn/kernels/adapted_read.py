@@ -936,7 +936,8 @@ def _adapted_shift_pulled(
         sizes_t = jnp.asarray([tokens], jnp.int32) if use_shifted else None
         b_bar = gemm.gemm_t(
             low_flat.astype(grad_dtype), d_out_narrow.astype(grad_dtype), sizes_t,
-            out_dtype=b_m.dtype, interpret_on_cpu=interpret is not None)[0].reshape(b_m.shape)
+            out_dtype=grad_dtype, interpret_on_cpu=interpret is not None)[0].reshape(
+                b_m.shape).astype(b_m.dtype)
     else:
         b_bar = jnp.zeros_like(b_m)
 

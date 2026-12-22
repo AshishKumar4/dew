@@ -422,9 +422,9 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
             return y.reshape(x.shape) + residual
 
     program = options.program(projected, static_argnames=("is_settled",))
-    x = jax.ShapeDtypeStruct((8, 256, 2048), jnp.bfloat16, sharding=on_gpu)
+    x = jax.ShapeDtypeStruct((1, 2, 2048), jnp.bfloat16, sharding=on_gpu)
     w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16, sharding=on_gpu)
-    res = jax.ShapeDtypeStruct((8, 256, 2048), jnp.bfloat16, sharding=on_gpu)
+    res = jax.ShapeDtypeStruct((1, 2, 2048), jnp.bfloat16, sharding=on_gpu)
 
     def settled_count(*, is_settled: bool) -> int:
         with (compiling_for("sm90", mesh), generation.chosen(grouped_matmul="mosaic"),
@@ -438,8 +438,13 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
                  for comp in hlo.walk(module).computations for each in comp.instructions
                  if each.opcode == "custom-call"]
         count = sum(bool(attrs.get(compiling.SETTLED)) for _, attrs in calls)
-        if is_settled:
-            assert count > 0, str(calls)
+        if is_settled and count == 0:
+            from dew.algebra import shards
+            with compiling_for("sm90", mesh), generation.chosen(grouped_matmul="mosaic"):
+                raw = jax.make_jaxpr(lambda a, b, c: projected(a, b, c, is_settled=True))(x, w, res).jaxpr
+            eqs = [(e.primitive.name, sorted(e.params)) for e in raw.eqns]
+            raise AssertionError(
+                f"calls={calls} settled_vars={len(shards.settled_vars(raw))} eqs={eqs}")
         return count
 
     assert settled_count(is_settled=True) > 0
