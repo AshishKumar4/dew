@@ -25,6 +25,7 @@ from .common import (
     _take_optional,
 )
 
+
 def _norm_bwd_groups(rows: int, weight_period: int = 1) -> int:
     """Derive partial-reduction CTA count (`dw.shape[0]`) for norm backward kernels."""
     period = max(1, int(weight_period))
@@ -143,10 +144,8 @@ def _row_norm_fwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
 
     if has_gate and gate is not None and not gate_first:
         ga = _apply_gate_f32(gate.astype(jnp.float32), gate_activation)
-        if gate_rounded:
-            out_f32 = out_f32.astype(io_dtype).astype(jnp.float32) * ga
-        else:
-            out_f32 = out_f32 * ga
+        out_f32 = (out_f32.astype(io_dtype).astype(jnp.float32) * ga if gate_rounded
+                   else out_f32 * ga)
 
     rets: list[jax.Array] = []
     if epilogue in ("fp8_e4m3", "row_quantize_fp8_e4m3"):
@@ -676,7 +675,7 @@ def router(logits: jax.Array, *, top_k: int, renormalize: bool, emit_counts: boo
 
 def _gather_row_decomp(*operands: jax.Array, kind: str, routes: int, has_weights: bool,
                        has_initial: bool, uses_pdl: bool) -> jax.Array:
-    del routes, uses_pdl
+    del uses_pdl
     rows, table = operands[0], operands[1]
     gathered = rows[table].astype(jnp.float32)  # [T, K, D]
     if kind == "gather_dot":

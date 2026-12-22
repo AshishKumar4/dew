@@ -17,6 +17,7 @@ from .common import (
 )
 from .rows import _quantize_blocks_f32
 
+
 def _is_swiglu_epilogue(epilogue: str) -> bool:
     return epilogue in ("swiglu", "swiglu_packed")
 

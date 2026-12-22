@@ -8,6 +8,7 @@ from jax import lax
 
 from .common import CompositeOut, _emit, _silu_f32, _take_optional
 
+
 # 5. Recurrence (GDN / KDA / SSD) & Causal Depthwise Conv1D (8 composites)
 # ---------------------------------------------------------------------------
 

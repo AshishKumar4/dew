@@ -29,15 +29,7 @@ from .common import (
     CompositeOut,
     rime_composites_supported,
 )
-from .gemm import (
-    gemm,
-    grouped_gmm,
-    grouped_tgmm,
-    linear_ce,
-    linear_ce_merge,
-    splitk_gemv,
-    splitk_gemv_merge,
-)
+from .gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, linear_ce_merge, splitk_gemv, splitk_gemv_merge
 from .recurrence import (
     depthwise_conv1d_bwd,
     depthwise_conv1d_fwd,
