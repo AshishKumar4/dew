@@ -16,7 +16,7 @@ from dew.interop.layouts import (
     config_fields,
     tensor_routes,
 )
-from dew.nn.vision.moonvit import MoonViT, MoonViTProjector, MoonViTProjectorV2
+from dew.nn.vision.moonvit import MoonViT
 from dew.registry import Record
 
 from .common import ProjectorLayout, TowerBase, TowerLayout, _vision_section, rope_base, square_side
@@ -148,11 +148,3 @@ MOONVIT_PROJECTOR_V2 = ProjectorLayout("mm_projector.", {
     "proj.0.weight": ("fc1", "kernel"), "proj.2.weight": ("fc2", "kernel"),
     "post_norm.weight": ("post_norm", "scale"),
 })
-
-TOWERS = {MoonViT: MOONVIT}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {MoonViTProjector: MOONVIT_PROJECTOR, MoonViTProjectorV2: MOONVIT_PROJECTOR_V2}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

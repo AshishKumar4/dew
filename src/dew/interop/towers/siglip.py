@@ -17,7 +17,7 @@ from dew.interop.layouts import (
 )
 from dew.interop.text_encoders import CLIP_LAYER_MAPS, CLIP_LAYER_NORMS
 from dew.nn.text_encoders import TOWER_ACTIVATIONS
-from dew.nn.vision.siglip import GemmaProjector, SiglipVision
+from dew.nn.vision.siglip import SiglipVision
 from dew.registry import Record
 
 from .common import HF_DEPTHS, ProjectorLayout, TowerLayout, _vision_section, activation_field, side_field
@@ -101,11 +101,3 @@ SIGLIP_VISION = TowerLayout("vision_tower.", _SIGLIP_ROUTES, config=_SIGLIP_CONF
 
 GEMMA_PROJECTOR = ProjectorLayout("multi_modal_projector.", GEMMA_PROJECTOR_TENSORS,
                                             kept=frozenset({"mm_input_projection_weight"}), complete=True)
-
-TOWERS = {SiglipVision: SIGLIP_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {GemmaProjector: GEMMA_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

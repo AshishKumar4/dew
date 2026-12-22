@@ -41,6 +41,3 @@ _TENSORS = {
 
 GEMMA4_UNIFIED_VISION = TowerLayout("vision_embedder.", Table(*tensor_routes(_TENSORS)),
                                              config=_UNIFIED_CONFIG, model_type="gemma4_unified_vision")
-
-TOWERS = {Gemma4UnifiedVision: GEMMA4_UNIFIED_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""

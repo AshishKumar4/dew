@@ -5,7 +5,7 @@ from collections.abc import Mapping
 
 from dew import _records
 from dew.interop.layouts import ConfigLayout, Table, block_routes, config_fields, same, tensor_routes
-from dew.nn.vision.llama4 import Llama4Projector, Llama4Vision
+from dew.nn.vision.llama4 import Llama4Vision
 from dew.registry import Record
 
 from .common import (
@@ -92,11 +92,3 @@ LLAMA4_VISION = TowerLayout("vision_model.", _LLAMA4_ROUTES, config=_LLAMA4_CONF
 
 LLAMA4_PROJECTOR = ProjectorLayout("multi_modal_projector.",
                                              {"linear_1.weight": ("linear", "kernel")})
-
-TOWERS = {Llama4Vision: LLAMA4_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {Llama4Projector: LLAMA4_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""
