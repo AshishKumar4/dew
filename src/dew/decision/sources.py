@@ -156,7 +156,12 @@ class PretrainedDecision(Pretrained):
                    layout: "Placement | None" = None, dtype: "DTypeLike | None" = None,
                    param_dtype: "DTypeLike | None" = None, on_host: bool = False) -> Self:
         """The bundle of the task a decision run's step holds (`Decide.from_saved`, `of`): its head, layout,
-        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`)."""
+        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`). A run
+        of another task is refused before its weights are read."""
+        task = run.objective.saved_task
+        if task is None or not issubclass(task, Decide):
+            raise TypeError(f"{run.directory} is a {run.objective.__name__} run, which trains no decision "
+                            "task; load it with Pretrained.from_run")
         return cls.of(run.formed(Decide.from_saved(
             run, ema=ema, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype, on_host=on_host)))
 

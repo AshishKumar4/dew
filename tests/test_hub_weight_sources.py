@@ -1,37 +1,49 @@
-"""Weight sources beside or instead of safetensors, over a Hub on the loopback (tests/local_hub.py), which
-keeps every request it answers. A commit of transformers' pickles alone loads SFconvertbot's open
-safetensors conversion of that commit where one sits on it, fetching none of its pickles, and converts the
-pickles where none does (`sources.snapshot`); the same load offline reads what the online one cached. A
-directory holding GGUF files alone, other pickles alone or no weights is refused, naming what loads."""
+"""Hub sources beside a load's weights, over a Hub on the loopback (tests/local_hub.py), which keeps every
+request it answers: a load an option of refuses fetches no weight, and a run records its backbone's commit."""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
 
+import ml_dtypes
 import numpy as np
 from local_hub import LocalHub, hub_environment
+from safetensors.numpy import save_file
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hf" / "llama-tiny"
-LOAD = """
+REFUSED = """
 import sys
-import numpy as np
-from flax.traverse_util import flatten_dict
 from dew.interop import Pretrained
-loaded = Pretrained.load(sys.argv[1], dtype="float32")
-flat = flatten_dict(loaded.variables)
-np.savez(sys.argv[2], **{"/".join(path): np.asarray(leaf) for path, leaf in flat.items()})
+try:
+    Pretrained.load(sys.argv[1], dtype="float32", packed_weights=True)
+except ValueError:
+    sys.exit(0)
+sys.exit("the load was not refused")
 """
-"""A load in a process of its own, which reads `HF_ENDPOINT` as it imports the Hub client: its variables
-written flat to the file named."""
+"""A packed load in a process of its own, which reads `HF_ENDPOINT` as it imports the Hub client."""
 
 
-def loaded(repo: str, environment: dict, out: Path) -> dict[str, np.ndarray]:
-    """`repo` loaded in its own process under `environment`, its variables flat by path."""
-    done = subprocess.run([sys.executable, "-c", LOAD, repo, str(out)], env=environment, capture_output=True,
-                          text=True, check=False)
-    assert done.returncode == 0, done.stderr[-3000:]
-    with np.load(out) as stored:
-        return {name: stored[name] for name in stored.files}
+def test_packed_weights_whose_inputs_would_round_twice_are_refused_off_their_headers(tmp_path):
+    """Packed weights computing in float32, of a Hub source that quantizes its inputs, are refused by the
+    ranges of its weights' headers: the Hub never sends the file, which the refusal once waited for."""
+    stem = "model.layers.0.mlp.down_proj."
+    save_file({stem + "weight": np.zeros((64, 64), np.uint8),
+               stem + "weight_scale": np.ones((64, 8), ml_dtypes.float8_e4m3fn),
+               stem + "weight_scale_2": np.asarray(0.01, np.float32),
+               stem + "input_scale": np.asarray(0.002, np.float32)},
+              tmp_path / "model.safetensors", metadata={"format": "pt"})
+    (tmp_path / "config.json").write_text(json.dumps({
+        **json.loads((FIXTURE / "config.json").read_text()), "quantization_config": {
+            "quant_method": "modelopt", "quant_algo": "NVFP4",
+            "producer": {"name": "modelopt", "version": "0.47.0"}}}))
+    files = {name: tmp_path / name for name in ("config.json", "model.safetensors")}
+    with LocalHub({"local/packed": files}) as hub:
+        done = subprocess.run([sys.executable, "-c", REFUSED, "local/packed"], capture_output=True, text=True,
+                              env=hub_environment(hub, tmp_path), check=False)
+        assert done.returncode == 0, done.stderr[-3000:]
+        read = hub.sent("local/packed", "model.safetensors")
+        assert read and all(served.asked is not None for served in read), read
 
 
 TRAIN_DECISION = """
@@ -62,8 +74,6 @@ rows' table and the runs' root."""
 def recorded(script: str, data: str, root, environment) -> dict:
     """The fields the run `script` records in its run.json under `root`, run over `data` in a process of
     its own under `environment`."""
-    import json
-
     done = subprocess.run([sys.executable, "-c", script, data, str(root)], env=environment,
                           capture_output=True, text=True, check=False)
     assert done.returncode == 0, done.stderr[-3000:]
@@ -76,7 +86,6 @@ def test_a_decision_run_records_its_hub_backbone_at_its_commit_online_and_from_t
     `revision`; with the Hub gone and none of Dew's recorded answers, the same command records the
     same commit from the Hub cache's ref the online run wrote."""
     import csv
-    import json
     import shutil
 
     import transformers
