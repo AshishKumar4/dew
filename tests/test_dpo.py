@@ -96,8 +96,7 @@ def test_packed_pairs_train_as_each_pair_a_row(share):
     where `share`) give a gated delta net hybrid's DPO loss, its rewards and the gradient in every parameter
     that each pair laid out a row, its halves scored apart, gives (check 1, over drawn weights and
     references, float64 truth): each half's completion scored from its own predecessors, a half's first
-    token from the shared prompt's last, each pair's sums reduced by its number across the batch
-    (`pair_numbers`)."""
+    token from the shared prompt's last, each pair's sums reduced by its number across the batch."""
     from model_support import float64_twin
 
     from dew.layout import coordinates
