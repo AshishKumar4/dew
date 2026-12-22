@@ -27,7 +27,8 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
         VLLMGenerateServer,
     )
     from dew.inference.scoring import Scoring, ScoringRequest, ScoringServer
-    from dew.inference.serving import DenseKV, PagedKV, Server
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import DenseKV, PagedKV
     from dew.inference.tasks import BlockGeneration, MaskedGeneration, Processor, RunProcessor, TextGeneration
 
 _EXPORTS = {
@@ -45,7 +46,8 @@ _EXPORTS = {
     "VLLMGenerateServer": "dew.inference.rollouts",
     "Scoring": "dew.inference.scoring", "ScoringRequest": "dew.inference.scoring",
     "ScoringServer": "dew.inference.scoring",
-    "DenseKV": "dew.inference.serving", "PagedKV": "dew.inference.serving", "Server": "dew.inference.serving",
+    "DenseKV": "dew.inference.serving_caches", "PagedKV": "dew.inference.serving_caches",
+    "Server": "dew.inference.serving",
     "BlockGeneration": "dew.inference.tasks", "MaskedGeneration": "dew.inference.tasks",
     "Processor": "dew.inference.tasks", "TextGeneration": "dew.inference.tasks",
 }

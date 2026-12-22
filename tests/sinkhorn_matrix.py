@@ -26,7 +26,7 @@ ITERS, EPS = 10, 1e-6
 CHOICES = frozenset({"sinkhorn"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run
 `sinkhorn` `pallas` and every choice outside `CHOICES` at XLA."""
-KERNELS = {"sinkhorn": frozenset({"pallas"})}
+KERNELS = {"sinkhorn": frozenset({"pallas", "rime"})}
 """The kernels under test of each choice the cells run: the Sinkhorn kernel."""
 
 
@@ -40,8 +40,9 @@ def _entry(kernel: str):
     named."""
     def call(logits):
         with generation.chosen(sinkhorn=kernel):
-            if norm_swiglu.sinkhorn_kernel("auto", logits, ITERS) == "pallas":
-                return norm_swiglu.softmax_sinkhorn(logits, ITERS, EPS, portable)
+            chosen = norm_swiglu.sinkhorn_kernel("auto", logits, ITERS)
+            if chosen in ("rime", "pallas"):
+                return norm_swiglu.softmax_sinkhorn(logits, ITERS, EPS, portable, kernel=chosen)
             return portable(logits)
     return call
 

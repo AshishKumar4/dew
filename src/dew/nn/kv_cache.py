@@ -50,7 +50,8 @@ from jax.sharding import PartitionSpec as P
 from typing_extensions import TypeIs
 
 from dew import _cache
-from dew.layout import prefix_sum
+from dew._records import ADDED
+from dew.layout import Forks, prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
@@ -60,16 +61,12 @@ from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
 from dew.nn.kernels.selection import Kernel, Op, Requirement, decided
 from dew.nn.kernels.templates.hooks import Hook
-from dew.nn.precision import (
-    at_least_fp32,
-    correctly_rounded_divide,
-    declares_fp32_products,
-    exact_float32,
-    float32_einsum,
-)
+from dew.nn.paged_entries import PagedEntries, gather_pages, grouped, whole_pool_table
+from dew.nn.precision import correctly_rounded_divide, declares_fp32_products, exact_float32, float32_einsum
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import manual_map, sequence_shards
+from dew.nn.staged_steps import Folding, FoldsSteps, folded_leaves
 
 if TYPE_CHECKING:
     from dew.nn.inputs import Admitted
@@ -103,23 +100,11 @@ GROUPS = {"image_groups": "cached_image_groups", "block_groups": "cached_block_g
 """Each cached key's image or block group (`dew.nn.inputs.AttentionMetadata`), kept beside the key where a
 layer reads it (`Append.groups`), by the field's name."""
 DOCUMENTS = "cached_documents"
-"""Each cached key's document, numbered from 1 along its row (`Append.documents`), which every cache keeps:
-a cached call's tokens read their own document's keys alone, however many a row holds."""
+"""Each cached key's document, numbered from 1 along its row (`Append.documents`), which every cache keeps
+but one of a document a row (`KVCache.documents`): a cached call's tokens read their own document's keys
+alone, however many a row holds."""
 SCALES = frozenset({"key_scale", "value_scale"})
 """A quantized pool's scale leaves (`scale_shape`)."""
-BOUND = "value_bound"
-"""Each written token's and key head's largest value magnitude, float32, laid out as a scale is
-(`scale_shape`): the bound a decode reads on its values' magnitudes, which chooses the attention template's
-common kernel or its scaled one with no pass over the cache (`attention_decode.attend`'s `bounds`). The
-values as the decode reads them, the payload that serves as them (`payloads`): a quantized cache's largest
-code times its scale, in float32, before the dequantized values' cast, which a 16-bit read can exceed by
-half its ulp (a factor of 1 + 2^-8 at most). The decode's rule keeps a binade for that rounding: it skips
-the scaled walk only where a row's summed bound is below 2^126, and a value 1 + 2^-8 past its bound
-still sums far below the 2^127 a row's sums must stay under (`attention_decode.attend`). 0 where nothing
-is written."""
-PER_TOKEN_HEAD = frozenset({*SCALES, BOUND})
-"""The leaves holding one float32 a token and key head (`scale_shape`): a quantized pool's scales and every
-cache's value bound."""
 INDEX_KEYS, INDEX_PLACES, INDEX_STARTS = "qsa_index_keys", "qsa_index_places", "qsa_index_starts"
 INDEX_WINDOWS, INDEX_FIRSTS = "qsa_windows", "qsa_window_firsts"
 """A QSA layer's slot leaves (`SlotLeaf`): its indexer's raw keys and their rotary places and each slot's
@@ -129,8 +114,7 @@ SLOT_LEAVES = frozenset({INDEX_KEYS, INDEX_PLACES, INDEX_STARTS, INDEX_WINDOWS, 
 """The leaves a module may keep beside its store's keys (`KVSpec.slot_leaves`), each pooled as the keys are
 (`POOLED`): a slot leaf of another name is refused (`KVSpec.leaves`), so a paged pool's every leaf moves with
 its pages through admission, a prefix's pages, regrouping, a bank and a host tier."""
-POOLED = frozenset({"cached_key", "cached_value", *SCALES, BOUND, PLACES, DOCUMENTS, *GROUPS.values(),
-                    *SLOT_LEAVES})
+POOLED = frozenset({"cached_key", "cached_value", *SCALES, PLACES, DOCUMENTS, *GROUPS.values(), *SLOT_LEAVES})
 """The leaves a paged cache keeps in its shared pool rather than per row."""
 ROUNDING_KEYS = "rounding_keys"
 """A per-row cache leaf, each row's key data of its stochastic-rounding stream `[rows, words]`, which a
@@ -271,10 +255,15 @@ def stated(spec: Mapping[str, object], name: str, shape: tuple[int, ...],
                          f"forward computes {list(shape)}")
 
 
-_STAGED: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_staged_decode", default=False)
+# What a cached call reads of its caller, no kernel's price or body (`_cache.outside_pricing`): a kernel a
+# served step traces is the one any call of its operands lowers.
+_STAGED: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_staged_decode", default=False))
 """Whether a decode call keeps each state it overwrites after every token it feeds (`staged`)."""
-_HELD: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("dew_held_rows", default=None)
-_REACH: contextvars.ContextVar[int | None] = contextvars.ContextVar("dew_cache_reach", default=None)
+_HELD: contextvars.ContextVar[jax.Array | None] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_held_rows", default=None))
+_REACH: contextvars.ContextVar[int | None] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_cache_reach", default=None))
 """The slots of each row a call's reads take at most (`reaching`), None for every slot the cache holds."""
 
 
@@ -300,16 +289,16 @@ feeds: the leaf's own path, the call's tokens an axis before the leaf's rows (`r
 
 
 @contextlib.contextmanager
-def staged() -> Iterator[None]:
-    """Within the block, a decode call keeps each cache leaf it overwrites rather than appends to (a
-    recurrent mixer's state, a convolution's window, a selection) after every token it feeds as well as
-    after the call, in the `STAGED` collection (`kept`), which the call holds mutable, so `committed` keeps
-    any prefix of the call: a speculative block's one verify of its candidates, which keeps those the
+def staged(*, stages: bool = True) -> Iterator[None]:
+    """Within the block, where `stages`, a decode call keeps each cache leaf it overwrites rather than
+    appends to (a recurrent mixer's state, a convolution's window, a selection) after every token it feeds as
+    well as after the call, in the `STAGED` collection (`kept`), which the call holds mutable, so `committed`
+    keeps any prefix of the call: a speculative block's one verify of its candidates, which keeps those the
     target accepts (row 17289). A leaf written at its tokens' places behind the row's cursor, or keyed by
     them, its writer declaring it so (`kept(..., positioned=True)`, a key pool's `put_variable`), and a
     cursor (`ROW_CURSORS`), are written as ever: the commit sets the cursor back. A staged call's write of
     any other leaf after its last token alone is refused (`kept`), so no rejected token's state is kept."""
-    token = _STAGED.set(True)
+    token = _STAGED.set(stages)
     try:
         yield
     finally:
@@ -352,6 +341,36 @@ def is_staged() -> bool:
     return _STAGED.get()
 
 
+STEPS = "staged_steps"
+"""The `STAGED` entry of a module that keeps its tokens' steps (`FoldsSteps`) in place of its leaves after
+each token."""
+
+
+def kept_steps(steps: FoldsSteps, finals: Mapping[str, tuple[nn.Variable | Opening, object]]) -> None:
+    """Write each of a staged call's `finals` (by its leaf's name: its variable and its value after the call's
+    last token alone) and keep `steps`, which fold them, in the `STAGED` collection of the module holding
+    them (`STEPS`): what a commit folds of each row's accepted tokens from the leaves before the call
+    (`committed`), the leaves declared once, here. A call that opened the cache keeps none, as it writes none
+    (`Opening`)."""
+    for name, (held, value) in finals.items():
+        _written(held, value, name, folded=True)
+    held = next(held for held, _ in finals.values())
+    if isinstance(held, Opening):
+        return
+    if not held.scope.is_mutable_collection(STAGED):
+        raise ValueError(f"a staged call keeps its tokens' steps in the {STAGED!r} collection, which this "
+                         f"call holds immutable: apply it with {STAGED!r} mutable")
+    held.scope.put_variable(STAGED, STEPS, Folding(steps, tuple(finals)))
+
+
+def tokenwise(decode: bool, length: int, *, forks: Forks | None, admitted: AdmittedRows | None) -> bool:
+    """Whether a recurrent layer's call of `length` tokens a row runs each as a decode token, through the
+    kernel a decode token takes: a decode call's one token, or a staged call's few (`staged`). A call over
+    `forks` runs each document after its chain, and a server's mixed call (`admitted`) runs its rows and its
+    prompts apart (`AdmittedRows.held`), its projections and norm on its one row."""
+    return decode and forks is None and admitted is None and (length == 1 or is_staged())
+
+
 def committed(before: Mapping[str, object], after: Mapping[str, object], steps: Mapping[str, object],
               kept_tokens: jax.Array, whole: jax.Array | None = None) -> dict:
     """The cache a staged call (`staged`) leaves where each row keeps the first `kept_tokens` `[rows]` of
@@ -362,8 +381,11 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
     other leaf `after`'s: the call wrote it at its tokens' places behind the cursor or keyed by them, or not
     at all, as `kept` holds a staged call's writes to (a leaf it overwrites keeps a value after each token
     in `steps`), so a slot past the cursor is read by no call and written again as the row refills it. A row
-    `whole` names (`[rows]`, one whose call rebuilt its caches) keeps `after`'s every leaf."""
+    `whole` names (`[rows]`, one whose call rebuilt its caches) keeps `after`'s every leaf. A module that kept
+    its tokens' steps (`STEPS`, `FoldsSteps`) has the leaves they name folded from `before`'s, a scanned run's
+    layer by layer."""
     stepped = dict(jax.tree_util.tree_flatten_with_path(steps)[0])
+    folded = folded_leaves(before, after, steps, kept_tokens, whole)
 
     def keep(path: tuple[jax.tree_util.KeyEntry, ...], held, wrote):
         axis = row_axis(path)
@@ -371,6 +393,12 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
         each = stepped.get(path)
         if leaf_name(path) in ROW_CURSORS:
             left = held + jnp.minimum(kept_tokens.reshape(rows).astype(held.dtype), wrote - held)
+        elif path in folded:
+            # A row keeping none of its tokens holds what it held, one keeping all it fed what the call
+            # left, the rest their fold (`folded_leaves`).
+            part, full = folded[path]
+            left = jnp.where((kept_tokens == 0).reshape(rows), held,
+                             jnp.where(full.reshape(rows), wrote, part.astype(held.dtype)))
         elif each is not None:
             index = jnp.clip(kept_tokens - 1, 0, each.shape[axis] - 1)
             index = index.reshape((1,) * (axis + 1) + rows[axis:])
@@ -391,7 +419,14 @@ def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = Fa
     after the call alone is refused, a rejected token's write left in it, but for a cursor (`ROW_CURSORS`)
     and a leaf `positioned`, written at its tokens' places behind the row's cursor or keyed by them (an
     index's keys, a compressor's pooled entries, a selection keyed by its origin), which the commit's cursor
-    sets back (`committed`). A variable the call opened takes no write (`Opening`)."""
+    sets back (`committed`), and a leaf a module's kept steps fold (`kept_steps`). A variable the call opened
+    takes no write (`Opening`)."""
+    _written(held, value, name, positioned=positioned)
+
+
+def _written(held: nn.Variable | Opening, value, name: str, *, positioned: bool = False,
+             folded: bool = False) -> None:
+    """`kept`'s write, of a leaf a module's kept steps fold where `folded` (`kept_steps`)."""
     leaves, structure = jax.tree.flatten(held.value)
     written, written_structure = jax.tree.flatten(value)
     if written_structure != structure:
@@ -406,7 +441,7 @@ def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = Fa
                              f"a write gave {list(new.shape)}")
     if isinstance(held, Opening):
         return
-    if is_staged() and not steps and not positioned and name not in ROW_CURSORS:
+    if is_staged() and not steps and not positioned and not folded and name not in ROW_CURSORS:
         raise ValueError(f"a staged call (a speculative block's verify) wrote the cache leaf {name!r} after "
                          "its last token alone, which keeps a rejected token's write: keep it after each "
                          "token the call feeds, a leading axis of them, or write it at the tokens' places "
@@ -534,7 +569,9 @@ class KVCache:
     row's) in host memory, as Hugging Face's offloaded cache keeps them: each
     layer's is brought to the device for its step and written back after it
     (`dew.nn.host_memory`), so a server's cache is bounded by the
-    host's memory rather than the device's.
+    host's memory rather than the device's. `documents` keeps each slot's
+    document, so a cached call may pack several a row; without it a row is one
+    document (a server's request), which no layer's step writes or searches for.
     """
 
     quantized: KVDtype | None = None
@@ -542,6 +579,7 @@ class KVCache:
     pages: int | None = None
     groups: int = 1
     offloaded: bool = False
+    documents: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
 
     def __post_init__(self) -> None:
         if self.quantized is not None and self.quantized not in _LIMITS:
@@ -603,22 +641,6 @@ def dequantize(stored: jax.Array, scale: jax.Array, dtype: jnp.dtype) -> jax.Arr
     float64, where a code times its scale is exact."""
     wide = jnp.promote_types(dtype, jnp.float32)
     return (stored.astype(wide) * scale[..., None].astype(wide)).astype(dtype)
-
-
-def bound_dtype(storage: jax.typing.DTypeLike) -> jnp.dtype:
-    """The dtype a cache of `storage` keeps its values' bound in (`BOUND`): float32 for every narrower
-    storage, a quantized cache's codes included, and a float64 cache's own (a float64 truth's,
-    `at_least_fp32`)."""
-    return at_least_fp32(storage)
-
-
-def value_bound(stored: jax.Array, scale: jax.Array | None) -> jax.Array:
-    """The largest magnitude of each vector of `stored` `[..., D]` as a cache reads it back, in its bound's
-    dtype `[...]` (`BOUND`, `bound_dtype`): a quantized cache's largest code times its `scale`
-    (`dequantize`'s product before its cast, `scale` positive), a full-precision cache's stored values'
-    own."""
-    largest = jnp.max(jnp.abs(stored.astype(bound_dtype(stored.dtype))), axis=-1)
-    return largest if scale is None else largest * scale
 
 
 def hadamard(size: int) -> jax.Array:
@@ -742,13 +764,6 @@ def from_words(words: jax.Array, dtype: jnp.dtype) -> jax.Array:
     return unpacked.reshape(*words.shape[:-1], words.shape[-1] * unpacked.shape[-1])
 
 
-def _entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.Array]:
-    """The page column and in-page offset of each entry (a run of `per` slots) of a paged slot leaf in pages
-    of `size` slots: its owning slot's, the run's last (`SlotLeaf`)."""
-    owning = entries * per + per - 1
-    return owning // size, (owning % size) // per
-
-
 def filled_slots(cursor: jax.Array, capacity: int) -> jax.Array:
     """Which of `capacity` slots hold a token, `[rows, capacity]`, for per-row cursors `[rows]`."""
     return jnp.arange(capacity)[None, :] < cursor[:, None]
@@ -783,11 +798,6 @@ def default_page_table(rows: int, per_row: int, pages: int, groups: int) -> jax.
     table = jnp.tile(jnp.arange(rows // groups * per_row, dtype=jnp.int32).reshape(rows // groups, per_row),
                      (groups, 1))
     return jnp.where(table < part, table, part)
-
-
-def grouped(array: jax.Array, axis: int, groups: int) -> jax.Array:
-    """`array` with `axis` split in two, `[groups, size // groups]`, the group outer."""
-    return array.reshape(*array.shape[:axis], groups, array.shape[axis] // groups, *array.shape[axis + 1:])
 
 
 def paged_places(table: jax.Array, rows: jax.Array, positions: jax.Array, size: int, *, per: int = 1
@@ -1008,7 +1018,7 @@ class SlotLeaf:
     for each slot or for each run of `per` slots (entry `slot // per`): each entry `shape` in `dtype`, `fill`
     before any write, stored as the keys are, a dense cache's `[rows, capacity // per, *shape]` (the runs its
     capacity holds whole) and a paged pool's `[1, pages, ceil(page_size / per), *shape]` on the rows' own
-    tables, each entry in the page of its run's last slot, which closes it (`_entry_at`), whatever
+    tables, each entry in the page of its run's last slot, which closes it (`entry_at`), whatever
     pages a run spans: a page's entries are of runs its own tokens close, so a prefix's shared pages hold
     those of its runs alone, and a paged store's entries take its live pages alone. Read and written by
     entry (`KVStore.put_entries`, `KVStore.entries`)."""
@@ -1081,12 +1091,12 @@ class KVSpec:
             leaves[name] = Opened(stored, storage)
             if layout.quantized is not None:
                 leaves[scale] = Opened(scale_shape(shape, layout), jnp.float32, 1.0)
-        leaves[BOUND] = Opened(scale_shape(shape, layout), bound_dtype(storage))
         # A scale's storage with one head: every key head of a token sits at its place and in its group.
         held = (*shape[:2], 1) if layout.page_size is None else (1, *shape[1:3])
         if self.places:
             leaves[PLACES] = Opened(held, jnp.int32)
-        leaves[DOCUMENTS] = Opened(held, jnp.int32)
+        if layout.documents:
+            leaves[DOCUMENTS] = Opened(held, jnp.int32)
         for name in self.groups:
             leaves[GROUPS[name]] = Opened(held, jnp.int32, -1)
         for name, leaf in self.slot_leaves:
@@ -1094,7 +1104,7 @@ class KVSpec:
                 raise ValueError(f"the slot leaf {name!r} is none `SLOT_LEAVES` names, which a paged pool "
                                  "moves with its pages")
             # A dense row's entries the runs its capacity holds whole (a run past its last whole one an
-            # unfinished tail, which takes none); a page's those whose last slots it holds (`_entry_at`).
+            # unfinished tail, which takes none); a page's those whose last slots it holds (`entry_at`).
             entries = ((self.rows, self.capacity // leaf.per) if layout.page_size is None
                        else (1, shape[1], -(-layout.page_size // leaf.per)))
             leaves[name] = Opened((*entries, *leaf.shape), leaf.dtype, leaf.fill, leaf.per)
@@ -1204,9 +1214,6 @@ class KVStore:
             if scale is not None:
                 self._write(scale_name, functools.partial(self._scales_written, values=scale,
                                                           positions=positions))
-        # The last payload serves as the values (`payloads`): its bound beside it.
-        self._write(BOUND, functools.partial(self._scales_written, values=value_bound(*encoded[-1][1:]),
-                                             positions=positions))
 
     def _encoded(self, key: jax.Array, value: jax.Array
                  ) -> list[tuple[tuple[str, str], jax.Array, jax.Array | None]]:
@@ -1259,7 +1266,7 @@ class KVStore:
         first axis, each group scattered into its part of the pool; `size` is the layout's page size.
         With `layer`, `pool` is the run's bank `[layers, heads, pages, ...]`, written at the layer in
         place. A slot leaf's entry of `per` slots goes where its run's last slot `positions` names, at its
-        run's offset in that page (`_entry_at`, `paged_places`)."""
+        run's offset in that page (`entry_at`, `paged_places`)."""
         page, offset = paged_places(self._get(TABLE), rows, positions, size, per=per)
         heads = positions.ndim
 
@@ -1356,16 +1363,18 @@ class KVStore:
                 held = held if reach is None else held[:, :reach // per]
                 return held if rows is None else held[rows]
             return _at_rows(held, at, rows)
+        paged = self.paged_entries(name, rows)
+        return paged.gathered() if at is None else paged.at(at)
+
+    def paged_entries(self, name: str, rows: jax.Array | None = None) -> PagedEntries:
+        """A paged store's slot leaf `name` where it lies (`PagedEntries`), of `rows` `[rows]` where given,
+        else of every row in order: its pool and the rows' tables of the pages the call reaches (`_table`),
+        for a reader that takes each entry through them (an indexer's scores,
+        `dew.nn.sparse_selection.summed_agreements`), none gathered."""
         size = self.layout.page_size
-        if at is None:
-            if size % per == 0:
-                return _gather_pages(held, self._tables(rows), 1)[:, :, 0]
-            # Entries of runs a page boundary splits lie in their closing slots' pages, not in entry order.
-            count = self._table().shape[1] * size // per
-            at = jnp.broadcast_to(jnp.arange(count, dtype=jnp.int32),
-                                  (self.rows if rows is None else rows.shape[0], count))
-        page, offset = _entry_at(at, per, size)
-        return held[0, jnp.take_along_axis(self._tables(rows), page, axis=1), offset]
+        assert size is not None, "only a paged store keeps a table"
+        table, groups = ((self._table(), self.layout.groups) if rows is None else (self._tables(rows), 1))
+        return PagedEntries(self._get(name)[0], table, dict(self.slot_leaves)[name].per, size, groups)
 
     def gather(self, slots: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
         """The keys and values at each row's `slots` `[rows, K]`, of `rows` `[rows]` where given, else of
@@ -1415,18 +1424,17 @@ class KVStore:
         encoded = self._encoded(key, value)
         leaves = [(name, stored) for (name, _), stored, _ in encoded]
         scales = [(scale_name, scale) for (_, scale_name), _, scale in encoded if scale is not None]
-        # The last payload serves as the values (`payloads`): its bound laid out as a scale is.
-        scales.append((BOUND, value_bound(*encoded[-1][1:])))
         leaves += [(GROUPS[field], held[:, None].astype(jnp.int32)) for field, held in (groups or {}).items()]
-        # Each token continues its row's last document (`Append.documents`; a serving row holds one): the
-        # document of the slot before its row's first in the call, a row's documents ascending over the slots
-        # it fills in order, the row's first 1 (none before slot 0): one read a token, no pass over a row.
-        owner, none = jnp.clip(rows, 0, self.rows - 1), jnp.iinfo(jnp.int32).max
-        first = jax.ops.segment_min(jnp.where(positions >= 0, positions, none), owner,
-                                    num_segments=self.rows)[owner]
-        first = jnp.where(first == none, 0, first)
-        before = self.read_slots_at(DOCUMENTS, jnp.maximum(first - 1, 0)[:, None], owner)[:, 0]
-        leaves.append((DOCUMENTS, jnp.maximum(jnp.where(first > 0, before, 0), 1)[:, None]))
+        if self.layout.documents:
+            # Each token continues its row's last document (`Append.documents`): the document of the slot
+            # before its row's first in the call, a row's documents ascending over the slots it fills in
+            # order, the row's first 1 (none before slot 0): one read a token, no pass over a row.
+            owner, none = jnp.clip(rows, 0, self.rows - 1), jnp.iinfo(jnp.int32).max
+            first = jax.ops.segment_min(jnp.where(positions >= 0, positions, none), owner,
+                                        num_segments=self.rows)[owner]
+            first = jnp.where(first == none, 0, first)
+            before = self.read_slots_at(DOCUMENTS, jnp.maximum(first - 1, 0)[:, None], owner)[:, 0]
+            leaves.append((DOCUMENTS, jnp.maximum(jnp.where(first > 0, before, 0), 1)[:, None]))
         size = self.layout.page_size
         # A paged pool's scales `[heads, pages, page]` written as its groups are, a dense cache's head-major
         # `[rows, heads, capacity]` at each token's row and slot (`scale_shape`).
@@ -1456,8 +1464,8 @@ class KVStore:
         if self.layout.page_size is not None:
             table = self._table()
             table, groups = (table, self.layout.groups) if rows is None else (table[rows], 1)
-            stored = _gather_pages(stored, table, groups)
-            scale = None if scale is None else _gather_pages(scale, table, groups)
+            stored = gather_pages(stored, table, groups)
+            scale = None if scale is None else gather_pages(scale, table, groups)
         else:
             stored = stored if rows is None else stored[rows]
             # Head-major, `[rows, heads, capacity]` (`scale_shape`): the codes' `[rows, capacity, heads]`.
@@ -1465,19 +1473,14 @@ class KVStore:
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
     def attends_rows(self, query: jax.Array, softcap: float | None) -> bool:
-        """Whether the fast mixed work list reads this cache for `query`: its rows' keys of the query's dtype,
-        or codes the template converts in its walk (`_converts`, ledger 3624), a paged pool's pages each
-        whole tiles or tiles of whole pages (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is
-        qualified on."""
+        """Whether the fast mixed work list reads this cache for `query`: its rows' keys as the template reads
+        them (`_template_reads`), a paged pool's pages each whole tiles or tiles of whole pages
+        (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is qualified on."""
         from dew.nn.kernels.templates import attention as template, attention_mosaic_program
 
-        if not template.on_gpu() or query.dtype not in (jnp.bfloat16, jnp.float16):
-            return False
-        if not decode_attention.fast_form():
-            return False
         pool = self._get(self.payloads[0][0])
-        if (pool.dtype != query.dtype if self.layout.quantized is None
-                else not _converts(self.layout.quantized)):
+        if not (template.on_gpu() and decode_attention.fast_form()
+                and _template_reads(query.dtype, pool.dtype, self.layout.quantized)):
             return False
         if self.layout.page_size is None:
             family = attention_mosaic_program.bundle(generation.gpu_target().generation, query.dtype)
@@ -1510,32 +1513,24 @@ class KVStore:
         held = None
         if self.layout.quantized is not None:
             held = (self._get(self.payloads[0][1]), self._get(self.payloads[-1][1]))
-        # The values' bound as it lies (`BOUND`), which the decode gathers as it reads the values.
-        bounds = self._get(BOUND)
         if self.layout.page_size is None:
             keys, values = (pools[0], pools[-1]) if held is not None else self.read()
             return attention_decode.attend(query, keys, values, spans, hooks, interpret=interpret,
-                                           sources=sources, scales=held, bounds=bounds)
+                                           sources=sources, scales=held)
         table = self._absolute(self._table())[sources]
         # `[KV, P, page]` at each call row's pages: `[B, KV, keys]` (`template_quantized`'s).
         scales = None if held is None else (_rows_ordered(held[0], table), _rows_ordered(held[1], table))
         return attention_decode.attend(query, pools[0], pools[-1], spans, hooks, interpret=interpret,
-                                       table=table, scales=scales, bounds=bounds)
+                                       table=table, scales=scales)
 
     def _absolute(self, table: jax.Array) -> jax.Array:
-        """A grouped pool's table `[rows, pages a row]` indexing the whole pool: each group's rows' pages
-        past the start of the group's part (`grouped`), as a kernel over one pool reads them; an ungrouped
-        pool's as it is."""
-        groups = self.layout.groups
-        if groups == 1:
-            return table
-        part = self._get(self.payloads[0][0]).shape[1] // groups
-        starts = jnp.arange(table.shape[0], dtype=table.dtype) // (table.shape[0] // groups) * part
-        return table + starts[:, None]
+        """The store's `table` indexing its whole pool, as a kernel over one pool reads it
+        (`whole_pool_table`)."""
+        return whole_pool_table(table, self._get(self.payloads[0][0]).shape[1], self.layout.groups)
 
     def _gathered(self, pool: jax.Array) -> jax.Array:
         """Every row's slots of `pool` `[heads, pages, page_size, ...]`, as `[rows, capacity, heads, ...]`."""
-        return _gather_pages(pool, self._table(), self.layout.groups)
+        return gather_pages(pool, self._table(), self.layout.groups)
 
     def case(self, query: jax.Array, *, softcap: float | None, arithmetic: bool, named: str,
              windowed: bool = False, sinks: bool = False) -> PagedCase:
@@ -1602,17 +1597,16 @@ class KVStore:
         query heads read, with every page, as the tables index the whole pool.
         """
         def local(query, key, value, lengths, table, *extras):
-            # The optional operands as `decode` gave them: the window's starts, the sinks, then the
-            # template's values' bound (`BOUND`) and a quantized pool's scales.
+            # The optional operands as `decode` gave them: the window's starts, the sinks, then a quantized
+            # pool's scales.
             starts = extras[0] if given else None
             sinks = extras[len(given)] if sunk else None
-            bounds = extras[len(given) + len(sunk)] if kernel == 'template' else None
             if kernel == 'template' and dequantizes:
                 key_scale, value_scale = extras[-2:]
                 return template_quantized(query, key, value, table if paged else None, lengths, key_scale,
-                                          value_scale, starts, sinks, bounds, softcap=softcap)
+                                          value_scale, starts, sinks, softcap=softcap)
             if kernel == 'template':
-                return template_paged(softcap)(query, key, value, table, lengths, starts, sinks, bounds)
+                return template_paged(softcap)(query, key, value, table, lengths, starts, sinks)
             if kernel == 'triton':
                 return gpu_paged(softcap)(query, key, value, table, lengths, starts, sinks)
             from jax.experimental.pallas.ops.tpu.paged_attention import paged_attention
@@ -1631,14 +1625,12 @@ class KVStore:
         # A quantized pool's codes and their scales (`scale_shape`), which the template reads as they are.
         dequantizes = kernel == 'template' and self.layout.quantized is not None
         scales = (tuple(self._get(scale) for _, scale in self.payloads) * 2)[:2] if dequantizes else ()
-        # The template's values' bound as it lies (`BOUND`), which its decode gathers as it reads the values.
-        bounded = (self._get(BOUND),) if kernel == 'template' else ()
         paged = self.layout.page_size is not None
         # A dense cache's rows its own, no table: its row indices stand in for one (unread).
         table = self._absolute(self._table()) if paged else jnp.zeros((query.shape[0], 0), jnp.int32)
-        arrays = (query, pools[0], pools[-1], lengths, table, *given, *sunk, *bounded, *scales)
+        arrays = (query, pools[0], pools[-1], lengths, table, *given, *sunk, *scales)
         specs, queries = decode_specs(query.shape, paged=paged, starts=bool(given), sinks=bool(sunk),
-                                      held=len(bounded) + len(scales))
+                                      held=len(scales))
         return manual_map(local, specs, queries)(*arrays)
 
 
@@ -1793,12 +1785,15 @@ def _template_tiles(case: PagedCase) -> bool:
     return derived[0] is not None
 
 
-def _converts(stored: KVDtype) -> bool:
-    """Whether the current GPU's template converts a pool's codes `stored` in its walk (`mosaic.converts`:
-    int8 on any, an FP8 on sm_89 on)."""
+def _template_reads(query, pool, quantized: KVDtype | None) -> bool:
+    """Whether the template reads a `query` over a `pool` of keys: a 16-bit query over pages of its own dtype,
+    or of codes `quantized` the current GPU's template converts in its walk (`mosaic.converts`: int8 on any,
+    an FP8 on sm_89 on; ledger 3624)."""
     from dew.nn.kernels.templates import mosaic
 
-    return mosaic.converts(jnp.dtype(stored))
+    if jnp.dtype(query) not in (jnp.bfloat16, jnp.float16):
+        return False
+    return jnp.dtype(pool) == jnp.dtype(query) if quantized is None else mosaic.converts(jnp.dtype(quantized))
 
 
 TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
@@ -1807,9 +1802,7 @@ TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
     Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
                 "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
     decode_attention.CUDA,
-    Requirement('dtype', lambda case: case.dtype in (jnp.bfloat16, jnp.float16)
-                and (case.pool == case.dtype if case.quantized is None
-                     else _converts(case.quantized)),
+    Requirement('dtype', lambda case: _template_reads(case.dtype, case.pool, case.quantized),
                 lambda case: f"the template's decode reads a 16-bit query over pages of its dtype or of "
                              f"codes it dequantizes, not {case.dtype} over {case.pool}", row='ledger 3624'),
     Requirement('head_shards', lambda case: case.kv_heads % case.head_shards == 0,
@@ -1891,24 +1884,14 @@ def _head_shards(query: jax.Array) -> int:
     return math.prod(mesh.shape[axis] for axis in mesh_axes(heads))
 
 
-def _gather_pages(pool: jax.Array, table: jax.Array, groups: int) -> jax.Array:
-    """The existing grouped page read as `[rows, capacity, heads, ...]`."""
-    rows = jax.vmap(lambda part, index: part[:, index], in_axes=(1, 0), out_axes=1)(
-        grouped(pool, 1, groups), grouped(table, 0, groups))
-    return jnp.moveaxis(rows.reshape(pool.shape[0], table.shape[0],
-                                     table.shape[1] * pool.shape[2], *pool.shape[3:]), 0, 2)
-
-
-def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=None, bounds=None, *,
-                        softcap=None):
+def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=None, *, softcap=None):
     """The paged kernel's arithmetic over the gathered rows, through the attention dispatch: one query a
     row over the first `lengths` keys of its pages, from its `starts` where a window gives them, its
     scaled logits bounded by `softcap` where given, with the layer's `sinks` `[heads]` where it has them.
-    An inactive row reads one slot. Its backward is the paged kernel's (`_paged_backward`). The template's
-    `bounds` (`BOUND`) choose its kernel, not what it computes, so this arithmetic reads none."""
+    An inactive row reads one slot. Its backward is the paged kernel's (`_paged_backward`)."""
     from dew.nn.attention import scaled_dot_product_attention
 
-    keys, values = _gather_pages(key, table, 1), _gather_pages(value, table, 1)
+    keys, values = gather_pages(key, table, 1), gather_pages(value, table, 1)
     return scaled_dot_product_attention(query[:, None], keys, values, softcap=softcap, sinks=sinks,
                                         key_value_seq_lengths=jnp.maximum(lengths, 1),
                                         key_value_seq_starts=starts)[:, 0]
@@ -1965,12 +1948,11 @@ def _paged(forward: Callable, softcap: float | None) -> Callable:
                             pulled=functools.partial(_paged_backward, softcap=softcap), forward=stepped))
 
 
-def _template_forward(query, key, value, table, lengths, starts=None, sinks=None, bounds=None, *,
-                      softcap=None, scales=None):
+def _template_forward(query, key, value, table, lengths, starts=None, sinks=None, *, softcap=None,
+                      scales=None):
     """The attention template's decode over the pages (`attention_decode.attend`): one query a row over its
     keys from `starts` (a window's first, where given) to `lengths`, under the `softcap` and the `sinks`
-    `[heads]` the layer has, its values' `bounds` as they lie (`BOUND`) choosing its kernel. An inactive
-    row reads one slot."""
+    `[heads]` the layer has. An inactive row reads one slot."""
     from dew.nn.kernels.templates import attention as template, attention_decode
 
     rows = query.shape[0]
@@ -1981,29 +1963,28 @@ def _template_forward(query, key, value, table, lengths, starts=None, sinks=None
     # Interpreted where the arrays lie off a GPU (Mosaic GPU compiles on one alone), whatever GPU the step
     # is chosen for (`generation.assumed`).
     out = attention_decode.attend(query[:, None], key, value, spans, hooks, table=table,
-                                  interpret=generation.placed_platform() != "gpu", scales=scales,
-                                  bounds=bounds)
+                                  interpret=generation.placed_platform() != "gpu", scales=scales)
     return out[:, 0], ()
 
 
-def template_quantized(query, key, value, table, lengths, key_scale, value_scale, starts=None, sinks=None,
-                       bounds=None, *, softcap=None):
+def template_quantized(query, key, value, table, lengths, key_scale, value_scale, starts=None, sinks=None, *,
+                       softcap=None):
     """The attention template's decode over a quantized pool (`_template_forward`'s): its codes `key` and
     `value` read as they are and dequantized in the walk by their scales (`attention_decode.attend`'s
     `scales`, ledger 3624): a paged pool's `[KV, P, page, D]` and `[KV, P, page]`, its scales put in each
     row's key order by its `table`; a dense cache's `[rows, capacity, KV, D]` and head-major `[rows, KV,
     capacity]`, as they lie (`table` None)."""
     if table is None:
-        return _template_forward(query, key, value, None, lengths, starts, sinks, bounds, softcap=softcap,
+        return _template_forward(query, key, value, None, lengths, starts, sinks, softcap=softcap,
                                  scales=(key_scale, value_scale))[0]
-    return _template_forward(query, key, value, table, lengths, starts, sinks, bounds, softcap=softcap,
+    return _template_forward(query, key, value, table, lengths, starts, sinks, softcap=softcap,
                              scales=(_rows_ordered(key_scale, table), _rows_ordered(value_scale, table)))[0]
 
 
 def _rows_ordered(scale: jax.Array, table: jax.Array) -> jax.Array:
     """A paged pool's scales `[KV, P, page]` at each row's pages of `table` `[rows, pages a row]`, in the
-    row's key order, heads first: `[rows, KV, keys]`, the paged read's (`_gather_pages`) heads moved."""
-    return jnp.swapaxes(_gather_pages(scale, table, 1), 1, 2)
+    row's key order, heads first: `[rows, KV, keys]`, the paged read's (`gather_pages`) heads moved."""
+    return jnp.swapaxes(gather_pages(scale, table, 1), 1, 2)
 
 
 @functools.cache
@@ -2053,7 +2034,13 @@ class Append:
         one document a row) numbered on from the row's, its first document continuing the row's last as
         its first token continues the row's state (`Coordinates.starts`), the row's first document 1. So a
         later call reads its own document's keys alone (`dew.nn.mixers.attention`), and a call never names
-        a document before the row's last: one whose state a recurrent layer no longer holds."""
+        a document before the row's last: one whose state a recurrent layer no longer holds. A cache of a
+        document a row (`KVCache.documents`) keeps none, its every held slot's 1, and takes no packed call."""
+        if not self.store.layout.documents:
+            if segments is not None:
+                raise ValueError("a cache of one document a row (KVCache(documents=False)) takes no packed "
+                                 "call: open one that keeps its documents (documents=True)")
+            return cached_validity(self.store.module, self.store._slots()).astype(jnp.int32)
         held = self.store.read_slots(DOCUMENTS)
         first = jnp.min(jnp.where(self.positions >= 0, self.positions, held.shape[-1]), axis=-1,
                         keepdims=True)
@@ -2278,37 +2265,32 @@ def appended_slots(index: jax.Array, valid: jax.Array) -> jax.Array:
 
 def mixed_positions(index: jax.Array, admitted: Admitted, valid) -> jax.Array:
     """Each token's slot in its row in a serving step's mixed call (`dew.nn.inputs.Admitted`), `[1,
-    tokens]`, -1 for padding: a decoding row's token at its row's count `index` `[rows]`, an admitted
+    tokens]`, -1 for padding: a decoding row's tokens after its row's count `index` `[rows]`, an admitted
     prompt's after its row's start (`Admitted.cursors`)."""
-    rows, pieces = index.shape[0], admitted.slots.shape[0]
-    valid = jnp.asarray(valid, bool)[0]
-    prompt = valid[rows:].reshape(pieces, -1)
-    filled = admitted.cursors[:, None] + prefix_sum(prompt, dtype=jnp.int32) - 1
-    positions = jnp.concatenate([jnp.where(valid[:rows], index, -1),
-                                 jnp.where(prompt, filled, -1).reshape(-1)])
-    return positions[None]
+    valid = jnp.asarray(valid, bool)
+    layout = AdmittedRows.of(admitted, index.shape[0], valid.shape[1])
+    live, prompt = layout.apart(valid)
+    return layout.joined(appended_slots(index, live), appended_slots(admitted.cursors, prompt))
 
 
 def mixed_counts(index: jax.Array, admitted: Admitted, positions: jax.Array) -> jax.Array:
     """Each row's count of real tokens `[rows]` after a mixed call whose tokens sit at `positions` `[1,
-    tokens]` (`mixed_positions`): a decoding row's one more where its token is real, an admitted row's its
-    start and its prompt's real tokens, a padding piece's (its slot past the rows) dropped."""
-    rows, pieces = index.shape[0], admitted.slots.shape[0]
-    prompt = positions[0, rows:].reshape(pieces, -1)
-    return (index + (positions[0, :rows] >= 0)).at[admitted.slots].set(
-        admitted.cursors + jnp.sum(prompt >= 0, axis=1, dtype=jnp.int32), mode="drop")
+    tokens]` (`mixed_positions`): a decoding row's its real tokens more, an admitted row's its start and its
+    prompt's real tokens, a padding piece's (its slot past the rows) dropped."""
+    live, prompt = (jnp.sum(side >= 0, axis=1, dtype=jnp.int32) for side in
+                    AdmittedRows.of(admitted, index.shape[0], positions.shape[1]).apart(positions))
+    return (index + live).at[admitted.slots].set(admitted.cursors + prompt, mode="drop")
 
 
 @dataclasses.dataclass(frozen=True)
 class AdmittedRows:
     """A serving step's mixed call (`dew.nn.inputs.Admitted`) as a layer that holds each row's own state
-    reads it (a recurrence's memory, a convolution's history, `held`): the call's `[1, rows + A * W]` tokens
-    apart (`apart`) into the decoding rows', one token a row continuing that row's state, and the `A`
-    admitted pieces', `W` tokens a row continuing its slot's state where it continues the slot (its cursor
-    past 0) and the state a fresh row opens with where it starts it (`entered`), each run as the separate
-    decode and prefill calls run them; their outputs joined in the call's order (`joined`), and the state
-    each leaves written to its row (`written`): a decoding row's where its token is real, an idle row's left
-    as it was, an admitted piece's to its slot, a padding piece's (its slot past the rows) nowhere. The one
+    reads it (a recurrence's memory, a convolution's history, `held`): the call's `[1, rows * fed + A * W]`
+    tokens apart (`apart`) into the decoding rows', `fed` tokens a row (one, or a speculative block's,
+    `Admitted.fed`) continuing that row's state, and the `A` admitted pieces', `W` tokens a row continuing
+    its slot's state where it continues the slot (its cursor past 0) and the state a fresh row opens with
+    where it starts it (`entered`), each run as the separate decode and prefill calls run them; their outputs
+    joined in the call's order (`joined`), and the state each leaves written to its row (`held`). The one
     policy every such layer's mixed call reads, as attention reads the call's rows by `mixed_positions`."""
 
     admitted: Admitted
@@ -2317,13 +2299,13 @@ class AdmittedRows:
 
     @classmethod
     def of(cls, admitted: Admitted, rows: int, length: int) -> AdmittedRows:
-        """The mixed call of `length` tokens over a cache of `rows` rows: `rows` decoding tokens, then the
-        admitted pieces' tokens, as many a piece."""
-        pieces = admitted.slots.shape[0]
-        width, extra = divmod(length - rows, pieces)
-        if length < rows or extra:
+        """The mixed call of `length` tokens over a cache of `rows` rows: each row's decoding tokens
+        (`Admitted.fed`), then the admitted pieces' tokens, as many a piece."""
+        pieces, drawn = admitted.slots.shape[0], rows * admitted.fed
+        width, extra = divmod(length - drawn, pieces)
+        if length < drawn or extra:
             raise ValueError(f"a mixed call of {length} tokens over {rows} rows holds its {pieces} pieces' "
-                             "tokens, as many a piece, after a token a row")
+                             f"tokens, as many a piece, after each row's {admitted.fed}")
         return cls(admitted, rows, width)
 
     @property
@@ -2331,22 +2313,29 @@ class AdmittedRows:
         """The admitted pieces, a row each."""
         return self.admitted.slots.shape[0]
 
+    @property
+    def fed(self) -> int:
+        """The tokens each decoding row brings."""
+        return self.admitted.fed
+
     def token_rows(self) -> jax.Array:
-        """Each of the call's tokens' cache row `[rows + A * W]`: a decoding row's own, a piece's its slot
-        (`Admitted.slots`), where its writes go (`KVStore.write_tokens`)."""
-        return jnp.concatenate([jnp.arange(self.rows), jnp.repeat(self.admitted.slots, self.width)])
+        """Each of the call's tokens' cache row `[rows * fed + A * W]`: a decoding row's own, a piece's its
+        slot (`Admitted.slots`), where its writes go (`KVStore.write_tokens`)."""
+        return jnp.concatenate([jnp.repeat(jnp.arange(self.rows), self.fed),
+                                jnp.repeat(self.admitted.slots, self.width)])
 
     def apart(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """`x` `[1, rows + A * W, ...]`, a token's each, as the decoding rows' `[rows, 1, ...]` and the
-        pieces' `[A, W, ...]`."""
-        tail = x.shape[2:]
-        return x[0, :self.rows, None], x[0, self.rows:].reshape(self.pieces, self.width, *tail)
+        """`x` `[1, rows * fed + A * W, ...]`, a token's each, as the decoding rows' `[rows, fed, ...]` and
+        the pieces' `[A, W, ...]`."""
+        drawn, tail = self.rows * self.fed, x.shape[2:]
+        return (x[0, :drawn].reshape(self.rows, self.fed, *tail),
+                x[0, drawn:].reshape(self.pieces, self.width, *tail))
 
     def joined(self, decoded: jax.Array, prompted: jax.Array) -> jax.Array:
-        """The decoding rows' `[rows, 1, ...]` and the pieces' `[A, W, ...]` as the call's `[1, rows + A *
-        W, ...]` (`apart`'s inverse)."""
+        """The decoding rows' `[rows, fed, ...]` and the pieces' `[A, W, ...]` as the call's `[1, rows * fed
+        + A * W, ...]` (`apart`'s inverse)."""
         tail = decoded.shape[2:]
-        return jnp.concatenate([decoded.reshape(self.rows, *tail),
+        return jnp.concatenate([decoded.reshape(self.rows * self.fed, *tail),
                                 prompted.reshape(self.pieces * self.width, *tail)])[None]
 
     def entered(self, held: jax.Array, opened: Opened | jax.Array) -> jax.Array:
@@ -2364,31 +2353,43 @@ class AdmittedRows:
             fresh = jnp.asarray(opened, held.dtype)
         return jnp.where(continues.reshape(-1, *(1,) * (held.ndim - 1)), taken.astype(fresh.dtype), fresh)
 
-    def written(self, held: jax.Array, decoded: jax.Array, prompted: jax.Array, fed: jax.Array) -> jax.Array:
-        """The rows' state `held` `[rows, ...]` after the call: a decoding row's `decoded` `[rows, ...]` where
-        its token is real (`fed` `[rows]`), else its own, then each admitted piece's `prompted` `[A, ...]` at
-        its slot, a padding piece's dropped; in `held`'s dtype."""
-        kept = jnp.where(fed.reshape(-1, *(1,) * (held.ndim - 1)), decoded.astype(held.dtype), held)
-        return kept.at[self.admitted.slots].set(prompted.astype(held.dtype), mode="drop")
-
     def held(self, run: Callable, operands, valid: jax.Array | None, held, opened, *,
              pieces: Callable | None = None):
         """`run(operands, valid, held) -> (outputs, held')` over the decoding rows and over the pieces apart
         (`apart`), the pieces by `pieces` where given (a side whose separate call rounds otherwise, a
-        prefill's conv): `operands` a tree of the call's `[1, rows + A * W, ...]` leaves, `valid` its tokens'
-        reality `[1, rows + A * W]` (every token real where None), `held` a tree of the rows' state leaves
-        `[rows, ...]` and `opened` the holder's statement of each, a tree of `Opened` leaves alike (a fresh
-        row's, `entered`). Returns the outputs joined in the call's order (`joined`) and each state leaf
-        written (`written`)."""
+        prefill's conv): `operands` a tree of the call's `[1, rows * fed + A * W, ...]` leaves, `valid` its
+        tokens' reality `[1, rows * fed + A * W]` (every token real where None), `held` a tree of the rows'
+        state leaves `[rows, ...]` and `opened` the holder's statement of each, a tree of `Opened` leaves
+        alike (a fresh row's, `entered`). Returns the outputs joined in the call's order (`joined`) and each
+        state leaf after the call: a decoding row's after its last real token, an idle row's as it was, an
+        admitted piece's at its slot, a padding piece's nowhere.
+
+        The rows decode a token at a time, each a decode call's, so a staged call (`staged`, a speculative
+        block's verify) returns each state leaf after every token the rows feed, a leading axis of them that
+        `kept` keeps; a piece, which its row keeps whole (`committed`'s `whole`), its last in each."""
         decoding = jax.tree.map(lambda x: self.apart(x)[0], operands)
         prompted = jax.tree.map(lambda x: self.apart(x)[1], operands)
-        length = self.rows + self.pieces * self.width
+        length = self.rows * self.fed + self.pieces * self.width
         live, prompt = self.apart(jnp.ones((1, length), bool) if valid is None else jnp.asarray(valid, bool))
-        out, kept_rows = run(decoding, live, held)
         entering = jax.tree.map(self.entered, held, opened)
-        piece_out, kept_pieces = (run if pieces is None else pieces)(prompted, prompt, entering)
-        written = jax.tree.map(lambda leaf, decoded, piece: self.written(leaf, decoded, piece, live[:, 0]),
-                               held, kept_rows, kept_pieces)
+        slots, each = self.admitted.slots, is_staged()
+        state, outs, steps = held, [], []
+        # Each side runs as its own separate call does, which stages nothing.
+        with staged(stages=False):
+            for at in range(self.fed):
+                real = live[:, at]
+                token = jax.tree.map(lambda x, at=at: x[:, at:at + 1], decoding)
+                out, left = run(token, real[:, None], state)
+                state = jax.tree.map(lambda new, old, real=real: jnp.where(
+                    real.reshape(-1, *(1,) * (old.ndim - 1)), new.astype(old.dtype), old), left, state)
+                outs.append(out)
+                steps.append(state)
+            piece_out, kept_pieces = (run if pieces is None else pieces)(prompted, prompt, entering)
+        out = jax.tree.map(lambda *tokens: jnp.concatenate(tokens, axis=1), *outs)
+        rows, seats = ((jax.tree.map(lambda *states: jnp.stack(states), *steps), (slice(None), slots)) if each
+                       else (state, slots))
+        written = jax.tree.map(lambda leaf, piece: leaf.at[seats].set(piece.astype(leaf.dtype), mode="drop"),
+                               rows, kept_pieces)
         return jax.tree.map(self.joined, out, piece_out), written
 
 
@@ -2440,7 +2441,6 @@ def cached_validity(module: nn.Module, length: int) -> jax.Array:
     a step on Qwen3-0.6B, 0.6% of a 32-slot serving step on an RTX 4080
     (docs/performance.md)."""
     return filled_slots(module.get_variable("cache", CURSOR), length)
-
 
 
 def open_kv_cache(module: nn.Module, spec: KVSpec, key: jax.Array | jax.ShapeDtypeStruct, *,

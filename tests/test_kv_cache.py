@@ -19,7 +19,8 @@ from reference_error import assert_as_exact
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import generation
-from dew.nn.kv_cache import KVCache, KVSpec, KVStore, _gather_pages, _gathered_attention, gpu_paged
+from dew.nn.kv_cache import KVCache, KVSpec, KVStore, _gathered_attention, gpu_paged
+from dew.nn.paged_entries import gather_pages
 
 
 class Holder(nn.Module):
@@ -74,7 +75,7 @@ def the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention(width, so
 
     def wide(q, k, v, table, lengths, starts, sinks):
         return scaled_dot_product_attention(
-            q[:, None], _gather_pages(k, table, 1), _gather_pages(v, table, 1),
+            q[:, None], gather_pages(k, table, 1), gather_pages(v, table, 1),
             implementation="reference", key_value_seq_lengths=lengths, key_value_seq_starts=starts,
             softcap=softcap, sinks=sinks, precision=jax.lax.Precision.HIGHEST,
             force_fp32_for_softmax=False)[:, 0]

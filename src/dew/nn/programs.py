@@ -97,14 +97,19 @@ def lowering_platform(device) -> str | None:
     return _lowering_target(device)[0]
 
 
+def is_rime_composite(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` is a `stablehlo.composite` lowered by `librime_xla.a` (`rime.*`)."""
+    return equation.primitive.name == "composite" and str(equation.params.get("name", "")).startswith("rime.")
+
+
 def opaque(equation: jcore.JaxprEqn) -> bool:
-    """Whether XLA sees nothing of `equation`'s body: a native Pallas kernel's (`NATIVE_KERNELS`), one
-    custom call whose results are its outputs alone, its body's values in registers and shared memory,
-    its products Triton's or Mosaic GPU's. An interpreted core map is no native kernel: JAX lowers it
-    through its interpreter (`_mpmd_map_fallback_lowering`), so its body is read as XLA runs it."""
+    """Whether XLA sees nothing of `equation`'s body: a native Pallas kernel's (`NATIVE_KERNELS`), a
+    `rime.*` StableHLO composite, or one custom call whose results are its outputs alone. An interpreted
+    core map is no native kernel: JAX lowers it through its interpreter (`_mpmd_map_fallback_lowering`),
+    so its body is read as XLA runs it."""
     if equation.primitive is mpmd_map_p:
         return not equation.params["interpret"]
-    return equation.primitive is pallas_call_p
+    return equation.primitive is pallas_call_p or is_rime_composite(equation)
 
 
 def bodies(equation: jcore.JaxprEqn) -> list[jcore.Jaxpr]:

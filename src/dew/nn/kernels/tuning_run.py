@@ -929,17 +929,13 @@ def _fuse_oracle_estimates(
         entry = prices[cfg]
         assert entry is not None
         oracle_entry = oracle_timings.get(cfg)
-        if policy is not None:
-            fitted, use_features = policy.resolve(entry.features)
-            priors.append(_estimate_priced(
-                fitted, entry, sku, family, use_features=use_features, ranker=calibration.ranker,
-            ))
-        elif oracle_entry is None:
-            priors.append(
-                cost.ResidualEstimate.from_lognormal(entry.seconds, math.log(entry.seconds), 0.35)
-            )
-        else:
-            priors.append(None)
+        # When uncalibrated and timed by the oracle, pass `None` so `refine_finalists_with_oracle`
+        # takes the simulator observation directly; otherwise use the shared `_prior_estimate`
+        # (profile is applied once by `refine_finalists_with_oracle`).
+        priors.append(
+            None if (policy is None and oracle_entry is not None)
+            else _prior_estimate(entry, policy, sku, family, ranker=calibration.ranker)
+        )
         oracles.append(oracle_entry)
         feats.append(entry.features)
         counts.append(entry.launch_count)
@@ -1006,15 +1002,12 @@ def _ranked(
     ]
     chosen = None
     if policy is not None:
-        estimates = []
-        for at in priced_at:
-            entry = prices[space[at]]
-            assert entry is not None
-            fitted, use_features = policy.resolve(entry.features)
-            estimates.append(_estimate_priced(
-                fitted, entry, sku, family, use_features=use_features,
-                profile=active_profile, ranker=calibration.ranker,
-            ))
+        estimates = [
+            _prior_estimate(
+                entry, policy, sku, family, profile=active_profile, ranker=calibration.ranker,
+            )
+            for at in priced_at if (entry := prices[space[at]]) is not None
+        ]
         chosen = cost.select_candidates(estimates, min_prob_best=LIKELY)
         if oracle_timings is None and oracle_provider is not None and len(chosen.shortlist) >= 2:
             finalists = [
@@ -1572,8 +1565,15 @@ def tuned_compiled(program, *args, measure: bool = False, collective: bool = Tru
     return program.compiled_with(
         args, kwargs,
         lower_with=functools.partial(tune, measure=measure, collective=collective),
-        pool_gather=_coordination.from_every_process if collective else None,
+        pool_gather=_from_every_rank if collective else None,
     )
+
+
+def _from_every_rank(value: JSON) -> list[JSON]:
+    """Every rank's `value` in one round, which a rank that failed before it reaches takes too: its failure is
+    raised on each (`_coordination.agreed_values`), where a plain exchange would read it as its value and
+    leave the rest at a round it never joins, as a compile behind a server's steps goes on past a failure."""
+    return _coordination.agreed_values("settled kernel configs", lambda: value, lambda own: own)[1]
 
 
 def oracle_enabled(target: targets.GpuTarget | None = None, *, collective: bool = True) -> bool:
@@ -1867,7 +1867,7 @@ def _settle_step(reached: Reach, *, measurer: Measurer | None, collective: bool 
     """Install rank zero's choices for the agreed launches and return `(unresolved_count, changed)`:
     `changed` is the collective OR across peers (or local change when `collective=False`) used to terminate
     `tuned`'s fixed-point loop cleanly even beside concurrent unpooled servers (row 19209)."""
-    from dew.nn.kernels.tuning import _SETTLED_PICKS, settled_only
+    from dew.nn.kernels.tuning import settled_only, settled_picks
 
     kind, calls = _agreed_reach(reached, collective=collective)
     if kind is None:
@@ -1954,7 +1954,7 @@ def _settle_step(reached: Reach, *, measurer: Measurer | None, collective: bool 
     for group, fastest in zip(calls, settled, strict=True):
         op, ba = group[0].launch
         picks, key = op.get_autotuning_cache(kind), ba.autotuning_cache_key
-        agreed_picks = _SETTLED_PICKS.setdefault((_identity(op), kind), _Picks())
+        agreed_picks = settled_picks(_identity(op), kind, _coordination.agreement_stream())
         if fastest is None:
             picks.pop(key, None)
             if record_settled:
@@ -1964,8 +1964,9 @@ def _settle_step(reached: Reach, *, measurer: Measurer | None, collective: bool 
             if record_settled:
                 agreed_picks[key] = fastest
     installed = launched()
-    changed = (any(_coordination.from_every_process(installed != traced))
-               if collective else (installed != traced))
+    changed = installed != traced
+    if collective:
+        changed = any(_from_every_rank(installed != traced))
     if changed:
         _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
     return sum(any(config is None for config in group) for group in installed), changed

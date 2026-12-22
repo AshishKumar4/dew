@@ -14,7 +14,9 @@ starves another.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
+import logging
 import threading
 import time
 from collections import deque
@@ -28,8 +30,11 @@ import numpy as np
 from flax.core import FrozenDict
 from jax.experimental.layout import Format
 
-from dew._coordination import stop_at_exit
+from dew import _cache
+from dew._coordination import agreed, agreeing_apart, stop_at_exit
 from dew.batch import Variables
+
+_log = logging.getLogger(__name__)
 
 
 class Timed[T](Future[T]):
@@ -153,6 +158,41 @@ def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
     forms = [None] * len(leaves) if formats is None else structure.flatten_up_to(formats)
     return structure.unflatten([_placed(new, old, borrowed, form) for new, old, form in
                                 zip(jax.tree.leaves(incoming), leaves, forms, strict=True)])
+
+
+def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager], compiling: Callable[[], T],
+                       *, name: str, stream: str | None = None) -> tuple[threading.Thread, Future[T]]:
+    """Run `compiling`, a server's compile of programs its steps do not wait for, on a thread `name`d so, in
+    the caller's context, its trace-affecting states and logical axes among it
+    (`_cache.carried`, as a startup task's, `dew.training.startup.Startup.beside`), and in the server's own
+    (`context`), so a program it compiles behind is the one a step traces. As on the foreground path the
+    work owns its compilation batch, so it can measure it and try smaller shapes before returning. Over
+    several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps agree
+    beside it; every process starts a stream's work alike, and work that fails on one fails on each
+    (`agreed`), so none serves by what its peers lack. The process's exit waits for work still running
+    (`stop_at_exit`), as for any program's compile begun beside its caller (`options.compiling`). The thread
+    and the future its outcome settles."""
+    settled_by: Future[T] = Future()
+    carried, enter = contextvars.copy_context(), _cache.carried()
+
+    def said() -> None:
+        _log.warning("the process waits to exit for programs a server compiles beside its steps (%s)", name)
+
+    def compiled() -> None:
+        try:
+            with enter(), context(), contextlib.nullcontext() if stream is None else agreeing_apart(stream):
+                outcome = compiling() if stream is None else agreed(f"the work of {name}", compiling)
+        except BaseException as failure:
+            settled_by.set_exception(failure)
+        else:
+            settled_by.set_result(outcome)
+        finally:
+            withdraw()
+
+    thread = threading.Thread(target=carried.run, args=(compiled,), name=name, daemon=True)
+    withdraw = stop_at_exit(thread, said, timeout=None)
+    thread.start()
+    return thread, settled_by
 
 
 class Waiting[T]:

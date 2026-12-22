@@ -49,6 +49,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.experimental import pallas as pl
 from jax.extend import core
 
+from dew._rime import rows_dispatch as _rime_rows
 from dew.mesh import explicit_placement, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
@@ -84,7 +85,7 @@ from .selection import Kernel, Op, Requirement, select
 from .templates import layout
 from .templates.hooks import Hook, Side
 
-IMPLEMENTATIONS = ('auto', 'xla', 'pallas')
+IMPLEMENTATIONS = ('auto', 'xla', 'pallas', 'rime')
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 ROW_ELEMENTS = 2048
 """The heuristic forward's and reverse's register tile, in elements a program holds of a step's rows."""
@@ -496,15 +497,11 @@ class NormCase:
     fp32_statistics: bool
     activation: str | None
     written_fits: bool = True
+    rime_fits: bool = False
 
     @property
     def received(self) -> bool:
-        """Whether the fused norm is the default over rows like these (`NORM`): bf16 or fp16 rows, which a
-        receipt measured faster or on par, a residual branch joining them or not (the pre-norm seam, an
-        injected one: an H100's stream rows trained in 0.74x QuACK's time, row 16760, and its composed step
-        ran every hyper-connection seam in XLA's for want of the route, row 16793), at every width: a row
-        wider than a program's register tile walks its columns in steps (row 820), where a cap on the width
-        left a 12288-wide model's H100 seams to XLA's (row 17527)."""
+        """Whether the fused norm is default for bf16/fp16 rows (`NORM`)."""
         return jnp.dtype(self.dtypes[0]) in RECEIVED
 
 
@@ -515,12 +512,11 @@ output's dtype. The kernel computes the first alone."""
 
 
 def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, fp32_statistics=True,
-              activation=None, inject=None) -> NormCase:
-    """The `NormCase` of a norm over `x` and its weight `scale`, a residual `branch`, a `gate` and an
-    activation after it (`epilogue`, None for none). A branch adds in `x`'s dtype, as the stream's own add
-    does, times `inject` where given: `x` a grouped stream `[..., groups, features]`, the branch a row of its
-    groups (`[..., features]`) and the injection a value a group (`[..., groups]`); a gate is read in fp32
-    whatever its float dtype, as the XLA arithmetic widens it."""
+              activation=None, inject=None, rime_allowed: bool = True) -> NormCase:
+    """Build `NormCase` for a plain, stream, injected, collapsed, or gated RMSNorm call."""
+    x_dt = jnp.dtype(x.dtype)
+    rime_fits = (rime_allowed and epilogue is None and x_dt in DTYPES and jnp.dtype(dtype) == x_dt
+                 and all(jnp.dtype(op.dtype) == x_dt for op in (scale, gate, branch) if op is not None))
     return NormCase(
         dtypes=tuple(jnp.dtype(dtype_of) for dtype_of in (x.dtype, dtype, *(
             operand.dtype for operand in (scale, gate) if operand is not None))),
@@ -535,7 +531,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
         # Any placement a map runs on whole rows (`_per_shard`, `_norm_whole`).
         placed=rows_placed((x, scale, branch, gate, inject), shard_spec(axes, x)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
-        fp32_statistics=fp32_statistics, activation=activation)
+        fp32_statistics=fp32_statistics, activation=activation, rime_fits=rime_fits)
 
 
 def _branch_fits(x, branch, inject) -> bool:
@@ -588,8 +584,8 @@ and reverse; a 4B step's in bf16 on a B200). A generation no receipt timed takes
 route lands on the receipts held; only a speed claim waits on its own)."""
 
 FUSED_NORM = Kernel[NormCase]('pallas', NORM_SUPPORTS)
-"""The fused norm's kernel."""
-
+RIME_NORM = _rime_rows.rime_kernel(NORM_SUPPORTS, lambda case: case.rime_fits,
+                                   "rime.row_norm requires matching operand dtypes and no custom epilogue")
 
 
 def _refused(reason: str) -> Callable[[str], selection.KernelRefused]:
@@ -597,10 +593,12 @@ def _refused(reason: str) -> Callable[[str], selection.KernelRefused]:
     return lambda why: selection.KernelRefused(Choice.RMS_NORM.value, FUSED_NORM.name,
                                                selection.Refusal(reason, why), iter(()))
 
-NORM: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_NORM, Kernel('xla', (), generic=True)),
-                        lambda case: 'pallas' if case.received else 'xla')
-"""The norm selector: the fused kernel over rows a receipt measured (`NormCase.received`) where its
-requirements hold, else XLA's arithmetic."""
+
+NORM: Op[NormCase] = Op(
+    Choice.RMS_NORM, (RIME_NORM, FUSED_NORM, Kernel('xla', (), generic=True)),
+    lambda case: (('rime' if case.rime_fits and _rime_rows.rime_ready() else 'pallas')
+                  if case.received else 'xla'))
+"""The norm selector: `rime`, `pallas`, or `xla`."""
 
 WRITTEN_SUPPORTS: tuple[Requirement[NormCase], ...] = (
     *NORM_SUPPORTS,
@@ -618,13 +616,10 @@ writes them and reads them back for their squares and the next site's map, whate
 
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
-               branch=None, axes=None, epilogue=None, inject=None) -> str:
-    """Resolve RMSNorm without changing its arithmetic, a mesh's split of its features or groups moved onto
-    its rows (`_per_shard`). Float64 and input-dtype statistics belong to XLA, and so do a residual `branch`
-    the stream's own add would broadcast or cast and an activation after the norm that is not `elementwise`.
-    `axes`, `x`'s logical axes, places the kernel on a mesh (`_placed`)."""
+               branch=None, axes=None, epilogue=None, inject=None, rime_allowed: bool = True) -> str:
+    """Resolve RMSNorm (`rime`, `pallas`, or `xla`) without changing its arithmetic."""
     case = norm_case(x, scale, dtype, axes, branch=branch, epilogue=epilogue,
-                     fp32_statistics=fp32_statistics, inject=inject)
+                     fp32_statistics=fp32_statistics, inject=inject, rime_allowed=rime_allowed)
     return _selected(NORM, case, implementation)
 
 
@@ -654,6 +649,7 @@ class SwigluCase:
     promotes: np.dtype
     shape_fits: bool
     placed: bool
+    rime_fits: bool = False
 
 SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
     Requirement('capability', lambda case: generation.triton_runs(),
@@ -671,39 +667,37 @@ product promoted), apart or packed, placed as the kernel reads them."""
 
 
 FUSED_SWIGLU = Kernel[SwigluCase]('pallas', SWIGLU_SUPPORTS)
-"""The fused SiLU product's kernel."""
+RIME_SWIGLU = _rime_rows.rime_kernel(SWIGLU_SUPPORTS, lambda case: case.rime_fits,
+                                     "rime.swiglu requires matching gate/up operand dtypes")
 
-SWIGLU: Op[SwigluCase] = Op(Choice.SWIGLU, (FUSED_SWIGLU, Kernel('xla', (), generic=True)),
-                            lambda case: 'pallas' if case.promotes == jnp.dtype(jnp.bfloat16) else 'xla')
-"""The SwiGLU selector: the fused product of bf16 operands (`RECEIVED`) where its requirements hold, else
-XLA's arithmetic. A product of the operands' common dtype, so a bf16 gate over an fp32 up (Gemma-4's per-
-layer input) is an fp32 product, which no receipt covers: XLA fuses its converts and neighbours into one
-pass the kernel's launch splits (8 layers of Dory's 1 x 2048 nGPT block on an A100 ran a step slower through
-the kernel). A kernel named per call or by `chosen` runs as named."""
+SWIGLU: Op[SwigluCase] = Op(
+    Choice.SWIGLU, (RIME_SWIGLU, FUSED_SWIGLU, Kernel('xla', (), generic=True)),
+    lambda case: ('rime' if case.rime_fits and _rime_rows.rime_ready() else 'pallas')
+    if case.promotes == jnp.dtype(jnp.bfloat16) else 'xla')
+"""The SwiGLU selector: `rime`, `pallas`, or `xla`."""
 
 
 def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
-    """Resolve the SiLU product only. GeGLU and SiTU keep their own XLA arithmetic; broadcasting or mixed
-    operand dtypes also stay there. `axes`, the operands' logical axes, places the kernel on a mesh
-    (`_placed`)."""
-    case = SwigluCase(dtypes=(jnp.dtype(gate.dtype), jnp.dtype(up.dtype)),
-                      promotes=jnp.dtype(jnp.result_type(gate, up)),
+    """Resolve the SiLU product (`rime`, `pallas`, or `xla`)."""
+    dts = (jnp.dtype(gate.dtype), jnp.dtype(up.dtype))
+    case = SwigluCase(dtypes=dts, promotes=jnp.dtype(jnp.result_type(gate, up)),
                       shape_fits=gate.shape == up.shape and bool(gate.shape) and gate.size > 0,
-                      placed=rows_placed((gate, up), shard_spec(axes, gate)))
+                      placed=rows_placed((gate, up), shard_spec(axes, gate)),
+                      rime_fits=dts[0] == dts[1] and dts[0] in DTYPES)
     return _selected(SWIGLU, case, implementation)
 
 
 def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
-    """Resolve the SiLU product of one packed projection's `[..., 2, H]` output (`packed_swiglu`),
-    through the SwiGLU selector (`SWIGLU`), whose kernel reads the halves where the projection wrote them.
-    `axes` are the product's logical axes, `[..., H]`'s."""
+    """Resolve packed `[..., 2, H]` SwiGLU through `SWIGLU`."""
     return _packed_choice(implementation, gate_up, _packed_specs(axes, gate_up))
 
 
 def _packed_choice(implementation, gate_up, specs) -> str:
-    case = SwigluCase(dtypes=(jnp.dtype(gate_up.dtype),), promotes=jnp.dtype(gate_up.dtype),
+    dt = jnp.dtype(gate_up.dtype)
+    case = SwigluCase(dtypes=(dt,), promotes=dt,
                       shape_fits=gate_up.ndim >= 2 and gate_up.shape[-2] == 2 and gate_up.size > 0,
-                      placed=rows_placed((gate_up,), None if specs is None else specs[0]))
+                      placed=rows_placed((gate_up,), None if specs is None else specs[0]),
+                      rime_fits=dt in DTYPES)
     return _selected(SWIGLU, case, implementation)
 
 
@@ -1098,8 +1092,7 @@ class _Norm(NamedTuple):
     """A gated norm's gate before the norm (`norms.OutputNorm.gate_first`, Mamba-2's): the rows normalized
     the gated ones."""
     rounded: bool = False
-    """A gated norm's normalized rows rounded to its output's dtype before its weight, rounded there too,
-    multiplies them (`norms.OutputNorm.rounded`), the weighted norm rounded before a gate after it."""
+    kernel: str = 'pallas'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1314,11 +1307,13 @@ def _logical(norm: _Norm, shape: tuple[int, ...]) -> _Norm:
 
 
 def _rms_with_mean_square(x, branch, scale, gate, norm: _Norm, inject=None):
-    """`(stream, y)` and each row's mean square with epsilon, the stream `x + branch` (`x + inject * branch`:
-    a branch a row of `x`'s groups of rows, one injection a row of `x`'s), or `x` itself."""
+    """`(stream, y)` and each row's mean square with epsilon."""
+    if norm.kernel == 'rime' and norm.epilogue is None:
+        return _rime_rows.rime_rms_fwd(x, branch, scale, gate, inject, norm)
     y, stream, mean_square = _RMS_FORWARD(_by_rows(x), _by_rows(branch), scale, _by_rows(gate),
                                           None if inject is None else inject.reshape(-1),
-                                          **_logical(norm, x.shape)._asdict())
+                                          **{k: v for k, v in _logical(norm, x.shape)._asdict().items()
+                                             if k != 'kernel'})
     return (x if branch is None else stream.reshape(x.shape), y.reshape(x.shape)), mean_square
 
 
@@ -1341,6 +1336,8 @@ def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm, br
         return dx, *zeros, injected
     if hook is not None and hook.fn is None:
         raise ValueError("a hook of no function fuses nothing into a norm's reverse")
+    if hook is None and norm.kernel == 'rime' and norm.epilogue is None:
+        return _rime_rows.rime_rms_bwd(stream, scale, gate, mean_square, dy, ds, norm, branch)
     sides = () if hook is None else _laid_sides(hook, stream.shape)[0]
     cotangent = None if hook is None or hook.fn is None else formed_rows.Cotangent(
         hook.fn, jnp.dtype(stream.dtype).name, tuple(jnp.dtype(side.value.dtype).name for side in hook.sides))
@@ -1372,15 +1369,14 @@ def _collapsed_rows(streams, pre, formed: Hook | None) -> tuple:
 
 
 def _collapsed_with_mean_square(streams, pre, scale, norm: _Norm, *, formed: Hook | None = None):
-    """`(read, y)` and each row's mean square with epsilon: the streams `[..., parts, features]` collapsed at
-    `pre` `[..., parts]` (`_collapsed`) and the read's norm, one launch reading each stream once; with
-    `formed` (a `Hook` forming the streams from its sides, `formed_rows.formed_sides`), `streams` None, each
-    tile of them formed as the launch reads it, none written (a schedule whose `pre` is known before the
-    streams are: a hyper-connection's single pass)."""
+    """`(read, y)` and each row's mean square with epsilon."""
+    if norm.kernel == 'rime' and formed is None and norm.epilogue is None:
+        return _rime_rows.rime_collapsed_fwd(streams, pre, scale, norm)
     x, formed_sides, made, (*lead, parts, width) = _collapsed_rows(streams, pre, formed)
     shape = (*lead, width)
-    y, read, mean_square = _RMS_FORWARD(x, None, scale, None, None, pre.reshape(-1, parts), formed_sides,
-                                        formed=made, **_logical(norm, shape)._asdict())
+    opts = {k: v for k, v in _logical(norm, shape)._asdict().items() if k != 'kernel'}
+    y, read, mean_square = _RMS_FORWARD(
+        x, None, scale, None, None, pre.reshape(-1, parts), formed_sides, formed=made, **opts)
     return (read.reshape(shape), y.reshape(shape)), mean_square
 
 
@@ -1415,6 +1411,8 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         dstreams = (pre.astype(jnp.float32)[..., None] * read[..., None, :]).astype(dtype)
         dpre = jnp.sum(whole.astype(jnp.float32) * read[..., None, :], axis=-1)
         return dstreams, dpre, None if scale is None else jnp.zeros_like(scale), ()
+    if hook is None and formed is None and norm.kernel == 'rime' and norm.epilogue is None:
+        return _rime_rows.rime_collapsed_bwd(streams, pre, scale, mean_square, dy, dread, norm)
     named = {isinstance(axis, str) for side in (() if hook is None else hook.sides) for axis in side.axes}
     if named == {True, False}:
         raise refused("a hook's sides follow named axes or the cotangent's dimensions, not both")
@@ -1518,33 +1516,15 @@ def norm_stage(equation, shape: tuple[int, ...]) -> NormStage | None:
 
 
 def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *,
-                    inject=None, axes=None, weight_first: bool = False, epilogue=None):
-    """The pre-norm seam fused: `(stream, y)`, the stream `x + branch` and its RMSNorm, `portable(x, branch,
-    scale)` its arithmetic in XLA. The forward reads both addends once and writes the sum beside the norm;
-    the reverse takes the stream's own cotangent into the norm's pass, so the sum of the two gradients is
-    never a separate pass over the stream; an output nothing reads still gives the reverse a cotangent
-    of zeros, which the linear map's transpose instantiates (`generation.linear_map`), and a pre-norm
-    seam reads both. A None branch is `rms_norm`'s, the stream `x` itself. It
-    interprets where no Triton GPU runs it (`generation.triton_runs`), as the CPU suite calls it, and
-    lowers for the assumed GPU within `generation.assumed`, as the GDN kernels decide. Every order of
-    derivative goes through `portable` and each level's value through the kernels
-    (`derivatives.bind`, `_realized`). `weight_first` folds the weight into the inverse before the rows
-    (`_Norm.weight_first`); `epilogue`, an `elementwise` activation after the norm (`_Norm.epilogue`).
-
-    With `inject`, a grouped seam a hyper-connection's write joins: the streams `x` `[..., groups,
-    features]`, the stream `x + inject[..., None] * branch[..., None, :]` (the branch `[..., features]` a row
-    of each token's groups, the injection `[..., groups]` a value a group, their product rounded to the
-    stream's dtype before it adds, as the write's own product rounds) and each group's RMSNorm under `scale`,
-    a weight's row a group (`[groups, features]`) or one row for all; `portable(x, branch, inject, scale)`.
-    The forward writes the streams beside their norm (`rows.reduce_rows`' spread operands), the injected
-    branch never formed whole; the reverse sums the branch's and the injection's cotangents from the
-    streams' in fp32 (over the groups, over the features)."""
+                    inject=None, axes=None, weight_first: bool = False, epilogue=None,
+                    kernel: str = 'pallas'):
+    """The pre-norm seam fused: `(stream, y)` via `kernel` (`'rime'` or `'pallas'`)."""
     if branch is None:
         return x, rms_norm(x, scale, epsilon, dtype, offset, after_cast,
                            lambda x, scale: portable(x, None, scale)[1], axes=axes, weight_first=weight_first,
-                           epilogue=epilogue)
-    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(weight_first=weight_first,
-                                                                     epilogue=epilogue)
+                           epilogue=epilogue, kernel=kernel)
+    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(
+        weight_first=weight_first, epilogue=epilogue, kernel=kernel)
     operands = (x, branch, scale) if inject is None else (x, branch, inject, scale)
 
     def forward(x, branch, *rest):
@@ -1581,17 +1561,11 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
 
 
 def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool, after_cast: bool,
-                       portable, *, axes=None, weight_first: bool = False, epilogue=None):
-    """A hyper-connection's read and its norm fused: `(read, y)`, the streams `[..., parts, features]` summed
-    at `pre` `[..., parts]` in fp32 and rounded once to the streams' dtype (`hyper_connections.collapse_by`'s
-    read, each stream's term in order) and the read's RMSNorm under `scale`, `portable(streams, pre, scale)`
-    its arithmetic in XLA. The forward reads each stream once and writes the read beside its norm, no pass of
-    the read's own; the reverse takes the read's own cotangent into the norm's pass and forms the streams'
-    (each its weight times the read's) and `pre`'s (each stream times the read's, summed over the features)
-    in that launch. `axes` the read's logical axes; a mesh splitting the streams or their features runs each
-    shard on whole rows (`_per_shard`). Differentiated as `stream_rms_norm` is."""
-    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(weight_first=weight_first,
-                                                                     epilogue=epilogue)
+                       portable, *, axes=None, weight_first: bool = False, epilogue=None,
+                       kernel: str = 'pallas'):
+    """A hyper-connection's read and its norm fused: `(read, y)` via `kernel` (`'rime'` or `'pallas'`)."""
+    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(
+        weight_first=weight_first, epilogue=epilogue, kernel=kernel)
 
     def forward(streams, pre, scale):
         outputs, mean_square = _collapsed_with_mean_square(streams, pre, scale, norm)
@@ -1731,28 +1705,21 @@ def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementat
 
 
 def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,
-             inverse_rounded: bool = False, weight_first: bool = False, epilogue=None, total=None):
-    """The fused RMSNorm alone, `portable(x, scale)` its arithmetic in XLA, differentiated as
-    `stream_rms_norm` is. With `inverse_rounded` the inverse RMS rounds to `dtype` before it
-    multiplies, as `unweighted_rmsnorm` rounds it; `weight_first` and `epilogue` as `stream_rms_norm`'s."""
-    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(inverse_rounded=inverse_rounded,
-                                                                     weight_first=weight_first,
-                                                                     epilogue=epilogue)
+             inverse_rounded: bool = False, weight_first: bool = False, epilogue=None, total=None,
+             kernel: str = 'pallas'):
+    """The fused RMSNorm alone via `kernel` (`'rime'` or `'pallas'`)."""
+    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(
+        inverse_rounded=inverse_rounded, weight_first=weight_first, epilogue=epilogue, kernel=kernel)
     return _normed(norm, portable, axes, x, None, scale, total=total)
 
 
 def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, portable, *, axes=None,
-                   form: str = 'gate after'):
-    """The gated RMSNorm fused, Qwen3-Next's: `x` normalized in fp32, times `scale`, times
-    `activation(gate)` ('silu' or 'sigmoid'), cast once to `dtype`; `portable(x, gate, scale)` its
-    arithmetic in XLA. Of another `form` (`GATED_FORMS`): the gate first, before the norm (Mamba-2's), and
-    rounded, the normalized rows and the weight in `dtype` (`_Norm.rounded`). The reverse pass reads `x`,
-    `gate` and the cotangent once and writes both input gradients beside the weight's partial sums; it is
-    differentiated as `stream_rms_norm` is."""
+                   form: str = 'gate after', kernel: str = 'pallas'):
+    """The gated RMSNorm fused via `kernel` (`'rime'` or `'pallas'`)."""
     if form not in GATED_FORMS:
         raise ValueError(f"a gated norm's form is one of {GATED_FORMS}, not {form!r}")
     norm = _norm(epsilon, dtype, offset=False, after_cast=False, scale=scale, activation=activation)._replace(
-        gate_first=form.startswith('gate first'), rounded=form.endswith('rounded'))
+        gate_first=form.startswith('gate first'), rounded=form.endswith('rounded'), kernel=kernel)
     return _normed(norm, portable, axes, x, gate, scale)
 
 
@@ -1945,18 +1912,26 @@ _SWIGLU_BACKWARD = SwigluBackward()
 
 
 def swiglu(gate, up, portable, *, axes=None, implementation=None):
-    """The fused SiLU product, `portable(gate, up)` its arithmetic in XLA, interpreted or lowered,
-    placed on a mesh and differentiated as `stream_rms_norm` is."""
-    if implementation is not None and swiglu_kernel(implementation, gate, up, axes=axes) != 'pallas':
+    """The fused SiLU product (`rime` or `pallas`), `portable(gate, up)` its arithmetic in XLA."""
+    chosen = 'pallas' if implementation is None else swiglu_kernel(implementation, gate, up, axes=axes)
+    if chosen == 'xla':
         return portable(gate, up)
     interpret = not generation.triton_runs()
 
     def forward(gate, up):
+        if chosen == 'rime':
+            g_2d, u_2d = gate.reshape(-1, gate.shape[-1]), up.reshape(-1, up.shape[-1])
+            return _rime_rows.rime_swiglu_fwd(g_2d, u_2d).reshape(gate.shape), ()
         return _SWIGLU_FORWARD(_by_rows(gate), _by_rows(up), interpret=interpret).reshape(gate.shape), ()
 
     def backward(saved, operands, dy):
+        del saved
         gate, up = operands
-        dg, du = _SWIGLU_BACKWARD(*map(_by_rows, (gate, up, dy)), interpret=interpret)
+        if chosen == 'rime':
+            g_2d, u_2d = gate.reshape(-1, gate.shape[-1]), up.reshape(-1, up.shape[-1])
+            dg, du = _rime_rows.rime_swiglu_bwd(g_2d, u_2d, dy.reshape(-1, dy.shape[-1]))
+        else:
+            dg, du = _SWIGLU_BACKWARD(*map(_by_rows, (gate, up, dy)), interpret=interpret)
         return dg.reshape(gate.shape), du.reshape(up.shape)
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
@@ -1965,12 +1940,10 @@ def swiglu(gate, up, portable, *, axes=None, implementation=None):
 
 
 def packed_swiglu(gate_up, portable, *, axes=None, implementation=None):
-    """`swiglu` of one packed projection's `[..., 2, H]` output, gate then up, read in place, its
-    gradient written in the same layout. `axes` are the product's own logical axes, `[..., H]`'s;
-    the pair axis is never split; `portable(gate_up)` is its arithmetic in XLA, which differentiates it
-    as `stream_rms_norm`'s does."""
+    """`swiglu` of one packed projection's `[..., 2, H]` output (`rime` or `pallas`)."""
     specs = _packed_specs(axes, gate_up)
-    if implementation is not None and _packed_choice(implementation, gate_up, specs) != 'pallas':
+    chosen = 'pallas' if implementation is None else _packed_choice(implementation, gate_up, specs)
+    if chosen == 'xla':
         return portable(gate_up)
     interpret = not generation.triton_runs()
 
@@ -1978,12 +1951,18 @@ def packed_swiglu(gate_up, portable, *, axes=None, implementation=None):
         return gate_up.reshape(math.prod(gate_up.shape[:-2]), 2 * gate_up.shape[-1])
 
     def forward(gate_up):
-        y = _SWIGLU_FORWARD(rows(gate_up), interpret=interpret)
+        y = (_rime_rows.rime_swiglu_fwd(rows(gate_up)) if chosen == 'rime'
+             else _SWIGLU_FORWARD(rows(gate_up), interpret=interpret))
         return y.reshape(gate_up.shape[:-2] + gate_up.shape[-1:]), ()
 
     def backward(saved, operands, dy):
+        del saved
         (gate_up,) = operands
-        gradient = _SWIGLU_BACKWARD(rows(gate_up), None, _by_rows(dy), interpret=interpret)
+        if chosen == 'rime':
+            gradient = _rime_rows.rime_swiglu_bwd(rows(gate_up), None, dy.reshape(-1, dy.shape[-1]))
+        else:
+            gradient = _SWIGLU_BACKWARD(rows(gate_up), None, _by_rows(dy), interpret=interpret)
+        assert isinstance(gradient, jax.Array)
         return gradient.reshape(gate_up.shape),
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
@@ -2006,38 +1985,40 @@ class SinkhornCase:
     dtypes: tuple[np.dtype, ...]
     size_fits: bool
     placed: bool
+    rime_fits: bool = False
 
 
-SINKHORN_SUPPORTS: tuple[Requirement[SinkhornCase], ...] = (
+SINKHORN_BASE: tuple[Requirement[SinkhornCase], ...] = (
     Requirement('capability', lambda case: generation.triton_runs(),
                 "the Sinkhorn kernel needs a Pallas Triton lowering", row=INHERENT),
     *_dtype_requirements('Sinkhorn', SinkhornCase),
-    Requirement('size', lambda case: case.size_fits,
-                "the Sinkhorn kernel holds nonempty square [..., H, H] matrices whose reverse fits a "
-                "thread's registers at one kept state (`sinkhorn_checkpoints`)", row=INHERENT),
     Requirement('placement', lambda case: case.placed,
                 "a mesh splits the Sinkhorn logits by automatic axes the caller does not name, or an "
                 "interpreted call's in a shard map checking varying axes", row=INHERENT),
 )
-"""The Sinkhorn kernel's requirements: fp32, bf16 or fp16 square matrices whose launches hold one a thread,
-placed as it reads them, each matrix whole on a shard."""
-
-SINKHORN: Op[SinkhornCase] = Op(Choice.SINKHORN, (Kernel[SinkhornCase]('pallas', SINKHORN_SUPPORTS),
-                                                  Kernel('xla', (), generic=True)))
-"""The Sinkhorn selector: the fused launches wherever they take the call (one a pass, each matrix's every
-step in a thread's registers, where XLA runs a loop of small fusions over the whole tensor a step); a kernel
-named per call or by `chosen` runs as named."""
+SINKHORN_SUPPORTS: tuple[Requirement[SinkhornCase], ...] = (
+    *SINKHORN_BASE[:-1],
+    Requirement('size', lambda case: case.size_fits,
+                "the Sinkhorn kernel holds nonempty square [..., H, H] matrices whose reverse fits a "
+                "thread's registers at one kept state (`sinkhorn_checkpoints`)", row=INHERENT),
+    SINKHORN_BASE[-1],
+)
+RIME_SINKHORN = _rime_rows.rime_kernel(SINKHORN_BASE, lambda case: case.rime_fits,
+                                       "rime.sinkhorn requires nonempty square [..., H, H] with 2 <= H <= 16")
+SINKHORN: Op[SinkhornCase] = Op(
+    Choice.SINKHORN, (RIME_SINKHORN, Kernel[SinkhornCase]('pallas', SINKHORN_SUPPORTS),
+                      Kernel('xla', (), generic=True)),
+    lambda case: 'rime' if case.rime_fits and _rime_rows.rime_ready() else 'pallas')
 
 
 def sinkhorn_kernel(implementation: str, logits, iters: int, *, axes=None) -> str:
-    """Resolve a softmax normalized by Sinkhorn's sums `iters` times over `logits` `[..., H, H]`
-    (`softmax_sinkhorn`). `axes`, the logits' logical axes, places the kernel on a mesh, each matrix whole
-    (`_placed`)."""
+    """Resolve Sinkhorn normalization (`rime`, `pallas`, or `xla`)."""
     size = logits.shape[-1] if logits.ndim >= 2 else 0
+    square = logits.shape[-2:] == (size, size) and size > 0 and logits.size > 0
     case = SinkhornCase(dtypes=(jnp.dtype(logits.dtype),),
-                        size_fits=logits.shape[-2:] == (size, size) and size > 0 and logits.size > 0
-                        and sinkhorn_checkpoints(size, iters, WARP_MATRICES) is not None,
-                        placed=rows_placed((logits,), shard_spec(axes, logits)))
+                        size_fits=square and sinkhorn_checkpoints(size, iters, WARP_MATRICES) is not None,
+                        placed=rows_placed((logits,), shard_spec(axes, logits)),
+                        rime_fits=square and 2 <= size <= 16 and iters >= 1)
     return _selected(SINKHORN, case, implementation)
 
 
@@ -2255,26 +2236,26 @@ _SINKHORN_FORWARD = SinkhornForward()
 _SINKHORN_BACKWARD = SinkhornBackward()
 
 
-def softmax_sinkhorn(logits, iters: int, eps: float, portable, *, axes=None):
-    """`logits` `[..., H, H]`' softmax over each row plus `eps`, normalized by Sinkhorn's alternating sums
-    `iters` times, its columns first (`hyper_connections.sinkhorn`), fused: one launch a pass, each matrix's
-    every step in registers, where XLA runs a loop of fusions over the whole tensor; its caller asks its
-    selector first (`sinkhorn_kernel`). `portable(logits)` is its arithmetic in XLA, which differentiates
-    every order past the first as `stream_rms_norm`'s does; the reverse recomputes each matrix's steps from
-    its logits. `axes`, the logits' logical axes, run it on each shard, every matrix whole on one."""
+def softmax_sinkhorn(logits, iters: int, eps: float, portable, *, axes=None, kernel: str = 'pallas'):
+    """Fused softmax + Sinkhorn normalization via `kernel` (`'rime'` or `'pallas'`)."""
     size, interpret = logits.shape[-1], not generation.triton_runs()
 
     def matrices(value):  # each shard's `[..., H, H]` as the launches' `[matrices, H * H]`
         return value.reshape(math.prod(value.shape[:-2]), size * size)
 
     def forward(logits):
+        if kernel == 'rime':
+            return _rime_rows.rime_sinkhorn_fwd(logits, size, iters, eps), ()
         found = _SINKHORN_FORWARD(matrices(logits), size=size, iters=iters, eps=eps, interpret=interpret)
         return found.reshape(logits.shape), ()
 
     def backward(saved, operands, cotangent):
+        del saved
         (logits,) = operands
         if (cotangent := _cotangent(cotangent)) is None:
             return jnp.zeros_like(logits),
+        if kernel == 'rime':
+            return _rime_rows.rime_sinkhorn_bwd(logits, cotangent, size, iters, eps),
         pulled = _SINKHORN_BACKWARD(matrices(logits), matrices(cotangent), size=size, iters=iters, eps=eps,
                                     interpret=interpret)
         return pulled.reshape(logits.shape),
@@ -2293,6 +2274,7 @@ class BlendCase:
     shape_fits: bool
     lanes_fit: bool
     placed: bool
+    rime_fits: bool = False
 
 
 BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
@@ -2309,24 +2291,25 @@ BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
                 "a mesh splits the memory blend's operands by automatic axes the caller does not name, or "
                 "an interpreted call's in a shard map checking varying axes", row=INHERENT),
 )
-"""The memory blend's requirements: fp32, bf16 or fp16 operands laid as its launch reads them, its live
-values a thread's registers, placed so."""
-
-MEMORY_BLEND: Op[BlendCase] = Op(Choice.MEMORY_BLEND, (Kernel[BlendCase]('pallas', BLEND_SUPPORTS),
-                                                       Kernel('xla', (), generic=True)))
-"""The memory blend's selector: the fused launch wherever it takes the call (one launch over the tokens' rows,
-where XLA forms the mixed lanes apart); a kernel named per call or by `chosen` runs as named."""
+RIME_BLEND = _rime_rows.rime_kernel(
+    BLEND_SUPPORTS, lambda case: case.rime_fits,
+    "rime.mhc_stream_mix requires lanes and total to share one dtype and H <= 8")
+MEMORY_BLEND: Op[BlendCase] = Op(
+    Choice.MEMORY_BLEND, (RIME_BLEND, Kernel[BlendCase]('pallas', BLEND_SUPPORTS),
+                          Kernel('xla', (), generic=True)),
+    lambda case: 'rime' if case.rime_fits and _rime_rows.rime_ready() else 'pallas')
 
 
 def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) -> str:
-    """Resolve a cross-pass memory's blend (`memory_blend`) of `lanes` `[H, ..., D]`. `axes`, the total's
-    logical axes (`[..., D]`), place the kernel on a mesh, each token's lanes and features whole."""
+    """Resolve cross-pass memory blend (`rime`, `pallas`, or `xla`)."""
     size, rows = (lanes.shape[0], lanes.shape[1:-1]) if lanes.ndim >= 2 else (0, ())
+    lanes_dt, total_dt = jnp.dtype(lanes.dtype), jnp.dtype(total.dtype)
     case = BlendCase(dtypes=tuple(jnp.dtype(each.dtype) for each in (lanes, mixing, rate, total)),
                      shape_fits=(size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
                                  and rate.shape == (*rows, size) and total.shape == lanes.shape[1:]),
                      lanes_fit=size > 0 and blend_fits(size, _blend_config(size)),
-                     placed=rows_placed((total, mixing, rate), shard_spec(axes, total)))
+                     placed=rows_placed((total, mixing, rate), shard_spec(axes, total)),
+                     rime_fits=1 <= size <= 8 and lanes_dt == total_dt and lanes_dt in DTYPES)
     return _selected(MEMORY_BLEND, case, implementation)
 
 
@@ -2438,16 +2421,8 @@ _BLEND_FORWARD = BlendForward()
 _BLEND_BACKWARD = BlendBackward()
 
 
-def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
-    """A cross-pass memory's lanes `[H, ..., D]` mixed by each token's matrix `mixing` `[..., H, H]` and
-    blended toward the pass's `total` `[..., D]` at the lanes' rates `rate` `[..., H]`: lane `i` is
-    `(1 - rate_i) * sum_j mixing_ij * lane_j + rate_i * total`, in fp32 rounded once to the lanes' dtype, one
-    launch over the tokens' rows (`rows.pointwise`: the lanes and the output planes, the matrix and the rates
-    a token's values) where XLA forms the mixed lanes apart; its caller asks its selector first
-    (`blend_kernel`). `portable(lanes, mixing, rate, total)` is its arithmetic in XLA, which differentiates
-    every order past the first. The reverse's lanes' and total's cotangents are one launch, the matrix's and
-    the rates' XLA's sums over the features. `axes`, the total's logical axes, run it on each shard, each
-    token's lanes and features whole."""
+def memory_blend(lanes, mixing, rate, total, portable, *, axes=None, kernel: str = 'pallas'):
+    """Cross-pass memory blend via `kernel` (`'rime'` or `'pallas'`)."""
     size, interpret = lanes.shape[0], not generation.triton_runs()
 
     def laid(lanes, mixing, rate, total):  # each shard's operands over the launches' rows
@@ -2456,17 +2431,24 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
                 total.reshape(-1, width))
 
     def forward(lanes, mixing, rate, total):
+        if kernel == 'rime':
+            return _rime_rows.rime_memory_blend_fwd(lanes, mixing, rate, total), ()
         found = _BLEND_FORWARD(*laid(lanes, mixing, rate, total), size=size, interpret=interpret)
         return found.reshape(lanes.shape), ()
 
     def backward(saved, operands, cotangent):
+        del saved
         lanes, mixing, rate, total = operands
         if (cotangent := _cotangent(cotangent)) is None:
             return tuple(jnp.zeros_like(each) for each in operands)
         flat_lanes, flat_mixing, flat_rate, flat_total = laid(lanes, mixing, rate, total)
         flat = cotangent.reshape(flat_lanes.shape)
-        dlanes, dtotal = _BLEND_BACKWARD(flat_mixing, flat_rate, flat, size=size,
-                                         dtype=jnp.dtype(total.dtype).name, interpret=interpret)
+        if kernel == 'rime':
+            dlanes, dtotal = _rime_rows.rime_memory_blend_bwd(
+                flat_mixing, flat_rate, flat, size, lanes.dtype)
+        else:
+            dlanes, dtotal = _BLEND_BACKWARD(flat_mixing, flat_rate, flat, size=size,
+                                             dtype=jnp.dtype(total.dtype).name, interpret=interpret)
         # The matrix's and the rates' cotangents, sums over the features in fp32: each lane's cotangent
         # against every lane, and against the total less its mixed lanes, subtracted before the sum (a
         # difference of the two sums cancels).

@@ -1294,17 +1294,28 @@ class _Options:
         if self.dex is not None:
             raise TypeError(f"{route} takes no differential extension")
 
-    def refuse_unserved(self, routed: RoutedSource) -> None:
+    def refuse_unserved(self, routed: RoutedSource,
+                        headers: Callable[[], Mapping[str, unread.Stored] | None]) -> None:
         """Refuse what a source routed as `routed` states it cannot serve, before any of its weights is read:
-        `refuse_unread`'s options where transformers' forward runs it, DEX on DiffusionGemma, and packed
-        weights where it states no quantization."""
-        if isinstance(routed.route, TorchRoute):
-            self.refuse_unread("the transformers forward (tier 3)")
-        if isinstance(routed.route, DiffusionGemmaRoute) and self.dex is not None:
-            raise TypeError("DiffusionGemma takes no differential extension")
-        if self.packed_weights and source_quantization(routed.config) is None:
-            raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; this "
-                             "source states no quantization")
+        `refuse_unread`'s options where transformers' forward runs it, DEX on DiffusionGemma or over a layer
+        the decoder its config builds lacks or extends no heads of (a decoder verified as another family's
+        is built from its tensors too, and refused then), and packed weights where it states no
+        quantization or, by its tensors' `headers` (None where it has none to read), quantizes an input they
+        would round twice."""
+        match routed.route:
+            case TorchRoute():
+                self.refuse_unread("the transformers forward (tier 3)")
+            case DiffusionGemmaRoute() if self.dex is not None:
+                raise TypeError("DiffusionGemma takes no differential extension")
+            case DecoderRoute(record=fields) | WrapperRoute(wrapper={"text": fields}) if self.dex is not None:
+                from_record(CausalTransformer, {**fields, "dtype": self.dtype}).with_dex(self.dex)
+        if self.packed_weights:
+            codec = source_quantization(routed.config)
+            if codec is None:
+                raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; "
+                                 "this source states no quantization")
+            if codec.input_scale_dtype is not None and (held := headers()) is not None:
+                quantized_loads.refuse_rounded_inputs(held, codec, self.dtype)
 
 
 def _text_generation(loaded: Pretrained, sampling: Sampling | None) -> TextGeneration:
@@ -2058,11 +2069,16 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
         remote = None if code is None else pinned.directory(code)
         routed = routed_source(component.config, remote=remote, pinned=pinned, text_only=False,
                                overrides=options.overrides, prediction_depths=options.prediction_depths)
-        options.refuse_unserved(routed)
+        weight_source = source.component(component.weights_folder)
+
+        def headers() -> Mapping[str, unread.Stored] | None:
+            held = sources.stored_tensors(weight_source, config_root)
+            return None if held is None else component.own_tensors(held)
+
+        config_root = root
+        options.refuse_unserved(routed, headers)
         forwarded = isinstance(routed.route, TorchRoute)
         reads_shared = not forwarded or bool(head_source.weight_file is None and component.tensor_prefix)
-        config_root = root
-        weight_source = source.component(component.weights_folder)
         if not options.weights and reads_shared:
             header_shared = sources.stored_tensors(weight_source, root)
             if header_shared is not None:
@@ -2156,18 +2172,8 @@ def _translated(config: Mapping[str, object],
     codec = source_quantization(config)
     if options.packed_weights:
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
+        quantized_loads.refuse_rounded_inputs(tensors, codec, options.dtype)
         tensors, banks = quantized_loads.packed_banks(tensors, codec)
-        # A bank whose layer the source stores an input scale for (W4A4's), as the inputs' binding reads one
-        # (`quantized_loads.with_inputs`): a weight-only bank (an MXFP4 or W4A16 expert's) quantizes none.
-        quantized_inputs = sorted(
-            name for name in banks if codec.input_scale_dtype is not None and codec.input_kind(name) != 'none'
-            and name.removesuffix('.weight') + codec.input_suffix in given)
-        if quantized_inputs and np.dtype(options.dtype) != np.dtype(jax.numpy.bfloat16):
-            # A packed product rounds its rows to bfloat16 (`dew.nn.dense.Dense._packed`): an input its
-            # layer quantized and dequantized in another dtype (W4A4's) would round twice, which its
-            # source's product does not.
-            raise ValueError(f"{quantized_inputs[0]} quantizes its input, which a packed product reads in "
-                             f"bfloat16 alone; load it at dtype='bfloat16' or without packed_weights")
         # Its leaves translated as views read when placed, as a streaming load's: the banks' unread leaves
         # are replaced before any is read (`quantized_loads.with_banks`), the rest read below where the
         # load places none.
@@ -2286,15 +2292,18 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
     if routed is None:
         listed = tensors
 
+        def headers() -> Mapping[str, unread.Stored] | None:
+            return listed if listed is not None else sources.stored_tensors(source, root)
+
         def inventory() -> Collection[str] | None:
-            held = listed if listed is not None else sources.stored_tensors(source, root)
+            held = headers()
             return None if held is None else held.keys()
 
         routed = routed_source(config, remote=remote, pinned=source, text_only=options.text_only,
                                overrides=options.overrides, prediction_depths=options.prediction_depths,
                                inventory=inventory, folders=lambda raw: _with_folders(raw, configured, root))
         options.refuse_another(name_or_dir, *_routed_kinds(routed.route))
-        options.refuse_unserved(routed)
+        options.refuse_unserved(routed, headers)
     config, route, language, released = routed
     if isinstance(route, TorchRoute):
         return _torch_forward(configured, root, options, route.admitted), False

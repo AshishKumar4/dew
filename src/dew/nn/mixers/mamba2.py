@@ -68,7 +68,7 @@ from dew.nn.kernels import recurrence, recurrence_algebra
 from dew.nn.kernels.generation import cuda_at_least
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kv_cache import Opened, compute_dtype, is_staged
+from dew.nn.kv_cache import Opened, compute_dtype, tokenwise
 from dew.nn.linear import (
     DepthwiseConv1d,
     Heads,
@@ -427,7 +427,7 @@ class Mamba2(nn.Module):
         def built(dt, valid, starts):
             return fused_token(hooks, taps, heads=(self.n_groups, self.n_groups, self.num_heads),
                                widths=(self.state_size, self.state_size, self.head_dim),
-                               per_row={'gate': dt[:, 0]},
+                               per_row={'gate': dt},
                                per_head={'log_a': self.A_log, 'bias': self.dt_bias, 'skip': self.D},
                                weight=None, valid=valid, dtype=dtype, starts=starts, conv_bias=bias)
         return built
@@ -476,13 +476,11 @@ class Mamba2(nn.Module):
             return self.out_proj(self._gated(out, gate).astype(gate.dtype))
         state = (self.num_heads, self.state_size, self.head_dim)
         token = None
-        # A decode call's one token, and a staged call's each token (`kv_cache.staged`, `held_scan`), runs as
-        # a decode token, through the token kernel a decode token takes; an initialization runs the general
-        # path, where the layer makes its parameters.
-        tokenwise = decode and tokens.forks is None and (length == 1 or is_staged())
-        if tokenwise and not self.is_initializing() and decode_kernel(
+        # An initialization runs the general path, where the layer makes its parameters.
+        steps_tokens = tokenwise(decode, length, forks=tokens.forks, admitted=admitted)
+        if steps_tokens and not self.is_initializing() and decode_kernel(
                 jax.ShapeDtypeStruct((batch, *state), wide), groups=self.n_groups, fuses=True,
-                normed=False) == 'fused':
+                normed=False, tokens=length) == 'fused':
             token = self._fused_token(taps, bias, compute)
 
         # The gated norm in the scan where it takes the whole sequence (`_in_scan`: a prefill or a training

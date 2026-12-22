@@ -204,7 +204,8 @@ def dew_points(args):
     import jax
 
     import dew
-    from dew.inference.serving import DenseKV, PagedKV, Server
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import DenseKV, PagedKV
     from dew.inference.tasks import TextGeneration
     from dew.interop.source_options import SourceOptions
     from dew.sampling import Sampling

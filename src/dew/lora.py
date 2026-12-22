@@ -55,7 +55,7 @@ from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.linen.module import Interceptor
 from flax.nnx import bridge
 
-from dew._cache import INTERCEPTED
+from dew._cache import INTERCEPTED, outside_pricing
 from dew._records import ADDED, JSON, finite, scoped
 from dew.batch import (
     FROZEN,
@@ -69,15 +69,12 @@ from dew.batch import (
     thaw,
     unboxed,
 )
-from dew.collective import read_home
 from dew.distributed.host import frozen_as_stored
 from dew.interop.safetensors_io import read_file, write_file
 from dew.interop.streaming import WeightLayout
-from dew.mesh import LogicalAxes
 from dew.nn.backbones.layer_names import (
     Deferred,
     RunCut,
-    StoredRow,
     cut_runs,
     deferred,
     group_layers,
@@ -87,8 +84,23 @@ from dew.nn.backbones.layer_names import (
 )
 from dew.nn.dense import _contractions, _linear_site, _plain_dense
 from dew.nn.dropout import Dropout, adapter_dropping
+from dew.nn.expert_adapters import (
+    FACTOR_DTYPE,
+    INIT_A,
+    INIT_A_EXPERTS,
+    INIT_B,
+    KEPT_EXPERTS,
+    declared_factors,
+    declared_slices,
+    expert_matrix,
+    rank_padded,
+    variant_factors,
+    variant_slices,
+    with_experts,
+)
 from dew.nn.expert_low_rank import LowRank, LowRankSite
-from dew.nn.expert_parameters import Layered, expert_kernel
+from dew.nn.expert_parameters import expert_kernel
+from dew.nn.expert_routes import Groups, Variants
 from dew.nn.flops import (
     MissingFlopsCount,
     counted_flops,
@@ -96,8 +108,8 @@ from dew.nn.flops import (
     parameter_flops,
     projection_flops,
 )
-from dew.nn.kept_slices import Kept, StackedLeaf, selected_axes
-from dew.nn.kernels import formats, low_rank, selection
+from dew.nn.kept_slices import ExpertBank, Kept, StackedLeaf, with_slices
+from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.projections import recipe_takes
 from dew.nn.kernels.templates.gemm import launched_whole
@@ -122,16 +134,15 @@ from dew.nn.protocols import (
     CountedSpatial,
     CountedTraining,
     CountedVideo,
-    ExpertBank,
     ProjectionGroup,
     StagedStacks,
 )
 from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, stored_paths
 from dew.quantization import (
-    FROZEN_FP8,
     QUANTIZATION,
     InputQuantization,
     decoded_frozen_fp8,
+    matrix_geometry,
     measured_fp8_sites,
 )
 from dew.registry import Wrapper, rebuilt, wrapper_layers
@@ -144,12 +155,6 @@ DIFFUSERS_METADATA = "lora_adapter_metadata"
 
 FACTORS = LOW_RANK_FACTORS
 
-KEPT_EXPERTS = "trained_experts"
-"""The leaf beside an expert bank's kernel holding the experts of it an adapter trains whole, `[selected, in,
-out]` (`LoRA.trained` naming one expert's module of a source written an expert apart,
-`WeightLayout.expert_index`): the bank frozen and its trained experts this leaf of their own, which the rows
-routed to them multiply by (`kept_slices`), merged and saved as those experts (`_Bound.slices`); and
-beside a table a source writes in parts, the parts it trains (`engram.ShardedTable`)."""
 
 
 def stored_name(module: str, factor: str) -> str:
@@ -166,24 +171,16 @@ def stored_factor(name: str) -> tuple[str, str] | None:
         if name.endswith(suffix) and len(name) > len(suffix):
             return name[:-len(suffix)], factor
     return None
-# PEFT's init: A as torch's Linear default, kaiming-uniform with a=sqrt(5),
-# which is uniform on +-1/sqrt(fan_in); B zero, so a fresh adapter is the
-# identity.
-INIT_A = nn.initializers.variance_scaling(1 / 3, "fan_in", "uniform")
-INIT_A_EXPERTS = nn.initializers.variance_scaling(1 / 3, "fan_in", "uniform", batch_axis=(0,))
-"""`INIT_A` of each expert of a bank's `lora_A` (`[experts, in, r]`), its fan-in the expert's inputs."""
-INIT_B = nn.initializers.zeros
-FACTOR_DTYPE = jnp.float32
-"""What an adapter's factors are stored in, whatever its base's storage: attached, loaded or
-initialized by the model rebuilt from its record."""
 
 
 @dataclass(frozen=True)
 class Target:
-    """One adapted kernel's rank and alpha."""
+    """One adapted kernel's rank and alpha, and of an expert bank the `experts` it adapts, of the bank's,
+    where they are some alone (None every one): its factors hold those experts', so no other's train."""
 
     rank: int
     alpha: float
+    experts: Groups | None = dataclasses.field(default=None, metadata={ADDED: True})
 
 
 def _rank(owner: str, rank: object) -> int:
@@ -301,14 +298,16 @@ class LoRA:
         bound = _named(bound_layouts(model, variables, layouts or {}), self.modules)
         targets: dict[Path, Target] = {}
         leaves: dict = {}
+        experts = _bound_experts(bound, variables)
         keys = jax.random.split(request_key(key), len(bound))
         for name, factor_key in zip(sorted(bound), keys, strict=True):
-            factors = _factors(name, bound[name], variables, self.rank)
+            held = experts.get(bound[name].paths[0][:-1])
+            factors = _factors(name, bound[name], variables, self.rank, held)
             if factors.module in targets:
                 # Another expert's name of a bank whose factor pair one draw makes, at its first name's key.
                 continue
             shape_a, shape_b = factors.shapes(self.rank)
-            targets[factors.module] = Target(self.rank, scaling)
+            targets[factors.module] = Target(self.rank, scaling, held)
             _insert_factors(leaves, factors.module,
                             (INIT_A_EXPERTS if factors.experts else INIT_A)(factor_key, shape_a,
                                                                             FACTOR_DTYPE),
@@ -594,7 +593,7 @@ class Adapter:
             module = layout.paths[0][:-1]
             rank = targets[module].rank
             try:
-                expected = _factors(name, layout, whole, rank).shapes(rank)
+                expected = _factors(name, layout, whole, rank, targets[module].experts).shapes(rank)
             except (KeyError, ValueError) as error:
                 raise ValueError(f"the recorded binding {name} does not fit the checkpoint: "
                                  f"{error}") from None
@@ -629,8 +628,13 @@ class Adapter:
             unadapted(self.model), variables, planned_from=_bare(variables)))))
         merged: dict = {}
         for path, target in self.targets.items():
+            if matrix_geometry(variables, path).held == "packed":
+                raise ValueError(f"{'/'.join(path)} is packed (codes served as they are, `packed_weights`), "
+                                 "which a merge would rewrite: serve the adapter beside them, or load the "
+                                 "source without packed_weights to merge it")
             node = _node(variables, path)
-            kernel = _merged(node["kernel"], node["lora_A"], node["lora_B"], self.scale(target))
+            kernel = _merged(node["kernel"], node["lora_A"], node["lora_B"], self.scale(target),
+                             target.experts)
             _insert(merged, (*path, "kernel"), kernel)
         dropped = {(*path, factor) for path in self.targets for factor in FACTORS}
         return select(overlay(variables, merged), lambda path: path not in dropped)
@@ -656,13 +660,19 @@ class Adapter:
         if unbound:
             raise ValueError(f"{', '.join('/'.join(module) for module in sorted(unbound))} is not a "
                              "projection this adapter bound")
+        # A run recorded before a target held its experts trained a bank's every one, whatever it bound.
+        lost = sorted("/".join(module) for module, held in _bound_experts(self.layouts, shapes).items()
+                      if held is not None and self.targets[module].experts is None)
+        if lost:
+            raise ValueError(f"{', '.join(lost)} trained factors of every expert of a bank, of which this "
+                             "adapter names some alone, and a file holds no other's: `merge` keeps them all")
         tensors: dict[str, np.ndarray] = {}
         named: dict[str, dict[str, Target]] = {}
         # Each bound name's factors: a bank written an expert apart, each expert's under its own.
         for name, layout in self.layouts.items():
             target = self.targets[layout.paths[0][:-1]]
             component, relative = _component(components, name)
-            factors = _factors(name, layout, shapes, target.rank)
+            factors = _factors(name, layout, shapes, target.rank, target.experts)
             for factor in (factors.a, factors.b):
                 tensors[factor.name] = factor.export(variables)
             named.setdefault(component, {})[relative] = target
@@ -699,7 +709,9 @@ class AdapterSet:
 
     Each target's factors stack along an adapter axis, before the factor's own axes, each adapter's rank
     zero-padded to the largest, which adds exact zeros, and its scale held apart (`_Bound.scales`); an
-    adapter that leaves a target be holds zero factors and a zero scale there. `model` is the base adapted
+    adapter that leaves a target be holds zero factors and a zero scale there. Over an expert bank each
+    routed token's row reads its own adapter's factors of its expert, and the experts an adapter trains
+    whole take its own rows alone (`dew.nn.expert_adapters`). `model` is the base adapted
     to every adapter's targets at once, and `variables` holds the base weights under `FROZEN` and the
     stacked factors under `params`. A set serves; train or save each adapter on its own (`Adapter`).
     """
@@ -763,31 +775,65 @@ class AdapterSet:
         for path in paths:
             held = {name: adapter.targets[path] for name, adapter in adapters.items()
                     if path in adapter.targets}
-            rank = max(target.rank for target in held.values())
-            some = factors[next(iter(held))]
-            a, b = some[(*path[1:], "lora_A")], some[(*path[1:], "lora_B")]
-            # The axes before a factor's own: a scanned run's layers.
-            lead = a.ndim + b.ndim - 2 - len(_kernel_shape(weights, path))
-            for factor, axis, shape in (("lora_A", a.ndim - 1, a.shape), ("lora_B", lead, b.shape)):
-                leaves = [_rank_padded(factors[name].get((*path[1:], factor)) if name in held else None,
-                                       axis, shape, rank) for name in names]
-                stacked[(*path[1:], factor)] = jnp.stack(leaves, axis=lead)
+            rank, shape = (max(target.rank for target in held.values()),
+                           matrix_geometry(weights, path).shape)
+            experts = None
             scales[path] = tuple(_scale(held[name], adapters[name].rslora) if name in held else 0.0
                                  for name in names)
-            targets[path] = Target(rank, float(rank))
-        # What the first adapter's tree trains besides its factors (a cross-attention block) stays.
-        trained = {**traverse_util.flatten_dict(first.variables["params"]), **stacked}
+            if len(shape) == 3 and expert_kernel((*path, "kernel")):
+                # A bank's, over the experts any adapter adapts, each expert's adapters together.
+                every = tuple(range(shape[0]))
+                own = {name: every if target.experts is None else target.experts.ids
+                       for name, target in held.items()}
+                union = tuple(sorted({expert for each in own.values() for expert in each}))
+                experts = None if union == every else Groups(union, len(every))
+                for factor in FACTORS:
+                    stacked[(*path[1:], factor)] = variant_factors(
+                        factor, [(factors[name][(*path[1:], factor)], own[name]) if name in held
+                                 else None for name in names], union, rank)
+            else:
+                some = factors[next(iter(held))]
+                a, b = some[(*path[1:], "lora_A")], some[(*path[1:], "lora_B")]
+                # The axes before a factor's own: a scanned run's layers.
+                lead = a.ndim + b.ndim - 2 - len(shape)
+                for factor, axis, like in (("lora_A", a.ndim - 1, a.shape), ("lora_B", lead, b.shape)):
+                    leaves = [rank_padded(factors[name].get((*path[1:], factor)) if name in held else None,
+                                          axis, like, rank) for name in names]
+                    stacked[(*path[1:], factor)] = jnp.stack(leaves, axis=lead)
+            targets[path] = Target(rank, float(rank), experts)
+        # The experts each adapter trains whole, its own rows' alone (`expert_routes.Variants`).
+        routed: dict[Path, tuple[int, ...]] = {}
+        slices = {name: adapter._binding.slices for name, adapter in adapters.items()}
+        for path in sorted({path for held in slices.values() for path in held if expert_kernel(path)}):
+            leaf = (*path[1:-1], KEPT_EXPERTS)
+            routed[path], stacked[leaf] = variant_slices(
+                {place: (factors[name][leaf], slices[name][path]) for place, name in enumerate(names)
+                 if path in slices[name]}, len(names) + 1)
+        # What the first adapter's tree trains besides these (a cross-attention block) stays.
+        params = {path: leaf for path, leaf in
+                  traverse_util.flatten_dict(first.variables["params"]).items()
+                  if not _trained_experts(path)}
         layouts = {name: layout for adapter in adapters.values() for name, layout in adapter.layouts.items()}
-        model = _adapted(base, _Bound(targets, layouts=layouts, names=names, scales=scales,
-                                      trained=dict(first.trained), saved=first._binding.saved))
-        return cls(model, {**first.variables, "params": traverse_util.unflatten_dict(trained)})
+        trained = {name: layout for name, layout in first.trained.items()
+                   if not (layout.expert_index is not None and routed.keys() & set(layout.paths))}
+        model = _adapted(base, _Bound(targets, layouts=layouts, names=names, scales=scales, routed=routed,
+                                      trained=trained, saved=first._binding.saved))
+        return cls(model, {**first.variables, "params": traverse_util.unflatten_dict({**params, **stacked})})
 
 
 def _beside_factors(variables: Variables) -> Mapping[tuple[str, ...], object]:
-    """Every leaf of `variables` but an adapter's low-rank factors (`FACTORS`), by its collection and path,
-    a trainer's split of them whole again (`thaw`), so adapters over one base split apart compare alike."""
+    """Every leaf of `variables` but what an adapter set holds each adapter's own of, its low-rank factors
+    (`FACTORS`) and the experts it trains whole (`_trained_experts`), by its collection and path, a
+    trainer's split of them whole again (`thaw`), so adapters over one base split apart compare alike."""
     return {(collection, *path): leaf for collection, tree in thaw(variables).items()
-            for path, leaf in leaves_by_path(tree).items() if path[-1] not in FACTORS}
+            for path, leaf in leaves_by_path(tree).items()
+            if path[-1] not in FACTORS and not _trained_experts(path)}
+
+
+def _trained_experts(path: Path) -> bool:
+    """Whether the leaf at `path` (under its collection) is an expert bank's trained experts
+    (`KEPT_EXPERTS`; a table's trained parts are no bank's)."""
+    return path[-1] == KEPT_EXPERTS and expert_kernel((*path[:-1], "kernel"))
 
 
 def _same(leaf, other) -> bool:
@@ -799,16 +845,6 @@ def _same(leaf, other) -> bool:
     return structure == held and all(
         np.shape(a) == np.shape(b) and jnp.result_type(a) == jnp.result_type(b)
         and bool(jnp.array_equal(a, b)) for a, b in zip(ours, theirs, strict=True))
-
-
-def _rank_padded(leaf: jax.Array | None, axis: int, shape: tuple[int, ...], rank: int) -> jax.Array:
-    """A factor of an adapter set's adapter (`AdapterSet.of`), its rank `axis` zero-padded to `rank`; zeros
-    of a factor shaped as `shape` at that rank where the adapter leaves the target be."""
-    if leaf is None:
-        return jnp.zeros((*shape[:axis], rank, *shape[axis + 1:]), FACTOR_DTYPE)
-    widths = [(0, 0)] * leaf.ndim
-    widths[axis] = (0, rank - leaf.shape[axis])
-    return jnp.pad(leaf, widths)
 
 
 def adapter_names(model: nn.Module) -> tuple[str, ...]:
@@ -834,15 +870,21 @@ def _scale(target: Target, rslora: bool) -> float:
     return target.alpha / (math.sqrt(target.rank) if rslora else target.rank)
 
 
-def _merged(kernel, a, b, scale: float) -> jax.Array | Deferred:
-    """`_updated`, or over leaves an export reads as it writes them (a bank's rows, `stored_layers`) the
-    merge it builds as it writes it (`Deferred`)."""
+def _merged(kernel, a, b, scale: float, experts: Groups | None = None) -> jax.Array | Deferred:
+    """`_updated`, of a bank's `experts` alone where its factors are theirs (`Target.experts`), or over
+    leaves an export reads as it writes them (a bank's rows, `stored_layers`) the merge it builds as it
+    writes it (`Deferred`)."""
+    def updated(kernel, a, b) -> jax.Array:
+        if experts is None:
+            return _updated(kernel, a, b, scale)
+        rows = np.asarray(experts.ids)
+        return with_slices(jnp.asarray(kernel), rows, _updated(kernel[rows], a, b, scale))
+
     if not any(deferred(leaf) for leaf in (kernel, a, b)):
-        return _updated(kernel, a, b, scale)
+        return updated(kernel, a, b)
 
     def built() -> jax.Array:
-        read = [jnp.asarray(np.asarray(leaf)) for leaf in (kernel, a, b)]
-        return _updated(read[0], read[1], read[2], scale)
+        return updated(*(jnp.asarray(np.asarray(leaf)) for leaf in (kernel, a, b)))
 
     return Deferred(kernel.shape, kernel.dtype, built)
 
@@ -921,6 +963,9 @@ class _Bound:
     """An adapter set's adapters (`AdapterSet`), whose factors each target stacks; none for one adapter."""
     scales: Mapping[Path, tuple[float, ...]] = dataclasses.field(default_factory=dict)
     """A set's scale of each target, adapter by adapter, zero where an adapter leaves the target be."""
+    routed: Mapping[Path, tuple[int, ...]] = dataclasses.field(default_factory=dict)
+    """The groups of each expert bank a set's adapters train whole, an expert and an adapter each
+    (`expert_adapters.variant_slices`), by its kernel's path."""
     trained: Mapping[str, WeightLayout] = dataclasses.field(default_factory=dict)
     """The base's tensors the adapter trains whole (`LoRA.trained`), by the name a file stores each under."""
     saved: tuple[str, ...] = ()
@@ -941,7 +986,7 @@ class _Bound:
             if layout.expert_index is not None:
                 for path in set(layout.paths) - whole:
                     experts.setdefault(path, set()).add(layout.expert_index)
-        return {path: tuple(sorted(held)) for path, held in experts.items()}
+        return {**{path: tuple(sorted(held)) for path, held in experts.items()}, **self.routed}
 
     @functools.cached_property
     def kept(self) -> frozenset[Path]:
@@ -957,7 +1002,7 @@ class _Bound:
         added: dict = {}
         for path, experts in self.slices.items():
             if not _holds(whole, (*path[:-1], KEPT_EXPERTS)):
-                rows = _node(whole, path)[np.asarray(experts)]
+                rows = _own_leaf(whole, path)[np.asarray(experts)]
                 _insert(added, (*path[:-1], KEPT_EXPERTS), jnp.asarray(rows))
         return overlay(variables, added) if added else variables
 
@@ -973,7 +1018,7 @@ class _Bound:
             bank, experts = _node(variables, path), self.slices.get(path)
             stored, row = ((bank, layout.expert_index) if experts is None else
                            (_node(variables, (*path[:-1], KEPT_EXPERTS)), experts.index(layout.expert_index)))
-            _insert(held, path, _expert_matrix(stored, row, bank))
+            _insert(held, path, expert_matrix(stored, row, bank))
         return dataclasses.replace(layout, expert_index=None).export(held)
 
     def composed(self, variables: Variables) -> Variables:
@@ -981,7 +1026,7 @@ class _Bound:
         (`KEPT_EXPERTS`) set into its kernel and their leaf gone: the bank a merge keeps."""
         if not self.slices:
             return variables
-        written = {path: _with_experts(_node(variables, path), _node(variables, (*path[:-1], KEPT_EXPERTS)),
+        written = {path: with_experts(_node(variables, path), _node(variables, (*path[:-1], KEPT_EXPERTS)),
                                        experts) for path, experts in self.slices.items()}
         dropped = {(*path[:-1], KEPT_EXPERTS) for path in self.slices}
         laid: dict = {}
@@ -1024,6 +1069,11 @@ class _Branch:
         """Each bank module some experts of which train whole, with those experts (`_Bound.slices`)."""
         return {path[:-1]: experts for path, experts in self.bound.slices.items()}
 
+    @property
+    def _variants(self) -> int:
+        """The groups an expert its banks' dispatch counts: over a set, its adapters and the base alone."""
+        return len(self.bound.names) + 1 if self.bound.names else 1
+
     def __call__(self, next_fun, args, kwargs, context):
         module = context.module
         root = self.root
@@ -1053,10 +1103,13 @@ class _Branch:
             next_fun(*args, **kwargs)
             if isinstance(leaf, ExpertBank) and (
                     target := _stored_target(self.targets, root, module.path)) is not None:
-                _expert_factors(module, (leaf.num_experts, leaf.in_features, leaf.features),
-                                leaf.kernel_axes or (), target.rank)
+                held = leaf.num_experts if target.experts is None else len(target.experts.ids)
+                declared_factors(module, leaf.kernel_axes or (),
+                                 factor_shapes((held, leaf.in_features, leaf.features), 1, target.rank,
+                                               batch=1),
+                                 whole=target.experts is None, variants=self._variants)
             if (slices := _stored_target(self._sliced, root, module.path)) is not None:
-                _kept_slices(module, leaf, slices)
+                declared_slices(module, leaf, slices, self._variants if isinstance(leaf, ExpertBank) else 1)
             return None
         if context.method_name == "low_rank" and isinstance(context.module, ExpertBank):
             # An expert bank's update (`ExpertBank.low_rank`), which its layer's dispatch adds to each of
@@ -1064,23 +1117,24 @@ class _Branch:
             target = _stored_target(self.targets, root, module.path)
             if target is None:
                 return next_fun(*args, **kwargs)
-            if self.bound.names:
-                raise ValueError(f"{'/'.join((*root, *module.path))} is an expert bank, whose grouped "
-                                 "products add one adapter's update to every row; an adapter set adds each "
-                                 "row's own, so serve this model's expert adapters one at a time")
-            return _expert_update(module, _scale(target, self.rslora),
-                                  self.dropout if self.dropout and module.has_rng("dropout") else 0.0)
+            return self._expert_update(module, target)
+        if context.method_name == "variants" and self.bound.names and isinstance(context.module, ExpertBank):
+            # The adapters a set's rows run under over an expert bank any of them adapts
+            # (`ExpertBank.variants`), which its layer's dispatch routes apart.
+            if (_stored_target(self.targets, root, module.path) is None
+                    and _stored_target(self._sliced, root, module.path) is None):
+                return next_fun(*args, **kwargs)
+            return Variants(self._variants, self._named_rows(module))
         if self._sliced and context.method_name in ("kept", "__call__") and (
                 slices := _stored_target(self._sliced, root, module.path)) is not None:
-            # The slices a leaf's reader takes in their places, in the leaf's dtype as a merge holds them
-            # (`_with_experts`): of a module that hands its reader none, no product would read them.
-            if not isinstance(leaf := context.module, StackedLeaf):
+            # The slices a leaf's reader takes in their places, as the adapter stores them, the reader
+            # rounding them to the leaf's dtype as a merge holds them (`Kept`): of a module that hands its
+            # reader none, no product would read them.
+            if not isinstance(context.module, StackedLeaf):
                 raise ValueError(f"{'/'.join((*root, *module.path))} holds a leaf the adapter trains slices "
                                  f"{list(slices)} of alone, which {type(module).__name__} reads whole")
             if context.method_name == "kept":
-                stored, _ = leaf.stacked()
-                return Kept(slices, jnp.asarray(meta.unbox(module.get_variable("params", KEPT_EXPERTS)),
-                                                stored.dtype))
+                return Kept(slices, jnp.asarray(meta.unbox(module.get_variable("params", KEPT_EXPERTS))))
         if context.method_name == "applied_kernel":
             # A model asks for the kernel its submodule multiplies by
             # (`CausalTransformer.applied_kernel`): a target's carries the
@@ -1173,73 +1227,39 @@ class _Branch:
         # The bias added as the layer adds it (`dense._biased`).
         return out if bias is None else biased(out, bias)
 
+    def _expert_update(self, module: nn.Module, target: Target) -> LowRank:
+        """The low-rank update of the expert bank at `module` (`ExpertBank.low_rank`): its factors at the
+        target's scale (a set's at each adapter's own where those holding any differ), of the experts it
+        adapts, and where its branch drops its input, the dropout's key for the call."""
+        variants = self._variants
+        a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
+        scale: float | tuple[float, ...] = _scale(target, self.rslora)
+        if self.bound.names:
+            scales = _stored_target(self.bound.scales, self.root, module.path) or ()
+            held = {each for each in scales if each}
+            scale = held.pop() if len(held) == 1 else (*scales, 0.0)
+        groups = (None if target.experts is None else
+                  Groups(tuple(expert * variants + place for expert in target.experts.ids
+                               for place in range(variants)), target.experts.count * variants))
+        rate = self.dropout if self.dropout and module.has_rng("dropout") else 0.0
+        return LowRank(LowRankSite(scale, rate, groups), a, b, module.make_rng("dropout") if rate else None)
+
+    def _named_rows(self, module: nn.Module) -> jax.Array:
+        """An adapter set's rows (`rows`), as the call reaching `module` names them."""
+        if self.rows is None:
+            raise ValueError(f"{'/'.join((*self.root, *module.path))} adds each row's adapter of a set, and "
+                             "this call names none: name each row's adapter as its `adapters` "
+                             "(`apply(..., adapters=rows)`)")
+        return self.rows
+
     def _selected(self, module: nn.Module, x: jax.Array) -> tuple[jax.Array, jax.Array]:
         """An adapter set's rows at `module` (`AdapterSet`), as the call names them (`rows`), and the
         target's scale, adapter by adapter: each row of `x` runs its own adapter's factors."""
-        where = "/".join((*self.root, *module.path))
-        rows = self.rows
-        if rows is None:
-            raise ValueError(f"{where} adds each row's adapter of a set, and this call names none: name each "
-                             "row's adapter as its `adapters` (`apply(..., adapters=rows)`)")
+        rows = self._named_rows(module)
         if x.shape[0] != rows.shape[0]:
-            raise ValueError(f"{where} receives {x.shape[0]} rows, not the {rows.shape[0]} the call's "
-                             "adapters name, so its rows' adapters are unknown")
+            raise ValueError(f"{'/'.join((*self.root, *module.path))} receives {x.shape[0]} rows, not the "
+                             f"{rows.shape[0]} the call's adapters name, so its rows' adapters are unknown")
         return rows, jnp.asarray(_stored_target(self.bound.scales, self.root, module.path), jnp.float32)
-
-
-def _expert_factors(module: nn.Module, shape: tuple[int, int, int], axes: LogicalAxes, rank: int) -> None:
-    """Declare the factors at `rank` of an expert bank (`ExpertBank`) of `shape` over `axes` in its setup:
-    each expert's, `[experts, in, r]` and `[experts, r, out]`, with the bank's axes on each one's side of the
-    rank (its experts on both, `factor_axes`)."""
-    for factor, init, side in zip(LOW_RANK_FACTORS, (INIT_A_EXPERTS, INIT_B),
-                                  factor_shapes(shape, 1, rank, batch=1), strict=True):
-        module.param(factor, declared(init, factor_axes(axes, factor, 3, batch=1) if axes else None), side,
-                     FACTOR_DTYPE)
-
-
-def _kept_slices(module: nn.Module, leaf: StackedLeaf, slices: tuple[int, ...]) -> None:
-    """Declare the `slices` of the frozen leaf `module` holds (`leaf`, the same module) that train whole
-    beside it (`KEPT_EXPERTS`): a leaf of their own, drawn as the frozen one's own rows, which its reader
-    takes in their places (`StackedLeaf.kept`)."""
-    stacked, axes = leaf.stacked()
-
-    def drawn(_key, *_):
-        stack = stacked.stack if isinstance(stacked, Layered) else stacked
-        assert not isinstance(stack, formats.NvFp4), "an adapter keeps no slice of a packed bank"
-        whole = stack[stacked.layer] if isinstance(stacked, Layered) else stack
-        return whole[jnp.asarray(slices)]
-
-    module.param(KEPT_EXPERTS, declared(drawn, selected_axes(axes) if axes else None))
-
-
-def _expert_matrix(stored, row: int, bank) -> Deferred:
-    """The matrix `stored` (a `bank` itself, or its trained experts) holds at `row`, alone and in the bank's
-    dtype, read home only as an export writes it."""
-    def built() -> np.ndarray:
-        held = stored if isinstance(stored, np.ndarray | jax.Array | StoredRow) else np.asarray(stored)
-        return read_home(held[row])
-
-    return Deferred(tuple(stored.shape[1:]), bank.dtype, built)
-
-
-def _with_experts(kernel, kept, experts: tuple[int, ...]) -> jax.Array | Deferred:
-    """A bank `kernel` (`[experts, in, out]`) with the rows of `experts` the trained `kept`, in its dtype;
-    over leaves an export reads as it writes them (`stored_layers`), the bank it builds as it writes it."""
-    if not any(deferred(leaf) for leaf in (kernel, kept)):
-        return jnp.asarray(kernel).at[jnp.asarray(experts)].set(jnp.asarray(kept, kernel.dtype))
-
-    def built() -> jax.Array:
-        return jnp.asarray(np.asarray(kernel)).at[jnp.asarray(experts)].set(
-            jnp.asarray(np.asarray(kept), kernel.dtype))
-
-    return Deferred(kernel.shape, kernel.dtype, built)
-
-
-def _expert_update(module: nn.Module, scale: float, rate: float) -> LowRank:
-    """The low-rank update of an expert bank (`ExpertBank.low_rank`): its factors (`_expert_factors`) at
-    `scale`, and where its branch drops its input (`rate`), the dropout's key for the call."""
-    a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
-    return LowRank(LowRankSite(scale, rate), a, b, module.make_rng("dropout") if rate else None)
 
 
 def _low_rank(module: nn.Module, x: jax.Array, a: jax.Array, b: jax.Array, scale: float | jax.Array,
@@ -1370,7 +1390,9 @@ def _counted_adapter(model: nn.Module, branch: _Branch) -> type[nn.Module]:
                 out, inner = layout.shape[-2:]
                 positions = (original.matrix_usage(path, lengths, logits=logits) if usage is None
                              else usage(path, lengths))
-                total += projection_flops(positions, out + inner, target.rank)
+                # A bank's tokens reach the experts adapted alone as often as any others, an even routing's.
+                reached = 1.0 if target.experts is None else len(target.experts.ids) / target.experts.count
+                total += reached * projection_flops(positions, out + inner, target.rank)
             return total
 
         @nn.nowrap
@@ -1420,8 +1442,8 @@ def _fp8_packed(model: nn.Module, variables: Variables) -> dict:
     return {**variables, FROZEN: frozen, QUANTIZATION: overlay(variables.get(QUANTIZATION, {}), packed)}
 
 
-_PLANNING: contextvars.ContextVar[frozenset[_View]] = contextvars.ContextVar("lora_planning",
-                                                                          default=frozenset())
+_PLANNING: contextvars.ContextVar[frozenset[_View]] = outside_pricing(
+    contextvars.ContextVar("lora_planning", default=frozenset()))
 """The views whose plan the calling context is making (`_View.plan`): each thread and task its own, so a
 view's discovery of its adapted stack's runs, which calls the adapted model again, reads the store as it is
 there and nowhere else."""
@@ -1658,11 +1680,16 @@ class AdapterRecord:
 
     def recorded_fields(self) -> Mapping[str, JSON]:
         """Its fields as a run records them (`dew.registry.Recorded`): those added since adapters were first
-        recorded (`trained`, `saved` and a binding's `experts`, `_records.ADDED`) only where they hold any, so
-        a plain adapter's record is the one it always was."""
+        recorded (`trained`, `saved`, a target's and a binding's `experts`, `_records.ADDED`) only where they
+        hold any, so a plain adapter's record is the one it always was."""
         from dew.registry import record_fields
 
         record = record_fields(self, type(self))
+        record["targets"] = {module: {"rank": target.rank, "alpha": target.alpha,
+                                      **({} if target.experts is None else
+                                         {"experts": {"ids": list(target.experts.ids),
+                                                      "count": target.experts.count}})}
+                             for module, target in self.targets.items()}
         record["layouts"] = {module: _binding_record(binding) for module, binding in self.layouts.items()}
         return {name: value for name, value in record.items()
                 if name not in ("trained", "saved") or getattr(self, name)}
@@ -1737,30 +1764,18 @@ def _binding(layouts: Sequence[WeightLayout]) -> AdapterBinding:
                                 for index in range(max(named) + 1)))
 
 
-def _site_codes(variables: Variables, path: Path) -> Mapping | None:
-    """A frozen FP8 site's packed leaves for the module at `path` (under
-    `params`), or None where the module holds its own kernel."""
-    leaves = variables.get(QUANTIZATION, {})
-    for name in path[1:]:
-        leaves = leaves.get(name, {})
-    return leaves if FROZEN_FP8[0] in leaves else None
-
-
-def _kernel_shape(variables: Variables, path: Path) -> tuple[int, ...]:
-    """The shape of the kernel of the module at `path`, its own or a frozen FP8 site's as its codes
-    decode (`decoded_frozen_fp8`), read without decoding them."""
-    codes = _site_codes(variables, path)
+def _own_leaf(variables: Variables, path: Path):
+    """The parameter at `path` (a module's kernel, a table) whose slices an adapter trains whole: refused
+    where a load serves it packed (a checkpoint's NVFP4 codes, `packed_weights`,
+    `quantization.MatrixGeometry`), codes no step trains."""
     held: Mapping = variables
-    for name in path:
+    for name in path[:-1]:
         held = held.get(name, {})
-    if codes is None and "kernel" not in held:
-        raise ValueError(f"{'/'.join(map(str, path))}'s kernel is packed (a checkpoint's NVFP4 codes "
-                         "served as they are, `packed_weights`), which an adapter does not wrap: load the "
-                         "source without packed_weights to adapt it")
-    if codes is None:
-        return tuple(np.shape(held["kernel"]))
-    # A frozen FP8 site's codes are [out, in], its kernel's transpose.
-    return tuple(reversed(np.shape(codes[FROZEN_FP8[0]])))
+    if path[-1] not in held:
+        raise ValueError(f"{'/'.join(map(str, path))} is packed (a checkpoint's NVFP4 codes served as they "
+                         "are, `packed_weights`), whose codes no step trains: adapt it with factors, or load "
+                         "the source without packed_weights to train its slices whole")
+    return held[path[-1]]
 
 
 def _node(tree: Mapping, path: Path) -> Mapping:
@@ -1832,16 +1847,31 @@ def _insert_factors(leaves: dict, module: Path, a, b) -> None:
         _insert(leaves, (*module, name), jnp.asarray(value, FACTOR_DTYPE))
 
 
-def _factors(name: str, layout: WeightLayout, variables: Variables, rank: int) -> _Factors:
+def _bound_experts(layouts: Mapping[str, WeightLayout], variables: Variables
+                   ) -> dict[Path, Groups | None]:
+    """The experts of each bank `layouts` bind an expert apart (`WeightLayout.expert_index`), by its module's
+    path: those they name, in order, None where they name its every one (`Target.experts`)."""
+    named: dict[Path, set[int]] = {}
+    for layout in layouts.values():
+        if layout.expert_index is not None:
+            named.setdefault(layout.paths[0][:-1], set()).add(layout.expert_index)
+    banks = {module: matrix_geometry(variables, module).shape[0] for module in named}
+    return {module: None if len(held) == banks[module] else Groups(tuple(sorted(held)), banks[module])
+            for module, held in named.items()}
+
+
+def _factors(name: str, layout: WeightLayout, variables: Variables, rank: int,
+             held: Groups | None = None) -> _Factors:
     """Return the factor layouts of the kernel `layout` binds in `variables`: a matrix's, or an expert bank's
-    (`expert_kernel`), written whole with its experts leading or an expert's matrix apart."""
+    (`expert_kernel`), written whole with its experts leading or an expert's matrix apart, whose factors are
+    those of the experts `held` where they are some alone (`Target.experts`)."""
     if layout.paths[0][-1] != "kernel":
         raise ValueError(f"{name} is not a projection weight, so it takes no low-rank delta")
     if len(layout.paths) != 1 or layout.concatenate is not None:
         raise ValueError(
             f"{name} is assembled from several leaves of the model, and a low-rank "
             "delta on the assembled tensor does not split into one per leaf")
-    kernel_shape = _kernel_shape(variables, layout.paths[0][:-1])
+    kernel_shape = matrix_geometry(variables, layout.paths[0][:-1]).shape
     experts = int(len(kernel_shape) == 3 and expert_kernel(layout.paths[0]))
     whole = experts and layout.expert_index is None
     if layout.expert_index is not None and not experts:
@@ -1876,14 +1906,18 @@ def _factors(name: str, layout: WeightLayout, variables: Variables, rank: int) -
     prefix = name.removesuffix(".weight")
     a, b = FACTORS
     lead = (0,) * whole
+    row = layout.expert_index
+    if held is not None:
+        kernel_shape = (len(held.ids), *kernel_shape[1:])
+        row = None if row is None else held.ids.index(row)
     order_a = (contracted, *transpose[split:])
     order_b = (*(1 + axis - contracted for axis in transpose[:split]), 0)
     return _Factors(
         module, kernel_shape, contracted,
         WeightLayout(stored_name(prefix, a), ((*module, a),), (*layout.shape[:whole], rank, inner),
-                     (*lead, *(whole + axis for axis in order_a)), expert_index=layout.expert_index),
+                     (*lead, *(whole + axis for axis in order_a)), expert_index=row),
         WeightLayout(stored_name(prefix, b), ((*module, b),), (*layout.shape[:whole], out, rank),
-                     (*lead, *(whole + axis for axis in order_b)), expert_index=layout.expert_index),
+                     (*lead, *(whole + axis for axis in order_b)), expert_index=row),
         experts)
 
 
@@ -2167,10 +2201,9 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
     """Build the adapter the entries describe over `variables`, each factor restored beside its layer's
     projection, whose shape `shapes` holds (`layer_shapes`), into the store as it is held, which keeps
     training what it trained where it came split (`freeze`); an expert bank's experts written apart each
-    restored into its slice of the bank's factors (zero for an expert the file writes none of: no update,
-    and none trains). Each tensor trained whole (`read`'s second) is restored into its leaves by its binding
-    in `sources` (the source's, `layouts` by default), the store held as the model's own tree where a run of
-    it holds one of them (`_holding`)."""
+    restored into its slice of the factors of those the file writes (`Target.experts`). Each tensor trained
+    whole (`read`'s second) is restored into its leaves by its binding in `sources` (the source's, `layouts`
+    by default), the store held as the model's own tree where a run of it holds one of them (`_holding`)."""
     entries, tensors = read
     sources = layouts if sources is None else sources
     components = _components(layouts)
@@ -2190,7 +2223,9 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
     targets: dict[Path, Target] = {}
     bound: dict[str, WeightLayout] = {}
     leaves: dict = {}
-    banks: dict[Path, tuple[tuple, tuple, dict[int, tuple[np.ndarray, np.ndarray]]]] = {}
+    written: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
+    experts = _bound_experts({entry.module: layouts[entry.module] for entry in entries
+                              if entry.module in layouts}, shapes)
     for entry in entries:
         layout = layouts.get(entry.module)
         if layout is None:
@@ -2206,32 +2241,33 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
         declared = entry.config.rank_of(relative)
         if declared != rank:
             raise ValueError(f"{entry.module} stores rank {rank} but its config declares {declared}")
-        factors = _factors(entry.module, layout, shapes, rank)
+        held = experts.get(layout.paths[0][:-1])
+        factors = _factors(entry.module, layout, shapes, rank, held)
         if (*a.shape[:-2], b.shape[-2], a.shape[-1]) != layout.shape:
             raise ValueError(
                 f"{entry.module} carries a delta of {(*a.shape[:-2], b.shape[-2], a.shape[-1])} "
                 f"on a weight the source stores as {layout.shape}")
-        target = targets.setdefault(factors.module, Target(rank, entry.config.alpha_of(relative)))
-        if target != Target(rank, entry.config.alpha_of(relative)):
+        stated = Target(rank, entry.config.alpha_of(relative), held)
+        target = targets.setdefault(factors.module, stated)
+        if target != stated:
             raise ValueError(f"{entry.module} is of rank {rank} and alpha {entry.config.alpha_of(relative)}, "
                              f"and its bank's other experts of {target.rank} and {target.alpha}: one factor "
                              "pair holds a bank's experts at one rank and scale")
         bound[entry.module] = layout
         shape_a, shape_b = factors.shapes(rank)
-        expert = layout.expert_index
-        if expert is None:
+        row = factors.a.expert_index
+        if row is None:
             _insert_factors(leaves, factors.module, factors.a.restore(a, shape_a),
                             factors.b.restore(b, shape_b))
             continue
-        # One expert's matrices, its slices of the bank's factors.
-        one = [dataclasses.replace(part, expert_index=None) for part in (factors.a, factors.b)]
-        banks.setdefault(factors.module, (shape_a, shape_b, {}))[2][expert] = (
-            one[0].restore(a, shape_a[1:]), one[1].restore(b, shape_b[1:]))
-    for module, (shape_a, shape_b, held) in banks.items():
-        bank_a, bank_b = np.zeros(shape_a, np.float32), np.zeros(shape_b, np.float32)
-        for index, (slice_a, slice_b) in held.items():
-            bank_a[index], bank_b[index] = slice_a, slice_b
-        _insert_factors(leaves, module, bank_a, bank_b)
+        # One expert's matrices, its slices of its bank's factors, every expert of which the file writes.
+        banks = written.setdefault(factors.module, (np.zeros(shape_a, FACTOR_DTYPE),
+                                                    np.zeros(shape_b, FACTOR_DTYPE)))
+        for bank, laid, matrix, shape in zip(banks, (factors.a, factors.b), (a, b), (shape_a, shape_b),
+                                             strict=True):
+            bank[row] = dataclasses.replace(laid, expert_index=None).restore(matrix, shape[1:])
+    for module, banks in written.items():
+        _insert_factors(leaves, module, *banks)
     trained = {name: _source_layout(sources, name) for name in tensors}
     source = _holding(model, variables,
                       frozenset(path for layout in trained.values() for path in layout.paths))

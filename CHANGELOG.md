@@ -24,10 +24,36 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   request is admitted, seated and grown by its write footprint, its prompt and every draw but its last, so a
   prompt that fills a pool's pages with a budget of one fits them; each part of a pool lays one null page
   beside the pages `PagedKV` names, which every table entry past a row's pages names.
+- A page pool grows without its steps waiting on a compile. `Server.prepare(prompts)` compiles before serving
+  what the steps for prompts of those lengths run, at every reach and every size the pool grows to; otherwise
+  the next size compiles on a background thread while the server serves, and a row that needs pages sooner
+  preempts the one seated last. A QSA layer over a paged cache scores its windows where the pool keeps them,
+  through each row's page table and up to its last key, where each decoding step gathered every row's first.
+- A server that draws speculative blocks prefills an admitted prompt in the forward that verifies its other
+  rows' blocks, where it ran each prompt in a forward of its own: the projections read their weights once for
+  both, and the prompt's drafting state is seeded from that forward as its own prefill seeds it. The row
+  draws its first block an iteration later. A model whose layers take no mixed step keeps the two forwards
+  (`Server.mixed_refusal`).
+- `Layout.host_parameters` may name a lookup table inside a layer (an n-gram or per-layer embedding's) on its
+  own: the table stays in host memory, the host gathers the rows a call names and those alone cross to the
+  device, where the layer copied the whole table at every step and no other weight was packed or scanned. A
+  server reloads new weights into the same place.
+- A served step that reads fewer slots than its cache holds runs with DeepSeek V3.2's sparse latent attention
+  over pages and with a QSA model under an adapter over a dense cache, neither of which had a trace, and
+  scores GLM-5.3-Flash's pools over those slots alone: a layer's selection is formed over the slots its keys
+  are read at.
+- Kernels traced in a served step, a decision model's or a watched training step, or a wrapped Torch model keep
+  the prices, verdicts and lowerings other processes stored, and go to lowering workers: a setting those steps
+  make for their own layers left every kernel in them priced and lowered again in each process. A setting
+  that does so now warns once.
 - A gathered loop whose step holds bf16 compute copies of its fp32 masters gathers each matrix's copy
   alone, its gradient still summed and reduce-scattered in fp32: the master gathered beside it, which no
   forward read, was a collective XLA kept (a 12-layer block's attention and feed-forward masters, whole in
   fp32, every step).
+- An adapter over projections or expert banks a load serves packed (`packed_weights`: NVFP4, ternary or
+  bfloat16-window codes) binds its factors to each packed matrix's shape, adds its update beside the packed
+  product, trains, saves and loads as over dense weights, the codes left as they are; merging it into them
+  is refused by name.
 - `LoRA.trained` (`--lora.trained`, PEFT's `modules_to_save`) trains modules of the base whole beside
   the factors (a head, a looped decoder's `loop_bridge`): they train, merge, record, save under their own
   names with `modules_to_save` in the config, and load back. An adapter adapts an expert bank
@@ -35,6 +61,17 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   `[experts, r, out]`, split over the experts' axis as the bank is) added through the dispatch's grouped
   products; a source that writes each expert apart (Mixtral's `experts.3.w1`) saves and loads each
   expert's factors under its own PEFT names, and merging adds each expert's update into its own matrix.
+  Naming some of a bank's experts (`--lora.modules experts.3.w2`) adapts those alone: their factors train,
+  save and load, and no other expert's do. Routed value experts (K2 Horizon's `self_attn.v_experts.3`) are
+  expert banks too: an adapter adapts them, saves each expert's factors under its own PEFT names, and counts
+  their work at each token's chosen experts. Shards of an n-gram table an adapter trains whole
+  (`--lora.trained shard_2`) step under AdamW, as the table would, and sum their gradient at their master's
+  width over a bfloat16 table. Training some of a bank's experts whole where a load serves the bank packed
+  (`packed_weights`) is refused by name: no step trains its codes.
+- `AdapterSet` serves adapters over expert banks: each routed token takes its own row's adapter's factors of
+  its expert, and the experts that adapter trains whole.
+- A speculative block's verify steps a recurrent layer (a gated delta net, Kimi delta attention, Mamba-2)
+  through all its tokens in one launch on a GPU, its state read once, where it ran a launch a token.
 - A residual-read loop's later evaluations can bridge from the pass before (`ResidualReads.bridge_init`,
   `bridge_rank`): each entry moves by its knots' gate toward the previous pass's end, aligned by a
   calibrated map its caller sets and a trainable low-rank refinement.
@@ -643,10 +680,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   tensor's name only resembles one the component holds. Such a config was read as whatever its value was taken
   for, and such a tensor was loaded onto a leaf it does not name.
 - `Pretrained.load` refuses what a source cannot serve before it fetches a weight: packed weights, modeling
-  overrides or DEX on a diffusion pipeline, packed weights on a release that states no quantization, or a
-  source of another kind than the class it is called on. `max_seq_len` on a pipeline and `text_only` with the
-  transformers fallback were ignored and are refused. A `CompositeSource` names its bundle's class (`kind`),
-  which a source kind registered outside Dew must state.
+  overrides or DEX on a diffusion pipeline, DEX over a layer the decoder lacks or extends no heads of, packed
+  weights on a release that states no quantization or, computing in another dtype than bf16, one that
+  quantizes its inputs, or a source of another kind than the class it is called on, a decision run's native
+  release among them. `max_seq_len` on a pipeline and `text_only` with the transformers fallback were ignored
+  and are refused. A `CompositeSource` names its bundle's class (`kind`), which a source kind registered
+  outside Dew must state, as a `ReleasedTask` names its own (`source_kind`).
 - `Decide.compile_scoring` is gone: compile the passes a workload runs with `Decide.compile_passes`, or a
   server's queue with `ScoringServer.compile_waiting`.
 - Dew requires its JAX build 0.12.0.1.post97 and its CUDA and PJRT plugins 0.12.0.1.post96 (post81's until now). A

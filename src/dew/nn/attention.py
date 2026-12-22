@@ -458,16 +458,20 @@ def triton_attention(query, key, value, causal: bool):
 
 
 def _on_template_route(query, key, value, spans: "template.KeySpans", hooks: "template.Hooks", in_key: bool):
-    """`template_attention`'s call on the template's route (`attention_route.attend`), its prologues taken
-    before it where no launch of it holds the query's (`attention_route.holds_prologue`; a key's alone among
-    them, which every launch takes before it), as the call's eager program takes them, clearing `in_key`
-    whenever a key prologue transforms the keys."""
+    """`template_attention`'s call on the template's route (`attention_route.attend`), keeping query/key
+    prologues that either the forward (`holds_prologue`) or backward rotary store (`holds_backward_rotary`)
+    absorbs, and applying any unabsorbed prologue eagerly before the call."""
     from .kernels.templates import attention as template, attention_route
 
-    if ((hooks.query.fn is not None or hooks.key.fn is not None)
-            and not attention_route.holds_prologue(query, key, value, spans, hooks, in_key=in_key)):
-        in_key = in_key and hooks.key.fn is None
-        query, key, hooks = template.prologues_taken(query, key, hooks)
+    if hooks.query.fn is not None or hooks.key.fn is not None:
+        fwd_q = attention_route.holds_prologue(query, key, value, spans, hooks, in_key=in_key)
+        bwd_q, bwd_k = attention_route.holds_backward_rotary(query, key, value, spans, hooks)
+        if hooks.query.fn is not None and not (fwd_q or bwd_q):
+            query = template.prologued(query, hooks.query.fn, hooks.query.sides)
+            hooks = dataclasses.replace(hooks, query=template.NO_HOOK)
+        if hooks.key.fn is not None and not (fwd_q or bwd_k):
+            in_key = False
+            key, hooks = template.key_prologue_taken(key, hooks)
     return attention_route.attend(query, key, value, spans, hooks, in_key=in_key)
 
 

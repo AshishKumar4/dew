@@ -66,6 +66,7 @@ from dew.batch import (
     VALIDITY_FIELD,
     Variables,
     thaw,
+    unboxed,
     under_roots,
 )
 from dew.diffusion.block import BlockProcess, CanvasGeneration, refuse_non_denoiser
@@ -74,12 +75,12 @@ from dew.interop.sources import SourceReference
 from dew.interop.weights import Storage, decoding_storage
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.nn.backbones.layer_names import scanned_store
-from dew.nn.host_memory import on_host
+from dew.nn.host_memory import fetched_with_layers
 from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_token_rows, request_key
 from dew.nn.kernels import generation
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
-from dew.nn.projections import packed_like, packed_owned, staged_owned, training_split
+from dew.nn.projections import packed_beside, packed_like, packed_owned, staged_owned, training_split
 from dew.nn.protocols import (
     Bounded,
     CacheCapacity,
@@ -1729,11 +1730,14 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     borrowed store already on the devices (a jitted init's) keeps every array its caller holds: its runs'
     banks are the returned store's own, beside the rows they stack, a copy that each scanned step otherwise
     made and dropped again (row 14305), no more memory than one such step held, now held as long as the
-    returned store (a task's `placed`); its other leaves are read where they lie. A server reloaded with a
-    caller's layers stacks banks of its own (`Server.reload`), beside a task's that a caller keeps. A store
+    returned store (a task's `placed`); the projections of its layers held apart pack so too
+    (`projections.packed_beside`), as each call packed them; its other leaves are read where they lie. A
+    server reloaded with a caller's layers stacks banks of its own (`Server.reload`), beside a task's that a
+    caller keeps. A store
     that holds its runs stacked already (a load's, `projections.staged_owned`; a trainer's), a tree split
-    for training (`projections.training_split`) and a store any of whose leaves its layout keeps in host
-    memory (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied, and
+    for training (`projections.training_split`) and a store any of whose layers its layout keeps in host
+    memory (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied (a
+    lookup table kept there, whose rows alone its layer reads, leaves the rest packed and banked), and
     so is a `split` tree: one its caller handed split for training, which a task holds whole (`_Held`). A
     split is read at its caller's precision, each call casting what it reads to the storage it decodes
     from, as a model casts its parameters to its compute dtype (row 14411: cast before, every policy
@@ -1742,10 +1746,12 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     if split or training_split(variables):
         return held(variables)
     stored = decoding_storage(model, variables)
-    if on_host(stored):
+    if fetched_with_layers(stored.get('params', {})):
         return held(stored)
     scanned = scanned_store(model, stored)
-    return held(stored if scanned is stored else packed_owned(model, scanned, banks=True))
+    if scanned is not stored:
+        scanned = packed_owned(model, scanned, banks=True)
+    return held(packed_beside(model, scanned))
 
 
 def held(variables: Variables) -> Variables:
@@ -1852,8 +1858,9 @@ class _HeldWeights:
 
 def _whole(variables: Variables) -> Variables:
     """`variables` as a task holds them, whole and frozen: a tree split for training, an adapter's or
-    `dew.batch.freeze`'s, joined (`thaw`); a frozen whole tree is itself."""
-    whole = thaw(variables)
+    `dew.batch.freeze`'s, joined (`thaw`), and a drawn one's boxes of axis names taken off (`unboxed`), whose
+    leaves no projection group packed while they stood; a frozen whole tree of arrays is itself."""
+    whole = unboxed(thaw(variables))
     return whole if isinstance(whole, FrozenDict) else freeze(dict(whole))
 
 

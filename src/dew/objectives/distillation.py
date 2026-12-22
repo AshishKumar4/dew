@@ -37,7 +37,7 @@ import copy
 import functools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, NamedTuple, Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -49,12 +49,27 @@ from typing_extensions import TypeVar
 
 from dew._records import JSON, UNREAD, checkpoint_training_envelope
 from dew.artifacts import Artifacts
-from dew.batch import FROZEN, LOOP_PASSES, Batch, Variables, at_path, merge, placed_at, thaw, without
+from dew.batch import (
+    FROZEN,
+    LOOP_PASSES,
+    TEACHER_POSITIONS,
+    TEACHER_TEXT,
+    TEXT_KEY,
+    Batch,
+    Variables,
+    at_path,
+    merge,
+    placed_at,
+    thaw,
+    without,
+)
+from dew.layout import Coordinates, coordinates
 from dew.nn import categorical
 from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
 from dew.nn.host_memory import BankRow, bank_row, on_host, whole_bank
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import LoopGathering, OutputTable, StatesVocabulary, logits_width
+from dew.nn.scatter import gather_positions, token_placed
 from dew.objectives.base import (
     OMITTED,
     TEACHER,
@@ -261,6 +276,124 @@ def _without_pruned(tree: Variables, paths: Sequence[tuple[str, ...]]) -> Variab
     return kept
 
 
+_COORDINATES = "text_coordinates"
+"""The packing columns' key a token batch lays its documents out under (`dew.objectives.lm.text_columns`)."""
+
+
+_TEACHER = "teacher_"
+"""The prefix of each field a batch carries of the teacher's own view (`TEACHER_TEXT`, its tokens; any other
+of its token fields beside them, `teacher_text_roles` a prompt prefix's roles), which the teacher reads under
+the name past it (`teacher_view`)."""
+
+
+def teacher_view(batch: Batch) -> Batch | None:
+    """The batch a distillation's teacher reads where `batch` carries its own view (`TEACHER_TEXT`): its
+    tokens, as the student's are a token batch's, its other token fields the batch carries of it (`_TEACHER`:
+    its roles, its blocks), and its documents' coordinates where it is packed, from the packer's segment ids
+    and positions along its own axis (`dew.data.pipeline.Pack.along`), each field packed beside them its
+    own coordinates unread; None where the teacher reads the student's tokens (row 19441)."""
+    if TEACHER_TEXT not in batch:
+        return None
+    own = {name.removeprefix(_TEACHER): value for name, value in batch.items()
+           if name.startswith(_TEACHER) and name != TEACHER_POSITIONS
+           and not name.endswith(("_segment_ids", "_positions"))}
+    segments = batch.get(f"{TEACHER_TEXT}_segment_ids")
+    if segments is None:
+        return own
+    xp = np if isinstance(segments, np.ndarray) else jnp
+    laid = coordinates(segments=segments, positions=batch[f"{TEACHER_TEXT}_positions"],
+                       max_segments=np.shape(segments)[-1], right_padded=True, xp=xp)
+    return {**own, _COORDINATES: laid}
+
+
+def _documents(view: Batch) -> Coordinates | None:
+    """A token batch's documents where it is packed (its `_COORDINATES` that number them), else None."""
+    laid = view.get(_COORDINATES)
+    return laid if isinstance(laid, Coordinates) and laid.segments is not None else None
+
+
+class _Pairs[A](NamedTuple):
+    """Where each of the student's predicting positions `[B, S]` reads the teacher's view (`TEACHER_TEXT`):
+    the teacher position (`at`, its document's first teacher position past its own place, 0 where it reads
+    none) and whether it reads one (`aligned`)."""
+
+    at: A
+    aligned: A
+
+
+def _places(batch: Batch, *, xp=jnp):
+    """Each student token's place in its document's teacher view `[B, S + 1]`: `TEACHER_POSITIONS` where the
+    batch states them, else its own place in its document (a view laid out as the student's tokens are,
+    each paired with itself): its packed coordinates' positions, else its column. Resolved once, for the
+    host's admission and the step alike (`_pairs`)."""
+    stated = batch.get(TEACHER_POSITIONS)
+    if stated is not None:
+        return xp.asarray(stated)
+    student = _documents(batch)
+    if student is not None and student.positions is not None:
+        return xp.asarray(student.positions)
+    shape = np.shape(batch[TEXT_KEY])
+    return xp.broadcast_to(xp.arange(shape[1], dtype=xp.int32), shape)
+
+
+def _pairs(batch: Batch, view: Batch, *, xp=jnp) -> _Pairs:
+    """Each student predicting position's teacher position (`_Pairs`): its own place in its document's
+    teacher view (`_places`) past where that document's view begins in the teacher's row, its
+    packed coordinates' first slots (`Coordinates.firsts`) where the views are packed, else the row's
+    start. A position of no document (a row's padding) or placed at none (-1) reads none: its place clamped
+    to the row's first, which no term reads (`aligned`)."""
+    places = _places(batch, xp=xp)[:, :-1]
+    aligned = places >= 0
+    starts = 0
+    student, teacher = _documents(batch), _documents(view)
+    if student is not None:
+        documents = xp.asarray(student.segments)[:, :-1]
+        aligned = aligned & (documents > 0)
+        if teacher is not None and teacher.firsts is not None:
+            firsts = xp.asarray(teacher.firsts)
+            index = xp.clip(documents - 1, 0, firsts.shape[1] - 1)
+            starts = xp.take_along_axis(firsts, index, axis=1)
+    return _Pairs(xp.where(aligned, starts + places, 0), aligned)
+
+
+def _misaligned(batch: Batch, view: Batch, *, xp=jnp) -> tuple:
+    """Each student predicting position's teacher position (`_pairs`) and whether it predicts another token
+    than the student's: at each position a student's target follows in its document and a
+    teacher position is paired with, the teacher's next token in its own document must be the student's
+    target. Padding and positions paired with none are not read. One check, the host's admission's
+    (`_refuse_misaligned`) and the step's after its `DeviceStep`s (`DistillationObjective.admit_device`,
+    row 19426)."""
+    text, own = xp.asarray(batch[TEXT_KEY]), xp.asarray(view[TEXT_KEY])
+    at, aligned = _pairs(batch, view, xp=xp)
+    student, teacher = _documents(batch), _documents(view)
+    targets = aligned
+    if student is not None:
+        documents = xp.asarray(student.segments)
+        targets = targets & (documents[:, 1:] == documents[:, :-1])
+    following = xp.minimum(at + 1, own.shape[1] - 1)
+    within = at + 1 < own.shape[1]
+    if teacher is not None:
+        documents = xp.asarray(teacher.segments)
+        within = within & (xp.take_along_axis(documents, following, axis=1)
+                           == xp.take_along_axis(documents, at, axis=1))
+    return at, targets & ~(within & (xp.take_along_axis(own, following, axis=1) == text[:, 1:]))
+
+
+def _refuse_misaligned(batch: Batch, view: Batch) -> None:
+    """Refuse, on the host, a teacher view whose paired positions predict other tokens than the student's
+    (`_misaligned`)."""
+    text = np.asarray(batch[TEXT_KEY])
+    if TEACHER_POSITIONS in batch and np.shape(batch[TEACHER_POSITIONS]) != text.shape:
+        raise ValueError(f"teacher positions place each of the student's {text.shape} tokens, got "
+                         f"{np.shape(batch[TEACHER_POSITIONS])}")
+    at, wrong = _misaligned(batch, view, xp=np)
+    if wrong.any():
+        row, position = (int(index) for index in np.argwhere(wrong)[0])
+        raise ValueError(f"row {row}'s position {position} distills toward its teacher's position "
+                         f"{int(at[row, position])}, whose next token is not the student's target "
+                         f"{int(text[row, position + 1])} (`TEACHER_POSITIONS`)")
+
+
 def prediction_of(statistics: Ratio | RoutedStatistics) -> Ratio:
     """The token statistics a loss's `statistics` hold (`Objective.predict`): a `Ratio` itself, routed
     statistics' prediction beside their router terms."""
@@ -445,28 +578,54 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         return self.student.row_tokens(batch)
 
     def admit(self, batch: Batch) -> None:
-        """Delegate batch value admission to the student objective (`Objective.admit`)."""
+        """Admit the batch's values as the student does (`Objective.admit`), and the teacher's own view
+        where the batch carries one (`teacher_view`): its tokens as the teacher admits its own, each
+        student position paired with a teacher position that predicts the student's target
+        (`_refuse_misaligned`)."""
         self.student.admit(batch)
+        if (view := teacher_view(batch)) is not None:
+            self.teacher.admit(view)
+            _refuse_misaligned(batch, view)
 
     def admit_shapes(self, batch: Batch) -> None:
-        """Delegate post-`DeviceStep` shape admission to the student objective."""
+        """Delegate post-`DeviceStep` shape admission to the student objective, and refuse a teacher view
+        whose stated positions (`TEACHER_POSITIONS`) do not place each of the student's tokens."""
         self.student.admit_shapes(batch)
+        places = batch.get(TEACHER_POSITIONS)
+        if TEACHER_TEXT in batch and places is not None and np.shape(places) != np.shape(batch[TEXT_KEY]):
+            raise ValueError(f"a teacher's view (`{TEACHER_TEXT}`) places each of the student's "
+                             f"{np.shape(batch[TEXT_KEY])} tokens in it (`{TEACHER_POSITIONS}`), got "
+                             f"{np.shape(places)}")
 
     def admit_device(self, batch: Batch) -> jax.Array | None:
-        """Delegate post-`DeviceStep` value admission to the student objective."""
-        return self.student.admit_device(batch)
+        """The post-`DeviceStep` verdict on the batch's values (`Objective.admit_device`), whose host
+        admission the step's `DeviceStep`s pass by (`compiler.admit_batch`): the student's, and where the
+        batch carries the teacher's own view (`teacher_view`) the teacher's of it and each student
+        position's pairing with it, as `admit` checks them (`_misaligned`, row 19426)."""
+        verdicts = [self.student.admit_device(batch)]
+        if (view := teacher_view(batch)) is not None:
+            verdicts += [self.teacher.admit_device(view), ~jnp.any(_misaligned(batch, view)[1])]
+        held = [verdict for verdict in verdicts if verdict is not None]
+        return functools.reduce(jnp.logical_and, held) if held else None
 
     def model_flops(self, model, batch: Batch) -> float:
         """The student's forward, the frozen teacher's and the feature projections' on the batch's real
-        tokens; `model` is unread, each component counting its own."""
-        return (self.student.model_flops(None, batch) + self.teacher.model_flops(None, batch)
+        tokens, the teacher's on its own view's where the batch carries one (`teacher_view`); `model` is
+        unread, each component counting its own."""
+        return (self.student.model_flops(None, batch) + self.teacher.model_flops(None, self._taught(batch))
                 + self._projected_flops(batch))
 
     def training_flops(self, model, batch: Batch) -> float:
         """The student's forward and backward, the projections' three passes, and the teacher's forward
-        alone: its collection takes no gradient."""
-        return (self.student.training_flops(None, batch) + self.teacher.model_flops(None, batch)
+        alone, on its own view where the batch carries one: its collection takes no gradient."""
+        return (self.student.training_flops(None, batch) + self.teacher.model_flops(None, self._taught(batch))
                 + 3 * self._projected_flops(batch))
+
+    @staticmethod
+    def _taught(batch: Batch) -> Batch:
+        """The batch the teacher reads: its own view (`teacher_view`), else the student's."""
+        view = teacher_view(batch)
+        return batch if view is None else view
 
     def _projected_flops(self, batch: Batch) -> float:
         from dew.nn.flops import projection_flops
@@ -697,7 +856,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         if inputs is None:
             raise ValueError("feature distillation requires the student's InputSpec")
         probe = {inputs.sample.key: jnp.zeros((1, *inputs.sample.shape), jnp.int32)}
-        _, _, student, teacher = jax.eval_shape(
+        _, _, student, teacher, _ = jax.eval_shape(
             self._predictions, tree, probe, Step(jnp.zeros((), jnp.int32), key, None))
         projections = dict(tree["params"].get(PROJECTIONS, {}))
         for index, (own, other) in enumerate(zip(student.hidden, teacher.hidden, strict=True)):
@@ -802,14 +961,17 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         return replace(step, ema=None if step.ema is None else self.student_variables(step.ema))
 
     def _predictions(self, params: Variables, batch: Batch, step: Step
-                     ) -> tuple[Loss, Aux[Effects], Prediction, Prediction]:
+                     ) -> tuple[Loss, Aux[Effects], Prediction, Prediction, jax.Array | None]:
         """Score the student in the step's mode and the frozen teacher in evaluation mode, each with its
         whole logits where the divergence reads every column (`full`) off them, and none where it reads the
         sampled ids' likelihoods alone (`selected`), each loss scoring its head as it trains; where the full
         KL reads both heads (`_reads_heads`), both heads in one pass a slice of positions at a time
         (`chunked.head_distillation`): the teacher's final states read without its head, and the student's
         head scored with the teacher's beside it, its prediction holding the teacher's reading
-        (`Prediction.distilled`)."""
+        (`Prediction.distilled`). Where the batch carries the teacher's own view (`teacher_view`), the
+        teacher reads it, and what it gives is read at each student position's paired teacher position
+        (`_pairs`), laid as the student's tokens lie (`gather_positions`), before either head's terms;
+        with the positions it pairs (None where the teacher reads the student's tokens)."""
         # The full KL reads every column: a slice of positions at a time from the final states through
         # both heads where it reads them (`_reads_heads`), else the whole logits (an adapted model scores
         # through more than its head, row 10983). Each head is read whether or not, so what it is is known
@@ -823,8 +985,13 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             tables = None if own is None or theirs is None or not self._reads_heads() else (own, theirs)
         whole = self.divergence == "full" and tables is None
         # The frozen teacher runs its own passes: the count a run drew for the student's microbatch
-        # (`LOOP_PASSES`) is the student's, which a teacher of no loop, or of another, never reads.
-        taught = {name: value for name, value in batch.items() if name != LOOP_PASSES}
+        # (`LOOP_PASSES`) is the student's, which a teacher of no loop, or of another, never reads. Where
+        # the batch carries the teacher's own view, it reads that, each student position paired with one
+        # of its positions.
+        view = teacher_view(batch)
+        taught = ({name: value for name, value in batch.items() if name != LOOP_PASSES} if view is None
+                  else view)
+        pairs = None if view is None else _Pairs(*(jnp.asarray(each) for each in _pairs(batch, view)))
         layers = tuple(teacher_layer for teacher_layer, _ in self.features)
         student_step, teacher_step = self._student_step(step), replace(step, ema=None, training=False)
         student_layers = tuple(student_layer for _, student_layer in self.features)
@@ -847,7 +1014,18 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                     f"teacher and the student share a tokenizer and a vocabulary; the "
                     f"student scores {student.logits.shape[-1]} ids and the teacher "
                     f"{teacher.logits.shape[-1]}")
-            return statistics, aux, student, teacher
+            if pairs is None:
+                return statistics, aux, student, teacher, None
+
+            def paired(value: jax.Array, like: jax.Array) -> jax.Array:
+                return gather_positions(value, pairs.at, like=like)
+
+            teacher = Prediction(
+                None if teacher.logits is None or student.logits is None
+                else paired(teacher.logits, student.logits),
+                paired(teacher.losses, student.losses), paired(teacher.weights, student.weights),
+                tuple(paired(own, like) for own, like in zip(teacher.hidden, student.hidden, strict=True)))
+            return statistics, aux, student, teacher, token_placed(pairs.aligned, student.weights)
         # The language model's head, imported where a run reads it: a distillation's domain imports no
         # language model's.
         from dew.objectives.lm.chunked import head_distillation
@@ -864,8 +1042,15 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         def terms(hidden: jax.Array, targets: jax.Array, weights: jax.Array, predict: bool):
             temperature = (1.0 if not callable(self.temperature) and self.temperature == 1
                            else jnp.asarray(scheduled, at_least_fp32(jnp.result_type(hidden, final))))
-            return head_distillation(hidden, tables[0], targets, weights, final, tables[1], kept, temperature,
-                                     tile=tile, predict=predict, gate=self.ce_gate)
+            # The teacher's final states and where they are finite at each student position's paired one,
+            # laid as the student's states and weights lie; a position paired with none teaches nothing.
+            reference, admitted = final, kept
+            if pairs is not None:
+                reference = gather_positions(final, pairs.at, like=hidden)
+                admitted = (gather_positions(kept, pairs.at, like=weights)
+                            & token_placed(pairs.aligned, weights))
+            return head_distillation(hidden, tables[0], targets, weights, reference, tables[1], admitted,
+                                     temperature, tile=tile, predict=predict, gate=self.ce_gate)
 
         if self.ce_gate == "none":
             statistics, aux, student = self.student.predict(
@@ -876,8 +1061,14 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                 student_variables, batch, student_step, train=step.training, layers=student_layers,
                 logits=False, terms=terms, ce_gate=self.ce_gate)
         assert student.distilled is not None
-        teacher = Prediction(None, student.distilled.reference_losses, student.weights, states, final=final)
-        return statistics, aux, student, teacher
+        if pairs is None:
+            teacher = Prediction(None, student.distilled.reference_losses, student.weights, states,
+                                 final=final)
+            return statistics, aux, student, teacher, None
+        states = tuple(gather_positions(own, pairs.at, like=like)
+                       for own, like in zip(states, student.hidden, strict=True))
+        teacher = Prediction(None, student.distilled.reference_losses, student.weights, states)
+        return statistics, aux, student, teacher, token_placed(pairs.aligned, student.weights)
 
     def _distance(self, student: jax.Array, teacher: jax.Array) -> jax.Array:
         """The pair's per-position feature distance, `[B, S]`, in the pair's common dtype, at least fp32."""
@@ -893,7 +1084,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         """The student's own loss mixed with the teacher's soft targets over the student's token mass, the
         student's router terms (a mixture's balance and z-loss, `RoutedStatistics`) kept beside it as its own
         loss keeps them, each over its own count (`reduce_loss`; row 9071: refused)."""
-        routed, aux, student, teacher = self._predictions(variables, batch, step)
+        routed, aux, student, teacher, aligned = self._predictions(variables, batch, step)
         statistics = prediction_of(routed)
         # The terms' dtype: the losses', at least fp32, so a float64 run keeps float64 throughout.
         dtype = at_least_fp32(jnp.result_type(student.losses, teacher.losses))
@@ -919,6 +1110,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             # layers' states are finite, so a tiled head leaves out the positions the whole logits do (row
             # 10984).
             divergence, finite = student.distilled.divergence, student.distilled.finite
+        # A position paired with none of the teacher's (`TEACHER_POSITIONS`' -1, a row's padding) is taught
+        # nothing, and counted apart from the teacher's non-finite ones.
+        paired = jnp.ones_like(finite) if aligned is None else aligned
+        finite = finite & paired
         teacher_losses = jnp.where(finite, teacher.losses, 0)
         scored = weights * finite
         if self.divergence == "full":
@@ -945,7 +1140,8 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             "distill/soft_loss": Ratio(temperature ** 2 * soft, counted),
             "distill/teacher_loss": Ratio(self.row_mean(teacher_losses, batch, weights=scored).total,
                                           counted),
-            "distill/teacher_nonfinite": jnp.sum(weights * ~finite)}
+            "distill/teacher_nonfinite": jnp.sum(weights * (paired & ~finite)),
+            **({} if aligned is None else {"distill/teacher_unaligned": jnp.sum(weights * ~aligned)})}
         if self.features:
             projections = variables["params"].get(PROJECTIONS, {})
             distances = []

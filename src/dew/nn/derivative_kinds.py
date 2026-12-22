@@ -271,20 +271,33 @@ def _dropped(used_outputs: list[bool], live_inputs: list[bool], equation):
     operands than it counts keeps its places as they were, which no longer name its operands' (a reader
     takes its span only where they do)."""
     used_inputs, cleaned = _calls_dropped(used_outputs, live_inputs, equation)
-    kind = equation.params["kind"]
-    if (cleaned is None or not isinstance(kind, KernelGlue) or kind.declared is None
-            or (all(used_outputs) and all(used_inputs))):
+    if cleaned is None:
         return used_inputs, cleaned
-    places = range(len(used_outputs)) if kind.kept is None else kind.kept
-    if len(places) != len(used_outputs):
-        return used_inputs, cleaned.replace(params={**cleaned.params, "kind": undeclared(kind)})
-    given = range(len(used_inputs)) if kind.read is None else kind.read
-    told = dataclasses.replace(
-        kind, kept=kind.kept if all(used_outputs) else tuple(
-            place for place, used in zip(places, used_outputs, strict=True) if used),
-        read=kind.read if all(used_inputs) or len(given) != len(used_inputs) else tuple(
-            place for place, used in zip(given, used_inputs, strict=True) if used))
-    return used_inputs, cleaned.replace(params={**cleaned.params, "kind": told})
+    params = dict(cleaned.params)
+    changed = False
+    if (settled := params.get("settled")) and not all(used_inputs):
+        kept_indices = [idx for idx, used in enumerate(used_inputs) if used]
+        remapped = tuple(new_i for new_i, old_i in enumerate(kept_indices) if old_i in settled)
+        if remapped:
+            params["settled"] = remapped
+        else:
+            params.pop("settled", None)
+        changed = True
+    kind = equation.params["kind"]
+    if (isinstance(kind, KernelGlue) and kind.declared is not None
+            and not (all(used_outputs) and all(used_inputs))):
+        places = range(len(used_outputs)) if kind.kept is None else kind.kept
+        if len(places) != len(used_outputs):
+            params["kind"] = undeclared(kind)
+        else:
+            given = range(len(used_inputs)) if kind.read is None else kind.read
+            params["kind"] = dataclasses.replace(
+                kind, kept=kind.kept if all(used_outputs) else tuple(
+                    place for place, used in zip(places, used_outputs, strict=True) if used),
+                read=kind.read if all(used_inputs) or len(given) != len(used_inputs) else tuple(
+                    place for place, used in zip(given, used_inputs, strict=True) if used))
+        changed = True
+    return used_inputs, cleaned.replace(params=params) if changed else cleaned
 
 
 partial_eval.dce_rules[marked_call_p] = _dropped

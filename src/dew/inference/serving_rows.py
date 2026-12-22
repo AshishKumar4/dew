@@ -23,11 +23,15 @@ if TYPE_CHECKING:
     from dew.sampling.strategies import Speculative
 
 
-def call_writes(decode_steps: int, plan: Speculative | None, *, admitting: bool = False) -> int:
+def call_writes(decode_steps: int, plan: Speculative | None, *, admitting: bool = False,
+                mixed: bool = False) -> int:
     """The slots past its held ones a row's call of `decode_steps` iterations writes at most (`Row.due`): a
     token an iteration, a speculative block's `block` (its first token and the candidates after it); a call
-    that admits it one fewer where it samples, its first draw its prompt's, which the call feeds none of."""
-    return decode_steps * (1 if plan is None else plan.block) - (admitting and plan is None)
+    that admits it one iteration's fewer where it feeds the row nothing beside its prompt: a sampled row's
+    first draw is its prompt's, and a prompt prefilled in the other rows' forward (`mixed`, `Dense.mixed`)
+    draws its first block an iteration later."""
+    iterations = decode_steps - (admitting and (plan is None or mixed))
+    return iterations * (1 if plan is None else plan.block)
 
 
 @dataclass(eq=False)

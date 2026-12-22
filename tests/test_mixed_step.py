@@ -312,8 +312,111 @@ def separate_state_steps(model, *, kept: bool = False):
     return run
 
 
-def state_draw(model):
-    """A draw's weights and tokens: the rows' history, the fed tokens, the two pieces and the next step's."""
+BLOCK, KEPT = 3, jnp.asarray([2, 0, 0, 0, 0])
+"""The tokens a speculative block's mixed call feeds a row, and how many of them each row keeps: the decoding
+row (`FEEDING`) its first two."""
+BLOCKS = {**RECURRENT, "attention": None, "windowed attention": None}
+"""The layers a block's mixed call runs: each recurrent kind, and attention whole and under a window."""
+
+
+def blocked(kind: str) -> CausalTransformer:
+    """The tiny decoder of `kind` (`BLOCKS`)."""
+    if kind in RECURRENT:
+        return recurrent(kind)
+    return tiny(max_seq_len=32, **({} if kind == "attention" else FEATURES["window"]))
+
+
+def block_kept(before, after, steps, whole=None):
+    """The rows' cache where each keeps its first `KEPT` tokens of a staged call from `before` to `after`
+    (`kv_cache.committed`), the rows `whole` names the call's own."""
+    from dew.nn.kv_cache import committed
+
+    return committed(before, after, steps, KEPT, whole=whole)
+
+
+def without_keys(outcome):
+    """`stepped_after`'s outcome without the keys and values it leaves: a slot past a row's cursor holds
+    whatever was written there last, a rejected token's or a former occupant's, which no call reads."""
+    from dew.nn.kv_cache import POOLED
+
+    state = {name: leaf for name, leaf in outcome["state"].items()
+             if not any(f"'{pooled}'" in name for pooled in POOLED)}
+    return {**outcome, "state": state}
+
+
+def mixed_block_step(model):
+    """The mixed call of a speculative block's verify (`BLOCK` tokens for the row that decodes) and the
+    admitted pieces (`ADMITTED`), staged and committed, as `stepped_after` reads it."""
+    import dataclasses
+
+    from dew.nn.kv_cache import STAGED, staged
+
+    drawn = STATE_ROWS * BLOCK
+    picked = jnp.concatenate([jnp.arange(BLOCK), drawn + jnp.asarray([PIECE - 1, 2 * PIECE - 1])])[None]
+
+    def run(params, history, fed, pieces, following):
+        cache = history_cache(model, params, history)
+        live = jnp.broadcast_to(FEEDING[:, None], fed.shape)
+        tokens = jnp.concatenate([jnp.where(live, fed, 0).reshape(-1), pieces.reshape(-1),
+                                  jnp.zeros(PIECE, jnp.int32)])[None]
+        valid = jnp.concatenate([live.reshape(-1), PIECE_VALID.reshape(-1)])[None]
+        with staged():
+            (_, logits), held = model.apply(
+                {**params, "cache": cache}, tokens, picked,
+                coordinates=coordinates(valid.shape, valid=valid), decode=True, mutable=["cache", STAGED],
+                admitted=dataclasses.replace(ADMITTED, fed=BLOCK),
+                method=CausalTransformer.states_and_logits_at)
+        seats = jnp.zeros(STATE_ROWS, bool).at[ADMITTED.slots].set(True, mode="drop")
+        kept = block_kept(cache, held["cache"], held.get(STAGED, {}), seats)
+        return without_keys(stepped_after(model, params, logits[0], kept, following))
+    return run
+
+
+def separate_block_steps(model):
+    """The same as its separate calls: the rows' staged verify, committed, then each piece's own prefill
+    written to its row."""
+    from dew.nn.kv_cache import STAGED, staged
+
+    def run(params, history, fed, pieces, following):
+        cache = history_cache(model, params, history)
+        with staged():
+            decoded, held = model.apply({**params, "cache": cache}, fed,
+                                        attention_mask=jnp.broadcast_to(FEEDING[:, None], fed.shape),
+                                        decode=True, mutable=["cache", STAGED])
+        continued, carried = model.apply({**params, "cache": rows_of(cache, [4])}, pieces[0][None],
+                                         attention_mask=PIECE_VALID[0][None], decode=True, mutable=["cache"])
+        fresh, opened = model.apply({**params, "cache": cache_of(model, params, 1)}, pieces[1][None],
+                                    attention_mask=PIECE_VALID[1][None], decode=True, mutable=["cache"])
+        kept = block_kept(cache, held["cache"], held.get(STAGED, {}))
+        composed = seated(kept, {4: carried["cache"], 2: opened["cache"]})
+        logits = jnp.concatenate([decoded[0], continued[0, -1:], fresh[0, -1:]])
+        return without_keys(stepped_after(model, params, logits, composed, following))
+    return run
+
+
+@attending("reference")
+@pytest.mark.parametrize("kind", list(BLOCKS))
+def test_a_blocks_mixed_verify_and_prompts_compute_as_their_separate_calls_do(kind):
+    """One staged mixed call over five rows (row 19031: a prompt admitted beside speculative blocks prefilled
+    in a forward of its own): row 0 verifies a block of three tokens and keeps two, row 4's second piece
+    continues its first, row 2's fresh prompt takes a slot a former occupant left, and a padding piece rides
+    along. The block's three scores, the prompts' last, every state its commit leaves and the logits of the
+    next step from it are check 1's against a staged verify over the rows and each prompt's own prefill, the
+    truth those calls in float64."""
+    from arm_forms import dew_path
+    from model_support import float64_twin
+    from reference_error import assert_as_exact
+
+    model = blocked(kind)
+    assert model.mixed_admission_refusal() is None
+    assert_as_exact(jax.jit(mixed_block_step(model)), dew_path(jax.jit(separate_block_steps(model))),
+                    state_draw(model, BLOCK), f"{kind}'s mixed verify against its separate calls",
+                    seeds=STATE_SEEDS, truth_fn=separate_block_steps(float64_twin(model)))
+
+
+def state_draw(model, *block: int):
+    """A draw's weights and tokens: the rows' history, the fed tokens (`block` of them a row where given), the
+    two pieces and the next step's."""
     def draw(seed):
         rng = np.random.default_rng([0x5321, seed])
 
@@ -321,7 +424,7 @@ def state_draw(model):
             return jnp.asarray(rng.integers(1, VOCAB, shape), jnp.int32)
 
         return (model.init(jax.random.key(seed), jnp.zeros((1, 4), jnp.int32)), ids(STATE_ROWS, 6),
-                ids(STATE_ROWS), ids(2, PIECE), ids(STATE_ROWS))
+                ids(STATE_ROWS, *block), ids(2, PIECE), ids(STATE_ROWS))
     return draw
 
 

@@ -167,7 +167,7 @@ def counted_passes(looped, x, bank, passes, walk=None):
 def _token_counts(inputs: Mapping, passes: jax.Array, tokens: int) -> jax.Array:
     """Each of a cached call's `tokens`' count of passes from a count given per row (`counted_passes`): a
     call row's own `[B]`; under a serving step's mixed call (`dew.nn.inputs.Admitted`: its one row of every
-    cache row's token, then the admitted pieces), a cache row's `[rows]`, each token at its row's `[1,
+    cache row's tokens, then the admitted pieces), a cache row's `[rows]`, each token at its row's `[1,
     tokens]`, a piece's at its slot's (`dew.nn.kv_cache.AdmittedRows`; a padding piece's, the last row's)."""
     metadata = inputs.get("attention_metadata")
     admitted = None if metadata is None else metadata.admitted
@@ -175,7 +175,8 @@ def _token_counts(inputs: Mapping, passes: jax.Array, tokens: int) -> jax.Array:
         return passes
     layout = AdmittedRows.of(admitted, passes.shape[0], tokens)
     pieces = passes[jnp.minimum(admitted.slots, passes.shape[0] - 1)]
-    return layout.joined(passes[:, None], jnp.broadcast_to(pieces[:, None], (layout.pieces, layout.width)))
+    return layout.joined(jnp.broadcast_to(passes[:, None], (layout.rows, layout.fed)),
+                         jnp.broadcast_to(pieces[:, None], (layout.pieces, layout.width)))
 
 
 def _counted_bound(inputs: Mapping, counts: jax.Array) -> jax.Array:

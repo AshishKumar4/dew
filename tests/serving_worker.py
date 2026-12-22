@@ -25,7 +25,8 @@ def mode_pooled_server(args) -> dict:
 
     from dew.inference import Engine
     from dew.inference.loading import place
-    from dew.inference.serving import PagedKV, Server
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import PagedKV
     from dew.interop.decoder_parts import decoder_axes
     from dew.nn.sharding import boxed
     from dew.training import Layout, MeshSpec

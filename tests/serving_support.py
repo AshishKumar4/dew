@@ -1,10 +1,11 @@
 """Check 1 of a server's draws against a full forward of its decoder, shared by the serving tests."""
 
+import contextlib
 import dataclasses
 import functools
 import hashlib
 import itertools
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import cache_roundings
 import jax
@@ -41,6 +42,22 @@ class Served:
     def conditioned(self, row: np.ndarray) -> dict[str, np.ndarray]:
         """The request's conditioning in the draw of `row`, empty where it has none."""
         return {} if self.conditioning is None else dict(self.conditioning(row))
+
+
+@contextlib.contextmanager
+def projections_priced() -> Iterator[list]:
+    """The context each projection called within the block is priced in (`options.price_context`), in turn."""
+    from dew.nn.kernels import options
+
+    priced: list = []
+
+    def watched(call, args, kwargs, context):
+        if isinstance(context.module, nn.Dense) and context.method_name == "__call__":
+            priced.append(options.price_context())
+        return call(*args, **kwargs)
+
+    with nn.intercept_methods(watched):
+        yield priced
 
 
 def assert_same_draws(served, alone) -> None:

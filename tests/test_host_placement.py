@@ -23,6 +23,7 @@ tools/benchmark_host_offload.py.
 """
 
 import dataclasses
+import functools
 from pathlib import Path
 
 import jax
@@ -32,6 +33,8 @@ import optax
 import pytest
 from affine_run import BATCH, Counting, Features, Spread, val_batches
 from flax import linen as nn
+from generation_support import COMPILES_ON_CPU
+from jax.core import ShapedArray
 from model_support import attending, float64_twin
 from placement_parity import layouts_agree, x64
 from process_support import run_pool
@@ -410,3 +413,150 @@ def test_a_held_back_update_with_an_infinite_injected_bound_on_the_host_trains_a
     # Four steps, every second applying the update held back.
     assert int(on_host.updates) == int(on_device.updates) == 2, (on_host.updates, on_device.updates)
     assert identical(on_host.variables, on_device.variables)
+
+
+TABLES = {"engram": {}, "per-layer embedding": {"ple_conv_kernel_size": 2, "table_parts": 2},
+          "two engrams": {"layer_ids": (1, 2), "num_embeddings": (168, 240)}}
+"""The lookup layers whose tables a layout may keep on the host: one table whole, one in two parts, and two
+layers' of their own sizes, which no scanned run stacks."""
+
+
+def looked_up_model(kind: str, dtype="float32"):
+    """A decoder of three layers whose second looks n-grams up in a table of its own (and its third, where
+    `kind` names two), its weights, those with the tables alone in host memory, as `Layout.host_parameters`
+    names them, and the tables' paths."""
+    from flax.traverse_util import flatten_dict, path_aware_map
+
+    from dew.nn.engram import Engram
+    from dew.nn.hyper_connections import HyperConnections
+
+    lookup = Engram(**{"layer_ids": (1,), "num_embeddings": (168,), "max_ngram_size": 3, "vocab_size": VOCAB,
+                       "n_heads": 2, "head_dim": 4, "compressed_vocab_size": VOCAB, **TABLES[kind]})
+    model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=3, num_heads=2,
+                         mlp_features=32, max_seq_len=32, dtype=dtype, engram=lookup,
+                         hyper_connections=HyperConnections(hc_mult=2, head="weighted"))
+    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
+    tables = [path for path in flatten_dict(variables["params"])
+              if "engram" in path and path[-1] == "embedding"]
+    assert len(tables) == len(lookup.layer_ids)
+
+    def placed(path, leaf):
+        return leaf if path not in tables else jax.device_put(
+            leaf, leaf.sharding.with_memory_kind("pinned_host"))
+
+    return model, variables, {**variables, "params": path_aware_map(placed, variables["params"])}, tables
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("kind", list(TABLES))
+def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched_rows_alone_crossing(kind):
+    """A server whose decoder's n-gram table its layout keeps in host memory (row 19339: the table lay on the
+    device whole, and named there its layer copied it whole each step): each request draws what it draws over
+    a table on the device; its other weights lie packed and banked as that server's do; the step brings no
+    array of the table's rows to the device; and a reload of a caller's device weights keeps the table where
+    it was, the requests after it drawing by the new one."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.nn import programs
+
+    model, variables, hosted, tables = looked_up_model(kind)
+    weights = flatten_dict(variables["params"])
+    entries = min(np.size(weights[table]) for table in tables)
+    greedy = Sampling(temperature=0.0)
+    resident, served = (Server.from_task(TextGeneration(model, held, sampling=greedy), slots=2, capacity=32)
+                        for held in (variables, hosted))
+    prompts = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
+
+    def drawn(server):
+        tickets = [server.submit(prompt, 8, key=key) for key, prompt in enumerate(prompts)]
+        server.run()
+        return [np.asarray(ticket.result().tokens) for ticket in tickets]
+
+    def kinds(server):
+        return {jax.tree_util.keystr(path): leaf.sharding.memory_kind
+                for path, leaf in jax.tree_util.tree_leaves_with_path(server.variables)}
+
+    before = drawn(resident)
+    for mine, theirs in zip(drawn(served), before, strict=True):
+        np.testing.assert_array_equal(mine, theirs)
+    on_host = [path for path, kept in kinds(served).items() if kept == "pinned_host"]
+    assert kinds(served).keys() == kinds(resident).keys() and len(on_host) == len(tables), on_host
+
+    tokens = jnp.asarray(prompts[0])[None]
+    traced = jax.make_jaxpr(model.apply)(hosted, tokens)
+    moved = [eq.outvars[0].aval for eq in programs.equations(traced.jaxpr)
+             if eq.primitive.name == "device_put"]
+    crossed = [aval.size for aval in moved if isinstance(aval, ShapedArray)
+               and aval.memory_space is jax.memory.Space.Device]
+    assert crossed and max(crossed) < entries, crossed
+
+    fresh = {**variables, "params": jax.tree.map(lambda leaf: jnp.roll(leaf, 1, axis=0), variables["params"])}
+    for server in (resident, served):
+        server.reload(fresh)
+    after = drawn(resident)
+    for mine, theirs in zip(drawn(served), after, strict=True):
+        np.testing.assert_array_equal(mine, theirs)
+    assert [path for path, kept in kinds(served).items() if kept == "pinned_host"] == on_host
+    assert any(not np.array_equal(new, old) for new, old in zip(after, before, strict=True))
+
+
+@COMPILES_ON_CPU
+def test_a_host_tables_lookup_compiles_for_a_gpu_with_the_table_left_in_host_memory():
+    """The rows of a 65536-row table in host memory (`host_memory.rows_at`), compiled by XLA for a B300: the
+    table is the program's one host argument, and the device memory the whole program takes, its arguments,
+    temporaries and outputs, is a small part of the table's."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.nn.host_memory import rows_at
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    mesh = Mesh(np.array(compile_only_gpus("sm103")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    table = jax.ShapeDtypeStruct((65536, 256), jnp.bfloat16, sharding=on_gpu.with_memory_kind("pinned_host"))
+    ids = jax.ShapeDtypeStruct((4, 8), jnp.int32, sharding=on_gpu)
+    with compiling_for("sm103", mesh):
+        compiled = jax.jit(rows_at).trace(table, ids).lower().compile()
+    held, stats = table.size * table.dtype.itemsize, compiled.memory_analysis()
+    assert stats is not None and stats.host_argument_size_in_bytes == held, stats
+    on_device = stats.argument_size_in_bytes + stats.temp_size_in_bytes + stats.output_size_in_bytes
+    assert on_device < held // 100, (stats, compiled.as_text())
+
+
+def test_a_host_table_reads_every_id_as_a_device_table_does():
+    """`host_memory.rows_at` over a table in host memory and over the same one on the device: a negative id
+    counts from the table's end, and one past either end reads NaN, no other row."""
+    from dew.nn.host_memory import rows_at
+
+    table = jax.device_put(np.random.default_rng(19339).standard_normal((3, 4, 2)).astype(np.float32))
+    hosted = jax.device_put(table, table.sharding.with_memory_kind("pinned_host"))
+    ids = jnp.asarray([[0, 11, -1], [-12, 12, -13]])
+    mine, theirs = (np.asarray(jax.jit(rows_at)(held, ids)) for held in (hosted, table))
+    np.testing.assert_array_equal(mine, theirs)
+    assert np.isnan(mine[1, 1:]).all() and np.isfinite(mine[0]).all() and np.isfinite(mine[1, 0]).all()
+
+
+def test_a_host_table_split_over_a_mesh_reads_the_rows_the_whole_table_holds():
+    """A lookup of a table in host memory whose rows a mesh's tensor axis splits (`blocks.host_rows`), its ids
+    split over the data axis beside it: each device's rows are the whole table's, a negative id counted from
+    its end, whether its rows are one axis of the table or two."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.blocks import host_rows
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(tensor=2).build(jax.devices()[:4])
+    rng = np.random.default_rng(19339)
+    whole = rng.standard_normal((24, 4)).astype(np.float32)
+    ids = rng.integers(-24, 24, (2, 6)).astype(np.int32)
+    for shape, axes in (((24, 4), ("vocab", None)), ((4, 6, 4), ("vocab", None, "embed"))):
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            split = NamedSharding(mesh, PartitionSpec("tensor"), memory_kind="pinned_host")
+            table = jax.device_put(whole.reshape(shape), split)
+            placed = jax.device_put(ids, NamedSharding(mesh, PartitionSpec("data")))
+            lookup = functools.partial(host_rows, dtype=jnp.float32, axes=axes)
+            looked = jax.jit(lookup)(table, placed)
+        np.testing.assert_array_equal(np.asarray(looked), whole[ids])

@@ -75,7 +75,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
-from dew._cache import INTERCEPTED, QUANTIZED_TRACE
+from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
 from dew.batch import merge, unboxed
 from dew.layout import Coordinates
 from dew.nn.dense import (
@@ -612,6 +612,37 @@ def decoded_frozen_fp8(variables: Variables) -> Variables:
     return {**decoded, QUANTIZATION: unflatten_dict(rest)} if rest else decoded
 
 
+@dataclasses.dataclass(frozen=True)
+class MatrixGeometry:
+    """A target's matrix as its adapter reads it (row 19373): its shape as the module multiplies it (`[in,
+    out]`, a bank's `[experts, in, out]`), and what holds it: the module's `kernel`, a frozen FP8 site's
+    codes (`FROZEN_FP8`), or a load's packed codes (`dense.packed_matrix`), which only a merge would rewrite
+    (`dew.lora.LoRA.merge` refuses them): a bind, a save and a call read its shape, the adapter's update
+    added beside the module's product."""
+
+    shape: tuple[int, ...]
+    held: Literal["kernel", "fp8", "packed"]
+
+
+def matrix_geometry(variables: Variables, path: tuple[str, ...]) -> MatrixGeometry:
+    """The matrix of the module at `path` (under `params`) in `variables` (`MatrixGeometry`), read without
+    decoding any codes."""
+    from dew.nn.kernels.formats import PACKED_FORMATS
+
+    site = variables.get(QUANTIZATION, {})
+    for name in path[1:]:
+        site = site.get(name, {}) if isinstance(site, Mapping) else {}
+    if isinstance(site, Mapping) and FROZEN_FP8[0] in site:
+        # A frozen FP8 site's codes are [out, in], its kernel's transpose.
+        return MatrixGeometry(tuple(reversed(np.shape(site[FROZEN_FP8[0]]))), "fp8")
+    if isinstance(site, Mapping) and isinstance(packed := site.get("kernel"), PACKED_FORMATS):
+        return MatrixGeometry(tuple(packed.shape), "packed")
+    held: Any = variables
+    for name in (*path, "kernel"):
+        held = held[name]
+    return MatrixGeometry(tuple(np.shape(held)), "kernel")
+
+
 def bf16_windows(variables: Variables, *, sites: Sequence[str]) -> Variables:
     """`variables` with each frozen bfloat16 `[in, out]` kernel of `sites` (`/`-joined paths of `dew.nn.Dense`
     layers under `params`, named, "" the root's: a kernel's rank and name do not say its layer reads a
@@ -879,8 +910,10 @@ class PackedDecode:
         return jnp.asarray(np.asarray(self))
 
 
-MOVING: contextvars.ContextVar[bool] = contextvars.ContextVar("dew.quantization.MOVING", default=False)
-"""Whether the products a trace forms multiply by moving weights (`moving_weights`)."""
+MOVING: contextvars.ContextVar[bool] = outside_pricing(
+    contextvars.ContextVar("dew.quantization.MOVING", default=False))
+"""Whether the products a trace forms multiply by moving weights (`moving_weights`), which the rule reads as
+it picks a product, no kernel."""
 
 
 @contextlib.contextmanager

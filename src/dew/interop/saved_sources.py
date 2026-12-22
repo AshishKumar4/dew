@@ -558,6 +558,8 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
     placed = {"mesh": mesh, "layout": layout, "dtype": dtype, "on_host": on_host and weights,
               "param_dtype": None if param_dtype == "auto" else param_dtype}
     if task is not None and issubclass(task, ReleasedTask):
+        if not issubclass(found := task.source_kind(run), kind):
+            raise another_kind(found, kind, source, "load")
         bundle = task.source_of(run, **placed)
     elif "model" in run.record:
         bundle = Pretrained.from_saved(run, **placed)
