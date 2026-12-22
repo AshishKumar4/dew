@@ -1417,7 +1417,7 @@ class Server:
         rows = self._on_prefill_mesh(blank)
         with self._prefilling():
             traced = self._prefill.trace(self.model, self._prefill_variables, self.pad_id,
-                                                self.rows.placement, rows, self.progress, False)
+                                                self.rows.placement, rows, self.progress)
         return StateTypes.of(traced.out_info[0])
 
     def _on_prefill_mesh(self, admission: Admission) -> Admission:

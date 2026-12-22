@@ -27,9 +27,8 @@ from .dense import noted_amax
 from .expert_low_rank import LowRankSite
 from .expert_parameters import VALUE_EXPERT_AXES
 from .expert_routes import Gathered, expert_sizes
-from .kept_slices import KeptSite, beside_kept
+from .kept_slices import BankReads, KeptSite, beside_kept, stated_updates
 from .moe import (
-    BankReads,
     ExpertLinear,
     Layered,
     Projected,
@@ -41,7 +40,6 @@ from .moe import (
     expert_dispatch,
     expert_projection,
     low_rank_added,
-    stated_updates,
 )
 from .precision import at_least_fp32, float32_einsum
 
@@ -82,7 +80,7 @@ class ValueProjection:
     delayed: tuple[bool, ...]
     updates: tuple[LowRankSite | None, ...] = ()
     """An adapter's update of its bank (`ExpertLinear.low_rank`), its factors past the scale; () for none
-    (`moe.stated_updates`)."""
+    (`kept_slices.stated_updates`)."""
     kept: KeptSite | None = None
     """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
     variants: int = 1
@@ -111,9 +109,9 @@ class ValueProjection:
                                   landed)
 
         def product(landed: jax.Array | None) -> jax.Array:
-            return jnp.asarray(expert_projection(tokens, kernel, expert_sizes(sizes, self.variants), self.dtype,
-                                                 self.implementation, self.precision, scatter=landed,
-                                                 tensor_scale=scale))
+            return jnp.asarray(expert_projection(tokens, kernel, expert_sizes(sizes, self.variants),
+                                                 self.dtype, self.implementation, self.precision,
+                                                 scatter=landed, tensor_scale=scale))
 
         # Rows naming where they land (a part's of the dispatch's, `beside_kept`) come back there.
         projected = adapted_rows(adapted, 0, tokens, product,
@@ -156,8 +154,8 @@ class RoutedValues(nn.Module):
         history = self.projection.history
         scales = delayed_scales((history,))
         reads = BankReads.of((self.projection,), (kernel,), self.spec.experts)
-        project = ValueProjection(self.mixture.implementation, self.precision, compute, (history is not None,),
-                                  reads.sites, reads.site, reads.each)
+        project = ValueProjection(self.mixture.implementation, self.precision, compute,
+                                  (history is not None,), reads.sites, reads.site, reads.each)
         slots, observed = expert_dispatch(
             project, x, indices, (*reads.kernels, *scales, *reads.leaves()),
             (VALUE_EXPERT_AXES, *((),) * len(scales), *reads.axes((VALUE_EXPERT_AXES,))),
