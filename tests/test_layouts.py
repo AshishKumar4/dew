@@ -136,11 +136,12 @@ def test_a_towers_declared_config_reads_every_release_as_its_translation_does():
     read = set()
     for path in sorted((Path(__file__).parent / "fixtures/hf").glob("*/config.json")):
         stated = json.loads(path.read_text())
-        if not isinstance(stated.get("vision_config"), dict):
+        # MiMo's tower alone, beside a text_config that states no decoder.
+        if not isinstance(stated.get("vision_config"), dict) or path.parent.name == "mimo-vision-tiny":
             continue
         try:
             tower = translate_wrapper_config(stated)["tower"]
-        except ValueError:  # A text family's own fixture, or a wrapper whose tower Dew has no port of.
+        except ValueError:  # DiffusionGemma, which is no wrapper, or one Dew reads the text of alone.
             continue
         if tower is None or (layout := TOWER_LAYOUTS[towers[tower["class"]]]).config is None:
             continue
