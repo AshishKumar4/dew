@@ -1997,7 +1997,8 @@ class CausalSelfAttention(nn.Module):
         while a row's queries keep fewer than its slots, and each piece, or a row whose queries keep more, its
         row's keys through its queries' selections packed as bits (`piece_bits`: no `[pieces, width,
         capacity]` mask)."""
-        assert self.qsa is not None
+        spec = self.qsa
+        assert spec is not None
         rows, capacity, slots = layout.rows, self.ctx.max_seq_len, layout.admitted.slots
         # A padding piece's row is past the cache's; it reads row 0, and its slots (-1) write nothing.
         owners = jnp.where(slots < rows, slots, 0)
@@ -2012,7 +2013,7 @@ class CausalSelfAttention(nn.Module):
         def packed(query, indexer, places, turn, owners):
             blocks, firsts = self._windows_read(store, turn, traced, owners)
             real = filled_slots(held[owners], capacity)
-            bits = piece_bits(self.qsa, indexer, blocks, firsts, places,
+            bits = piece_bits(spec, indexer, blocks, firsts, places,
                               store.entries(INDEX_STARTS, rows=owners), real, self.indexer)
             keys, values = store.read_rows(owners)
             return scaled_dot_product_attention(

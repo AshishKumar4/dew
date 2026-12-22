@@ -575,7 +575,8 @@ def _opened(model: nn.Module, params: Variables, batch: int, holders: Sequence[s
     cache = {}
     for method in holders:
         _, mutated = model.apply(params, batch, method=method, mutable=["cache"], **adapter_field(adapters))
-        cache.update(flatten_dict(dict(mutated.get("cache", {}))))
+        if "cache" in mutated:
+            cache.update(flatten_dict(dict(mutated["cache"])))
     return unflatten_dict(cache)
 
 
