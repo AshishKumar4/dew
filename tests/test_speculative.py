@@ -506,6 +506,10 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     assert steps and len(verifies) == len(steps), listed
     whole = {(rows, block, width) for _, _, width in histories}
     assert all(whole & {shape for shape, _ in call[2][0]} for call in verifies), listed
+    # The state and the history after the call's last token alone, written once (`FusedSteps`, row 19341:
+    # the state after each token, a leading axis of them, written and one kept).
+    assert not any(shape[:1] == (block,) and shape[1:] in states | histories
+                   for call in verifies for shape, _ in call[2][1]), listed
     assert staged >= token - collections.Counter({call: token[call] for call in steps}), listed
 
 

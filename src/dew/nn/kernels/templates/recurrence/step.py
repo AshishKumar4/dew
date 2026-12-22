@@ -188,10 +188,11 @@ def step(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: m
 
 
 def steps(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: mosaic.Family,
-          interpret: bool = False):
+          interpret: bool = False, last: bool = False):
     """`recurrence.steps`' launch on Mosaic GPU, over a state its shared memory holds a block of (`holds`):
     `(output [rows, S, Hv, Dv], the history after each token or None, the state after each token)`, each
-    token `step`'s over the history and state the one before it left."""
+    token `step`'s over the history and state the one before it left; with `last`, the history and the
+    state after the last token alone, an idle token's leaving them as they were, written once."""
     rows, value_heads, key_width, value_width = shape = operands.state.shape
     block = _block(value_width)
     held = operands.state.dtype
@@ -199,12 +200,12 @@ def steps(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: 
     plan = _plan(key_width, rows * (value_heads // block.heads) * (value_width // block.columns),
                  _target(interpret), history, lambda halves: _shared(_scratch(hooks, shape, halves, held)))
     return _launched(hooks, operands, dtype=dtype, family=family, plan=plan, interpret=interpret,
-                     in_place=False, tokens=True)
+                     in_place=False, tokens=True, last=last)
 
 
-@tuning.lowered_once(("hooks", "dtype", "family", "plan", "interpret", "in_place", "tokens"))
+@tuning.lowered_once(("hooks", "dtype", "family", "plan", "interpret", "in_place", "tokens", "last"))
 def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: mosaic.Family,
-              plan: tuple[int, int], interpret: bool, in_place: bool, tokens: bool):
+              plan: tuple[int, int], interpret: bool, in_place: bool, tokens: bool, last: bool = False):
     """`step`'s launch at `plan`, its warpgroups and residency (`_plan`), its state an operand it reads and
     writes where `in_place`, else an output of its own; or, over `tokens`, `steps`'. Lowered once a
     configuration (`tuning.lowered_once`), as a model's layers' identical steps share it."""
@@ -245,10 +246,10 @@ def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, fami
         _program(hooks, inputs, active_ref, (state_out, moved[0] if moved else None, out_ref),
                  (vectors.at[half], exchanged.at[half], _Halves(halves, half, partials, joined), shared),
                  block=block, group=value_heads // key_heads, key_heads=key_heads,
-                 count=count, interpret=interpret)
+                 count=count, last=last, interpret=interpret)
 
-    # What each token leaves, a leading axis of the tokens where the launch takes several.
-    left = lead[1:]
+    # What each token leaves, a leading axis of the tokens where the launch takes several and keeps each's.
+    left = () if last else lead[1:]
     history = ((jax.ShapeDtypeStruct((*left, *given['held'].shape), given['held'].dtype),)
                if hooks.conv is not None else ())
     out_type = (*(() if in_place else (jax.ShapeDtypeStruct((*left, *state.shape), state.dtype),)), *history,
@@ -338,6 +339,9 @@ class _Token:
     columns: pl.Slice
     block: _Block
     index: jax.Array | int | None = None
+    final: int | None = None
+    """The last token's index where a launch keeps what the last alone leaves (`steps`' `last`), None where
+    it keeps each's."""
 
     @property
     def at(self) -> tuple:
@@ -346,8 +350,17 @@ class _Token:
 
     @property
     def left(self) -> tuple:
-        """The leading index of the history and the state it leaves: itself among several, then its row."""
-        return (self.row,) if self.index is None else (self.index, self.row)
+        """The leading index of the history and the state it leaves: itself among several, then its row;
+        its row alone where the launch keeps the last token's (`final`)."""
+        return (self.row,) if self.index is None or self.final is not None else (self.index, self.row)
+
+    def leaving(self, store) -> None:
+        """`store()`, the history or state it leaves written out, by every token, or by the last alone where
+        the launch keeps its alone (`final`): each before it leaves what it held to the next."""
+        if self.final is None:
+            store()
+        else:
+            pl.when(self.index == self.final)(store)
 
     @property
     def head(self):
@@ -423,11 +436,11 @@ class _Memory:
         kept = value.astype(self.dtype)
         if self.shared is not None:
             scan.owned_store(self._held(k), kept)
-        scan.owned_store(self._block(self.leaving, self.token.left, k), kept)
+        self.token.leaving(lambda: scan.owned_store(self._block(self.leaving, self.token.left, k), kept))
 
 
 def _program(hooks, inputs, active_ref, outputs, scratch, *, block: _Block, group: int, key_heads: int,
-             count: int | None, interpret: bool):
+             count: int | None, interpret: bool, last: bool = False):
     """A program's tokens in turn, `count` of them (`steps`) or the one (`step`, None): each's queries, keys
     and values (the conv's, `_Conv`, where the prologue takes one), each head's key vectors staged, its block
     of the state stepped, its output and state stored, and the conv's history moved; an idle token's state
@@ -437,7 +450,8 @@ def _program(hooks, inputs, active_ref, outputs, scratch, *, block: _Block, grou
     first = lax.axis_index("heads") * block.heads
     heads = tuple(first + index for index in range(block.heads))
     row = _Token(lax.axis_index("rows"), first, heads, tuple(head // group for head in heads),
-                 pl.ds(lax.axis_index("columns") * block.columns, block.columns), block)
+                 pl.ds(lax.axis_index("columns") * block.columns, block.columns), block,
+                 final=count - 1 if last and count is not None else None)
     state_ref = inputs['state']
     key_width = state_ref.shape[2]
     start, span = halves.keys(key_width)
@@ -590,9 +604,11 @@ class _Conv:
         the head is its key head's first."""
         def store(piece, history):
             # Each thread's channels its own, as `_load` read them (`scan.owned_store`).
-            for j, row in enumerate(history):
-                scan.owned_store(self.moved.at[(*token.left, j, pl.ds(*piece))],
-                                 row.astype(self.moved.dtype))
+            def written():
+                for j, row in enumerate(history):
+                    scan.owned_store(self.moved.at[(*token.left, j, pl.ds(*piece))],
+                                     row.astype(self.moved.dtype))
+            token.leaving(written)
 
         pieces = self.pieces
         store(pieces[0], rows[0])

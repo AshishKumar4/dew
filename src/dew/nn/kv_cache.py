@@ -334,6 +334,31 @@ def is_staged() -> bool:
     return _STAGED.get()
 
 
+STEPS = "staged_steps"
+"""The `STAGED` entry of a module that keeps its tokens' steps (`FoldsSteps`) in place of its leaves after
+each token."""
+
+
+@runtime_checkable
+class FoldsSteps(Protocol):
+    """A staged call's record of what each of its tokens steps (`STEPS`), in place of the leaves `names`
+    after each token: those a row keeps after its first accepted tokens are folded from the leaves before
+    the call (`dew.nn.linear.FusedSteps`: one launch, its state written once)."""
+
+    names: tuple[str, ...]
+
+    def folded(self, held: Mapping[str, jax.Array], kept: jax.Array) -> dict[str, jax.Array]: ...
+
+
+def kept_steps(held: nn.Variable, record: FoldsSteps) -> None:
+    """Keep `record` in the `STAGED` collection of the module holding `held` (`STEPS`), the leaves it names
+    written after the call's last token alone (`kept`'s `folded`)."""
+    if not held.scope.is_mutable_collection(STAGED):
+        raise ValueError(f"a staged call keeps its tokens' steps in the {STAGED!r} collection, which this "
+                         f"call holds immutable: apply it with {STAGED!r} mutable")
+    held.scope.put_variable(STAGED, STEPS, record)
+
+
 def committed(before: Mapping[str, object], after: Mapping[str, object], steps: Mapping[str, object],
               kept_tokens: jax.Array, whole: jax.Array | None = None) -> dict:
     """The cache a staged call (`staged`) leaves where each row keeps the first `kept_tokens` `[rows]` of
@@ -344,8 +369,11 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
     other leaf `after`'s: the call wrote it at its tokens' places behind the cursor or keyed by them, or not
     at all, as `kept` holds a staged call's writes to (a leaf it overwrites keeps a value after each token
     in `steps`), so a slot past the cursor is read by no call and written again as the row refills it. A row
-    `whole` names (`[rows]`, one whose call rebuilt its caches) keeps `after`'s every leaf."""
+    `whole` names (`[rows]`, one whose call rebuilt its caches) keeps `after`'s every leaf. A module that kept
+    its tokens' steps (`STEPS`, `FoldsSteps`) has the leaves they name folded from `before`'s, a scanned run's
+    layer by layer."""
     stepped = dict(jax.tree_util.tree_flatten_with_path(steps)[0])
+    folded = _folded(before, steps, kept_tokens)
 
     def keep(path: tuple[jax.tree_util.KeyEntry, ...], held, wrote):
         axis = row_axis(path)
@@ -353,6 +381,8 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
         each = stepped.get(path)
         if leaf_name(path) in ROW_CURSORS:
             left = held + jnp.minimum(kept_tokens.reshape(rows).astype(held.dtype), wrote - held)
+        elif path in folded:
+            left = folded[path].astype(held.dtype)
         elif each is not None:
             index = jnp.clip(kept_tokens - 1, 0, each.shape[axis] - 1)
             index = index.reshape((1,) * (axis + 1) + rows[axis:])
@@ -365,7 +395,29 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
     return jax.tree_util.tree_map_with_path(keep, before, after)
 
 
-def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = False) -> None:
+def _folded(before: Mapping[str, object], steps: Mapping[str, object], kept_tokens: jax.Array
+            ) -> dict[tuple, jax.Array]:
+    """Each leaf a module's kept steps (`STEPS`) name, by its path in `before`, folded from `before`'s leaves
+    over each row's `kept_tokens`: a scanned run's records and leaves a layer each, its layers leading."""
+    leaves = dict(jax.tree_util.tree_flatten_with_path(before)[0])
+    folded = {}
+    for path, record in jax.tree_util.tree_flatten_with_path(
+            steps, is_leaf=lambda node: isinstance(node, FoldsSteps))[0]:
+        if not isinstance(record, FoldsSteps):
+            continue
+        module = path[:-1]
+        paths = [(*module, jax.tree_util.DictKey(name)) for name in record.names]
+        held = {name: leaves[place] for name, place in zip(record.names, paths, strict=True)}
+        if row_axis(paths[-1]):
+            left = jax.lax.map(lambda layer: layer[0].folded(layer[1], kept_tokens), (record, held))
+        else:
+            left = record.folded(held, kept_tokens)
+        folded.update({place: left[name] for name, place in zip(record.names, paths, strict=True)})
+    return folded
+
+
+def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = False,
+         folded: bool = False) -> None:
     """Write `value` to the cache variable `held`, named `name`, which holds its dtypes and shapes as its
     holder's spec states (`Opened`), a leaf or a tree of them: a value of another is refused by the
     variable's name (`written_as`). Under a staged call (`staged`) a value after each token the call feeds,
@@ -373,7 +425,8 @@ def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = Fa
     after the call alone is refused, a rejected token's write left in it, but for a cursor (`ROW_CURSORS`)
     and a leaf `positioned`, written at its tokens' places behind the row's cursor or keyed by them (an
     index's keys, a compressor's pooled entries, a selection keyed by its origin), which the commit's cursor
-    sets back (`committed`). A variable the call opened takes no write (`Opening`)."""
+    sets back (`committed`), and a leaf `folded` from its module's kept steps (`kept_steps`). A variable the
+    call opened takes no write (`Opening`)."""
     leaves, structure = jax.tree.flatten(held.value)
     written, written_structure = jax.tree.flatten(value)
     if written_structure != structure:
@@ -388,7 +441,7 @@ def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = Fa
                              f"a write gave {list(new.shape)}")
     if isinstance(held, Opening):
         return
-    if is_staged() and not steps and not positioned and name not in ROW_CURSORS:
+    if is_staged() and not steps and not positioned and not folded and name not in ROW_CURSORS:
         raise ValueError(f"a staged call (a speculative block's verify) wrote the cache leaf {name!r} after "
                          "its last token alone, which keeps a rejected token's write: keep it after each "
                          "token the call feeds, a leading axis of them, or write it at the tokens' places "
