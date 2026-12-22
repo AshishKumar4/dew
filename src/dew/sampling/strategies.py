@@ -1221,9 +1221,8 @@ def less(target: jax.Array, draft: Kept, rows: jax.Array) -> jax.Array:
     at = jnp.arange(target.shape[0])[:, None], draft.ids
     held = shifted[at] / total[:, None]
     left = jnp.maximum(held - categorical.probabilities(draft.scores), 0.0)
-    # Left at a token of the draft's, or at one the target holds beside them.
-    remains = jnp.any(left > 0, axis=-1) | (jnp.sum(jnp.isfinite(target), axis=-1)
-                                            > jnp.sum(jnp.isfinite(target[at]), axis=-1))
+    # Left at a token of the draft's, or at one the target gives a chance beside them.
+    remains = jnp.any(left > 0, axis=-1) | (jnp.sum(shifted > 0, axis=-1) > jnp.sum(shifted[at] > 0, axis=-1))
     scale = (peak + jnp.log(total))[:, None]
     return target.at[at].set(jnp.where((rows & remains)[:, None], jnp.log(left) + scale, target[at]))
 
