@@ -239,6 +239,11 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         """Whether a request waits for a pass, or for the rest of its rows."""
         return bool(self._waiting.queue)
 
+    @property
+    def awaiting(self) -> bool:
+        """A pass waits for nothing but its requests."""
+        return False
+
     def submit(self, request: Request) -> Timed[Answer]:
         """Queue one request and return its future answer. The task lays it out here, so a request it
         refuses raises its ValueError here, and the others go on."""

@@ -111,7 +111,7 @@ class PagedKV:
     weights, reads it back before it is seated. None keeps none."""
     store_bytes: int | None = None
     """The bytes `prefix_store` holds at most, over every server that shares it, the least recently read
-    giving way; None, what its disk holds."""
+    giving way: the least that any of the servers sharing it at the time names; None, what its disk holds."""
     shared: bool = False
     """Pages only where they pay (`_pages_pay`): where a server over them keeps a prefix cache, its caller's
     requests repeating prompts (a group's samples of one, a session's turns), the model's longest cache

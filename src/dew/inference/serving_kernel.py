@@ -1457,19 +1457,20 @@ def prefix_rows(decoder: DecoderState) -> Variables:
 
 
 def _rows_set(held: Variables, places: jax.Array, rows: Variables, taken: jax.Array) -> Variables:
-    """`held` with its `places` set to the rows `taken` of `rows`, a tree alike, a place past it dropped: a
-    run's bank holds its layers first in both (`row_axis`)."""
+    """`held` with its `places` set to the rows `taken` of `rows`, a tree alike, each `[groups, count]` of
+    each group's part (`_placed`, `_taken`), a place past the part dropped: a run's bank holds its layers
+    first in both (`row_axis`)."""
     def moved(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array, given: jax.Array) -> jax.Array:
-        layers = (slice(None),) * row_axis(path)
-        return leaf.at[(*layers, places)].set(given[(*layers, taken)].astype(leaf.dtype), mode="drop")
+        axis, groups = row_axis(path), len(places)
+        return _placed(leaf, _taken(given, taken.reshape(-1), groups, axis), places.reshape(-1), groups, axis)
 
     return jax.tree_util.tree_map_with_path(moved, held, rows)
 
 
 def _restored(resident: Slots, carried: Slots, states: Variables, slots: jax.Array,
               entries: jax.Array) -> tuple[Slots, Slots]:
-    """The state with each of its `prefix_rows`' `slots` rows set to `states`' `entries`, the rest as it is; a
-    slot past the rows is dropped."""
+    """The state with each of its `prefix_rows`' `slots` rows set to `states`' `entries`, both `[groups,
+    count]` of each group's own, the rest as it is; a slot past the group's is dropped."""
     state = joined(resident, carried)
     rows = _rows_set(prefix_rows(state.decoder), slots, states, entries)
     # A leaf the store keeps none of stays the slots'.
@@ -1480,8 +1481,8 @@ def _restored(resident: Slots, carried: Slots, states: Variables, slots: jax.Arr
 
 def _captured(states: Variables, resident: Slots, carried: Slots, slots: jax.Array,
               entries: jax.Array) -> Variables:
-    """`states` with `entries` set to the `slots` rows a prefix keeps (`prefix_rows`); an entry past the store
-    is dropped."""
+    """`states` with `entries` set to the `slots` rows a prefix keeps (`prefix_rows`), both `[groups, count]`
+    of each group's own; an entry past the group's is dropped."""
     return _rows_set(states, entries, prefix_rows(joined(resident, carried).decoder), slots)
 
 
@@ -1492,29 +1493,40 @@ def _pages_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int:
 
 
 def _gathered(tree: Variables, places: jax.Array, axis_of: Callable[[tuple], int | None]) -> Variables:
-    """Each leaf of `tree` at `places` along its axis `axis_of` names, `[len(places), ...]`, the leaf's
-    every other axis after them, so the host keeps each place alike, an offloaded pool's a page at a time
-    (`pages_read`); None for a leaf it names none of."""
+    """Each leaf of `tree` at `places` `[groups, count]` of each group's part along its axis `axis_of` names,
+    `[groups, count, ...]`, the leaf's every other axis after them, so the host keeps each place alike
+    (`_pages_lent`: each group's on its own devices, an offloaded pool's a page at a time); None for a leaf it
+    names none of."""
     def read(path, leaf):
         axis = None if leaf is None else axis_of(path)
-        return None if axis is None else pages_read(leaf, places, axis)
+        if axis is None:
+            return None
+        held = jnp.moveaxis(_pages_lent(leaf, places, len(places), axis), axis, 0)
+        return held.reshape(*places.shape, *held.shape[1:])
 
     return jax.tree_util.tree_map_with_path(read, tree, is_leaf=lambda x: x is None)
 
 
 def _scattered(tree: Variables, places: jax.Array, held: Variables,
                axis_of: Callable[[tuple], int | None]) -> Variables:
-    """`tree` with its `places`, `[groups, count]`, each group's own, set to `held`'s, each leaf
-    `[groups, count, ...]` as `_gathered` reads it along the axis `axis_of` names, an offloaded pool's a
-    page at a time (`pages_written`); a place past the leaf is dropped."""
+    """`tree` with its `places`, `[groups, count]` of each group's part, set to `held`'s, each leaf
+    `[groups, count, ...]` as `_gathered` reads it along the axis `axis_of` names (`_pages_placed`); a place
+    past the part is dropped."""
     def written(path, leaf, values):
         if values is None:
             return leaf
         axis = axis_of(path)
         assert axis is not None
-        return pages_written(leaf, places.reshape(-1), values.reshape(-1, *values.shape[2:]), axis)
+        flat = jnp.moveaxis(values.reshape(-1, *values.shape[2:]), 0, axis)
+        return _pages_placed(leaf, flat, places, len(places), axis)
 
     return jax.tree_util.tree_map_with_path(written, tree, held, is_leaf=lambda x: x is None)
+
+
+def _one_groups(read: Callable, *held: Slots | Variables, count: int) -> Variables:
+    """The shapes `count` places of one group's take as `read` reads them out of `held`."""
+    shapes = jax.eval_shape(read, *held, jax.ShapeDtypeStruct((1, count), jnp.int32))
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype), shapes)
 
 
 def _pooled_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int | None:
@@ -1523,14 +1535,15 @@ def _pooled_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int | None:
 
 
 def _read_pages(resident: Slots, carried: Slots, pages: jax.Array) -> Variables:
-    """The pool's `pages`, each leaf's `[len(pages), ...]`, a page's every other axis after it, its heads
-    and under a bank its run's layers (`_pages_axis`); None off the pool (`_gathered`)."""
+    """The pool's `pages`, `[groups, count]` of each group's part, each leaf's `[groups, count, ...]`, a
+    page's every other axis after it, its heads and under a bank its run's layers (`_pages_axis`); None off
+    the pool (`_gathered`)."""
     return _gathered(joined(resident, carried).decoder.cache, pages, _pooled_axis)
 
 
 def page_shapes(resident: Slots, carried: Slots, count: int) -> Variables:
     """The shapes `count` of the pool's pages take as `_read_pages` reads them."""
-    return jax.eval_shape(_read_pages, resident, carried, jax.ShapeDtypeStruct((count,), jnp.int32))
+    return _one_groups(_read_pages, resident, carried, count=count)
 
 
 def _written_pages(resident: Slots, carried: Slots, pages: jax.Array, held: Variables) -> tuple[Slots, Slots]:
@@ -1543,9 +1556,9 @@ def _written_pages(resident: Slots, carried: Slots, pages: jax.Array, held: Vari
 
 def page_programs(formats: Formats, rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The programs that move a paged pool's pages between the resident state, kept in `formats`, and the
-    host (`dew.inference.pages.Transfers`): reading pages out, and writing pages in, the pages handed in a
-    row per group placed as the server's admitted rows are (`rows`), the resident matrices donated. JAX
-    writes no slice into an array in host memory, so the host keeps the pages it reads."""
+    host (`dew.inference.pages.Transfers`): reading pages out, and writing pages in, each a row of pages per
+    group placed as the server's admitted rows are (`rows`), the resident matrices donated. JAX writes no
+    slice into an array in host memory, so the host keeps the pages it reads."""
     resident, carried = split_donated(formats)
     return _host_moves(_read_pages, _written_pages, (resident, carried), (resident, carried), rows)
 
@@ -1614,9 +1627,10 @@ def grown_program(formats: Formats) -> OuterProgram:
 def _host_moves(read: Callable, write: Callable, placed: tuple[Placements, ...], out: Placements,
                 rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The pair of programs that move a device store's places, placed as `placed` (its arguments before the
-    places), to the host and back (`read`, `write`): the write's places handed in a row per group placed as
-    `rows`, its store donated and returned placed as `out`."""
-    return (outer_program(read, in_shardings=(*placed, None)),
+    places), to the host and back (`read`, `write`): each `[groups, count, ...]` with a row per group placed
+    as `rows`, so a process reads and writes its own groups' on its own devices, the write's store donated and
+    returned placed as `out`."""
+    return (outer_program(read, in_shardings=(*placed, None), out_shardings=rows),
             outer_program(write, donate_argnums=(0,), in_shardings=(*placed, None, rows), out_shardings=out))
 
 
@@ -1634,14 +1648,14 @@ def state_programs(formats: Formats, states: Variables) -> tuple[OuterProgram, O
 
 
 def _read_entries(states: Variables, entries: jax.Array) -> Variables:
-    """A row state store's `entries` (`state_programs`' store), each leaf's `[len(entries), ...]`, its run's
-    layers after (`row_axis`, `_gathered`); None off the store."""
+    """A row state store's `entries` (`state_programs`' store), `[groups, count]` of each group's part, each
+    leaf's `[groups, count, ...]`, its run's layers after (`row_axis`, `_gathered`); None off the store."""
     return _gathered(states, entries, row_axis)
 
 
 def entry_shapes(states: Variables, count: int) -> Variables:
     """The shapes `count` of a row state store's entries take as `_read_entries` reads them."""
-    return jax.eval_shape(_read_entries, states, jax.ShapeDtypeStruct((count,), jnp.int32))
+    return _one_groups(_read_entries, states, count=count)
 
 
 def _written_entries(states: Variables, entries: jax.Array, held: Variables) -> Variables:
@@ -1653,8 +1667,8 @@ def _written_entries(states: Variables, entries: jax.Array, held: Variables) -> 
 def entry_programs(states: Variables, rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The programs that move a row state store's entries, placed as `states` is, between the device and
     the host (`dew.inference.pages.States`' spills and uploads): reading entries out, and writing entries
-    in, the entries handed in a row per group placed as the server's admitted rows are (`rows`), the store
-    donated (`_host_moves`)."""
+    in, each a row of entries per group placed as the server's admitted rows are (`rows`), the store donated
+    (`_host_moves`)."""
     placed = jax.tree.map(lambda leaf: leaf.sharding, states)
     return _host_moves(_read_entries, _written_entries, (placed,), placed, rows)
 

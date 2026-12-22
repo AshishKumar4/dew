@@ -400,8 +400,9 @@ class Programs:
 
         calls: dict[str, tuple] = {}
         if (states := self.states) is not None:
-            calls["restored"] = (resident, carried, states, places(self.slots), places(self.slots))
-            captured = places(self.sizes.share * self.groups)
+            restored = places(self.groups, self.slots // self.groups)
+            calls["restored"] = (resident, carried, states, restored, restored)
+            captured = places(self.groups, self.sizes.share)
             calls["captured"] = (states, resident, carried, captured, captured)
         assert isinstance(self.rows, PagedRows)
         if self.rows.pages[0].offloads:
@@ -409,7 +410,7 @@ class Programs:
             held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
                 (self.groups, *leaf.shape), leaf.dtype, sharding=self._admitted),
                 page_shapes(resident, carried, share))
-            calls["read_pages"] = (resident, carried, places(self.groups * share))
+            calls["read_pages"] = (resident, carried, places(self.groups, share))
             calls["written_pages"] = (resident, carried, places(self.groups, share), held)
         grown = places(self.slots * self.rows.needed(self.sizes.written), placed=self._admitted)
         calls["written_tables"] = (resident, carried, grown, grown, grown)

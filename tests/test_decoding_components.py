@@ -288,7 +288,8 @@ def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(
     vocabulary and weighed float32 casts, and a bfloat16 cap of the tied count left out the last entry); and
     over the shards it sums once a pass of the cut of its scores' order, 8 passes of a float32 order's 32 bits
     4 at a time, and four times besides, the row's total and its tied tail (row 17592: a halving summed once a
-    bit, each sum after a read of the whole shard; row 17662: a ninth pass cut nothing)."""
+    bit, each sum after a read of the whole shard; row 17662: a ninth pass cut nothing). So does it over rows
+    split alone, each row's vocabulary whole (JAX refused the scatter that put its sorted tail back)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.sampling import Sampling
@@ -306,8 +307,10 @@ def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(
         step = jax.jit(lambda logits: chained(None, logits))
         compiled = step.lower(rows).compile()
         got = step(rows)
+        whole = step(jax.device_put(logits, NamedSharding(mesh, P("data", None))))
     # Its top-k keeping every entry, `TopP` alone off the mesh.
     _assert_as_in_turn(jax.device_get(got), logits, width, 0.8, "top-p alone, split")
+    _assert_as_in_turn(jax.device_get(whole), logits, width, 0.8, "top-p alone, its rows alone split")
     with jax.set_mesh(mesh):
         graph = jax.make_jaxpr(lambda logits: chained(None, logits))(rows)
     assert _summed_over_shards(graph.jaxpr) == (8, 4), _summed_over_shards(graph.jaxpr)
