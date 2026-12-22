@@ -574,16 +574,18 @@ def _check_sm103_fsdp_untied_bf16_narrow_head_vjp() -> None:
             assert any(inst.op in ("reduce-scatter", "reduce-scatter-done") and inst.element == "f32"
                        and tuple(inst.dims) == (vocab // 4, features) for _, inst in insts), mode
 
-    # Numerical forward + backward parity on 4-device CPU FSDP vs single-device reference using geometry
-    # where `hidden_bytes (4*64*32*2 = 16 KiB) > table_bytes (64*32*4 = 8 KiB)` so whole, tiled, and fused
-    # heads all take the gathered narrow-table route (`_TableGather`) rather than `_vocabulary_split`.
+    # Numerical forward + backward parity on 4-device CPU FSDP vs single-device reference, at a run's default
+    # precision: at the CPU lane's 'highest' a head multiplies in fp32 and gathers no bf16 table. At 64 tokens
+    # a row the states outweigh the bf16 table, so each device gathers it and scatters its fp32 gradient, by a
+    # rule each head has of its own; at 16 the table outweighs them, and the whole and tiled heads score its
+    # split columns. A fused head always gathers.
     rng = np.random.default_rng(18904)
-    s_np = jnp.asarray(rng.normal(size=(4, 64, 32)) * 0.25, jnp.bfloat16)
-    t_np = jnp.asarray(rng.normal(size=(64, 32)) * 0.25, jnp.float32)
-    y_np = jnp.asarray(rng.integers(0, 64, size=(4, 64)), jnp.int32)
-    w_np = jnp.asarray(rng.uniform(0.5, 1.5, size=(4, 64)), jnp.float32)
+    t_np = jnp.asarray(rng.normal(size=(128, 32)) * 0.25, jnp.float32)
     cpu_mesh = Mesh(np.asarray(jax.devices()[:4]), ("fsdp",))
-    for mode in ("whole", "tiled", "fused"):
+    for mode, length in (("whole", 64), ("tiled", 64), ("fused", 64), ("whole", 16), ("tiled", 16)):
+        s_np = jnp.asarray(rng.normal(size=(4, length, 32)) * 0.25, jnp.bfloat16)
+        y_np = jnp.asarray(rng.integers(0, 128, size=(4, length)), jnp.int32)
+        w_np = jnp.asarray(rng.uniform(0.5, 1.5, size=(4, length)), jnp.float32)
         fn = head_loss(mode)
         with jax.default_matmul_precision("default"):
             ref_v, (ref_ds, ref_dt) = jax.jit(jax.value_and_grad(fn, argnums=(0, 1)))(s_np, t_np, y_np, w_np)
@@ -599,28 +601,30 @@ def _check_sm103_fsdp_untied_bf16_narrow_head_vjp() -> None:
 
             traced_eqs = list(_programs.equations(
                 jax.make_jaxpr(jax.value_and_grad(fn, argnums=(0, 1)))(s_sh, t_sh, y_sh, w_sh).jaxpr))
-            assert any(
+            # Where each device gathers the table: its bf16 table whole, its fp32 gradient scattered.
+            gathered = (any(
                 eq.primitive.name == "all_gather"
                 and isinstance(eq.invars[0].aval, ShapedArray)
                 and eq.invars[0].aval.dtype == jnp.bfloat16
                 and isinstance(eq.outvars[0].aval, ShapedArray)
-                and tuple(eq.outvars[0].aval.shape) == (64, 32)
+                and tuple(eq.outvars[0].aval.shape) == (128, 32)
                 for eq in traced_eqs
-            ), mode
-            assert any(
+            ), any(
                 eq.primitive.name == "reduce_scatter"
                 and isinstance(eq.invars[0].aval, ShapedArray)
                 and eq.invars[0].aval.dtype == jnp.float32
                 and isinstance(eq.outvars[0].aval, ShapedArray)
-                and tuple(eq.outvars[0].aval.shape) == (16, 32)
+                and tuple(eq.outvars[0].aval.shape) == (32, 32)
                 for eq in traced_eqs
-            ), mode
+            ))
+            assert gathered == ((True, True) if length == 64 or mode == "fused" else (False, False)), (
+                mode, length, gathered)
             got_v, (got_ds, got_dt) = jax.jit(jax.value_and_grad(fn, argnums=(0, 1)))(
                 s_sh, t_sh, y_sh, w_sh)
         assert_rows_near(np.asarray([[got_v]], np.float64), np.asarray([[ref_v]], np.float64),
-                         f"narrow head {mode} val", scaled=1e-4)
+                         f"narrow head {mode} {length} val", scaled=1e-4)
         assert_rows_near(np.asarray(got_ds, np.float64).reshape(-1, 32),
                          np.asarray(ref_ds, np.float64).reshape(-1, 32),
-                         f"narrow head {mode} d_states", scaled=2e-2)
+                         f"narrow head {mode} {length} d_states", scaled=2e-2)
         assert_rows_near(np.asarray(got_dt, np.float64), np.asarray(ref_dt, np.float64),
-                         f"narrow head {mode} d_table", scaled=1e-4)
+                         f"narrow head {mode} {length} d_table", scaled=1e-4)

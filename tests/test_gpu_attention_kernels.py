@@ -1,6 +1,6 @@
 """GPU-only attention kernel cells (`gpu_flow`): small-page/verify decode, paged decode contracts,
-all `GPU_ONLY` / `GPU_TRITON_FAMILIES` stability obligations, Hopper Mosaic edge finiteness, and decode
-derivatives explicitly composed across the two active parts."""
+all `GPU_ONLY` / `GPU_TRITON_FAMILIES` stability obligations, Hopper Mosaic edge finiteness, decode
+derivatives and a sparse selection's launches, explicitly composed across the two active parts."""
 
 import functools
 
@@ -12,6 +12,7 @@ import test_attention_decode_template as decode_template
 import test_attention_stability as stability
 import test_contracts_attention as contracts
 import test_decode_attention as decode
+import test_sparse_attention as sparse
 from gpu_flow import Cell, repeats_bit_for_bit, run_cells
 
 from dew.nn.attention import scaled_dot_product_attention
@@ -117,4 +118,8 @@ def test_the_attention_kernels_run_on_this_gpu_part6():
              "sm90", at_run=FINITE_AT_RUN),
         Cell("a decode call naming cuDNN differentiates under deterministic ops",
              decode.a_decode_call_naming_cudnn_differentiates_under_deterministic_ops),
+        Cell("a selection's top-k mask and its keys' bits by their launches are the sorted selection's",
+             functools.partial(sparse.a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs, "mosaic",
+                               interpreted=False),
+             at_run="no check-1 site: its run compares the masks bit for bit with the sorted selection's"),
     ])
