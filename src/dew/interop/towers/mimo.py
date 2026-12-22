@@ -4,29 +4,28 @@ config's fields, both ways (`dew.interop.towers.common`), for the models `dew.nn
 from collections.abc import Mapping
 
 from dew import _records
-from dew.interop.layouts import Route, Table
+from dew.interop.layouts import SCALE, Route, Table, block_routes, config_fields, same, unplaced
 from dew.nn.vision.mimo import MiMoProjector, MiMoVision
 from dew.registry import Record
 
 from .common import (
+    BLOCK_NORMS,
     ProjectorLayout,
     TowerLayout,
     _vision_section,
     activation_name,
-    block_routes,
     merger_projector,
-    unplaced,
 )
 from .vit import PATCH_CONVOLUTION, PATCH_SHAPES
 
-_BLOCK_MAPS = {("attn", "qkv"): ("self_attn", "qkv_proj"), ("attn", "proj"): ("self_attn", "o_proj"),
-               ("mlp", "gate_proj"): ("mlp", "gate_proj"), ("mlp", "up_proj"): ("mlp", "up_proj"),
-               ("mlp", "down_proj"): ("mlp", "down_proj")}
+_BLOCK_MAPS = {"attn.qkv": "self_attn/qkv_proj", "attn.proj": "self_attn/o_proj",
+               **same("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")}
 
 
 _MIMO_ROUTES = Table(
     unplaced(r"merger\..+"), Route(PATCH_CONVOLUTION, "params/patch_embed/kernel"),
-    Route("blocks.{index}.attn.sinks", "params/sinks_{index}"), block_routes(_BLOCK_MAPS, norm_bias=False))
+    Route("blocks.{index}.attn.sinks", "params/sinks_{index}"),
+    block_routes(_BLOCK_MAPS, BLOCK_NORMS, norm=SCALE))
 """A MiMo ViT's tensor names past `visual.`, both ways; the merger maps with the projector."""
 
 
@@ -36,27 +35,17 @@ def translate_mimo_vision_config(hf_config: Mapping[str, object]) -> Record:
     vision = _vision_section(hf_config)
     activation_name(vision, ("silu",), "silu")
     depth = _records.integer(vision["depth"], "depth")
-    types = _records.integers(vision.get("vit_window_attn_types") or [-1] * depth, "vit_window_attn_types")
-    return {"class": "mimo", "fields": {
-        "depth": depth,
-        "hidden_size": _records.integer(vision["hidden_size"], "hidden_size"),
-        "intermediate_size": _records.integer(vision["intermediate_size"], "intermediate_size"),
-        "num_heads": _records.integer(vision["num_heads"], "num_heads"),
-        "num_key_value_heads": _records.integer(vision.get("num_key_value_heads", vision["num_heads"]),
-                                               "num_key_value_heads"),
-        "qk_channels": _records.integer(vision.get("qk_channels", 64), "qk_channels"),
-        "in_channels": _records.integer(vision.get("in_channels") or vision.get("in_chans", 3), "in_chans"),
-        "patch_size": _records.integer(vision["patch_size"], "patch_size"),
-        "spatial_merge_size": _records.integer(vision.get("spatial_merge_size", 2), "spatial_merge_size"),
-        "temporal_patch_size": _records.integer(vision["temporal_patch_size"], "temporal_patch_size"),
-        "rms_norm_eps": _records.number(vision.get("rms_norm_eps", 1e-6), "rms_norm_eps"),
-        "fullatt_block_indexes": _records.integers(vision.get("fullatt_block_indexes", []),
-                                                  "fullatt_block_indexes"),
-        "vit_window_attn_types": types,
-        "use_sink": bool(vision.get("use_sink", False)),
-        "visual_token_window_size": _records.integer(vision.get("visual_token_window_size", -1),
-                                                    "visual_token_window_size"),
-    }}
+    stated = {"num_key_value_heads": vision["num_heads"], **vision,
+              "vit_window_attn_types": vision.get("vit_window_attn_types") or [-1] * depth}
+    return {"class": "mimo", "fields": _MIMO_CONFIG.fields(MiMoVision, stated)}
+
+
+_MIMO_CONFIG = config_fields(
+    MiMoVision, "depth", "hidden_size", "intermediate_size", "num_heads", "num_key_value_heads", "patch_size",
+    "temporal_patch_size", "vit_window_attn_types", under={"in_channels": ("in_channels", "in_chans")},
+    qk_channels=64, in_channels=3, spatial_merge_size=2, rms_norm_eps=1e-6, fullatt_block_indexes=(),
+    use_sink=False, visual_token_window_size=-1)
+"""A MiMo-V2 vision_config's fields, both ways."""
 
 
 def translate_mimo_projector_config(hf_config: Mapping[str, object], text_width: int) -> Record:
@@ -64,7 +53,7 @@ def translate_mimo_projector_config(hf_config: Mapping[str, object], text_width:
     return merger_projector(hf_config, text_width, "mimo", bias=False)
 
 
-MIMO_VISION = TowerLayout("visual.", _MIMO_ROUTES, shapes=PATCH_SHAPES)
+MIMO_VISION = TowerLayout("visual.", _MIMO_ROUTES, shapes=PATCH_SHAPES, config=_MIMO_CONFIG)
 
 
 # MiMo's merger stores no biases (MiMoVisionPatchMerger's released tensors).

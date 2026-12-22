@@ -139,14 +139,12 @@ def uncorrected(layout: WrapperLayout, language_model: CausalTransformer
     return language_model.clone(kinds=kinds), held
 
 
-def wrapper_layout(model: MultimodalTransformer, *,
-                   config: Mapping[str, object] | None = None) -> SourceLayout | Unwritable:
+def wrapper_layout(model: MultimodalTransformer) -> SourceLayout | Unwritable:
     """The release layout of `model`, a multimodal wrapper, as its family declares it (`WrapperLayout`),
     or what it cannot write (`Unwritable`): its config (`text_config` its language model's as its text
     family writes it, without what the wrapper adds to it, `vision_config` its tower's, and the wrapper's
     own keys), read back as the same model (its language model by `refuse_lossy_export`'s fields, the
-    rest by their records), and its tensors under the wrapper's names. `config` is a loaded source's own
-    config.json, which a save writes as published."""
+    rest by their records), and its tensors under the wrapper's names."""
 
     from dew.interop import hf_decoders
     from dew.interop.towers import projector_layout, tower_layout
@@ -177,12 +175,11 @@ def wrapper_layout(model: MultimodalTransformer, *,
         refuse_lossy_wrapper(wrapper, written)
     except ExportRefused as refusal:
         return Unwritable(str(refusal))
-    stated = written if config is None else config
 
     def tensors(variables: Mapping[str, object]) -> LazyTensors:
-        return _tensors(layout, wrapper, language, tower, projector, variables, stated)
+        return _tensors(layout, wrapper, language, tower, projector, variables, written)
 
-    return SourceLayout(stated, {}, tensors)
+    return SourceLayout(written, {}, tensors)
 
 
 def _text(layout: WrapperLayout, wrapper: MultimodalTransformer) -> tuple[CausalTransformer, TextConfig]:

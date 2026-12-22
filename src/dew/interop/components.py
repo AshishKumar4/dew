@@ -18,14 +18,12 @@ if TYPE_CHECKING:
     from dew.interop.streaming import WeightLayout
 
 
-def component_source(name_or_dir: str | Path, revision: str | None = None, subfolder: str = "", *,
-                     weights: bool) -> tuple[Path, dict]:
+def component_source(name_or_dir: str | Path, revision: str | None, *, weights: bool) -> tuple[Path, dict]:
     """Resolve required metadata and weights, using the root's conversion fallback."""
     from dew.interop.sources import snapshot
 
-    requested = (subfolder,) if subfolder else True
-    directory = snapshot(str(name_or_dir), revision, weights=requested if weights else False)
-    return directory / subfolder, json.loads((directory / subfolder / "config.json").read_text())
+    directory = snapshot(str(name_or_dir), revision, weights=weights)
+    return directory, json.loads((directory / "config.json").read_text())
 
 
 def bind_component[ComponentT, ConfigT: Mapping[str, object]](
