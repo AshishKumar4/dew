@@ -230,13 +230,17 @@ def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
 @pytest.mark.parametrize("sharing", ["a run's row", "a run's rows whole"])
 def test_a_hosted_looped_teacher_sharing_its_students_rows_steps_as_one_sharing_none(sharing):
     """A run whose CPU owns its variables over scanned stacks, its teacher a loop passing messages (each later
-    pass reading the bank of block summaries the pass before left), its student sharing frozen rows with it:
-    one layer whole, its run then held wholly as rows, or every norm, its run's banks kept beside them. It
-    steps as the run sharing none, which runs too (a forward fetching its layers refused a looped pass, and
-    a teacher's run held as rows reached that refusal once its rows no longer sent every run to the scan)."""
+    pass reading the bank of block summaries the pass before left) of the student's draw, its student sharing
+    frozen rows with it: one layer whole, its run then held wholly as rows, or every norm, its run's banks
+    kept beside them. It steps as the run sharing none, which runs too (a forward fetching its layers refused
+    a looped pass, and a teacher's run held as rows reached that refusal once its rows no longer sent every
+    run to the scan)."""
     trainable, _ = SHARING[sharing]
     looped = MODEL.clone(loop=Loop(2, step_norm=False, messages=CrossPass(block_size=1, rank=4)))
-    teaching = nn.unbox(looped.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
+    # The student's draw looped, its messages' parameters its own: sharing rows moves no value it reads.
+    own, student_drawn = (flatten_dict(tree) for tree in (
+        nn.unbox(looped.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32))), drawn()))
+    teaching = unflatten_dict({path: student_drawn.get(path, leaf) for path, leaf in own.items()})
     shared = tuple(sorted(leaves_by_path(freeze(drawn(), trainable)[FROZEN])))
 
     def stepped(shared_frozen):
