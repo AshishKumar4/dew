@@ -1052,4 +1052,3 @@ def row_pieces(smem, dest, first, stored, placed, *, swizzle: int) -> None:
         return carry
 
     mgpu_utils.warpgroup_barrier()
-
