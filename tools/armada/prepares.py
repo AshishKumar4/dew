@@ -6,7 +6,6 @@ from the tests it left unprepared. The standard library alone, loaded by ci.py b
 
 import ast
 import collections
-import concurrent.futures
 import functools
 import hashlib
 import json
@@ -274,25 +273,17 @@ def is_prepare_item(item, *, users: bool) -> bool:
     )
 
 
-def collecting(ci, python: str) -> concurrent.futures.Future:
-    """The GPU tier's files collected for their prepare (`collected`), begun in a thread of its own: the
-    collection is a pytest of its own, which holds no lock of this process, so the plan reads keys and the
-    cache beside it on a second core (2026-12-13: of a plan's 67 s, its collection took 45)."""
-    pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="prepare-collection")
-    begun = pool.submit(collected, ci, python)
-    pool.shutdown(wait=False)
-    return begun
-
-
-def collected(ci, python: str):
-    """The GPU tier's files (those marked `gpu`) collected for their prepare, tolerating a file that does
-    not collect, which `collected_plan` grades as its collection's row."""
+def collecting(ci, python: str) -> Callable:
+    """The GPU tier's files (those marked `gpu`) collected for their prepare, begun, and the call that waits
+    for what it selected, tolerating a file that does not collect, which `collected_plan` grades as its
+    collection's row: the collection is a pytest of its own, so the plan reads keys and the cache beside it
+    (2026-12-13: of a plan's 67 s, its collection took 45)."""
     names = [file for file in ci.test_files() if marked(Path(file).read_text(), "gpu")]
-    return ci.collection.selected(python, "", names, tolerant=True, prepare_only=True)
+    return ci.collection.selecting(python, "", names, tolerant=True, prepare_only=True)
 
 
 def collected_plan(ci, python: str, timings: dict, stamped: dict, selection=None):
-    selection = collected(ci, python) if selection is None else selection
+    selection = collecting(ci, python)() if selection is None else selection
     # A failed or skipped-import module has no trustworthy node membership; grade its real collection row.
     bad = sorted(set(selection.errors) | set(selection.skipped_imports))
     broken = [{"name": f"{python}-prepare-collect-{i}", "python": python, "tests": name, "split": ci.COLLECT,
