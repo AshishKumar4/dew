@@ -10,23 +10,23 @@ import numpy as np
 
 from dew import _records
 from dew.interop.config_records import NativeFields
-from dew.interop.layouts import ConfigField, ConfigLayout, ConfigPart, Route, Table, mapped
+from dew.interop.layouts import (
+    ConfigLayout,
+    ConfigPart,
+    Route,
+    Table,
+    block_routes,
+    config_fields,
+    mapped,
+    tensor_routes,
+)
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.unread import Stored, held
 from dew.interop.weights import placed
 from dew.nn.vision.inkling import InklingProjector, InklingVision
 from dew.registry import Record, towers
 
-from .common import (
-    ProjectorLayout,
-    TowerLayout,
-    _vision_section,
-    attention_maps,
-    axial_rope_part,
-    block_routes,
-    integer_field,
-    number_field,
-)
+from .common import ProjectorLayout, TowerLayout, _vision_section, attention_maps, axial_rope_part
 
 _TENSORS = MappingProxyType({
     "embeddings.patch_embedding.weight": ("patch_embed", "kernel"),
@@ -41,8 +41,7 @@ _CLASS_POSITION = "embeddings.cls_position_embedding"
 """The class token's own position, which the tower holds as its position table's first row (`ViTLayout`'s
 leading class token)."""
 
-_BLOCK_MAPS = {**attention_maps(), ("mlp", "c_fc"): ("mlp", "up_proj"),
-               ("mlp", "c_proj"): ("mlp", "down_proj")}
+_BLOCK_MAPS = {**attention_maps(), "mlp.c_fc": "mlp/up_proj", "mlp.c_proj": "mlp/down_proj"}
 
 _BLOCK_NORMS = {"ln_1": "input_layernorm", "ln_2": "post_attention_layernorm"}
 
@@ -51,8 +50,7 @@ _SCALES = {"ls_1": "attention_scale", "ls_2": "mlp_scale"}
 it."""
 
 _ROUTES = Table(
-    *(Route(name, "/".join(("params", *path))) for name, path in _TENSORS.items()),
-    block_routes(_BLOCK_MAPS, prefix="layers", norms=_BLOCK_NORMS),
+    *tensor_routes(_TENSORS), block_routes(_BLOCK_MAPS, _BLOCK_NORMS, prefix="layers"),
     Route("layers.{index}.{scale}.gamma", "params/blocks_{index}/{scale}",
           MappingProxyType({"scale": mapped(_SCALES)})))
 """An Inkling 2 trunk's tensor names past `visual.backbone.`, both ways."""
@@ -128,13 +126,12 @@ def _mlp_width(vision: Mapping[str, object], used: set[str],
 
 
 _CONFIG = ConfigLayout(
-    integer_field("hidden_size", default=1024), integer_field("num_hidden_layers", "depth", 23),
-    integer_field("num_attention_heads", "num_heads", 16), integer_field("num_channels", "in_channels", 3),
-    ConfigField("native_patch_size", "patch_size", 20, parse=_records.integer, aliases=("patch_size",)),
-    ConfigField("adapter_merge_size", "spatial_merge_size", 2, parse=_records.integer,
-                aliases=("spatial_merge_size",)),
-    integer_field("posemb_grid_size", default=32), number_field("layer_norm_eps", default=1e-5),
-    number_field("layer_scale_init_value", default=0.1),
+    config_fields(InklingVision, under={
+        "depth": "num_hidden_layers", "num_heads": "num_attention_heads", "in_channels": "num_channels",
+        "patch_size": ("native_patch_size", "patch_size"),
+        "spatial_merge_size": ("adapter_merge_size", "spatial_merge_size")},
+        hidden_size=1024, depth=23, num_heads=16, in_channels=3, patch_size=20, spatial_merge_size=2,
+        posemb_grid_size=32, layer_norm_eps=1e-5, layer_scale_init_value=0.1),
     ConfigPart(_mlp_width, lambda tower: {"intermediate_size": tower.intermediate_size}),
     axial_rope_part(InklingVision.rope_theta, "Inkling 2"))
 """An Inkling2VisionConfig's fields and its defaults (configuration_inkling2.py), as the release spells

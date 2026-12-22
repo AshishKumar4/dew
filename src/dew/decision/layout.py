@@ -521,11 +521,6 @@ class Layout:
         laid = self.rows(encoder, specials, "", asked, tokens=empty)
         return sum(len(row.tokens) for row in laid), sum(len(row.context or ()) for row in laid)
 
-    def row_questions(self, questions: int) -> int:
-        """The most questions a row of this layout holds where an example asks `questions`: all of them,
-        a row an example."""
-        return questions
-
     @property
     def spans_in_context(self) -> bool:
         """Whether its rows write their questions to their contexts, which their cross-attention reads,
@@ -917,15 +912,6 @@ class SegmentLayout(Layout):
         """How the layout renders its state where a row reads the request's tokens of it (`state`): a joint
         row's sorted compact JSON, a question row's text."""
         return "compact" if self.joint else "question"
-
-    def row_questions(self, questions: int) -> int:
-        """As many of them as one row asks over one state: all of them in the joint row, else as many as
-        share it (`shares`, `streamed`: `shared_state`), else one."""
-        if self.joint:
-            return questions
-        if self.shared_state is not None and (self.shares or self.streamed):
-            return min(questions, self.shared_state)
-        return 1
 
     @property
     def shares(self) -> bool:

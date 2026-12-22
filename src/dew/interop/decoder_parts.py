@@ -514,39 +514,33 @@ PLAIN_SPELLING = RopeSpelling()
 
 
 def partial_rope(hf_config: Mapping[str, object], spelling: RopeSpelling | None, *,
-                 default_factor: float | None, factor_field: str = 'partial_rotary_factor',
-                 theta_field: str = 'rope_theta') -> tuple[float, float, Mapping[str, object]]:
+                 default_factor: float | None) -> tuple[float, float, Mapping[str, object]]:
     """(rope_theta, partial_rotary_factor, the rest of the rotary's entry) of a config: the
-    `rope_parameters` entry's values, else the flat fields under the family's spellings (GPT-NeoX's
-    `rotary_emb_base` and `rotary_pct`), else the config class's defaults: its `spelling`'s base, as
-    `rope_records` reads it, and `default_factor`. A None default is a class that has none, whose
-    config states the value or is refused. The rest is the entry without its factor, which
-    `plain_partial_rope` holds to the plain rotary."""
+    `rope_parameters` entry's values, else the flat fields of those names, else the config class's
+    defaults: its `spelling`'s base, as `rope_records` reads it, and `default_factor`. A None default is a
+    class that has none, whose config states the value or is refused. The rest is the entry without its
+    factor, which `plain_partial_rope` holds to the plain rotary."""
     entry = _records.record(hf_config.get('rope_parameters') or {}, 'rope_parameters')
 
-    def stated(key: str, field: str, default: float | None) -> float:
-        value = entry.get(key, hf_config.get(field, default))
+    def stated(field: str, default: float | None) -> float:
+        value = entry.get(field, hf_config.get(field, default))
         if value is None:
             refuse(f"a config without {field}", "its config class has no default for it")
         return _records.number(value, field)
-    theta = stated('rope_theta', theta_field, None if spelling is None else spelling.theta)
-    factor = stated('partial_rotary_factor', factor_field, default_factor)
+    theta = stated('rope_theta', None if spelling is None else spelling.theta)
+    factor = stated('partial_rotary_factor', default_factor)
     return theta, factor, {key: value for key, value in entry.items() if key != 'partial_rotary_factor'}
 
 
 def plain_partial_rope(hf_config: Mapping[str, object], spelling: RopeSpelling | None, *,
-                       default_factor: float | None, reference: str,
-                       layout: tuple[str, ...] = (), factor_field: str = 'partial_rotary_factor',
-                       theta_field: str = 'rope_theta') -> tuple[float, float]:
-    """(rope_theta, partial_rotary_factor) of a config whose rotary is plain (`partial_rope`, its flat
-    fields `factor_field` and `theta_field`), with `layout` the entry's fields that place the rotated
-    pairs. A scaled type or any other field refuses, naming `reference`'s rotary."""
-    theta, factor, rest = partial_rope(hf_config, spelling, default_factor=default_factor,
-                                       factor_field=factor_field, theta_field=theta_field)
+                       default_factor: float | None, reference: str) -> tuple[float, float]:
+    """(rope_theta, partial_rotary_factor) of a config whose rotary is plain (`partial_rope`). A scaled type
+    or any other field refuses, naming `reference`'s rotary."""
+    theta, factor, rest = partial_rope(hf_config, spelling, default_factor=default_factor)
     rope_type = rest.get('rope_type', rest.get('type', 'default'))
     if rope_type not in ('default', 'none'):
         refuse(f"rope_parameters (rope_type {rope_type!r})", f"{reference} is the plain rotary")
-    scaling = sorted(set(rest) - {'rope_type', 'type', 'rope_theta', *layout})
+    scaling = sorted(set(rest) - {'rope_type', 'type', 'rope_theta'})
     if scaling:
         refuse(f"rope_parameters scaling fields {scaling}", f"{reference} is the plain rotary")
     return theta, factor
@@ -1012,10 +1006,9 @@ def record_int(record: Mapping[str, object], field: str, default: int | None = N
     return _recorded(record, field, default, used, _records.integer)
 
 
-def record_float(record: Mapping[str, object], field: str, default: float | None = None, *,
-                 used: set[str] | None = None) -> float:
+def record_float(record: Mapping[str, object], field: str, default: float | None = None) -> float:
     """Read a real field out of a record by name (`_recorded`)."""
-    return _recorded(record, field, default, used, _records.number)
+    return _recorded(record, field, default, None, _records.number)
 
 
 # Where a layer's norms sit in the two trees: without the sandwich the names
@@ -1166,29 +1159,29 @@ MEGATRON_NAMES: Renames = (
 """Megatron's trunk, attention output and MLP, as BLOOM and Falcon keep them."""
 
 
-def own_routes(leaves: Leaves, *, layer: bool = True, when: Condition | None = None) -> tuple[Route, ...]:
+def own_routes(leaves: Leaves, *, layer: bool = True) -> tuple[Route, ...]:
     """A family's own tensors (`leaves`, by their names past `model.layers.N.` where `layer`, else whole)
     as routes onto their paths under `params`, a layer's in its own (`layers_N`)."""
     if not layer:
-        return tuple(Route(name, 'params/' + '/'.join(path), when=when) for name, path in leaves.items())
-    return tuple(in_layer(name, '/'.join(path), when=when) for name, path in leaves.items())
+        return tuple(Route(name, 'params/' + '/'.join(path)) for name, path in leaves.items())
+    return tuple(in_layer(name, '/'.join(path)) for name, path in leaves.items())
 
 
-def spelled(renames: Renames, *, leaves: Leaves | None = None, layer_leaves: Leaves | None = None,
-            routes: Routes | None = None) -> Routes:
+def spelled(renames: Renames, *, leaves: Leaves | None = None,
+            layer_leaves: Leaves | None = None) -> Routes:
     """The routes of a family whose names differ from the shared ones by `renames` and that holds
     tensors the shared table has no place for: `leaves` by their whole name, `layer_leaves` by their name
-    below `model.layers.N.`, each spelled after the renames; any other through `routes` (the shared
-    decoder's, `DECODER_ROUTES`, by default)."""
+    below `model.layers.N.`, each spelled after the renames; any other through the shared decoder's
+    (`DECODER_ROUTES`)."""
     return Spelled(renames, Table(*own_routes(leaves or {}, layer=False), *own_routes(layer_leaves or {}),
-                                  DECODER_ROUTES if routes is None else routes))
+                                  DECODER_ROUTES))
 
 
-def declared_depths(field: str = 'num_nextn_predict_layers') -> Condition:
-    """A route's `depth` slot held to one of the depths the record declares in `field`, a model building
-    no others."""
+def declared_depths() -> Condition:
+    """A route's `depth` slot held to one of the prediction depths the record declares, a model building no
+    others."""
     def declared(config: Config, slots: Mapping[str, str]) -> bool:
-        return int(slots.get('depth', '0')) < _records.integer(config.get(field) or 0, field)
+        return int(slots.get('depth', '0')) < _depths(config)
     return declared
 
 
@@ -1236,8 +1229,7 @@ DEPTH = after(_trunk_layers)
 """A prediction depth stored as the layer past the trunk's, DeepSeek-V3's `model.layers.{num_layers + d}`."""
 
 
-def prediction_copies(stored: str, slots: Mapping[str, Slot] | None = None,
-                      count: Callable[[Config], int] = _depths, *,
+def prediction_copies(stored: str, slots: Mapping[str, Slot] | None = None, *,
                       written: bool = True, declared: bool = True) -> tuple[Routes, ...]:
     """A declared prediction depth's copies of the trunk's table and head, by their names past `stored`
     (`embed_tokens.weight`, `shared_head.head.weight`), which a load checks against the trunk's leaf and,
@@ -1253,7 +1245,7 @@ def prediction_copies(stored: str, slots: Mapping[str, Slot] | None = None,
                     both(within, _tied)),
               Route(stored + 'shared_head.head.weight', 'params/lm_head/kernel', held,
                     both(within, _untied)))
-    return tuple(Copy(route, 'depth', count) for route in routes) if written else routes
+    return tuple(Copy(route, 'depth', _depths) for route in routes) if written else routes
 
 
 def layer_depth(name: str, config: Mapping[str, object]) -> int | None:
@@ -1313,12 +1305,11 @@ def in_layer(stored: str, leaf: str | None, slots: Mapping[str, Slot] | None = N
                  MappingProxyType(dict(slots or {})), both(in_trunk, when))
 
 
-def linear_routes(stored: str, leaf: str, slots: Mapping[str, Slot] | None = None,
-                  when: Condition | None = None) -> tuple[Route, Route]:
+def linear_routes(stored: str, leaf: str, slots: Mapping[str, Slot] | None = None) -> tuple[Route, Route]:
     """A layer's linear maps: torch's `weight` the Dense `kernel` (its two axes swapped, `stored_order`),
     its `bias` the bias."""
-    return (in_layer(stored + '.weight', leaf + '/kernel', slots, when),
-            in_layer(stored + '.bias', leaf + '/bias', slots, when))
+    return (in_layer(stored + '.weight', leaf + '/kernel', slots),
+            in_layer(stored + '.bias', leaf + '/bias', slots))
 
 
 def _hyper(config: Config, slots: Mapping[str, str]) -> bool:
@@ -1847,12 +1838,11 @@ def held_parts(readings: Sequence[Reading]) -> dict[str, Part]:
     return held
 
 
-def split_packed(tensors: Mapping[str, Stored], packed: Sequence[Packed],
-                 config: Mapping[str, object] | None = None) -> dict[str, Stored]:
+def split_packed(tensors: Mapping[str, Stored], packed: Sequence[Packed]) -> dict[str, Stored]:
     """`tensors` with each one a `packed` record names split into its parts
     (`packed_readings`), the rest as they are, each part held once
     (`held_parts`): the readings of a source no decoder's path map reads."""
-    return {name: part.tensor for name, part in held_parts(packed_readings(tensors, packed, config)).items()}
+    return {name: part.tensor for name, part in held_parts(packed_readings(tensors, packed)).items()}
 
 
 def packed_readings(tensors: Mapping[str, Stored], packed: Sequence[Packed],

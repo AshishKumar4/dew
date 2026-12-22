@@ -11,7 +11,6 @@ read and written.
 """
 
 import json
-import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
@@ -27,6 +26,8 @@ from dew.decision.formats import beyond_default
 from dew.decision.inputs import DecisionInputs
 from dew.decision.laya import IN_PROJ
 from dew.decision.layout import Layout
+from dew.interop.decoder_parts import layout_tensors, packed_layouts
+from dew.interop.layouts import NORMS, TABLE, Table, modules, one_of, same, tensor_routes, written
 from dew.interop.releases import HeadFiles
 from dew.interop.safetensors_io import LazyTensors
 from dew.nn.sharding import abstract
@@ -37,46 +38,24 @@ if TYPE_CHECKING:
 HEAD_CONFIG = "joint_head_config.json"
 HEAD_WEIGHTS = "joint_head.safetensors"
 
-# The head's own names, as joint_schema_model.py's modules give them.
-_NAMED = {
-    "type_embedding.weight": ("type_embedding", "embedding"),
-    "residual_scorer.0": ("scorer_hidden",), "residual_scorer.3": ("scorer_out",),
-    **{f"{name}_projection": (f"{name}_projection",)
-       for name in ("memory", "question", "option_question", "global", "option_context", "option_lexical")},
-}
-_NORMS = ("hidden_norm", "option_summary_norm", "field_norm", "option_norm")
-_LAYER = re.compile(r"(evidence_layers|layers)\.(\d+)\.(.+)")
-_PARTS = {
-    "query_norm": ("query_norm",), "memory_norm": ("memory_norm",), "feedforward_norm": ("feedforward_norm",),
-    "norm1": ("norm1",), "norm2": ("norm2",), "norm3": ("norm3",),
-    "feedforward.0": ("feedforward", "up_proj"), "feedforward.3": ("feedforward", "down_proj"),
-    "linear1": ("mlp", "up_proj"), "linear2": ("mlp", "down_proj"),
-    **{f"{attention}.{part}": (attention, native)
-       for attention in ("attention", "self_attn", "multihead_attn")
-       for part, native in (("q_proj", "to_q"), ("k_proj", "to_k"), ("v_proj", "to_v"),
-                            ("out_proj", "to_out_0"))},
-}
-
-
-def _path(name: str) -> tuple[str, ...]:
-    """A stored joint head tensor's place in `JointSchemaHead`'s parameters."""
-    if name in ("prior_logit_scale", "joint_logit_scale", "residual_gate"):
-        return (name,)
-    if name in _NAMED:
-        return _NAMED[name]
-    stem, _, leaf = name.rpartition(".")
-    match = _LAYER.fullmatch(stem)
-    if match is not None and match[3] in _PARTS:
-        module = (f"{match[1]}_{match[2]}", *_PARTS[match[3]])
-    elif stem in _NAMED or stem in _NORMS:
-        module = _NAMED.get(stem, (stem,))
-    else:
-        raise ValueError(f"unknown joint head tensor {name!r}")
-    norm = module[-1].endswith("norm") or module[-1].startswith("norm")
-    return (*module, "scale" if norm and leaf == "weight" else {"weight": "kernel", "bias": "bias"}[leaf])
-
-
-
+_LAYERS = {"stored": "{stack}.{index}.", "leaf": "{stack}_{index}/",
+           "stack": one_of("evidence_layers", "layers")}
+ROUTES = Table(
+    *tensor_routes({name: (name,) for name in ("prior_logit_scale", "joint_logit_scale", "residual_gate")}),
+    modules(same("type_embedding"), tensors=TABLE),
+    modules({"residual_scorer.0": "scorer_hidden", "residual_scorer.3": "scorer_out",
+             **same(*(f"{name}_projection" for name in (
+                 "memory", "question", "option_question", "global", "option_context", "option_lexical")))}),
+    modules(same("hidden_norm", "option_summary_norm", "field_norm", "option_norm"), tensors=NORMS),
+    modules({"feedforward.0": "feedforward/up_proj", "feedforward.3": "feedforward/down_proj",
+             "linear1": "mlp/up_proj", "linear2": "mlp/down_proj",
+             **{f"{attention}.{part}": f"{attention}/{native}"
+                for attention in ("attention", "self_attn", "multihead_attn")
+                for part, native in (("q_proj", "to_q"), ("k_proj", "to_k"), ("v_proj", "to_v"),
+                                     ("out_proj", "to_out_0"))}}, **_LAYERS),
+    modules(same("query_norm", "memory_norm", "feedforward_norm", "norm1", "norm2", "norm3"), **_LAYERS,
+            tensors=NORMS))
+"""The head's tensors, as joint_schema_model.py's modules name them, and `JointSchemaHead`'s parameters."""
 
 
 def _shaped(width: int, head: nn.Module, params: dict) -> dict:
@@ -98,24 +77,8 @@ def _shaped(width: int, head: nn.Module, params: dict) -> dict:
     return jax.tree_util.tree_unflatten(jax.tree.structure(shapes), [reshaped[path] for path in flat_shapes])
 
 
-_STEMS = {module: stem for stem, module in _NAMED.items() if not stem.endswith(".weight")}
-_MODULES = {module: part for part, module in _PARTS.items()}
 SIZES = ("hidden_size", "width", "routing_layers", "layers", "heads", "feedforward")
 """The head's sizes `joint_head_config.json` states, which `decision.sources` reads back."""
-
-
-def _name(path: tuple[str, ...]) -> str:
-    """The release's name for `JointSchemaHead`'s parameter at `path`: `_path`'s inverse."""
-    if len(path) == 1:
-        return path[0]
-    if path == _NAMED["type_embedding.weight"]:
-        return "type_embedding.weight"
-    *module, leaf = path
-    torch_leaf = "bias" if leaf == "bias" else "weight"
-    layer = re.fullmatch(r"(evidence_layers|layers)_(\d+)", module[0])
-    if layer is not None:
-        return f"{layer[1]}.{layer[2]}.{_MODULES[tuple(module[1:])]}.{torch_leaf}"
-    return f"{_STEMS.get(tuple(module), module[0])}.{torch_leaf}"
 
 
 def _stored(path: tuple[str, ...], leaf: object) -> np.ndarray | jax.Array:
@@ -139,16 +102,11 @@ def head_tensors(params: Mapping[str, object]) -> LazyTensors[np.ndarray]:
     any is, as a weight push plans its chunks (ledger 4370)."""
     from flax.traverse_util import flatten_dict, unflatten_dict
 
-    from dew.interop.decoder_parts import packed_layouts
-    from dew.interop.weights import in_params, native_layouts
-
     # The leaves where they are, in the shapes the release stores, none read.
     variables = {"params": unflatten_dict({path: _stored(path, leaf)
                                            for path, leaf in flatten_dict(dict(params)).items()})}
-    layouts = packed_layouts({layout.name: layout for layout in native_layouts(
-        variables, lambda path: _name(path[1:]), in_params(_path))}, IN_PROJ)
-    return LazyTensors({name: jax.ShapeDtypeStruct(layout.shape, layout.stored_dtype(variables))
-                        for name, layout in layouts.items()}, lambda name: layouts[name].export(variables))
+    layouts = packed_layouts({layout.name: layout for layout in written(ROUTES, variables)}, IN_PROJ)
+    return layout_tensors(layouts, variables)
 
 
 def head_files(bundle: "PretrainedDecision") -> HeadFiles:

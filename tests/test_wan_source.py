@@ -47,8 +47,7 @@ from model_support import attending
 from recorded_runs import assert_arms_as_recorded
 from reference_error import as_given, assert_as_exact
 
-from dew.interop.diffusion import component_tensors, read_transformer, wan_fields, wan_path
-from dew.nn.backbones.wan import WanTransformer
+from dew.interop.diffusion import TRANSFORMERS, component_tensors, read_transformer
 from dew.nn.inputs import DenoisingCondition
 from dew.objectives.diffusion import DiffusionObjective
 
@@ -68,7 +67,7 @@ def arrays(source):
 
 
 def load(source, name):
-    return source_transformer(source, name, WanTransformer, wan_fields, wan_path)
+    return source_transformer(source, name, "wan")
 
 
 @attending("xla")
@@ -113,11 +112,12 @@ def flowing(name: str, *, gradients: bool):
     published name, sorted, concatenated, as tools/wan_worker.py gives them."""
     source = extracted()
     config = json.loads((source / name / "transformer" / "config.json").read_text())
-    params, layouts = read_transformer(component_tensors(source / name, "transformer"), wan_path)
+    published = TRANSFORMERS["wan"]
+    params, layouts = read_transformer(component_tensors(source / name, "transformer"), published.routes)
     tensors = sorted((layout.name.removeprefix("transformer/"), layout) for layout in layouts)
 
     def dew(dtype, inputs) -> dict:
-        model = WanTransformer(**wan_fields(config, dtype=jnp.dtype(dtype).name))
+        model = published.fields(config, dtype=jnp.dtype(dtype).name).value
         held = jax.tree.map(lambda leaf: jnp.asarray(leaf, dtype if dtype == jnp.float64 else leaf.dtype),
                             params)
         times = jnp.asarray(inputs["times"], jnp.float64 if dtype == jnp.float64 else jnp.float32)
