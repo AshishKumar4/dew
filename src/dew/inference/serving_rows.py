@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import secrets
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -19,7 +20,7 @@ from jax.typing import DTypeLike
 from dew.batch import VALIDITY_FIELD, Settled
 from dew.inference.engine import Timed
 from dew.inference.pages import Pages, States
-from dew.inference.prefix_store import Entry, Fetch, next_read
+from dew.inference.prefix_store import Entry, Fetch
 from dew.inference.serving_kernel import Admission, Dense, Paged, Placement, prefix_rows, row_state
 from dew.inference.serving_keys import KeyData
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs
@@ -277,17 +278,24 @@ class Row:
     """What the waiting row reads from the server's prefix store of its prompt (`PagedRows.fetch_ahead`);
     None before that is looked up, and once it is seated."""
 
-    def named(self) -> bool:
-        """Whether the row's prefix pages can be named. A row whose key an earlier program may still be
-        computing has the key's bits in its `salt` once they are there, and the host waits for none (row
-        19533: a submit read them, and waited out the program)."""
-        if not self.unkeyed or isinstance(self.seed, int):
-            return True
-        if isinstance(self.seed, Settled) and not self.seed.is_ready():
-            return False
-        self.salt = hashlib.blake2b(self.salt + np.asarray(self.seed).tobytes(), digest_size=16).digest()
-        self.unkeyed = False
-        return True
+    @property
+    def computing(self) -> bool:
+        """Whether its pages are named under a key some program is still computing."""
+        return self.unkeyed and isinstance(self.seed, Settled) and not self.seed.is_ready()
+
+    def named(self) -> None:
+        """Have the row's prefix pages named, as it is seated or its prefix is looked for in a store. Where
+        its request's key names them too, `salt` takes the key's bits, or, while a program is still computing
+        them, bits no other row has: it shares no prefix then, and the host waits for no key (row 19533: a
+        submit read one, and waited out its program)."""
+        if self.unkeyed:
+            if self.computing:
+                # No store holds pages of that name either.
+                bits, self.fetch = secrets.token_bytes(16), Fetch()
+            else:
+                bits = np.asarray(self.seed).tobytes()
+            self.salt = hashlib.blake2b(self.salt + bits, digest_size=16).digest()
+            self.unkeyed = False
 
     def streamed(self) -> None:
         """Its tokens so far to its ticket's readers (`Ticket.tokens`): a request's first continuation's,
@@ -359,10 +367,6 @@ class DenseRows:
     def fetch_ahead(self, queue: deque[Row], rows: int) -> None:
         """No store keeps a dense row's prefix."""
         del queue, rows
-
-    def awaited(self, queue: deque[Row]) -> None:
-        """A dense row waits for nothing but a slot."""
-        del queue
 
     def table(self, row: Row) -> list[int]:
         return []
@@ -501,26 +505,18 @@ class PagedRows:
         reading: set[Entry] = set()
         for row in list(queue)[:rows]:
             if row.fetch is None:
-                if not row.named():
-                    continue
                 if len(reading) >= self.width * len(self.pages):
                     return
+                if row.computing:
+                    # Its key may be there by its turn (`seat`).
+                    continue
+                row.named()
                 part = self.pages[0]
                 digests = part.names(row.prompt, part.whole(len(row.prompt) - 1), row.salt)
                 shared = max(len(each.shared(row.prompt, row.salt)) for each in self.pages)
                 row.fetch = store.fetch(digests, shared, lambda digest: all(
                     each.holds(digest) for each in self.pages), stateful=self.stateful)
             reading.update(row.fetch.entries)
-
-    def awaited(self, queue: deque[Row]) -> None:
-        """Return once one more of what the `queue`'s requests wait to be seated for is there, a read of the
-        prefix store or a key that names a prefix (`Row.named`), at once where they wait for neither: what a
-        server with nothing else to do waits for."""
-        waiting = list(queue)
-        if next_read(row.fetch for row in waiting) or not self.pages[0].prefix_cache:
-            return
-        if (row := next((row for row in waiting if row.unkeyed), None)) is not None:
-            jax.block_until_ready(row.seed)
 
     def seat(self, queue: deque[Row], free: list[list[int]], room: list[int],
              claimed: Callable[[Row], bool]) -> list[tuple[int, Row]]:
@@ -532,8 +528,7 @@ class PagedRows:
         which no prompt names before it publishes them; so a request whose ticket is no longer `claimed`
         (cancelled while it waited) gives its reservation back before any later prompt names its pages, and
         leaves the queue unseated. A request whose prefix the store is reading, or has still to look for
-        (`fetch_ahead`), or whose key that names it is still computed (`Row.named`), waits for it, the
-        requests after it seated past it in the free slots but one for each
+        (`fetch_ahead`), waits for it, the requests after it seated past it in the free slots but one for each
         that waits, so none takes the seat its read is for. `short` is the pages a part lacked for the request
         that stopped the seating while a slot was free, 0 where none did: the pages a pool that grows takes on
         (`Server._grow_pool`)."""
@@ -541,11 +536,14 @@ class PagedRows:
         taken = [0] * len(free)
         self.short, reading = 0, 0
         for row in list(queue):
-            named = not self.pages[0].prefix_cache or row.named()
-            if named and any(part.waits(row.prompt, row.salt) for part in self.pages):
+            if all(taken[group] >= len(slots) for group, slots in enumerate(free)):
+                break
+            if self.pages[0].prefix_cache:
+                row.named()
+            if any(part.waits(row.prompt, row.salt) for part in self.pages):
                 # Another row writes this prompt's next page in a later step: it reads it once written.
                 continue
-            looked = named and (self.pages[0].store is None or (row.fetch is not None and row.fetch.ready))
+            looked = self.pages[0].store is None or (row.fetch is not None and row.fetch.ready)
             if not looked and not row.ticket.cancelled():
                 reading += 1
                 if len(seated) + reading >= sum(map(len, free)):

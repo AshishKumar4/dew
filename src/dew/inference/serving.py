@@ -114,7 +114,7 @@ from dew.inference.engine import (
     settled,
 )
 from dew.inference.pages import laid
-from dew.inference.prefix_store import Kind, Opening, store_identity
+from dew.inference.prefix_store import Kind, Opening, next_read, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
     SHARED_PAGES_FROM,
@@ -500,8 +500,10 @@ class Server:
         shapes: dict[Kind, Variables] = {"page": page_shapes(self._resident, self._carried, 1)}
         if self._state_shapes is not None:
             shapes["state"] = entry_shapes(self._state_shapes, 1)
+        prefilling = () if self.prefill_mesh is None else self.prefill_mesh.devices.flat
         identity = store_identity(self.model, variables, shapes, progress=progress, alone=not self.pooled,
-                                  prng=self.prng if self.keyed else None, lookahead=rows.pages[0].lookahead)
+                                  prng=self.prng if self.keyed else None, lookahead=rows.pages[0].lookahead,
+                                  devices={*self._landing.device_set, *prefilling})
         return self._agreed("the prefix store", lambda: store.opening(identity, shapes), lambda _: None)[0]
 
     def _use_store(self, opening: Opening | None) -> None:
@@ -1298,8 +1300,8 @@ class Server:
             if self.keyed:
                 # A cached memory rounds by the request's own key (`dew.nn.kv_cache.ROUNDING_KEYS`), so the
                 # state after a prefix is that key's: the prefix is shared only under one key, a
-                # continuation's past its first folded again (`row_keys`). An array's bits are read once
-                # they are there (`Row.named`), by no submit.
+                # continuation's past its first folded again (`row_keys`). An array's bits are read as the
+                # row is seated, where they are there by then (`Row.named`).
                 hasher.update(b"seed" + np.asarray(seed).tobytes() if isinstance(seed, int) else b"key")
                 hasher.update(np.int64(fold).tobytes())
                 if continuation:
@@ -1376,10 +1378,10 @@ class Server:
             holding = any(held["holding"] for held in said)
             if not (holding or any(held["retiring"] for held in said)):
                 # Work is left that no seating took (a request queued after the seating read the queue, or one
-                # whose prefix the store is reading or whose key is still computed) and no slot a step frees:
-                # the next step seats it, no call driving no row (row 17725's review).
+                # whose prefix the store is reading) and no slot a step frees: the next step seats it, no call
+                # driving no row (row 17725's review).
                 self._settle()
-                self.rows.awaited(self._waiting.queue)
+                next_read(row.fetch for row in list(self._waiting.queue))
                 return
             # Requests wait, and no row runs anywhere, the slots they would take held only until the last
             # call's draws there are read or a finished row's state is kept: read them, keep those states,

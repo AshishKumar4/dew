@@ -35,6 +35,7 @@ from typing import Literal, NamedTuple
 from weakref import WeakValueDictionary
 
 import jax
+import jaxlib
 import numpy as np
 from filelock import FileLock
 from flax import linen as nn
@@ -81,14 +82,12 @@ class Fetch:
         return all(entry.reading.done() for entry in self.entries)
 
 
-def next_read(fetches: Iterable[Fetch | None]) -> bool:
-    """Return once one more of `fetches`' reads is done, at once where none is in flight, and whether one
-    was: what a server with nothing else to do waits for."""
-    reading = [entry.reading for fetch in fetches if fetch is not None for entry in fetch.entries
-               if not entry.reading.done()]
-    if reading:
+def next_read(fetches: Iterable[Fetch | None]) -> None:
+    """Return once one more of `fetches`' reads is done, at once where none is in flight: what a server with
+    nothing else to do waits for."""
+    if reading := [entry.reading for fetch in fetches if fetch is not None for entry in fetch.entries
+                   if not entry.reading.done()]:
         wait(reading, return_when=FIRST_COMPLETED)
-    return bool(reading)
 
 
 class NoRoom(OSError):
@@ -389,13 +388,15 @@ def _described(shapes: Variables) -> list[tuple[tuple[int, ...], np.dtype]]:
 
 
 def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind, Variables], *,
-                   progress: Progress, prng: str | None, lookahead: int, alone: bool) -> str:
+                   progress: Progress, prng: str | None, lookahead: int, devices: Iterable[jax.Device],
+                   alone: bool) -> str:
     """The name of everything a prefix's keys depend on but its tokens: the settings of `model`, over a pool
     of whatever size, split over whatever rows, and the code that computes with them; the numerics in effect,
     which a server calls this under as its steps trace (`generation.numerics`, and JAX's own matmul precision,
     which numerics that name no product's leave), and the kernels a block or a run names for its ops
-    (`dew.kernels.use`), whose keys are on par with the picks' and not their bits (row 19529); the point of
-    its run it serves (`progress`); the values of
+    (`dew.kernels.use`), whose keys are on par with the picks' and not their bits (row 19529); the kinds of
+    the `devices` that compute them, for which Dew picks its kernels, and the jaxlib that compiles them; the
+    point of its run it serves (`progress`); the values of
     the `variables` as they are served, an adapter's among them; the PRNG implementation of the rows' keys
     where the cache rounds by them (`prng`, else None); the tokens past a page its keys read
     (`dew.inference.pages.Pages.lookahead`); and the `shapes` an entry's leaves take. Refused where a setting
@@ -411,8 +412,9 @@ def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind,
     assert isinstance(model, Layered), "a paged model declares its cache's layout"
     alike = model.with_kv_cache(dataclasses.replace(model.kv_cache, pages=None, groups=1))
     point = jax.device_get(progress) if alone else collective_host(progress, phase="the served progress")
+    kinds = sorted({(device.platform, device.device_kind) for device in devices})
     settings = [alike, numerics(), jax.config.jax_default_matmul_precision, _cache.KERNEL_CHOICES.value,
-                point, prng, lookahead]
+                kinds, jaxlib.__version__, point, prng, lookahead]
     try:
         served = stated(settings, "a prefix store's settings", installed=True)
     except Unestablished as refused:

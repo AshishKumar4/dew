@@ -542,8 +542,9 @@ def test_a_served_memorys_prefix_is_its_rounding_streams_alone(network, weight_o
     assert (reused(2) > 0) is not stochastic
     assert reused(1) > 0
     # Under a key given as an array too, by its bits: another array of the same ones reuses its prefix.
-    assert (reused(jax.random.key(7)) > 0) is not stochastic
-    assert reused(jax.random.key(7)) > 0
+    seventh, again = jax.block_until_ready([jax.random.key(7), jax.random.key(7)])
+    assert (reused(seventh) > 0) is not stochastic
+    assert reused(again) > 0
 
 
 def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
@@ -681,11 +682,11 @@ def test_a_served_memory_rounds_its_moving_gradients_from_its_requests_stream(me
         assert not np.array_equal(likelihoods(moved), likelihoods(first))
 
 
-def test_a_request_under_a_key_still_computed_holds_up_no_other():
+def test_a_request_under_a_key_still_computed_is_served_waiting_for_none(monkeypatch):
     """A request whose key an earlier program is still computing, to a server that names its prefixes by it:
-    its submit reads nothing of the key, the request after it is served while it waits for its own, and once
-    the key is there it draws what it draws alone (row 19533: the submit read the key, so it and every request
-    after it waited out the program)."""
+    it is seated at once, reads nothing of the key and so shares no prefix, and draws what it draws alone;
+    the same key once computed shares its prefix again (row 19533: the submit read the key, so it waited out
+    the program)."""
     pytest.importorskip("qwix")
     from model_support import Digits
     from serving_support import assert_same_draws
@@ -694,33 +695,27 @@ def test_a_request_under_a_key_still_computed_holds_up_no_other():
     from dew.quantization import Quantization
     from dew.sampling import Sampling
 
-    class InFlight:
-        """A key's data before its program has run: read, it would make the host wait."""
-
-        def is_ready(self) -> bool:
-            return False
-
-        def __array__(self, dtype=None, copy=None):
-            raise AssertionError("the host read a key still being computed")
-
     model = decoder().clone(max_seq_len=64)
     params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     task = TextGeneration(model, params, RunProcessor(Digits()),
                           sampling=Sampling(temperature=0, eos_token_ids=12)).quantized(
         Quantization(patterns=(INNER,), bwd_qtype="int8", bwd_stochastic_rounding="uniform"))
     server = Server.from_task(task, slots=2, capacity=64, cache=PagedKV(page_size=16, prefix_cache=True))
-    prompt, in_flight = "1" * 20, InFlight()
-    waiting = server._enqueued(prompt, 4, in_flight, 0)
-    beside = server.submit("12", 4, key=3)
-    for _ in range(12):
-        server.step()
-    assert_same_draws(beside.result(timeout=0), task("12", 4, key=3))
-    row, = server._waiting.queue
-    assert row.seed is in_flight and not waiting.done()
-    key = jax.random.key(5)
-    row.seed = jax.random.key_data(key)
-    server.run()
-    assert_same_draws(waiting.result(), task(prompt, 4, key=key))
+    prompt, key = "1" * 33, jax.block_until_ready(jax.random.key(5))
+    alone = task(prompt, 2, key=key)
+
+    def reused() -> int:
+        before = server.prefix_hits
+        (own,) = server(prompt, 2, key=key)
+        assert_same_draws(own, alone)
+        return server.prefix_hits - before
+
+    assert reused() == 0 and reused() > 0
+    with monkeypatch.context() as computing:
+        # Every array as one a program is still computing.
+        computing.setattr(type(jax.random.key_data(key)), "is_ready", lambda array: False)
+        assert reused() == 0
+    assert reused() > 0
 
 
 NORMED_RUNG = "minimal_with_normed_delta_proj_scan_and_conv"

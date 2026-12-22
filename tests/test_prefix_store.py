@@ -8,6 +8,7 @@ import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -228,10 +229,11 @@ def test_a_reload_whose_store_cannot_open_leaves_the_server_on_the_weights_it_ha
 
 
 def test_a_stores_directory_is_named_by_all_that_its_keys_depend_on():
-    """A model's settings, the precision, the kernels named for its ops and the point of its run it is served
-    at, its weights' values, the tokens past a page its keys read, the implementation its rounding keys are
-    of and the shapes a page takes each name another directory, as does a function the model holds by what
-    it closes over, and an equal model over equal weights the same one, whatever pool its cache is laid in."""
+    """A model's settings, the precision, the kernels named for its ops, the kind of its devices and the point
+    of its run it is served at, its weights' values, the tokens past a page its keys read, the
+    implementation its rounding keys are of and the shapes a page takes each name another directory, as
+    does a function the model holds by what it closes over, and an equal model over equal weights the same
+    one, whatever pool its cache is laid in."""
     def scaled(by):
         return lambda value: value * by
 
@@ -239,8 +241,10 @@ def test_a_stores_directory_is_named_by_all_that_its_keys_depend_on():
     shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.float32)}}
     wider = {"page": {"key": jax.ShapeDtypeStruct((1, 8, 4), np.float32)}}
     named = functools.partial(store_identity, task.model, task.variables, shapes, progress=END, prng=None,
-                              lookahead=0, alone=True)
-    of = functools.partial(store_identity, shapes=shapes, progress=END, prng=None, lookahead=0, alone=True)
+                              lookahead=0, devices=jax.devices(), alone=True)
+    of = functools.partial(store_identity, shapes=shapes, progress=END, prng=None, lookahead=0,
+                           devices=jax.devices(), alone=True)
+    gpus = [SimpleNamespace(platform="gpu", device_kind=kind) for kind in ("NVIDIA H100", "NVIDIA B200")]
     nudged = jax.tree.map(lambda leaf: leaf.at[(0,) * leaf.ndim].add(1e-3), task.variables)
     pooled = served("attention").model
     pooled = pooled.with_kv_cache(dataclasses.replace(pooled.kv_cache, page_size=4, pages=80, groups=2))
@@ -250,7 +254,7 @@ def test_a_stores_directory_is_named_by_all_that_its_keys_depend_on():
         task.model.clone(rope_theta=5000.0), task.model.clone(dtype=jnp.bfloat16),
         *(Scaled(vocab_size=16, scale=scale) for scale in (jnp.negative, scaled(2.0), scaled(3.0))))),
         named(progress=Progress(jnp.int32(1))), named(progress=Progress(jnp.int32(2))),
-        named(prng="threefry2x32"), named(lookahead=2), of(
+        named(prng="threefry2x32"), named(lookahead=2), *(named(devices=[gpu]) for gpu in gpus), of(
             task.model, task.variables, shapes=wider), of(task.model, nudged)]
     with run_precision(Numerics(forms="accurate")):
         names.append(named())
@@ -272,8 +276,8 @@ def test_a_quantized_models_directory_is_its_recipes():
     task = served("attention")
     shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.float32)}}
     models = [task.model, *(Quantization(weight_only=only).apply(task.model) for only in (True, False))]
-    names = {store_identity(model, task.variables, shapes, progress=END, prng=None, lookahead=0, alone=True)
-             for model in models}
+    names = {store_identity(model, task.variables, shapes, progress=END, prng=None, lookahead=0,
+                            devices=jax.devices(), alone=True) for model in models}
     assert len(names) == 3
 
 
