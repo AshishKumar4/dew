@@ -3,7 +3,6 @@ compiled behind its steps, the rows and pieces a step admits beside a prefill me
 several processes; each request drawing what it draws alone."""
 
 import functools
-from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -31,24 +30,25 @@ def test_a_server_prepares_its_prefills_on_a_mesh_of_their_own_running_none():
     alone."""
     from process_support import compiled_while
 
-    class Watched(Server):
-        """A server that keeps the prefills it runs, by their sizes."""
-
-        prefilled: ClassVar[list] = []
-
-        def _prefilled_apart(self, admission, size):
-            self.prefilled.append(size)
-            return super()._prefilled_apart(admission, size)
-
     lone = task(capacity=64)
-    server = Watched.from_task(lone, slots=2, capacity=64, admission=1,
-                               prefill_mesh=MeshSpec(fsdp=2).build(jax.devices()[1:3]))
+    server = Server.from_task(lone, slots=2, capacity=64, admission=1,
+                              prefill_mesh=MeshSpec(fsdp=2).build(jax.devices()[1:3]))
+    apart = server.programs.apart
+    assert apart is not None
+    prefilled, runs = apart.prefilled, []
+
+    def watched(*call, onto):
+        """The prefill, each run of it kept."""
+        runs.append(call)
+        return prefilled(*call, onto=onto)
+
+    apart.prefilled = watched
     server.prepare([len(PROMPTS[0])])
-    assert not Watched.prefilled
+    assert not runs
     with compiled_while(Server, "step") as compiled:
         ticket = server.submit(PROMPTS[0], 8, key=0)
         server.run()
-    assert len(Watched.prefilled) == 1
+    assert len(runs) == 1
     assert not [name for name in compiled if "step" in name or "prefill" in name], compiled
     assert_same_draws(ticket.result(), lone(PROMPTS[0], 8, key=0))
 
@@ -82,7 +82,7 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     assert (reports[1]["shared"] > 0) == paged
 
 
-def long_rows(slots: int, kind: type[Server] = Server, **options):
+def long_rows(slots: int, **options):
     """A greedy task over rows of twice the measured crossover's capacity (`SHARED_PAGES_FROM`), a server of
     `slots` of them whose caller names no cache, one prompt admitted a step, and a request a slot: a prompt a
     little short of the crossover, whose draws reach past every slot's first pages."""
@@ -90,7 +90,7 @@ def long_rows(slots: int, kind: type[Server] = Server, **options):
 
     capacity = 2 * SHARED_PAGES_FROM
     lone = task(Sampling(temperature=0.0), capacity=capacity)
-    server = kind.from_task(lone, slots=slots, capacity=capacity, decode_steps=4, admission=1, **options)
+    server = Server.from_task(lone, slots=slots, capacity=capacity, decode_steps=4, admission=1, **options)
     return lone, server, [(str(key + 1) * (SHARED_PAGES_FROM - 8), 24) for key in range(slots)]
 
 
@@ -133,9 +133,9 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
     any size; prepared for none, each next size compiles behind the steps in turn."""
     from process_support import compiled_while
 
-    from dew.inference import serving, serving_caches
+    from dew.inference import serving_caches, serving_sizes
 
-    for module in (serving, serving_caches):
+    for module in (serving_sizes, serving_caches):
         monkeypatch.setattr(module, "SHARED_PAGES_FROM", 256)
     lone = task(Sampling(temperature=0.0), capacity=1024)
     server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1)
@@ -153,8 +153,8 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
             # row then takes its pages of the larger pool.
             server.step()
             server.step()
-            if server._ahead is not None:
-                server._ahead[1].join()
+            if server.programs.ahead is not None:
+                server.programs.ahead[1].join()
             server.run()
             grown.append(pool.count)
             for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
@@ -173,21 +173,22 @@ def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles():
 
     compiling, released = threading.Event(), threading.Event()
 
-    class Paused(Server):
-        """A server whose larger pool's compile, holding what it was given, waits for its release."""
+    lone, server, requests = long_rows(2)
+    made = server.programs.made
 
-        def _programs(self, model, shapes, weights):
-            if threading.current_thread().name == "serving-pool-ahead":
-                compiling.set()
-                released.wait()
-            return super()._programs(model, shapes, weights)
+    def paused(model, shapes, weights):
+        """The programs over a larger pool, whose compile, holding what it was given, waits for a release."""
+        if threading.current_thread().name == "serving-pool-ahead":
+            compiling.set()
+            released.wait()
+        return made(model, shapes, weights)
 
-    lone, server, requests = long_rows(2, kind=Paused)
+    server.programs.made = paused
     server.variables = jax.tree.map(jnp.copy, server.variables)
     held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.variables)]
-    server._compile_ahead(2 * paged_rows(server).pages[0].count)
-    assert server._ahead is not None and compiling.wait(60)
-    _, behind, _ = server._ahead
+    server.programs.compile_ahead(2 * paged_rows(server).pages[0].count)
+    assert server.programs.ahead is not None and compiling.wait(60)
+    _, behind, _ = server.programs.ahead
     ticket = server.submit(requests[0][0][:200], 4, key=0)
     server.run()
     ticket.result()
@@ -222,8 +223,8 @@ def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_wai
     # Both rows seated, one a step: the pool is held whole.
     server.step()
     server.step()
-    assert server._ahead is not None
-    _, _, compiled_ahead = server._ahead
+    assert server.programs.ahead is not None
+    _, _, compiled_ahead = server.programs.ahead
     compiled_ahead.result()
     with compiled_on_this_thread() as compiled:
         server.run()
@@ -242,28 +243,27 @@ def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_wai
 def test_a_row_reaching_further_waits_on_no_decoding_step_to_compile():
     """A server that prepared nothing, whose row draws past the slots its first decoding steps read: each step
     runs one already compiled, that of every slot until the shorter one its rows need has compiled behind it
-    (`Server._decode_ahead`), and the row draws what it draws alone."""
-    class Watched(Server):
-        """A server that keeps the decoding steps it would have waited on."""
+    (`Programs.call_ahead`), and the row draws what it draws alone."""
+    lone, server, requests = long_rows(1)
+    read_to, waited = server.sizes.read_to, []
 
-        waited: ClassVar[list[tuple[int, int]]] = []
+    def watched(said, *, counted):
+        """What the next decoding step reads, kept where a step waits on it."""
+        held = read_to(said, counted=counted)
+        if held not in {*server.programs.over.decodes, (server.capacity, 1)}:
+            waited.append(held)
+        return held
 
-        def _read_to(self, said, *, counted):
-            held = super()._read_to(said, counted=counted)
-            if held not in {*self._over.decodes, (self.capacity, 1)}:
-                self.waited.append(held)
-            return held
-
-    lone, server, requests = long_rows(1, kind=Watched)
+    server.sizes.read_to = watched
     prompt, budget = requests[0]
     for key, text in enumerate((prompt, prompt[:100])):
         ticket = server.submit(text, budget, key=key)
         server.run()
         assert_same_draws(ticket.result(), lone(text, budget, key=key))
-        if server._behind is not None:
-            server._behind[1].result()
-    assert not Watched.waited
-    reaches = {call.placement.reach for call in server._calls.values() if call.admission is None}
+        if server.programs.behind is not None:
+            server.programs.behind[1].result()
+    assert not waited
+    reaches = {call.placement.reach for call in server.programs.calls.values() if call.admission is None}
     assert None in reaches and len(reaches) > 1
 
 
@@ -320,9 +320,9 @@ def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_lo
     limit = sum(admission_bytes(whole, 1, width) for width in (560, 64)) // 2
     with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
         tight = served()
-    sizes = {call.size for call in tight._calls.values() if call.size is not None}
+    sizes = {call.size for call in tight.programs.calls.values() if call.size is not None}
     assert max(size.piece.width for size in sizes) < 560
-    assert all(sum(tight._over.placed[size][0]) <= limit for size in sizes)
+    assert all(sum(tight.programs.over.placed[size][0]) <= limit for size in sizes)
     assert max(size.rows for size in sizes) > 1
 
 
@@ -340,7 +340,7 @@ def test_a_server_cuts_its_pieces_below_a_tile_where_its_devices_have_room_for_n
         server = Server.from_task(lone, slots=2, capacity=1024, cache=cache)
         tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
         server.run()
-    assert max(call.size.piece.width for call in server._calls.values() if call.size is not None) < 64
+    assert max(call.size.piece.width for call in server.programs.calls.values() if call.size is not None) < 64
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
 
@@ -357,13 +357,13 @@ def test_a_server_reads_its_devices_room_at_each_admission():
 
     def together() -> int:
         """The most prompts one step admitted of four that wait."""
-        server._calls.clear()
+        server.programs.calls.clear()
         prompts = [str(digit) * 40 for digit in range(1, 5)]
         tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
         server.run()
         for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
             assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
-        return max(call.size.rows for call in server._calls.values() if call.size is not None)
+        return max(call.size.rows for call in server.programs.calls.values() if call.size is not None)
 
     assert together() == 4
     limit = sum(admission_bytes(server, rows, 40) for rows in (1, 4)) // 2
@@ -375,11 +375,11 @@ def test_a_server_reads_its_devices_room_at_each_admission():
 
     def widest() -> int:
         """The widest piece one long prompt went in."""
-        server._calls.clear()
+        server.programs.calls.clear()
         ticket = server.submit(prompt, 4, key=0)
         server.run()
         assert_same_draws(ticket.result(), lone(prompt, 4, key=0))
-        return max(call.size.piece.width for call in server._calls.values() if call.size is not None)
+        return max(call.size.piece.width for call in server.programs.calls.values() if call.size is not None)
 
     limit = sum(admission_bytes(server, 1, width) for width in (64, len(prompt))) // 2
     with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
@@ -408,7 +408,7 @@ def test_a_prepared_server_compiles_nothing_to_learn_that_its_prompts_do_not_fit
             tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
             server.run()
     assert not compiled, compiled
-    assert max(call.size.rows for call in server._calls.values() if call.size is not None) == fits
+    assert max(call.size.rows for call in server.programs.calls.values() if call.size is not None) == fits
     for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
         assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
 
@@ -461,14 +461,14 @@ def test_a_prompt_no_cut_makes_room_for_beside_a_prefill_mesh_fails_after_few_st
 
     lone = task(Sampling(temperature=0.0), capacity=1024)
     serving = functools.partial(beside_a_prefill_device, lone, slots=2)
-    shortest = sum(serving()._terms(AdmittedSize(1, Piece(1, 1)))[1])
+    shortest = sum(serving().programs.terms(AdmittedSize(1, Piece(1, 1)))[1])
     with stand_in_gpus(jax.devices()[:1], shortest - 1, share=1.0):
         server = serving()
         ticket = server.submit("7" * 500, 4, key=0)
         server.run()
         with pytest.raises(MemoryError):
             ticket.result()
-    assert len({size.piece.width for size in server._over.placed}) <= 3
+    assert len({size.piece.width for size in server.programs.over.placed}) <= 3
 
 
 def test_a_step_takes_the_rows_its_devices_come_to_have_room_for():
@@ -533,9 +533,9 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
         for key in range(2):
             server.submit(str(key + 1) * (SHARED_PAGES_FROM - 8), 24, key=key)
         # Both rows seated, which hold the pool whole: its next size compiles behind the steps.
-        while server._ahead is None:
+        while server.programs.ahead is None:
             server.step()
-        _, _, compiled_ahead = server._ahead
+        _, _, compiled_ahead = server.programs.ahead
         compiled_ahead.result()
         server.run()
         assert pool.count > opened
@@ -560,7 +560,7 @@ def test_a_prefill_mesh_counts_the_rows_it_is_lent_as_placed_there():
     unread = {"params": {**lone.variables["params"], "unread": jnp.zeros((1 << 22,), jnp.float32)}}
     server = Server.from_task(lone.bind(unread), slots=2, capacity=1024, chunk=64,
                               prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
-    (fresh, _), (going_on, _) = (server._terms(AdmittedSize(1, piece)) for piece in (
+    (fresh, _), (going_on, _) = (server.programs.terms(AdmittedSize(1, piece)) for piece in (
         Piece(64, 64), Piece(64, 1024, continues=True)))
     held = jax.tree_util.tree_leaves_with_path(allocated_cache(lone.model, lone.variables, 1))
     lent = sum(leaf.nbytes for path, leaf in held if leaf_name(path) in ("cached_key", "cached_value"))
@@ -580,13 +580,13 @@ def test_a_server_beside_a_prefill_mesh_admits_what_its_own_devices_have_room_fo
     prompts = [str(1 + at) * 40 for at in range(4)]
     serving = functools.partial(beside_a_prefill_device, lone, slots=4)
     roomy = serving()
-    one, four = (sum(roomy._terms(AdmittedSize(rows, Piece(64, 64)))[1]) for rows in (1, 4))
+    one, four = (sum(roomy.programs.terms(AdmittedSize(rows, Piece(64, 64)))[1]) for rows in (1, 4))
     assert one < four
     with stand_in_gpus(jax.devices()[:1], four - 1, share=1.0):
         server = serving()
         tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
         server.run()
-    assert max(call.size.rows for call in server._calls.values() if call.size is not None) < 4
+    assert max(call.size.rows for call in server.programs.calls.values() if call.size is not None) < 4
     for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
         assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
 
@@ -657,12 +657,12 @@ def test_a_reload_that_cannot_place_its_weights_leaves_the_server_on_those_it_ha
     running = server.submit(PROMPTS[0], 12, key=0)
     for _ in range(4):
         server.step()
-    held, full = server._apart, Full(mesh, None, server.variables)
+    held, full = server.programs.apart, Full(mesh, None, server.variables)
     assert held is not None
-    server._apart = full
+    server.programs.apart = full
     with pytest.raises(MemoryError):
         server.reload(new.variables)
-    server._apart = held
+    server.programs.apart = held
     after = [server.submit(prompt, 6, key=key) for key, prompt in enumerate(PROMPTS[1:3], 1)]
     server.run()
     assert_same_draws(running.result(), lone(PROMPTS[0], 12, key=0))
@@ -684,11 +684,11 @@ def test_a_server_prepared_as_a_larger_pool_compiles_takes_that_pool():
     lone, server, requests = long_rows(2)
     (pool,) = paged_rows(server).pages
     part = 2 * pool.count
-    server._compile_ahead(part)
-    assert server._ahead is not None
-    _, _, ahead = server._ahead
+    server.programs.compile_ahead(part)
+    assert server.programs.ahead is not None
+    _, _, ahead = server.programs.ahead
     server.prepare([len(prompt) for prompt, _ in requests])
-    assert server._ahead is None and server._ready[part] is ahead.result()
+    assert server.programs.ahead is None and server.programs.ready[part] is ahead.result()
     with compiled_while(Server, "step") as compiled:
         tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
         server.run()

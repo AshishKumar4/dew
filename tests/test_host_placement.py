@@ -519,8 +519,8 @@ def test_a_prefill_mesh_keeps_a_lookup_table_in_host_memory_as_its_server_does()
                               prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
     prompts = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
     for reloads in range(2):
-        assert server._apart is not None
-        kept = [leaf for leaf in jax.tree.leaves(server._apart.variables) if on_host(leaf)]
+        assert server.programs.apart is not None
+        kept = [leaf for leaf in jax.tree.leaves(server.programs.apart.variables) if on_host(leaf)]
         assert len(kept) == len(tables)
         tickets = [server.submit(prompt, 8, key=key) for key, prompt in enumerate(prompts)]
         server.run()

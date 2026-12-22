@@ -489,6 +489,15 @@ class PagedRows:
         """The pages that hold a row's first `slots` slots."""
         return -(-slots // self.pages[0].size)
 
+    def wanted(self, short: int, held: int | None = None) -> int:
+        """The pages a group's part of a growing pool holds to take on `short` more than `held`, its own where
+        None: doubled until it does, so a pool grows a handful of times over a server's life, at most its most
+        (`most`)."""
+        held = wanted = self.pages[0].count if held is None else held
+        while wanted < held + short and wanted < self.most:
+            wanted *= 2
+        return min(wanted, self.most)
+
     def grow(self, row: Row) -> bool:
         """Give `row` the pages its next call's writes reach (`Row.due`), whether its group's part had them;
         it holds as many as it did where not."""

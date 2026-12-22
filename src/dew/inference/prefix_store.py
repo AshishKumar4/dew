@@ -78,6 +78,8 @@ class Fetch:
     """What a waiting request reads from the store (`PrefixStore.fetch`)."""
 
     entries: tuple[Entry, ...] = ()
+    pages: int = 0
+    """The full pages the prompt shares once every read is done and found."""
 
     @property
     def ready(self) -> bool:
@@ -177,7 +179,7 @@ class PrefixStore:
                                             if not holds(digest)]
         if stateful and deep > shared:
             wanted.append(("state", digests[deep - 1]))
-        return Fetch(tuple(self._entry(kind, digest) for kind, digest in wanted))
+        return Fetch(tuple(self._entry(kind, digest) for kind, digest in wanted), deep)
 
     def _entry(self, kind: Kind, digest: bytes) -> Entry:
         """The entry of `digest`, its read shared by every request that wants it."""

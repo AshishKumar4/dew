@@ -191,7 +191,7 @@ def test_a_dense_server_steps_to_its_rows_reach_where_its_layers_work_over_each_
     server.prepare([len(prompt) for prompt, _ in requests])
     tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
     server.run()
-    reaches = {call.placement.reach for call in server._calls.values()}
+    reaches = {call.placement.reach for call in server.programs.calls.values()}
     assert reaches == {None if kind == "attention" else SHARED_PAGES_FROM}
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone([prompt], budget, key=key))

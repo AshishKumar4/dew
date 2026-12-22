@@ -420,6 +420,33 @@ def test_a_warm_up_within_a_block_compiling_at_once_is_refused():
     assert server.programs == ()
 
 
+def test_a_dropped_server_frees_its_cache_at_once():
+    """A server nothing names any more frees its cache as its last name goes, not once Python's cycle
+    collector runs, so one built over the same name, or a trainer's step after it, has the room."""
+    import gc
+    import weakref
+
+    from model_support import decoder, initialized
+
+    from dew.inference import Server, TextGeneration
+    from dew.sampling import Sampling
+
+    model = decoder("attention").clone(max_seq_len=64)
+    server = Server.from_task(TextGeneration(model, initialized(model, jnp.ones((1, 4), jnp.int32)),
+                                             sampling=Sampling(temperature=0.0)), slots=2, capacity=64)
+    server.submit([1, 2, 3], 4, key=0)
+    server.run()
+    held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.cache)]
+    assert held
+    gc.collect()
+    gc.disable()
+    try:
+        del server
+        assert not any(leaf() is not None for leaf in held)
+    finally:
+        gc.enable()
+
+
 def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
     """`engine.reloaded` places each leaf straight into its server's format (`formats`, a one-row server's
     depth-contiguous kernels), cast to the served dtype in that one write: a trainer's fp32 kernel lands in
