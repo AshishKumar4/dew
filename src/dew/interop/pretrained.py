@@ -1314,7 +1314,7 @@ class _Options:
             if codec is None:
                 raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; "
                                  "this source states no quantization")
-            if codec.input_scale_dtype is not None and (held := headers()) is not None:
+            if quantized_loads.rounds_inputs(codec, self.dtype) and (held := headers()) is not None:
                 quantized_loads.refuse_rounded_inputs(held, codec, self.dtype)
 
 
@@ -2071,11 +2071,13 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
                                overrides=options.overrides, prediction_depths=options.prediction_depths)
         weight_source = source.component(component.weights_folder)
 
+        config_root = root
+
         def headers() -> Mapping[str, unread.Stored] | None:
             held = sources.stored_tensors(weight_source, config_root)
-            return None if held is None else component.own_tensors(held)
+            return None if held is None else _routed_tensors(component.own_tensors(held), routed, pinned,
+                                                             config_root, options, weights=False)
 
-        config_root = root
         options.refuse_unserved(routed, headers)
         forwarded = isinstance(routed.route, TorchRoute)
         reads_shared = not forwarded or bool(head_source.weight_file is None and component.tensor_prefix)
@@ -2258,6 +2260,26 @@ def _kept_tensors(tensors: Mapping[str, unread.Stored], config: Mapping[str, obj
     return LazyTensors(kept_specs, tensors.__getitem__)
 
 
+def _routed_tensors(tensors: Mapping[str, unread.Stored], routed: RoutedSource,
+                    configured: sources.SourceReference, root: Path, options: _Options, *,
+                    weights: bool) -> Mapping[str, unread.Stored]:
+    """`tensors`, a native source's as it stores them, as `routed`'s translation reads them, each file beside
+    them read whole or, without `weights`, by its header alone: its sidecars' and a bundle's folders' among
+    them (`configured`'s), none of a prediction depth the load discards, and a wrapper's language model's
+    alone, under its text family's names, where that is taken alone."""
+    config, route, language, _ = routed
+    tensors = sources.with_sidecars(tensors, decoders.sidecars(config), configured, root, weights=weights)
+    if language is None and (isinstance(route, WrapperRoute) or decoders.bundles(config)):
+        # A bundle's folders' tensors, read whole or, its language model alone, retained by name.
+        tensors = _with_folder_tensors(tensors, config, configured, root, weights=weights)
+    if options.prediction_depths is not None:
+        # Before a wrapper's language model is taken out of it, by the wrapper's own names: a discarded
+        # depth's spellings are neither read nor compared (`_language_model_tensors`).
+        held = route if language is None else WrapperRoute(language)
+        tensors = _kept_tensors(tensors, config, held, options.prediction_depths)
+    return tensors if language is None else _language_model_tensors(tensors, language)
+
+
 def _load_native_source(source: sources.SourceReference, root: Path, options: _Options, *,
                         gguf_file: str | None = None, component: NativeComponent | None = None,
                         tensors: Mapping[str, unread.Stored] | None = None,
@@ -2303,7 +2325,8 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
                                overrides=options.overrides, prediction_depths=options.prediction_depths,
                                inventory=inventory, folders=lambda raw: _with_folders(raw, configured, root))
         options.refuse_another(name_or_dir, *_routed_kinds(routed.route))
-        options.refuse_unserved(routed, headers)
+        options.refuse_unserved(routed, lambda: None if (held := headers()) is None else _routed_tensors(
+            held, routed, configured, root, options, weights=False))
     config, route, language, released = routed
     if isinstance(route, TorchRoute):
         return _torch_forward(configured, root, options, route.admitted), False
@@ -2315,18 +2338,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
         tensors = sources.load_shards(directory)
     if mamba_ssm:
         tensors = mamba2.tensors_from_mamba_ssm(tensors)
-    tensors = sources.with_sidecars(tensors, decoders.sidecars(config), configured, root,
-                                    weights=options.weights)
-    if language is None and (isinstance(route, WrapperRoute) or decoders.bundles(config)):
-        # A bundle's folders' tensors, read whole or, its language model alone, retained by name.
-        tensors = _with_folder_tensors(tensors, config, configured, root, weights=options.weights)
-    if options.prediction_depths is not None:
-        # Before a wrapper's language model is taken out of it, by the wrapper's own names: a discarded
-        # depth's spellings are neither read nor compared (`_language_model_tensors`).
-        held = route if language is None else WrapperRoute(language)
-        tensors = _kept_tensors(tensors, config, held, options.prediction_depths)
-    if language is not None:
-        tensors = _language_model_tensors(tensors, language)
+    tensors = _routed_tensors(tensors, routed, configured, root, options, weights=options.weights)
     translated = _translated(config, route, tensors, directory, options)
     model, variables, record, built, layouts, retained, export_adapter, drawn = translated.built
     quantized, scale_dtype = translated[1:]

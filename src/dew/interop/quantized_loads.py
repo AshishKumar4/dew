@@ -111,6 +111,12 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     return held
 
 
+def rounds_inputs(quantization: SourceQuantization, dtype: DTypeLike) -> bool:
+    """Whether a packed load computing in `dtype` may round an input its source quantized twice
+    (`refuse_rounded_inputs`), which its tensors tell."""
+    return quantization.input_scale_dtype is not None and np.dtype(dtype) != np.dtype(jnp.bfloat16)
+
+
 def refuse_rounded_inputs(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization,
                           dtype: DTypeLike) -> None:
     """Refuse a packed load (`packed_banks`) computing in another `dtype` than bfloat16 of a weight whose
@@ -118,7 +124,7 @@ def refuse_rounded_inputs(tensors: Mapping[str, unread.Stored], quantization: So
     quantizes none), read off `tensors`' headers or the tensors themselves. A packed product rounds its rows
     to bfloat16 (`dew.nn.dense.Dense._packed`), so an input its layer quantized and dequantized in another
     dtype would round twice, which its source's product does not."""
-    if quantization.input_scale_dtype is None or np.dtype(dtype) == np.dtype(jnp.bfloat16):
+    if not rounds_inputs(quantization, dtype):
         return
     for name in sorted(quantization.names(tensors)):
         if (quantization.input_kind(name) != 'none'
