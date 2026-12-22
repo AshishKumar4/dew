@@ -43,7 +43,6 @@ from dew.interop.config_records import HF_METADATA, NativeFields, native_fields
 from dew.interop.decoder_config import read_only
 from dew.interop.decoder_parts import (
     IGNORED_FIELDS,
-    NO_AUDIO,
     SERIALIZED_TEXT_FIELDS,
     DecoderFamily,
     DecoderFields,
@@ -63,6 +62,7 @@ from dew.interop.decoder_parts import (
     record_int,
     refuse,
     spelled,
+    wrapper_record,
 )
 from dew.interop.layouts import Config, Renames, Route, Slot, Table
 from dew.interop.towers.inkling import translate_inkling_projector_config, translate_inkling_vision_config
@@ -623,13 +623,12 @@ def _inkling2_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrappe
     vision = bool(hf_config.get('vision_config'))
     used.update(('image_token_id', 'vision_config'))
     family = _SMALL[0] if hf_config.get('model_type') in _SMALL else 'inkling2_loop'
-    return {'model_type': family, 'text_model_type': family, 'text': text,
-            'tower': translate_inkling_vision_config(hf_config) if vision else None,
-            'projector': translate_inkling_projector_config(hf_config, width) if vision else None,
-            'image_token_id': (_records.integer(hf_config.get('image_token_id', IMAGE_TOKEN),
-                                                'image_token_id') if vision else None),
-            'tokens_per_image': None, 'video_token_id': None, 'extra_placeholder_ids': (),
-            'text_unprefixed': ('llm.',), **NO_AUDIO}
+    fields = wrapper_record(
+        family, text, translate_inkling_vision_config(hf_config) if vision else None,
+        translate_inkling_projector_config(hf_config, width) if vision else None,
+        _records.integer(hf_config.get('image_token_id', IMAGE_TOKEN), 'image_token_id') if vision else None)
+    fields['text_unprefixed'] = ('llm.',)
+    return fields
 
 
 IMAGE_TOKEN = 200054

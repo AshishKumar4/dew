@@ -7,6 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- MiMo-V2.6's image processor takes an image as a path, a URL, base64 or its encoded bytes, as Inkling 2's
+  does, turns a photo upright by its EXIF orientation, and lays a transparent image over white, each as
+  vLLM loads one. It took only arrays and PIL images, and read a rotated photo on its side.
 - A served row takes its pages as its draws reach them, as vLLM's blocks are taken, so short requests hold
   short rows; a pool whose `PagedKV` names no `pages` starts at every slot's crossover of pages and doubles
   as its rows need, and a pool at its most preempts the row seated last, which prefills its prompt and draws

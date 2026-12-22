@@ -40,7 +40,6 @@ from dew.interop.decoder_parts import (
     DEEPSEEK_ROUTES,
     DEFAULT_MAX_SEQ_LEN,
     MOE_NAMES,
-    NO_AUDIO,
     PLAIN_SPELLING,
     SERIALIZED_ENCODER_FIELDS,
     SERIALIZED_TEXT_FIELDS,
@@ -55,6 +54,7 @@ from dew.interop.decoder_parts import (
     WrapperFields,
     declared_depths,
     in_trunk,
+    kind_a_layer,
     layer_depth,
     prediction_routes,
     read_partial_rope,
@@ -65,6 +65,7 @@ from dew.interop.decoder_parts import (
     refuse_export,
     spelled,
     translated,
+    wrapper_record,
     yarn_record,
 )
 from dew.interop.layouts import (
@@ -510,13 +511,10 @@ def _kimi_k25_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrappe
     width = record_int(text, 'emb_features')
     image = hf_config.get('image_token_id', hf_config.get('media_placeholder_token_id', 163605))
     video = hf_config.get('video_token_id')
-    return {'model_type': 'kimi_k25', 'text_model_type': text_type, 'text': text,
-            'tower': translate_moonvit_config(hf_config),
-            'projector': translate_moonvit_projector_config(hf_config, width),
-            'image_token_id': record_int({'image_token_id': image}, 'image_token_id'),
-            'tokens_per_image': None,
-            'video_token_id': None if video is None else record_int(hf_config, 'video_token_id'),
-            'extra_placeholder_ids': (), **NO_AUDIO}
+    return wrapper_record('kimi_k25', text, translate_moonvit_config(hf_config),
+                          translate_moonvit_projector_config(hf_config, width),
+                          record_int({'image_token_id': image}, 'image_token_id'), text_type=text_type,
+                          video=None if video is None else record_int(hf_config, 'video_token_id'))
 
 
 # DeepSeek V4's three attention kinds, each with the compressor it runs
@@ -566,15 +564,8 @@ def _v4_layer_types(hf_config: Mapping[str, object], layers: int,
                  + ['compressed_sparse_attention' if index % 2
                     else 'heavily_compressed_attention'
                     for index in range(max(layers - 2, 0))])
-    resolved = _records.strings(types, 'layer_types')[:layers]
-    if len(resolved) != layers:
-        refuse(f"layer_types of {len(resolved)} entries",
-                f"the model has {layers} layers, one attention kind each")
-    unknown = sorted(set(resolved) - set(_V4_KINDS))
-    if unknown:
-        refuse(f"layer_types entries {unknown}",
-                f"a deepseek_v4 layer is one of {sorted(_V4_KINDS)}")
-    return resolved
+    return kind_a_layer(_records.strings(types, 'layer_types')[:layers], 'layer_types', layers, _V4_KINDS,
+                        f"a deepseek_v4 layer is one of {sorted(_V4_KINDS)}")
 
 
 def _v4_mlp_kinds(hf_config: Mapping[str, object], layers: int,
@@ -591,15 +582,8 @@ def _v4_mlp_kinds(hf_config: Mapping[str, object], layers: int,
     if types is None:
         hashed = record_int(hf_config, 'num_hash_layers', 3)
         types = ['hash_moe'] * min(layers, hashed) + ['moe'] * max(layers - hashed, 0)
-    resolved = _records.strings(types, 'mlp_layer_types')[:layers]
-    if len(resolved) != layers:
-        refuse(f"mlp_layer_types of {len(resolved)} entries",
-                f"the model has {layers} layers, one routing kind each")
-    unknown = sorted(set(resolved) - set(_V4_MLP_KINDS))
-    if unknown:
-        refuse(f"mlp_layer_types entries {unknown}",
-                f"a deepseek_v4 feed-forward is one of {sorted(_V4_MLP_KINDS)}")
-    return resolved
+    return kind_a_layer(_records.strings(types, 'mlp_layer_types')[:layers], 'mlp_layer_types', layers,
+                        _V4_MLP_KINDS, f"a deepseek_v4 feed-forward is one of {sorted(_V4_MLP_KINDS)}")
 
 
 def _v4_rope_width(hf_config: Mapping[str, object], used: set[str],

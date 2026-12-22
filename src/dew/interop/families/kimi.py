@@ -71,7 +71,6 @@ from dew.interop.decoder_parts import (
     IGNORED_FIELDS,
     KDA_LEAVES,
     MOE_NAMES,
-    NO_AUDIO,
     SERIALIZED_ENCODER_FIELDS,
     SERIALIZED_TEXT_FIELDS,
     DecoderFamily,
@@ -87,6 +86,7 @@ from dew.interop.decoder_parts import (
     refuse,
     refuse_encoder_fields,
     spelled,
+    wrapper_record,
 )
 from dew.interop.layouts import Prefixed, Route, Slot, Table
 from dew.interop.towers.moonvit import translate_moonvit_config, translate_moonvit_projector_config
@@ -336,11 +336,9 @@ def _kimi_k3_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrapper
     placeholder each of an item's projected merge blocks fills (`media_placeholder_token_id`,
     modeling_kimi_k3.py:958-1090)."""
     text = _kimi_k3_config(hf_config, used)
-    return {'model_type': 'kimi_k3', 'text_model_type': 'kimi_k3', 'text': text,
-            'tower': translate_moonvit_config(hf_config),
-            'projector': translate_moonvit_projector_config(hf_config, record_int(text, 'emb_features')),
-            'image_token_id': record_int(hf_config, 'media_placeholder_token_id'),
-            'tokens_per_image': None, 'video_token_id': None, 'extra_placeholder_ids': (), **NO_AUDIO}
+    return wrapper_record('kimi_k3', text, translate_moonvit_config(hf_config),
+                          translate_moonvit_projector_config(hf_config, record_int(text, 'emb_features')),
+                          record_int(hf_config, 'media_placeholder_token_id'))
 
 
 _KIMI_LEAVES: Leaves = {'model.output_attn_res_norm.weight': ('output_res', 'scale'),

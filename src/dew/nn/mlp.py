@@ -16,7 +16,7 @@ from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
-from dew.mesh import SEQUENCE_AXIS, TENSOR_AXIS
+from dew.mesh import TENSOR_AXIS
 from dew.nn.dense import Dense, _promoted
 from dew.nn.dropout import Dropout
 from dew.nn.residuals import Residual, chain_names
@@ -346,9 +346,9 @@ class GatedMLP(nn.Module):
         product's: the chain calls it on its rows flattened and padded, which only an elementwise function
         keeping its dtype reads as the projections apart do), projections whose promoted operands are not of
         one dtype (the chain rounds once, in the rows'), nor float32 or narrower (its quantizing epilogue
-        writes no float64), projections promoting their operands otherwise than flax's `promote_dtype` (the
-        chain promotes nothing), and a sequence axis splitting the rows (the chain flattens them, past the
-        hidden activation's placement)."""
+        writes no float64), and projections promoting their operands otherwise than flax's `promote_dtype`
+        (the chain promotes nothing). Tokens a sequence axis splits chain on each device as they lie
+        (`recipe_chain`'s map)."""
         if not x.size:
             return None
         named = isinstance(self.activation, str) and (len(projections_) == 3 or self.activation in UNGATED)
@@ -359,7 +359,7 @@ class GatedMLP(nn.Module):
         mesh = jax.sharding.get_abstract_mesh().shape
         if (self.use_bias or (self.dropout_rate and train) or not found.held
                 or found.intercepted or found.observed or not found.dot_general
-                or mesh.get(TENSOR_AXIS, 1) > 1 or mesh.get(SEQUENCE_AXIS, 1) > 1):
+                or mesh.get(TENSOR_AXIS, 1) > 1):
             return None
         *first, down_proj = projections_
         # Each kernel read and cast as its projection's call casts it (`dense._promoted`).
@@ -375,11 +375,11 @@ class GatedMLP(nn.Module):
         gate = promoted[0][1] if len(promoted) == 2 else None
         # A gated chain keeps its hidden activation where the rung retains it; an ungated one has none.
         names = chain_names() if gate is not None else (Residual.GATE_PROJ, Residual.UP_PROJ)
-        out = recipe_chain(rows.reshape(-1, rows.shape[-1]), promoted[-1][1], down, activation,
-                           out_dtype=rows.dtype, gate=gate, names=names)
+        out = recipe_chain(rows, promoted[-1][1], down, activation, out_dtype=rows.dtype, gate=gate,
+                           names=names)
         if out is None:
             return None
-        return checkpoint_name(out.reshape(*x.shape[:-1], out.shape[-1]), Residual.DOWN_PROJ)
+        return checkpoint_name(out, Residual.DOWN_PROJ)
 
     def _down(self, hidden, train: bool, *, gated: bool = True, squares: RmsRead | None = None):
         if self.dropout_rate:

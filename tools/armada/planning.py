@@ -8,12 +8,14 @@ import dataclasses
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Container, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Mapping, Sequence
+from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 
@@ -68,7 +70,8 @@ class KeyCoverage:
         self.rows = 0
         self.lock = threading.Lock()
 
-    def observe(self, parts: Mapping[str, str] | None) -> None:
+    def observe(self, parts: Collection[str] | None, rows: int = 1) -> None:
+        """The inputs `parts` that `rows` records each name, and none of them others."""
         if parts is None:
             return
         with self.lock:
@@ -76,7 +79,7 @@ class KeyCoverage:
                 self.parts = set(parts)
             else:
                 self.parts.difference_update([part for part in self.parts if part not in parts])
-            self.rows += 1
+            self.rows += rows
 
 
 def input_path(part: str) -> str | None:
@@ -98,6 +101,51 @@ def _primary_change(diffs: Sequence[list[str]]) -> list[str]:
         return same_shared
     unrecorded = {ci.run_keys.UNRECORDED, "shared: " + ci.run_keys.UNRECORDED}
     return next((parts for parts in diffs if parts and not set(parts) <= unrecorded), diffs[0])
+
+
+LOOKED_AT_ONCE = 32
+"""How many rows a plan looks up at once (`reusable`), whatever processes they are dealt over: more made the
+store's reads time out, each a row said not read, and run (2026-12-22: 240 at once, 20 rows of a plan)."""
+EACH_AT_ONCE = 4
+"""The rows one process looks up at once, a thread each: a lookup waits on the store about four times as long
+as it computes (2026-12-22: a plan of 4,003 entries on one thread waited 307 s and computed 79), so four keep
+a process computing, and more only wait for its interpreter."""
+
+
+def _over_processes(work: Callable[[list[tuple[str, str]]], tuple],
+                    rows: list[tuple[str, str]]) -> list[tuple]:
+    """`work` over `rows` dealt to the processes that together look `LOOKED_AT_ONCE` of them up at once, each
+    `EACH_AT_ONCE`, as far as this one may use CPUs: a row's key is hashed in Python, a thread at a time
+    however many there are (2026-12-22: a plan's 32 threads kept 1.1 of its node's 30 cores busy for 80 of its
+    115 s). Each is forked from this one as it stands, which runs no other thread then, and sends back what
+    its share came to. Rows enough for one process stay in this one."""
+    host = ci.digests.host()
+    count = min(host.cgroups().usable_cpus(root=host.cgroup_root()), LOOKED_AT_ONCE // EACH_AT_ONCE,
+                math.ceil(len(rows) / EACH_AT_ONCE))
+    if count <= 1:
+        return [work(rows)]
+    forked = multiprocessing.get_context("fork")
+
+    def answered(some: list[tuple[str, str]], sends: Connection) -> None:
+        sends.send(work(some))
+
+    asked = []
+    for at in range(count):
+        receives, sends = forked.Pipe(duplex=False)
+        child = forked.Process(target=answered, args=(rows[at::count], sends), daemon=True)
+        child.start()
+        sends.close()
+        asked.append((child, receives))
+    answers = []
+    for child, receives in asked:
+        try:
+            answers.append(receives.recv())
+        except EOFError:
+            child.join()
+            raise RuntimeError(f"a process of the plan's lookups exited {child.exitcode} with no answer: its "
+                               "error is above") from None
+        child.join()
+    return answers
 
 
 def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
@@ -132,33 +180,50 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     # and code digests those its commit's tasks or its mainline's kept where they hold the same texts.
     ci.run_keys.read_tables(token)
     reading = ci.run_keys.Reading()
-    coverage = KeyCoverage() if impact is not None else None
 
+    def looked(some: list[tuple[str, str]]) -> tuple:
+        """The rows of `some` kept, and each one's misses, changes and probes; and what the kept records
+        name in common, and of how many (`KeyCoverage`)."""
+        coverage = KeyCoverage()
+        misses: dict[tuple[str, str], list[str]] = {each: [] for each in some}
+        changes: dict[tuple[str, str], list[list[str]]] = {each: [] for each in some}
+        probes: dict[tuple[str, str], list[dict[str, str]]] = {each: [] for each in some}
+
+        def hit(each_row: tuple[str, str]) -> str | None:
+            name, group = each_row
+            for each in held:
+                found = ci.green_record(python, name, group, common, token, [each], reading, misses[each_row],
+                                        changes[each_row], probes[each_row], placed=False)
+                # An unplaced lookup proves the exact current-epoch green once on `reading`.
+                if found is not None:
+                    place, exact = ci.row(python, name, group), found[0]
+                    if ci.prepared_row(place) and not ci.run_keys.has_prepare_baseline(
+                            python, place, each, exact["row"], token):
+                        misses[each_row].insert(0, "this commit needs its own prepare baseline")
+                        continue
+                    if impact is not None and not ci.invocation.SITE.fullmatch(group):
+                        coverage.observe(exact.get("parts"))
+                    return f"{each}:{exact['key']}"
+            return None
+
+        with concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE) as pool:
+            kept = {each: at for each, at in zip(some, pool.map(hit, some), strict=True) if at}
+        return kept, misses, changes, probes, coverage.parts, coverage.rows
+
+    kept: dict[tuple[str, str], str] = {}
     misses: dict[tuple[str, str], list[str]] = {}
     changes: dict[tuple[str, str], list[list[str]]] = {}
     probes: dict[tuple[str, str], list[dict[str, str]]] = {}
-    def hit(each_row: tuple[str, str]) -> str | None:
-        name, group = each_row
-        for each in held:
-            found = ci.green_record(python, name, group, common, token, [each], reading, misses.setdefault(
-                each_row, []), changes.setdefault(each_row, []), probes.setdefault(each_row, []),
-                placed=False)
-            # An unplaced lookup proves the exact current-epoch green once on `reading`.
-            if found is not None:
-                place, exact = ci.row(python, name, group), found[0]
-                if ci.prepared_row(place) and not ci.run_keys.has_prepare_baseline(
-                        python, place, each, exact["row"], token):
-                    misses[each_row].insert(0, "this commit needs its own prepare baseline")
-                    continue
-                if coverage is not None and not ci.invocation.SITE.fullmatch(group):
-                    coverage.observe(exact.get("parts"))
-                return f"{each}:{exact['key']}"
-        return None
-
-    with concurrent.futures.ThreadPoolExecutor(32) as pool:
-        found = {each: kept for each, kept in zip(rows, pool.map(hit, rows), strict=True) if kept}
+    coverage = KeyCoverage()
+    for each_kept, each_misses, each_changes, each_probes, parts, observed in _over_processes(looked, rows):
+        kept.update(each_kept)
+        misses.update(each_misses)
+        changes.update(each_changes)
+        probes.update(each_probes)
+        coverage.observe(parts, observed)
+    found = {each: kept[each] for each in rows if each in kept}
     primary_changes = {row: [_primary_change(diffs)] for row, diffs in changes.items() if diffs}
-    if impact is not None and coverage is not None:
+    if impact is not None:
         ordinary = [r for r in rows if not ci.invocation.SITE.fullmatch(r[1])]
         misses_by_file: Counter[str] = Counter()
         for row in ordinary:
@@ -393,7 +458,8 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
     chain, still does, as does a red whose evidence names no input this lookup reads otherwise (its digests
     lost or none kept). Unplaced (the planner, a kept task), a limit read here is no destination's
     (`deferred_limits`): a red differing only there ran on these inputs as far as can be known, and
-    revokes."""
+    revokes. A check-1 site's draws and judge run on hosts of their own, so nothing read of a host (a limit,
+    its linker cache) tells a red of one from this lookup's tree, wherever it is made."""
     since, reds = record.get("epoch"), getattr(epoch, "reds", ())
     if not isinstance(since, str) or not reds:
         return False
@@ -404,7 +470,9 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
     else:
         return False
     python, name, split = ci.parsed_row(place)
-    unknown = set() if placed else deferred_limits()
+    followed = ci.run_keys.followed
+    hosts = ((*followed.LIMITS.values(), followed.LINKER_CACHE) if ci.invocation.SITE.fullmatch(split) else
+             () if placed else tuple(deferred_limits()))
     for red in after:
         kept = ci.recorded(ci.red_key(python, place, held, red), token, until=until)
         if (not isinstance(kept, dict) or not isinstance(kept.get("depends"), list)
@@ -415,7 +483,7 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
         except (OSError, ValueError):
             return False
         # Proof it ran on other inputs: an input both name whose digests differ; one missing is no proof.
-        if not {part for part, digest in now.items() if part not in unknown and isinstance(
+        if not {part for part, digest in now.items() if not part.startswith(hosts) and isinstance(
                 kept["parts"].get(part), str) and kept["parts"][part] != digest}:
             return False
     return True
@@ -931,7 +999,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         if python == ci.PYTHONS[0] and preparing is not None:
             entries += [{**entry, "size": ci.PREPARE_SIZE}
                         for entry in ci.prepares.entries(ci, python, timings, target, cache,
-                                                         stamped, preparing.result())]
+                                                         stamped, preparing())]
         if python == ci.PYTHONS[0] and not census and on_emulated:
             entries += emulated_entries(python, on_emulated, timings, stamped, target=held)
     # What the newest Python runs no test of, it imports (`COLLECT`): on a pushed run, every file but its own.
