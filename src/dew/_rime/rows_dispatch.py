@@ -444,9 +444,7 @@ def rime_rms_bwd(stream: jax.Array, scale: jax.Array | None, gate: jax.Array | N
     return dx, dgate, dscale, dinject, ()
 
 
-def rime_collapsed_fwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | None,
-                       norm: _NormSpec) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
-    """Run collapsed hyper-connection read + RMSNorm forward via `rime.mhc_collapsed_norm`."""
+def _collapsed_inputs(streams: jax.Array, pre: jax.Array, scale: jax.Array | None, norm: _NormSpec):
     *lead, parts, width = streams.shape
     rows = math.prod(lead)
     x_2d = streams.reshape(rows, parts * width)
@@ -456,12 +454,18 @@ def rime_collapsed_fwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
         streams, w_io, streams.dtype, inject=pre, weight_offset=norm.offset,
         after_cast=norm.after_cast)
     assert desc is not None
+    return (*lead, width), rows, width, x_2d, pre_2d, w_io, desc
+
+
+def rime_collapsed_fwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | None,
+                       norm: _NormSpec) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
+    """Run collapsed hyper-connection read + RMSNorm forward via `rime.mhc_collapsed_norm`."""
+    shape, _, _, x_2d, pre_2d, w_io, desc = _collapsed_inputs(streams, pre, scale, norm)
     extra = () if w_io is None else (w_io,)
     accurate = generation.numerics().forms == "accurate"
     y, read, msq = composites.mhc_collapsed_norm(
         x_2d, pre_2d, *extra, backward=False, eps=norm.epsilon, accurate=accurate,
         **desc.collapsed_attrs())
-    shape = (*lead, width)
     return (read.reshape(shape), y.reshape(shape)), msq
 
 
@@ -469,15 +473,7 @@ def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
                        mean_square: jax.Array, dy: jax.Array, dread: jax.Array | None,
                        norm: _NormSpec) -> tuple[jax.Array, jax.Array, jax.Array | None, tuple[()]]:
     """Run collapsed hyper-connection read + RMSNorm backward via `rime.mhc_collapsed_norm`."""
-    *lead, parts, width = streams.shape
-    rows = math.prod(lead)
-    x_2d = streams.reshape(rows, parts * width)
-    pre_2d = pre.reshape(rows, parts).astype(jnp.float32)
-    w_io = None if scale is None else scale.astype(streams.dtype)
-    desc = norm_rime_desc(
-        streams, w_io, streams.dtype, inject=pre, weight_offset=norm.offset,
-        after_cast=norm.after_cast)
-    assert desc is not None
+    _, rows, width, x_2d, pre_2d, w_io, desc = _collapsed_inputs(streams, pre, scale, norm)
     extra: list[jax.Array] = [dy.reshape(rows, width), mean_square.astype(jnp.float32)]
     if w_io is not None:
         extra.append(w_io)

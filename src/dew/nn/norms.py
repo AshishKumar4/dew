@@ -381,7 +381,8 @@ def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: Log
     """
     from .kernels import norm_swiglu
 
-    chosen = norm_swiglu.rms_kernel(implementation, x, None, x.dtype, fp32_statistics=True, axes=axes)
+    chosen = norm_swiglu.rms_kernel(implementation, x, None, x.dtype, fp32_statistics=True, axes=axes,
+                                    inverse_rounded=True)
     if chosen in ('rime', 'pallas'):
         # Its arithmetic as XLA's alone (`_unweighted_rms`): a portable path asking the selector again took
         # the chosen kernel there too, and a derivative through it bound the launch inside itself (row 16791).
