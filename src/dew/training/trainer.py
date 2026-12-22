@@ -2058,8 +2058,8 @@ class Trainer(Generic[Loss, Effects]):
         run.training = {'train/loss': loss, **{f'train/{name}': value for name, value in aux.items()}}
         run.stepped = (loss, aux, accepted)
         counts = {"tokens": (real, before), "examples": (interval.consumed, interval.consumed_before),
-                  "updates": run.committed_updates(plan.listed_updates, state, self.accumulation,
-                                                   last=finished or run.ran_out)}
+                  "steps": (current, current - 1), "updates": run.committed_updates(
+                      plan.listed_updates, state, self.accumulation, last=finished or run.ran_out)}
         logged = plan.falls(plan.log_every, current, counts)
         if logged:
             self._take(plan, run, interval, state)

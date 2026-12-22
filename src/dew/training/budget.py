@@ -153,9 +153,10 @@ def every_point(value: int | Counted | str, steps: int | None, tokens: int | Non
 
 
 def recorded(cadence: Cadence | str | datetime.timedelta) -> JSON:
-    """`cadence` as a run's plan records it: its steps, explicit step list, committed tokens or duration."""
+    """`cadence` as a run's plan records it: its steps, explicit step list on its clock (committed updates or
+    steps, `AtSteps.clock`, row 19485), committed tokens or duration."""
     if isinstance(cadence, AtSteps):
-        return {"steps": list(cadence.steps)}
+        return {cadence.clock: list(cadence.steps)}
     if isinstance(cadence, Counted):
         return {cadence.clock: cadence.every}
     if isinstance(cadence, datetime.timedelta):
