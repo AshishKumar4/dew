@@ -439,14 +439,13 @@ def test_rime_composites_survive_checkify_and_round_pre_act():
     logits = jnp.asarray(rng.standard_normal((4, 16)), jnp.float32)
 
     def checked_step(xi, wi, lgi):
-        y_n, _ = composites.row_norm_fwd(xi, wi, kind="rmsnorm", eps=1e-6)
+        y_n, _ = composites.row_norm_fwd(xi, weight=wi, kind="rmsnorm", eps=1e-6)
         rw, ri, rs = composites.router(lgi, top_k=4, renormalize=True, emit_counts=False)
         return y_n, rw, ri, rs
 
     checked_fn = checkify.checkify(checked_step, errors=checkify.user_checks)
-    lowered_text = jax.jit(checked_fn).lower(x, w, logits).as_text("stablehlo")
-    assert '"rime.row_norm_fwd"' in lowered_text and '"rime.router"' in lowered_text
-    err, c_outs = jax.jit(checked_fn)(x, w, logits)
+    err, c_outs = _assert_emits_rime(
+        checked_fn, x, w, logits, expected_names={"row_norm_fwd", "router"})
     err.throw()
     ref_outs = jax.jit(checked_step)(x, w, logits)
     for got, ref in zip(c_outs, ref_outs, strict=True):
