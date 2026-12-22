@@ -57,15 +57,7 @@ from dew.nn.kernels.chunked_launch import (
     triton_call,
     write_rows,
 )
-from dew.nn.kernels.fla_gdn import (
-    _between,
-    _decays,
-    _dot,
-    _low_row,
-    _lows,
-    _raised,
-    _weighted_values,
-)
+from dew.nn.kernels.fla_gdn import _between, _decays, _dot, _low_row, _lows, _raised, _weighted_values
 
 SUB = algebra.SUB
 """fla's BC: the sub-chunk the intra-chunk kernels build their 16 x 16 blocks over, the algebra's own."""
