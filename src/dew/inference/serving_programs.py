@@ -400,8 +400,9 @@ class Programs:
 
         calls: dict[str, tuple] = {}
         if (states := self.states) is not None:
-            calls["restored"] = (resident, carried, states, places(self.slots), places(self.slots))
-            captured = places(self.sizes.share * self.groups)
+            restored = places(self.groups, self.slots // self.groups)
+            calls["restored"] = (resident, carried, states, restored, restored)
+            captured = places(self.groups, self.sizes.share)
             calls["captured"] = (states, resident, carried, captured, captured)
         assert isinstance(self.rows, PagedRows)
         if self.rows.pages[0].offloads:

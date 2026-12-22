@@ -1457,19 +1457,20 @@ def prefix_rows(decoder: DecoderState) -> Variables:
 
 
 def _rows_set(held: Variables, places: jax.Array, rows: Variables, taken: jax.Array) -> Variables:
-    """`held` with its `places` set to the rows `taken` of `rows`, a tree alike, a place past it dropped: a
-    run's bank holds its layers first in both (`row_axis`)."""
+    """`held` with its `places` set to the rows `taken` of `rows`, a tree alike, each `[groups, count]` of
+    each group's part (`_placed`, `_taken`), a place past the part dropped: a run's bank holds its layers
+    first in both (`row_axis`)."""
     def moved(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array, given: jax.Array) -> jax.Array:
-        layers = (slice(None),) * row_axis(path)
-        return leaf.at[(*layers, places)].set(given[(*layers, taken)].astype(leaf.dtype), mode="drop")
+        axis, groups = row_axis(path), len(places)
+        return _placed(leaf, _taken(given, taken.reshape(-1), groups, axis), places.reshape(-1), groups, axis)
 
     return jax.tree_util.tree_map_with_path(moved, held, rows)
 
 
 def _restored(resident: Slots, carried: Slots, states: Variables, slots: jax.Array,
               entries: jax.Array) -> tuple[Slots, Slots]:
-    """The state with each of its `prefix_rows`' `slots` rows set to `states`' `entries`, the rest as it is; a
-    slot past the rows is dropped."""
+    """The state with each of its `prefix_rows`' `slots` rows set to `states`' `entries`, both `[groups,
+    count]` of each group's own, the rest as it is; a slot past the group's is dropped."""
     state = joined(resident, carried)
     rows = _rows_set(prefix_rows(state.decoder), slots, states, entries)
     # A leaf the store keeps none of stays the slots'.
@@ -1480,8 +1481,8 @@ def _restored(resident: Slots, carried: Slots, states: Variables, slots: jax.Arr
 
 def _captured(states: Variables, resident: Slots, carried: Slots, slots: jax.Array,
               entries: jax.Array) -> Variables:
-    """`states` with `entries` set to the `slots` rows a prefix keeps (`prefix_rows`); an entry past the store
-    is dropped."""
+    """`states` with `entries` set to the `slots` rows a prefix keeps (`prefix_rows`), both `[groups, count]`
+    of each group's own; an entry past the group's is dropped."""
     return _rows_set(states, entries, prefix_rows(joined(resident, carried).decoder), slots)
 
 

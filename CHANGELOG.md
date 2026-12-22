@@ -71,7 +71,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A server over several processes that prefills on a mesh of its own copies each process's shards of its
   weights and rows between that process's devices, at its start, at each reload and at each admission; and a
   process reads the prefix pages and row states it keeps on its host off its own devices. Each sent every
-  array whole to every device and every host.
+  array whole to every device and every host. On any mesh, a group's rows take and leave their kept states
+  without an exchange between the groups' devices.
+- A server that reloads its weights with a `prefill_mesh` hands them to that mesh in the default layout, where
+  a GPU server that lays them out for its own steps handed them over as they lay, which the prefill refused.
 - `Server.from_task(prefill_mesh=...)` serves paged caches, reused prefixes and prompts in pieces, sampled or
   speculative, where it took only whole prompts over a dense cache: a piece is lent what its row holds on the
   decoding mesh and hands back the pages it wrote.

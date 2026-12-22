@@ -87,7 +87,7 @@ import logging
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from typing import Literal
 
@@ -127,7 +127,7 @@ from dew.inference.serving_kernel import (
     split_donated,
 )
 from dew.inference.serving_keys import row_seed
-from dew.inference.serving_moves import Places, abstract, held_here, padded, row_groups, without
+from dew.inference.serving_moves import Places, abstract, by_group, held_here, row_groups, without
 from dew.inference.serving_programs import Programs
 from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import cut_piece, shorter
@@ -447,13 +447,13 @@ class Server:
         """The (slot, entry) pairs the next call restores before it runs: rows seated after a prefix, up
         to every slot, whether or not their first piece goes in that call."""
         self._captures: list[tuple[int, int]] = []
+        """The (slot, entry) pairs whose state the last call left at a kept boundary."""
         self._dropped: Counter[Ticket] = Counter()
         """Each request cancelled while it waited whose continuations are not all dropped yet: how many are
         (`_seat`)."""
         self._gathering: dict[Ticket, dict[int, Generation[np.ndarray]]] = {}
         """Each request drawing several continuations whose rows are not all finished: their generations
         by continuation (`_finish`)."""
-        """The (slot, entry) pairs whose state the last call left at a kept boundary."""
         self._finished: list[tuple[int, int]] = []
         """The (slot, entry) pairs keeping a finished row's state at its history's end (`PagedRows.finished`),
         which the next step keeps before anything reads or moves an entry: a continuation it seats restores
@@ -477,8 +477,8 @@ class Server:
             def store(path, leaf):
                 # Each entry where a slot's row is: a run's bank holds its layers first (`row_axis`).
                 axis = row_axis(path)
-                return jax.device_put(jnp.zeros((*leaf.shape[:axis], entries, *leaf.shape[axis + 1:]),
-                                                leaf.dtype), leaf.sharding)
+                return jnp.zeros((*leaf.shape[:axis], entries, *leaf.shape[axis + 1:]), leaf.dtype,
+                                 device=leaf.sharding)
 
             self._states = jax.tree_util.tree_map_with_path(
                 store, prefix_rows(joined(self._resident, self._carried).decoder))
@@ -995,10 +995,10 @@ class Server:
             self._copied("page", booked)
             # A state giving way goes to the host, and one a seated row reads comes back, before restores.
             self._copied("state", booked)
-            if restores:
+            for slots, entries in self._by_group(restores, self.slots // self.groups, 0):
                 self._resident, self._carried = self.programs.movers["restored"](
-                    self._resident, self._carried, self._states, *padded(restores, self.slots, 0))
-                self._restores = []
+                    self._resident, self._carried, self._states, slots, entries)
+            self._restores = []
             if any(held["tables"] for held in booked):
                 self._resident, self._carried = self.programs.movers["written_tables"](
                     self._resident, self._carried, *self.programs.placed(tables))
@@ -1007,10 +1007,8 @@ class Server:
                 row.held = row.due
             error, (self._resident, self._carried, draws) = self.programs.run(
                 call, self.variables, self._resident, self._carried)
-            if captures:
-                self._states = self.programs.movers["captured"](
-                    self._states, self._resident, self._carried, *padded(captures, self.admission, 1))
-                self._captures = []
+            self._capture(captures)
+            self._captures = []
         self.programs.extent = max(held["reach"] for held in said)
         if ahead := max(held["ahead"] for held in said):
             self.programs.compile_ahead(ahead, self._sizes_said(said))
@@ -1029,14 +1027,25 @@ class Server:
 
     def _kept_states(self, finished: list[tuple[int, int]]) -> None:
         """Keep each finished row's state at the entry its history names (`finished`, every process's `(slot,
-        entry)`, `_kept_history`), an admission's width of them a call of the capture's one program, and free
-        the slots their capture held (`_holding`)."""
-        for start in range(0, len(finished), self.admission):
-            self._states = self.programs.movers["captured"](
-                self._states, self._resident, self._carried,
-                *padded(finished[start:start + self.admission], self.admission, 1))
+        entry)`, `_kept_history`), and free the slots their capture held (`_holding`)."""
+        self._capture(finished)
         self._finished = []
         self._holding.clear()
+
+    def _capture(self, pairs: Sequence[tuple[int, int]]) -> None:
+        """Keep the state of each of `pairs`' slots at its entry, every process's, an admission's width of a
+        group's a call of the capture's one program."""
+        for slots, entries in self._by_group(pairs, self.admission // self.groups, 1):
+            self._states = self.programs.movers["captured"](
+                self._states, self._resident, self._carried, slots, entries)
+
+    def _by_group(self, pairs: Sequence[tuple[int, int]], count: int, dropped: int
+                  ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """`pairs`, (slot, entry) each, as the programs that move row states take them (`by_group`)."""
+        if not pairs:
+            return iter(())
+        assert isinstance(self.rows, PagedRows), "a state moves where rows keep one"
+        return by_group(pairs, self.groups, self.slots // self.groups, self.rows.states, count, dropped)
 
     def _stopped(self, slots: list[int]) -> None:
         """The device's `slots`, every process's retired rows' (`_retired`), drawing nothing more from the
@@ -1045,7 +1054,8 @@ class Server:
         carried = self._carried
         held = np.zeros(carried.active.shape, bool)
         held[slots] = True
-        stopped = jax.device_put(held, carried.active.sharding)
+        # Every process made the same, which `jax.device_put` onto a pool's mesh would exchange to check.
+        stopped = jax.make_array_from_callback(held.shape, carried.active.sharding, lambda part: held[part])
         decoder = carried.decoder
         if decoder.pending is not None:
             decoder = dataclasses.replace(decoder, pending=jnp.where(stopped, -1, decoder.pending))

@@ -216,13 +216,21 @@ def without(pairs: list[tuple[int, int]], entry: int) -> list[tuple[int, int]]:
     return [(slot, kept) for slot, kept in pairs if kept != entry]
 
 
-def padded(pairs: Sequence[tuple[int, int]], count: int, dropped: int) -> tuple[np.ndarray, np.ndarray]:
-    """`pairs`' two columns, (slot, entry) each, padded to `count` rows, so one program serves every step:
-    column `dropped`'s padding lies past every row (`DROPPED`), where the write drops it, the other's is 0."""
-    columns = np.zeros((2, count), np.int32)
-    columns[dropped] = DROPPED
-    columns[:, :len(pairs)] = np.asarray(pairs, np.int32).T
-    return columns[0], columns[1]
+def by_group(pairs: Sequence[tuple[int, int]], groups: int, slots: int, entries: int, count: int,
+             dropped: int) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """`pairs`' two columns, (slot, entry) each, over a server of `groups` groups of `slots` slots and
+    `entries` entries, each pair one group's: `[groups, count]` a call, counted within the group and padded,
+    so one program serves every step. Column `dropped`'s padding lies past every row (`DROPPED`), where the
+    write drops it, the other's is 0."""
+    own = [[(slot % slots, entry % entries) for slot, entry in pairs if slot // slots == group]
+           for group in range(groups)]
+    for start in range(0, max(map(len, own)), count):
+        columns = np.zeros((2, groups, count), np.int32)
+        columns[dropped] = DROPPED
+        for group, held in enumerate(own):
+            for index, pair in enumerate(held[start:start + count]):
+                columns[:, group, index] = pair
+        yield columns[0], columns[1]
 
 
 class Places:

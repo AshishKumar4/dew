@@ -152,8 +152,9 @@ def test_a_weight_laid_for_its_servers_steps_arrives_in_the_default_layout(elsew
 
 @pytest.mark.mesh(devices=4)
 def test_each_group_of_a_mesh_moves_its_pages_and_states_on_its_own_devices():
-    """The programs that copy a paged server's prefix pages and row states off the devices and back, over a
-    mesh of four groups of rows: each group's places lie on its own devices, so none holds a collective."""
+    """The programs that copy a paged server's prefix pages and row states off the devices and back, restore
+    and capture its rows' states and fill in their tables, over a mesh of four groups of rows: each group's
+    places lie on its own devices, so none holds a collective."""
     from sharded import collectives
     from test_serving import hybrid_task
 
@@ -174,8 +175,9 @@ def test_each_group_of_a_mesh_moves_its_pages_and_states_on_its_own_devices():
         (server.groups, *leaf.shape), leaf.dtype, sharding=programs._admitted),
         entry_shapes(programs.states, share))
     calls["written_entries"] = (programs.states, places, held)
-    for name in ("read_pages", "written_pages", "read_entries", "written_entries"):
-        assert not collectives(made[name].executable(*calls[name])), name
+    assert {"restored", "captured", "read_pages", "written_pages", "written_tables"} < calls.keys()
+    for name, arguments in calls.items():
+        assert not collectives(made[name].executable(*arguments)), name
 
 
 def long_rows(slots: int, **options):
