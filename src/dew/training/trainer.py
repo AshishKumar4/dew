@@ -2219,7 +2219,7 @@ class Trainer(Generic[Loss, Effects]):
         for the policies the step's `scoring` names (`FitPlan.scoring`), every one at the end's evaluation."""
         checkpoints, current = self.checkpoints, run.current
         ranked = checkpoints is None or checkpoints.keep.ranked
-        scoring = scoring or plan.scoring((), True, saved=False, paused=False)
+        scoring = scoring or plan.scoring((), evaluating=True, saved=False, paused=False)
         ranking = rankings(plan.best, scores, scoring.ranks,
                            validation=next(iter(plan.suites)) if plan.validation else None,
                            declared=plan.declared, objective=self.objective, implicit=ranked)
