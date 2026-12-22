@@ -562,19 +562,20 @@ def unmade(named: Mapping[str, tuple[int, int]], kept: frozenset[str], offered: 
 
 
 def chosen(offered: Sequence[tuple[str, int, int]], room: int) -> list[str]:
-    """The names of `offered` (each with a device's bytes and the operations its making takes) whose values fit
-    `room` together and save the most operations: those a remat policy may name alone (`RESIDUALS`), a trace's
-    other names (a layer's own, a step's bookkeeping) none of a policy's, and each with bytes to charge (one a
-    split's rows scaled to none is no offer, which no room could refuse).
+    """The names of `offered` (each with a device's bytes and the operations its making takes) whose values
+    fit `room` together and save the most operations: those a remat policy may name alone (`RESIDUALS`), a
+    trace's other names (a layer's own, a step's bookkeeping) none of a policy's, and each with bytes to charge
+    (one a split's rows scaled to none is no offer, which no room could refuse).
 
-    Rust's planner chooses, and proves that no other choice saves more. Each value is a stack of its own to it,
-    which holds no memory at all where it is dropped."""
+    Rust's planner chooses, and proves that no other choice saves more. Each value is a stack of its own to
+    it, which holds no memory at all where it is dropped."""
     saveable = [each for each in offered if each[0] in RESIDUALS and each[1] > 0]
     if not saveable:
         return []
-    spans = [{"storage_group": place, "stack_group": place, "remat_unit": place, "bytes": held,
-              "start": 0, "end": 1, "recompute_start": 1} for place, (_, held, _) in enumerate(saveable)]
-    dropped = _rime.remat_plan_schedule(spans, [float(work) for *_, work in saveable], room)["drop_units"]
+    dropped = _rime.remat_plan_schedule(
+        [{"storage_group": place, "stack_group": place, "remat_unit": place, "bytes": held,
+          "start": 0, "end": 1, "recompute_start": 1} for place, (_, held, _) in enumerate(saveable)],
+        [float(work) for *_, work in saveable], room)["drop_units"]
     return [name for (name, *_), drop in zip(saveable, dropped, strict=True) if not drop]
 
 

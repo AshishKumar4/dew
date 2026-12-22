@@ -431,7 +431,8 @@ def band(multiprocessors: int, rows: int, columns: int, column_tiles: int, *, ro
     (`gemm.pricing.cluster_rows`, `gemm.pricing.cluster_columns`), `row_tiles` and `column_tiles` its
     walk's counts of them; `cluster`, the multiprocessors a cluster's one program spans, which divides the
     wave's `multiprocessors` into its programs."""
-    return _rime.schedule_snake_band(multiprocessors, rows, columns, column_tiles, row_tiles, grouped, cluster)
+    return _rime.schedule_snake_band(multiprocessors, rows, columns, column_tiles, row_tiles, grouped=grouped,
+                                     cluster=cluster)
 
 
 def entry_registers(warpgroups: int, programs: int = 1) -> int:
@@ -499,10 +500,10 @@ def role_registers(weights: tuple[float, ...], programs: int = 1,
 
     The pool is what the program launches with (`entry_registers`), which setmaxnreg moves between a program's
     warps and never past ("The total number of registers allocated to all warps in the CTA cannot exceed the
-    initial CTA launch", NVIDIA forums 302068): four consumers' 640 threads launch at 96 a thread, so they hold
-    104, where the multiprocessor's share would ask 112 and wait for registers no warp gives back. Each
-    warpgroup moves one way from the entry share to its own budget (`handoffs.Schedule.run`: setmaxnreg.inc to
-    one at or above it, .dec to one below, PTX ISA 9.7.21.5), a lowered warpgroup's `floor` too, above the
+    initial CTA launch", NVIDIA forums 302068): four consumers' 640 threads launch at 96 a thread, so they
+    hold 104, where the multiprocessor's share would ask 112 and wait for registers no warp gives back. Each
+    warpgroup moves one way from the entry share to its own budget (`handoffs.Schedule.run`: setmaxnreg.inc
+    to one at or above it, .dec to one below, PTX ISA 9.7.21.5), a lowered warpgroup's `floor` too, above the
     entry share where its warps hold more. ValueError where no split holds: a share off setmaxnreg's steps or
     outside its range, or the budgets past the pool."""
     return tuple(_rime.schedule_role_registers(generation.gpu_target(), weights, programs, floor))
@@ -698,7 +699,7 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
     shares = family.joined_shares(joined)
     need = family.registers(consumers, producer=producer, joined=joined) if registers is None else registers
     floor = _producer_registers(groups, consumers + joined_warpgroups(shares), producer)
-    # Its consumers' registers, each joined role's weight of them and its producer's, in the allocator's steps.
+    # Its consumers' registers, each joined role's weight of them and its producer's, in allocator steps.
     held = _rime.schedule_register_allocation(need, consumers, floor, family.register_step, shares)
     most = resident_warpgroups() // groups
     if held:
