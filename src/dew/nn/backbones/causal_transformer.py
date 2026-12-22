@@ -112,7 +112,6 @@ from .decoder_block import (
     RematPolicy,
     decoder_norm,
     feedforward_factories,
-    remat_record,
     residual_normed,
 )
 from .decoder_cache import named_caches, trunk_cache
@@ -1091,7 +1090,7 @@ class CausalTransformer(LinearProducts):
             cross_pass=self.loop.messages if spec.messaged and self.loop is not None else None,
             differential=spec.differential,
             dropout_rate=self.dropout_rate,
-            remat=self.remat,
+            remat=decoder_recompute.layer_policy(self),
             dtype=self.dtype,
             precision=self.precision,
             name=name)
@@ -1974,7 +1973,7 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def with_passes(self, steps: int | None = None, layers: tuple[int, int] | None = None, *,
-                    backprop_steps: int | None = None, remat: bool | None = None,
+                    backprop_steps: int | None = None, remat: bool | Literal["auto"] | None = None,
                     implicit: bool | None = None, exit_gate: bool | None = None,
                     exit_threshold: float | None = None, exits: bool | tuple[int, ...] | None = None,
                     theta_passes: int | None = None, messages: CrossPass | None = None) -> Self | None:
@@ -1994,6 +1993,9 @@ class CausalTransformer(LinearProducts):
                   'exit_gate': exit_gate, 'exit_threshold': exit_threshold, 'exits': exits,
                   'theta_passes': theta_passes, 'messages': messages}
         options = {name: value for name, value in stated.items() if value is not None}
+        if remat is not None and remat != "auto":
+            # A pin of the passes' recomputation clears the place a search resolved an `auto` one to.
+            options['planned_remat'] = None
         if self.loop is None:
             if steps is None or layers is None:
                 return None
@@ -2140,7 +2142,8 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def recompute_record(self) -> JSON:
-        return remat_record(self.remat)
+        """Its place as a checkpoint records it (`decoder_recompute.record`)."""
+        return decoder_recompute.record(self)
 
     @nn.nowrap
     def recompute_more(self) -> Self | None:

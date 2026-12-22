@@ -45,6 +45,7 @@ from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
 from dew.distributed.placement import parameter_axes
 from dew.mesh import EXPERT_AXIS, batch_axes, mesh_axes
+from dew.nn.backbones.decoder_recompute import rung_of
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
 from dew.nn.kernels.generation import backend, device_generation, gpu_target
 from dew.nn.kernels.options import Option, compiler_options, merged
@@ -415,10 +416,11 @@ def recompute_record[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> 
 
 
 def remat_stated[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool:
-    """Whether any module the objective trains sets its own remat (`recompute_record`), which a run
-    compiles at alone: its ladder is its head's rungs (`dew.training.planning.FitSearch.ladder`)."""
+    """Whether any module the objective trains sets its own remat (`recompute_record`'s rung, `rung_of`: an
+    `auto` loop's passes its search's), which a run compiles at alone: its ladder is its head's rungs
+    (`dew.training.planning.FitSearch.ladder`)."""
     record = recompute_record(objective)
-    return any(entry is not None for entry in (record if isinstance(record, list) else [record]))
+    return any(rung_of(entry) is not None for entry in (record if isinstance(record, list) else [record]))
 
 
 def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], xla_defaults: bool, *,
@@ -1381,7 +1383,8 @@ def _uses_host_offload[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
 
     rec = recompute_record(objective)
-    entries = rec if isinstance(rec, list) else [rec]
+    # Each module's rung, an `auto` loop's resolved passes beside it set aside (`rung_of`).
+    entries = [rung_of(entry) for entry in (rec if isinstance(rec, list) else [rec])]
     for entry in entries:
         if isinstance(entry, Mapping) and entry.get("offload"):
             return True

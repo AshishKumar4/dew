@@ -336,7 +336,13 @@ class Loop:
     every pass. The prelude and coda keep their own policy, and decoding
     never checkpoints. A layer's own remat policy still applies inside the
     pass: with both enabled, the pass recomputes twice, once to recover the
-    layers' inputs and again inside the layers' backward passes.
+    layers' inputs and again inside the layers' backward passes. `remat="auto"`
+    leaves it to the run's fit search (`FitPolicy(remat="auto")`), which keeps
+    each pass whole first, then recomputes each pass with its sub-blocks spanned
+    (`RematPolicy.spanned_local`: each replayed once, outside its layers'
+    checkpoint) where its layers recompute their own, then recomputes each pass
+    whole, before its rungs climb (`decoder_recompute.more`, `planned_remat`;
+    row 17771); unsearched, an `auto` loop keeps its passes whole.
 
     With `reinject`, every pass reads the block's input added to the last
     pass's state under the step norm, the first pass's state that input
@@ -428,7 +434,12 @@ class Loop:
     backprop_steps: int | None = None
     exit_gate: bool = False
     layers: tuple[int, int] | None = None
-    remat: bool = dataclasses.field(default=False, metadata={RUNS: True})
+    remat: bool | Literal["auto"] = dataclasses.field(default=False, metadata={RUNS: True})
+    planned_remat: Literal["spanned", "whole"] | None = dataclasses.field(default=None, repr=False,
+                                                                          metadata={RUNS: True})
+    """An `auto` `remat`'s resolution, its run's fit search's (`decoder_recompute.more`): each pass
+    recomputed with its sub-blocks spanned ('spanned') or whole ('whole'), kept whole where None (no search
+    moved it). Unset beside any other `remat`."""
     reinject: bool = False
     shared_cache: bool = False
     implicit: bool = False
@@ -522,13 +533,19 @@ class Loop:
         return jax.nn.one_hot(jnp.minimum(jnp.asarray(step) - 1, self.router_rows - 1), self.router_rows,
                               dtype=jnp.float32)
 
-    PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "implicit", "exit_threshold",
-                                         "exits", "gathered", "sampler", "horizon")
+    PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "planned_remat", "implicit",
+                                         "exit_threshold", "exits", "gathered", "sampler", "horizon")
     """The fields a run sets as it runs the loop's passes over the same parameters, a phase of its data its
     own (`dew.nn.protocols.Looping.with_passes`, `dew.training.phase_passes`): how many passes run, train,
     recompute, are taken implicitly, exit and read their parameters gathered, none of which makes the
     parameters mean another thing, so a resume compares none of them
     (`dew.training.startup.computation_differs`)."""
+
+    @property
+    def checkpoints(self) -> bool:
+        """Whether a training step recomputes each pass whole (`spanned.recomputed_pass`): its `remat` says
+        so, or an `auto` one's resolution (`planned_remat`) does."""
+        return self.remat is True or (self.remat == "auto" and self.planned_remat is not None)
 
     @property
     def counted_per_call(self) -> bool:
@@ -630,6 +647,17 @@ class Loop:
                              f"passes no messages and takes no implicit step, cut or gathered copy, each of "
                              f"them one block's: got {sorted(name for name, on in held.items() if on)}")
 
+    def _refuse_unknown_remat(self) -> None:
+        """Refuse a pass recomputation other than a bool or 'auto', and a resolution (`planned_remat`) other
+        than an `auto` one's 'spanned' or 'whole'."""
+        if self.remat not in (False, True, "auto"):
+            raise ValueError(f"a loop's remat is a bool or 'auto', got {self.remat!r}")
+        if self.planned_remat not in (None, "spanned", "whole"):
+            raise ValueError(f"a loop's planned_remat is 'spanned', 'whole' or None, got "
+                             f"{self.planned_remat!r}")
+        if self.planned_remat is not None and self.remat != "auto":
+            raise ValueError(f"planned_remat resolves an 'auto' remat, got it beside remat={self.remat!r}")
+
     def _hold_router_passes(self) -> None:
         """Fix a plain loop's routers' rows at the count it is made at (`router_passes`), whatever count a run
         later sets, refusing fewer than one."""
@@ -642,6 +670,7 @@ class Loop:
     def __post_init__(self):
         if self.steps < 1:
             raise ValueError(f"a loop runs its stack at least once, got steps={self.steps}")
+        self._refuse_unknown_remat()
         if self.sampler not in SAMPLERS:
             raise ValueError(f"a sampler is one of {SAMPLERS}, got {self.sampler!r}")
         if self.horizon is not None and (not self.walk.spaced or self.horizon < 2):
@@ -1536,17 +1565,13 @@ class PipelineStage(nn.Module):
     @nn.compact
     def __call__(self, x, per_layer_input=None, attention_metadata=None, *, train: bool | None = None,
                  decode: bool = False, kv_store=None, prior_bank=None,
-                 layer_slice: tuple[int, int] | None = None):
+                 running: tuple[tuple[int, int], ...] | None = None):
+        """`running`, the run of its groups it runs alone, a spanned replay's chunk (`spanned._chunk_slices`,
+        whole groups in order); all of them where None."""
         # A period's scan hands it the publications its layers read (`_run_store`): its layers repeat, so
         # none of them provides one, and they leave none; a pipeline's stage is handed none.
-        groups = self.groups
-        if layer_slice is not None:
-            start, stop = layer_slice
-            if len(self.groups) != len(self.specs) or any(count != 1 for _, count in self.groups):
-                raise ValueError("layer_slice requires singleton stage groups")
-            groups = self.groups[start:stop]
         # Singleton layers and scanned runs alike are built from this stage's own indices.
-        return run_stack(self.layers, self._block, self.specs, groups, x,
+        return run_stack(self.layers, self._block, self.specs, self.groups if running is None else running, x,
                          train=self.train if train is None else train, decode=decode, kv_store=kv_store,
                          per_layer_input=per_layer_input, attention_metadata=attention_metadata,
                          prior_bank=prior_bank, publishes=False)
