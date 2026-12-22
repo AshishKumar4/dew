@@ -32,6 +32,7 @@ raw keys (`window_keys`, traced).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import operator
@@ -52,15 +53,29 @@ from .documents import document_windows
 from .flops import real_lengths
 from .joined import members_apart
 from .norms import RMSNorm
-from .paged_entries import PagedEntries
-from .precision import float32_dot_general
+from .paged_entries import PagedEntries, window_slice
+from .precision import at_least_fp32, float32_dot_general
 from .protocols import ProjectionGroup
 from .residuals import SELECTION
-from .sharding import HEADS, RESIDUAL, row_shards
+from .sharding import (
+    HEADS,
+    RESIDUAL,
+    automatic_axes,
+    explicit_spec,
+    manual_map,
+    row_shards,
+    rows_on_mesh,
+    typed_mesh,
+)
 from .sparse_selection import (
+    TOP_K_TILE,
+    _pool_on_shards,
+    compact_selected_entries,
     index_agreements,
+    merge_top_k_windows,
     rows_mapped,
     selected_bits,
+    selected_slot_bits,
     summed_agreements,
     top_k_chosen,
     top_k_keys,
@@ -157,23 +172,33 @@ def _block_keys(indexer, mean, first, turn):
     return turn(indexer.pooled(mean), first)
 
 
-def _scores(spec, query, block_keys: jax.Array | PagedEntries, indexer, *, live=None):
-    """Each query's blocks' scores `[B, S, G]` against their keys `block_keys` `[B, G, width]`, or a paged
-    cache's where they lie (`PagedEntries`), its heads' agreements with them summed past their relu, summed
-    in a launch of their own where one runs (`summed_agreements`: the agreements never in memory, a row's
-    blocks past its `live` `[B]` first, which none of its queries keeps, not read), and those agreements
-    `[B, S, heads, G]` where a caller opening the selections reads them (`mla.sow_selection`), else None.
-    The scores rank alike either way: an observer's are the launch's, their derivative the written
-    agreements' sum's (`derivatives.straight_through`), so observing a selection changes none of it."""
+def _scores(spec, query, block_keys: jax.Array | PagedEntries, indexer, *, live=None,
+            offset: jax.Array | int = 0, window_count: int | None = None):
+    """Each query's blocks' scores `[B, S, chunk]` against their keys `block_keys` `[B, G, width]`, or a
+    paged cache's where they lie (`PagedEntries`), over slice `[offset, offset + chunk)` (`chunk = G` when
+    `window_count is None`), its heads' agreements with them summed past their relu, summed in a launch of
+    their own where one runs (`summed_agreements`: the agreements never in memory, a row's blocks past its
+    `live` `[B]` first, which none of its queries keeps, not read), and those agreements `[B, S, heads, G]`
+    where a caller opening the selections reads them (`mla.sow_selection`), else None. The scores rank alike
+    either way: an observer's are the launch's, their derivative the written agreements' sum's
+    (`derivatives.straight_through`), so observing a selection changes none of it."""
     from .mla import SELECTIONS  # mla reads the attention mixers, which read this module
 
     scale = spec.indexer_head_dim ** -0.5
-    summed = summed_agreements(query, block_keys, scale, live=live)
+    summed = summed_agreements(query, block_keys, scale, live=live, offset=offset, window_count=window_count)
     observed = not indexer.is_initializing() and indexer.is_mutable_collection(SELECTIONS)
     if summed is not None and not observed:
         return summed, None
-    agreements = index_agreements(query, block_keys.gathered() if isinstance(block_keys, PagedEntries)
-                                  else block_keys)
+    if isinstance(block_keys, PagedEntries):
+        taken = (block_keys.gathered() if window_count is None
+                 else block_keys.slice_at(offset, window_count, live=live))
+    elif window_count is None:
+        taken = block_keys
+    else:
+        _, in_bounds, safe = window_slice(
+            offset, window_count, block_keys.shape[1], block_keys.shape[0], live)
+        taken = jnp.where(in_bounds[..., None], jnp.take_along_axis(block_keys, safe[..., None], axis=1), 0)
+    agreements = index_agreements(query, taken)
     written = jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
     return (written if summed is None else straight_through(written, summed)), agreements
 
@@ -430,19 +455,167 @@ def window_slots(spec: QSA, firsts) -> jax.Array:
     return at.reshape(firsts.shape[0], -1)
 
 
+def _is_observing(indexer: QSAIndexer) -> bool:
+    """Whether `indexer` is recording selection tie margins (`mla.SELECTIONS`)."""
+    from .mla import SELECTIONS
+
+    return not indexer.is_initializing() and indexer.is_mutable_collection(SELECTIONS)
+
+
+def _chunk_firsts(firsts: jax.Array | PagedEntries | None, offset: jax.Array | int, count: int,
+                  total: int, live: jax.Array, ratio: int) -> jax.Array:
+    """Chunk `[offset, offset + count)` of each row's window first slots (`[B, count]`), `-1` past
+    `min(total, live[row])` or on failed paged ownership (`PagedEntries.slice_owned`)."""
+    if isinstance(firsts, PagedEntries):
+        return firsts.slice_owned(offset, count, live)
+    entries, in_bounds, safe = window_slice(offset, count, total, live.shape[0], live)
+    if firsts is None:
+        return jnp.where(in_bounds, entries * ratio, jnp.int32(-1))
+    taken = firsts if count == total else jnp.take_along_axis(firsts, safe, axis=1)
+    return jnp.where(in_bounds, taken, jnp.int32(-1))
+
+
+def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
+                     firsts: jax.Array | PagedEntries | None, start, place, indexer: QSAIndexer
+                     ) -> tuple[jax.Array, jax.Array]:
+    """Select up to `spec.blocks` winning window first slots `[B, Q, kept]` (ascending in slot order, `-1`
+    past the count) and their counts `[B, Q]` over each row's live windows `[0, live[row])` without
+    allocating or ranking full table width (rows 19335, 19417). Runs per row-shard so each shard terminates
+    at its own `max(live)` with zero collectives."""
+    from jax.experimental import pallas as pl
+    from jax.sharding import PartitionSpec as P
+
+    from .kernels.indexer_scores import KEYS
+
+    ratio, kept = spec.indexer_compress_ratio, spec.blocks
+    total = blocks.count if isinstance(blocks, PagedEntries) else blocks.shape[1]
+    batch, queries = place.shape
+    if total == 0 or kept == 0:
+        return jnp.full((batch, queries, kept), -1, jnp.int32), jnp.zeros((batch, queries), jnp.int32)
+    chunk = min(total, max(KEYS, min(TOP_K_TILE, 2 * pl.next_power_of_2(kept))))
+
+    def local(q_l, blocks_l, firsts_l, start_l, place_l):
+        b_l, q_len = place_l.shape
+        score_dtype = at_least_fp32(q_l.dtype)
+        live_l = jnp.maximum(jnp.int32(0), (jnp.max(place_l, axis=1) + 1) // ratio)
+        max_live = jnp.minimum(jnp.max(live_l), jnp.int32(total))
+
+        def complete_of(c_firsts):
+            first = c_firsts[:, None, :]
+            opened = first - start_l[..., None]
+            return ((place_l >= 0)[..., None] & (first >= 0) & (opened >= 0) & (opened % ratio == 0)
+                    & (first + ratio <= place_l[..., None] + 1))
+
+        def short_path():
+            span = min(total, kept)
+            c_firsts = _chunk_firsts(firsts_l, 0, span, total, live_l, ratio)
+            comp = complete_of(c_firsts)
+            _, valid, win_f = compact_selected_entries(
+                comp, jnp.zeros(comp.shape, score_dtype),
+                jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
+            return win_f, jnp.sum(valid, axis=-1, dtype=jnp.int32)
+
+        def scored_path():
+            if total <= chunk:
+                c_scores, _ = _scores(spec, q_l, blocks_l, indexer, live=live_l)
+                c_firsts = _chunk_firsts(firsts_l, 0, total, total, live_l, ratio)
+                comp = complete_of(c_firsts)
+                picked = top_k_chosen(c_scores, comp, kept) != 0
+                _, valid, win_f = compact_selected_entries(
+                    picked, c_scores, jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
+                return win_f, jnp.sum(valid, axis=-1, dtype=jnp.int32)
+
+            init = (
+                jnp.int32(0),
+                jnp.zeros((b_l, q_len, kept), score_dtype),
+                jnp.zeros((b_l, q_len, kept), jnp.bool_),
+                jnp.full((b_l, q_len, kept), -1, jnp.int32),
+            )
+
+            def body(carry):
+                off, best_s, best_v, best_f = carry
+                c_scores, _ = _scores(spec, q_l, blocks_l, indexer, live=live_l, offset=off,
+                                      window_count=chunk)
+                c_firsts = _chunk_firsts(firsts_l, off, chunk, total, live_l, ratio)
+                comp = complete_of(c_firsts)
+                new_s, new_v, new_f = merge_top_k_windows(
+                    best_s, best_v, best_f, c_scores, comp,
+                    jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
+                return off + jnp.int32(chunk), new_s, new_v, new_f
+
+            _, _, final_v, final_f = jax.lax.while_loop(lambda c: c[0] < max_live, body, init)
+            return final_f, jnp.sum(final_v, axis=-1, dtype=jnp.int32)
+
+        return jax.lax.cond(max_live <= kept, short_path, scored_path)
+
+    if automatic_axes():
+        b_axis, q_axis = rows_on_mesh(query)
+        mesh_ctx: contextlib.AbstractContextManager = contextlib.nullcontext()
+    else:
+        placed = explicit_spec(query)
+        if placed is None or not placed.spec.partitions or placed.spec.partitions[0] is None:
+            b_in = blocks.ungrouped() if isinstance(blocks, PagedEntries) else blocks
+            f_in = firsts.ungrouped() if isinstance(firsts, PagedEntries) else firsts
+            return local(query, b_in, f_in, start, place)
+        b_axis = placed.spec.partitions[0]
+        q_axis = placed.spec.partitions[1] if len(placed.spec.partitions) > 1 else None
+        mesh_ctx = typed_mesh(query)
+    with mesh_ctx:
+        b_held, b_spec = (_pool_on_shards(blocks, b_axis) if isinstance(blocks, PagedEntries)
+                          else (blocks, P(b_axis, None, None)))
+        if isinstance(firsts, PagedEntries):
+            f_held, f_spec = _pool_on_shards(firsts, b_axis)
+        elif firsts is None:
+            f_held, f_spec = None, None
+        else:
+            f_held, f_spec = firsts, P(b_axis, None)
+        return manual_map(
+            local,
+            (P(b_axis, q_axis, None, None), b_spec, f_spec, P(b_axis, q_axis), P(b_axis, q_axis)),
+            (P(b_axis, q_axis, None), P(b_axis, q_axis)),
+        )(query, b_held, f_held, start, place)
+
+
+def _raw_firsts(firsts, blocks, batch: int, ratio: int) -> jax.Array:
+    """Materialize `[batch, total]` owned window first slots for the observed (`SELECTIONS`) path."""
+    if isinstance(firsts, PagedEntries):
+        return firsts.slice_owned(0, firsts.count, jnp.full((batch,), firsts.count, jnp.int32))
+    if firsts is None:
+        total = blocks.count if isinstance(blocks, PagedEntries) else blocks.shape[1]
+        return jnp.broadcast_to(jnp.arange(total, dtype=jnp.int32) * ratio, (batch, total))
+    return firsts
+
+
+def _slots_from_winners(win_firsts, win_count, start, place, *, ratio: int, kept: int):
+    """Expand winning window first slots `[B, Q, kept]` and `win_count` `[B, Q]` plus each query's
+    unfinished prefix into kept KV slots `[B, Q, kept * ratio + ratio - 1]` and slot counts `[B, Q]`."""
+    windows = win_count[..., None] * ratio
+    prefix = (start + (place - start + 1) // ratio * ratio)[..., None]
+    held = windows + jnp.where(place[..., None] >= 0, place[..., None] + 1 - prefix, 0)
+    at = jnp.arange(kept * ratio + ratio - 1, dtype=jnp.int32)
+    windowed = win_firsts[..., jnp.minimum(at // ratio, kept - 1)] + at % ratio
+    slots = jnp.where(at < windows, windowed, jnp.where(at < held, prefix + at - windows, 0))
+    return slots, held[..., 0]
+
+
 def decode_slots(spec: QSA, query, blocks, firsts, start, place, indexer: QSAIndexer):
     """Each decoding query's keys (the module doc's step 3) as the cache's slots `[B, Q, budget + ratio - 1]`
     it reads and their counts `[B, Q]`, its queries `[B, Q, heads, width]` turned already, each at slot
     `place` `[B, Q]` (-1 none) of a document from slot `start` `[B, Q]`: the windows of its document it sees
     whole among its row's (their keys `blocks` and first slots `firsts`, `closed_windows`' entries, each at
     its own: a paged cache's entry another row left names another; `window_keys`), scored and kept as
-    `qsa_bits` keeps a query's (`_windows_chosen`), then
+    `qsa_bits` keeps a query's (`_windows_winners` when unobserved, `_windows_chosen` when observed), then
     its unfinished prefix, in slot order, the slots past the count 0: a decode step's one query, or a cached
     call's several (a speculative block's), each over its own."""
+    if not _is_observing(indexer):
+        win_firsts, win_count = _windows_winners(spec, query, blocks, firsts, start, place, indexer)
+        return _slots_from_winners(win_firsts, win_count, start, place,
+                                   ratio=spec.indexer_compress_ratio, kept=spec.blocks)
     batch, count = place.shape
-    chosen = _windows_chosen(spec, query, blocks, firsts, start, place, indexer)
+    raw_firsts = _raw_firsts(firsts, blocks, batch, spec.indexer_compress_ratio)
+    chosen = _windows_chosen(spec, query, blocks, raw_firsts, start, place, indexer)
     kept = functools.partial(_kept_slots, ratio=spec.indexer_compress_ratio, kept=spec.blocks)
-    slots, held = rows_mapped(kept, chosen.reshape(batch * count, -1), jnp.repeat(firsts, count, axis=0),
+    slots, held = rows_mapped(kept, chosen.reshape(batch * count, -1), jnp.repeat(raw_firsts, count, axis=0),
                               start.reshape(-1), place.reshape(-1))
     return slots.reshape(batch, count, -1), held.reshape(batch, count)
 
@@ -460,7 +633,7 @@ def _windows_chosen(spec: QSA, query, blocks, firsts, start, place, indexer: QSA
     scores, agreements = _scores(spec, query, blocks, indexer, live=live)
     first = firsts[:, None, :]
     opened = first - start[..., None]
-    complete = ((place >= 0)[..., None] & (opened >= 0) & (opened % ratio == 0)
+    complete = ((place >= 0)[..., None] & (first >= 0) & (opened >= 0) & (opened % ratio == 0)
                 & (first + ratio <= place[..., None] + 1))
     _sown(indexer, scores, agreements, complete, spec.blocks)
     return top_k_keys(scores, complete, spec.blocks)
@@ -471,20 +644,27 @@ def piece_bits(spec: QSA, query, blocks, firsts, slots, starts, held, indexer: Q
     `[P, Q, heads, width]` turned already, at slots `slots` `[P, Q]` (-1 padding), each keeping the
     windows of its document it sees whole among its row's (keys `blocks` `[P, G, width]`, first slots
     `firsts` `[P, G]`, `window_keys`), as `decode_slots` keeps a decoding query's
-    (`_windows_chosen`), and its unfinished prefix, each key's window its document's (`starts` `[P, T]`, its
-    slots' documents' first slots) where the row holds it (`held` `[P, T]`): no `[P, Q, T]` mask formed, its
-    words `[P, T / 32, Q]` what its attention reads. A window's entry is its first slot over the ratio, which
-    a document opening off the ratio shares with the keys before it of another's; its bits hold each query's
-    own document's keys alone, the documents named by their first slots (`KeyBits.documented`)."""
+    (`_windows_winners` when unobserved, `_windows_chosen` when observed), and its unfinished prefix, each
+    key's window its document's (`starts` `[P, T]`, its slots' documents' first slots) where the row holds it
+    (`held` `[P, T]`): no `[P, Q, T]` mask formed, its words `[P, T / 32, Q]` what its attention reads. A
+    window's entry is its first slot over the ratio, which a document opening off the ratio shares with the
+    keys before it of another's; its bits hold each query's own document's keys alone, the documents named by
+    their first slots (`KeyBits.documented`)."""
     ratio = spec.indexer_compress_ratio
     own = jnp.take_along_axis(starts, jnp.maximum(slots, 0), axis=1)
-    chosen = _windows_chosen(spec, query, blocks, firsts, own, slots, indexer)
+    # A document's id its first slot past zero, a slot the row holds no key at none's.
+    documents = (own + 1, jnp.where(held, starts + 1, 0))
+    if not _is_observing(indexer):
+        win_firsts, win_count = _windows_winners(spec, query, blocks, firsts, own, slots, indexer)
+        kept_slots, kept_count = _slots_from_winners(win_firsts, win_count, own, slots,
+                                                     ratio=ratio, kept=spec.blocks)
+        return selected_slot_bits(kept_slots, kept_count, starts.shape[1], documents)
+    raw_firsts = _raw_firsts(firsts, blocks, slots.shape[0], ratio)
+    chosen = _windows_chosen(spec, query, blocks, raw_firsts, own, slots, indexer)
     keys = jnp.arange(starts.shape[1], dtype=jnp.int32)[None]
     groups = jnp.where(held, (starts + (keys - starts) // ratio * ratio) // ratio, -1)
     prefix = own + (slots - own + 1) // ratio * ratio
     runs = jnp.stack((prefix, jnp.maximum(slots + 1, prefix)), axis=-1)
-    # A document's id its first slot past zero, a slot the row holds no key at none's.
-    documents = (own + 1, jnp.where(held, starts + 1, 0))
     return selected_bits(chosen, groups, jnp.where((slots >= 0)[..., None], runs, 0), documents)
 
 

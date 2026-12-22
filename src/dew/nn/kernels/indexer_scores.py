@@ -23,42 +23,59 @@ KEYS = 128
 
 
 def indexer_scores(query, keys: jax.Array | PagedEntries, scale: float, *, live: jax.Array | None = None,
+                   offset: jax.Array | int = 0, window_count: int | None = None,
                    interpret: bool = False):
-    """`sum_h relu(query[:, :, h] . keys) * scale` `[B, S, T]` in fp32 of 16-bit `query` `[B, S, H, D]`
+    """`sum_h relu(query[:, :, h] . keys) * scale` `[B, S, chunk]` in fp32 of 16-bit `query` `[B, S, H, D]`
     against the keys every query shares, `keys` `[B, T, D]`, or a paged cache's where they lie
-    (`PagedEntries`, its tables naming pages of its whole pool), each read through its row's table: each
-    head's product summed in fp32, as `index_agreements`' fp32 product of 16-bit values is, exactly, but for
-    the order of its sums. A row's keys past its `live` `[B]` first are neither read, a table's page past
-    them none of its row's, nor multiplied where a program's are all past them, and score zero. A tile's
-    contraction the least power of two at or past `D` and 16, its loads indexed by rows and lanes and masked
-    past the operands' own, the lanes past `D` loaded as zeros, which add nothing to a product: the
-    operands as they are, no padded copy."""
+    (`PagedEntries`, its tables naming pages of its whole pool), each read through its row's table, over the
+    slice `[offset, offset + chunk)` (`chunk = T` when `window_count is None`): each head's product summed in
+    fp32, as `index_agreements`' fp32 product of 16-bit values is, exactly, but for the order of its sums. A
+    row's keys past its `live` `[B]` first are neither read, a table's page past them none of its row's, nor
+    multiplied where a program's are all past them, and score zero. A tile's contraction the least power of
+    two at or past `D` and 16, its loads indexed by rows and lanes and masked past the operands' own, the
+    lanes past `D` loaded as zeros, which add nothing to a product: the operands as they are, no padded
+    copy."""
     rows, length, heads, width = query.shape
     paged = keys if isinstance(keys, PagedEntries) else None
     if isinstance(keys, PagedEntries):
-        held_keys, count = (keys.pool, keys.table), outputs.axis(keys.table, 1).sized(keys.count)
+        held_keys, total = (keys.pool, keys.table), keys.count
+        count = outputs.axis(keys.table, 1).sized(total if window_count is None else window_count)
     else:
-        held_keys, count = (keys,), outputs.axis(keys, 1)
-    total = count.size
+        held_keys, total = (keys,), keys.shape[1]
+        count = outputs.axis(keys, 1) if window_count is None else outputs.axis(keys, 1).sized(window_count)
+    chunk = count.size
+    if chunk == 0 or rows == 0 or length == 0:
+        return jnp.zeros((rows, length, chunk), jnp.float32)
     reach = max(16, pl.next_power_of_2(width))
     tile = max(16, min(QUERIES, pl.next_power_of_2(length)))
+    has_offset = not (isinstance(offset, int) and offset == 0)
+    operands = (query, *held_keys, *(() if live is None else (live,)),
+                *((jnp.asarray(offset, jnp.int32).reshape(1),) if has_offset else ()))
 
     def kernel(query_ref, keys_ref, *refs):
         *sides, out_ref = refs
+        table_ref, rest = (sides[0], sides[1:]) if paged is not None else (None, sides)
+        live_ref, rest = (rest[0], rest[1:]) if live is not None else (None, rest)
+        off_ref = rest[0] if has_offset else None
         row, place, block = pl.program_id(0), pl.program_id(1), pl.program_id(2)
         lanes, at = jnp.arange(reach), place * tile + jnp.arange(tile)
-        key = block * KEYS + jnp.arange(KEYS)
+        local_key = block * KEYS + jnp.arange(KEYS)
+        base = (0 if off_ref is None else off_ref[0]) + block * KEYS
+        key = base + jnp.arange(KEYS)
         held, used = at < length, (lanes < width)[None, :]
-        within = key < total if live is None else (key < total) & (key < sides[-1][row])
+        in_chunk = (local_key < chunk) & (key < total)
+        within = in_chunk if live_ref is None else (in_chunk & (key < live_ref[row]))
 
         def scored():
             # The masks read none of the queries, keys or lanes past the operands' own.
+            safe_key = jnp.where(within, key, 0)
             if paged is None:
-                where = (row, key[:, None])
+                where = (row, safe_key[:, None])
             else:
-                column, offset = paged.places(key)
-                page = triton.load(sides[0].at[row, column], mask=within, other=0)
-                where = (page[:, None], offset[:, None])
+                assert table_ref is not None
+                column, in_page = paged.places(safe_key)
+                page = triton.load(table_ref.at[row, column], mask=within, other=0)
+                where = (page[:, None], in_page[:, None])
             taken = triton.load(keys_ref.at[(*where, lanes[None, :])], mask=within[:, None] & used, other=0)
             asking = held[:, None] & used
             summed = jnp.zeros((tile, KEYS), jnp.float32)
@@ -69,19 +86,18 @@ def indexer_scores(query, keys: jax.Array | PagedEntries, scale: float, *, live:
                 summed += jnp.maximum(jnp.dot(asked, taken.T, preferred_element_type=jnp.float32), 0.0)
             return summed * scale
 
-        scores = scored() if live is None else jax.lax.cond(
-            block * KEYS < sides[-1][row], scored, lambda: jnp.zeros((tile, KEYS), jnp.float32))
+        scores = scored() if live_ref is None else jax.lax.cond(
+            base < live_ref[row], scored, lambda: jnp.zeros((tile, KEYS), jnp.float32))
         triton.store(out_ref.at[row, pl.ds(place * tile, tile), pl.ds(block * KEYS, KEYS)], scores,
-                     mask=held[:, None] & (key < total)[None, :])
+                     mask=held[:, None] & (local_key < chunk)[None, :])
 
     dtype = held_keys[0].dtype
-    moved = (query.size * query.dtype.itemsize + rows * total * width * dtype.itemsize
-             + 4 * rows * length * total)
+    moved = (query.size * query.dtype.itemsize + rows * chunk * width * dtype.itemsize
+             + 4 * rows * length * chunk)
     return launches.pallas_call(
-        kernel, name="indexer_scores", grid=(rows, pl.cdiv(length, tile), pl.cdiv(total, KEYS)),
+        kernel, name="indexer_scores", grid=(rows, pl.cdiv(length, tile), pl.cdiv(chunk, KEYS)),
         out_shape=outputs.output(jnp.float32, outputs.axis(query, 0), outputs.axis(query, 1), count),
         interpret=interpret,
         compiler_params=triton.CompilerParams(num_warps=4, num_stages=2),
-        cost_estimate=pl.CostEstimate(flops=2 * rows * length * heads * total * width, transcendentals=0,
-                                      bytes_accessed=moved))(
-        query, *held_keys, *(() if live is None else (live,)))
+        cost_estimate=pl.CostEstimate(flops=2 * rows * length * heads * chunk * width, transcendentals=0,
+                                      bytes_accessed=moved))(*operands)
