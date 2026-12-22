@@ -15,6 +15,7 @@ always part."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple, Protocol, Self, runtime_checkable
 
@@ -150,6 +151,22 @@ class KeptSite:
 
         return self._each(alone, banks, matrices)
 
+    def variant_banks(self, banks: Sequence, matrices: Sequence[jax.Array], own: int, variant: int) -> tuple:
+        """Each projection's bank (of the caller's `own` groups' experts) as an adapter set's `variant` holds
+        it: the rows of the experts that adapter trains its own matrices, in its bank's dtype, the bank's
+        every other row, each adapter's bank whole as a merge of it alone writes it."""
+        def held(bank, trained: tuple[int, ...], values: jax.Array | None):
+            if isinstance(bank, Layered):
+                bank = jax.tree.map(lambda stack: stack[bank.layer], bank.stack)
+            mine = [index for index, group in enumerate(trained) if group % self.variants == variant]
+            if not mine:
+                return bank
+            # An exchange's device sets the rows of the experts it owns: another's, before or past them, drop.
+            local, here = Groups(tuple(trained[index] for index in mine), self.count).local(own)
+            return with_slices(bank, jnp.where(here, local // self.variants, own), values[np.asarray(mine)])
+
+        return self._each(held, banks, matrices)
+
     def _each(self, made: Callable, banks: Sequence, matrices: Sequence[jax.Array]) -> tuple:
         """`made` of each projection's bank, its trained experts and their matrices (None where it trains
         none), each of `matrices` its next such projection's."""
@@ -210,6 +227,21 @@ def beside_kept(project: KeepsExperts, kept: KeptSite, tokens: jax.Array | Gathe
         at = run.order if landed is None else landed[run.order]
         out, observed = through(_rows_at(tokens, run.order, at), run.sizes, ids[run.order], held)
         return _scattered(out, at) if isinstance(tokens, formats.MxFp8) else out, observed
+
+    if kept.variants > 1 and any(_scaled_whole(bank.stack if isinstance(bank, Layered) else bank)
+                                 for bank in banks):
+        # A recipe scaling a bank and its rows as one tensor each (`_scaled_whole`): each adapter's rows run
+        # by its own bank, its experts' matrices in their places, under that bank's scale and its rows' own,
+        # as it serves alone (row 19395: the bank's run and the kept experts' each took a scale of its own,
+        # every adapter's rows the same).
+        runs = [projected(Groups(tuple(range(variant, kept.count, kept.variants)), kept.count).parted(
+                    sizes, ids.shape[0])[1], plain,
+                          (*kept.variant_banks(banks, matrices, own, variant), *rest))
+                for variant in range(kept.variants)]
+        out = functools.reduce(jnp.add, (out for out, _ in runs))
+        observed = functools.reduce(lambda one, other: tuple(map(jnp.maximum, one, other)),
+                                    (observed for _, observed in runs))
+        return _scattered(out, slots) if isinstance(slots, Combined) else out, observed
 
     scales, factors = rest[:sum(project.delayed)], iter(rest[sum(project.delayed):])
     updates = [None if site is None else site.bound(factors) for site in project.updates]
