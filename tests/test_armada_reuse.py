@@ -433,9 +433,9 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
 @pytest.mark.parametrize("kept", ["unreadable", "expired"])
 def test_a_red_whose_inputs_are_not_kept_still_asks_for_its_epoch_and_revokes(
         ci, tmp_path, monkeypatch, cache_worker, kept):
-    """A red of another tree's change with no evidence: its verdict is written all the same, its request in it,
-    and its epoch, begun with none, revokes this tree's green. One whose inputs cannot be read fails its task;
-    one its deadline ended reads none, what time it has left being its verdict's."""
+    """A red of another tree's change with no evidence: its verdict is written all the same, its request in
+    it, and its epoch, begun with none, revokes this tree's green. One whose inputs cannot be read fails its
+    task; one its deadline ended reads none, what time it has left being its verdict's."""
     _, stored, _ = cache_worker
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     flaky_row(tmp_path)
