@@ -2,11 +2,13 @@
 writes one slice of the leaf in: one expert of a bank, one shard of a table), the leaf frozen and never
 written: a module holding such a leaf (`StackedLeaf`) hands its reader the slices beside it (`Kept`).
 
-An expert layer (`KeptSite`) projects its dispatched rows through its banks where they lie, as it does
+An expert layer multiplies by its bank with those rows set into it (`KeptSite.composed`), the bank a merge
+writes, so its derivatives, its dropout and a recipe's scales and statistics are the merged layer's by
+construction, at a copy of the bank a layer. A draw (a server's step, a generation: `moe.kept_apart`) takes
+none of those, and there the copy was every token's: it projects its rows through the bank where it lies, as
 without the adapter, and the rows routed to the kept experts once more through those experts' own matrices
-(`banks`: the adapter's, and the bank's for a projection of the expert it leaves be), which take the bank's
-rows' places before any combine. So no bank is copied to hold them, and each run is the layer's plain one:
-its paired launch, its fused product, a draw's routed vectors."""
+(`beside_kept`), in the bank's rows' places before any combine. Each run is the layer's plain one: its
+paired launch, its fused product, its routed vectors."""
 
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from dew import _cache
 from dew.mesh import EXPERT_AXIS, LogicalAxes
 
 from .expert_parameters import Layered
@@ -101,6 +104,23 @@ class KeptSite:
             return jax.tree.map(lambda stack: stack[leaf.layer, local], leaf.stack)
         return jax.tree.map(lambda stack: stack[local], leaf)
 
+    def composed(self, banks: Sequence, matrices: Sequence[jax.Array], own: int) -> tuple:
+        """Each projection's bank (of `own` experts) with the adapter's `matrices` its rows for the experts
+        it trains, in the bank's dtype: the layer's whole bank, one read in place taken out of its stack."""
+        held = iter(matrices)
+        return tuple(self._composed(bank, trained, held, own)
+                     for bank, trained in zip(banks, self.trained, strict=True))
+
+    def _composed(self, bank, trained: tuple[int, ...], matrices, own: int):
+        if isinstance(bank, Layered):
+            bank = jax.tree.map(lambda stack: stack[bank.layer], bank.stack)
+        if not trained:
+            return bank
+        local = jnp.asarray(trained, jnp.int32) - (0 if own == self.count else self._first(own))
+        # An exchange's device sets the rows it owns: another's, before or past them, drop.
+        local = jnp.where(local < 0, own, local)
+        return bank.at[local].set(next(matrices).astype(bank.dtype), mode='drop')
+
     def banks(self, banks: Sequence, matrices: Sequence[jax.Array], own: int) -> tuple:
         """Each projection's matrices of `experts` in its bank's dtype: `matrices`, the adapter's own, and
         its bank's (of `own` experts) where the adapter trains none."""
@@ -144,42 +164,29 @@ class KeptSite:
         return jnp.where(own < len(self.experts), self.count, ids), own
 
 
-class Arm(NamedTuple):
-    """One of the two runs a layer with kept experts makes of a dispatch's rows (`beside_kept`): each of its
-    rows' place among the dispatch's own where they are not all of them in order (`places`), by which a row
-    is dropped the same units whichever run holds it, and whether the layer keeps its result (`survives`),
-    the rows a recipe's statistics count."""
-
-    places: jax.Array | None
-    survives: jax.Array
-
-
 def beside_kept(project: Callable, own_project: Callable, kept: KeptSite, kernels: int,
                 tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array, ids: jax.Array,
                 parameters: tuple) -> tuple[jax.Array, tuple[jax.Array, ...]]:
-    """`project`'s projection of dispatched rows (`moe.Projected`), those routed to the experts an adapter
-    trains whole `own_project`'s through their own matrices, in their places before any combine
-    (`Combined`), each run told its rows (`Arm`). `parameters` are `project`'s, its first `kernels` its
-    banks, then the adapter's matrices; `own_project` reads the kept experts' rows of each, a scalar (a
-    tensor scale, a dropout's key) as it is."""
+    """`project`'s projection of dispatched rows (`moe.Projected`) in a draw, those routed to the experts an
+    adapter trains whole `own_project`'s through their own matrices, in their places before any combine
+    (`Combined`). `parameters` are `project`'s, its first `kernels` its banks, then the adapter's matrices;
+    `own_project` reads the kept experts' rows of each, a scalar as it is. A derivative taken within the draw
+    (the dispatch's meaning, traced as no draw) is the composed bank's."""
     cut, own = len(parameters) - kept.matrices, sizes.shape[0]
-    plain = parameters[:cut]
+    plain, matrices = parameters[:cut], parameters[cut:]
+    if not _cache.EXPERT_WIRE.value:
+        return project(tokens, sizes, ids, (*kept.composed(plain[:kernels], matrices, own), *plain[kernels:]))
     slots = tokens.slots if isinstance(tokens, Gathered) else None
     landed = None if isinstance(slots, Combined) else slots
-    count = (tokens.rows if isinstance(tokens, Gathered) else
-             tokens.codes if isinstance(tokens, formats.MxFp8) else tokens).shape[0]
-    rows = kept.routed(sizes, count)
-    replaced = jnp.zeros((count,), bool).at[rows.rows].set(True, mode='drop')
     out, observed = project(tokens._replace(slots=landed) if isinstance(tokens, Gathered) else tokens,
-                            sizes, ids, plain, Arm(None, ~replaced))
-    selected = (*kept.banks(plain[:kernels], parameters[cut:], own),
+                            sizes, ids, plain)
+    rows = kept.routed(sizes, out.shape[0])
+    selected = (*kept.banks(plain[:kernels], matrices, own),
                 *(kept.selected(leaf, own) if leaf.ndim else leaf for leaf in plain[kernels:]))
-    places = jnp.minimum(rows.rows, count - 1)
-    trained, noted = own_project(_rows_at(tokens, places), rows.sizes, ids, selected,
-                                 Arm(places, rows.rows < count))
+    trained, _ = own_project(_rows_at(tokens, jnp.minimum(rows.rows, out.shape[0] - 1)), rows.sizes, ids,
+                             selected)
     out = rows.placed(out, trained, landed)
-    return (_scattered(out, slots) if isinstance(slots, Combined) else out,
-            tuple(map(jnp.maximum, observed, noted)))
+    return _scattered(out, slots) if isinstance(slots, Combined) else out, observed
 
 
-__all__ = ["Arm", "Kept", "KeptRows", "KeptSite", "StackedLeaf", "beside_kept", "selected_axes"]
+__all__ = ["Kept", "KeptRows", "KeptSite", "StackedLeaf", "beside_kept", "selected_axes"]

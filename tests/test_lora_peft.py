@@ -35,7 +35,7 @@ from sampling_gate import assert_draws_as_declared
 from tool_support import run_from
 
 from dew import lora
-from dew.batch import FROZEN, merge, thaw
+from dew.batch import FROZEN, leaves_by_path, merge, thaw
 from dew.interop.pretrained import Pretrained
 from dew.interop.safetensors_io import read_file
 from dew.lora import Adapter, LoRA, Target
@@ -562,19 +562,25 @@ def _kept_moved(params):
 
 @attending("reference")
 @pytest.mark.usefixtures("scanned_stacks")
-def test_a_scanned_decode_reads_each_layers_trained_expert_as_its_merge_holds_it():
+@pytest.mark.parametrize("draw", [False, True], ids=["a decode", "a draw"])
+def test_a_scanned_decode_reads_each_layers_trained_expert_as_its_merge_holds_it(draw):
     """A scanned decode of an adapter training expert 3 of each layer's bank whole (`...experts.3.w1`, both
-    layers'): the bank read in place a layer at a time (`expert_parameters.Layered`), the rows routed to a
-    layer's trained expert go through its own matrix, so the decode's logits are the merged weights' bit for
-    bit (row 19322: the banked read refused the trained experts)."""
+    layers'): its logits are the merged weights' bit for bit, the trained expert set into its layer's bank,
+    or in a draw (a server's step, a generation: `moe.inference_exchanges`), whose bank is read in place a
+    layer at a time (`expert_parameters.Layered`), the rows routed to it going through its own matrix (row
+    19322: the banked read refused the trained experts)."""
+    from dew.nn.moe import inference_exchanges
+
     decoder = Pretrained.load(MIXTRAL, dtype="float32")
     tokens = jnp.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
     spec = LoRA(rank=2, modules=("w2",), trained=("experts.3.w1",))
     adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
     assert len(adapter.trained) == 2
     variables = {**adapter.variables, "params": _kept_moved(adapter.variables["params"])}
-    adapted = decode_with(decode_steps(adapter.model), variables, tokens[:, :5], tokens[:, 5:])
-    merged = decode_with(decode_steps(decoder.model), adapter.merge(variables), tokens[:, :5], tokens[:, 5:])
+    with inference_exchanges() if draw else contextlib.nullcontext():
+        adapted = decode_with(decode_steps(adapter.model), variables, tokens[:, :5], tokens[:, 5:])
+        merged = decode_with(decode_steps(decoder.model), adapter.merge(variables), tokens[:, :5],
+                             tokens[:, 5:])
     np.testing.assert_array_equal(adapted, merged)
 
 
@@ -602,51 +608,61 @@ def _mixture(layers: int, experts: int, width: int, hidden: int):
 
 
 @attending("reference")
-@pytest.mark.parametrize("case", ["dropout", "delayed nvfp4"])
-def test_a_trained_expert_drops_and_records_as_a_bank_holding_it_does(case):
-    """An adapter training one expert's gate whole beside every expert's low-rank down update, against the
-    adapter of the update alone over a bank holding that expert. Under dropout, the logits are the same bits:
-    each routed row drops the units its place among the dispatch's rows draws, whichever run of its layer
-    holds it (a kept expert's rows, counted anew, dropped what earlier experts' rows did). Under delayed
-    NVFP4, so are the largest magnitudes each projection records, the frozen expert's own gate far larger
-    than any other's: the hidden rows it gives, which the trained expert's replace, are none of the
-    down projection's (they set its next steps' scale)."""
+@pytest.mark.parametrize("case", ["dropout", "current", "delayed"])
+def test_a_trained_expert_trains_as_a_bank_holding_it_does(case):
+    """An adapter training one expert's gate whole in each of two layers beside every expert's low-rank down
+    update, against the adapter of the update alone over banks holding that expert, the frozen expert's own
+    gate far larger than any other's: the logits and every gradient the two share are the same bits in
+    bfloat16, the first layer's through the second's input cotangent. Under dropout, each routed row drops
+    the same units; under NVFP4 (`current`), every tensor scale is that of the bank holding the trained
+    expert, none the frozen one's; and with `delayed` scales each projection records the same largest
+    magnitude (runs of the trained expert's rows apart from the bank's drew, scaled, recorded and rounded
+    each of these anew)."""
     from dew.nn.dense import NVFP4_AMAX
     from dew.nn.kernels import generation
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
 
-    delayed = case == "delayed nvfp4"
-    recipe = LowPrecision(recipe="nvfp4", roles=("experts",), tensor_scaling="delayed") if delayed else None
-    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=recipe)
-    gate = ("layers_0", "mlp", "experts", "gate_proj")
+    recipe = None if case == "dropout" else LowPrecision(recipe="nvfp4", roles=("experts",),
+                                                         tensor_scaling=case)
     rng = np.random.default_rng(3)
     tokens = jnp.asarray(rng.integers(0, 64, (2, 16)), jnp.int32)
-    with generation.run_precision(numerics):
-        model, drawn, layouts = _mixture(1, 4, 128, 128)
+    gates = [(f"layers_{layer}", "mlp", "experts", "gate_proj") for layer in range(2)]
+    with generation.run_precision(Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=recipe)):
+        model, drawn, layouts = _mixture(2, 4, 128, 128)
         variables = {name: tree for name, tree in drawn.items() if name != NVFP4_AMAX}
-        frozen = _leaf(variables, ("params", *gate, "kernel"))
-        own = jnp.asarray(frozen[3])
+        frozen = variables
+        for gate in gates:
+            bank = jnp.asarray(_leaf(variables, ("params", *gate, "kernel")))
+            frozen = merge(frozen, _nested(("params", *gate, "kernel"), bank.at[3].multiply(32)))
 
-        def holding(row):
-            kernel = jnp.asarray(frozen).at[3].set(row)
-            return {**variables, "params": merge(variables["params"], _nested((*gate, "kernel"), kernel))}
-
-        spec = LoRA(rank=2, modules=("down_proj",), dropout=0.0 if delayed else 0.5)
-        plain = spec.apply(model, holding(own), key=0, layouts=layouts)
+        spec = LoRA(rank=2, modules=("down_proj",), dropout=0.5 if case == "dropout" else 0.0)
+        plain = spec.apply(model, variables, key=0, layouts=layouts)
         kept = dataclasses.replace(spec, trained=("experts.3.gate_proj",)).apply(
-            model, holding(32 * own), key=0, layouts=layouts)
+            model, frozen, key=0, layouts=layouts)
         factors = jax.tree.map(lambda leaf: leaf + rng.normal(0.0, 0.1, leaf.shape).astype(leaf.dtype),
                                plain.variables["params"])
-        trained = merge(factors, _nested((*gate, lora.KEPT_EXPERTS), own[None]))
+        trained = factors
+        for gate in gates:
+            own = jnp.asarray(_leaf(variables, ("params", *gate, "kernel")))[3:]
+            trained = merge(trained, _nested((*gate, lora.KEPT_EXPERTS), own))
 
         def run(adapter, params):
-            return adapter.model.apply({**adapter.variables, "params": params}, tokens, mutable=[NVFP4_AMAX],
-                                       rngs={"dropout": jax.random.key(1)})
+            def loss(params):
+                logits, recorded = adapter.model.apply(
+                    {**adapter.variables, "params": params}, tokens, mutable=[NVFP4_AMAX],
+                    rngs={"dropout": jax.random.key(1)})
+                return jnp.sum(jnp.sin(logits)), (logits, recorded)
 
-        (logits, recorded), (held, banked) = run(kept, trained), run(plain, factors)
+            (_, (logits, recorded)), learned = jax.value_and_grad(loss, has_aux=True)(params)
+            return logits, recorded, leaves_by_path(learned)
+
+        (logits, recorded, learned), (held, banked, wanted) = run(kept, trained), run(plain, factors)
     np.testing.assert_array_equal(logits, held)
-    assert bool(jax.tree.leaves(recorded)) == delayed
+    assert bool(jax.tree.leaves(recorded)) == (case == "delayed")
     jax.tree.map(np.testing.assert_array_equal, recorded, banked)
+    for path, want in wanted.items():
+        np.testing.assert_array_equal(learned[path], want, "/".join(path))
+    assert all(np.any(np.asarray(learned[(*gate, lora.KEPT_EXPERTS)])) for gate in gates)
 
 
 def _nested(path, leaf) -> dict:
@@ -656,12 +672,12 @@ def _nested(path, leaf) -> dict:
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.parametrize("trained", ["gate_proj", "down_proj"])
 def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its_base_does(trained):
-    """A scanned decode step of an adapter training one expert's gate or down matrix whole in each layer,
-    compiled for a B300: the launches reading the layers' stacks where they lie are the base step's, a paired
-    launch for a training step's kernels, the routed vectors of a draw and the fused product where it is
-    named, and no instruction makes a layer's bank (setting the trained expert into its layer's bank copied
-    every expert of it a token; an update of one projection's rows ran the layer's three apart, a draw's
-    routed vectors and a named fused product refused)."""
+    """A draw's scanned decode step of an adapter training one expert's gate or down matrix whole in each
+    layer, compiled for a B300: the launches reading the layers' stacks where they lie are the base step's,
+    its routed vectors, and its grouped products where the fused one is named, and no instruction makes a
+    layer's bank (setting the trained expert into its layer's bank copied every expert of it a token; an
+    update of one projection's rows ran the layer's three apart, the routed vectors and a named fused product
+    refused)."""
     from kernel_compile import _device, compiling_for
     from model_support import allocated_cache
 
@@ -692,8 +708,8 @@ def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its
         return sorted(each for each in read if each[1])
 
     found = []
-    for steps in (contextlib.nullcontext, inference_exchanges, lambda: generation.chosen(gated_mlp="fused")):
-        with compiling_for("sm103", _device("sm103")), steps():
+    for named in ({}, {"gated_mlp": "fused"}):
+        with compiling_for("sm103", _device("sm103")), inference_exchanges(), generation.chosen(**named):
             adapted = lowered(adapter.model, adapter.variables)
             found.append(reading(lowered(model, variables)))
             assert found[-1] and reading(adapted) == found[-1]
@@ -703,7 +719,7 @@ def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its
                 if each.opcode not in views and sorted(size for size in each.proto.shape.dimensions
                                                        if size > 1) == [experts, width, hidden]]
         assert not made, [each.name for each in made]
-    # A draw's launches are its own: the routed vectors no grouped product stands for.
+    # The routed vectors no grouped product stands for.
     assert found[1] != found[0]
 
 
@@ -783,10 +799,12 @@ def test_an_adapters_slices_no_product_reads_or_two_tensors_disagree_on_are_refu
 @attending("reference")
 @pytest.mark.mesh(devices=4)
 def test_trained_experts_on_an_expert_mesh_compute_and_learn_as_their_merged_banks_do():
-    """Experts an adapter trains whole, run by an exchange over four devices of one expert each: each device
-    multiplies the rows routed to the trained experts it owns by their own matrices, so the logits are the
-    merged banks' on that mesh bit for bit, and each trained expert's gradient, summed over the devices and
-    the exchange's rounds, is on par with its row of the merged bank's (check 1 against float64)."""
+    """Experts an adapter trains whole, run by an exchange over four devices of one expert each: the logits
+    are the merged banks' on that mesh bit for bit, in a draw too, where each device multiplies the rows
+    routed to the trained experts it owns by their own matrices, and each trained expert's gradient, summed
+    over the devices and the exchange's rounds, is on par with its row of the merged bank's (check 1 against
+    float64)."""
+    from dew.nn.moe import inference_exchanges
     from dew.training import MeshSpec
 
     decoder = Pretrained.load(MIXTRAL, dtype="float32")
@@ -824,6 +842,9 @@ def test_trained_experts_on_an_expert_mesh_compute_and_learn_as_their_merged_ban
         with jax.set_mesh(mesh):
             (_, logits), learned = adapted(variables["params"], rest, tokens)
             np.testing.assert_array_equal(logits, banked(merged, whole, tokens)[0])
+            with inference_exchanges():
+                np.testing.assert_array_equal(jax.jit(adapter.model.apply)(variables, tokens),
+                                              jax.jit(decoder.model.apply)(whole, tokens))
         return {gate[0]: _leaf(learned, (*gate, lora.KEPT_EXPERTS)) for gate in gates}
 
     def reference(variables, whole, tokens):

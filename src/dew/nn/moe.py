@@ -109,7 +109,7 @@ from .expert_routes import (
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
-from .kept_slices import Arm, Kept, KeptSite, beside_kept, selected_axes
+from .kept_slices import Kept, KeptSite, beside_kept, selected_axes
 from .kernels import formats, gemm, generation, projections
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, RouterCase, routed
@@ -1065,11 +1065,10 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
 
 def low_rank_added(out: jax.Array, x: jax.Array | Gathered | formats.MxFp8, update: LowRank | None,
                    sizes: jax.Array, dtype: Dtype, implementation: str, precision: PrecisionLike,
-                   scatter: jax.Array | None = None, arm: Arm | None = None) -> jax.Array:
+                   scatter: jax.Array | None = None) -> jax.Array:
     """`out`, an expert bank's product (`expert_projection`) of the rows `x`, with an adapter's low-rank
     `update` of the same rows added where given, each output row where `scatter` places the product's: its
-    factors' products no recipe's, read as stored, its dropout's rows whole, each dropped as the
-    dispatch's row it is (`arm`'s places)."""
+    factors' products no recipe's, read as stored, its dropout's rows whole."""
     if update is None:
         return out
 
@@ -1077,8 +1076,7 @@ def low_rank_added(out: jax.Array, x: jax.Array | Gathered | formats.MxFp8, upda
         return expert_projection(rows, factor, sizes, dtype, implementation, precision, scatter=scatter,
                                  recipe=False)
 
-    return update.added(out, x if update.key is None else _whole_rows(x, dtype), project, scatter,
-                        None if arm is None else arm.places)
+    return update.added(out, x if update.key is None else _whole_rows(x, dtype), project, scatter)
 
 
 def adapted_rows(adapted: Callable[..., jax.Array], index: int, rows, product: Callable[..., jax.Array],
@@ -1238,6 +1236,20 @@ def _recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
         return projections.recipe_takes(*matrix.shape[-2:])
 
 
+def kept_apart(kernels: tuple, kept: tuple[Kept | None, ...], updates: Iterable[LowRank | None],
+               count: int) -> tuple[tuple, tuple[Kept | None, ...]]:
+    """An expert layer's banks (`count` experts') and those of the experts an adapter trains whole (`kept`, a
+    projection each) that run apart from them (`kept_slices.beside_kept`): in a draw, whose bits are the
+    composed bank's where no recipe scales a bank or its rows as one tensor and no update drops its rows.
+    Anywhere else none does, the banks holding them (`KeptSite.composed`)."""
+    site = KeptSite.of(kept, count)
+    banks = [kernel.stack if isinstance(kernel, Layered) else kernel for kernel in kernels]
+    if site is None or (_cache.EXPERT_WIRE.value and not any(map(_recipe_takes_experts, banks))
+                        and all(update is None or update.key is None for update in updates)):
+        return kernels, kept
+    return site.composed(kernels, [own.values for own in kept if own is not None], count), (None,) * len(kept)
+
+
 @contextlib.contextmanager
 def inference_exchanges() -> Iterator[None]:
     """Trace the calls inside as draws (`_cache.EXPERT_WIRE`): a server's step and prefill, a sampler's
@@ -1336,15 +1348,13 @@ calls, rounds and devices, and the layer records them (`dense.observed`, row 127
 
 
 def admitted_amax(x: jax.Array | Gathered | formats.MxFp8, group_sizes: jax.Array,
-                  compute: Dtype, arm: Arm | None = None) -> jax.Array:
+                  compute: Dtype) -> jax.Array:
     """The largest magnitude among `x`'s rows a recipe's grouped product quantizes
     (`projections.recipe_projection`): those `group_sizes` admits, the first `sum(group_sizes)` as
-    computed in `compute` (a slot capacity dropped, past them, it never quantizes), and whose results the
-    layer keeps (`arm`'s), finite (`projections.nvfp4_amax`); its derivative none (row 12721)."""
+    computed in `compute` (a slot capacity dropped, past them, it never quantizes), finite
+    (`projections.nvfp4_amax`); its derivative none (row 12721)."""
     rows = _whole_rows(x, compute)
     admitted = jnp.arange(rows.shape[0]) < jnp.sum(group_sizes)
-    if arm is not None:
-        admitted &= arm.survives
     return jax.lax.stop_gradient(projections.nvfp4_amax(jnp.where(admitted[:, None], rows, 0)))
 
 
@@ -2055,7 +2065,7 @@ class ExpertProjection:
                                    dtype=jnp.dtype(self.dtype), contiguous=self.contiguous, kept=kept)
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
-                 expert_ids: jax.Array, parameters: tuple, arm: Arm | None = None) -> Projected:
+                 expert_ids: jax.Array, parameters: tuple) -> Projected:
         if self.kept is not None:
             plain = dataclasses.replace(self, kept=None)
             return beside_kept(plain, dataclasses.replace(plain, contiguous=False), self.kept,
@@ -2073,9 +2083,9 @@ class ExpertProjection:
         def observed() -> tuple[jax.Array, ...]:
             if not any(self.delayed):
                 return ()
-            read = admitted_amax(tokens, sizes, self.dtype, arm)
+            read = admitted_amax(tokens, sizes, self.dtype)
             last = len(self.delayed) - 1
-            return tuple(admitted_amax(hidden_rows[0], sizes, self.dtype, arm) if index == last else read
+            return tuple(admitted_amax(hidden_rows[0], sizes, self.dtype) if index == last else read
                          for index, delayed in enumerate(self.delayed) if delayed)
 
         def linear(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array,
@@ -2087,7 +2097,7 @@ class ExpertProjection:
 
         def adapted(index: int, x, out: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
             return low_rank_added(out, x, updates[index], sizes, self.dtype, self.implementation,
-                                  self.precision, scatter, arm)
+                                  self.precision, scatter)
 
         # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
         slots = tokens.slots if isinstance(tokens, Gathered) else None
@@ -2226,10 +2236,11 @@ class ExpertMLP(nn.Module):
                         for name, kernel in zip(names, kernels, strict=True))
         histories = tuple(layer.history for layer in self._projections())
         # Each projection's adapter update (`ExpertLinear.low_rank`), its factors carried after the scales,
-        # and the experts it trains whole (`ExpertLinear.kept`), their matrices last.
+        # and the experts it trains whole that run apart (`kept_apart`), their matrices last.
         updates = tuple(layer.low_rank() for layer in self._projections())
         held = [update for update in updates if update is not None]
-        kept = tuple(layer.kept() for layer in self._projections())
+        kernels, kept = kept_apart(kernels, tuple(layer.kept() for layer in self._projections()), updates,
+                                   self.num_experts)
         contiguous = all(projections.depth_contiguous(projections.kernel_path(getattr(self, name)))
                          for name in names)
         project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,

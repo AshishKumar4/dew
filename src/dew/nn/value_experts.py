@@ -25,7 +25,7 @@ from dew.nn.residuals import Residual
 
 from .dense import noted_amax
 from .expert_low_rank import LowRankSite
-from .kept_slices import Arm, KeptSite, beside_kept, selected_axes
+from .kept_slices import KeptSite, beside_kept, selected_axes
 from .moe import (
     ExpertLinear,
     Layered,
@@ -36,6 +36,7 @@ from .moe import (
     expert_compute_dtype,
     expert_dispatch,
     expert_projection,
+    kept_apart,
     low_rank_added,
 )
 from .precision import at_least_fp32, float32_einsum
@@ -85,7 +86,7 @@ class ValueProjection:
     """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
     accepts_mxfp8: ClassVar[bool] = True
 
-    def __call__(self, tokens, sizes, expert_ids, parameters, arm: Arm | None = None) -> Projected:
+    def __call__(self, tokens, sizes, expert_ids, parameters) -> Projected:
         if self.kept is not None:
             plain = dataclasses.replace(self, kept=None)
             return beside_kept(plain, plain, self.kept, 1, tokens, sizes, expert_ids, parameters)
@@ -95,9 +96,9 @@ class ValueProjection:
                                       tensor_scale=scale)
         update = None if self.update is None else self.update.bound(held)
         projected = low_rank_added(projected, tokens, update, sizes, self.dtype, self.implementation,
-                                   self.precision, arm=arm)
+                                   self.precision)
         # The largest magnitude among the rows it quantizes, the dispatch's to return.
-        observed = (admitted_amax(tokens, sizes, self.dtype, arm),) if self.delayed else ()
+        observed = (admitted_amax(tokens, sizes, self.dtype),) if self.delayed else ()
         return silu(checkpoint_name(jnp.asarray(projected), Residual.V_PROJ)), observed
 
 
@@ -133,7 +134,8 @@ class RoutedValues(nn.Module):
                                        dtype=self.dtype)
         history = self.projection.history
         scales = delayed_scales((history,))
-        update, kept = self.projection.low_rank(), self.projection.kept()
+        update = self.projection.low_rank()
+        (kernel,), (kept,) = kept_apart((kernel,), (self.projection.kept(),), (update,), self.spec.experts)
         project = ValueProjection(self.mixture.implementation, self.precision, compute, history is not None,
                                   None if update is None else update.site,
                                   KeptSite.of((kept,), self.spec.experts))
