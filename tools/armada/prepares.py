@@ -112,7 +112,8 @@ def process(ci, python: str, file: str, group: str, verdict: Path, left: float, 
             users: bool, variant: str, cache: str = "off", common: str = "", recorded: bool = False,
             environ: Mapping[str, str] | None = None, kept: Mapping[str, tuple[str, str]] | None = None,
             judged: Callable[[list[dict]], list[dict]] | None = None, capped: bool = False,
-            written: list[set[str]] | None = None, ends: float | None = None) -> int:
+            written: list[set[str]] | None = None, ends: float | None = None,
+            on_local_verdict: Callable[[], None] | None = None) -> int:
     """One process of a GPU tier part's prepare (ci.py's `gpu_prepared`) or a dry prepare (`run`): test file
     `file`'s `group` run on the CPU alone under the prepare's word and its unit's name (`unit`), a user's
     process's flags where `users` (`VARIANTS`), its row named for `variant`, within what is `left` of its
@@ -141,7 +142,7 @@ def process(ci, python: str, file: str, group: str, verdict: Path, left: float, 
                       **(VARIANTS["users"][1] if users else {}), wire.UNIT: unit, **cap, **(environ or {})},
                      recorded=recorded, variant=variant, kept=kept, judged=judged,
                      recycle_at=RECYCLE_AT if capped else None, written=written,
-                     publish_by=ends if capped else None)
+                     publish_by=ends if capped else None, on_local_verdict=on_local_verdict)
 
 
 CAP_MARGIN = 240.0
@@ -880,16 +881,13 @@ def run(ci, python: str, tests: list[str], split: str, out: Path, deadline: floa
                 environ={wire.TRUTHS: str(truths), wire.TOPOLOGY: str(topology), "CUDA_VISIBLE_DEVICES": "0",
                          wire.GPU_TIER: "1"},
                 kept={name: kept[(name, group)]} if (name, group) in kept else None, written=written,
-                ends=began + deadline,
+                ends=began + deadline, on_local_verdict=ci.running.requests_told(out, rows_, verdict),
                 judged=lambda found, truths=truths, before_=before_, generation=generation: graded(
                     found, unprepared_in(truths, {wire.UNPREPARED: "site", wire.DEFERRED: "flow"},
                                          ci.grading.owning),
                     before_, generation, lambda named: ci.grading.owning(ci.parsed_row(named)[1]),
                     ci.grading.STALE, wire.CAPPED))
-            unit_rows = [nothing_timed(found) for found in json.loads(verdict.read_text())["rows"]]
-            rows_ += unit_rows
-            if index < len(units) - 1 and any("pending_revocations" in r for r in unit_rows):
-                ci.running.write_verdict(out, rows_)
+            rows_ += [nothing_timed(found) for found in json.loads(verdict.read_text())["rows"]]
             if index < len(units) - 1:
                 ci.restored(written[-1] if written else set(), untouched, out)
     ci.running.write_verdict(out, rows_)

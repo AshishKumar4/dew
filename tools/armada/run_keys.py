@@ -769,11 +769,12 @@ def revocation(python: str, row_: Mapping, held: str, classes: Iterable[str]) ->
 
 
 def outboxed() -> bool:
-    """Whether trainci's controller begins the epochs of this task's reds: its outbox is then their one
+    """Whether trainci's controller begins the epochs of this task's reds under the names they ask
+    (`DEW_OUTBOX_EPOCHS`, which a controller that reads no names never sets): its outbox is then their one
     writer, which each red asks (`requested`), and the task begins none of its own."""
     owned = os.environ.get("DEW_REQUIRED_OUTBOX_STORE")
     return bool(owned) and owned == os.environ.get("DEW_XLA_CACHE_URL") and (
-        os.environ.get("DEW_OUTBOX_REVOCATION") == "1")
+        os.environ.get("DEW_OUTBOX_EPOCHS") == "1")
 
 
 def requested(python: str, rows: list[dict], held: str, classes: Iterable[str], common: str) -> None:
