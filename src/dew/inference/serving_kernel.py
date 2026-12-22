@@ -48,9 +48,9 @@ from dew.nn.kernels.options import (
 from dew.nn.kernels.templates import bodies, compiling
 from dew.nn.kernels.templates.recurrence.step import donated_state
 from dew.nn.kv_cache import (
-    PER_TOKEN_HEAD,
     POOLED,
     ROW_CURSORS,
+    SCALES,
     SLOT_LEAVES,
     TABLE,
     as_words,
@@ -928,8 +928,8 @@ def state_shardings(mesh: Mesh | None, state: Slots, *, offloaded: bool = False)
         if leaf_name(path) in SLOT_LEAVES:
             # A dense row's slot leaf, `[rows, entries, *shape]` (`SlotLeaf`): its entries hold no heads.
             return placed(leaf, *layers, "activation_batch")
-        if leaf_name(path) in PER_TOKEN_HEAD:
-            # A dense cache's scales and value bound head-major, `[rows, heads, capacity]`
+        if leaf_name(path) in SCALES:
+            # A dense cache's scales head-major, `[rows, heads, capacity]`
             # (`dew.nn.kv_cache.scale_shape`).
             return placed(leaf, *layers, "activation_batch", "activation_kv")
         return placed(leaf, *layers, "activation_batch", None, "activation_kv")

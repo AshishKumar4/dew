@@ -16,6 +16,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.typing import DTypeLike
 
 from dew.layout import Coordinates
+from dew.mesh import logical_spec
 from dew.nn.activations import GATE_ACTIVATIONS, logistic
 from dew.nn.attention import (
     AttentionImpl,
@@ -122,7 +123,7 @@ from dew.nn.qsa import (
 )
 from dew.nn.residuals import QKV_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, axis_halves, axis_tables, rotary_freqs, rotate, rotation_prologue
-from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, constrain, declared
+from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, constrain, declared, explicit_spec
 from dew.nn.short_conv_site import ShortConvs, ShortConvSite
 from dew.nn.value_experts import RoutedValues
 from dew.nn.visibility import windowed
@@ -226,6 +227,14 @@ def _keys_valid(metadata: AttentionMetadata | None, batch: int, keys: int) -> ja
     if valid.shape != (batch, keys) or valid.dtype != jnp.bool_:
         raise ValueError("attention_key_valid must be boolean [B, keys]")
     return valid
+
+
+def _splits_heads(heads: jax.Array, axes: LogicalAxes) -> bool:
+    """Whether a mesh axis splits `heads` `[B, S, heads, D]` along its heads: as its type places it where an
+    Explicit axis does (`explicit_spec`), else as `axes` place it (`logical_spec`)."""
+    placed = explicit_spec(heads)
+    spec = placed.spec if placed is not None else logical_spec(axes, heads.shape)
+    return (*spec, None, None, None)[2] is not None
 
 
 class _Groups(NamedTuple):
@@ -808,13 +817,18 @@ class CausalSelfAttention(nn.Module):
         """A decoding token's query and key heads `[B, 1, heads, D]` as their norms' own calls norm them.
         Where those are plain arithmetic of the rows (`RMSNorm.rows`), every head's mean square is one
         reduction and its division and weight are left to the fusion that rotates the heads: these few
-        rows took a launch a norm beside it."""
+        rows took a launch a norm beside it. Where a mesh axis splits the heads, each side's statistics are
+        its own shards' heads': the partitioner replicates a concatenate's own dimension, which gathered
+        every head of the token a layer."""
         q_weight, k_weight = (norm.weight(self.ctx.head_dim) for norm in (self.q_norm, self.k_norm))
         read, kept_rows = self.q_norm.rows(query.dtype, q_weight), self.k_norm.rows(key.dtype, k_weight)
         if read is None or kept_rows is None or read.epsilon != kept_rows.epsilon:
             return self.q_norm(query, axes=HEADS), self.k_norm(key, axes=KV_HEADS)
-        inverse = rms_statistics(jnp.concatenate([query, key], axis=-2), read.epsilon)[1]
-        of_query, of_key = jnp.split(inverse, [query.shape[-2]], axis=-2)
+        if _splits_heads(query, HEADS) or _splits_heads(key, KV_HEADS):
+            of_query, of_key = (rms_statistics(heads, read.epsilon)[1] for heads in (query, key))
+        else:
+            inverse = rms_statistics(jnp.concatenate([query, key], axis=-2), read.epsilon)[1]
+            of_query, of_key = jnp.split(inverse, [query.shape[-2]], axis=-2)
         return (constrain(read(query, q_weight, inverse=of_query), HEADS),
                 constrain(kept_rows(key, k_weight, inverse=of_key), KV_HEADS))
 
@@ -994,7 +1008,8 @@ class CausalSelfAttention(nn.Module):
             # The reference's queries, through the same projection, norms and rotation, each beside the call's
             # own head, so one attention reads both (`ReadsReference`).
             self._refuse_reference(attention_metadata, decode)
-            referenced, _, _ = self._query(reference.x, keys=False, normed=not deferred)
+            # Normed as the call's own heads are: by `_step_normed` with them where they are normed together.
+            referenced, _, _ = self._query(reference.x, keys=False, normed=normed)
             query = constrain(paired_heads(query, referenced), HEADS)
         held = None
         if self.ctx.kv_shared:

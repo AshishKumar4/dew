@@ -365,7 +365,6 @@ def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_l
     from kernel_compile import compiling_for
 
     from dew.nn.kernels import generation
-    from dew.nn.kv_cache import BOUND
     from dew.telemetry import hlo
 
     layers = 2
@@ -387,21 +386,19 @@ def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_l
             arguments = (jax.eval_shape(lambda params: params, params), held,
                          jax.ShapeDtypeStruct((1, 1), jnp.int32))
             (module,) = hlo.compiled_modules(jax.jit(logits, keep_unused=True).lower(*arguments).compile())
-        return held, arguments, list(hlo.instructions(module))
+        return arguments, list(hlo.instructions(module))
 
-    held, arguments, step = compiled(qk_norm=True)
+    arguments, step = compiled(qk_norm=True)
     names = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(arguments)]
     read = {operand for each in step for operand in each.operands}
     unread = [names[each.proto.parameter_number] for each in step
               if each.opcode == "parameter" and each.entry and each.name not in read]
     assert not unread, unread
-    assert not any(BOUND in jax.tree_util.keystr(path)
-                   for path, _ in jax.tree_util.tree_leaves_with_path(held))
 
     def launched(step):
         return sum(each.entry and each.opcode in ("fusion", "custom-call") for each in step)
 
-    assert launched(step) - launched(compiled(qk_norm=False)[2]) <= layers
+    assert launched(step) - launched(compiled(qk_norm=False)[1]) <= layers
 
 
 @pytest.mark.parametrize("boxes", [False, True], ids=["arrays", "a draw's boxes"])

@@ -150,6 +150,34 @@ def test_a_decode_step_norms_its_heads_as_its_norm_modules_do():
         cache = stepped["cache"]
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_decode_step_over_a_tensor_mesh_norms_each_shards_heads_where_they_lie():
+    """A decode step whose heads a two-way tensor mesh splits norms its query and key heads on their own
+    shards: it moves what the same step with no head norms moves, and no more (one reduction of the token's
+    every head joined the two along the heads, which the partitioner gathers whole, a layer a token)."""
+    import re
+
+    from jax.sharding import AxisType
+
+    mesh = jax.make_mesh((2,), ("tensor",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
+    token = jnp.zeros((2, 1), jnp.int32)
+
+    def moved(qk_norm: bool) -> list[str]:
+        decoder = packed_decoder("full").clone(qk_norm=qk_norm)
+        params = jax.eval_shape(decoder.init, jax.random.key(0), token)
+        cache = jax.eval_shape(lambda params: allocated_cache(decoder, params, 2), params)
+
+        def step(params, cache, token):
+            return decoder.apply({**params, "cache": cache}, token, decode=True, mutable=["cache"])
+
+        with jax.set_mesh(mesh):
+            text = jax.jit(step).lower(params, cache, token).compile().as_text()
+        return sorted(re.findall(r"\b(all-gather|all-to-all|collective-permute|all-reduce)(?:-start)?\(",
+                                 text))
+
+    assert moved(qk_norm=True) == moved(qk_norm=False)
+
+
 def test_an_unnamed_cached_continuation_takes_a_named_flash_route_on_a_hopper():
     """A bf16 decoder's two-token cached call naming no documents (a prompt's continuation, a speculative
     replay's), FlashAttention named (`generation.chosen`) on a Hopper: the call's row holds its one document

@@ -25,6 +25,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   alone, its gradient still summed and reduce-scattered in fp32: the master gathered beside it, which no
   forward read, was a collective XLA kept (a 12-layer block's attention and feed-forward masters, whole in
   fp32, every step).
+- A bf16 decoder whose head is tied to its embeddings and scales its states (`logits_scaling`) multiplies
+  them by the table in float32 again, as its checkpoints' logits were computed, and its chunked loss
+  (`output_table`) multiplies them so too; every other tied head, a loop's wide final states included,
+  takes the model's compute dtype in its logits and its loss alike.
 - `LoRA.trained` (`--lora.trained`, PEFT's `modules_to_save`) trains modules of the base whole beside
   the factors (a head, a looped decoder's `loop_bridge`): they train, merge, record, save under their own
   names with `modules_to_save` in the config, and load back. An adapter adapts an expert bank
