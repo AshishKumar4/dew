@@ -1823,8 +1823,8 @@ def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
         halves = {one(width): [Fit(9.0, width), Fit(room / placed, placed)]
                   for width, placed in ((4096, 1000), (2048, 900))}
         assert shorter(one(2048), 1, halves) == cut, room
-    # A row's last piece, lent the slots of all before it, says nothing of a prompt that starts, nor a starting
-    # piece that fits of one its own width that goes on and does not.
+    # A row's last piece, lent the slots of all before it, says nothing of a prompt that starts, nor does a
+    # starting piece that fits of one its own width that goes on and does not.
     starts, tail = AdmittedSize(1, Piece(4096, 4096)), AdmittedSize(1, Piece(64, 32768, continues=True))
     assert shorter(starts, 1, {starts: [Fit(0.9, 1000)], tail: [Fit(0.6, 1500)]}) == 2048
     goes_on = AdmittedSize(1, Piece(4096, 32768, continues=True))
