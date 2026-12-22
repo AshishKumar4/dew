@@ -343,35 +343,29 @@ def with_rotary_pullback(op, ba, query_rotary=None, key_rotary=None):
 def backward_rotary_held(query: jax.Array, key: jax.Array, value: jax.Array, spans, hooks, *,
                          natural: bool, query_rotary=None, key_rotary=None) -> tuple[bool, bool]:
     """Whether the derived Mosaic backward schedule absorbs `(query_rotary, key_rotary)` in its stores
-    without triggering any compilation, using the same `backward_rotary_ownership` rule as
-    `with_rotary_pullback`."""
+    without triggering compilation or allocating concrete buffers."""
     from dew.nn.kernels.templates import attention_mosaic
-    from dew.nn.kernels.templates.attention_mosaic_program import hook_reduces, score_places, varying_slopes
-    from dew.nn.kernels.templates.attention_program import score_options
+    from dew.nn.kernels.templates.attention import OutputResiduals
 
     target = generation.gpu_target()
-    per_span = spans.per_span
-    start = (spans.start if per_span == 1
-             else jax.ShapeDtypeStruct((spans.start.shape[0], spans.start.shape[1] * per_span,
-                                        *spans.start.shape[2:]), spans.start.dtype))
-    end = (spans.end if per_span == 1
-           else jax.ShapeDtypeStruct((spans.end.shape[0], spans.end.shape[1] * per_span,
-                                      *spans.end.shape[2:]), spans.end.dtype))
-    span_opts = spans if per_span == 1 else dataclasses.replace(spans, per_span=1)
-    op = attention_mosaic.MosaicBackward(
-        **score_options(query, span_opts, hooks, None, natural), score_reduces=hook_reduces(hooks),
-        accurate=False, rounded=True, score_reads=score_places(hooks), score_slopes=varying_slopes(hooks))
-    dout = jax.ShapeDtypeStruct((*query.shape[:3], value.shape[3]), query.dtype)
-    rows = jax.ShapeDtypeStruct((query.shape[0], query.shape[2], query.shape[1]), jnp.float32)
-    ba = op.bind(query, key, value, dout, start, end, spans.query_ids, spans.key_ids,
-                 tuple(param.value for param in hooks.score.sides), hooks.initial,
-                 (dout, rows, rows), hooks.drop, None, spans.bits, interpret=False)
-    config = op.pinned(ba) or op.derived(ba, target)
-    if not isinstance(config, BackwardTiles):
-        return False, False
-    q_spec = rotary_spec(query_rotary, query.shape[-1])
-    k_spec = rotary_spec(key_rotary, key.shape[-1])
-    return backward_rotary_ownership(op, ba, config, target, q_spec, k_spec)
+    found: list[tuple[bool, bool]] = []
+
+    def check(q, k, v, sp, hk):
+        dout = jnp.zeros((*q.shape[:3], v.shape[3]), q.dtype)
+        rows = jnp.zeros((q.shape[0], q.shape[2], q.shape[1]), jnp.float32)
+        op, args = attention_mosaic._backward_call(
+            q, k, v, sp, hk, dout, OutputResiduals(dout, rows, rows),
+            scale=None, natural=natural, accurate=False, rounded=True)
+        ba = op.bind(*args, interpret=False)
+        config = op.pinned(ba) or op.derived(ba, target)
+        if isinstance(config, BackwardTiles):
+            q_spec = rotary_spec(query_rotary, q.shape[-1])
+            k_spec = rotary_spec(key_rotary, k.shape[-1])
+            found.append(backward_rotary_ownership(op, ba, config, target, q_spec, k_spec))
+        return ()
+
+    jax.eval_shape(check, query, key, value, spans, hooks)
+    return found[0] if found else (False, False)
 
 
 def tpu_backward_values(

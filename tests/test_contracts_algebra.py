@@ -439,12 +439,26 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
                  if each.opcode == "custom-call"]
         count = sum(bool(attrs.get(compiling.SETTLED)) for _, attrs in calls)
         if is_settled and count == 0:
-            from dew.algebra import shards
+            from dew.algebra import fusion, shards
+
+            def bare_fn(a, b):
+                with bodies.settled(b):
+                    return gemm.gemm(a.reshape(-1, a.shape[-1]), b, None, out_dtype=jnp.bfloat16)
+
+            bare_prog = options.program(bare_fn)
             with compiling_for("sm90", mesh), generation.chosen(grouped_matmul="mosaic"):
+                bare_c = bare_prog.executable(x, w)
                 raw = jax.make_jaxpr(lambda a, b, c: projected(a, b, c, is_settled=True))(x, w, res).jaxpr
-            eqs = [(e.primitive.name, sorted(e.params)) for e in raw.eqns]
+                s0 = shards.settled_vars(raw)
+                opened = fusion.opened_launches(raw, settled=s0)
+                s1 = shards.settled_vars(opened, s0)
+            (bmod,) = hlo.compiled_modules(bare_c)
+            bcalls = [(e.custom_call_target, dict(e.frontend_attributes.map))
+                      for c in hlo.walk(bmod).computations for e in c.instructions
+                      if e.opcode == "custom-call"]
+            oeqs = [(e.primitive.name, [v in s1 for v in e.invars]) for e in opened.eqns]
             raise AssertionError(
-                f"calls={calls} settled_vars={len(shards.settled_vars(raw))} eqs={eqs}")
+                f"calls={calls} bare={bcalls} s0={len(s0)} s1={len(s1)} oeqs={oeqs}")
         return count
 
     assert settled_count(is_settled=True) > 0
