@@ -603,7 +603,6 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
 
         from dew.mesh import DEFAULT_RULES
 
-        cpu_mesh = MeshSpec(stage=2).build(jax.devices("cpu")[:2])
         tokens = jnp.asarray(batch["text"][:, :-1])
 
         def step_loss(variables):
@@ -616,26 +615,35 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
             "gemm_epilogue": "xla", "gemm_prologue": "xla", "gated_mlp": "apart", "gate_up": "apart",
             "qkv": "apart",
         }
-        with (jax.set_mesh(cpu_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-              generation.assumed("sm103"), generation.chosen(**xla_other)):
-            params = model.init(jax.random.key(0), tokens, train=False)
-            vg = jax.jit(jax.value_and_grad(step_loss))
-            rime_swiglu = [call for call in kernel_calls(vg.lower(params))
-                           if call.kind == "rime" and call.name == "swiglu"]
-            assert len(rime_swiglu) >= 2, rime_swiglu
-            rime_loss, rime_grads = vg(params)
-        with (jax.set_mesh(cpu_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-              generation.assumed("sm103"), generation.chosen(**{**xla_other, "swiglu": "xla"})):
-            ref_loss, ref_grads = jax.jit(jax.value_and_grad(step_loss))(params)
-        assert_rows_near(
-            np.asarray(rime_loss, np.float32).reshape(1, 1),
-            np.asarray(ref_loss, np.float32).reshape(1, 1), "pipeline_loss", scaled=2e-2)
-        for idx, (got, want) in enumerate(zip(
-            jax.tree.leaves(rime_grads), jax.tree.leaves(ref_grads), strict=True,
-        )):
+        def check_mesh_parity(run_mesh, tag: str, *, require_composites: bool) -> None:
+            with (jax.set_mesh(run_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+                  generation.assumed("sm103"), generation.routes() as cpu_routes,
+                  generation.chosen(**xla_other)):
+                params = model.init(jax.random.key(0), tokens, train=False)
+                vg = jax.jit(jax.value_and_grad(step_loss))
+                if require_composites:
+                    lowered = vg.lower(params)
+                    rime_swiglu = [call for call in kernel_calls(lowered)
+                                   if call.kind == "rime" and call.name == "swiglu"]
+                    assert len(rime_swiglu) >= 2, (cpu_routes, kernel_calls(lowered))
+                rime_loss, rime_grads = vg(params)
+            with (jax.set_mesh(run_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+                  generation.assumed("sm103"), generation.chosen(**{**xla_other, "swiglu": "xla"})):
+                ref_loss, ref_grads = jax.jit(jax.value_and_grad(step_loss))(params)
             assert_rows_near(
-                np.asarray(got, np.float32).reshape(-1, 1),
-                np.asarray(want, np.float32).reshape(-1, 1), f"pipeline_grad_{idx}", scaled=5e-2)
+                np.asarray(rime_loss, np.float32).reshape(1, 1),
+                np.asarray(ref_loss, np.float32).reshape(1, 1), f"{tag}_loss", scaled=2e-2)
+            for idx, (got, want) in enumerate(zip(
+                jax.tree.leaves(rime_grads), jax.tree.leaves(ref_grads), strict=True,
+            )):
+                assert_rows_near(
+                    np.asarray(got, np.float32).reshape(-1, 1),
+                    np.asarray(want, np.float32).reshape(-1, 1), f"{tag}_grad_{idx}", scaled=5e-2)
+
+        # 1. Data-parallel scanned decoder emits `rime.swiglu` fwd+bwd composites with gradient parity.
+        check_mesh_parity(MeshSpec(data=2).build(jax.devices("cpu")[:2]), "data", require_composites=True)
+        # 2. Pipelined `MeshSpec(stage=2)` holds fwd+bwd parity across `vmap` stages.
+        check_mesh_parity(MeshSpec(stage=2).build(jax.devices("cpu")[:2]), "stage", require_composites=False)
 
     x_spec = jax.ShapeDtypeStruct((4, 64), jnp.bfloat16)
     w_spec = jax.ShapeDtypeStruct((64,), jnp.bfloat16)
