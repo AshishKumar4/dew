@@ -132,7 +132,8 @@ class PrefixStore:
     def opening(self, identity: str, shapes: Mapping[Kind, Variables]) -> Opening:
         """The directory of `identity` (`store_identity`), made where there is none, each kind's entry of its
         `shapes` (one place's); what the store reads and writes is as it was until `use` takes it."""
-        leaves = {kind: _described(tree) for kind, tree in shapes.items()}
+        leaves: dict[Kind, list[tuple[tuple[int, ...], np.dtype]]] = {
+            kind: _described(tree) for kind, tree in shapes.items()}
         largest = max(map(_filed, leaves.values()))
         if self.most is not None and largest > self.most:
             raise ValueError(f"store_bytes ({self.most}) holds none of this server's prefix entries, of up "

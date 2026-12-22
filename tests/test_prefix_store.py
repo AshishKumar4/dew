@@ -253,7 +253,8 @@ def test_a_stores_directory_is_named_by_all_that_its_keys_depend_on():
             task.model, task.variables, shapes=wider), of(task.model, nudged)]
     with run_precision(Numerics(forms="accurate")):
         names.append(named())
-    with jax.default_matmul_precision("highest"):
+    # Another than the tests' own processes run at (`lane_environment`'s "highest").
+    with jax.default_matmul_precision("tensorfloat32"):
         names.append(named())
     assert len(set(names)) == len(names), names
 

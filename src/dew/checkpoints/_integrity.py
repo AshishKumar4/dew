@@ -107,7 +107,9 @@ def _digest(tree, *, alone: bool = False) -> str:
     # devices, `dew.training.stages`): every process digests the tree alike.
     held = [_held_marks([flat[index][1] for index in indices], pinned).tolist()
             if flat[indices[0]][1].sharding.addressable_devices else None for _, indices, pinned in plan]
-    reads = held if alone else read_by_holders(held, [devices for devices, _, _ in plan])
+    # A tree one process holds alone lies on its own devices, each part read here.
+    reads = ([read for read in held if read is not None] if alone
+             else read_by_holders(held, [devices for devices, _, _ in plan]))
     marks = {index: np.asarray(mark, np.uint32) for (_, indices, _), read in zip(plan, reads, strict=True)
              for index, mark in zip(indices, read, strict=True)}
     digest = hashlib.sha256()

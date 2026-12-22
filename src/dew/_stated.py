@@ -644,13 +644,6 @@ class _CanonWalker:
             return nid
         if isinstance(cur, logging.Logger):
             return self.session.alloc_node(_NK.LOGGER, cur.name.encode())
-        # What Dew made of a library's class says itself, before the library's code is walked for it.
-        if isinstance(cur, type) and "_dew_made" in vars(cur):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.MADE_CLASS, payload=b"")
-            if inserted:
-                made_child = (vars(cur)["_dew_made"], f"{cur_at} (what made it)", entry)
-                self._push_children(nid, [made_child], use_known=use_known)
-            return nid
         if isinstance(cur, types.FunctionType | type) and _walked(cur.__module__):
             return self._visit_walked_code(cur, cur_at, entry, use_known=use_known)
         if (wrapped_rule := _wrapping(cur, cur_at)) is not None:
@@ -664,6 +657,12 @@ class _CanonWalker:
                     for pname, pval in rule_parts.items()
                 ]
                 self._push_children(nid, rchildren, use_known=use_known)
+            return nid
+        if isinstance(cur, type) and "_dew_made" in vars(cur):
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.MADE_CLASS, payload=b"")
+            if inserted:
+                made_child = (vars(cur)["_dew_made"], f"{cur_at} (what made it)", entry)
+                self._push_children(nid, [made_child], use_known=use_known)
             return nid
         if (named := _named(cur, cur_at)) is not None:
             return self.session.alloc_node(_NK.NAMED, f"{named[0]}\0{named[1]}".encode())
@@ -1197,8 +1196,6 @@ class _WholeWalker:
             return ["module", module, self._members(value, at, entry)]
         if isinstance(value, logging.Logger):
             return ["logger", value.name]
-        if isinstance(value, type) and "_dew_made" in vars(value):
-            return ["made class", self.visit(vars(value)["_dew_made"], f"{at} (what made it)", entry)]
         if isinstance(value, types.FunctionType | type) and _walked(value.__module__):
             return self._own(value, at, entry)
         if (rule := _wrapping(value, at)) is not None:
@@ -1207,6 +1204,8 @@ class _WholeWalker:
                 kind,
                 [[name, self.visit(part, f"{at} (its {name})", entry)] for name, part in parts.items()],
             ]
+        if isinstance(value, type) and "_dew_made" in vars(value):
+            return ["made class", self.visit(vars(value)["_dew_made"], f"{at} (what made it)", entry)]
         if (named := _named(value, at)) is not None:
             return ["named", named[0], named[1]]
         if isinstance(value, type):

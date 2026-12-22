@@ -80,6 +80,7 @@ def mode_lone_store(args) -> dict:
 
     from dew.inference.serving import Server
     from dew.inference.serving_caches import PagedKV
+    from dew.inference.serving_rows import PagedRows
 
     if jax.process_index():
         return {}
@@ -94,7 +95,10 @@ def mode_lone_store(args) -> dict:
             for _ in range(2):
                 server.submit(PROMPTS[7], BUDGETS[7], key=0)
                 server.run()
-            server.rows.pages[0].store.flush()
+            assert isinstance(server.rows, PagedRows)
+            store = server.rows.pages[0].store
+            assert store is not None
+            store.flush()
     directories = [each for each in path.iterdir() if each.is_dir()]
     return {"shared": server.prefix_hits, "directories": len(directories)}
 
