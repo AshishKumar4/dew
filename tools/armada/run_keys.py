@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -754,18 +755,33 @@ def revocation_targets(
     return {r: [records.epoch_key(python, r, "__worker__", common)] for r in row_names}
 
 
-def revocation(python: str, row_: Mapping, held: str, classes: Iterable[str]) -> tuple[str, list[str]]:
-    """The row whose earlier greens red run `row_` revokes, and the classes it revokes them on: itself on its
-    own class `held`. A check-1 site's red (a map task's, its judge's, its run inline) revokes the site's
+def revocation(python: str, row_: Mapping, held: str, classes: Iterable[str]) -> tuple[str, dict[str, str]]:
+    """The row whose earlier greens red run `row_` revokes, and the name of the epoch it is to begin there on
+    each class it revokes them on, a fresh one, known before anything begins it: itself on its own class
+    `held`. A check-1 site's red (a map task's, its judge's, its run inline) revokes the site's
     verdict, its judge's row (`_site_judge`), on every class beside a lookup reads (`classes`), as a judge on
     any of them pooled draws of its class: a site pooled on one class and failing inline on another stands on
     neither (2026-12-13). A judge that asks for its later map tasks (`more`) has given no verdict of the
     site's yet."""
     name = row_["name"]
     site = invocation.SITE.fullmatch(parsed_row(name)[2])
-    if site is None or (site["start"] is None and row_.get("more")):
-        return name, [held]
-    return name if site["start"] is None else _site_judge(python, name), list(dict.fromkeys([held, *classes]))
+    alone = site is None or (site["start"] is None and row_.get("more"))
+    place = name if site is None or site["start"] is None else _site_judge(python, name)
+    return place, {each: uuid.uuid4().hex for each in ([held] if alone else [held, *classes])}
+
+
+Reds = Mapping[str, tuple[str, dict[str, str]]]
+"""A task's reds, each by its row: the row it revokes and the epochs it is to begin there (`revocation`)."""
+
+
+def revocations(python: str, rows: list[dict], classes: Iterable[str], network: bool,
+                held_class: str | None) -> dict[str, tuple[str, dict[str, str]]]:
+    """Each red of `rows`' `revocation`, by its row; none where the task keeps no records."""
+    reds = [row_ for row_ in rows if row_["exitCode"] != 0]
+    if not reds or not os.environ.get("DEW_XLA_CACHE_TOKEN") or "DEW_XLA_CACHE_URL" not in os.environ:
+        return {}
+    held = device_class(network) if held_class is None else held_class
+    return {row_["name"]: revocation(python, row_, held, classes) for row_ in reds}
 
 
 def outboxed() -> bool:
@@ -777,28 +793,27 @@ def outboxed() -> bool:
         os.environ.get("DEW_OUTBOX_EPOCHS") == "1")
 
 
-def requested(python: str, rows: list[dict], held: str, classes: Iterable[str], common: str) -> None:
-    """Give each red of `rows` its request to trainci's outbox (`outboxed`): the key of each epoch it ends
-    (`revocation`) and the name of the one to begin there, which its evidence is kept by (`kept_evidence`).
-    Asked before its verdict is first written, so no red reaches the controller without it."""
+def requested(python: str, rows: list[dict], reds: Reds, common: str) -> None:
+    """Give each red of `rows` its request to trainci's outbox (`outboxed`): the key of each epoch it ends and
+    the name of the one to begin there (`reds`, `revocations`). Asked before its verdict is first written, so
+    no red reaches the controller without it."""
     for row_ in rows:
-        if row_["exitCode"] != 0:
-            place, on = revocation(python, row_, held, classes)
+        if row_["name"] in reds:
+            place, names = reds[row_["name"]]
             row_["pending_revocations"] = [
-                {"key": records.epoch_key(python, place, each, common), "epoch": uuid.uuid4().hex}
-                for each in on]
+                {"key": records.epoch_key(python, place, each, common), "epoch": name}
+                for each, name in names.items()]
 
 
-def revokers(python: str, row_: Mapping, held: str, classes: Iterable[str], common: str,
+def revokers(python: str, row_: Mapping, place: str, names: dict[str, str], common: str,
              token: str) -> dict[str, str]:
-    """The epoch red run `row_` begins on each class it revokes (`revocation`), by its name: the one it asked
-    trainci's outbox for (`requested`), else one begun here (`records.revoked`; `UNREAD` where the Worker took
-    none), whatever the time: a red not ending its row's epoch would leave an earlier green standing, reused
-    as if no red had run."""
-    place, on = revocation(python, row_, held, classes)
-    if (asked := row_.get("pending_revocations")) is not None:
-        return {each: request["epoch"] for each, request in zip(on, asked, strict=True)}
-    return {each: revoked(python, place, each, common, token) for each in on}
+    """The epoch red run `row_` begins on each class it revokes row `place` on (`names`, `revocation`): the
+    one it asked trainci's outbox for (`requested`), else begun here (`records.revoked`; `UNREAD` where the
+    Worker took none), whatever the time: a red not ending its row's epoch would leave an earlier green
+    standing, reused as if no red had run."""
+    if "pending_revocations" in row_:
+        return names
+    return {each: revoked(python, place, each, common, token, name) for each, name in names.items()}
 
 
 def drawn_whole(spans: Sequence[tuple[int, ...]], start: int, stop: int) -> bool:
@@ -887,7 +902,7 @@ def _installed(venv: Path) -> dict[str, list[str]]:
 def record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
            opened: set[str] | None = None, unkeyed: Container[str] = (),
            changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
-           until: float | None = None, classes: Sequence[str] = (), *,
+           until: float | None = None, *, reds: Reds,
            held_class: str | None = None) -> set[str]:
     """`_record`, its rows' keys made on this commit's table of module units where one is kept, the table
     kept again where they digested more (`digest_table`)."""
@@ -897,7 +912,7 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
     kept = digest_table(token, until)
     try:
         return _record(python, rows, log, common, network, opened, unkeyed, changed, began_in, until,
-                       classes, held_class=held_class)
+                       reds=reds, held_class=held_class)
     finally:
         kept()
 
@@ -925,7 +940,7 @@ outside `invocation.WHOLE_HARNESS` so updating them never forces a shared result
 def _record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
             opened: set[str] | None = None, unkeyed: Container[str] = (),
             changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
-            until: float | None = None, classes: Sequence[str] = (), *,
+            until: float | None = None, *, reds: Reds,
             held_class: str | None = None) -> set[str]:
     """Keep each row a task ran with the files its tests executed and read, every data file the task's
     processes opened (`opened`, the task's watch: None where it was blind, and no row keeps a key), where
@@ -938,8 +953,9 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     row is written only within the epoch it began in (`began_in`, `epochs_of`): one a red run rotated while
     it ran is an older verdict, and is kept nowhere (row 12180). Every green row's read and write within
     `until` where one is given (a dry prepare's task's shared budget, row 13014), a write past it not made;
-    each red row's epoch ended first, whatever the time, on this host's class and each of `classes` its
-    verdict stands on (`revokers`), and `Unread` raised where the Worker took a red's revocation nowhere.
+    each red row's epoch ended first, whatever the time, on each class it revokes (`reds`, `revokers`), what
+    it ran on kept already (`evidenced`), and `Unread` raised where the Worker took a red's revocation
+    nowhere.
     Returns the green rows whose baseline the store did not take (`baselined`), which stand stale
     (`unbaselined`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
@@ -950,48 +966,21 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     held = device_class(network) if held_class is None else held_class
     unnamed = baselines(python, rows, held)
     # Before any input is read: one a red cannot read never leaves an earlier green standing.
-    ended = [revokers(python, row_, held, classes, common, token) if row_["exitCode"] != 0 else {}
+    ended = [revokers(python, row_, *reds[row_["name"]], common, token) if row_["exitCode"] != 0 else {}
              for row_ in rows]
-    unrevoked = [f"{revocation(python, row_, held, classes)[0]} on {each}" for row_, began in
+    unrevoked = [f"{reds[row_['name']][0]} on {each}" for row_, began in
                  zip(rows, ended, strict=True) for each, name in began.items() if name == UNREAD]
-    executed = followed.recorded(log, installed(python), MIRRORED)
-    if opened is not None:
-        recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
-        opened = opened | native_inputs(opened, recorded)
+    executed, opened = watched_runs(python, log, opened)
     for row_, began in zip(rows, ended, strict=True):
         name = parsed_row(row_["name"])[1]
         # A test node's row (`file::test`) keeps its file's record, the one its process's log holds.
         file = grading.owning(name)
-        ran = executed.get(file, {"depends": None, "reads": [], "peak": None, "shares": 0, "pools": 0})
-        why: list[str] = [*(ran.get("why") or ())]  # Each reason the row keeps no key, as its record says.
-        # A check-1 judge reads not as its site; a site run inline (its row `inline`, running.py's
-        # `judging`) is its own process's run of every draw, read as any row's.
-        site = None if row_.get("inline") else invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
-        read = (None if ran["depends"] is None or (site is not None and site["start"] is None) else
-                sorted({*ran["depends"], *(opened or ())}))
-        if ran["depends"] is not None:
-            inputs_ = None if opened is None else sorted({*ran["depends"], *opened})
-            # Its writes weighed against what it read and ran, then against the import lookups its key covers
-            # besides (`inputs`), each as the key reads it (a lookup by its entries' names; row 10800).
-            wrote = [] if inputs_ is None else sorted({*wrote_inputs(inputs_, changed), *wrote_inputs(
-                [item for item in inputs(file, inputs_) if item.startswith(followed.LOOKUP)], changed)})
-            why += (["its task's watch of the checkout was blind"] if inputs_ is None
-                    else [f"its task wrote its input {path}" for path in wrote[:6]])
-            ran = {**ran, "depends": None if inputs_ is None or wrote else inputs_}
-        judged = ran["depends"] if row_.get("inline") else site_inputs(python, row_["name"], ran["depends"])
+        ran, why, read = run_of(python, row_, executed, opened, changed)
         # A check-1 site's map task is never reused (ci.py's `unrun`): its inputs are its judge's, kept among
-        # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day). A
-        # red one ended its judge's epoch (`revocation`), so what it ran on is kept as that row's evidence, by
-        # the judge's split: by its own, every judge would read as run on other inputs than it.
+        # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day).
+        site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
         if site is not None and site["start"] is not None:
-            if began and ran["depends"] is not None:
-                judge = _site_judge(python, row_["name"])
-                kept_evidence(python, judge, began, ran["depends"], part_digests(
-                    key_parts(name, parsed_row(judge)[2], ran["depends"])), token, until)
             continue
-        if ran["depends"] is not None and judged is None:
-            why.append("its check-1 site's judge ran over map tasks not drawn whole")
-        ran = {**ran, "depends": judged}
         if ran["depends"] is not None and file in unkeyed:
             why.append("its dry prepare collected otherwise than the durations record (unkeyed)")
         if row_["exitCode"] == 0 and file not in executed:
@@ -1010,7 +999,6 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         elif (current := epoch_ran_in(python, row_["name"], held, common, token, began_in, until)) is None:
             continue
         digests = None if parts is None else part_digests(parts)
-        kept_evidence(python, row_["name"], began, ran["depends"], digests, token, until)
         stated = (why or None) if key is None and row_["exitCode"] == 0 else None
         # A pending publication or outbox revocation belongs to this execution, not to a reusable stored row.
         kept_row = {k: v for k, v in row_.items() if k not in ("prepare_publication", "pending_revocations")}
@@ -1042,18 +1030,76 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     return unnamed
 
 
-def kept_evidence(python: str, row_name: str, began: Mapping[str, str], depends: list[str] | None,
-                  digests: Mapping[str, str] | None, token: str, until: float | None) -> None:
-    """What the red that begins each epoch of `began` (its name by its class, `revokers`) ran on, on its own
-    tree: a later lookup lets an earlier green stand past it only where some of it differs there
-    (planning.py's `outlasts`); none kept, it revokes. Its parts' `digests` (`part_digests`), as its record
-    keeps them."""
-    if not began or digests is None:
+def watched_runs(python: str, log: Path, opened: set[str] | None) -> tuple[dict[str, dict], set[str] | None]:
+    """What each file's process logged that it ran (`followed.recorded`), and what the task's watch saw
+    opened, with the native files those runs read (`native_inputs`)."""
+    executed = followed.recorded(log, installed(python), MIRRORED)
+    if opened is not None:
+        recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
+        opened = opened | native_inputs(opened, recorded)
+    return executed, opened
+
+
+def run_of(python: str, row_: Mapping, executed: Mapping[str, dict], opened: set[str] | None,
+           changed: Collection[str]) -> tuple[dict, list[str], list[str] | None]:
+    """Row `row_`'s run, from its task's `watched_runs` and what the task wrote (`changed`): its file's
+    run, whose `depends` is every input the row keys on (`site_inputs`), None where that is not known; each
+    reason it is not; and what the run read, for a row that keys on nothing."""
+    _, name, split = parsed_row(row_["name"])
+    file = grading.owning(name)
+    ran = executed.get(file, {"depends": None, "reads": [], "peak": None, "shares": 0, "pools": 0})
+    why: list[str] = [*(ran.get("why") or ())]  # Each reason the row keeps no key, as its record says.
+    # A check-1 judge reads not as its site; a site run inline (its row `inline`, running.py's `judging`) is
+    # its own process's run of every draw, read as any row's.
+    site = None if row_.get("inline") else invocation.SITE.fullmatch(split)
+    read = (None if ran["depends"] is None or (site is not None and site["start"] is None) else
+            sorted({*ran["depends"], *(opened or ())}))
+    if ran["depends"] is not None:
+        inputs_ = None if opened is None else sorted({*ran["depends"], *opened})
+        # Its writes weighed against what it read and ran, then against the import lookups its key covers
+        # besides (`inputs`), each as the key reads it (a lookup by its entries' names; row 10800).
+        wrote = [] if inputs_ is None else sorted({*wrote_inputs(inputs_, changed), *wrote_inputs(
+            [item for item in inputs(file, inputs_) if item.startswith(followed.LOOKUP)], changed)})
+        why += (["its task's watch of the checkout was blind"] if inputs_ is None
+                else [f"its task wrote its input {path}" for path in wrote[:6]])
+        ran = {**ran, "depends": None if inputs_ is None or wrote else inputs_}
+    judged = ran["depends"] if site is None else site_inputs(python, row_["name"], ran["depends"])
+    if ran["depends"] is not None and judged is None:
+        why.append("its check-1 site's judge ran over map tasks not drawn whole")
+    return {**ran, "depends": judged}, why, read
+
+
+def evidenced(python: str, rows: list[dict], reds: Reds, log: Path, opened: set[str] | None,
+              changed: Collection[str], until: float) -> None:
+    """Keep what each red of `rows` ran on (`kept_evidence`) by the names of the epochs it is to begin
+    (`reds`, `revocations`), before anything tells of one: a task ended in between has begun none, and every
+    epoch that begins finds its evidence kept, where it could be. No red's is begun past `until`: its verdict
+    waits on this, and one its task had no time left to write would revoke nothing."""
+    if not reds or time.monotonic() >= until:
         return
+    token = os.environ["DEW_XLA_CACHE_TOKEN"]
+    read_tables(token, until)
+    executed, opened = watched_runs(python, log, opened)
+    for row_ in rows:
+        if row_["name"] in reds and time.monotonic() < until:
+            place, names = reds[row_["name"]]
+            depends = run_of(python, row_, executed, opened, changed)[0]["depends"]
+            kept_evidence(python, place, names, depends, token, until)
+
+
+def kept_evidence(python: str, place: str, names: Mapping[str, str], depends: list[str] | None,
+                  token: str, until: float | None) -> None:
+    """What a red that revokes row `place` ran on, on its own tree, kept by the name of its epoch on each
+    class (`names`): a later lookup lets an earlier green stand past it only where some of it differs there
+    (planning.py's `outlasts`); none kept, it revokes. Its parts are `place`'s, whose lookups weigh them: by a
+    map task's own split, every judge would read as run on other inputs than it."""
+    if depends is None:
+        return
+    _, name, split = parsed_row(place)
+    digests = part_digests(key_parts(name, split, depends))
     evidence = json.dumps({"depends": depends, "parts": digests}).encode()
-    for each, name in began.items():
-        if name != UNREAD:
-            written(red_key(python, row_name, each, name), token, evidence, until=until)
+    for each, epoch_name in names.items():
+        written(red_key(python, place, each, epoch_name), token, evidence, until=until)
 
 
 def epoch_ran_in(python: str, row_name: str, held: str, common: str, token: str,

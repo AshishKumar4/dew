@@ -3,6 +3,7 @@ cache with its read token, keeps the files whose rows ran green on exactly these
 lookups over tasks of the target's, and a task reuses each kept row it finds fresh and runs the rest; the
 inputs a row is keyed by, which a planner's clean checkout and a task's carried one read alike."""
 
+import contextlib
 import json
 import os
 import shutil
@@ -326,7 +327,7 @@ def controller_begins(stored: dict[str, bytes], rows: list[dict]) -> None:
             "reds": [*before.get("reds", ()), asked["epoch"]]}).encode()
 
 
-@pytest.mark.parametrize("writer", ["task", "controller"])
+@pytest.mark.parametrize("writer", ["task", "controller", "controller of a task ended at its verdict"])
 def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not(
         ci, tmp_path, monkeypatch, cache_worker, writer):
     """A red of a row on another tree, whose change it executed (a train's breaking head), leaves this tree's
@@ -338,7 +339,7 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     green runs, and a task handed a plan's kept token from before the red runs the row (review, 2026-11-12: a
     red that executed another set revoked nothing by its own key). Each holds whichever begins a red's epoch
     (`writer`): the task, or trainci's controller for one its outbox has authority over, which the task leaves
-    every epoch to."""
+    every epoch to, whether it recorded its rows or ended as it wrote its verdict."""
     _, stored, _ = cache_worker
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     test_a, flaky = flaky_row(tmp_path)
@@ -353,22 +354,26 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     def red_run() -> None:
         monkeypatch.setenv("FAIL", "1")
         verdict.unlink()
-        if writer == "controller":
+        if writer != "task":
             monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
             monkeypatch.setenv("DEW_OUTBOX_EPOCHS", "1")
         epochs = {key: body for key, body in stored.items() if "-epochs/" in key}
-        record, told = ci.run_keys.record, []
+        write, told, kept = ci.running.write_verdict, [], evidence()
 
-        def recording(*args, **named):
-            # What the agent would read of an attempt ended here, its rows graded and not yet recorded.
-            told.append(json.loads(verdict.read_text())["rows"] if verdict.is_file() else [])
-            return record(*args, **named)
+        def writing(out: Path, rows: list[dict]) -> None:
+            # What the agent reads of an attempt ended from here on, its evidence kept already.
+            if not told and any(row["exitCode"] for row in rows):
+                told.append(json.loads(json.dumps(rows)))
+                assert evidence().keys() > kept.keys()
+            write(out, rows)
 
         with monkeypatch.context() as patched:
-            patched.setattr(ci.run_keys, "record", recording)
+            patched.setattr(ci.running, "write_verdict", writing)
+            if writer.endswith("verdict"):
+                patched.setattr(ci.run_keys, "record", lambda *args, **named: set())
             rows = armada_task(ci, monkeypatch, verdict, policy="off")
         assert [row["exitCode"] for row in rows] == [1, 0, 0]
-        if writer == "controller":
+        if writer != "task":
             assert {key: body for key, body in stored.items() if "-epochs/" in key} == epochs
             assert [row["pending_revocations"] for row in told[0]] == [rows[0]["pending_revocations"]]
             controller_begins(stored, rows[:1])
@@ -376,22 +381,24 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
             monkeypatch.delenv("DEW_REQUIRED_OUTBOX_STORE")
         monkeypatch.delenv("FAIL")
 
+    def evidence() -> dict[str, bytes]:
+        return {key: body for key, body in stored.items() if "-reds/" in key}
+
     # Another tree, its change in the module the red executes: red there, this tree's green stands here.
     module.write_text(here + "BROKEN = 1\n")
     red_run()
     module.write_text(here)
     assert planned() == whole
     # The same red with its evidence gone: it revokes.
-    evidence = {key: body for key, body in stored.items() if "-reds/" in key}
-    assert evidence
-    for key in evidence:
+    held = evidence()
+    for key in held:
         del stored[key]
     assert planned() == revoked
     # Its evidence kept with no digests: nothing proves it ran on other inputs, and it revokes.
-    for key, body in evidence.items():
+    for key, body in held.items():
         stored[key] = json.dumps({**json.loads(body), "parts": {}}).encode()
     assert planned() == revoked
-    stored.update(evidence)
+    stored.update(held)
     assert planned() == whole
     # The last green, named by its key alone, is read where every green is: gone from there, or of
     # another row there, nothing stands in for it.
@@ -421,6 +428,38 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     assert ci.main() == 0
     assert len((tmp_path / "runs-a").read_text()) == before + 1
     assert planned() == whole
+
+
+@pytest.mark.parametrize("kept", ["unreadable", "expired"])
+def test_a_red_whose_inputs_are_not_kept_still_asks_for_its_epoch_and_revokes(
+        ci, tmp_path, monkeypatch, cache_worker, kept):
+    """A red of another tree's change with no evidence: its verdict is written all the same, its request in
+    it, and its epoch, begun with none, revokes this tree's green. One whose inputs cannot be read fails its
+    task; one its deadline ended reads none, what time it has left being its verdict's."""
+    _, stored, _ = cache_worker
+    verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
+    flaky_row(tmp_path)
+    module = tmp_path / "src/flaky.py"
+    here = module.read_text()
+    armada_task(ci, monkeypatch, verdict)
+    module.write_text(here.replace("raise", "import time; time.sleep(600)  #") if kept == "expired" else
+                      here + "BROKEN = 1\n")
+
+    def unreadable(*args) -> None:
+        raise FileNotFoundError(module)
+
+    fails = pytest.raises(FileNotFoundError) if kept == "unreadable" else contextlib.nullcontext()
+    with monkeypatch.context() as red, fails:
+        red.setenv("FAIL", "1")
+        red.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
+        red.setenv("DEW_OUTBOX_EPOCHS", "1")
+        red.setattr(ci.run_keys, "kept_evidence", unreadable)
+        ci.task("3.12", ["tests/test_a.py"], "", verdict, 8.0 if kept == "expired" else 120.0, cache="off")
+    [row] = json.loads(verdict.read_text())["rows"]
+    assert row["exitCode"] != 0
+    controller_begins(stored, [row])
+    module.write_text(here)
+    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
 
 
 def test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplaced(
@@ -459,13 +498,14 @@ def test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplace
     keys, records = ci.run_keys, ci.run_keys.records
     judge, held = ci.row("3.12", file, "test_flaky"), "GenuineIntel-6-143"
     green = records.begun("3.12", judge, held, common, "token", fresh_only=True)
-    red = records.revoked("3.12", judge, held, common, "token")
-    drew = ["limit:cpu", "limit:memory"]
-    keys.kept_evidence("3.12", judge, {held: red}, drew,
-                       keys.part_digests(keys.key_parts(file, "test_flaky", drew)), "token", None)
+    keys.kept_evidence("3.12", judge, {held: "red"}, ["limit:cpu", "limit:memory"], "token", None)
+    records.revoked("3.12", judge, held, common, "token", "red")
+    # Its write sent again, its answer lost: it finds its own epoch there and begins no second.
+    assert records.begun("3.12", judge, held, common, "token", after="replaced", name="red") == "red"
     (cgroup / "memory.max").write_text("max\n")
     monkeypatch.setenv("DEW_UNIFORM_LIMITS", "limit:memory")
     current, _ = records.epoch("3.12", judge, held, common, "token")
+    assert current is not None and current.reds == ("red",)
 
     def stands(placed: bool) -> bool:
         return ci.planning.outlasts({"epoch": green}, current, judge, held, "token", None, placed=placed)

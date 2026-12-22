@@ -2109,8 +2109,8 @@ def test_a_sites_final_red_on_another_class_revokes_its_green_on_every_class(ci,
         monkeypatch.delenv("DEW_TEST_CACHE")
     else:
         failed = {"name": ci.row("3.12", "tests/test_site.py", "test_site"), "exitCode": 1, "inline": True}
-        revoked = ci.run_keys.revokers("3.12", failed, "AuthenticAMD-25-1", ci.pinned_classes(),
-                                       ci.shared("3.12"), "token")
+        place, names = ci.run_keys.revocation("3.12", failed, "AuthenticAMD-25-1", ci.pinned_classes())
+        revoked = ci.run_keys.revokers("3.12", failed, place, names, ci.shared("3.12"), "token")
         assert sorted(revoked) == ["AuthenticAMD-25-1", "GenuineIntel-6-143"]
         assert ci.run_keys.UNREAD not in revoked.values()
     assert kept_rows(ci) == {("tests/test_site.py", "")}
