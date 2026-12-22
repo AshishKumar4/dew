@@ -1960,6 +1960,16 @@ class StackView:
                 keys, rows = held
                 yield keys, rows, functools.reduce(lambda node, key: node[key], keys, tree)
 
+    def run_of(self, layer: str) -> tuple[tuple[str, ...], int, tuple[str, ...]] | None:
+        """Where the view's scan reads stored layer `layer` in a run (`_groups`): the run's keys below the
+        stack, the layer's row of it and the run's layers in their rows' order; None for a layer it reads on
+        its own (`run_at` where a tree holds the run)."""
+        located = self._by_layer.get(layer)
+        if located is None:
+            return None
+        group, row = located
+        return group.keys, row, tuple(group.layers)
+
     def run_at(self, tree: Mapping, layer: str, *,
                top_only: bool = False) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
         """The actual path and row indices of a banked layer. A pipeline's runs are local to

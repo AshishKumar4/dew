@@ -8,7 +8,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
 import jax.extend.core as jcore
@@ -531,21 +531,12 @@ def unkept(modules: Sequence[nn.Module]) -> tuple[nn.Module, ...]:
     return tuple(base(module) for module in modules)
 
 
-type NamedPrices = dict[str, tuple[int, int]]
-"""Each name a step marks values by, with the bytes a device holds of them and the operations making them
-(`named_saves`)."""
-
-
-def made_where_kept(named: NamedPrices, kept: frozenset[str],
-                    keeping: Callable[[tuple[str, ...]], NamedPrices]) -> NamedPrices:
-    """`named` (a step's `named_saves`) beside each name a remat may keep (`RESIDUALS`) that the step makes
-    none of and its save lists keep none of (`kept`), priced as the step keeping them makes them (`keeping`,
-    their `named_saves` off the step traced so): what a layer makes only where its rung keeps it, an MX
-    projection's codes (`dew.nn.kernels.projections._held_codes`) and a gated MLP's product among them, which
-    its forward otherwise makes none of and no trace of it offers (row 19320)."""
-    absent = tuple(name for name in RESIDUALS if name not in named and name not in kept)
-    made = keeping(absent) if absent else {}
-    return {**{name: made[name] for name in absent if name in made}, **named}
+def unmade(named: Mapping[str, tuple[int, int]], kept: frozenset[str]) -> tuple[str, ...]:
+    """Each name a remat may keep (`RESIDUALS`) that a step's named values (`named_saves`, `named`) hold none
+    of and its save lists keep none of (`kept`): what a layer makes only where its rung keeps it, an MX
+    projection's codes (`dew.nn.kernels.projections._held_codes`) and a gated MLP's product among them, its
+    forward otherwise making none of it, which a planner prices off the step traced keeping it (row 19320)."""
+    return tuple(name for name in RESIDUALS if name not in named and name not in kept)
 
 
 def chosen(offered: Sequence[tuple[str, int, int]], room: int) -> list[tuple[str, int]]:

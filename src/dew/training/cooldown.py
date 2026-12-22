@@ -57,9 +57,8 @@ class Cooldowns:
         inside = [at for at in self.at if isinstance(at, int) and at % accumulation]
         if inside:
             raise ValueError(f"cooldowns at steps {inside} branch inside an update of {accumulation} steps")
-        points = [every_point(at, steps, tokens, accumulation, name="cooldowns.at", examples=examples)
-                  for at in self.at]
-        return tuple(Branch(point, self) for point in points if point is not None)
+        return tuple(Branch(every_point(at, steps, tokens, accumulation, name="cooldowns.at",
+                                        examples=examples), self) for at in self.at)
 
     def factor(self, update: int, updates: int) -> float:
         """The share of the run's rate a branch of `updates` updates trains its `update`th at."""

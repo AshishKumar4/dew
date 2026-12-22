@@ -51,8 +51,8 @@ from dew._records import JSON, UNREAD, checkpoint_training_envelope
 from dew.artifacts import Artifacts
 from dew.batch import FROZEN, LOOP_PASSES, Batch, Variables, at_path, merge, placed_at, thaw, without
 from dew.nn import categorical
-from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, StackView, rowed
-from dew.nn.host_memory import BankRow, bank_row, fetched_row
+from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
+from dew.nn.host_memory import BankRow, bank_row, on_host
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import LoopGathering, OutputTable, StatesVocabulary, logits_width
 from dew.objectives.base import (
@@ -68,6 +68,7 @@ from dew.objectives.base import (
     Step,
     head_tile_of,
 )
+from dew.objectives.drawn import held_read
 from dew.objectives.routing import ExpertBalance, RoutedStatistics, reduce_routed
 
 Loss = TypeVar("Loss", bound=Ratio | RoutedStatistics, default=Ratio | RoutedStatistics)
@@ -181,13 +182,9 @@ def _shared_leaf(variables: Variables, path: Sequence[str]):
     return at_path(held, path) if isinstance(held, Mapping) else None
 
 
-def _runs(view: StackView) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
-    """Where `view`'s scan on one stage reads each stored layer it runs in a run (`StackView.scan_form`): its
-    run's keys and the run's layers in its rows' order, by layer; a layer read on its own holds none."""
-    names = {f"{prefix}{index}": f"{prefix}{index}" for prefix in view.prefixes
-             for first, count in view.groups for index in range(first, first + count)}
-    return {layer: (keys, run) for keys, run in flatten_dict(view.scan_form(names, tuple)).items()
-            if isinstance(run, tuple) for layer in run}
+def _beside(tree: Variables, leaves: Mapping[tuple[str, ...], object]) -> Variables:
+    """`tree` with `leaves`, each by its path, merged into its `params`."""
+    return {**tree, "params": merge(tree.get("params", {}), unflatten_dict(dict(leaves)))}
 
 
 def _site_of(sites: Sequence[DecoderBank], path: tuple[str, ...]) -> DecoderBank | None:
@@ -196,28 +193,18 @@ def _site_of(sites: Sequence[DecoderBank], path: tuple[str, ...]) -> DecoderBank
                  and len(path) > len(site.namespace) + 1), None)
 
 
-def _student_row(params: Variables, path: tuple[str, ...], sites: Sequence[DecoderBank],
-                 stopped: dict[int, jax.Array]):
+def _student_row(params: Variables, path: tuple[str, ...], sites: Sequence[DecoderBank]):
     """The student's leaf at `path` where its tree holds the layer in a run's bank (a host step's snapshot,
     `dew.training.execution.HostExecution.snapshot`): its row of the bank read where it lies (`BankRow`),
-    located by the student's stack view (`StackView.locations`, its `sites`); None where none holds it. The
-    bank read as a value, once (`stopped`, by the bank): a frozen row a snapshot stacks beside its run's
-    moving rows lies in a bank the step's pullback differentiates, which the teacher reads none of."""
-    frozen = params.get(FROZEN)
-    tree = frozen if isinstance(frozen, Mapping) else params.get("params", {})
+    located by the student's stack view (`StackView.locations`, its `sites`); None where none holds it."""
     site = _site_of(sites, path)
     if site is None:
         return None
-    depth = len(site.namespace)
-
-    def value(leaf: jax.Array) -> jax.Array:
-        if id(leaf) not in stopped:
-            stopped[id(leaf)] = jax.lax.stop_gradient(leaf)
-        return stopped[id(leaf)]
-
+    frozen, depth = params.get(FROZEN), len(site.namespace)
+    tree = frozen if isinstance(frozen, Mapping) else params.get("params", {})
     for _, rows, node in site.view.locations(at_path(tree, site.namespace) or {}, path[depth]):
         if rows and (bank := at_path(node, path[depth + 1:])) is not None:
-            return jax.tree.map(lambda leaf, rows=rows: BankRow(value(leaf), rows), bank)
+            return jax.tree.map(lambda leaf, rows=rows: BankRow(leaf, rows), bank)
     return None
 
 
@@ -607,49 +594,58 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                     f"shared_frozen path {'/'.join(path)!r} differs between student FROZEN {s_spec} "
                     f"and teacher['params'] {t_spec}")
 
-    def _teacher_variables(self, params: Variables) -> Variables:
-        """Teacher variables with any `shared_frozen` leaves joined by reference from the student's own,
-        each read where the student's tree holds it and joined where the teacher's reads it: at its path
-        (`_shared_leaf`), or a run's banked row (a host step's snapshot) read where it lies (`BankRow`,
-        through the student's stack view, `_student_row`), each view drawn once a call; into the teacher's
-        run where it holds the run
-        banked or the row lies in a bank (`_joined_run`), else at its path, a bank's row read."""
-        teacher = params[TEACHER]
-        if not self.shared_frozen:
-            return teacher
-        shared: dict[str, object] = {}
-        runs: dict[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], dict[int, dict]] = {}
-        own, stopped = teacher.get("params", {}), {}
+    def _shared_leaves(self, params: Variables) -> dict[tuple[str, ...], object]:
+        """Each `shared_frozen` leaf by its path, by reference, read where the student's tree holds it: at its
+        path (`_shared_leaf`), or in a run's bank (a placed run's, a host step's snapshot), its row read where
+        it lies (`_student_row`)."""
+        leaves: dict[tuple[str, ...], object] = {}
         sites: tuple[DecoderBank, ...] | None = None
-        student: tuple[DecoderBank, ...] | None = None
-        laid: dict[tuple[str, ...], dict[str, tuple[tuple[str, ...], tuple[str, ...]]]] = {}
         for path in self.shared_frozen:
             leaf = _shared_leaf(params, path)
             if leaf is None:
-                # Where the student's layout holds the layer, its tree holding none of it at its path.
-                if student is None:
-                    student = self.student.bank_sites(thaw(self.student.drawn_shapes()))
-                leaf = _student_row(params, path, student, stopped)
+                if sites is None:
+                    sites = self.student.bank_sites(thaw(self.student_variables(params)))
+                leaf = _student_row(params, path, sites)
             if leaf is None or isinstance(leaf, Mapping):
                 raise ValueError(f"shared_frozen path {'/'.join(path)!r} is missing from the student's tree")
-            rowed_leaf = any(map(bank_row, jax.tree.leaves(leaf, is_leaf=bank_row)))
-            site = None
-            if rowed_leaf or at_path(own, path[:-1]) is None:
-                # Where the teacher's layout reads the layer, its tree holding none of it at its path.
-                sites = self.teacher.bank_sites(thaw(self.teacher.drawn_shapes())) if sites is None else sites
-                site = _site_of(sites, path)
-            depth = 0 if site is None else len(site.namespace)
-            if site is not None and site.namespace not in laid:
-                laid[site.namespace] = _runs(site.view)
-            run = None if site is None else laid[site.namespace].get(path[depth])
-            if run is not None and (rowed_leaf or any(
-                    at_path(teacher.get(name, {}), (*path[:depth], *run[0])) is not None
-                    for name in ("params", LAYER_ROWS))):
-                held = runs.setdefault((path[:depth], *run), {})
-                held.setdefault(run[1].index(path[depth]), {})[path[depth + 1:]] = leaf
-            else:
-                shared = placed_at(shared, path, fetched_row(leaf) if rowed_leaf else leaf)
-        joined = {**teacher, "params": merge(teacher.get("params", {}), shared)}
+            leaves[path] = leaf
+        return leaves
+
+    def _teacher_sites(self, teacher: Variables, shared: Mapping[tuple[str, ...], object]
+                       ) -> tuple[DecoderBank, ...]:
+        """The teacher's stacks over its own tree beside the student's leaves it reads (`shared`,
+        `_shared_leaves`), each by its layer's shape: one plan of its runs for the banks a host layout makes
+        of its tree and for its step's join of them (`_teacher_variables`)."""
+        shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), dict(shared),
+                              is_leaf=bank_row)
+        return self.teacher.bank_sites(_beside(teacher, shapes))
+
+    def _teacher_variables(self, params: Variables) -> Variables:
+        """The teacher's variables as its step's model reads them, its `shared_frozen` leaves the student's
+        own (`_shared_leaves`): each at its path, or where the teacher's layers are fetched from host memory,
+        in the run its scan fetches the layer in (`_teacher_sites`, `StackView.run_of`), whatever its own tree
+        holds of that run (`_joined_run`): stacked from the layers' paths, the run would be a second bank of
+        them (row 19304). Read as values: a frozen row a host step's snapshot stacks beside its run's moving
+        rows lies in a bank its pullback differentiates, which the teacher trains none of."""
+        teacher = params[TEACHER]
+        if not self.shared_frozen:
+            return teacher
+        shared = self._shared_leaves(jax.lax.stop_gradient(self.student_variables(params)))
+        if not on_host((teacher, shared)):
+            return _beside(teacher, held_read(shared))
+        sites = self._teacher_sites(teacher, shared)
+        runs: dict[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], dict[int, dict]] = {}
+        apart: dict[tuple[str, ...], object] = {}
+        for path, leaf in shared.items():
+            site = _site_of(sites, path)
+            located = None if site is None else site.view.run_of(path[len(site.namespace)])
+            if site is None or located is None:
+                apart[path] = held_read(leaf)
+                continue
+            keys, row, layers = located
+            held = runs.setdefault((site.namespace, keys, layers), {})
+            held.setdefault(row, {})[path[len(site.namespace) + 1:]] = leaf
+        joined = _beside(teacher, apart)
         for (namespace, keys, layers), held in runs.items():
             joined = _joined_run(joined, namespace, keys, layers, held)
         return joined
@@ -685,7 +681,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             self._validate_shared(student_tree, teacher_held, require_teacher_leaves=variables is None)
             # The teacher's held tree handed whole, its shared leaves the student's own, so its init draws
             # none of them; then held without them (`_prune_teacher`): one copy, the student's.
-            given = self._teacher_variables({**student_tree, TEACHER: self._prune_teacher(teacher_held)})
+            given = _beside(self._prune_teacher(teacher_held), self._shared_leaves(student_tree))
             teacher_tree = self._prune_teacher(self.teacher.init(teacher_key, given))
         elif self.shared_frozen:
             # A teacher drawn anew: each leaf it shares drawn as the student's is, refused otherwise, then
@@ -722,11 +718,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         """The student's stacks over its own tree, and the frozen teacher's below its collection
         (`DecoderBank.root`), which a host layout banks where they lie, so the teacher's layers reach the
         device one at a time as the student's do."""
-        teacher_sites = (
-            () if "params" not in store[TEACHER]
-            else tuple(replace(site, root=(TEACHER, *site.root))
-                       for site in self.teacher.bank_sites(self._teacher_variables(store)))
-        )
+        teacher = store[TEACHER]
+        teacher_sites = () if "params" not in teacher else tuple(
+            replace(site, root=(TEACHER, *site.root))
+            for site in self._teacher_sites(teacher, self._shared_leaves(store)))
         return (*self.student.bank_sites(self.student_variables(store)), *teacher_sites)
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:

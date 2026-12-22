@@ -630,16 +630,50 @@ def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_spl
 def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_keeps_them():
     """An MX projection's step at a rung keeping nothing codes none of its operands for its backward in its
     forward (`projections._held_codes`), so its trace marks no codes and offered none to a planner keeping
-    beside a place's saves; the planner prices them off the step keeping them (`keeping.made_where_kept`,
-    row 19320): the bytes and making that step marks them by."""
-    from dew.nn.residuals import Residual
-    from dew.training.keeping import made_where_kept, named_saves
+    beside a place's saves; the planner prices them off the step keeping them (`FitSearch.kept`, row 19320):
+    the bytes that step marks them by. Over a pool each process has its own room, and a lowering agrees over
+    the pool: every process lowers the step keeping the names one asks, or a peer without room, which offers
+    none, leaves it waiting."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
 
-    plain = named_saves(_mx_projection_step(()), 1.0)
-    assert Residual.MX_CODES not in plain, plain
-    offered = made_where_kept(plain, frozenset(), lambda names: named_saves(_mx_projection_step(names), 1.0))
-    kept = named_saves(_mx_projection_step((Residual.MX_CODES,)), 1.0)[Residual.MX_CODES]
-    assert offered[Residual.MX_CODES] == kept and min(kept) > 0, (offered, kept)
+    from dew.nn.residuals import Residual
+    from dew.training.keeping import named_saves
+    from dew.training.ladder import Rung
+    from dew.training.planning import FitSearch
+
+    model = CausalTransformer(vocab_size=8, emb_features=8, num_layers=1, num_heads=1, mlp_features=8,
+                              max_seq_len=4, remat=REMAT_POLICIES["full"])
+    place = Rung((model,), None, fused=False, xla_defaults=False, narrow=False)
+    plain, keeping_codes = (_mx_projection_step(names) for names in ((), (Residual.MX_CODES,)))
+    assert Residual.MX_CODES not in named_saves(plain, 1.0)
+    held, _ = named_saves(keeping_codes, 1.0)[Residual.MX_CODES]
+    assert held > 0
+
+    def kept(gather, room: int, lowered: list) -> list[tuple[str, int]]:
+        def traced_keeping(at, names, split, ratio):
+            lowered.append((at, tuple(names), split))
+            return named_saves(keeping_codes, 1.0, ratio)
+        search = SimpleNamespace(gather=gather, traced_keeping=traced_keeping)
+        return FitSearch.kept(search, place, SimpleNamespace(traced=plain, share=1.0), room, 1.0, 1)
+
+    assert (Residual.MX_CODES, held) in kept(lambda value: [value], 1 << 40, [])
+
+    meeting, said, rooms, lowered = threading.Barrier(2), [None, None], (1 << 40, 0), ([], [])
+
+    def of(rank: int) -> list[tuple[str, int]]:
+        def gather(value):
+            said[rank] = value
+            meeting.wait(timeout=60)
+            heard = list(said)
+            meeting.wait(timeout=60)
+            return heard
+        return kept(gather, rooms[rank], lowered[rank])
+
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(of, range(2))) == [[], []]
+    assert lowered[0] == lowered[1] and len(lowered[0]) == 1, lowered
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():

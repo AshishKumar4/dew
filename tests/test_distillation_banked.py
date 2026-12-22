@@ -12,7 +12,7 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 from reference_error import assert_as_exact, assert_rows_near
 
-from dew.batch import FROZEN, freeze, leaves_by_path
+from dew.batch import FROZEN, at_path, freeze, leaves_by_path
 from dew.distributed.host import companion_mesh
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import LAYER_ROWS, rowed
@@ -30,12 +30,17 @@ MODEL = CausalTransformer(vocab_size=32, num_layers=2, emb_features=16, num_head
                           head_dim=8, mlp_features=32, max_seq_len=16, dtype="float32")
 BATCH = {"text": jax.random.randint(jax.random.key(5), (2, 9), 0, 32)}
 HOSTED = TrainerAdvanced(layout=Layout(host=("variables",), min_shard=1, tolerance=1.))
-TRAINABLE = {
+SHARING = {
     # Layer 0 frozen and shared alone, a row of the run (row 19304: the teacher's run lost it).
-    "a run's row": lambda path: "layers_0" not in path,
+    "a run's row": (lambda path: "layers_0" not in path, MODEL),
     # Every norm frozen and shared, each run's whole (row 19303: each bank was left at every layer's path).
-    "a run's rows whole": lambda path: "norm" not in path[-2],
+    "a run's rows whole": (lambda path: "norm" not in path[-2], MODEL),
+    # Every layer frozen and shared, the student holding each a bank of its own: the teacher holds nothing
+    # of the run its scan fetches them in.
+    "a run's rows, each its own bank": (lambda path: not path[0].startswith("layers_"),
+                                        MODEL.clone(bank_layers=1)),
 }
+"""What each case trains of the student, and the student's model."""
 STEP_ROUNDING = 2.0 ** -14
 """One SGD step's float32 rounding between two programs reading the same weights, the teacher's rows read in
 place against its own bank: a teacher reading another row moves its update by 1e-2 and more."""
@@ -50,28 +55,30 @@ def trainer(objective, **options) -> Trainer:
                    mesh=MeshSpec().build(jax.devices()[:1]), **options)
 
 
-def distilled(trainable, shared_frozen):
+def distilled(trainable, shared_frozen, model=MODEL):
     """A student frozen where `trainable` says not, beside a teacher of the same draw, sharing
     `shared_frozen`; and both objectives."""
-    student = LMObjective(MODEL, 8, ema_decay=None, variables=freeze(drawn(), trainable))
+    student = LMObjective(model, 8, ema_decay=None, variables=freeze(drawn(), trainable))
     teacher = LMObjective(MODEL, 8, ema_decay=None, variables=drawn())
     return DistillationObjective(student, teacher, alpha=0.25, shared_frozen=shared_frozen), student, teacher
 
 
-@pytest.mark.parametrize("sharing", sorted(TRAINABLE))
+@pytest.mark.parametrize("sharing", sorted(SHARING))
 def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sharing, monkeypatch):
     """A run whose CPU owns its variables over scanned stacks, its student sharing its frozen rows with its
     teacher (row 19304), steps as the run sharing none, each shared row read where the student's state holds
-    it: a run's rows whole its bank itself, a run's row the bank's row read in place (`BankRow`), no second
-    bank of them made. The objectives it placed keep their layers' shapes (row 19303), are checked reading
-    none of the rows their placed banks hold, and draw and seed another run the rows those banks hold."""
-    trainable = TRAINABLE[sharing]
+    it: a run's rows whole its bank itself, a run's row the bank's row read in place (`BankRow`), rows each
+    its own bank those banks, no second bank of them made. The objectives it placed keep their layers'
+    shapes (row 19303), are checked reading none of the rows their placed banks hold, and draw and seed
+    another run the rows those banks hold."""
+    trainable, model = SHARING[sharing]
     shared = tuple(sorted(leaves_by_path(freeze(drawn(), trainable)[FROZEN])))
     with generation.chosen(layer_scan="scanned"):
-        objective, student, teacher = distilled(trainable, shared)
+        objective, student, teacher = distilled(trainable, shared, model)
         hosted = trainer(objective, advanced=HOSTED)
         state = hosted.fit(BATCH, steps=1, log_every=100)
-        alone = trainer(distilled(trainable, ())[0], advanced=HOSTED).fit(BATCH, steps=1, log_every=100)
+        unshared, _, _ = distilled(trainable, (), model)
+        alone = trainer(unshared, advanced=HOSTED).fit(BATCH, steps=1, log_every=100)
     assert int(state.step) == int(alone.step) == 1
     for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(state.variables["params"]),
                                  jax.tree.leaves(alone.variables["params"]), strict=True):
@@ -85,18 +92,23 @@ def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sha
         with jax.set_mesh(execution.cpu):
             store = execution.snapshot(state.variables)
         joined = objective._teacher_variables(store)
-    (run,) = [name for name in sites[0].view.bank_names() if len(group_layers(name) or ()) > 1]
+    (run,) = [name for site in sites if site.root for name in site.view.bank_names()
+              if len(group_layers(name) or ()) > 1]
+    banks = flatten_dict(store["params"].get(run, {}))
     for path in shared:
         if path[0] not in ("layers_0", "layers_1"):
             continue
         inner, row = path[1:], int(path[0][-1])
-        bank = flatten_dict(store["params"][run])[inner]
         if sharing == "a run's rows whole":
-            assert flatten_dict(joined["params"][run])[inner] is bank
+            assert flatten_dict(joined["params"][run])[inner] is banks[inner]
             continue
         read = flatten_dict(joined[LAYER_ROWS][run]["params"][LAYER_ROWS][str(row)])[inner]
-        assert isinstance(read, BankRow) and read.bank is bank and read.index == (row,)
+        if model is MODEL:
+            assert isinstance(read, BankRow) and read.bank is banks[inner] and read.index == (row,)
+        else:
+            assert read is at_path(store["params"], path)
         assert inner not in flatten_dict(joined["params"].get(run, {}))
+        assert at_path(joined["params"], path) is None
 
     canonical = jax.tree.map(np.shape, drawn())
     assert jax.tree.map(np.shape, teacher.held_variables()) == canonical

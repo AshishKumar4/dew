@@ -1771,18 +1771,25 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """What `place`, a remat that saves by a list of names, keeps beside its saves within `room` (what a
         measured miss of it reads as left, a device's bytes, `kept_walk`): each name the traced step of
         `candidate` (at `split`) marks values by (`keeping.named_saves`, `ratio` of its rows at the place's),
-        and each it makes only where kept, priced off the step keeping them (`keeping.made_where_kept`,
-        `traced_keeping`), that the place recomputes, chosen within `room` (`keeping.chosen`), those every
-        process keeps (`gather`, which every process calls), sorted, each process's bytes its own. Empty where
-        the place saves by no list; with no room, its step's names unread, an empty offer still gathered (row
-        15919)."""
+        and each it makes only where kept (`keeping.unmade`), priced off the step keeping them
+        (`traced_keeping`), that the place recomputes, chosen within `room` (`keeping.chosen`), those every
+        process keeps, sorted, each process's bytes its own. Empty where the place saves by no list. Each
+        process calls it, whatever its own room and trace: a step's lowering agrees over the pool
+        (`tuning_run.tune`), so every process lowers the step keeping the names any of them asks (`gather`),
+        or none does; one with no room offers none (row 15919)."""
         kept = keeping.saved(place.modules)
-        named = ({} if kept is None or candidate is None or candidate.traced is None or room <= 0
-                 else keeping.made_where_kept(
-                     keeping.named_saves(candidate.traced, candidate.share, ratio), kept,
-                     lambda names: self.traced_keeping(place, names, split, ratio)))
-        taken = keeping.chosen([(name, held, made) for name, (held, made) in named.items()
-                                if name not in (kept or ())], room)
+        if kept is None:
+            return []
+        named: dict[str, tuple[int, int]] = {}
+        unmade: tuple[str, ...] = ()
+        if candidate is not None and candidate.traced is not None and room > 0:
+            named = keeping.named_saves(candidate.traced, candidate.share, ratio)
+            unmade = keeping.unmade(named, kept)
+        asked = sorted({name for each in self.gather(list(unmade)) for name in each})
+        made = self.traced_keeping(place, asked, split, ratio) if asked else {}
+        offered = {**{name: made[name] for name in unmade if name in made}, **named}
+        taken = keeping.chosen([(name, held, work) for name, (held, work) in offered.items()
+                                if name not in kept], room)
         common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
         return sorted((name, held) for name, held in taken if name in common)
 
