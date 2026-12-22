@@ -17,7 +17,8 @@ from dew.batch import leaves_by_path
 from dew.mesh import EXPERT_AXIS, LogicalAxes, kept_axes, logical_spec, spec_axes
 from dew.nn.copies import compute_read
 
-from .kernels import formats
+from .kernels import formats, projections
+from .numerics import projection_role
 from .sharding import explicit_placement, gathered_whole, mapped_part
 
 
@@ -68,6 +69,17 @@ def expert_kernel(path: tuple[str, ...]) -> bool:
     layer's routed values' (`value_experts.RoutedValues`), each `[experts, in, out]`, which an adapter
     adapts an expert at a time and a banked run reads in place (`experts_apart`)."""
     return len(path) >= 3 and path[-1] == 'kernel' and path[-2] in BANK_AXES and path[-3] == 'experts'
+
+
+def recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
+    """Whether the run's low-precision recipe takes experts of `matrix`'s widths (`recipe_refusal`), in the
+    experts' role `expert_projection` multiplies them in, whatever role its caller traces in: never a packed
+    bank's, its checkpoint's own codes, frozen, its product the NVFP4 one under any recipe (as
+    `expert_projection` multiplies one)."""
+    if isinstance(matrix, formats.NvFp4):
+        return False
+    with projection_role("experts"):
+        return projections.recipe_takes(*matrix.shape[-2:])
 
 
 def holds_experts(params: Mapping) -> bool:

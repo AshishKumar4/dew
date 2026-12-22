@@ -585,7 +585,7 @@ def test_an_adapter_training_one_shard_of_a_table_moves_that_shards_rows_alone(t
     def gradient(frozen):
         def loss(params):
             logits = every.model.apply({**every.variables, FROZEN: frozen, "params": params}, repeated)
-            return jnp.sum(jnp.square(logits.astype(jnp.float32)))
+            return jnp.sum(jnp.square(jnp.asarray(logits, jnp.float32)))
         return _leaf(jax.jit(jax.grad(loss))(masters), kept[1:])
 
     table = layout.paths[0][1:]
@@ -1112,7 +1112,8 @@ def test_a_sources_value_experts_adapt_as_one_bank_and_save_as_each_experts_own(
 
     merged, whole = adapter.merge(variables), thaw(variables)
     for path, target in adapter.targets.items():
-        kernel, a, b = (np.asarray(_leaf(whole, (*path, key)), np.float64) for key in ("kernel", *lora.FACTORS))
+        kernel, a, b = (np.asarray(_leaf(whole, (*path, key)), np.float64)
+                        for key in ("kernel", *lora.FACTORS))
         scale = adapter.scale(target)
         assert_fp32_reduction_bound(_leaf(merged, (*path, "kernel")),
                                     kernel + scale * np.einsum("eir,ero->eio", a, b),

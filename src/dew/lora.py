@@ -998,7 +998,7 @@ class _Bound:
         added: dict = {}
         for path, experts in self.slices.items():
             if not _holds(whole, (*path[:-1], KEPT_EXPERTS)):
-                rows = _own_kernel(whole, path[:-1])[np.asarray(experts)]
+                rows = _own_leaf(whole, path)[np.asarray(experts)]
                 _insert(added, (*path[:-1], KEPT_EXPERTS), jnp.asarray(rows))
         return overlay(variables, added) if added else variables
 
@@ -1123,9 +1123,9 @@ class _Branch:
             return Variants(self._variants, self._named_rows(module))
         if self._sliced and context.method_name in ("kept", "__call__") and (
                 slices := _stored_target(self._sliced, root, module.path)) is not None:
-            # The slices a leaf's reader takes in their places, as the adapter stores them, the reader rounding
-            # them to the leaf's dtype as a merge holds them (`Kept`): of a module that hands its reader none,
-            # no product would read them.
+            # The slices a leaf's reader takes in their places, as the adapter stores them, the reader
+            # rounding them to the leaf's dtype as a merge holds them (`Kept`): of a module that hands its
+            # reader none, no product would read them.
             if not isinstance(context.module, StackedLeaf):
                 raise ValueError(f"{'/'.join((*root, *module.path))} holds a leaf the adapter trains slices "
                                  f"{list(slices)} of alone, which {type(module).__name__} reads whole")
@@ -1774,23 +1774,23 @@ def _kernel_shape(variables: Variables, path: Path) -> tuple[int, ...]:
     decode (`decoded_frozen_fp8`), read without decoding them."""
     codes = _site_codes(variables, path)
     if codes is None:
-        return tuple(np.shape(_own_kernel(variables, path)))
+        return tuple(np.shape(_own_leaf(variables, (*path, "kernel"))))
     # A frozen FP8 site's codes are [out, in], its kernel's transpose.
     return tuple(reversed(np.shape(codes[FROZEN_FP8[0]])))
 
 
-def _own_kernel(variables: Variables, path: Path):
-    """The kernel the module at `path` holds as its parameter, which an adapter's factors and the slices it
+def _own_leaf(variables: Variables, path: Path):
+    """The parameter at `path` (a module's kernel, a table), which an adapter's factors and the slices it
     trains whole are drawn beside: refused where a load serves it packed (a checkpoint's NVFP4 codes,
     `packed_weights`), as no parameter."""
     held: Mapping = variables
-    for name in path:
+    for name in path[:-1]:
         held = held.get(name, {})
-    if "kernel" not in held:
-        raise ValueError(f"{'/'.join(map(str, path))}'s kernel is packed (a checkpoint's NVFP4 codes "
-                         "served as they are, `packed_weights`), which an adapter does not wrap: load the "
-                         "source without packed_weights to adapt it")
-    return held["kernel"]
+    if path[-1] not in held:
+        raise ValueError(f"{'/'.join(map(str, path))} is packed (a checkpoint's NVFP4 codes served as they "
+                         "are, `packed_weights`), which an adapter does not wrap: load the source without "
+                         "packed_weights to adapt it")
+    return held[path[-1]]
 
 
 def _node(tree: Mapping, path: Path) -> Mapping:

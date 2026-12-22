@@ -1057,15 +1057,18 @@ class KVSpec:
     @property
     def bounded(self) -> bool:
         """Whether a decode of the storage chooses its walk by its values' bound (`BOUND`): a paged or
-        quantized cache's (`KVStore.decode`), where the template has a scaled walk to choose (the accurate
-        forms' and fp32's, `attention_decode.launched`). Any other step reads none, and writes none."""
+        quantized cache's (`KVStore.decode`) whose step the template's paged decode takes (its fast form, a
+        16-bit query over pages of its dtype or codes it converts: `TEMPLATE_PAGED_SUPPORTS`) and walks scaled
+        (`attention_decode.launched`). Any other step reads none, and writes none: an fp32 query's, which the
+        template's paged decode takes no pages of, nor the accurate forms', which it has none of."""
         from dew.nn.kernels.templates import attention_decode
 
         if self.layout.page_size is None and self.layout.quantized is None:
             return False
         dtype, coded = jnp.dtype(self.dtype), self.layout.quantized is not None
         value = dtype if coded else jnp.dtype(self.layout.storage(dtype))
-        return attention_decode.launched(dtype, value, coded=coded) != ("plain",)
+        return (decode_attention.fast_form() and _template_reads(dtype, value, self.layout.quantized)
+                and attention_decode.launched(dtype, value, coded=coded) != ("plain",))
 
     def leaves(self) -> dict[str, Opened]:
         """The storage's leaves (`Opened`). A paged layout raises `ValueError` when `capacity` is not a
@@ -1816,6 +1819,13 @@ def _template_tiles(case: PagedCase) -> bool:
     return derived[0] is not None
 
 
+def _template_reads(query: jnp.dtype, pool: jnp.dtype, quantized: KVDtype | None) -> bool:
+    """Whether the template's paged decode reads a `query` of its dtype over a `pool` (its codes `quantized`):
+    a 16-bit query over pages of its own dtype or of codes it converts (`_converts`)."""
+    return (jnp.dtype(query) in (jnp.bfloat16, jnp.float16)
+            and (jnp.dtype(pool) == jnp.dtype(query) if quantized is None else _converts(quantized)))
+
+
 def _converts(stored: KVDtype) -> bool:
     """Whether the current GPU's template converts a pool's codes `stored` in its walk (`mosaic.converts`:
     int8 on any, an FP8 on sm_89 on)."""
@@ -1830,9 +1840,7 @@ TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
     Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
                 "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
     decode_attention.CUDA,
-    Requirement('dtype', lambda case: case.dtype in (jnp.bfloat16, jnp.float16)
-                and (case.pool == case.dtype if case.quantized is None
-                     else _converts(case.quantized)),
+    Requirement('dtype', lambda case: _template_reads(case.dtype, case.pool, case.quantized),
                 lambda case: f"the template's decode reads a 16-bit query over pages of its dtype or of "
                              f"codes it dequantizes, not {case.dtype} over {case.pool}", row='ledger 3624'),
     Requirement('head_shards', lambda case: case.kv_heads % case.head_shards == 0,

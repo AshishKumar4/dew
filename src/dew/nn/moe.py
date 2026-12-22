@@ -91,6 +91,7 @@ from .expert_parameters import (
     _read_parameter,
     _read_wide,
     over_experts,
+    recipe_takes_experts,
 )
 from .expert_routes import (
     Gathered,
@@ -111,7 +112,7 @@ from .expert_routes import (
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
-from .kept_slices import Kept, KeptSite, beside_kept
+from .kept_slices import BankReads, Kept, KeptSite, beside_kept, stated_updates
 from .kernels import formats, gemm, generation, projections
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, RouterCase, routed
@@ -1017,7 +1018,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
                                  jax.ShapeDtypeStruct(down_stack.shape, compute)),
             precision, None if isinstance(activation, Situ) else (activation, limit),
             paired=paired is not None and down_layer is paired[-1],
-            down_prologue=not _recipe_takes_experts(down_stack),
+            down_prologue=not recipe_takes_experts(down_stack),
             whole=launched_whole(paired, down_stack, group_sizes, permutation), group_sizes=group_sizes,
             gather=rows, scatter=permutation, layer=down_layer, prologue=prologue.get('prologue'),
             adapted=adapted is not None)
@@ -1197,7 +1198,7 @@ def _paired(x: jax.Array | Gathered | formats.MxFp8, first: jax.Array | Layered,
         for kernel in (first, second))
     compute = _projection_dtype(x, first_stack, second_stack, dtype=dtype)
     if (layer is not second_layer or isinstance(first_stack, formats.NvFp4)
-            or isinstance(second_stack, formats.NvFp4) or _recipe_takes_experts(first_stack)):
+            or isinstance(second_stack, formats.NvFp4) or recipe_takes_experts(first_stack)):
         return compute, None
     tokens, rows, prologue = _streamed(_plain_rows(x, compute), compute)
     return compute, (tokens, rows, prologue, first_stack, second_stack, layer)
@@ -1225,50 +1226,7 @@ def narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, comput
     where it lies), a packed bank and a matrix a run's low-precision recipe takes (`_recipe_takes_experts`,
     its gradient the master's) are read as stored."""
     return (isinstance(kernel, jax.Array) and narrower(jnp.dtype(compute), kernel.dtype)
-            and not _recipe_takes_experts(kernel))
-
-
-def _recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
-    """Whether the run's low-precision recipe takes experts of `matrix`'s widths (`recipe_refusal`), in the
-    experts' role `expert_projection` multiplies them in, whatever role its caller traces in: never a packed
-    bank's, its checkpoint's own codes, frozen, its product the NVFP4 one under any recipe (as
-    `expert_projection` multiplies one)."""
-    if isinstance(matrix, formats.NvFp4):
-        return False
-    with projection_role("experts"):
-        return projections.recipe_takes(*matrix.shape[-2:])
-
-
-def kept_apart(kernels: tuple, kept: tuple[Kept | None, ...], updates: Iterable[LowRank | None],
-               count: int, variants: int = 1) -> tuple[tuple, tuple[Kept | None, ...]]:
-    """An expert layer's banks (`count` experts') and those of the experts an adapter trains whole (`kept`, a
-    projection each, rounded to its bank's dtype as a merge holds them) that run apart from them
-    (`kept_slices.beside_kept`): in a draw, whose bits are the composed bank's where no recipe scales a bank
-    and its rows as one tensor (`_scaled_whole`; a block's scales are its own expert's) and no update drops
-    its rows; and an adapter set's (`variants`), whose adapters' own experts no one bank holds. Anywhere else
-    none does, the banks holding them (`KeptSite.composed`)."""
-    kept = tuple(None if own is None else own._replace(values=own.values.astype(kernel.dtype))
-                 for own, kernel in zip(kept, kernels, strict=True))
-    site = KeptSite.of(kept, count, variants)
-    banks = [kernel.stack if isinstance(kernel, Layered) else kernel for kernel in kernels]
-    if site is None or variants > 1 or (_cache.EXPERT_WIRE.value and not any(map(_scaled_whole, banks))
-                                        and all(update is None or update.key is None for update in updates)):
-        return kernels, kept
-    return site.composed(kernels, [own.values for own in kept if own is not None], count), (None,) * len(kept)
-
-
-def stated_updates(sites: tuple[LowRankSite | None, ...]) -> tuple[LowRankSite | None, ...]:
-    """A projection's record of its banks' update `sites` (`ExpertProjection.updates`,
-    `value_experts.ValueProjection.updates`): () where no bank has one, so its fused paths read it as none."""
-    return sites if any(site is not None for site in sites) else ()
-
-
-def _scaled_whole(matrix: jax.Array | formats.NvFp4) -> bool:
-    """Whether the run's recipe takes experts of `matrix`'s widths under one scale a tensor
-    (`projections.Recipe.tensor_scaled`: NVFP4's), which every expert's values and every row's share."""
-    held = recipe_role()
-    return (held is not None and projections.RECIPES[held[0].recipe].tensor_scaled
-            and _recipe_takes_experts(matrix))
+            and not recipe_takes_experts(kernel))
 
 
 @contextlib.contextmanager
@@ -1293,7 +1251,7 @@ def rows_wire(first: jax.Array | Layered | formats.NvFp4, compute: Dtype, rows: 
     if (held is None or held[0].recipe not in WIRES
             or not jnp.issubdtype(jnp.dtype(rows), jnp.floating)
             or not jnp.issubdtype(jnp.dtype(compute), jnp.floating)
-            or not _recipe_takes_experts(stack)):
+            or not recipe_takes_experts(stack)):
         return None
     return held[0].recipe
 
@@ -1369,63 +1327,6 @@ class ExpertLinear(nn.Module):
         """The adapters a call's rows run over this bank under, of an adapter set of it (`dew.lora`); None
         where every row runs one."""
         return None
-
-
-def bank_variants(banks: Iterable[ExpertLinear]) -> Variants | None:
-    """The adapters a layer's rows run under, of an adapter set over any of its `banks`; None for none."""
-    return next((found for bank in banks if (found := bank.variants()) is not None), None)
-
-
-@dataclasses.dataclass(frozen=True)
-class BankReads:
-    """What an expert layer's dispatch reads of its banks (`ExpertLinear`, its projections in order) past
-    their kernels, `ExpertMLP`'s and `value_experts.RoutedValues`' one wiring of them: the `kernels` as it
-    reads them (`kept_apart`), each bank's adapter update (`ExpertLinear.low_rank`), the experts an adapter
-    trains whole that run apart (`ExpertLinear.kept`) over their axes (`ExpertLinear.slice_axes`), and the
-    adapters its rows run under (`ExpertLinear.variants`), of a layer of `count` experts."""
-
-    kernels: tuple
-    updates: tuple[LowRank | None, ...]
-    kept: tuple[Kept | None, ...]
-    slice_axes: tuple[LogicalAxes | None, ...]
-    variants: Variants | None
-    count: int
-
-    @classmethod
-    def of(cls, banks: Sequence[ExpertLinear], kernels: tuple, count: int) -> Self:
-        """The reads of `banks`, `kernels` their kernels as the layer hands them to its dispatch."""
-        updates = tuple(bank.low_rank() for bank in banks)
-        variants = bank_variants(banks)
-        kernels, kept = kept_apart(kernels, tuple(bank.kept() for bank in banks), updates, count,
-                                   1 if variants is None else variants.count)
-        return cls(kernels, updates, kept, tuple(bank.slice_axes() for bank in banks), variants, count)
-
-    @property
-    def each(self) -> int:
-        """The groups an expert its dispatch counts: an adapter set's, one an adapter (`Variants`)."""
-        return 1 if self.variants is None else self.variants.count
-
-    @property
-    def sites(self) -> tuple[LowRankSite | None, ...]:
-        """The projection's record of the updates (`stated_updates`)."""
-        return stated_updates(tuple(None if update is None else update.site for update in self.updates))
-
-    @property
-    def site(self) -> KeptSite | None:
-        """The experts kept apart and each projection's own of them (`KeptSite.of`); None for none."""
-        return KeptSite.of(self.kept, self.count, self.each)
-
-    def leaves(self) -> tuple[jax.Array, ...]:
-        """The dispatch's parameters after the kernels and their scales: each update's factors, then the kept
-        experts' matrices."""
-        return (*(leaf for update in self.updates if update is not None for leaf in update.leaves()),
-                *(own.values for own in self.kept if own is not None))
-
-    def axes(self, banks: Sequence[LogicalAxes]) -> tuple[LogicalAxes, ...]:
-        """`leaves`' logical axes, `banks` each bank's kernel's; a kept matrix of a bank naming none whole."""
-        return (*(axes for update, bank in zip(self.updates, banks, strict=True) if update is not None
-                  for axes in update.axes(bank)),
-                *(axes or () for own, axes in zip(self.kept, self.slice_axes, strict=True) if own is not None))
 
 
 type Projected = tuple[jax.Array, tuple[jax.Array, ...]]
@@ -2174,7 +2075,7 @@ class ExpertProjection:
             return None
         layer = kernels[0].layer if stacked else None
         banks = tuple(w.stack if stacked else w for w in kernels)
-        if any(isinstance(w, formats.NvFp4) or _recipe_takes_experts(w) for w in banks):
+        if any(isinstance(w, formats.NvFp4) or recipe_takes_experts(w) for w in banks):
             return None
         kept = None if self.kept is None else (
             self.kept, self.kept.banks(kernels, parameters[len(self.delayed):], self.kept.count))

@@ -351,13 +351,16 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
 
 
 @pytest.mark.parametrize("dtype, cache", [("bfloat16", DenseKV()), ("float32", DenseKV()),
-                                          ("float32", PagedKV(page_size=16, pages=4))],
-                         ids=["bf16", "fp32", "fp32, paged"])
+                                          ("float32", PagedKV(page_size=16, pages=4)),
+                                          ("bfloat16", PagedKV(page_size=16, pages=4))],
+                         ids=["bf16", "fp32", "fp32, paged", "bf16, paged"])
 def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_launch(dtype, cache):
     """A one-row server's decode step compiled for a B300: its next token's logits read every leaf the
     server's cache holds, so no step writes one for nothing (a bf16 step wrote its values' bound, a reduction
-    and a write a layer, which a paged fp32 cache's template decode, named here, alone chooses its walk by),
-    and normed query and key heads cost it no more than one launch a layer over a decoder without them."""
+    and a write a layer, which only the template's paged decode would choose its walk by, and its fast form
+    walks plainly; an fp32 paged step kept one too, though the template takes no fp32 pages), and normed
+    query and key heads cost it no more than one launch a layer over a decoder without them. A bf16 paged
+    step takes the template, named here."""
     from jax.sharding import Mesh
     from kernel_compile import compiling_for
 
@@ -378,7 +381,7 @@ def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_l
         def logits(params, cache, ids):
             return served.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])[0]
 
-        paged = {"paged_decode": "template"} if isinstance(cache, PagedKV) else {}
+        paged = {"paged_decode": "template"} if isinstance(cache, PagedKV) and dtype == "bfloat16" else {}
         with compiling_for("sm103", mesh), generation.chosen(**paged):
             held = jax.eval_shape(lambda params: allocated_cache(served, params, 1), params)
             arguments = (jax.eval_shape(lambda params: params, params), held,
@@ -392,8 +395,8 @@ def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_l
     unread = [names[each.proto.parameter_number] for each in step
               if each.opcode == "parameter" and each.entry and each.name not in read]
     assert not unread, unread
-    assert any(BOUND in jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(held)
-               ) == isinstance(cache, PagedKV)
+    assert not any(BOUND in jax.tree_util.keystr(path)
+                   for path, _ in jax.tree_util.tree_leaves_with_path(held))
 
     def launched(step):
         return sum(each.entry and each.opcode in ("fusion", "custom-call") for each in step)

@@ -11,6 +11,7 @@ adapter (`variant_slices`, `expert_routes.Variants`)."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -66,7 +67,10 @@ def declared_slices(module: nn.Module, leaf: StackedLeaf, slices: tuple[int, ...
     stacked = leaf.stacked()
 
     def drawn(_key, *_):
-        whole = stacked.stack[stacked.layer] if isinstance(stacked, Layered) else stacked
+        # Drawn by a model's init alone, whose bank is its float parameter: a packed bank is a load's, whose
+        # slices an adapter refuses where it binds (`dew.lora`).
+        stack = cast(jax.Array, stacked.stack if isinstance(stacked, Layered) else stacked)
+        whole = stack[stacked.layer] if isinstance(stacked, Layered) else stack
         return whole[np.asarray(slices) // variants]
 
     module.param(KEPT_EXPERTS, declared(drawn, leaf.slice_axes()))
