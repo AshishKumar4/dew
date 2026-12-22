@@ -721,7 +721,7 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
     kept = [json.loads((files / f"{i:064x}").read_bytes())["refusal"] for i in range(128)]
     assert kept == [x.refusal for x in values]
     assert (writer.queued, writer.skipped) == (128, 0)
-    # Re-publishing an existing key via written_once preserves the first writer's bytes with no stray temps.
+    # Re-publishing an existing key preserves the first writer's bytes with no stray temps.
     writer.put(compile_evidence.PREFIX + f"{0:064x}", "test", b'{"refusal":"overwrite"}')
     assert json.loads((files / f"{0:064x}").read_bytes())["refusal"] == "0"
     assert not [p for p in files.iterdir() if p.name.startswith(".")]
