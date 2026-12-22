@@ -171,12 +171,6 @@ def as_tuple(outs) -> tuple:
     return outs if isinstance(outs, tuple) else (outs,)
 
 
-CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(
-    dot_dimension_numbers=(([0], [0]), ([], [])), lhs_ragged_dimensions=[0], rhs_group_dimensions=[])
-"""A ragged dot over its rows, each group's rows of both operands contracted into the group's matrix: a
-grouped GEMM's weight gradient, `[rows, depth]` and `[rows, width]` to `[groups, depth, width]`."""
-
-
 def gathered(operands: tuple, tables: tuple) -> tuple:
     """Each of `operands`' rows at its table's entries (`gemm._gemm_t`'s `gather`; None, the operand as it
     is), by XLA."""
@@ -244,13 +238,7 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
                   if direct_bf16 and call.epilogue is None else wide)
         out = accumulated(product, left, right, preferred_element_type=target)[None]
         return stored_through(call.epilogue, out, call.out_dtype, stored)
-    # Its operands and precision are XLA's ragged dot's as every one of its products takes them
-    # (`xla_products.as_multiplied`): XLA's TPU kernel refuses 16-bit operands at HIGHEST, which a v5e's
-    # grouped weight gradient met under a highest default (row 7064, "Bad lhs type").
-    rows, columns, multiplied = xla_products.as_multiplied(lhs.astype(compute), rhs.astype(compute),
-                                                           precision)
-    product = functools.partial(
-        jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS, precision=multiplied,
-        out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1)), group_sizes))
-    return stored_through(call.epilogue, accumulated(product, rows, columns, group_sizes,
-                                                     preferred_element_type=wide), call.out_dtype, stored)
+    placed = xla_products.ragged_placement((None, (lhs, 1), (rhs, 1)), group_sizes)
+    summed = xla_products.contracted_rows(lhs.astype(compute), rhs.astype(compute), group_sizes,
+                                          precision=precision, placed=placed, preferred_element_type=wide)
+    return stored_through(call.epilogue, summed, call.out_dtype, stored)

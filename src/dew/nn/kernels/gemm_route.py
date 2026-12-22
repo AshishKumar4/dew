@@ -1,5 +1,5 @@
 """Which launch and route a dense or grouped product's call takes (`gemm`'s): whether its pieces run as one
-launch (`_one_launch`, `_keeps_launch`, `_prologue_keeps_launch`), the route Mosaic GPU's grouped launch takes
+launch (`_one_launch`, `_keeps_launch`, `_prologue_launch`), the route Mosaic GPU's grouped launch takes
 it by (`_launch_route`, `_mosaic_route`, a pin's refusal its binding's), and whether its bf16 parts are
 launched (`part_counts`, `_parts_launched`). A launch-side module: it reads the grouped launches
 (`grouped_matmul`), which `gemm`'s callers import where a call decides, so a model's import of the product's
@@ -609,9 +609,11 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
             inputs = ((lhs, prologue, arrays, axes_of) if retained is None else (retained, None, (), ()))
             source, weighing, sides, axes = combined.scaled_operand(inputs, combine)
             with _cache.trial():
-                in_kernel = _prologue_keeps_launch(
+                # The kernel gradient's own decision (`gemm._made_kernel_gradient`): rows formed in a
+                # template's launch alone; XLA's program forms them first.
+                in_kernel = _prologue_launch(
                     source, d, group_sizes, weighing, sides, axes, matrices[0].dtype,
-                    {**options, 'gather': (None, options['gather'])})
+                    {**options, 'gather': (None, options['gather'])}) not in (None, 'xla')
         # The operand cotangent has the input's shape and compute dtype.
         case, _ = pulled.plan(meaning, dtype, (lhs, lhs, *arrays), group_sizes)
         reverse = selection.selected(pulled.PULLED, case)
@@ -767,14 +769,6 @@ def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:
     cta_area = (pricing.tile_rows(unswapped, family) * pricing.tile_columns(unswapped, family)
                 // unswapped.cluster)
     return waves, cta_area
-
-
-def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,
-                           options: dict) -> bool:
-    """Whether a kernel gradient with `prologue` on its rows runs on the launch its plain product runs on
-    (`_prologue_launch`'s, that launch named)."""
-    return _prologue_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,
-                            options) is not None
 
 
 def _prologue_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,
