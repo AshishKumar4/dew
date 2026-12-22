@@ -170,21 +170,15 @@ def test_a_gpt2_release_holding_its_legacy_buffers_loads_without_its_weights(tmp
         lambda leaf: (leaf.shape, leaf.dtype), loaded.variables)
 
 
-def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weight(tmp_path, monkeypatch):
+def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weight(tmp_path):
     """An option a source cannot serve, or another kind of source than the one asked for, is refused off the
-    metadata, the weights neither fetched nor read (row 19457: a pipeline's were downloaded and placed
-    first)."""
+    metadata (row 19457: a pipeline's weights were downloaded and placed first): each source here holds its
+    metadata alone, so a load that goes on to its weights finds none, as one with nothing to refuse does."""
     import shutil
 
     from dew.interop import Pretrained, PretrainedDecoder, pretrained
     from dew.nn.dex import DifferentialExtension
 
-    def read(*_, **__):
-        pytest.fail("the load reached its source's weights")
-
-    monkeypatch.setattr(pretrained, "_pipeline_weights", read)
-    monkeypatch.setattr(pretrained, "assemble_pipeline", read)
-    monkeypatch.setattr(pretrained.sources, "load_shards", read)
     pipeline = tmp_path / "pipeline"
     pipeline.mkdir()
     (pipeline / "model_index.json").write_text(json.dumps({"_class_name": "FluxPipeline"}))
@@ -192,6 +186,9 @@ def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weig
     for directory, fixture in ((decoder, "gpt2-tiny"), (denoiser, "diffusion-gemma-workflow")):
         directory.mkdir()
         shutil.copy(Path(__file__).resolve().parent / "fixtures/hf" / fixture / "config.json", directory)
+    for source in (pipeline, decoder, denoiser):
+        with pytest.raises(FileNotFoundError):
+            Pretrained.load(source)
     dex = DifferentialExtension(((0, (0,)),))
     for kind, source, options, refusal in (
             (Pretrained, pipeline, {"packed_weights": True}, ValueError),
