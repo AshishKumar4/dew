@@ -1016,6 +1016,15 @@ def nvfp4_given_scale(tensor) -> jax.Array:
     return jnp.asarray(tensor, jnp.float32)
 
 
+def nvfp4_own_scale(values: jax.Array) -> jax.Array:
+    """`values`' own NVFP4 tensor scale, current scaling's: their largest peak's (`largest_peak`, a NaN
+    masked, an infinity kept), correctly rounded at fp32 (`nvfp4_tensor_scale`'s), a float64 truth's at its
+    own width. The one rule a quantization of them (`nvfp4_blocks`) and a map's whole rows
+    (`dew.nn.kernels.projections._mapped_tensor_scale`) read."""
+    wider = nvfp4_quotient(values.dtype) if values.dtype == jnp.float64 else None
+    return nvfp4_tensor_scale(largest_peak(None, values), wider)
+
+
 def nvfp4_quotient(dtype):
     """NVFP4's division of values of `dtype` to fp32, the one its XLA rule and its launch take
     (`dew.nn.kernels.nvfp4_quantize`): the backend's own `/` under the run's fast forms, as JAX's and
@@ -1089,10 +1098,7 @@ def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, enco
     forms an fp32 block's codes and scales are Transformer Engine's instead (`nvfp4_fast`,
     `nvfp4_fast_scaled`), their codes `encoded`'s rounding of the scaled values."""
     quotient = nvfp4_quotient(blocks.dtype)
-    # The scalar scale correctly rounded at fp32 (`nvfp4_tensor_scale`'s), a float64 truth's at its own width.
-    wider = quotient if blocks.dtype == jnp.float64 else None
-    tensor = (nvfp4_tensor_scale(largest_peak(None, blocks), wider) if tensor is None
-              else nvfp4_given_scale(tensor))
+    tensor = nvfp4_own_scale(blocks) if tensor is None else nvfp4_given_scale(tensor)
     if nvfp4_fast(blocks.dtype):
         values, scales = nvfp4_fast_scaled(blocks, axis, nvfp4_encode_scale(tensor), candidate=candidate)
         codes = e2m1_codes(values)
