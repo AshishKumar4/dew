@@ -232,9 +232,11 @@ def test_a_hosted_looped_teacher_sharing_its_students_rows_steps_as_one_sharing_
     """A run whose CPU owns its variables over scanned stacks, its teacher a loop passing messages (each later
     pass reading the bank of block summaries the pass before left) of the student's draw, its student sharing
     frozen rows with it: one layer whole, held as rows of the run of its two layers (one block of messages),
-    or every norm, the student's banks of the run. It steps as the run sharing none, which runs too (a
-    forward fetching its layers refused a looped pass, and a teacher's run held as rows reached that refusal
-    once its rows no longer sent every run to the scan)."""
+    or every norm, the student's banks of the run. It steps as the run sharing none, which runs too, over the
+    teacher's tree the first run placed (a forward fetching its layers refused a looped pass, and a teacher's
+    run held as rows reached that refusal once its rows no longer sent every run to the scan; the second run
+    stacked the rows the first left on the host and on the device into one bank, which their memories
+    refused)."""
     trainable, _ = SHARING[sharing]
     looped = MODEL.clone(loop=Loop(2, step_norm=False, messages=CrossPass(block_size=2, rank=4)))
     # The student's draw looped, its messages' parameters its own: sharing rows moves no value it reads.
