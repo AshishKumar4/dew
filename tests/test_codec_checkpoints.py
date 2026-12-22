@@ -197,7 +197,7 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
     def draw(seed: int):
         return (jax.random.randint(jax.random.key(seed), (2, 8), 0, 96),)
 
-    wide = decoded.model.clone(dtype="float64")
+    exact = jax.jit(decoded.model.clone(dtype="float64").apply)
 
     @as_given
     def truth(tokens):
@@ -206,7 +206,7 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
         with jax.enable_x64(new_val=True):
             variables = jax.tree.map(lambda leaf: np.asarray(leaf, np.float64) if np.issubdtype(
                 np.asarray(leaf).dtype, np.floating) else np.asarray(leaf), decoded.variables)
-            return np.asarray(jax.jit(wide.apply)(variables, np.asarray(tokens)))
+            return np.asarray(exact(variables, np.asarray(tokens)))
 
     served = jax.jit(packed.model.apply)
     assert_as_exact(lambda tokens: served(packed.variables, tokens),

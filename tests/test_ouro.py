@@ -5,9 +5,7 @@ import json
 import shutil
 from pathlib import Path
 
-import numpy as np
 from interop_support import assert_reloads, assert_same_stored_tensors
-from model_support import attending
 
 from dew.interop import Pretrained
 from dew.interop.sources import load_shards
@@ -15,7 +13,6 @@ from dew.interop.sources import load_shards
 TINY = Path(__file__).parent / 'fixtures' / 'hf' / 'ouro-tiny'
 
 
-@attending("reference")
 def test_a_saved_checkpoint_reloads_bit_for_bit(tmp_path):
     source = shutil.copytree(TINY, tmp_path / "source")
     path = source / "config.json"
@@ -28,6 +25,6 @@ def test_a_saved_checkpoint_reloads_bit_for_bit(tmp_path):
     saved = tmp_path / "saved"
     rebound.save(saved)
     assert_same_stored_tensors(load_shards(saved), load_shards(TINY))
-    assert_reloads(rebound, saved, np.load(TINY / 'input_ids.npy'))
+    assert_reloads(rebound, saved)
 
 

@@ -6,7 +6,7 @@ and what holds a data step's own code (`dew.data.plan.StepIdentity`), which read
 This module owns the Python reflection and policy boundary (modules, MROs, closures, bytecode reads,
 generated fields, `known`/`installed`/`_ENTRY` contexts, and `Unestablished` refusals) using an explicit
 iterative stack (no host recursion depth limit). Graph interning, SCC decomposition, acyclic Merkle DAG
-hashing, and local-ordinal cyclic topology encoding run in Rime (`dew._rime.CanonSession`) in O(V + E + B).
+hashing, and local-ordinal cyclic topology encoding run in Rime (`rime.CanonSession`) in O(V + E + B).
 """
 
 from __future__ import annotations
@@ -29,18 +29,19 @@ from typing import Literal
 import jax
 import jax.extend
 import numpy as np
+import rime as _rime
 from jax._src.named_sharding import UNSPECIFIED
 from jax.core import Tracer
 from jax.experimental.layout import Format, Layout
 from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
-from dew import _hashing, _rime, _sources
+from dew import _hashing, _sources
 from dew._canonical import Graph, Marker, canonical as legacy_canonical, whole as written_whole
 from dew._records import JSON
-from dew._rime import NODE_KINDS as _NK, facts as _rime_facts
+from dew._rime import facts as _rime_facts
 
-_RIME_VALUE_TYPES = _rime_facts.VALUE_TYPES
+_RIME_VALUE_TYPES, _NK = _rime_facts.VALUE_TYPES, _rime.NODE_KINDS
 
 
 class Unestablished(ValueError):
@@ -1256,7 +1257,7 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
 def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
            whole: bool = False, legacy: Literal["whole", "shared"] | None = None) -> JSON:
     """`value` as a canonical versioned identity string (`canon:v4:<blake3>`) equal in every process that
-    holds an equal value, computed in `O(V + E + B)` via Rime (`dew._rime.CanonSession`).
+    holds an equal value, computed in `O(V + E + B)` via Rime (`rime.CanonSession`).
 
     With `whole` (or `legacy="whole"`), writes the legacy expanded JSON form (`dew._canonical.whole`) for
     pre-plan-18 data position resumption; with `legacy="shared"`, writes the plan-18 shared canonical JSON
