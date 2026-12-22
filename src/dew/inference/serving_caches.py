@@ -17,8 +17,7 @@ from flax import linen as nn
 from jax.sharding import Mesh
 
 from dew.batch import Variables
-from dew.inference.pages import Pages, laid
-from dew.inference.serving_kernel import opened
+from dew.inference.pages import Pages
 from dew.inference.serving_rows import DenseRows, PagedRows, Rows, call_writes
 from dew.inference.tasks import TextGeneration, cache_sized
 from dew.lora import adapter_names

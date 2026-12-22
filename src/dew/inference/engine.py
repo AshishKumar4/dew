@@ -168,10 +168,10 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     (`context`), so a program it compiles behind is the one a step traces. As on the foreground path the
     work owns its compilation batch, so it can measure it and try smaller shapes before returning. Over
     several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps agree
-    beside it; every process starts a stream's work alike, and work that fails on one fails on each (`agreed`),
-    so none serves by what its peers lack. The process's exit waits for work still running (`stop_at_exit`),
-    as for any program's compile begun beside its caller (`options.compiling`). The thread and the future its
-    outcome settles."""
+    beside it; every process starts a stream's work alike, and work that fails on one fails on each
+    (`agreed`), so none serves by what its peers lack. The process's exit waits for work still running
+    (`stop_at_exit`), as for any program's compile begun beside its caller (`options.compiling`). The thread
+    and the future its outcome settles."""
     settled_by: Future[T] = Future()
     carried, enter = contextvars.copy_context(), _cache.carried()
 
