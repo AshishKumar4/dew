@@ -1106,12 +1106,12 @@ def prefix_limbs(g, dtype, chunk: int, decay_bound: float | None = None) -> int:
     """The fp32 words a port call's decay prefix takes, the template's rule for its call
     (`mainloop.prefix_limbs` over `g`'s decay a head or a key dimension, its least log decay a token
     `decay_bound`, `chunk` and the operands' `dtype`, rounded as the call takes the run's fast forms' numbers,
-    `fast_rounding`): one, fla's
-    one fp32 word (its chunk_local_cumsum), every kernel's decay its difference's exp2; two where a steep
-    token's rounded prefix would lose the mild decays after it, the kernels taking differences of its
-    separated whole part and fraction (`algebra.separated`), the low part their operand beside it (row
-    17525). A decay a key dimension's one word is clamped where no bound holds it (`mainloop.clamps`,
-    `recurrence_chunk.fla_rule`)."""
+    `fast_rounding`): one, fla's one fp32 word (its chunk_local_cumsum); two, compensated, where a steep
+    token's rounded prefix would lose the mild decays after it. Every kernel's decay is its prefix
+    difference's exp2 where the call takes the fast forms' numbers, as fla's; else of the prefix's words
+    separated (`algebra.separated`), a whole part and a fraction, the fraction the kernels' low operand beside
+    it (row 17525). A decay a key dimension's one word is clamped where no bound holds it
+    (`mainloop.clamps`, `recurrence_chunk.fla_rule`)."""
     from dew.nn.kernels.recurrence_chunk import fast_rounding
     from dew.nn.kernels.templates.recurrence import mainloop
 
@@ -1138,11 +1138,17 @@ def bind_port(keyed: KeyDecay | None = None):
     def forward(q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool,
                 keep: bool = True, wide: bool = False, decay_bound: float | None = None):
         spans = sequences(q.shape[0], q.shape[1], cu_seqlens, chunk=chunk)
-        exact = prefix_limbs(g, q.dtype, chunk, decay_bound) == 2
+        from dew.nn.kernels.recurrence_chunk import fast_rounding
+
+        words = prefix_limbs(g, q.dtype, chunk, decay_bound)
         prefix = checkpoint_name(recurrence.cumulated(g, scale=RCP_LN2, chunk=chunk, spans=spans,
-                                                      compensated=exact, interpret=interpret),
+                                                      compensated=words == 2, interpret=interpret),
                                  Residual.DELTA_DECAY)
-        g, low = algebra.separated(*prefix) if exact else (prefix, None)
+        # Its decays: each one fp32 exponent of the prefix's differences where the call takes the fast forms'
+        # numbers, as fla's; else of its words separated, each exponent exact (`algebra.decay_form`, the
+        # template's `mainloop.Call.plain_decays`), one word's too.
+        g, low = (prefix, None) if fast_rounding(q.dtype) else algebra.separated(
+            *(prefix if words == 2 else (prefix,)))
         launch: dict = {"chunk": chunk, "spans": spans, "interpret": interpret, "g_lo": low}
         if keyed is None:
             scores, a = None, kkt_solve(k, g, beta, **launch)
