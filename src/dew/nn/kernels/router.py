@@ -117,12 +117,13 @@ ROUTER: Op[RouterCase] = Op(
 
 def routed(logits: jax.Array, *, top_k: int, normalized: bool,
            counted: bool = False, kernel: str | None = None) -> tuple[jax.Array, ...]:
-    """A softmax router's choice over its gate `logits` `[..., E]` float32 on `kernel` (`'rime'` or `'fused'`)."""
+    """A softmax router's choice over `[..., E]` float32 logits (`'rime'` or `'fused'`)."""
     *leading, experts = logits.shape
     if counted and math.prod(leading) != 1:
         raise ValueError(f"the router counts one token row's choices, and these logits hold "
                          f"{math.prod(leading)} rows")
-    chosen = ('rime' if _rime_composites.rime_composites_supported() else 'fused') if kernel is None else kernel
+    default = 'rime' if _rime_composites.rime_composites_supported() else 'fused'
+    chosen = default if kernel is None else kernel
     weights, indices, scores, *counts = _differentiated(top_k, normalized, counted, chosen)(
         logits.reshape(-1, experts))
     held = [weights.reshape(*leading, top_k), indices.reshape(*leading, top_k),

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import math
 from collections.abc import Callable
 
 import jax
@@ -10,6 +12,7 @@ from jax import lax
 
 from .common import (
     DEFAULT_NORM_BWD_GROUPS,
+    DEFAULT_SCAN_THREADS,
     AttrInput,
     CompositeOut,
     _dtype_from_tag,
@@ -45,7 +48,6 @@ def _strided_partial_sum(values: jax.Array, groups: int, weight_period: int = 1)
     return jnp.sum(padded.reshape(padded.shape[0] // groups, groups, cols), axis=0)
 
 
-
 def _norm_weight_f32(w: jax.Array, rows: int, weight_period: int, weight_offset: bool,
                      io_dtype: jnp.dtype) -> jax.Array:
     wf = w.astype(jnp.float32)
@@ -74,7 +76,6 @@ def _gate_act_and_slope_f32(g: jax.Array, activation: str) -> tuple[jax.Array, j
     if activation == "sigmoid":
         return sig, sig * (jnp.float32(1.0) - sig)
     return g * sig, sig * (jnp.float32(1.0) + g * (jnp.float32(1.0) - sig))
-
 
 
 # 1. Rows & Pointwise (13 composites)
@@ -1056,14 +1057,3 @@ def reduction(x: jax.Array, *, kind: str, weight: jax.Array | None = None,
         eps=float(eps if eps is not None else 1e-6) if is_norm else None,
         scale=float(scale if scale is not None else 1.0) if is_sm else None,
         accurate=accurate, uses_pdl=uses_pdl)
-
-
-# ---------------------------------------------------------------------------
-# 3. GEMM, MoE Grouped GEMM, Decode GEMV & Linear-CE (7 Stage 4 composites)
-# ---------------------------------------------------------------------------
-
-_E2M1_LUT: tuple[float, ...] = (
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-)
-

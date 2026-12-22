@@ -116,7 +116,6 @@ def _f32_order_keys(values: jax.Array) -> jax.Array:
     return bits ^ (lax.shift_right_arithmetic(bits, jnp.int32(31)) & jnp.int32(0x7FFFFFFF))
 
 
-
 @functools.lru_cache(maxsize=1)
 def rime_composites_supported() -> bool:
     """Whether this JAX build supports `lax.composite` across `vmap` and `checkify` (post34+ Linux x86_64)."""
@@ -142,7 +141,6 @@ def _silu_f32(x: jax.Array) -> jax.Array:
 def _gelu_tanh_f32(x: jax.Array) -> jax.Array:
     k = jnp.float32(math.sqrt(2.0 / math.pi))
     return jnp.float32(0.5) * x * (jnp.float32(1.0) + jnp.tanh(k * (x + jnp.float32(0.044715) * x * x * x)))
-
 
 
 def _dtype_tag(dtype: jnp.dtype) -> str:
@@ -173,4 +171,3 @@ def _dtype_from_tag(tag: str) -> jnp.dtype:
     if tag not in table:
         raise ValueError(f"Unsupported Rime dtype tag: {tag!r}")
     return jnp.dtype(table[tag])
-

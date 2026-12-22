@@ -18,14 +18,22 @@ from dew.nn.precision import EXACT_FLOAT32
 
 
 class _NormSpec(Protocol):
-    epsilon: float
-    offset: bool
-    after_cast: bool
-    inverse_rounded: bool
-    weight_first: bool
-    activation: str
-    gate_first: bool
-    rounded: bool
+    @property
+    def epsilon(self) -> float: ...
+    @property
+    def offset(self) -> bool: ...
+    @property
+    def after_cast(self) -> bool: ...
+    @property
+    def inverse_rounded(self) -> bool: ...
+    @property
+    def weight_first(self) -> bool: ...
+    @property
+    def activation(self) -> str: ...
+    @property
+    def gate_first(self) -> bool: ...
+    @property
+    def rounded(self) -> bool: ...
 
 
 def rime_ready() -> bool:
@@ -48,10 +56,8 @@ def rime_kernel[C](supports: tuple[Requirement[C], ...], fits: Callable[[C], boo
     )
 
 
-def _by_rows(value: jax.Array | None) -> jax.Array | None:
-    if value is None or not value.ndim:
-        return None if value is None else value.reshape(1, 1)
-    return value.reshape(math.prod(value.shape[:-1]), value.shape[-1])
+def _flat_opt(value: jax.Array | None) -> jax.Array | None:
+    return None if value is None else value.reshape(-1, value.shape[-1])
 
 
 def _gate_form(has_gate: bool, gate_first: bool, rounded: bool) -> str:
@@ -66,10 +72,8 @@ def rime_rms_fwd(x: jax.Array, branch: jax.Array | None, scale: jax.Array | None
                  gate: jax.Array | None, inject: jax.Array | None,
                  norm: _NormSpec) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
     """Run RMSNorm / stream RMSNorm / gated RMSNorm forward via `rime.row_norm_fwd`."""
-    x_2d = _by_rows(x)
-    assert x_2d is not None
-    br_2d = _by_rows(branch)
-    g_2d = _by_rows(gate)
+    x_2d = x.reshape(-1, x.shape[-1])
+    br_2d, g_2d = _flat_opt(branch), _flat_opt(gate)
     w_io = None if scale is None else scale.astype(x.dtype)
     residual = "none" if br_2d is None else ("injected" if inject is not None else "add")
     weight_period = w_io.shape[0] if (w_io is not None and w_io.ndim == 2) else 1
@@ -95,9 +99,8 @@ def rime_rms_bwd(stream: jax.Array, scale: jax.Array | None, gate: jax.Array | N
                  branch: jax.Array | None = None) -> tuple[
                      jax.Array, jax.Array | None, jax.Array | None, jax.Array | None, tuple[()]]:
     """Run RMSNorm / stream RMSNorm / gated RMSNorm backward via `rime.row_norm_bwd`."""
-    s_2d, dy_2d = _by_rows(stream), _by_rows(dy)
-    assert s_2d is not None and dy_2d is not None
-    g_2d, ds_2d, br_2d = _by_rows(gate), _by_rows(ds), _by_rows(branch)
+    s_2d, dy_2d = stream.reshape(-1, stream.shape[-1]), dy.reshape(-1, dy.shape[-1])
+    g_2d, ds_2d, br_2d = _flat_opt(gate), _flat_opt(ds), _flat_opt(branch)
     w_io = None if scale is None else scale.astype(stream.dtype)
     residual = "injected" if br_2d is not None else "none"
     weight_period = w_io.shape[0] if (w_io is not None and w_io.ndim == 2) else 1

@@ -86,6 +86,11 @@ def _apply_gemm_epilogue(acc: jax.Array, epilogue: str, bias: jax.Array | None,
     return _apply_gemm_epilogue_f32(acc, epilogue, bias, residual, out_dtype, round_pre_act).astype(out_dtype)
 
 
+_E2M1_LUT: tuple[float, ...] = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+
 
 def _untile_scales_32x4(scales: jax.Array, rows: int, k_blocks: int) -> jax.Array:
     """Invert Blackwell 128×4 scale tiling to `[..., rows, k_blocks]`."""
@@ -506,5 +511,3 @@ def linear_ce_merge(in_m: jax.Array, in_l: jax.Array, in_t: jax.Array, in_r: jax
         "rime.linear_ce_merge", _linear_ce_merge_decomp, *ops, vocab_size=vocab_size,
         emit_best=in_b is not None, keep_oob_logsumexp=True if keep_oob_logsumexp else None,
         accurate=accurate, uses_pdl=uses_pdl)
-
-

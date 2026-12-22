@@ -596,7 +596,8 @@ def _refused(reason: str) -> Callable[[str], selection.KernelRefused]:
 
 NORM: Op[NormCase] = Op(
     Choice.RMS_NORM, (RIME_NORM, FUSED_NORM, Kernel('xla', (), generic=True)),
-    lambda case: ('rime' if case.rime_fits and _rime_rows.rime_ready() else 'pallas') if case.received else 'xla')
+    lambda case: (('rime' if case.rime_fits and _rime_rows.rime_ready() else 'pallas')
+                  if case.received else 'xla'))
 """The norm selector: `rime`, `pallas`, or `xla`."""
 
 WRITTEN_SUPPORTS: tuple[Requirement[NormCase], ...] = (
@@ -1373,9 +1374,9 @@ def _collapsed_with_mean_square(streams, pre, scale, norm: _Norm, *, formed: Hoo
         return _rime_rows.rime_collapsed_fwd(streams, pre, scale, norm)
     x, formed_sides, made, (*lead, parts, width) = _collapsed_rows(streams, pre, formed)
     shape = (*lead, width)
-    y, read, mean_square = _RMS_FORWARD(x, None, scale, None, None, pre.reshape(-1, parts), formed_sides,
-                                        formed=made, **{k: v for k, v in _logical(norm, shape)._asdict().items()
-                                                        if k != 'kernel'})
+    opts = {k: v for k, v in _logical(norm, shape)._asdict().items() if k != 'kernel'}
+    y, read, mean_square = _RMS_FORWARD(
+        x, None, scale, None, None, pre.reshape(-1, parts), formed_sides, formed=made, **opts)
     return (read.reshape(shape), y.reshape(shape)), mean_square
 
 
@@ -1919,14 +1920,16 @@ def swiglu(gate, up, portable, *, axes=None, implementation=None):
 
     def forward(gate, up):
         if chosen == 'rime':
-            return _rime_rows.rime_swiglu_fwd(_by_rows(gate), _by_rows(up)).reshape(gate.shape), ()
+            g_2d, u_2d = gate.reshape(-1, gate.shape[-1]), up.reshape(-1, up.shape[-1])
+            return _rime_rows.rime_swiglu_fwd(g_2d, u_2d).reshape(gate.shape), ()
         return _SWIGLU_FORWARD(_by_rows(gate), _by_rows(up), interpret=interpret).reshape(gate.shape), ()
 
     def backward(saved, operands, dy):
         del saved
         gate, up = operands
         if chosen == 'rime':
-            dg, du = _rime_rows.rime_swiglu_bwd(*map(_by_rows, (gate, up, dy)))
+            g_2d, u_2d = gate.reshape(-1, gate.shape[-1]), up.reshape(-1, up.shape[-1])
+            dg, du = _rime_rows.rime_swiglu_bwd(g_2d, u_2d, dy.reshape(-1, dy.shape[-1]))
         else:
             dg, du = _SWIGLU_BACKWARD(*map(_by_rows, (gate, up, dy)), interpret=interpret)
         return dg.reshape(gate.shape), du.reshape(up.shape)
@@ -1955,8 +1958,10 @@ def packed_swiglu(gate_up, portable, *, axes=None, implementation=None):
     def backward(saved, operands, dy):
         del saved
         (gate_up,) = operands
-        gradient = (_rime_rows.rime_swiglu_bwd(rows(gate_up), None, _by_rows(dy)) if chosen == 'rime'
-                    else _SWIGLU_BACKWARD(rows(gate_up), None, _by_rows(dy), interpret=interpret))
+        if chosen == 'rime':
+            gradient = _rime_rows.rime_swiglu_bwd(rows(gate_up), None, dy.reshape(-1, dy.shape[-1]))
+        else:
+            gradient = _SWIGLU_BACKWARD(rows(gate_up), None, _by_rows(dy), interpret=interpret)
         assert isinstance(gradient, jax.Array)
         return gradient.reshape(gate_up.shape),
 
@@ -2286,8 +2291,9 @@ BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
                 "a mesh splits the memory blend's operands by automatic axes the caller does not name, or "
                 "an interpreted call's in a shard map checking varying axes", row=INHERENT),
 )
-RIME_BLEND = _rime_rows.rime_kernel(BLEND_SUPPORTS, lambda case: case.rime_fits,
-                                    "rime.mhc_stream_mix requires lanes and total to share one dtype and H <= 8")
+RIME_BLEND = _rime_rows.rime_kernel(
+    BLEND_SUPPORTS, lambda case: case.rime_fits,
+    "rime.mhc_stream_mix requires lanes and total to share one dtype and H <= 8")
 MEMORY_BLEND: Op[BlendCase] = Op(
     Choice.MEMORY_BLEND, (RIME_BLEND, Kernel[BlendCase]('pallas', BLEND_SUPPORTS),
                           Kernel('xla', (), generic=True)),

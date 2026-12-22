@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 
 from .common import _emit, _take_optional
+
 
 def _apply_attention_mask(scores: jax.Array, mask: str, window_size: int,
                           q_pos: jax.Array, k_pos: jax.Array) -> jax.Array:
@@ -18,8 +22,6 @@ def _apply_attention_mask(scores: jax.Array, mask: str, window_size: int,
     else:
         raise ValueError(f"Unsupported attention mask: {mask!r}")
     return jnp.where(allowed, scores, jnp.float32(-jnp.inf))
-
-
 
 
 # 4. Attention Prefill, QSA & FlashDecoding (6 composites)
@@ -346,5 +348,3 @@ def qsa_attention_bwd(q: jax.Array, k: jax.Array, v: jax.Array, out: jax.Array,
         scale=float(scale), mask=mask, has_sinks=sinks is not None, has_doc_ids=has_doc,
         window_size=window_size if mask == "sliding_window" else None,
         softcap=sc_on, softcap_val=sc_val, accurate=accurate, uses_pdl=uses_pdl)
-
-
