@@ -510,20 +510,15 @@ def inline_seconds(mark: Mark, rates: Mapping[bool, Cost | None], judged: float 
     return seconds * pace + judged
 
 
-def draws_of(mark: Mark, per_task: int | None = None, weighed_per_task: int | None = None
-             ) -> list[tuple[int, int]]:
-    """The units each map task of a site marked `mark` takes, at most its per_task each (`per_task` where
-    given, as `cut_draws` cuts finer): together 0 to its units, every seed check 1's looks draw, or every unit
-    of a `shards` test's work; each of a check-1 site's waves (`waves_of`, its first to its first look, the
-    finest) in tasks of its own, every one past the first `later` (`site_entries`); and its weighed check's
-    units past them (`Mark.weighed`), at most `weighed_per_task` a task, its last wave's."""
-    each = per_task or mark.per_task
-    spans = [(start, min(start + each, stop)) for first, stop in waves_of(mark)
-             for start in range(first, stop, each)]
-    if not mark.weighed:
-        return spans
-    end, weighed = mark.units + mark.weighed, weighed_per_task or mark.weighed_per_task
-    return spans + [(start, min(start + weighed, end)) for start in range(mark.units, end, weighed)]
+def draws_of(mark: Mark) -> list[tuple[int, int]]:
+    """The units each map task of a site marked `mark` takes, at most its per_task each: together 0 to its
+    units, every seed check 1's looks draw, or every unit of a `shards` test's work; each of a check-1
+    site's waves (`waves_of`, its first to its first look, the finest) in tasks of its own, every one past
+    the first `later` (`site_entries`); and its weighed check's units past them (`Mark.weighed`), at most
+    its weighed_per_task a task, its last wave's."""
+    spans = [span for first, stop in waves_of(mark) for span in evenly(first, stop, mark.per_task)]
+    return spans + (evenly(mark.units, mark.units + mark.weighed, mark.weighed_per_task) if mark.weighed
+                    else [])
 
 
 def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace: float = 1.0,
