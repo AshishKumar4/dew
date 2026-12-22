@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -974,7 +975,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         name = parsed_row(row_["name"])[1]
         # A test node's row (`file::test`) keeps its file's record, the one its process's log holds.
         file = grading.owning(name)
-        ran, why, read = ran_on(python, row_, executed, opened, changed)
+        ran, why, read = run_of(python, row_, executed, opened, changed)
         # A check-1 site's map task is never reused (ci.py's `unrun`): its inputs are its judge's, kept among
         # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day).
         site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
@@ -1039,9 +1040,9 @@ def watched_runs(python: str, log: Path, opened: set[str] | None) -> tuple[dict[
     return executed, opened
 
 
-def ran_on(python: str, row_: Mapping, executed: Mapping[str, dict], opened: set[str] | None,
+def run_of(python: str, row_: Mapping, executed: Mapping[str, dict], opened: set[str] | None,
            changed: Collection[str]) -> tuple[dict, list[str], list[str] | None]:
-    """What row `row_` ran on, from its task's `watched_runs` and what the task wrote (`changed`): its file's
+    """Row `row_`'s run, from its task's `watched_runs` and what the task wrote (`changed`): its file's
     run, whose `depends` is every input the row keys on (`site_inputs`), None where that is not known; each
     reason it is not; and what the run read, for a row that keys on nothing."""
     _, name, split = parsed_row(row_["name"])
@@ -1068,20 +1069,21 @@ def ran_on(python: str, row_: Mapping, executed: Mapping[str, dict], opened: set
     return {**ran, "depends": judged}, why, read
 
 
-def evidenced(python: str, rows: list[dict], reds: Reds, log: Path,
-              opened: set[str] | None, changed: Collection[str], until: float) -> None:
+def evidenced(python: str, rows: list[dict], reds: Reds, log: Path, opened: set[str] | None,
+              changed: Collection[str], until: float) -> None:
     """Keep what each red of `rows` ran on (`kept_evidence`) by the names of the epochs it is to begin
     (`reds`, `revocations`), before anything tells of one: a task ended in between has begun none, and every
-    epoch that begins finds its evidence kept, where it could be, within `until`."""
-    if not reds:
+    epoch that begins finds its evidence kept, where it could be. No red's is begun past `until`: its verdict
+    waits on this, and one its task had no time left to write would revoke nothing."""
+    if not reds or time.monotonic() >= until:
         return
     token = os.environ["DEW_XLA_CACHE_TOKEN"]
     read_tables(token, until)
     executed, opened = watched_runs(python, log, opened)
     for row_ in rows:
-        if row_["name"] in reds:
+        if row_["name"] in reds and time.monotonic() < until:
             place, names = reds[row_["name"]]
-            depends = ran_on(python, row_, executed, opened, changed)[0]["depends"]
+            depends = run_of(python, row_, executed, opened, changed)[0]["depends"]
             kept_evidence(python, place, names, depends, token, until)
 
 

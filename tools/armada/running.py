@@ -501,14 +501,15 @@ def _record_and_flush(
     python: str, rows: list[dict], ran: list[dict], out: Path, files: tuple[Path, Path],
     common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
     reads: tuple[set[str] | None, set[str], list[set[str]] | None], publish_by: float | None,
-    held_class: str | None, on_local_verdict: Callable[[], None] | None,
+    held_class: str | None, on_local_verdict: Callable[[], None] | None, ends: float,
     seal_progress: tuple[Path, int] | None = None,
 ) -> None:
     """Seal recall progress, keep what each red ran on (`run_keys.evidenced`), persist unit verdict, and
     notify the lane BEFORE `kept_records`, ensuring a failure in any of them never skips later writes or
     mandatory red revocation. Under trainci's outbox (`run_keys.outboxed`) a red's revocation is a request its
     verdict carries from its first write, which the controller answers wherever the task then ends: so its
-    evidence is kept before that write, holding it back EPOCH_SECONDS at most."""
+    evidence is kept before that write, holding it back EPOCH_SECONDS at most and never past the task's end
+    (`ends`), what is left after which is its verdict's (ci.py's SETTLE)."""
     failures: list[BaseException] = []
     if seal_progress is not None:
         pid_path, exit_code = seal_progress
@@ -518,10 +519,9 @@ def _record_and_flush(
             failures.append(error)
     reds = ci.run_keys.revocations(python, ran, ci.pinned_classes(), network, held_class) if recording else {}
     try:
-        within = time.monotonic() + ci.EPOCH_SECONDS
         opened, wrote, written = reads
         ci.run_keys.evidenced(python, ran, reds, files[0], opened, wrote.union(*(written or [])),
-                              within if publish_by is None else min(within, publish_by))
+                              min(time.monotonic() + ci.EPOCH_SECONDS, ends))
     except BaseException as error:
         failures.append(error)
     if ci.run_keys.outboxed():
@@ -821,7 +821,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     _record_and_flush(
         python, rows, ran, out, (log, unrecorded), common, network, began_in, recording,
         (opened if processes.segments == 1 else None, set(wrote), written), publish_by,
-        held_class, on_local_verdict, seal_progress=seal,
+        held_class, on_local_verdict, ends, seal_progress=seal,
     )
     return 0
 

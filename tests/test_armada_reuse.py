@@ -3,6 +3,7 @@ cache with its read token, keeps the files whose rows ran green on exactly these
 lookups over tasks of the target's, and a task reuses each kept row it finds fresh and runs the rest; the
 inputs a row is keyed by, which a planner's clean checkout and a task's carried one read alike."""
 
+import contextlib
 import json
 import os
 import shutil
@@ -357,16 +358,19 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
             monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
             monkeypatch.setenv("DEW_OUTBOX_EPOCHS", "1")
         epochs = {key: body for key, body in stored.items() if "-epochs/" in key}
-        record, told, kept = ci.run_keys.record, [], evidence()
+        write, told, kept = ci.running.write_verdict, [], evidence()
 
-        def recording(*args, **named):
-            # What the agent would read of an attempt ended here, its rows graded and not yet recorded.
-            told.append(json.loads(verdict.read_text())["rows"] if verdict.is_file() else [])
-            assert evidence().keys() > kept.keys()
-            return set() if writer.endswith("verdict") else record(*args, **named)
+        def writing(out: Path, rows: list[dict]) -> None:
+            # What the agent reads of an attempt ended from here on, its evidence kept already.
+            if not told and any(row["exitCode"] for row in rows):
+                told.append(json.loads(json.dumps(rows)))
+                assert evidence().keys() > kept.keys()
+            write(out, rows)
 
         with monkeypatch.context() as patched:
-            patched.setattr(ci.run_keys, "record", recording)
+            patched.setattr(ci.running, "write_verdict", writing)
+            if writer.endswith("verdict"):
+                patched.setattr(ci.run_keys, "record", lambda *args, **named: set())
             rows = armada_task(ci, monkeypatch, verdict, policy="off")
         assert [row["exitCode"] for row in rows] == [1, 0, 0]
         if writer != "task":
@@ -426,30 +430,34 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     assert planned() == whole
 
 
-def test_a_red_whose_inputs_cannot_be_kept_still_asks_for_its_epoch_and_revokes(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """A red of another tree's change whose evidence cannot be made: its verdict is written all the same, its
-    request in it, the task fails for it, and its epoch, begun with no evidence, revokes this tree's green."""
+@pytest.mark.parametrize("kept", ["unreadable", "expired"])
+def test_a_red_whose_inputs_are_not_kept_still_asks_for_its_epoch_and_revokes(
+        ci, tmp_path, monkeypatch, cache_worker, kept):
+    """A red of another tree's change with no evidence: its verdict is written all the same, its request in it,
+    and its epoch, begun with none, revokes this tree's green. One whose inputs cannot be read fails its task;
+    one its deadline ended reads none, what time it has left being its verdict's."""
     _, stored, _ = cache_worker
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     flaky_row(tmp_path)
     module = tmp_path / "src/flaky.py"
     here = module.read_text()
     armada_task(ci, monkeypatch, verdict)
-    module.write_text(here + "BROKEN = 1\n")
+    module.write_text(here.replace("raise", "import time; time.sleep(600)  #") if kept == "expired" else
+                      here + "BROKEN = 1\n")
 
     def unreadable(*args) -> None:
         raise OSError("an input is gone")
 
-    with monkeypatch.context() as red, pytest.raises(OSError, match="an input is gone"):
+    fails = pytest.raises(OSError, match="gone") if kept == "unreadable" else contextlib.nullcontext()
+    with monkeypatch.context() as red, fails:
         red.setenv("FAIL", "1")
         red.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
         red.setenv("DEW_OUTBOX_EPOCHS", "1")
         red.setattr(ci.run_keys, "kept_evidence", unreadable)
-        armada_task(ci, monkeypatch, verdict, policy="off")
-    rows = json.loads(verdict.read_text())["rows"]
-    assert [row["exitCode"] for row in rows] == [1, 0, 0]
-    controller_begins(stored, rows[:1])
+        ci.task("3.12", ["tests/test_a.py"], "", verdict, 8.0 if kept == "expired" else 120.0, cache="off")
+    [row] = json.loads(verdict.read_text())["rows"]
+    assert row["exitCode"] != 0
+    controller_begins(stored, [row])
     module.write_text(here)
     assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
 
