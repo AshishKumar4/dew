@@ -426,12 +426,27 @@ def test_a_write_in_flight_takes_its_room_from_every_server_and_none_takes_it_ba
 
 
 def test_a_write_a_crash_left_gives_way_to_an_entry(tmp_path):
-    """A store full of what a server that died was writing evicts it for the next entry."""
-    store = store_of(tmp_path, 5 * SIZE)
+    """A store a server opens full of what one that died was writing evicts it for the next entry."""
     left = tmp_path / ("0" * 32) / ".dew-00.tmp"
+    left.parent.mkdir()
     left.write_bytes(bytes(5 * SIZE))
-    put(store, *b"a")
+    put(store_of(tmp_path, 5 * SIZE), *b"a")
     assert [path.name for path in left.parent.iterdir()] == ["page-61"]
+
+
+def test_a_write_that_took_its_room_before_a_lower_bound_is_held_to_it(tmp_path):
+    """An entry of six pages' bytes is being written as a server that bounds the store at five opens beside
+    its writer: the pages there give way at once and the entry as it is published, no server having written
+    since (row 19593), so the store has room for the next."""
+    free, path = store_of(tmp_path, None), tmp_path / ("0" * 32) / "page-ff"
+    put(free, *range(3))
+    with free._room(path, 6 * SIZE) as file:
+        bounded = store_of(tmp_path, 5 * SIZE, "1")
+        assert not list(path.parent.glob("page-*"))
+        file.write(bytes(6 * SIZE))
+    assert not path.exists()
+    put(bounded, 1)
+    assert [each.name for each in tmp_path.glob("*/page-*")] == ["page-01"]
 
 
 def test_a_store_of_one_entry_holds_the_last_one_written(tmp_path):
@@ -464,10 +479,11 @@ def unread(path: Path) -> Iterator[None]:
 @pytest.mark.parametrize("larger", [None, 40, 5], ids=["one names none", "one names more", "both the same"])
 def test_a_store_holds_at_most_what_every_server_that_shares_it_allows(larger, tmp_path):
     """Two stores over one directory, one bounded at five entries' bytes and the other at more, the same or
-    nothing but its disk (row 19574: the other filled the directory past the first's bound): while both serve,
-    neither writes it past the five, whichever began first or in turn; once the bounded one is gone the
-    other's own bound holds, and the number a store that crashed left there bounds nobody. Neither evicts a
-    file of anyone else's under that path, however old and however many bytes it takes."""
+    nothing but its disk (row 19574: the other filled the directory past the first's bound): what the other
+    holds is within the five as soon as the bounded one opens, which writes nothing (row 19593), and neither
+    writes it past them while both serve; once the bounded one is gone the other's own bound holds, and the
+    number a store that crashed left there bounds nobody. Neither evicts a file of anyone else's under that
+    path, however old and however many bytes it takes."""
     others = [tmp_path / "datasets" / "images" / "page-00", tmp_path / "datasets" / "page-00",
               tmp_path / ("2" * 32) / "notes.txt"]
     for path in others:
@@ -479,8 +495,10 @@ def test_a_store_holds_at_most_what_every_server_that_shares_it_allows(larger, t
         """The entries' bytes."""
         return sum(path.stat().st_size for name in "01" for path in tmp_path.glob(f"{name * 32}/page-*"))
 
-    bounded = store_of(tmp_path, 5 * SIZE, "1")
     free = store_of(tmp_path, None if larger is None else larger * SIZE)
+    put(free, *range(12))
+    bounded = store_of(tmp_path, 5 * SIZE, "1")
+    assert 0 < held() <= 5 * SIZE
     for stores in ([free] * 12, [bounded] * 12, [free, bounded] * 8):
         for entry, store in enumerate(stores):
             put(store, entry)
