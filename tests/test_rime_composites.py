@@ -720,6 +720,28 @@ def _check_gdn64_model_decode(supported: bool) -> None:
         np.asarray(ref_after["cache"]["recurrent_state"], np.float32).reshape(-1, 64),
         "gdn64_state", scaled=2e-2)
 
+    from dew.nn.mixers import mamba2
+
+    prng = jax.random.key(19449)
+    ssd_x = jax.random.normal(prng, (2, 1, 2, 16), jnp.float32) * 0.2
+    ssd_dt = jnp.full((2, 1, 2), 2.5, jnp.float32)
+    ssd_a = -jnp.full((2,), 0.3, jnp.float32)
+    ssd_b = jax.random.normal(jax.random.fold_in(prng, 1), (2, 1, 1, 16), jnp.float32) * 0.2
+    ssd_c = jax.random.normal(jax.random.fold_in(prng, 2), (2, 1, 1, 16), jnp.float32) * 0.2
+    ssd_d = jnp.full((2,), 0.4, jnp.float32)
+    ssd_h = jax.random.normal(jax.random.fold_in(prng, 3), (2, 2, 16, 16), jnp.float32) * 0.1
+    with jax.set_mesh(mesh), generation.assumed("sm103"):
+        assert linear.decode_kernel(ssd_h, groups=1, fuses=False, hooks=mamba2.SSD) != "rime"
+        got_ssd, got_ssd_h = mamba2.decoded_ssd(ssd_x, ssd_dt, ssd_a, ssd_b, ssd_c, ssd_d, held=ssd_h)
+    with jax.set_mesh(mesh), generation.assumed("sm103"), generation.chosen(delta_decode="xla"):
+        ref_ssd, ref_ssd_h = mamba2.decoded_ssd(ssd_x, ssd_dt, ssd_a, ssd_b, ssd_c, ssd_d, held=ssd_h)
+    assert_rows_near(
+        np.asarray(got_ssd, np.float32).reshape(-1, 16),
+        np.asarray(ref_ssd, np.float32).reshape(-1, 16), "mamba2_ssd_out", scaled=1e-4)
+    assert_rows_near(
+        np.asarray(got_ssd_h, np.float32).reshape(-1, 16),
+        np.asarray(ref_ssd_h, np.float32).reshape(-1, 16), "mamba2_ssd_state", scaled=1e-4)
+
 
 def test_rime_supplied_total_fusion_decode_and_blend_contracts():
     """Verify supplied-total consumer contract (including pinned rms_norm='rime'), native planner
@@ -740,6 +762,14 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
                 assert not norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
                 assert norm_swiglu.rms_kernel(
                     "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == "rime"
+            col_x = jax.ShapeDtypeStruct((8, 4, 128), jnp.bfloat16)
+            col_pre = jax.ShapeDtypeStruct((8, 4), jnp.float32)
+            assert norm_swiglu.collapsed_rms_kernel(
+                "auto", col_x, col_pre, w_spec, jnp.bfloat16, fp32_statistics=True,
+                weight_first=True) != "rime"
+            assert norm_swiglu.gated_rms_kernel(
+                "auto", x_spec, x_spec, w_spec, jnp.bfloat16, "silu",
+                form="gate first, rounded") == "rime"
 
         sk4 = jax.ShapeDtypeStruct((8, 4, 4), jnp.float32)
         sk12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)

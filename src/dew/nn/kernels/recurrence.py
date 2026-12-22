@@ -939,31 +939,39 @@ def _joined(rows: Step, parameters: Step) -> Step:
                                         if field.metadata != ROW})
 
 
-def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
-    """Whether `step` maps directly onto `rime.recurrence_step` via the native recurrence planner."""
+def rime_step_plan(hooks: Hooks, state_shape: tuple[int, ...], state_dtype, io_dtype, sm: str) -> bool:
+    """Single semantic and native-planner admission check for `rime.recurrence_step` on `sm`."""
     from dew._rime import rows_dispatch as _rime_rows
 
-    if (not _rime_rows.rime_ready()
-            or (sm := _rime_rows.target_sm()) is None
-            or hooks.conv is not None or hooks.output is not None
+    if (hooks.conv is not None or hooks.output is not None
             or hooks.reads != 'after' or hooks.own_weight or hooks.erase != 'tied'
             or hooks.value_decay or hooks.ranks != 1 or hooks.turns != 0
             or hooks.substeps != 1 or hooks.coupled is not None
             or hooks.decay not in ('none', 'scalar', 'vector')
             or (not hooks.delta and hooks.gated_write)
-            or operands.state.dtype != jnp.float32
-            or operands.value is None):
+            or jnp.dtype(state_dtype) != jnp.float32
+            or len(state_shape) != 4):
         return False
-    step_dtype = jnp.float32 if (hooks.l2norm or hooks.scale is not None) else operands.value.dtype
+    step_dtype = jnp.float32 if (hooks.l2norm or hooks.scale is not None) else io_dtype
     tag = _rime_rows.io_dtype_tag(step_dtype)
     if tag is None:
         return False
-    batch, heads, key_dim, value_dim = operands.state.shape
+    batch, heads, key_dim, value_dim = state_shape
     decay_tag = ("none" if hooks.decay == "none"
                  else "per_head" if hooks.decay == "scalar" else "per_key_dim")
     return _rime_rows.recurrence_step_planned(
         sm, batch, heads, key_dim, value_dim, tag,
         decay=decay_tag, delta_rule=hooks.delta, has_skip=hooks.skip)
+
+
+def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
+    """Whether `step` maps directly onto `rime.recurrence_step` via the shared admission check."""
+    from dew._rime import rows_dispatch as _rime_rows
+
+    return (operands.value is not None and _rime_rows.rime_ready()
+            and (sm := _rime_rows.target_sm()) is not None
+            and rime_step_plan(hooks, operands.state.shape, operands.state.dtype,
+                               operands.value.dtype, sm))
 
 
 def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):

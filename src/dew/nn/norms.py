@@ -182,7 +182,9 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     output, injection = (branch.output, branch.injection) if isinstance(branch, Injected) else (branch, None)
     chosen = norm_swiglu.rms_kernel(implementation, x, scale, dtype, fp32_statistics, branch=output,
                                     inject=injection, axes=axes, epilogue=activation,
-                                    supplied_total=total is not None and branch is None)
+                                    supplied_total=total is not None and branch is None,
+                                    weight_offset=scale_offset, after_cast=scale_after_cast,
+                                    weight_first=weight_first)
 
     def portable(x, branch, *rest):
         from .hyper_connections import gated_write  # the streams' module reads this one's norms
@@ -233,7 +235,8 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
         raise ValueError("a weight folded into the inverse (weight_first) multiplies before any cast; "
                          "scale_after_cast multiplies after one")
     chosen = norm_swiglu.collapsed_rms_kernel(implementation, streams, pre, scale, dtype, fp32_statistics,
-                                              axes=axes, epilogue=activation)
+                                              axes=axes, epilogue=activation, weight_offset=scale_offset,
+                                              after_cast=scale_after_cast, weight_first=weight_first)
 
     def portable(streams, pre, scale):
         read = collapse_by(pre, streams)
@@ -290,7 +293,8 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
         activated = GATE_ACTIVATIONS[activation](gate.astype(wide))
         return rms_weighted(x, rms_statistics(x, epsilon)[1], weight=weight, gate=activated).astype(dtype)
 
-    chosen = norm_swiglu.gated_rms_kernel(implementation, x, gate, scale, dtype, activation, axes=axes)
+    chosen = norm_swiglu.gated_rms_kernel(implementation, x, gate, scale, dtype, activation, axes=axes,
+                                          form=form)
     if chosen in ('rime', 'pallas'):
         return norm_swiglu.gated_rms_norm(x, gate, scale, epsilon, dtype, activation, portable, axes=axes,
                                           form=form, kernel=chosen)

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
-from typing import Protocol
+from typing import Protocol, TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -18,15 +19,77 @@ from dew.nn.kernels.generation import INHERENT
 from dew.nn.kernels.selection import Kernel, Requirement
 
 
+class RowNormAttrs(TypedDict):
+    kind: str
+    residual: str
+    gate_form: str
+    gate_activation: str
+    weight_offset: bool
+    after_cast: bool
+    inverse_rounded: bool
+    weight_first: bool
+    weight_period: int
+    inject_group_size: int
+
+
+class CollapsedNormAttrs(TypedDict):
+    streams: int
+    has_weight: bool
+    weight_offset: bool
+    after_cast: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class RowNormDesc:
+    """Native Rime row-norm / collapsed-norm descriptor shared by planning and composite emission."""
+
+    io_dtype: str
+    residual: str = "none"
+    gate_form: str = "none"
+    gate_activation: str = "silu"
+    has_weight: bool = True
+    weight_offset: bool = False
+    after_cast: bool = False
+    inverse_rounded: bool = False
+    weight_first: bool = False
+    weight_period: int = 1
+    inject_group_size: int = 1
+    collapsed_streams: int | None = None
+
+    def row_norm_attrs(self, *, backward: bool) -> RowNormAttrs:
+        """Exact `row_norm` attributes shared by native planner admission and composite emission."""
+        return {
+            "kind": "rmsnorm",
+            "residual": ("injected" if self.residual == "injected" else "none")
+            if backward else self.residual,
+            "gate_form": self.gate_form,
+            "gate_activation": self.gate_activation,
+            "weight_offset": self.weight_offset,
+            "after_cast": self.after_cast,
+            "inverse_rounded": self.inverse_rounded,
+            "weight_first": self.weight_first,
+            "weight_period": self.weight_period,
+            "inject_group_size": self.inject_group_size,
+        }
+
+    def collapsed_attrs(self) -> CollapsedNormAttrs:
+        """Exact `mhc_collapsed_norm` attributes shared by native planner admission and emission."""
+        assert self.collapsed_streams is not None
+        return {
+            "streams": self.collapsed_streams,
+            "has_weight": self.has_weight,
+            "weight_offset": self.weight_offset,
+            "after_cast": self.after_cast,
+        }
+
+
 class _RimeNormCase(Protocol):
     @property
     def dtypes(self) -> Sequence[DTypeLike]: ...
     @property
-    def activation(self) -> str | None: ...
-    @property
     def supplied_total(self) -> bool: ...
     @property
-    def rime_spec(self) -> tuple[str, int, int, int | None] | None: ...
+    def rime_desc(self) -> RowNormDesc | None: ...
 
 
 class _RimeSwigluCase(Protocol):
@@ -119,30 +182,34 @@ def _accepts_dir[R](fn: Callable[..., R], sm: str, io_dtype: str, **kwargs: bool
 
 
 @functools.lru_cache(maxsize=512)
-def row_norm_planned(sm: str, io_dtype: str, *, residual: str = "none", gate_form: str = "none",
-                     gate_activation: str = "silu", weight_period: int = 1,
-                     inject_group_size: int = 1) -> bool:
-    """Whether Rime's native `row_norm` planner admits both forward and backward for this config."""
-    bwd_residual = "injected" if residual == "injected" else "none"
+def row_norm_planned(sm: str, desc: RowNormDesc) -> bool:
+    """Whether Rime's native `row_norm` planner admits both forward and backward for `desc`."""
     return (
         _accepts(
-            _rime.codegen_emit_row_norm_ptx, sm, kind="rmsnorm", io_dtype=io_dtype, backward=False,
-            residual=residual, gate_form=gate_form, gate_activation=gate_activation,
-            weight_period=weight_period, inject_group_size=inject_group_size,
+            _rime.codegen_emit_row_norm_ptx, sm, io_dtype=desc.io_dtype, backward=False,
+            has_weight=desc.has_weight, **desc.row_norm_attrs(backward=False),
         )
         and _accepts(
-            _rime.codegen_emit_row_norm_ptx, sm, kind="rmsnorm", io_dtype=io_dtype, backward=True,
-            residual=bwd_residual, gate_form=gate_form, gate_activation=gate_activation,
-            weight_period=weight_period, inject_group_size=inject_group_size,
-            has_stream_cotangent=residual != "none",
+            _rime.codegen_emit_row_norm_ptx, sm, io_dtype=desc.io_dtype, backward=True,
+            has_weight=desc.has_weight, has_stream_cotangent=desc.residual != "none",
+            **desc.row_norm_attrs(backward=True),
         )
     )
 
 
 @functools.lru_cache(maxsize=512)
-def collapsed_norm_planned(sm: str, io_dtype: str, streams: int) -> bool:
-    """Whether Rime's native `mhc_collapsed_norm` planner admits forward and backward for `streams`."""
-    return _accepts_dir(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype, streams=streams)
+def collapsed_norm_planned(sm: str, desc: RowNormDesc) -> bool:
+    """Whether Rime's native `mhc_collapsed_norm` planner admits both forward and backward for `desc`."""
+    if (desc.collapsed_streams is None or desc.weight_first
+            or desc.inverse_rounded or desc.gate_form != "none"):
+        return False
+    attrs = desc.collapsed_attrs()
+    return (
+        _accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype,
+                 backward=False, **attrs)
+        and _accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype,
+                     backward=True, has_read_cotangent=True, **attrs)
+    )
 
 
 @functools.lru_cache(maxsize=256)
@@ -204,36 +271,46 @@ def recurrence_step_planned(sm: str, batch: int, heads: int, key_dim: int, value
 type _ArrayLike = jax.Array | jax.ShapeDtypeStruct
 
 
-def norm_rime_spec(x: _ArrayLike, scale: _ArrayLike | None, dtype: DTypeLike,
-                   branch: _ArrayLike | None, gate: _ArrayLike | None, has_epilogue: bool,
-                   inject: _ArrayLike | None) -> tuple[str, int, int, int | None] | None:
-    """Extract Rime native-planner parameters for a norm call, or None when shapes/dtypes diverge."""
+def norm_rime_desc(x: _ArrayLike, scale: _ArrayLike | None, dtype: DTypeLike,
+                   branch: _ArrayLike | None = None, gate: _ArrayLike | None = None,
+                   has_epilogue: bool = False, inject: _ArrayLike | None = None, *,
+                   activation: str | None = None, gate_first: bool = False, rounded: bool = False,
+                   weight_offset: bool = False, after_cast: bool = False,
+                   inverse_rounded: bool = False, weight_first: bool = False) -> RowNormDesc | None:
+    """Build the shared `RowNormDesc` for planning and emission, or None when shapes/dtypes diverge."""
     x_dt = jnp.dtype(x.dtype)
-    if (has_epilogue or jnp.dtype(dtype) != x_dt
+    tag = io_dtype_tag(x_dt)
+    if (tag is None or has_epilogue or jnp.dtype(dtype) != x_dt
             or any(jnp.dtype(op.dtype) != x_dt for op in (scale, gate, branch) if op is not None)):
         return None
     collapsed = (x.shape[-2] if x.ndim >= 2 else 0) if (branch is None and inject is not None) else None
     residual = "none" if branch is None else ("injected" if inject is not None else "add")
     period = scale.shape[0] if (scale is not None and scale.ndim == 2) else 1
     igroup = (x.shape[-2] if x.ndim >= 2 else 1) if (branch is not None and inject is not None) else 1
-    return (residual, period, igroup, collapsed)
+    return RowNormDesc(
+        io_dtype=tag,
+        residual=residual,
+        gate_form=_gate_form(gate is not None, gate_first, rounded),
+        gate_activation="silu" if activation is None else activation,
+        has_weight=scale is not None,
+        weight_offset=weight_offset,
+        after_cast=after_cast,
+        inverse_rounded=inverse_rounded,
+        weight_first=weight_first,
+        weight_period=period,
+        inject_group_size=igroup,
+        collapsed_streams=collapsed,
+    )
 
 
 def plan_norm_case(case: _RimeNormCase, sm: str) -> bool:
-    """Query Rime's native planner for a `NormCase` (`row_norm` or `mhc_collapsed_norm`)."""
-    if case.supplied_total or case.rime_spec is None:
+    """Query Rime's native planner for a `NormCase` using its shared `RowNormDesc`."""
+    if case.supplied_total or case.rime_desc is None:
         return False
-    tag = io_dtype_tag(case.dtypes[0])
-    if tag is None:
-        return False
-    residual, weight_period, inject_group, collapsed = case.rime_spec
-    if collapsed is not None:
-        return collapsed_norm_planned(sm, tag, collapsed)
-    return row_norm_planned(
-        sm, tag, residual=residual,
-        gate_form="none" if case.activation is None else "gate_after",
-        gate_activation="silu" if case.activation is None else case.activation,
-        weight_period=weight_period, inject_group_size=inject_group)
+    desc = case.rime_desc
+    if desc.collapsed_streams is not None:
+        return collapsed_norm_planned(sm, desc)
+    return row_norm_planned(sm, desc)
 
 
 def plan_swiglu_case(case: _RimeSwigluCase, sm: str) -> bool:
@@ -316,19 +393,18 @@ def rime_rms_fwd(x: jax.Array, branch: jax.Array | None, scale: jax.Array | None
     x_2d = x.reshape(-1, x.shape[-1])
     br_2d, g_2d = _flat_opt(branch), _flat_opt(gate)
     w_io = None if scale is None else scale.astype(x.dtype)
-    residual = "none" if br_2d is None else ("injected" if inject is not None else "add")
-    weight_period = w_io.shape[0] if (w_io is not None and w_io.ndim == 2) else 1
-    inject_group = (x_2d.shape[0] // br_2d.shape[0]) if (br_2d is not None and inject is not None) else 1
+    desc = norm_rime_desc(
+        x, w_io, x.dtype, branch=branch, gate=gate, inject=inject, activation=norm.activation,
+        gate_first=norm.gate_first, rounded=norm.rounded, weight_offset=norm.offset,
+        after_cast=norm.after_cast, inverse_rounded=norm.inverse_rounded,
+        weight_first=norm.weight_first)
+    assert desc is not None
     accurate = generation.numerics().forms == "accurate"
     out = composites.row_norm_fwd(
-        x_2d, kind="rmsnorm", weight=w_io, branch=br_2d,
+        x_2d, weight=w_io, branch=br_2d,
         inject=None if inject is None else inject.reshape(-1).astype(jnp.float32), gate=g_2d,
-        residual=residual, gate_form=_gate_form(g_2d is not None, norm.gate_first, norm.rounded),
-        gate_activation=norm.activation, weight_offset=norm.offset, after_cast=norm.after_cast,
-        inverse_rounded=norm.inverse_rounded, weight_first=norm.weight_first,
-        weight_period=weight_period, inject_group_size=inject_group,
-        eps=norm.epsilon, accurate=accurate)
-    if residual == "none":
+        eps=norm.epsilon, accurate=accurate, **desc.row_norm_attrs(backward=False))
+    if desc.residual == "none":
         y, msq = out
         return (x, y.reshape(x.shape)), msq
     y, stream, msq = out
@@ -343,17 +419,16 @@ def rime_rms_bwd(stream: jax.Array, scale: jax.Array | None, gate: jax.Array | N
     s_2d, dy_2d = stream.reshape(-1, stream.shape[-1]), dy.reshape(-1, dy.shape[-1])
     g_2d, ds_2d, br_2d = _flat_opt(gate), _flat_opt(ds), _flat_opt(branch)
     w_io = None if scale is None else scale.astype(stream.dtype)
-    residual = "injected" if br_2d is not None else "none"
-    weight_period = w_io.shape[0] if (w_io is not None and w_io.ndim == 2) else 1
-    inject_group = (s_2d.shape[0] // br_2d.shape[0]) if br_2d is not None else 1
+    desc = norm_rime_desc(
+        stream, w_io, stream.dtype, branch=branch, gate=gate, inject=branch,
+        activation=norm.activation, gate_first=norm.gate_first, rounded=norm.rounded,
+        weight_offset=norm.offset, after_cast=norm.after_cast,
+        inverse_rounded=norm.inverse_rounded, weight_first=norm.weight_first)
+    assert desc is not None
     accurate = generation.numerics().forms == "accurate"
     bwd_out = composites.row_norm_bwd(
         s_2d, dy_2d, mean_square.astype(jnp.float32), weight=w_io, gate=g_2d, d_stream=ds_2d,
-        branch=br_2d, kind="rmsnorm", residual=residual,
-        gate_form=_gate_form(g_2d is not None, norm.gate_first, norm.rounded),
-        gate_activation=norm.activation, weight_offset=norm.offset, after_cast=norm.after_cast,
-        inverse_rounded=norm.inverse_rounded, weight_first=norm.weight_first,
-        weight_period=weight_period, inject_group_size=inject_group, accurate=accurate)
+        branch=br_2d, accurate=accurate, **desc.row_norm_attrs(backward=True))
     cursor = 0
     dx = bwd_out[cursor].reshape(stream.shape)
     cursor += 1
@@ -377,11 +452,15 @@ def rime_collapsed_fwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
     x_2d = streams.reshape(rows, parts * width)
     pre_2d = pre.reshape(rows, parts).astype(jnp.float32)
     w_io = None if scale is None else scale.astype(streams.dtype)
+    desc = norm_rime_desc(
+        streams, w_io, streams.dtype, inject=pre, weight_offset=norm.offset,
+        after_cast=norm.after_cast)
+    assert desc is not None
     extra = () if w_io is None else (w_io,)
     accurate = generation.numerics().forms == "accurate"
     y, read, msq = composites.mhc_collapsed_norm(
-        x_2d, pre_2d, *extra, streams=parts, backward=False, has_weight=w_io is not None,
-        weight_offset=norm.offset, after_cast=norm.after_cast, eps=norm.epsilon, accurate=accurate)
+        x_2d, pre_2d, *extra, backward=False, eps=norm.epsilon, accurate=accurate,
+        **desc.collapsed_attrs())
     shape = (*lead, width)
     return (read.reshape(shape), y.reshape(shape)), msq
 
@@ -395,6 +474,10 @@ def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
     x_2d = streams.reshape(rows, parts * width)
     pre_2d = pre.reshape(rows, parts).astype(jnp.float32)
     w_io = None if scale is None else scale.astype(streams.dtype)
+    desc = norm_rime_desc(
+        streams, w_io, streams.dtype, inject=pre, weight_offset=norm.offset,
+        after_cast=norm.after_cast)
+    assert desc is not None
     extra: list[jax.Array] = [dy.reshape(rows, width), mean_square.astype(jnp.float32)]
     if w_io is not None:
         extra.append(w_io)
@@ -402,9 +485,8 @@ def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
         extra.append(dread.reshape(rows, width))
     accurate = generation.numerics().forms == "accurate"
     bwd_out = composites.mhc_collapsed_norm(
-        x_2d, pre_2d, *extra, streams=parts, backward=True, has_weight=w_io is not None,
-        weight_offset=norm.offset, after_cast=norm.after_cast, has_read_cotangent=dread is not None,
-        accurate=accurate)
+        x_2d, pre_2d, *extra, backward=True, has_read_cotangent=dread is not None,
+        accurate=accurate, **desc.collapsed_attrs())
     dstreams = bwd_out[0].reshape(streams.shape)
     dpre = bwd_out[1].reshape(pre.shape)
     dscale = None if scale is None else jnp.sum(bwd_out[2].reshape(-1, *scale.shape), axis=0)
