@@ -128,6 +128,7 @@ from dew.inference.serving_kernel import (
     page_shapes,
     parameter_formats,
     prefill_program,
+    prefilling,
     resident_formats,
     row_state,
     split_donated,
@@ -730,6 +731,7 @@ class Server:
             raise ValueError("a server that prefills on a mesh of its own prefills each prompt whole over a "
                              "dense cache; serve it without page_size, chunk or a speculative plan")
         self._prefill = prefill_program()
+        self._prefilled = prefilling(self._prefill)
         self._prefill_variables = _on_mesh(self.variables, mesh)
 
     def _keep_states(self, formats) -> None:
@@ -1380,7 +1382,7 @@ class Server:
         rows = self._on_prefill_mesh(blank)
         with self._prefilling():
             traced = self._prefill.trace(self.model, self._prefill_variables, self.pad_id,
-                                                self.rows.placement, rows, self.progress)
+                                                self.rows.placement, rows, self.progress, False)
         return StateTypes.of(traced.out_info[0])
 
     def _on_prefill_mesh(self, admission: Admission) -> Admission:
@@ -1407,8 +1409,8 @@ class Server:
         assert isinstance(placement, Dense) and self.prefill_mesh is not None
         rows = self._on_prefill_mesh(admission)
         with self._prefilling():
-            prefilled = self._prefill(self.model, self._prefill_variables, self.pad_id, placement, rows,
-                                      self.progress)
+            prefilled = self._prefilled(self.model, self._prefill_variables, self.pad_id, placement, rows,
+                                        self.progress)
         # Onto the decoding rows: the server's mesh's, or the default device's, where an unmeshed state is.
         return dataclasses.replace(admission, prefilled=_moved(
             prefilled, default_placement() if self._admitted is None else self._admitted,
