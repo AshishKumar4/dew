@@ -601,6 +601,11 @@ def test_a_denoiser_reads_the_text_interval_and_time_it_declares(architecture, r
     def called(model, variables, at, **duration):
         return model.apply(variables, sample, at, *rest, **duration, **conditions)
 
+    def moved_draw(model):
+        # Noise on every parameter, so a zero-initialized head hides nothing a change of input does.
+        held = drawn(model, *rest, **conditions)
+        return {**held, "params": moved(held["params"], rng, 0.1)}
+
     if spanned:
         shaped = jax.eval_shape(lambda: drawn(model.clone(interval=False), *rest, **conditions))
     with pytest.raises(ValueError if spanned else TypeError):
@@ -612,14 +617,16 @@ def test_a_denoiser_reads_the_text_interval_and_time_it_declares(architecture, r
 
     @jax.jit
     def reads(time, duration):
-        # Noise on every parameter, so a zero-initialized head hides nothing a change of input does.
-        held = drawn(model, *rest, **conditions)
-        variables = {**held, "params": moved(held["params"], rng, 0.1)}
-        spans = [called(model, variables, time, **given) for given in (
-            {}, {"duration": jnp.zeros_like(time)}, {"duration": duration})] if spanned else None
-        scales = [called(model.clone(time_scale=scale), variables, unit * time,
-                         **({"duration": unit * duration} if spanned else {}))
-                  for scale, unit in ((16.0, 1.0), (2.0, 8.0))] if isinstance(model, TimeScaled) else None
+        spans, scales = None, None
+        if spanned:
+            variables = moved_draw(model)
+            spans = [called(model, variables, time, **given) for given in (
+                {}, {"duration": jnp.zeros_like(time)}, {"duration": duration})]
+        if isinstance(model, TimeScaled):
+            # A model may keep its scale among its variables, so each scale's are its own draw.
+            scaled = [(model.clone(time_scale=scale), unit) for scale, unit in ((16.0, 1.0), (2.0, 8.0))]
+            scales = [called(each, moved_draw(each), unit * time,
+                             **({"duration": unit * duration} if spanned else {})) for each, unit in scaled]
         return spans, scales
 
     spans, scales = reads(time, duration)
