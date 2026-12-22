@@ -580,13 +580,11 @@ class Asynchronous:
             wait(live, return_when=FIRST_COMPLETED)
 
     def rescores_for(self, actor: GRPOObjective | None, *, support: bool = False) -> bool:
-        """Asynchronous lagged draws always rescore under the trainer's current policy."""
+        """The packed rows are always rescored under the step's objective at its weights (`scored_rows`): a
+        lagged collection's calls drew from earlier weights, so their likelihoods are the behavior
+        policy's."""
         del actor, support
         return True
-
-    rescores = True
-    """The packed rows are rescored under the step's objective at its weights (`scored_rows`): a lagged
-    collection's calls drew from earlier weights, so their likelihoods are the behavior policy's."""
 
 
 def scored_rows(objective: GRPOObjective, variables: Variables, packed: Mapping[str, np.ndarray],
@@ -1239,16 +1237,9 @@ class RolloutScheduler:
         frozen = state.averaged
         # At the progress the proximal column is read at, so the penalty is nil where the weights are alike.
         reference = scored_rows(objective, frozen, packed, Progress(state.updates), subtree=subtree)
-        calls = None if rollouts is None else SampledCalls(packed)
-        ratios = None if calls is None else calls.sampled_ratios(reference)
-        shaping = (None if calls is None or not self.estimates_advantages
-                   else calls.penalties(rollouts or (), reference, objective.reward_kl, ratios=ratios))
-        whitening = (self._whitening(mesh, rollouts or [], shaping)
-                     if self.estimates_advantages and self.estimator == "global" else None)
 
-        def priced() -> dict[str, np.ndarray]:
-            if calls is None or rollouts is None or ratios is None:
-                return packed
+        def priced(rollouts: Sequence[Session], calls: SampledCalls, ratios: np.ndarray
+                   ) -> dict[str, np.ndarray]:
             updated = dict(packed)
             if self.estimates_advantages:
                 values = advantages(rollouts, self.estimator, truncation=self.truncation,
@@ -1261,7 +1252,21 @@ class RolloutScheduler:
                 updated[TOKEN_REWARDS_KEY] = rewards
             return updated
 
-        packed = _within(mesh, "reference penalty", priced)
+        def kept() -> dict[str, np.ndarray]:
+            return packed
+
+        # A first reader prices the calls it owns; a later one owns none, and joins every round alike.
+        shaping: Mapping[int, Sequence[float]] | None = None
+        price: Callable[[], dict[str, np.ndarray]] = kept
+        if rollouts is not None:
+            calls = SampledCalls(packed)
+            ratios = calls.sampled_ratios(reference)
+            price = functools.partial(priced, rollouts, calls, ratios)
+            if self.estimates_advantages:
+                shaping = calls.penalties(rollouts, ratios, objective.reward_kl)
+        whitening = (self._whitening(mesh, rollouts or [], shaping)
+                     if self.estimates_advantages and self.estimator == "global" else None)
+        packed = _within(mesh, "reference penalty", price)
         return packed if mesh is None else first_reader_batch(mesh, packed)
 
     def _packed(self, entry: _Entry, rollouts: Sequence[Session], *,

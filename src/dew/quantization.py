@@ -1221,14 +1221,6 @@ class InputQuantization:
         if self.frozen_fp8 and self.measured_on is None:
             raise ValueError("frozen FP8 sites name the GPU generation they were measured on (measured_on)")
 
-    def layer_sites(self, layer: str) -> tuple[tuple[str, InputKind], ...]:
-        """The quantized sites under the stored scope `layer` (`layers_3`),
-        relative to it, with their formats: what two otherwise like layers
-        must share to run as one scanned body or one stage position."""
-        prefix = layer + "/"
-        return tuple((path.removeprefix(prefix), kind) for path, kind in self.sites
-                     if path.startswith(prefix))
-
     def declared(self) -> Variables:
         """The `QUANTIZATION` collection `sites` declare, every scale 1 until
         a checkpoint's values replace it."""

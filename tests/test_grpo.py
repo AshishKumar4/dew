@@ -1490,6 +1490,32 @@ def test_a_packed_rollout_batch_counts_its_tokens_as_its_scorer_lays_them_out():
     assert scored.shape == (2,) and int(scored.sum()) == sum(len(call.tokens) for call in calls), scored
 
 
+def test_a_packed_batch_adds_a_callers_shaping_to_each_calls_reward():
+    """`pack`'s `shaping`, a caller's own addition to each call's reward by session, reaches the advantages it
+    packs as `advantages` reads it: two sessions of a group rewarded alike hold none without it, and with one
+    penalized, its sampled ids hold less than its peer's."""
+    from dew.objectives.rl.sessions import (
+        ADVANTAGES_KEY,
+        SESSION_INDEX_KEY,
+        Call,
+        Session,
+        Status,
+        advantages,
+        pack,
+    )
+
+    sessions = [Session("t", "g", 0, index, (Call((1, 2), (5, index), (-0.5, -0.5), "stop", 0),),
+                        Status.COMPLETED, 1.0) for index in range(2)]
+    shaping = {0: [-0.5]}
+    plain, shaped = pack(sessions, 8, rows=2), pack(sessions, 8, rows=2, shaping=shaping)
+    sampled = np.asarray(shaped[RESPONSE_MASK_KEY]) != 0
+    held = np.asarray(shaped[ADVANTAGES_KEY])[sampled]
+    given = [float(values[0]) for values in advantages(sessions, shaping=shaping)]
+    assert given[0] < 0 < given[1] and not np.any(np.asarray(plain[ADVANTAGES_KEY]))
+    np.testing.assert_array_equal(held, np.asarray(given, np.float32)[
+        np.asarray(shaped[SESSION_INDEX_KEY])[sampled]])
+
+
 def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     """A session's calls recording their sampler's heads (`Draw.head_ids`, `head_log_probs`) pack them at
     their sampled ids' columns (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), every other column of no mass; a
