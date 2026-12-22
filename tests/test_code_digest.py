@@ -3,6 +3,7 @@ choice and a program's kept communicators key on (row 10743): an edit outside a 
 records, one inside it computes them again, and a closure holding an import by a computed name no review
 covers is keyed by the whole package."""
 
+import dataclasses
 import functools
 import json
 import shutil
@@ -646,6 +647,42 @@ def test_two_quantized_classes_of_one_model_are_never_stated_alike():
         except Unestablished:
             statements.append(None)
     assert statements[0] is None or statements[0] != statements[1], statements
+
+
+def test_a_value_is_stated_as_its_class_stands_then():
+    """What states a value is read of its class at each statement: a dataclass is stated by its fields, and
+    once it is registered as a mapping by its entries, as one registered before any value of it was stated
+    is; one whose metaclass hashes nothing is stated as any other."""
+    from collections.abc import Mapping
+
+    from dew._stated import stated
+
+    class Unhashed(type):
+        __hash__ = None  # type: ignore[assignment]
+
+    def made(metaclass: type = type):
+        @dataclasses.dataclass
+        class Table(metaclass=metaclass):
+            rows: tuple
+            read: int = 0
+
+            def items(self):
+                return self.rows
+        return Table
+
+    def of(held: type) -> object:
+        return stated(held((("a", 1), ("b", 2))), "a table")
+
+    before, after = made(), made()
+    fields = of(after)
+    assert of(before) == fields
+    Mapping.register(before)
+    assert of(before) != fields
+    Mapping.register(after)
+    assert of(after) == of(before)
+    unhashed = made(Unhashed)
+    assert of(unhashed) == of(unhashed)
+    assert stated(unhashed(()), "a table") != of(unhashed)
 
 
 def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a_part():

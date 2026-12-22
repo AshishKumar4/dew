@@ -499,27 +499,21 @@ def _pytreedef_synthetic(tree, at: str, entry: tuple[type | None, frozenset[str]
     return _Synthetic(_NK.TREE_NODE, b"", children)
 
 
-_TOLD = frozenset({_Synthetic, _Sentinel, str, int, bool, float, type(None)})
-"""The exact types a walk's first check states (`_CanonWalker._visit_scalar_or_array`): most of its nodes."""
+_TOLD = frozenset(map(id, (_Synthetic, _Sentinel, str, int, bool, float, type(None))))
+"""The exact types a walk's first check states (`_CanonWalker._visit_scalar_or_array`), most of its nodes', by
+identity: a class need not hash."""
 
-_CONTAINERS = frozenset({tuple, list, dict, set, frozenset})
-"""Python's own containers, whose instances hold no attribute of their own, so no check for a function, a
-module or a wrapper answers for one: stated by their members at once."""
-
-_RECORDS: weakref.WeakKeyDictionary[type, list[str] | None] = weakref.WeakKeyDictionary()
-"""What `_record_fields` found of each class it was asked of."""
+_CONTAINERS = frozenset(map(id, (tuple, list, dict, set, frozenset)))
+"""Python's own containers, by identity, whose instances hold no attribute of their own, so no check for a
+function, a module or a wrapper answers for one: stated by their members at once."""
 
 
 def _record_fields(kind: type) -> list[str] | None:
     """The names of the fields that state an instance of `kind`, a class a generator made
-    (`_sources.generated`), read once a class; None where a check the walk makes before a record's may answer
-    for an instance: a subclass of a type stated otherwise, a Flax module (refused where bound), what JAX
-    takes for an array by its `aval`, or a class naming another or answering for attributes it does not
+    (`_sources.generated`), as `kind` stands now; None where a check the walk makes before a record's may
+    answer for an instance: a subclass of a type stated otherwise, a Flax module (refused where bound), what
+    JAX takes for an array by its `aval`, or a class naming another or answering for attributes it does not
     hold."""
-    try:
-        return _RECORDS[kind]
-    except KeyError:
-        pass
     from dew.nn.kernels.options import OuterProgram
 
     names = _sources.field_names(kind) if _sources.generated(kind) else None
@@ -533,8 +527,7 @@ def _record_fields(kind: type) -> list[str] | None:
     answering = ("__wrapped__", "__qualname__", "__getattr__", "__getattribute__")
     if names is not None and (issubclass(kind, stated_otherwise) or "aval" in names or hasattr(kind, "aval")
                               or any(name in vars(held) for held in kind.__mro__[:-1] for name in answering)):
-        names = None
-    _RECORDS[kind] = names
+        return None
     return names
 
 
@@ -559,6 +552,9 @@ class _CanonWalker:
         self.session = _rime.CanonSession()
         self.pinned: list = []
         self.ctx_ids: dict[tuple[bool, int, frozenset[str]], int] = {}
+        # Each class met, by its identity, with what `_record_fields` finds of it: asked once a walk and held
+        # no longer, since a class may be registered as a mapping's or given an attribute between two.
+        self.records: dict[int, tuple[type, list[str] | None]] = {}
         self.stack: list[tuple] = []
 
     def _ctx_id(self, entry: tuple[type | None, frozenset[str]], *, use_known: bool) -> int:
@@ -956,11 +952,15 @@ class _CanonWalker:
             kind, nid = type(cur), None
             # A value whose type alone settles its case is stated by it at once; any other is asked each
             # check in turn, and one `known` states is stated so first.
-            if kind not in _TOLD and not (use_known and id(cur) in self.known):
-                if kind in _CONTAINERS:
+            if id(kind) not in _TOLD and not (use_known and id(cur) in self.known):
+                if id(kind) in _CONTAINERS:
                     nid = self._visit_container_or_callable(cur, cur_at, entry, use_known=use_known)
-                elif (names := _record_fields(kind)) is not None and not _names_another(cur):
-                    nid = self._visit_record(cur, names, cur_at, entry, use_known=use_known)
+                else:
+                    if id(kind) not in self.records:
+                        self.records[id(kind)] = kind, _record_fields(kind)
+                    names = self.records[id(kind)][1]
+                    if names is not None and not _names_another(cur):
+                        nid = self._visit_record(cur, names, cur_at, entry, use_known=use_known)
             if nid is None:
                 nid = self._visit_scalar_or_array(cur, cur_at, entry, use_known=use_known)
             if nid is None:
