@@ -527,7 +527,7 @@ def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
     device, on another, over the server's devices in another order (a trainer's mesh of another shape, which
     one program cannot read while it writes the server's), or one of them on the host. Both land where the
     server's lie, each value rounded once, and the arrays handed in stay as they were."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec, SingleDeviceSharding
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
 
     from dew.inference.engine import reloaded
     from dew.nn.projections import Members
@@ -538,9 +538,9 @@ def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
         """Rows split over `devices`, in their order."""
         return NamedSharding(Mesh(np.asarray(devices), ("rows",)), PartitionSpec("rows"))
 
-    here = over(first, second) if lie == "in another order" else SingleDeviceSharding(first)
-    there = {"on another device": SingleDeviceSharding(second), "in another order": over(second, first)}.get(
-        lie, here)
+    here = over(first, second) if lie == "in another order" else make_single_device_sharding(first)
+    there = {"on another device": make_single_device_sharding(second),
+             "in another order": over(second, first)}.get(lie, here)
     whole = np.arange(40, dtype=np.float32).reshape(4, 10) / 3
     left, right = whole[:, :4], whole[:, 4:]
     members = [jax.device_put(left, there),
