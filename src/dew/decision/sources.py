@@ -9,7 +9,7 @@ import json
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 import jax
 import jax.numpy as jnp
@@ -39,6 +39,13 @@ from .layout import Layout, SegmentLayout, Specials
 from .model import DecisionModel
 from .release import released_decision
 from .task import Decide
+
+if TYPE_CHECKING:
+    from jax.sharding import Mesh
+    from jax.typing import DTypeLike
+
+    from dew.distributed.placement import Layout as Placement, MeshSpec
+    from dew.inference.tasks import SavedRun
 
 
 def _draw(head: nn.Module, backbone: Pretrained, key: jax.Array, variables: Variables) -> Variables:
@@ -143,6 +150,20 @@ class PretrainedDecision(Pretrained):
 
     def pipeline(self) -> Decide:
         return Decide.of(self.packed())
+
+    @classmethod
+    def from_saved(cls, run: "SavedRun", *, ema: bool | None = None, mesh: "MeshSpec | Mesh | None" = None,
+                   layout: "Placement | None" = None, dtype: "DTypeLike | None" = None,
+                   param_dtype: "DTypeLike | None" = None, on_host: bool = False) -> Self:
+        """The bundle of the task a decision run's step holds (`Decide.from_saved`, `of`): its head, layout,
+        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`). A run
+        of another task is refused before its weights are read."""
+        task = run.objective.saved_task
+        if task is None or not issubclass(task, Decide):
+            raise TypeError(f"{run.directory} is a {run.objective.__name__} run, which trains no decision "
+                            "task; load it with Pretrained.from_run")
+        return cls.of(run.formed(Decide.from_saved(
+            run, ema=ema, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype, on_host=on_host)))
 
     @classmethod
     def of(cls, task: Decide) -> Self:

@@ -116,7 +116,7 @@ from .decoder_block import (
     residual_normed,
 )
 from .decoder_cache import named_caches, trunk_cache
-from .decoder_fields import refuse_unbuildable, settle_fields, softmax_attention_layers
+from .decoder_fields import refuse_dex, refuse_unbuildable, settle_fields, softmax_attention_layers
 from .decoder_stack import (
     LAYER_ROWS,
     DecoderBank,
@@ -2099,8 +2099,11 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def with_dex(self, extension: DifferentialExtension | None) -> Self:
-        """This decoder with `extension`'s differential on its chosen heads (`dew.nn.dex`), None for none."""
-        return self.clone(dex=extension)
+        """This decoder with `extension`'s differential on its chosen heads (`dew.nn.dex`), None for none;
+        refused where it names a layer the decoder lacks or extends no heads of."""
+        extended = self.clone(dex=extension)
+        refuse_dex(extended)
+        return extended
 
     @nn.nowrap
     def reads_progress(self) -> bool:
