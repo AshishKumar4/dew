@@ -22,13 +22,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew import _records
-from dew._records import JSON
-from dew.nn.inputs import Media, pad_token_rows
+from dew.interop.own_processors import OwnProcessor
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
-    from dew.interop.processors import ProcessorCall
+    from dew.interop.processors import HostMedia, ProcessorCall
 
 PIXEL_MEAN = (123.675, 116.28, 103.53)
 """The release's pixel mean, per channel, on the 0-255 scale (vLLM's `_PIXEL_MEAN`)."""
@@ -77,14 +76,16 @@ def image_patches(pixels: jax.Array, size: tuple[int, int], *, patch: int, merge
                                                                channels * temporal * patch ** 2)
 
 
-class MiMoProcessor:
+class MiMoProcessor(OwnProcessor):
     """MiMo-V2.6's processor of text and raw images (`dew.interop.processors.HostProcessor`), from its
     tokenizer and its config's `processor_config` and `vision_config`, as vLLM's MiMo processor builds
     one (`from_hf_config`): the least and most pixels an image keeps default to 4 and 4096 merged
     patches. Videos and audio stay the release's processed fields' (`Processor.from_hf`)."""
 
+    source = "MiMo-V2.6"
+
     def __init__(self, tokenizer: PreTrainedTokenizerBase, config: Mapping[str, object]) -> None:
-        self.tokenizer = tokenizer
+        super().__init__(tokenizer)
         held = _records.record(config.get("processor_config") or {}, "processor_config")
         vision = _records.record(config.get("vision_config") or {}, "vision_config")
         self.patch = _records.integer(vision.get("patch_size", 14), "patch_size")
@@ -110,19 +111,12 @@ class MiMoProcessor:
         """`image`'s patch rows, computed in float32 (`patch_rows`)."""
         return np.asarray(self.patch_rows(jnp.asarray(image, jnp.float32)))
 
-    def token(self, name: str) -> str:
-        """The tokenizer's text of the processor's `name` token id (`vision_start`, `vision_end`, `image`)."""
-        held = self.tokenizer.convert_ids_to_tokens(self.ids[name])
-        if not isinstance(held, str):
-            raise TypeError(f"the tokenizer reads {name}_token_id {self.ids[name]} as {held!r}, not one "
-                            "token")
-        return held
-
     def row(self, text: str, images: Sequence[np.ndarray]) -> tuple[list[int], list[np.ndarray],
                                                                      list[tuple[int, int, int]]]:
         """`text`'s tokens with each placeholder an image of `images` in order, the images' patch rows
         and grids: the text between placeholders tokenized part by part, as the reference encodes it."""
-        start, end, image = (self.token(name) for name in ("vision_start", "vision_end", "image"))
+        start, end, image = (self.token(self.ids[name], f"{name}_token_id")
+                             for name in ("vision_start", "vision_end", "image"))
         tokens: list[int] = []
         patches, grids = [], []
         remaining = iter(images)
@@ -145,23 +139,19 @@ class MiMoProcessor:
                 tokens += list(self.tokenizer.encode(part))
         return tokens, patches, grids
 
-    def __call__(self, *, images: Media | None = None,
+    def __call__(self, *, images: HostMedia | None = None,
                  **kwargs: Unpack[ProcessorCall]) -> dict[str, np.ndarray]:
         """The fields of the call's `text` rows and `images`, each row's placeholders taking the next
         images in order: `input_ids` and `attention_mask` padded as the tokenizer pads
         (`pad_token_rows`), `pixel_values` and `image_grid_thw` where any image is given. Videos and
         audio are refused: the model takes the release's processed fields of them (`Processor.from_hf`)."""
-        text = kwargs.get("text")
-        if text is None or {"audio", "videos", "video_metadata"} & kwargs.keys() \
-                or kwargs.get("return_tensors", "np") != "np":
-            raise ValueError("MiMo-V2.6's processor here reads text and raw images into NumPy fields; "
-                             "hand the model its processed video and audio fields (`from_hf`)")
-        given = [_rgb(image) for image in ([] if images is None else
-                                          images if isinstance(images, Sequence) else [images])]
+        texts, media = self.asked(images, kwargs)
+        given = [_rgb(image) for image in media]
         rows, patches, grids = [], [], []
         taken = 0
-        for text_row in [text] if isinstance(text, str) else list(text):
-            count = text_row.count(self.token("vision_start"))
+        start = self.token(self.ids["vision_start"], "vision_start_token_id")
+        for text_row in texts:
+            count = text_row.count(start)
             tokens, row_patches, row_grids = self.row(text_row, given[taken:taken + count])
             taken += count
             rows.append(tokens)
@@ -169,29 +159,7 @@ class MiMoProcessor:
             grids += row_grids
         if taken != len(given):
             raise ValueError(f"the prompts hold {taken} image placeholders for {len(given)} images")
-        side = "left" if self.tokenizer.padding_side == "left" else "right"
-        pad = _records.integer(self.tokenizer.pad_token_id or 0, "pad_token_id")
-        padded, valid = pad_token_rows(rows, pad_id=pad, padding_side=side)
-        fields = {"input_ids": padded, **valid}
-        if patches:
-            fields.update(pixel_values=np.concatenate(patches).astype(np.float32),
-                          image_grid_thw=np.asarray(grids, np.int64))
-        return fields
-
-    def apply_chat_template(self, conversation: Sequence[Mapping[str, object]],
-                            **kwargs: JSON) -> str | Sequence[int] | Mapping[str, object]:
-        """The tokenizer's template over `conversation`, its images through this processor's own call
-        (`dew.interop.processors.chat_call`)."""
-        from dew.interop.processors import chat_call
-
-        return chat_call(self, self.tokenizer, conversation, "MiMo-V2.6", **kwargs)
-
-    def batch_decode(self, sequences: list[list[int]], *, skip_special_tokens: bool) -> list[str]:
-        return self.tokenizer.batch_decode(sequences, skip_special_tokens=skip_special_tokens)
-
-    def save_pretrained(self, save_directory: str) -> None:
-        # The release ships no processor: its tokenizer's files, and config.json's processor_config.
-        self.tokenizer.save_pretrained(save_directory)
+        return self.fields(rows, patches, grids)
 
 
 def _rgb(image: object) -> np.ndarray:
