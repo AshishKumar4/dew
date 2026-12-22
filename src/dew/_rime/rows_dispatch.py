@@ -110,8 +110,7 @@ def _accepts[**P, R](fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> b
     return True
 
 
-def _accepts_dir(fn: Callable[..., _rime.GeneratedKernelDict], sm: str, io_dtype: str,
-                 **kwargs: bool | int | str) -> bool:
+def _accepts_dir[R](fn: Callable[..., R], sm: str, io_dtype: str, **kwargs: bool | int | str) -> bool:
     """Whether a native row emitter admits both `backward=False` and `backward=True`."""
     return (
         _accepts(fn, sm, io_dtype=io_dtype, backward=False, **kwargs)

@@ -1297,6 +1297,9 @@ def decode_delta_rule(query, key, value, g, beta, state=None, *, starts=None):
     return out[:, None], final
 
 
+_F32_DTYPE = np.dtype(np.float32)
+
+
 @dataclasses.dataclass(frozen=True)
 class DecodeCase:
     """A gated delta net's decode token as the decode selector reads it (`DELTA_DECODE`): its state's
@@ -1307,7 +1310,7 @@ class DecodeCase:
     dtype: np.dtype
     fuses: bool
     normed: bool = True
-    io_dtype: np.dtype = np.dtype(np.float32)
+    io_dtype: np.dtype = _F32_DTYPE
     decay: str = 'per_head'
     delta_rule: bool = True
     has_skip: bool = False
