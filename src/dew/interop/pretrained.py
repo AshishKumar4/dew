@@ -88,6 +88,7 @@ from dew.interop.saved_sources import (
     pinned_run,
     pipeline_of_run,
     released_source,
+    saved_kind,
 )
 from dew.interop.streaming import WeightLayout
 from dew.interop.towers import tower_layout
@@ -391,7 +392,8 @@ class Pretrained(decoders.ReleaseRecord):
         `param_dtype` where given. A decoder no family's layout writes (`dew.interop.layouts.source_layout`)
         is held in its native layout: the bundle a run starts from, whose `export` refuses with the
         layout's reason (row 4785); so too a block decoder its published config does not hold (a subclass
-        of DiffusionGemma, `diffusion_gemma.published_config`, row 15974)."""
+        of DiffusionGemma, `diffusion_gemma.published_config`, row 15974). The kind it is (`saved_kind`), a
+        decision run's among them, builds it; another than this one is refused before a weight is read."""
         from dew.data.text import ByteTokenizer, tokenizer_for
         from dew.inference.tasks import (
             BlockSettings,
@@ -402,8 +404,13 @@ class Pretrained(decoders.ReleaseRecord):
             saved_settings,
         )
 
+        found = saved_kind(run, cls, str(run.directory), "from_run")
+        if found is not cls:
+            return found.from_saved(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
+                                    param_dtype=param_dtype, on_host=on_host)
         model_config = saved_model(run.record, dtype)
         model = model_config.build()
+        laid = recorded_bundle(run, model)
         # Restored where `mesh` and `layout` place them, sharded as a run's own load is, or into host arrays.
         variables = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype, on_host=on_host)
         # The run's task as its loader reads it (`saved_settings`): its policy, budget, pad and
@@ -413,20 +420,12 @@ class Pretrained(decoders.ReleaseRecord):
         budget = None if task is None else task.max_new_tokens
         # A run's tokenizer as its loaders build it, the copy the run holds (`tokenizer_for`), which its
         # export writes and a run started from it encodes with; the byte vocabulary by its name.
-        found = None if task is None or task.tokenizer is None else tokenizer_for(
+        read = None if task is None or task.tokenizer is None else tokenizer_for(
             task.tokenizer, files=task.tokenizer_files, held=run.directory)
-        tokenizer = found.name if isinstance(found, ByteTokenizer) else found
+        tokenizer = read.name if isinstance(read, ByteTokenizer) else read
         # A run over a source's own processor records its source, and the bundle writes its files.
         processor = None if task is None or task.processor is None else load_processor(task.processor, model)
-        try:
-            # A wrapper, or a decoder as its record builds it (`from_record`, which witnesses the class): a
-            # subclass of either, an adapter's or a quantization's class over one, is one too.
-            laid, unlaid = (from_record(MultimodalTransformer, model) if isinstance(model, MediaWrapper)
-                            else from_record(CausalTransformer, model)), None
-        except ValueError as error:
-            # Neither: a block decoder's run (below), or one no bundle holds, refused saying what it builds.
-            laid, unlaid = None, error
-        if laid is not None:
+        if laid.decoder is not None:
             # A wrapper's bundle is its family's release layout, a decoder's its family's. A run's
             # cross-attention is its source's extension, which no family writes: the bundle is its
             # source's, carrying the run's model, as `with_cross_attention` attaches it, and `save`
@@ -438,37 +437,31 @@ class Pretrained(decoders.ReleaseRecord):
                           else None)
             from dew.interop.layouts import source_layout
 
-            crossing = laid.cross_attention is not None
-            stated = source_layout(laid.with_cross_attention(None) if crossing else laid)
+            decoder = laid.decoder
+            crossing = decoder.cross_attention is not None
+            stated = source_layout(decoder.with_cross_attention(None) if crossing else decoder)
             if isinstance(stated, Unwritable):
                 # No family's layout writes it (a wrapper's or a decoder's alike): the run's own model,
                 # in Dew's layout, which a run starts from and whose export states the layout's reason.
-                bundle = PretrainedDecoder.native(laid, variables, stated, model_config=model_config.fields,
-                                                  tokenizer=tokenizer, generation_config=generation)
+                bundle = PretrainedDecoder.native(decoder, variables, stated, tokenizer=tokenizer,
+                                                  model_config=model_config.fields,
+                                                  generation_config=generation)
             else:
                 # Resolved once: the bundle is written in the layout just found.
-                bundle = PretrainedDecoder.carrying(laid, variables, tokenizer=tokenizer,
+                bundle = PretrainedDecoder.carrying(decoder, variables, tokenizer=tokenizer,
                                                     generation_config=generation, layout=stated)
             bundle = replace(bundle, processor=processor)
-            if isinstance(held, MaskedSettings):
-                # A masked run's model is a decoder: no wrapper denoises.
+            if laid.kind is PretrainedMaskedDecoder:
                 bundle = PretrainedMaskedDecoder(
                     from_record(CausalTransformer, model), bundle.variables, bundle.processor,
                     bundle.config, bundle.source,
                     bundle.model_config, bundle.generation_config,
                     export_adapter=bundle.export_adapter, tokenizer=bundle.tokenizer)
         else:
-            try:
-                # A block decoder as its record builds it, a subclass of DiffusionGemma among them.
-                block = from_record(DiffusionGemma, model)
-            except ValueError as error:
-                raise TypeError(f"{type(model).__name__} has no maintained exported bundle layout, neither a "
-                                f"decoder ({unlaid}) nor a block decoder ({error}); load diffusion runs with "
-                                "TextToImage.from_run") from error
             from dew.interop import diffusion_gemma
-            if not isinstance(held, BlockSettings):
-                raise TypeError(f"a {model_config.name} run of {run.objective.__name__} records no block "
-                                "process to export")
+
+            block = laid.block
+            assert block is not None and isinstance(held, BlockSettings), "a block run's (`recorded_bundle`)"
             generation = diffusion_gemma.generation_config_of(held.process, max_new_tokens=budget,
                                                               pad_token_id=held.pad_token_id,
                                                               eos_token_ids=held.eos_token_ids)
@@ -586,10 +579,10 @@ class Pretrained(decoders.ReleaseRecord):
         is not stays dense, named in the log.
         A saved Dew run loads as `dew export` writes it, at `step` with `ema` (`released_run`).
         """
-        name_or_dir, trust_remote_code = released_source(name_or_dir, trust_remote_code, step=step, ema=ema,
-                                                         mesh=mesh, layout=layout)
+        name_or_dir, trust_remote_code = released_source(
+            name_or_dir, trust_remote_code, step=step, ema=ema, mesh=mesh, layout=layout,
+            kind=cls if fallback is None else None)  # The transformers forward runs it as another kind.
         if native_release(name_or_dir):
-            # A run's native release builds the model its run recorded (`saved_sources.native_source`).
             return native_source(cls, name_or_dir, mesh=mesh, layout=layout, dtype=dtype,
                                  param_dtype=param_dtype, on_host=on_host, weights=weights,
                                  max_seq_len=max_seq_len, building={
@@ -1298,16 +1291,20 @@ class _Options:
                         headers: Callable[[], Mapping[str, unread.Stored] | None]) -> None:
         """Refuse what a source routed as `routed` states it cannot serve, before any of its weights is read:
         `refuse_unread`'s options where transformers' forward runs it, DEX on DiffusionGemma or over a layer
-        the decoder its config builds lacks or extends no heads of (a decoder verified as another family's
-        is built from its tensors too, and refused then), and packed weights where it states no
-        quantization or, by its tensors' `headers` (None where it has none to read), quantizes an input they
-        would round twice."""
+        or a head the decoder its config builds lacks or does not extend (`refuse_dex`), and packed weights
+        where it states no quantization or quantizes an input they would round twice. Its tensors' `headers`
+        (None where it has none to read) tell that, and the parts a verified decoder is assembled from."""
         match routed.route:
             case TorchRoute():
                 self.refuse_unread("the transformers forward (tier 3)")
             case DiffusionGemmaRoute() if self.dex is not None:
                 raise TypeError("DiffusionGemma takes no differential extension")
             case DecoderRoute(record=fields) | WrapperRoute(wrapper={"text": fields}) if self.dex is not None:
+                from_record(CausalTransformer, {**fields, "dtype": self.dtype}).with_dex(self.dex)
+            case VerifiedRoute(verified=verified) if self.dex is not None:
+                held = headers()
+                family = verified.entry(routed.config, None if held is None else held.keys())
+                fields = verified.record(routed.config, family)
                 from_record(CausalTransformer, {**fields, "dtype": self.dtype}).with_dex(self.dex)
         if self.packed_weights:
             codec = source_quantization(routed.config)
@@ -1316,6 +1313,40 @@ class _Options:
                                  "this source states no quantization")
             if quantized_loads.rounds_inputs(codec, self.dtype) and (held := headers()) is not None:
                 quantized_loads.refuse_rounded_inputs(held, codec, self.dtype)
+
+
+class RecordedBundle(NamedTuple):
+    """The bundle a saved run's model loads as (`recorded_bundle`), and the model as that bundle holds it."""
+
+    kind: type[PretrainedDecoder | PretrainedMaskedDecoder | PretrainedBlockDecoder]
+    decoder: CausalTransformer | MultimodalTransformer | None
+    block: DiffusionGemma | None
+
+
+def recorded_bundle(run: SavedRun, model: nn.Module) -> RecordedBundle:
+    """The bundle a saved `run` of `model` loads as, off the run's record alone: a wrapper or a decoder as its
+    record builds it (`from_record`, which witnesses the class; a subclass of either, an adapter's or a
+    quantization's class over one, is one too), a masked run's its own; or a block decoder, a subclass of
+    DiffusionGemma among them. Any other model is refused."""
+    from dew.inference.tasks import BlockSettings, MaskedSettings
+
+    declared = run.objective.settings
+    try:
+        laid = from_record(MultimodalTransformer if isinstance(model, MediaWrapper) else CausalTransformer,
+                           model)
+    except ValueError as unlaid:
+        try:
+            block = from_record(DiffusionGemma, model)
+        except ValueError as error:
+            raise TypeError(f"{type(model).__name__} has no maintained exported bundle layout, neither a "
+                            f"decoder ({unlaid}) nor a block decoder ({error}); load diffusion runs with "
+                            "TextToImage.from_run") from error
+        if declared is None or not issubclass(declared, BlockSettings):
+            raise TypeError(f"a {type(model).__name__} run of {run.objective.__name__} records no block "
+                            "process to export") from unlaid
+        return RecordedBundle(PretrainedBlockDecoder, None, block)
+    masked = declared is not None and issubclass(declared, MaskedSettings)
+    return RecordedBundle(PretrainedMaskedDecoder if masked else PretrainedDecoder, laid, None)
 
 
 def _text_generation(loaded: Pretrained, sampling: Sampling | None) -> TextGeneration:
@@ -1586,7 +1617,7 @@ def load_processor(source: sources.SourceReference, model: nn.Module, *, run: st
     description = _composite_description(directory)
     component = None if description is None else description.backbone
     if component is None:
-        config, _ = _source_config(source.name, directory, source.revision, None)
+        config = _source_config(source.name, directory, source.revision)
         # The folders' configs beside it, which its media read (`_with_folders`).
         config = _with_folders(config, source if copied is None else replace(
             source, name=copied, revision=None), root)
@@ -1669,6 +1700,9 @@ def _loaded_kind(reference: sources.SourceReference, directory: Path, composite:
     # A selected GGUF file is a decoder, whatever pipeline index the repo also ships.
     pipeline = (single_file is not None or dduf_file is not None
                 or (gguf_file is None and _is_pipeline(reference.directory(directory))))
+    if gguf_file is not None and options.packed_weights:
+        raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; a GGUF "
+                         "file's blocks are dequantized as it is read")
     if options.text_only and (pipeline or composite is not None or fallback is not None):
         _no_language_model(reference.name, "composite release" if composite is not None else
                            "model the transformers forward runs" if fallback is not None else
@@ -1740,13 +1774,26 @@ def _kept_code(route: SourceRoute, remote: Path | None, config: Mapping[str, obj
     return decoder_parts.SourceCode(reference.name, root.name, auto_map, folder=reference.subfolder)
 
 
-def _source_config(name_or_dir: str | Path, directory: Path, commit: str | None,
-                   gguf_path: Path | None) -> tuple[Mapping[str, object], Mapping[str, unread.Stored] | None]:
-    """The decoder's config, and its tensors where the config came with them
-    (a GGUF file holds both); refused, naming what the source ships instead,
-    before any weight downloads when there is no config.json."""
-    if gguf_path is not None:
-        return gguf.read(gguf_path)
+def _gguf_config(source: sources.SourceReference, root: Path, name: str
+                 ) -> tuple[Mapping[str, object], Callable[[], tuple[Path, dict[str, np.ndarray]]]]:
+    """The config the GGUF file `name` of `source` states, off its header alone (`gguf.described` where only
+    the Hub holds it), and the file with its tensors, fetched and dequantized where they are asked for."""
+    held = source.held_file(root, name)
+    if held is not None:
+        config, tensors = gguf.read(held)
+        return config, lambda: (held, tensors())
+
+    def fetched() -> tuple[Path, dict[str, np.ndarray]]:
+        path = source.file(root, name)
+        return path, gguf.read(path)[1]()
+
+    with source.streamed(root, name) as stream:
+        return gguf.described(stream), fetched
+
+
+def _source_config(name_or_dir: str | Path, directory: Path, commit: str | None) -> Mapping[str, object]:
+    """The decoder's config.json; refused, naming what the source ships instead, before any weight downloads
+    where there is none."""
     if not (directory / "config.json").is_file():
         # A GGUF repo often ships none, and says which argument reads it.
         files = (sources.repo_files(str(name_or_dir), directory) if commit is not None else
@@ -1755,8 +1802,7 @@ def _source_config(name_or_dir: str | Path, directory: Path, commit: str | None,
         raise FileNotFoundError(f"{name_or_dir} has no config.json, which says what model its weights "
                                 f"are; {shipped}")
     with open(directory / "config.json") as handle:
-        config = _records.record(json.load(handle), "config.json")
-    return config, None
+        return _records.record(json.load(handle), "config.json")
 
 
 def _folders(config: Mapping[str, object]) -> tuple[str, ...]:
@@ -2073,19 +2119,24 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
 
         config_root = root
 
+        @functools.cache
+        def stored() -> Mapping[str, unread.Stored] | None:
+            return sources.stored_tensors(weight_source, config_root)
+
+        @functools.cache
         def headers() -> Mapping[str, unread.Stored] | None:
-            held = sources.stored_tensors(weight_source, config_root)
-            return None if held is None else _routed_tensors(component.own_tensors(held), routed, pinned,
-                                                             config_root, options, weights=False)
+            held = stored()
+            return None if held is None else _routed_tensors(component.own_tensors(held), component.config,
+                                                             routed, pinned, config_root, options,
+                                                             weights=False)
 
         options.refuse_unserved(routed, headers)
         forwarded = isinstance(routed.route, TorchRoute)
         reads_shared = not forwarded or bool(head_source.weight_file is None and component.tensor_prefix)
-        if not options.weights and reads_shared:
-            header_shared = sources.stored_tensors(weight_source, root)
-            if header_shared is not None:
-                shared = header_shared
-                reads_shared = False
+        own = None
+        if not options.weights and reads_shared and (listed := stored()) is not None:
+            shared, reads_shared = listed, False
+            own = None if forwarded else headers()
         if options.weights or reads_shared:
             root = weight_source.weights(root)
             directory = source.directory(root)
@@ -2093,9 +2144,12 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
                 source = replace(source, revision=root.name)
             if reads_shared:
                 shared = sources.load_shards(weight_source.directory(root))
+                if not forwarded:
+                    own = _routed_tensors(component.own_tensors(shared), component.config, routed,
+                                          source.component(component.config_folder), root, options,
+                                          weights=options.weights)
         backbone, _ = _load_native_source(
-            source, root, options, component=component,
-            tensors=None if forwarded else component.own_tensors(shared),
+            source, root, options, component=component, tensors=own,
             remote=remote, routed=routed, config_root=config_root)
     else:
         options.refuse_unread("a release without a native backbone")
@@ -2229,7 +2283,7 @@ def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping
 
     folder = Path(directory)
     description = _composite_description(folder)
-    component = (NativeComponent(_source_config(str(folder), folder, None, None)[0]) if description is None
+    component = (NativeComponent(_source_config(str(folder), folder, None)) if description is None
                  else description.backbone)
     if component is None:
         raise ValueError(f"{folder} holds a standalone readout and no native backbone")
@@ -2260,14 +2314,16 @@ def _kept_tensors(tensors: Mapping[str, unread.Stored], config: Mapping[str, obj
     return LazyTensors(kept_specs, tensors.__getitem__)
 
 
-def _routed_tensors(tensors: Mapping[str, unread.Stored], routed: RoutedSource,
+def _routed_tensors(tensors: Mapping[str, unread.Stored], stated: Mapping[str, object], routed: RoutedSource,
                     configured: sources.SourceReference, root: Path, options: _Options, *,
                     weights: bool) -> Mapping[str, unread.Stored]:
-    """`tensors`, a native source's as it stores them, as `routed`'s translation reads them, each file beside
-    them read whole or, without `weights`, by its header alone: its sidecars' and a bundle's folders' among
-    them (`configured`'s), none of a prediction depth the load discards, and a wrapper's language model's
-    alone, under its text family's names, where that is taken alone."""
+    """`tensors`, those of a native source whose own config is `stated`, as `routed`'s translation reads
+    them, each file beside them read whole or, without `weights`, by its header alone: its sidecars' and a
+    bundle's folders' among them (`configured`'s), none of a prediction depth the load discards, and a
+    wrapper's language model's alone, under its text family's names, where that is taken alone."""
     config, route, language, _ = routed
+    if mamba2.is_mamba_ssm(stated):
+        tensors = mamba2.tensors_from_mamba_ssm(tensors)
     tensors = sources.with_sidecars(tensors, decoders.sidecars(config), configured, root, weights=weights)
     if language is None and (isinstance(route, WrapperRoute) or decoders.bundles(config)):
         # A bundle's folders' tensors, read whole or, its language model alone, retained by name.
@@ -2290,7 +2346,8 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
     where the load runs it. `routed` is the route a caller decided for this config already
     (`routed_source`), a composite's for its backbone before reading its weights, which the load takes
     rather than route the config, and verify its code, again.
-    `config_root` is the snapshot the source's config was read from, which pins its own code
+    `tensors` are its tensors as that route's translation reads them (`_routed_tensors`), where the caller
+    read them. `config_root` is the snapshot the source's config was read from, which pins its own code
     (`_kept_code`): a composite's, before its weights resolve; `root` where None.
 
     Diffusers pipelines and the explicit torchax fallback have already taken
@@ -2301,44 +2358,56 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
     # Before any weights resolve: a conversion's snapshot may be another commit than the config's.
     config_root = root if config_root is None else config_root
     directory = source.directory(root)
-    gguf_path = None if gguf_file is None else source.file(root, gguf_file)
+    gguf_path = payload = None
     # The config's own folder, where a source keeps the code it names (`_kept_code`).
     configured = source if component is None else source.component(component.config_folder)
-    if component is None:
-        config, tensors = _source_config(name_or_dir, directory, commit, gguf_path)
-    else:
+    if component is not None:
         config = component.config
         directory = configured.directory(root)
-    mamba_ssm = mamba2.is_mamba_ssm(config)
-    family = config.get("model_type")
+    elif gguf_file is not None:
+        config, payload = _gguf_config(source, root, gguf_file)
+    else:
+        config = _source_config(name_or_dir, directory, commit)
+    stated, family = config, config.get("model_type")
+
+    @functools.cache
+    def stored() -> Mapping[str, unread.Stored] | None:
+        # Read once, by the refusals and by a load of shapes alone; a GGUF file states no codec to ask of it.
+        return None if gguf_file is not None else sources.stored_tensors(source, root)
+
     if routed is None:
-        listed = tensors
-
-        def headers() -> Mapping[str, unread.Stored] | None:
-            return listed if listed is not None else sources.stored_tensors(source, root)
-
         def inventory() -> Collection[str] | None:
-            held = headers()
+            held = stored()
             return None if held is None else held.keys()
 
         routed = routed_source(config, remote=remote, pinned=source, text_only=options.text_only,
                                overrides=options.overrides, prediction_depths=options.prediction_depths,
                                inventory=inventory, folders=lambda raw: _with_folders(raw, configured, root))
         options.refuse_another(name_or_dir, *_routed_kinds(routed.route))
-        options.refuse_unserved(routed, lambda: None if (held := headers()) is None else _routed_tensors(
-            held, routed, configured, root, options, weights=False))
-    config, route, language, released = routed
+    chosen = routed
+
+    @functools.cache
+    def headers() -> Mapping[str, unread.Stored] | None:
+        held = stored()
+        return None if held is None else _routed_tensors(held, stated, chosen, configured, root, options,
+                                                         weights=False)
+
+    if component is None:
+        # A composite refused its backbone's before it read a tensor (`_load_composite_source`).
+        options.refuse_unserved(chosen, headers)
+    config, route, language, released = chosen
     if isinstance(route, TorchRoute):
         return _torch_forward(configured, root, options, route.admitted), False
     if tensors is None and not options.weights:
-        tensors = sources.stored_tensors(source, root)
+        tensors = headers()
     if tensors is None:
-        root = source.weights(root)
-        directory = source.directory(root)
-        tensors = sources.load_shards(directory)
-    if mamba_ssm:
-        tensors = mamba2.tensors_from_mamba_ssm(tensors)
-    tensors = _routed_tensors(tensors, routed, configured, root, options, weights=options.weights)
+        if payload is not None:
+            gguf_path, read = payload()
+        else:
+            root = source.weights(root)
+            directory = source.directory(root)
+            read = sources.load_shards(directory)
+        tensors = _routed_tensors(read, stated, chosen, configured, root, options, weights=options.weights)
     translated = _translated(config, route, tensors, directory, options)
     model, variables, record, built, layouts, retained, export_adapter, drawn = translated.built
     quantized, scale_dtype = translated[1:]
@@ -2368,10 +2437,10 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
 
     if family == "diffusion_gemma":
         return bundle(PretrainedBlockDecoder), False
-    return bundle(_decoder_kind(record)), language is not None
+    return bundle(decoder_kind(record)), language is not None
 
 
-def _decoder_kind(record: Mapping[str, object]) -> type[PretrainedMaskedDecoder] | type[PretrainedDecoder]:
+def decoder_kind(record: Mapping[str, object]) -> type[PretrainedMaskedDecoder] | type[PretrainedDecoder]:
     """The kind a translated decoder's `record` loads as. The masked-diffusion families' attend both ways and
     reserve a mask id to denoise; a wrapper's nests its decoder's."""
     masked = record.get("causal") is False and record.get("mask_token_id") is not None
@@ -2387,7 +2456,7 @@ def _routed_kinds(route: SourceRoute) -> tuple[type[Pretrained], ...]:
         case DiffusionGemmaRoute():
             return (PretrainedBlockDecoder,)
         case DecoderRoute(record=record):
-            return (_decoder_kind(record),)
+            return (decoder_kind(record),)
         case WrapperRoute():
             return (PretrainedDecoder,)
         case VerifiedRoute():

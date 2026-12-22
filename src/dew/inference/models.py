@@ -98,11 +98,15 @@ class SavedModel(SavedRunTask):
 
     @classmethod
     def source_kind(cls, run: SavedRun) -> type[Pretrained]:
-        """Refused: a model's own release (a JEPA encoder's, a policy's) is its model alone, which
-        `dew.pipeline` loads (`from_pretrained`); no source bundle states it for another run to start from
-        (`ReleasedTask.source_kind`)."""
-        raise ValueError(f"the native release of a {run.objective.__name__} run is its model, which "
-                         "dew.pipeline loads; a run starts from no such release")
+        """Its model's bundle, where one holds it (`recorded_bundle`: a decoder's); refused of any other, a
+        JEPA encoder's or a policy's, a model alone, which `dew.pipeline` loads (`from_pretrained`)."""
+        from dew.interop.pretrained import recorded_bundle
+
+        try:
+            return recorded_bundle(run, saved_model(run.record, None).build()).kind
+        except TypeError as unheld:
+            raise ValueError(f"a {run.objective.__name__} run's release is its model, which dew.pipeline "
+                             "loads; a run starts from no such release") from unheld
 
     @classmethod
     def from_pretrained(cls, directory: str | Path, *, mesh: MeshSpec | Mesh | None = None,
