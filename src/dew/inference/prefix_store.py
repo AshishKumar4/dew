@@ -88,6 +88,10 @@ def next_read(fetches: Iterable[Fetch | None]) -> None:
         wait(reading, return_when=FIRST_COMPLETED)
 
 
+class NoRoom(OSError):
+    """A store with no room for an entry, whatever gives way."""
+
+
 class Opening(NamedTuple):
     """A directory of `store` found and ready to be read and written (`PrefixStore.opening`)."""
 
@@ -111,6 +115,8 @@ class PrefixStore:
         self.room = room
         self.dropped = 0
         """The entries not written, the store having no room for them as they came."""
+        self._full = False
+        """Whether an entry found no room on the disk, which is said once."""
         self._identity = ""
         self._leaves: Mapping[Kind, list[tuple[tuple[int, ...], np.dtype]]] = {}
         """`Opening.leaves` of the directory in use."""
@@ -246,6 +252,10 @@ class PrefixStore:
                         file.write(part)
                     file.write(checksum.to_bytes(CHECKED, "little"))
             self._held.add(name)
+        except NoRoom as failure:
+            if not self._full:
+                self._full = True
+                _log.warning("%s: entries are kept again once it has some", failure)
         except OSError as failure:
             _log.warning("a prefix entry was not stored: %s", failure)
         finally:
@@ -253,9 +263,9 @@ class PrefixStore:
 
     def _cleared(self, size: int, temporary: os.PathLike[str]) -> None:
         """Take `size` more bytes of the store for the file `temporary`, once the entries least recently read,
-        of every server's directory, gave way to them: an `OSError` where they leave no room. Every server
-        that shares the store counts in one record under one lock, each write its bytes before it writes them
-        and its file as long as it will be, so another's walk counts them too. A write that failed or a file
+        of every server's directory, gave way to them: `NoRoom` where they leave none. Every server that
+        shares the store counts in one record under one lock, each write its bytes before it writes them and
+        its file as long as it will be, so another's walk counts them too. A write that failed or a file
         removed since leaves the record more than the store holds, never less, and the next walk counts it
         again. An eviction leaves an eighth of the store free, so a full one walks its files once in that many
         bytes written."""
@@ -269,17 +279,17 @@ class PrefixStore:
             except (FileNotFoundError, ValueError):
                 held = None
             if held is None or size > spare or (self.most is not None and held + size > self.most):
-                held, most = self._evicted(size, spare)
+                held, most = self._evicted(size, spare, Path(temporary))
                 if held + size > most:
                     write_atomically(record, str(held), durable=False)
-                    raise OSError(errno.ENOSPC, "the prefix store has no room for an entry", str(self.path))
+                    raise NoRoom(errno.ENOSPC, "the prefix store has no room for an entry", str(self.path))
             os.truncate(temporary, size)
             write_atomically(record, str(held + size), durable=False)
 
-    def _evicted(self, size: int, spare: int) -> tuple[int, int]:
+    def _evicted(self, size: int, spare: int, writing: Path) -> tuple[int, int]:
         """The bytes the store's files hold and the most they may, the disk having `spare` more to give, once
-        those least recently read gave way where `size` more do not fit."""
-        files = sorted(_files(self.path))
+        those least recently read gave way where `size` more, the file `writing`'s, do not fit."""
+        files = sorted(found for found in _files(self.path) if found[-1] != writing)
         held = sum(found for _, found, _ in files)
         most = held + spare if self.most is None else min(self.most, held + spare)
         if held + size > most:

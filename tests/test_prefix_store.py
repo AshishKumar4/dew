@@ -330,6 +330,18 @@ def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
     assert store.wants("page", b"c") and not store.wants("page", b"b")
 
 
+def test_a_store_of_one_entry_holds_the_last_one_written(tmp_path):
+    """A store with room for one entry and a little more: each entry written takes the place of the one before,
+    and is not itself what gives way."""
+    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
+    store = PrefixStore(tmp_path, 4 * 4 + 4 + 1, room=8)
+    store.use(store.opening("0" * 32, shapes))
+    for entry in range(3):
+        store.put("page", bytes([entry]), [np.full((4, 4), entry, np.uint8)])
+        store.flush()
+        assert [path.name for path in (tmp_path / ("0" * 32)).iterdir()] == [f"page-{entry:02x}"]
+
+
 def test_servers_that_share_a_store_hold_it_to_its_bytes_and_leave_other_files_alone(tmp_path):
     """Two stores over one directory, each bounded at five entries' bytes and writing eight in turn with the
     other, hold no more than five between them, and evict no file of anyone else's under the path they were
