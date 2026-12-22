@@ -107,10 +107,13 @@ def pad_rotary(angles: tuple[jax.Array, jax.Array] | None, padded_tokens: int
 
 
 def rotary_stage_columns(spec: RotarySpec | None, share_width: int, dtype) -> int:
-    """SMEM staging column width for a placed store applying `spec` (`owns_rotary`, `_dkv_allocations`)."""
+    """SMEM staging column width for a placed store applying `spec` (`owns_rotary`, `_dkv_allocations`):
+    capped at 32 columns when `spec` is present so `bf16` rotary stores match `f32`'s 16-reg-per-tile
+    register footprint instead of holding 64-column `[rows, 64]` partner + angle tiles live together."""
     stage = stores.staged_columns(share_width, (dtype,))
     if spec is None:
         return stage
+    stage = min(stage, 32)
     tile = min(stage, swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, stage)))
     if (spec.count < tile and spec.count >= 16 and spec.count & (spec.count - 1) == 0
             and stage % spec.count == 0):

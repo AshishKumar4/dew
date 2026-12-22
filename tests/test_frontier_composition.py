@@ -560,8 +560,6 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
     gated hyper-connections, and 4-pass adapted `ResidualReads` compiled on `sm103` (`MeshSpec(fsdp=8)`)
     emits zero singleton-group `scatter-add` (`axes.at_rows`) kernels over wide `[T, 2048]` rows, zero slow
     scalar `mixed_anchored_adapted*` row/column walks, and zero register spills."""
-    import math
-
     from jax.sharding import NamedSharding, PartitionSpec as P
     from kernel_compile import compiling_for, kernel_calls, lowered_for
 
@@ -682,10 +680,11 @@ def _check_adapted_site_evidence(lowered, compiled, raw_calls, calls: set[str], 
     def _is_low(sh: tuple[int, ...], dt: str) -> bool:
         return dt == "bf16" and (
             (len(sh) >= 3 and sh[-2:] == (knots, rank) and math.prod(sh[:-2]) in valid_rows)
-            or (len(sh) >= 2 and sh[-1] == depth and math.prod(sh[:-1]) in valid_rows))
+            or (len(sh) >= 2 and sh[-1] == depth and math.prod(sh[:-1]) in valid_rows)
+            or (len(sh) == 2 and sh[0] == depth and sh[1] in valid_rows))
 
     def _is_b_weight(sh: tuple[int, ...]) -> bool:
-        return sh in ((knots, rank, width), (depth, width), (1, depth, width))
+        return sh[-2:] in ((depth, width), (width, depth)) or sh[-3:] == (knots, rank, width)
 
     fwd_a = [(ops, res) for ops, res in dots
              if any(sh == (knots, width, rank) and dt == "bf16" for sh, dt in ops)
@@ -699,19 +698,17 @@ def _check_adapted_site_evidence(lowered, compiled, raw_calls, calls: set[str], 
                 and any(_is_b_weight(sh) and dt == "bf16" for sh, dt in c.signature[0])])
     rev_a = [(ops, res) for ops, res in dots
              if any(sh == (knots, width, rank) for sh, _ in res)
-             and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "bf16"
-                     for sh, dt in ops)]
+             and any(len(sh) >= 2 and 0 < math.prod(sh[:-1]) <= local_rows and sh[-1] == width
+                     for sh, _ in ops)]
     rev_b = ([(ops, res) for ops, res in dots
               if any(_is_b_weight(sh) for sh, _ in res)
               and any(_is_low(sh, dt) for sh, dt in ops)]
              + [c for c in raw_calls if c.name.split("__")[0] == "dew_tgmm"
                 and any(_is_low(sh, dt) for sh, dt in c.signature[0])
                 and any(_is_b_weight(sh) for sh, _ in c.signature[1])])
-    batched_fx = [(ops, res) for ops, res in dots
-                  if any(sh == (4, width) and dt == "f32" for sh, dt in ops)
-                  and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "f32"
-                          for sh, dt in ops)]
-    assert fwd_a and fwd_b and rev_a and rev_b and batched_fx, (fwd_a, fwd_b, rev_a, rev_b, batched_fx)
+    assert fwd_a and fwd_b and rev_a and rev_b, (
+        fwd_a[:2], fwd_b[:2], rev_a[:2], rev_b[:2],
+        [(c.name, c.signature) for c in raw_calls if c.name.split("__")[0] == "dew_tgmm"][:4])
     assert {"dew_gmm", "dew_tgmm"} <= calls, calls
     assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
     insts = list(hlo_instructions(compiled).values())

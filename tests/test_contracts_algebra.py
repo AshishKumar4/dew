@@ -426,7 +426,7 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
     w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16, sharding=on_gpu)
     res = jax.ShapeDtypeStruct((1, 128, 2048), jnp.bfloat16, sharding=on_gpu)
 
-    def settled_count(is_settled: bool) -> int:
+    def settled_count(*, is_settled: bool) -> int:
         with (compiling_for("sm90", mesh), generation.chosen(grouped_matmul="mosaic"),
               generation.routes() as routes):
             compiled = program.executable(x, w, res, is_settled=is_settled)
@@ -438,8 +438,8 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
                    for comp in hlo.walk(module).computations for each in comp.instructions
                    if each.opcode == "custom-call")
 
-    assert settled_count(True) > 0
-    assert settled_count(False) == 0
+    assert settled_count(is_settled=True) > 0
+    assert settled_count(is_settled=False) == 0
 
 
 PLACED = ("called in a block", "in none", "pulled back in a block",

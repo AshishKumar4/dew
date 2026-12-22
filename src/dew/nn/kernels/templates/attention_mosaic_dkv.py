@@ -134,6 +134,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     # Each copy of a key's gradient its own stage (`key_copies`).
     keyed = any(kind is Kind.KEY for kind, _ in params)
     out_width, value_out = width // columns, value_width // columns
+    dq_out_width = stores.staged_columns(out_width, (jnp.float32,)) if family.places_on_role else out_width
     if family.places_on_role and not whole:
         out_width = rotary_stage_columns(key_rotary, out_width, dk_dtype)
         value_out = (out_width if value_width == width and dk_dtype == dv_dtype
@@ -159,7 +160,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
                                 "douts": ((block_q, value_width), dtype)}
     if config.fused:
         scoped += _fused_dq_allocations(family, consumers, block_k, rows, width if dq_columns is None
-                                        else dq_columns, out_width, dtype)
+                                        else dq_columns, dq_out_width, dtype)
     if config.staged_logits:
         # One slot's queries taken by the power, which the first consumer stages for every consumer's share,
         # and the two turns that order its writes against their products' reads (`_staged_logits`): the
@@ -506,7 +507,8 @@ def dq_reader_rungs(config: BackwardTiles, query, target: targets.GpuTarget) -> 
     pool = resources.entry_registers(warpgroups) * warpgroups
     held = (pool - reader - lowered) // consumers // step * step
     least = (start - step) // 2 + step
-    for raised in range(lowered + step, held + 1, step):
+    max_raised = min(resources.raise_ceiling(), pool - consumers * held - least)
+    for raised in range(lowered + step, max_raised + 1, step):
         # The reader what the held compute warpgroups and the raised lowered one leave it, at most its own.
         if least <= (given := min(reader, pool - consumers * held - raised)):
             yield dataclasses.replace(config, reader=given, lowered=raised)

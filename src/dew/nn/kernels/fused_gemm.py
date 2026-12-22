@@ -72,7 +72,7 @@ from dew.nn.kernels import (
 from dew.nn.kernels.gemm_xla import as_tuple
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
-from dew.nn.kernels.templates import emission, swizzling
+from dew.nn.kernels.templates import bodies, emission, swizzling
 from dew.nn.kernels.templates.gemm import (
     gather_rows,
     locality,
@@ -138,9 +138,10 @@ def product(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None = None
         out = xla_products.placed_ragged_dot(values, matrices, group_sizes, precision=precision,
                                              preferred_element_type=declared[1])
         return gemm.scattered(out, scatter)
+    settled_rhs = bodies.is_settled(rhs)
     fusible = fuser.fusible(output_fusion_prefix=True)(
         functools.partial(_product, transpose_rhs, interpret_on_cpu, group_sizes is None,
-                          gather is not None, scatter is not None, declared))
+                          gather is not None, scatter is not None, declared, settled_rhs))
     args = (lhs, rhs, *(() if group_sizes is None else (group_sizes,)),
             *(() if gather is None else (gather,)), *(() if scatter is None else (scatter,)))
     with gemm.unbuilt() if _FUSING.get() else contextlib.nullcontext():
@@ -173,7 +174,7 @@ def _discover(region, inputs):
 def _fuse(region, inputs):
     fusing = _FUSING.set(True)
     try:
-        return fuser.fuse(region)(*inputs)
+        return fuser.fuse(bodies.settled_through(region, inputs))(*inputs)
     finally:
         _FUSING.reset(fusing)
 
@@ -611,7 +612,7 @@ def _indexed_rows(sides: tuple[Side, ...], table: jax.Array) -> tuple[Side, ...]
 
 
 def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gather: bool, has_scatter: bool,
-             declared: tuple, *fusions):
+             declared: tuple, settled_rhs: bool, *fusions):
     """The fusible product: its operands from their fusions, its consumers (`fusions`' last) as the
     template's epilogue where the kernels take them tile by tile, after its product in XLA otherwise,
     reading it as `declared` (its precision and result dtype, `product`)."""
@@ -637,12 +638,16 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     operand_bytes = float(rows_count * lhs.shape[-1] * lhs.dtype.itemsize + rhs.size * rhs.dtype.itemsize)
     collected = _PRICED.get()
 
+    def _settled():
+        return bodies.settled(rhs) if settled_rhs else contextlib.nullcontext()
+
     def bare(**hooks):
         # The product as its unfused path launches it, at its declared result, with `hooks`.
-        return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
-                         precision=precision, gather=gather, scatter=scatter, compute=compute,
-                         interpret_on_cpu=interpret_on_cpu,
-                         stages=stages if hooks or compute is not None else (), **hooks)
+        with _settled():
+            return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
+                             precision=precision, gather=gather, scatter=scatter, compute=compute,
+                             interpret_on_cpu=interpret_on_cpu,
+                             stages=stages if hooks or compute is not None else (), **hooks)
 
     def weighed(call):
         # `call()`'s value, whether its launch keeps the residency of the same launch of the bare product
@@ -700,11 +705,12 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
 
     def hooked():
         # A last stage's stores (its codes, its partials) no product's: the launch sums as the product does.
-        return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, epilogue=Hook(epilogue, sides),
-                         out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
-                         out_dtypes=dtypes if several else None, precision=precision, compute=compute,
-                         gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
-                         named=(None,) * outputs + names, stages=(Choice.GEMM_EPILOGUE, *stages), **prologue)
+        with _settled():
+            return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, epilogue=Hook(epilogue, sides),
+                             out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
+                             out_dtypes=dtypes if several else None, precision=precision, compute=compute,
+                             gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
+                             named=(None,) * outputs + names, stages=(Choice.GEMM_EPILOGUE, *stages), **prologue)
 
     if collected is None:
         consumed = hooked()

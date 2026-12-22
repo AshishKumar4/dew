@@ -13,7 +13,6 @@ from typing import Protocol
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import rime as _rime
 
 from dew._rime import (

@@ -933,7 +933,7 @@ def _adapted_shift_pulled(
     low_flat = low.reshape(tokens, knots * rank)
     b_flat = b_m.astype(compute).reshape(knots * rank, width)
     if need_b:
-        sizes_t = np.asarray([tokens], np.int32) if use_shifted else None
+        sizes_t = jnp.asarray([tokens], jnp.int32) if use_shifted else None
         b_bar = gemm.gemm_t(
             low_flat.astype(grad_dtype), d_out_narrow.astype(grad_dtype), sizes_t,
             out_dtype=b_m.dtype, interpret_on_cpu=interpret is not None)[0].reshape(b_m.shape)
@@ -1020,8 +1020,12 @@ def adapted_shift_bound(
     stated = isinstance(starts, tuple)
     starts_arr = jnp.asarray(starts, wide).reshape(1, n)
     state_flat = None if (shifted_partial or state is None) else flat(state)
-    out_dtype = jnp.dtype(
-        sources[-1].state.dtype if shifted_partial else (wide if state is None else state.dtype))
+    if shifted_partial:
+        last_source = sources[-1]
+        assert isinstance(last_source, mixed_sources.Partial)
+        out_dtype = jnp.dtype(last_source.state.dtype)
+    else:
+        out_dtype = jnp.dtype(wide if state is None else state.dtype)
     fixed_flat = (None if fixed_scores is None
                   else jnp.asarray(fixed_scores, wide).reshape(tokens, fixed_scores.shape[-1]))
     pre = 0 if fixed_flat is None else fixed_flat.shape[-1]
