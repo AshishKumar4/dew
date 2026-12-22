@@ -406,7 +406,7 @@ class _Masking(NamedTuple):
     each query's own, the keys it reads alone in their slots' order (a QSA call's kept keys, `_gathered`),
     which its decode route reads as a cache's lengths, a query a row."""
 
-    def within(self, slots: int) -> "_Masking":
+    def within(self, slots: int) -> _Masking:
         """A cached call over its cache's first `slots` slots alone, where its rows' keys lie
         (`kv_cache.reaching`): each operand of a slot's cut there, so a selection formed over those slots is
         of the keys beside it. A reach short of the cache holds at most half of it, so its copy reads no more
