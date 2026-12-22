@@ -62,8 +62,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   device, where the layer copied the whole table at every step and no other weight was packed or scanned. A
   server reloads new weights into the same place.
 - A served step that reads fewer slots than its cache holds runs with DeepSeek V3.2's sparse latent attention
-  over pages, which had no trace, and scores GLM-5.3-Flash's pools over those slots alone: a latent layer's
-  selection is formed over the slots its keys are read at.
+  over pages and with a QSA model under an adapter over a dense cache, neither of which had a trace, and
+  scores GLM-5.3-Flash's pools over those slots alone: a layer's selection is formed over the slots its keys
+  are read at.
 - Kernels traced in a served step, a decision model's or a watched training step, or a wrapped Torch model keep
   the prices, verdicts and lowerings other processes stored, and go to lowering workers: a setting those steps
   make for their own layers left every kernel in them priced and lowered again in each process. A setting

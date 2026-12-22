@@ -409,6 +409,22 @@ class _Masking(NamedTuple):
     """The slots `[B, S, K]` of its row's cache each query reads alone, in their order (a QSA call's kept
     keys, `_kept_read`)."""
 
+    def within(self, slots: int) -> _Masking:
+        """A cached call over its cache's first `slots` slots alone, where its rows' keys lie
+        (`kv_cache.reaching`), its keys, values and every operand of a slot's cut there: a selection written
+        out as a mask over those slots is of the keys beside it."""
+        if self.key.shape[-3] <= slots:
+            return self
+
+        def cut(x):
+            return None if x is None else x[..., :slots]
+
+        documents = (self.documents._replace(key=cut(self.documents.key))
+                     if isinstance(self.documents, CrossDocuments) else self.documents)
+        return self._replace(key=self.key[:, :slots], value=self.value[:, :slots], mask=cut(self.mask),
+                             cursor=cut(self.cursor), documents=documents, key_places=cut(self.key_places),
+                             valid=cut(self.valid), groups=_Groups(*map(cut, self.groups)))
+
 
 ATTENTION_AXES: dict[str, LogicalAxes] = {
     "q_proj": ("embed", "heads"),
@@ -1566,6 +1582,10 @@ class CausalSelfAttention(nn.Module):
                             kept=x.size * x.dtype.itemsize)
             return masking._replace(runs=bits)
 
+        if store is not None:
+            # A selection written out as a mask (a layer some interceptor watches, an adapter's; one whose
+            # weights are observed or biased), as wide as the slots its keys are read at.
+            masking = masking.within(keys.shape[1])
         groups = masking.groups
         visible = dense_visibility(masking.mask, masking.documents, masking.causal, masking.window,
                                    masking.valid, masking.runs, places, masking.key_places, S, keys.shape[1],
