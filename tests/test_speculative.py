@@ -318,10 +318,40 @@ temperature that spreads the tiny decoder's chances over every token, so each pa
 to be counted (`sampling_gate.FEWEST_EXPECTED`)."""
 
 
-def pair_law(model):
+@pytest.mark.parametrize("plan, top", [(Speculative(block=3), None), (Speculative(block=3), 5),
+                                       (Speculative(block=4, price=0.1), None)],
+                         ids=["whole", "top-k", "priced"])
+def test_a_blocks_first_two_tokens_are_drawn_as_the_target_draws_them(plan, top):
+    """Speculation changes how a token is drawn, never its law: a block's first two tokens, the target's
+    own draw and the one its draft proposed after it (accepted at the ratio of the two distributions or
+    replaced from their difference), are drawn as the target alone draws them, the pair at the chance the
+    target's float64 run gives the first token times the second's given it, over every pair of a 13-token
+    vocabulary, or of the likeliest `top` a top-k keeps (the sampling gate); and so where a row drafts by its
+    own depth, short of the plan's block. The draft is the model's own prediction depth, untrained, so it
+    proposes off the target's law and the acceptance has to undo it."""
+    from sampling_gate import assert_draws_as_declared
+
+    model = predictor()
+    prompt, params, chances = pair_law(model, top)
+    vocab, kept = model.vocab_size, chances > 0
+    rows = jnp.broadcast_to(prompt, (LAW_ROWS, 3))
+
+    def counts(seed):
+        drawn = generate(model, params, rows, 2, key=jax.random.key(seed),
+                         sampling=Sampling(temperature=LAW_TEMPERATURE, top_k=top, strategy=plan))
+        tokens = np.asarray(drawn.tokens)[:, 3:5]
+        pairs = np.bincount(tokens[:, 0] * vocab + tokens[:, 1], minlength=vocab * vocab)
+        assert not pairs[~kept].any()
+        return pairs[kept]
+
+    assert_draws_as_declared(counts, chances[kept], "a speculative block's first two tokens", seeds=LAW_SEEDS)
+
+
+def pair_law(model, top: int | None = None):
     """A prompt of three tokens, `model`'s parameters drawn over it, and the chance of each pair of the
     two tokens after it (`[V * V]`, the first's id times V plus the second's) at `LAW_TEMPERATURE`, from
-    the model's float64 run: the law a speculative strategy's first two draws are held to."""
+    the model's float64 run, of its likeliest `top` tokens where given: the law a speculative strategy's
+    first two draws are held to."""
     from reference_error import widened
 
     prompt = jnp.asarray([[1, 2, 3]], jnp.int32)
@@ -329,9 +359,14 @@ def pair_law(model):
     vocab = model.vocab_size
     with jax.enable_x64(new_val=True):
         wide, wide_params = model.clone(dtype=jnp.float64), widened(params)
-        first = jax.nn.softmax(wide.apply(wide_params, prompt)[0, -1] / LAW_TEMPERATURE)
+
+        def chances(scores):
+            least = -jnp.inf if top is None else jax.lax.top_k(scores, top)[0][..., -1:]
+            return jax.nn.softmax(jnp.where(scores < least, -jnp.inf, scores) / LAW_TEMPERATURE, axis=-1)
+
+        first = chances(wide.apply(wide_params, prompt)[0, -1])
         pairs = jnp.concatenate([jnp.broadcast_to(prompt, (vocab, 3)), jnp.arange(vocab)[:, None]], axis=1)
-        second = jax.nn.softmax(wide.apply(wide_params, pairs)[:, -1] / LAW_TEMPERATURE, axis=-1)
+        second = chances(wide.apply(wide_params, pairs)[:, -1])
         return prompt, params, np.asarray(first[:, None] * second).reshape(-1)
 
 
