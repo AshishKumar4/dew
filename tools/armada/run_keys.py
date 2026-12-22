@@ -980,8 +980,14 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             ran = {**ran, "depends": None if inputs_ is None or wrote else inputs_}
         judged = ran["depends"] if row_.get("inline") else site_inputs(python, row_["name"], ran["depends"])
         # A check-1 site's map task is never reused (ci.py's `unrun`): its inputs are its judge's, kept among
-        # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day).
+        # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day). A red
+        # one ended its judge's epoch (`revocation`), so what it ran on is kept as that row's evidence, by the
+        # judge's split: by its own, every judge would read as run on other inputs than it.
         if site is not None and site["start"] is not None:
+            if began and ran["depends"] is not None:
+                judge = _site_judge(python, row_["name"])
+                kept_evidence(python, judge, began, ran["depends"], part_digests(
+                    key_parts(name, parsed_row(judge)[2], ran["depends"])), token, until)
             continue
         if ran["depends"] is not None and judged is None:
             why.append("its check-1 site's judge ran over map tasks not drawn whole")
