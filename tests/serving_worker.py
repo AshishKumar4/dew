@@ -1,6 +1,7 @@
 """One process of a pool serving text through one `Server` over a mesh that spans the pool, driven by
-tests/test_serving.py's test_a_server_over_a_pool_draws_what_each_request_draws_alone. It records what it
-drew into --out and asserts nothing, so the invariants stay in the test that reads the file back.
+tests/test_serving_room.py's test_a_server_over_a_pool_draws_what_each_request_draws_alone, or alone over its
+own device (tests/test_prefix_store.py). It records what it drew into --out and asserts nothing, so the
+invariants stay in the test that reads the file back.
 """
 
 from __future__ import annotations
@@ -37,9 +38,13 @@ def mode_pooled_server(args) -> dict:
     else:
         bound = serving_task()
         bound = bound.bind(initialized(bound.model, key=3))
+    # Every device in the mesh as they come, or each process's in turn with the others'.
+    devices = None if not args.interleaved else [device for each in zip(*(
+        [device for device in jax.devices() if device.process_index == process]
+        for process in range(processes)), strict=True) for device in each]
     if args.fsdp_size > 1:
         with boxed(decoder_axes(bound.model)):
-            bound = bound.bind(place(bound.variables, MeshSpec(fsdp=args.fsdp_size),
+            bound = bound.bind(place(bound.variables, MeshSpec(fsdp=args.fsdp_size).build(devices),
                                      Layout(min_shard=1, tolerance=1.0)))
     paged = {"cache": PagedKV(page_size=4, pages=128, prefix_cache=True)} if args.paged else {}
     server = Server.from_task(bound, slots=4 * args.fsdp_size, capacity=128, admission=2 * args.fsdp_size,
@@ -71,10 +76,42 @@ def mode_pooled_server(args) -> dict:
                       for index, generation in drawn}}
 
 
-MODES = {"pooled_server": mode_pooled_server}
+def mode_lone_store(args) -> dict:
+    """The first process alone serves over its own device, its prefixes kept in a store beside --out, reloads
+    other weights and serves them; the other takes part in nothing."""
+    import jax
+    from model_support import initialized, serving_task
+
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import PagedKV
+    from dew.inference.serving_rows import PagedRows
+
+    if jax.process_index():
+        return {}
+    bound = serving_task()
+    path = args.out.parent / "prefixes"
+    with jax.default_device(jax.local_devices()[0]):
+        server = Server.from_task(bound, slots=2, capacity=128, cache=PagedKV(
+            page_size=4, pages=64, prefix_cache=True, prefix_store=path))
+        for variables in (None, initialized(bound.model, key=3)):
+            if variables is not None:
+                server.reload(variables)
+            for _ in range(2):
+                server.submit(PROMPTS[7], BUDGETS[7], key=0)
+                server.run()
+            assert isinstance(server.rows, PagedRows)
+            store = server.rows.pages[0].store
+            assert store is not None
+            store.flush()
+    directories = [each for each in path.iterdir() if each.is_dir()]
+    return {"shared": server.prefix_hits, "directories": len(directories)}
+
+
+MODES = {"pooled_server": mode_pooled_server, "lone_store": mode_lone_store}
 
 
 if __name__ == "__main__":
     parser = worker_parser(MODES, __doc__)
     parser.add_argument("--paged", action="store_true")
+    parser.add_argument("--interleaved", action="store_true")
     serve_mode(MODES, parser.parse_args())

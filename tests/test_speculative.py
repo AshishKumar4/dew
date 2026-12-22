@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 from jax.experimental import checkify
 from model_support import attending, decoder
+from reference_error import assert_rows_near
 
 from dew.sampling import Sampling, Speculative, TreeShape, TreeSpeculative, generate
 
@@ -363,6 +364,84 @@ def test_a_blocks_first_two_tokens_are_drawn_as_the_target_draws_them(plan, top)
     assert_draws_as_declared(counts, chances[kept], "a speculative block's first two tokens", seeds=LAW_SEEDS)
 
 
+@pytest.mark.parametrize("top, p", [(3, None), (3, 0.7), (1, None), (13, None)])
+def test_a_draft_of_a_chains_few_tokens_and_what_a_rejection_draws_make_the_targets_law(top, p):
+    """A draft under a top-k proposes among exactly `k` tokens, the first places of scores tied at the cutoff,
+    where the target keeps every one tied: taken at the ratio of the two and replaced, where turned down, by
+    the target's less the draft's (`strategies.less`), each token comes at the target's own chance (arXiv
+    2211.17192, algorithm 1), over scores of a few values, most of them tied, and with a top-p after it. A
+    row that turned none down reads the target's own."""
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState, TopK, TopP
+    from dew.sampling.strategies import less
+
+    transforms = decoding.chain(decoding.components([TopK(top), *([] if p is None else [TopP(p)])]))
+    scores = np.random.default_rng(0).integers(0, 4, (2, 64, 13)).astype(np.float32) / 2
+    step = StepState(jnp.zeros((64, 1), jnp.int32), jnp.ones((64, 1), bool), jnp.zeros(64, jnp.int32),
+                     jnp.ones(64, bool), jax.random.split(jax.random.key(0), 64))
+    target, kept = transforms(step, jnp.asarray(scores[0])), transforms.kept(step, jnp.asarray(scores[1]))
+    assert kept is not None and kept.ids.shape == (64, top)
+    q = np.zeros((64, 13))
+    np.put_along_axis(q, np.asarray(kept.ids), np.asarray(jax.nn.softmax(kept.scores), np.float64), axis=1)
+    law = np.asarray(jax.nn.softmax(target), np.float64)
+    taken = np.minimum(q, law)
+    replaced = np.asarray(jax.nn.softmax(less(target, kept, jnp.ones(64, bool))), np.float64)
+    assert_rows_near(taken + (1 - taken.sum(axis=1, keepdims=True)) * replaced, law, "a block's law",
+                     scaled=1e-6)
+    np.testing.assert_array_equal(less(target, kept, jnp.zeros(64, bool)), target)
+
+
+@pytest.mark.parametrize("top", [1, 3, 13])
+def test_a_rejection_with_nothing_left_of_the_target_draws_as_the_target(top):
+    """A draft alike to the target leaves nothing of it once taken away, or a rounding's sliver of some token
+    of its own, so a row a rounding rejects in still holds a distribution over the target's tokens to draw
+    from, the target's own where nothing at all is left, as a one-token draft leaves."""
+    from dew._distributions import wellformed
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState, TopK
+    from dew.sampling.strategies import less
+
+    transforms = decoding.chain([TopK(top)])
+    rng = np.random.default_rng(0)
+    # No two scores of a row alike, so the target keeps the draft's own tokens and none beside them.
+    scores = jnp.asarray(rng.permuted(np.tile(np.arange(13, dtype=np.float32) / 3, (64, 1)), axis=1))
+    step = StepState(jnp.zeros((64, 1), jnp.int32), jnp.ones((64, 1), bool), jnp.zeros(64, jnp.int32),
+                     jnp.ones(64, bool), jax.random.split(jax.random.key(0), 64))
+    target, kept = transforms(step, scores), transforms.kept(step, scores)
+    assert kept is not None
+    alike = kept._replace(scores=jnp.take_along_axis(target, kept.ids, axis=1))
+    replaced = less(target, alike, jnp.ones(64, bool))
+    assert jnp.all(wellformed(replaced))
+    assert not jnp.any(jnp.isfinite(replaced) & ~jnp.isfinite(target))
+    if top == 1:
+        np.testing.assert_array_equal(replaced, target)
+
+
+def test_a_draft_under_a_top_k_draws_among_its_few_tokens():
+    """A block of four under a top-k draws noise for the vocabulary twice, the target's first token and the
+    one that ends the block, and for each candidate its draft proposes over the `k` alone; without a top-k,
+    for every one of them over the vocabulary."""
+    from jax.core import ShapedArray
+
+    from dew.nn import programs
+    from dew.sampling.decoding import TopK
+
+    model = predictor()
+    prompt = jnp.asarray([[1, 2, 3]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompt)
+
+    def widths(*logits) -> list[int]:
+        block = block_program(model, params, prompt.shape, Speculative(block=4), logits)
+        traced = jax.make_jaxpr(block)(prompt)
+        drawn = [equation.outvars[0].aval for equation in programs.equations(traced.jaxpr)
+                 if equation.primitive.name == "random_bits"]
+        return [bits.shape[-1] for bits in drawn if isinstance(bits, ShapedArray) and bits.shape]
+
+    few, whole = widths(TopK(5)), widths()
+    assert few.count(model.vocab_size) == 2 and few.count(5) == 3, few
+    assert whole.count(model.vocab_size) == 5, whole
+
+
 def pair_law(model, top: int | None = None):
     """A prompt of three tokens, `model`'s parameters drawn over it, and the chance of each pair of the
     two tokens after it (`[V * V]`, the first's id times V plus the second's) at `LAW_TEMPERATURE`, from
@@ -493,9 +572,10 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
 
 
-def one_block(model, params, prompts, plan, logits, *, depths=None, budget: int = 4):
-    """One speculative block of `prompts`' rows under the chain `logits`, each row drafting as deep as
-    `depths` says where given: its tokens `[rows, block + 1]` and which of them it emitted."""
+def block_program(model, params, shape, plan, logits, *, depths=None, budget: int = 4):
+    """One speculative block of a prompt's rows, `shape` of them by their width, under the chain `logits`,
+    each row drafting as deep as `depths` says where given, as a function of the prompts: its checks' error,
+    its tokens `[rows, block + 1]` and which of them it emitted."""
     from dew.nn.inputs import ModelInputs
     from dew.sampling import decoding
     from dew.sampling.decoding import StepState
@@ -504,7 +584,7 @@ def one_block(model, params, prompts, plan, logits, *, depths=None, budget: int 
 
     transforms, finishing, _ = Sampling(logits=logits, strategy=plan).components()
     ops = decode_ops(model, params, 0, drafting_depths(model, plan))
-    rows, width = prompts.shape
+    rows, width = shape
 
     def drawn(prompts):
         state, real = prefill_state(model, params, ModelInputs(prompts), ops)
@@ -521,7 +601,13 @@ def one_block(model, params, prompts, plan, logits, *, depths=None, budget: int 
                            decoding.finish(finishing), budget)
         return block.tokens, block.kept
 
-    error, (tokens, kept) = jax.jit(checkify.checkify(drawn, errors=checkify.user_checks))(prompts)
+    return checkify.checkify(drawn, errors=checkify.user_checks)
+
+
+def one_block(model, params, prompts, plan, logits, *, depths=None):
+    """The tokens and the emitted ones of `block_program` over `prompts`."""
+    program = block_program(model, params, prompts.shape, plan, logits, depths=depths)
+    error, (tokens, kept) = jax.jit(program)(prompts)
     error.throw()
     return np.asarray(tokens), np.asarray(kept)
 

@@ -319,7 +319,7 @@ def test_a_block_goes_unpadded_where_its_devices_have_no_room_to_pad_it():
 
     def needs(width: int) -> int:
         size = AdmittedSize(1, Piece(width), (BLOCKS_FIELD,))
-        return sum(roomy._terms(size))
+        return sum(roomy._terms(size)[0])
 
     roomy, held = serving(), blocked_prompt(300, 200, 3)
     assert needs(200) < needs(256)
@@ -354,7 +354,7 @@ def test_a_row_that_fits_its_prefill_mesh_waits_on_no_other_rows_piece():
 
     def needs(piece: Piece, *fields: str) -> int:
         size = AdmittedSize(1, piece, fields)
-        return sum(server._terms(size))
+        return sum(server._terms(size)[0])
 
     each = max(needs(Piece(64, 1024, continues=True)), needs(Piece(256, 256), BLOCKS_FIELD))
     both = needs(Piece(256, 1024, continues=True), BLOCKS_FIELD)

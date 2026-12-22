@@ -621,6 +621,31 @@ def test_a_host_table_its_devices_do_not_divide_is_held_split_and_restored_onto_
     np.testing.assert_array_equal(np.asarray(flatten_dict(read)[table]), own)
 
 
+def test_a_prefix_stores_name_of_a_host_table_is_that_of_its_own_rows_however_many_devices_pad_it():
+    """The name a prefix store keeps a server's pages under (`store_identity`) over the weights of a decoder
+    whose n-gram table lies in host memory, padded past its own 168 rows to five devices' 170, as a server
+    holds it (row 19475), and over the same weights at its own rows: one name, so pools of either size share
+    the store; and another where a row of its own differs."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    from dew.distributed.held_rows import NO_TABLES, HeldRows
+    from dew.inference.prefix_store import store_identity
+    from dew.nn.progress import END
+
+    model, _, hosted, (table,) = looked_up_model("engram")
+    flat = flatten_dict(hosted["params"])
+    own = flat[table]
+
+    def named(rows, tables=NO_TABLES):
+        variables = {**hosted, "params": unflatten_dict({**flat, table: jax.device_put(rows, own.sharding)})}
+        return store_identity(model, variables, {}, progress=END, prng=None, lookahead=0,
+                              devices=jax.devices(), alone=True, tables=tables)
+
+    padded = HeldRows(((table, 0, own.shape[0], own.shape[0] + 2),))
+    assert named(jnp.pad(own, ((0, 2), (0, 0))), padded) == named(own)
+    assert named(own.at[0].add(1.0)) != named(own)
+
+
 @pytest.mark.mesh
 def test_a_checkpoint_of_a_host_table_at_its_own_rows_restores_onto_a_placement_that_pads_it(tmp_path):
     """A checkpoint written before a host table's placement padded it (row 19475: a run on the devices, its
@@ -794,6 +819,35 @@ def test_a_distillations_shared_frozen_table_kept_on_the_host_is_one_copy_both_m
     pinned = [jax.tree_util.keystr(at) for at, leaf in jax.tree_util.tree_leaves_with_path(hosted.variables)
               if leaf.sharding.memory_kind == "pinned_host"]
     assert len(pinned) == 1, pinned
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_prefill_mesh_keeps_a_lookup_table_in_host_memory_as_its_server_does():
+    """A server that prefills on a mesh of its own over a decoder whose n-gram table lies in host memory: the
+    copy of the weights there keeps the table in host memory too (it lay in that mesh's device memory whole),
+    after a reload as before, and each request draws what it draws over a table on the device."""
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.nn.host_memory import on_host
+    from dew.training import MeshSpec
+
+    model, variables, hosted, tables = looked_up_model("engram")
+    greedy = Sampling(temperature=0.0)
+    lone = TextGeneration(model, variables, sampling=greedy)
+    server = Server.from_task(TextGeneration(model, hosted, sampling=greedy), slots=2, capacity=32,
+                              prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+    prompts = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
+    for reloads in range(2):
+        assert server._apart is not None
+        kept = [leaf for leaf in jax.tree.leaves(server._apart.variables) if on_host(leaf)]
+        assert len(kept) == len(tables)
+        tickets = [server.submit(prompt, 8, key=key) for key, prompt in enumerate(prompts)]
+        server.run()
+        for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
+            np.testing.assert_array_equal(np.asarray(ticket.result().tokens),
+                                          np.asarray(lone(prompt[None], 8, key=key).tokens))
+        if not reloads:
+            server.reload(variables)
 
 
 @COMPILES_ON_CPU
