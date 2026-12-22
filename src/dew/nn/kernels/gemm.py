@@ -2140,7 +2140,7 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
                           out_dtype=None):
     """A matrix's kernel gradient from its accumulator's cotangent `d_product`: the rows multiplied as the
     forward multiplied them (through the prologue, fused, where the cotangent is in `compute`'s dtype and the
-    launch the plain kernel gradient runs on takes the prologue, `_prologue_keeps_launch`; the forward's
+    launch the plain kernel gradient runs on takes the prologue, `_prologue_launch`; the forward's
     rounded operand, formed by XLA, otherwise, in the cotangent's wider dtype `work` where it is wider). A
     stack's whose groups read its matrices from `plain['first']` (`_grouped`) is theirs there and zero at
     every other. Each operand's rows are read at its table of `plain['tables']` where given (`gemm_t`'s
@@ -2161,31 +2161,30 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     kept = None if work is not None or prologue is None or by_group else _prologue_launch(
         lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes, matrix.dtype,
         options)
-    keeps = work is None and (prologue is None or kept is not None)
     # A matrix stored transposed (`[groups, width, depth]`) takes its gradient as the cotangent's product with
     # the rows, `dYᵀ X`, its operands and their tables in turn: no transpose of the stack formed (row 19471;
     # XLA:TPU lowers none of a reference compiled as written), XLA's rows formed first where its program
-    # would take the prologue. A launch taking the rows' prologue fused takes them as its left operand, laid
-    # as stored after; a hook reads the rows' order's sums.
+    # would take the prologue. A template's launch taking the rows' prologue fused takes them as its left
+    # operand, laid as stored after; a hook reads the rows' order's sums.
     turned = plain['transpose_rhs'] and epilogue is None and kept in (None, 'xla')
-    if turned:
-        options = {**options, 'gather': None if options['gather'] is None else options['gather'][::-1]}
-    if keeps and not (turned and prologue is not None):
-        rows = lhs.astype(compute)
-        gradient = (_gemm_t(d_product, rows, sizes, None, (), (), **options) if turned else
-                    _gemm_t(rows, d_product, sizes, prologue, prologue_arrays, prologue_axes, **options))
+    # The rows as the launch reads them: with the prologue on its own launch, or formed first (by XLA, at
+    # the wider cotangent's width where it is wider, their table spent).
+    if work is None and (prologue is None or (kept is not None and not turned)):
+        operand, hooked = lhs.astype(compute), (prologue, prologue_arrays, prologue_axes)
     else:
-        # A prologue's rows gathered as they are formed, their table spent; a plain product's its launch's.
         table = None if prologue is None else tables[0]
         if table is not None:
-            gather = None if tables[1] is None else (None, tables[1])
-            options = {**options, 'gather': gather[::-1] if turned and gather is not None else gather}
+            options = {**options, 'gather': None if tables[1] is None else (None, tables[1])}
         # A combined product's rows weighed at the wider cotangent's width (`combined.weighed_at`).
         weighed, formed = combined.weighed_at(prologue, work)
         operand = _formed_rows(weighed, lhs.astype(compute), table, prologue_arrays, prologue_axes,
                                group_sizes, formed)
-        gradient = (_gemm_t(d_product, operand, sizes, None, (), (), **options) if turned
-                    else _gemm_t(operand, d_product, sizes, None, (), (), **options))
+        hooked = (None, (), ())
+    # One request in the stored order: its operands, their tables in turn, the prologue its rows' launch's.
+    pair = (d_product, operand) if turned else (operand, d_product)
+    if turned and options['gather'] is not None:
+        options = {**options, 'gather': options['gather'][::-1]}
+    gradient = _gemm_t(*pair, sizes, *hooked, **options)
     gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] and not turned else gradient
     if plain['first'] is None:
         return gradient
