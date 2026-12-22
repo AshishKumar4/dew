@@ -11,6 +11,7 @@ attention arm traced inside a gathered loop's Explicit region (`test_each_...`).
 
 import contextlib
 import dataclasses
+import functools
 import math
 from collections.abc import Sequence
 
@@ -850,10 +851,12 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
 
         return _run
 
+    initialized = jax.jit(functools.partial(m_off.init, train=True))
+
     def _draw_fsdp(seed):
         t_d = jnp.asarray(np.random.default_rng(19027 + seed).integers(1, 32, (4, 8)), jnp.int32)
         c_d = jax.random.normal(jax.random.key(19027 + seed), (4, 8, 32), jnp.float32) * 0.1
-        v_d = nn.unbox(m_off.init(jax.random.key(19028 + seed), t_d, train=True))
+        v_d = nn.unbox(initialized(jax.random.key(19028 + seed), t_d))
         return v_d, t_d, c_d
 
     assert_as_exact(
@@ -872,8 +875,6 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
     """All-Manual `shard_map(check_vma=True)` offloaded MoE parity + compiled `sm103` HLO offload witness
     + GPU pipelined host-offload compiler options + derived multi-rank/low-cgroup host-memory defaults
     + stable `_cache.OFFLOADED` registration order (rows 19027, 19028)."""
-    import functools
-
     from jax.sharding import NamedSharding, PartitionSpec as P
     from reference_error import assert_rows_near
 
