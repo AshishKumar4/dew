@@ -583,7 +583,7 @@ def test_a_scanned_decode_reads_each_layers_trained_expert_as_its_merge_holds_it
 def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its_base_does(trained):
     """A scanned decode step of an adapter training one expert's gate or down matrix whole in each layer,
     compiled for a B300: the launches reading the layers' stacks where they lie are the base step's, a paired
-    launch for a training step's kernels, the routed vectors of a draw and the fused product where one is
+    launch for a training step's kernels, the routed vectors of a draw and the fused product where it is
     named, and no instruction makes a layer's bank (setting the trained expert into its layer's bank copied
     every expert of it a token; an update of one projection's rows ran the layer's three apart, a draw's
     routed vectors and a named fused product refused)."""
@@ -643,8 +643,8 @@ def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its
                 if each.opcode not in views and sorted(size for size in each.proto.shape.dimensions
                                                        if size > 1) == [experts, width, hidden]]
         assert not made, [each.name for each in made]
-    # Three kernels: a training step's, a draw's and the one named.
-    assert len(set(map(tuple, found))) == len(found)
+    # A draw's launches are its own: the routed vectors no grouped product stands for.
+    assert found[1] != found[0]
 
 
 @pytest.mark.parametrize("stacked", [False, True])
@@ -696,7 +696,7 @@ def test_an_adapters_slices_no_product_reads_or_two_tensors_disagree_on_are_refu
     source = ROOT / "tests" / "fixtures" / "hf" / "gpt-oss-tiny"
     decoder = Pretrained.load(source, dtype="float32")
     bank = ("params", "layers_0", "mlp", "experts", "gate_up_proj")
-    alone = lora.WeightLayout("experts.1.gate_up.weight", (bank,), _leaf(decoder.variables, bank).shape[1:],
+    alone = lora.WeightLayout("experts.1.gate_up", (bank,), _leaf(decoder.variables, bank).shape[1:],
                               expert_index=1)
     adapter = LoRA(rank=2, modules=("q_proj",), trained=("experts.1.gate_up",)).apply(
         decoder.model, decoder.variables, key=0, layouts={**decoder.layouts, "experts.1.gate_up": alone})

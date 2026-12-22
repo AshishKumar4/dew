@@ -87,8 +87,8 @@ from dew.nn.backbones.layer_names import (
 )
 from dew.nn.dense import _contractions, _linear_site, _plain_dense
 from dew.nn.dropout import Dropout, adapter_dropping
-from dew.nn.expert_parameters import Layered, expert_kernel
 from dew.nn.expert_low_rank import LowRank, LowRankSite
+from dew.nn.expert_parameters import Layered, expert_kernel
 from dew.nn.flops import (
     MissingFlopsCount,
     counted_flops,
@@ -97,7 +97,7 @@ from dew.nn.flops import (
     projection_flops,
 )
 from dew.nn.kept_slices import Kept, StackedLeaf, selected_axes
-from dew.nn.kernels import low_rank, selection
+from dew.nn.kernels import formats, low_rank, selection
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.projections import recipe_takes
 from dew.nn.kernels.templates.gemm import launched_whole
@@ -1204,10 +1204,9 @@ def _kept_slices(module: nn.Module, leaf: StackedLeaf, slices: tuple[int, ...]) 
     stacked, axes = leaf.stacked()
 
     def drawn(_key, *_):
-        whole = stacked
-        if isinstance(stacked, Layered):
-            assert isinstance(stacked.stack, jax.Array), "an adapter keeps no expert of a packed bank"
-            whole = stacked.stack[stacked.layer]
+        stack = stacked.stack if isinstance(stacked, Layered) else stacked
+        assert not isinstance(stack, formats.NvFp4), "an adapter keeps no slice of a packed bank"
+        whole = stack[stacked.layer] if isinstance(stacked, Layered) else stack
         return whole[jnp.asarray(slices)]
 
     module.param(KEPT_EXPERTS, declared(drawn, selected_axes(axes) if axes else None))
