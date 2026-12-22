@@ -1147,15 +1147,20 @@ Formats = Slots
 
 
 def parameter_formats(params: Variables, rows: int) -> Variables | None:
-    """Keep depth contiguous for GPU projections serving one row per device.
-    A stacked bank keeps its expert or layer stride. A named matrix kernel, or a
+    """Keep depth contiguous for GPU projections serving one row per device, or any rows where the call
+    names a kernel that reads its matrices only so (`grouped_matmul.NEEDS_LAID`, Rime's GEMMs).
+    A stacked bank keeps its expert or layer stride. A named matrix kernel reading another layout
+    (`grouped_matmul.READS_LAID` none of it), or a
     named product of several projections at once (a fused MLP, a side-by-side
     gate and up or attention map, joined gates), keeps the layout it consumes.
     Each physical format preserves sharding."""
+    from dew.nn.kernels.grouped_matmul import NEEDS_LAID, READS_LAID
+
     joint = (generation.Choice.GATED_MLP, generation.Choice.GATE_UP, generation.Choice.QKV,
              generation.Choice.DELTA_GATES)
-    if (rows != 1 or generation.backend() != 'gpu'
-            or generation.kernel_named(generation.Choice.GROUPED_MATMUL) not in (None, 'xla')
+    named = generation.kernel_named(generation.Choice.GROUPED_MATMUL)
+    if (generation.backend() != 'gpu'
+            or not (named in NEEDS_LAID or (rows == 1 and named in (None, *READS_LAID)))
             or any(generation.kernel_named(choice) == "fused" for choice in
                    (generation.Choice.GEMM_EPILOGUE, generation.Choice.GEMM_PROLOGUE))
             or any(generation.kernel_named(choice) not in (None, 'apart') for choice in joint)):

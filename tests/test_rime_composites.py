@@ -8,6 +8,8 @@ and Dew's routed kernel seams (`router`, `routed`, `norm_swiglu`, `sparse_select
 
 from __future__ import annotations
 
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -17,6 +19,13 @@ from reference_error import assert_rows_near
 
 from dew._rime import composites
 from dew.nn.kernels.lowered import kernel_calls
+from dew.telemetry import hlo
+
+NATIVE_RIME = pytest.mark.skipif(not composites.rime_composites_supported(),
+                                 reason="selects or compiles Rime's native kernels, which this JAX build "
+                                        "lowers no composite to (`rime_composites_supported`)")
+"""The mark of a witness that needs the active JAX build to lower Rime's composites natively (post34 on Linux
+x86_64), its fallback's own witnesses runnable everywhere."""
 
 
 def _assert_emits_rime(fn, *args, expected_names: set[str]):
@@ -981,3 +990,185 @@ def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
     assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
     bins = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "rec_step" in b.kernel]
     assert bins and all(b.spills == 0 for b in bins), assembled.binaries(compiled)
+
+
+def _laid_step(rows: int, depth: int, width: int):
+    """A bf16 product's step whose matrix lies depth-contiguous (`gemm`'s `transpose_rhs`: `[width, depth]`
+    read as `[depth, width]`), its value and pullback, and its operands' shapes."""
+    from dew.nn.kernels import gemm
+
+    def step(x, w, cotangent):
+        out, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.bfloat16),
+                            x, w)
+        return out, pull(cotangent)
+
+    return step, [jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                  for shape in ((rows, depth), (width, depth), (rows, width))]
+
+
+@NATIVE_RIME
+@pytest.mark.parametrize("rows", [1, 4])
+def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_decode_gemv(rows):
+    """A draw's rows (`moe.inference_exchanges`) by a dense kernel lying depth-contiguous (a server's
+    `parameter_formats`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) reads
+    the kernel where it lies, the compiled step writing no kernel-sized copy (no pad, no transpose), its
+    value the product's (sm103, compile-only; its sums interpreted on a CPU)."""
+    from jax.experimental.layout import Format, Layout
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew import _cache
+    from dew.nn import moe
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import generation
+
+    width, depth = 2080, 1024
+    layer = Dense(width, use_bias=False, dtype=jnp.bfloat16)
+
+    def step(x, kernel):
+        return layer.apply({"params": {"kernel": kernel}}, x)
+
+    def laid():
+        return _cache.DEPTH_CONTIGUOUS(new_value=frozenset({("params", "kernel")}))
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    specs = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16, sharding=on_gpu),
+             jax.ShapeDtypeStruct((depth, width), jnp.bfloat16, sharding=on_gpu))
+    with compiling_for("sm103", mesh), moe.inference_exchanges(), laid(), generation.routes() as routes:
+        lowered = jax.jit(step, in_shardings=(on_gpu, Format(Layout((1, 0)), on_gpu))).lower(*specs)
+        compiled = lowered.compile()
+    assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
+    assert "splitk_gemv" in {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+    # A kernel-sized array the step writes is the kernel copied: padded, transposed or merged.
+    (module,) = hlo.compiled_modules(compiled)
+    written = [each.name for each in hlo.instructions(module)
+               if each.opcode in ("fusion", "copy", "transpose")
+               and math.prod(each.proto.shape.dimensions) >= depth * width]
+    assert not written, written
+
+    rng = np.random.default_rng(19102)
+    x, kernel = (jnp.asarray(rng.standard_normal(spec.shape) / 8, jnp.bfloat16) for spec in specs)
+    with generation.assumed("sm103", interpreted=True), moe.inference_exchanges(), laid():
+        got = jax.jit(step)(x, kernel)
+    want = jnp.dot(x, kernel, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_product_named_on_rimes_gemms_hands_its_other_derivatives_to_the_ordinary_products():
+    """A bf16 product whose matrix lies depth-contiguous, named on Rime's GEMMs
+    (`Kernels(grouped_matmul="rime")`, a B300 compile-only): its forward is Rime's, and under the same name
+    its input gradient, which reads the matrix the other way, and its kernel gradient go to the ordinary
+    derivative products (`grouped_matmul._rime_direction`'s handoff), each composite the step emits compiled
+    to Rime's kernel."""
+    from dew.nn.kernels import gemm, generation, selection
+    from dew.nn.kernels.templates import assembled
+
+    step, specs = _laid_step(384, 512, 768)
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+        lowered = jax.jit(step).lower(*specs)
+    taken = [(route.kernel, None if route.refusal is None else route.refusal.code)
+             for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
+    assert taken == [("rime", None), ("xla", "direction"), ("xla", "direction")], taken
+    emitted = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
+    natives = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == "rime"]
+    assert emitted == ["gemm"] and len(natives) == 1, (emitted, natives)
+
+    # A primal's product Rime does not read, its matrix `[depth, width]` as it lies, still refuses the name.
+    def plain(x, w):
+        return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)
+
+    with (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"),
+          pytest.raises(selection.KernelRefused) as refused):
+        jax.jit(plain).trace(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                               for shape in ((384, 512), (512, 768))))
+    assert refused.value.first.code == "rime", refused.value
+
+
+def test_a_runtime_lowering_no_rime_composite_keeps_a_products_established_route(monkeypatch):
+    """Where the active JAX lowers no `rime.*` composite natively (post31, `rime_composites_supported`
+    false), a laid bf16 product's step traced for a B300 keeps the routes it took before Rime's GEMMs, no
+    composite in it, and a call naming Rime is refused for the runtime, ahead of any handoff, where it ran
+    the composites' decompositions under Rime's name."""
+    from dew.nn import programs
+    from dew.nn.kernels import generation, selection
+
+    step, specs = _laid_step(256, 512, 640)
+    with monkeypatch.context() as mp:
+        mp.setattr(composites, "rime_composites_supported", lambda: False)
+        with generation.assumed("sm103"), generation.routes() as routes:
+            traced = jax.jit(step).trace(*specs)
+        with (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"),
+              pytest.raises(selection.KernelRefused) as refused):
+            jax.jit(step).trace(*specs)
+    products = [route for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
+    assert products and not any(route.kernel == "rime" for route in products), products
+    assert not any(programs.is_rime_composite(eq) for eq in programs.equations(traced.jaxpr.jaxpr))
+    assert refused.value.first.code == "rime_runtime", refused.value
+
+
+@NATIVE_RIME
+def test_a_rime_named_laid_products_fp32_cotangent_hands_its_bf16_parts_to_the_ordinary_products():
+    """Row 19325: a laid bf16 product (`transpose_rhs`) storing fp32 under a bf16 sum (`summed_as`), its
+    reverse asked at the highest precision: its input gradient's fp32 cotangent splits into bf16 parts
+    (`gemm_route.TermPlan`), each part's probe and launch asked in the reverse pass's role
+    (`GroupedCase.derived`), so a call naming Rime's GEMMs hands them to the ordinary products, where it
+    refused them as a primal's of the other orientation."""
+    from dew.nn.kernels import gemm, generation
+
+    def step(x, w, cotangent):
+        out, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.float32,
+                                                   summed_as=(jnp.bfloat16,),
+                                                   precision=jax.lax.Precision.HIGHEST), x, w)
+        return out, pull(cotangent)
+
+    shapes = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((768, 512), jnp.bfloat16),
+              jax.ShapeDtypeStruct((384, 768), jnp.float32))
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
+        jax.jit(step).trace(*shapes).lower()
+    assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
+
+
+@NATIVE_RIME
+def test_a_rime_named_laid_products_entrywise_prologue_pulls_back_in_the_reverse_passs_role():
+    """Row 19325: a laid bf16 product (`transpose_rhs`) whose operand an entrywise prologue (SiLU) formed
+    ahead (`gemm`'s `applied`), differentiated under a call naming Rime's GEMMs: the prologue's pullback
+    probe (`gemm_route._keeps_launch`, its `_case` and parts trial) asks its input gradient in the reverse
+    pass's role (`GroupedCase.derived`, on the reverse options), so the input gradient reading the matrix
+    the other way is handed to the ordinary products, where the probe refused it as a primal's."""
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels.templates.hooks import Hook
+
+    def silu(rows):
+        return jax.nn.silu(rows.astype(jnp.float32)).astype(rows.dtype)
+
+    def step(x, w, cotangent):
+        out, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, None, transpose_rhs=True, prologue=Hook(silu),
+                                                   applied=jax.lax.stop_gradient(silu(x)),
+                                                   out_dtype=jnp.bfloat16), x, w)
+        return out, pull(cotangent)
+
+    shapes = [jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((384, 512), (768, 512), (384, 768))]
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
+        jax.jit(step).trace(*shapes).lower()
+    assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
+
+
+@NATIVE_RIME
+def test_a_rime_named_vmapped_laid_products_fold_into_rimes_gemms_both_ways():
+    """Rows 19502, 19504: a laid bf16 product's step under `vmap` and a call naming Rime's GEMMs: its rows
+    folded over one matrix (a dense product, `templates.gemm.batched`) keep the reverse pass's role through
+    the fold's redispatch (`GroupedCase.derived`), the input gradient handed to the ordinary products; each
+    lane's own matrix folds into a grouped product whose host-known groups hold every row, which Rime's
+    grouped GEMM takes (`_routes_every_row`)."""
+    from dew.nn.kernels import generation
+
+    step, (x, w, cotangent) = _laid_step(384, 512, 768)
+    lanes = [jax.ShapeDtypeStruct((2, *each.shape), each.dtype) for each in (x, w, cotangent)]
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
+        jax.jit(jax.vmap(step, in_axes=(0, None, 0))).trace(lanes[0], w, lanes[2]).lower()
+        jax.jit(jax.vmap(step)).trace(*lanes).lower()
+    assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}

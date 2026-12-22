@@ -464,9 +464,10 @@ def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed(b
 def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_they_lie():
     """A one-row server lays its dense kernels and expert banks depth-contiguous (`parameter_formats`), and
     its mixed step multiplies a prompt's rows by the same weights. Each product reads its matrix as it lies:
-    the decode row reduces a laid kernel along the contiguous depth (XLA) while a row-major kernel beside it
-    keeps its vector, a prompt's rows take the launches a row-major weight's would, and no kernel or bank
-    is transposed for either (sm103, compile-only)."""
+    the decode row reads a laid kernel on Rime's GEMV where the runtime lowers Rime's composites, elsewhere
+    reducing it along the contiguous depth (XLA), and a prompt's rows take the launches a row-major weight's
+    would. A row-major kernel beside it keeps its vector, and no kernel or bank is transposed for either
+    (sm103, compile-only)."""
     import re
 
     from flax import linen as nn
@@ -475,10 +476,12 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
     from kernel_compile import compiling_for
 
     from dew import _cache
+    from dew._rime import composites
     from dew.nn import moe
     from dew.nn.dense import Dense
     from dew.nn.kernels import generation
 
+    native = composites.rime_composites_supported()
     mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
     on_gpu = NamedSharding(mesh, PartitionSpec())
     width, hidden, experts, slots = 1024, 256, 16, 4
@@ -526,7 +529,9 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
         return written, chosen
 
     decoded, decoded_routes = compiled(1, laid=True)
-    assert not decoded and {("grouped_matmul", "xla"), ("grouped_matmul", "vector")} <= set(decoded_routes)
+    # The laid kernels' decode rows where they lie (Rime's GEMV, else XLA's), the unlaid one's on the vector.
+    laid_decode = ("grouped_matmul", "rime" if native else "xla")
+    assert not decoded and {laid_decode, ("grouped_matmul", "vector")} <= set(decoded_routes)
     prompt, prompt_routes = compiled(256, laid=True)
     assert not prompt, prompt
     assert prompt_routes == compiled(256, laid=False)[1]
@@ -536,11 +541,13 @@ def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
     """A one-row server's storage order never overrides a named route: where a product of several
     projections at once is named (a fused MLP, side-by-side projections, joined gates), the server keeps
     their kernels as that product reads them, and a named fused MLP's prompt rows run fused; unnamed, the
-    same kernels lie depth-contiguous (`parameter_formats`; sm103, compile-only)."""
+    same kernels lie depth-contiguous (`parameter_formats`; sm103, compile-only), as they do for a server
+    pinned to Rime's GEMMs."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
     from dew import _cache
+    from dew._rime import composites
     from dew.inference import serving_kernel
     from dew.nn import moe
     from dew.nn.kernels import generation
@@ -567,6 +574,18 @@ def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
     for choice in ("gate_up", "qkv", "delta_gates"):
         assert not served(**{choice: "joined"})[0], choice
     assert served(gated_mlp="fused") == (frozenset(), {"fused"})
+    # A server pinned to Rime's GEMMs lays its kernels as they read them (`grouped_matmul.READS_LAID`), and
+    # where the runtime lowers them its products read those kernels where they lie.
+    with compiling_for("sm103", mesh), generation.chosen(grouped_matmul="rime"):
+        pinned = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 1))
+        # Row 19503: a pinned server of several slots lays them so too, its prompt rows read as a decode
+        # row's, where an unnamed one of several slots keeps them as they are.
+        slotted = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 4))
+    with compiling_for("sm103", mesh):
+        unnamed = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 4))
+    assert pinned == slotted == {("params", name, "kernel") for name in shapes} and not unnamed
+    if composites.rime_composites_supported():
+        assert served(grouped_matmul="rime")[0] == pinned
 
 
 def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:
