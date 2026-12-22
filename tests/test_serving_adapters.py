@@ -296,6 +296,44 @@ def test_an_adapter_set_over_expert_banks_runs_each_rows_own_factors_and_experts
             model, variables, sampling=greedy)([prompt], 6, key=0).host().tokens)
 
 
+
+@attending("reference")
+def test_an_adapter_sets_rows_take_their_own_banks_tensor_scales():
+    """An adapter set over a Mixtral source's expert banks under NVFP4 scaled a tensor at a time
+    (`tensor_scaling="current"`), one adapter training expert 3's gate whole far larger than the bank's
+    other experts and one training expert 0's smaller: rows each adapter runs compute, bit for bit, what that
+    adapter alone computes of them, and the base's rows the base's, each under its own bank's scale (row
+    19395: the bank's run and the kept experts' each took a scale of its own, every adapter's rows alike)."""
+    from pathlib import Path
+
+    from dew.interop.pretrained import Pretrained
+    from dew.lora import KEPT_EXPERTS, AdapterSet, LoRA
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+
+    recipe = LowPrecision(recipe="nvfp4", roles=("experts",), tensor_scaling="current")
+    tokens = jax.random.randint(jax.random.key(0), (3, 6), 1, 30)
+    with generation.run_precision(Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=recipe)):
+        decoder = Pretrained.load(Path(__file__).resolve().parent / "fixtures" / "hf" / "mixtral-tiny",
+                                  dtype="float32")
+
+        def drawn(expert: int, scale: float):
+            adapter = LoRA(rank=2, modules=("w2",), trained=(f"experts.{expert}.w1",)).apply(
+                decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
+            params = jax.tree_util.tree_map_with_path(
+                lambda path, leaf: leaf * scale if path[-1].key == KEPT_EXPERTS else leaf,
+                adapter.variables["params"])
+            return dataclasses.replace(adapter, variables={**adapter.variables, "params": params})
+
+        each = (drawn(3, 32.0), drawn(0, 0.5))
+        adapters = AdapterSet.of(dict(zip(("large", "small"), each, strict=True)))
+        served = jax.jit(lambda ids, rows: adapters.model.apply(adapters.variables, ids, adapters=rows))
+        alone = [*((adapter.model, adapter.variables) for adapter in each),
+                 (decoder.model, decoder.variables)]
+        for index, (model, variables) in zip((0, 1, -1), alone, strict=True):
+            np.testing.assert_array_equal(served(tokens, jnp.full((3,), index, jnp.int32)),
+                                          jax.jit(model.apply)(variables, tokens), f"adapter {index}")
+
 BASE_ROW_SEEDS = 8
 """An adapter set's base row against the base model's: one function in two programs, whose errors from
 float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
