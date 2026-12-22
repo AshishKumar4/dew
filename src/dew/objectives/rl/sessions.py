@@ -607,10 +607,8 @@ class SampledCalls:
         old = np.asarray(self.packed[OLD_LOG_PROBS_KEY])[self.sampled].astype(np.float64)
         return old - np.asarray(reference)[self.sampled].astype(np.float64)
 
-    def penalties(self, sessions: Sequence[Session], reference: np.ndarray, weight: float, *,
-                  ratios: np.ndarray | None = None):
+    def penalties(self, sessions: Sequence[Session], ratios: np.ndarray, weight: float):
         """Sum the proximal/reference log-ratio per call in float64 (RLOO, eq. 3)."""
-        ratios = self.sampled_ratios(reference) if ratios is None else ratios
         calls = max((len(session.calls) for session in sessions), default=0)
         summed = np.zeros((len(sessions), calls), np.float64)
         np.add.at(summed, self.owners, ratios)
