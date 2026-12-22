@@ -90,8 +90,9 @@ def test_a_towers_written_config_reads_back_as_the_tower_and_one_without_its_siz
 
 
 def test_a_tower_reads_a_size_under_whichever_of_its_names_a_config_states():
-    """MiMo's image channels from `in_chans` where `in_channels` is null (row 19453), and Llama 4's adapter
-    width from either of its two keys (row 19454), two that disagree or none refused."""
+    """MiMo's image channels from `in_chans` where `in_channels` is null (row 19453), its sinks off where
+    `use_sink` is, and Llama 4's adapter width from either of its two keys (row 19454), two that disagree or
+    none refused."""
     from dew.interop.towers import TOWER_LAYOUTS
     from dew.interop.towers.llama4 import translate_llama4_vision_config
     from dew.interop.towers.mimo import translate_mimo_vision_config
@@ -106,8 +107,10 @@ def test_a_tower_reads_a_size_under_whichever_of_its_names_a_config_states():
     mimo = written(MiMoVision(in_channels=5))
     for stated, read in (({"in_channels": None, "in_chans": 4}, 4), ({"in_channels": None}, 3), ({}, 5)):
         assert translate_mimo_vision_config({**mimo, **stated})["fields"]["in_channels"] == read
-    with pytest.raises(ValueError):
-        translate_mimo_vision_config({**mimo, "in_channels": False, "in_chans": 4})
+    assert translate_mimo_vision_config({**mimo, "use_sink": None})["fields"]["use_sink"] is False
+    for wrong in ({"in_channels": False, "in_chans": 4}, {"use_sink": 1}):
+        with pytest.raises(ValueError):
+            translate_mimo_vision_config({**mimo, **wrong})
 
     llama4 = written(Llama4Vision(projector_output_dim=48))
     keys = ("projector_output_dim", "vision_output_dim")
