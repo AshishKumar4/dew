@@ -52,7 +52,7 @@ from dew.artifacts import Artifacts
 from dew.batch import FROZEN, LOOP_PASSES, Batch, Variables, at_path, merge, placed_at, thaw, without
 from dew.nn import categorical
 from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
-from dew.nn.host_memory import BankRow, bank_row, on_host
+from dew.nn.host_memory import BankRow, bank_row, on_host, whole_bank
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import LoopGathering, OutputTable, StatesVocabulary, logits_width
 from dew.objectives.base import (
@@ -224,10 +224,7 @@ def _joined_run(teacher: Variables, namespace: tuple[str, ...], keys: tuple[str,
     bank: dict[tuple[str, ...], object] = dict(flatten_dict(dict(at_path(params, at) or {})))
     for inner in dict.fromkeys(inner for row in shared.values() for inner in row):
         given = [shared.get(row, {}).get(inner) for row in range(len(layers))]
-        whole = given[0].bank if isinstance(given[0], BankRow) else None
-        if whole is not None and whole.shape[0] == len(layers) and all(
-                isinstance(row, BankRow) and row.bank is whole and row.index == (offset,)
-                for offset, row in enumerate(given)):
+        if (whole := whole_bank(given, (len(layers),))) is not None:
             bank[inner] = whole
             continue
         for row, leaf in zip(rows, given, strict=True):

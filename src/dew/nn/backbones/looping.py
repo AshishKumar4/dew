@@ -103,7 +103,7 @@ from ..precision import at_least_fp32
 from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_body, scan_counts
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks, VisitDrafting
 from ..scoped import drawn_streams, split_rng, with_rngs
-from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView
+from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, weights_on_host
 from .layer_names import group_layers
 from .layer_plan import LayerSpec, ResolvedKind
 from .loop_gathering import _block_reader, _placed_passes, first_exit_apart
@@ -549,12 +549,11 @@ def _batched_fixed_scores(tables, fixed: tuple, weights, *, eps: float, scaled: 
 
 def _scan_reads(module) -> bool:
     """Only resident banks with no stochastic layer or intercepted read can scan the same body."""
-    from ..host_memory import fetched_with_layers
     from .decoder_stages import scanned
 
     return (scanned() and not module.is_initializing() and not module.provides
             and not module.drops_masks and not adapter_dropout()
-            and not fetched_with_layers(module.variables.get("params", {}))
+            and not weights_on_host(module.variables)
             and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
 
 
