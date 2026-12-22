@@ -993,11 +993,11 @@ def test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100():
     assert tensors <= MAMBA_STEP_TEMPORARIES, f"{tensors:.2f} bf16 [B, S, D] tensors of temporaries"
 
 
-def test_fast_selective_backward_replays_the_blocks_its_forward_flagged():
+def test_fast_selective_repairs_the_blocks_its_forward_flags_and_replays_them_backward():
     """The fast forms' flags reach the backward (`Scan.native_io`'s stored table): channel 5's rate
     `A = -3 2^126` passes fp32's range in base 2 (`A log2(e)` is `-inf`), so its forward's ordinary decays
     `exp2(dt A log2(e))` are NaN at its first token's zero step, the forward flags its block and its repair
-    walks it at `exp(dt A)`. The backward replays that block the same way: decays of 1 at the zero step and
+    walks it at `exp(dt A)`, its output finite and falling. The backward replays that block the same way: decays of 1 at the zero step and
     `e^-3` at the least normal one `2^-126` after it, every gradient finite (its states held at `1/16`, so the
     step's, four states' `g h A`, is) and C's, `dy h` with only channel 5's output cotangent, its held state
     decayed, `e^(-3 t) / 16` at token `t`: positive and falling while it stays normal at the backward's
@@ -1014,10 +1014,15 @@ def test_fast_selective_backward_replays_the_blocks_its_forward_flagged():
     h = jnp.full((rows, channels, states), 1 / 16, jnp.float32)
     dy = jnp.zeros_like(x).at[:, :, 5].set(1.)
     with generation.run_precision(dataclasses.replace(generation.numerics(), forms='fast')):
-        _, *gradients = jax.jit(
+        (out, _), *gradients = jax.jit(
             lambda *args: with_gradients(functools.partial(_routed_selective, affine=True))(*args[:-1],
                                                                                            args[-1]))(
             x, dt, rates, b, c, jnp.zeros(channels), h, (dy, jnp.zeros_like(h)))
+    # The forward's own repair: the flagged channel read at its true decays, `4 e^(-3 t) / 16`, not the
+    # ordinary scan's NaN.
+    assert np.all(np.isfinite(out)), out
+    repaired = np.asarray(out)[0, :21, 5]
+    assert np.all(repaired > 0) and np.all(np.diff(repaired) < 0), repaired
     for gradient in gradients:
         assert np.all(np.isfinite(gradient)), gradient
     # The tokens whose decayed state stays normal at the backward's state scale (`e^(-3 t) / 16 2^-32 >=

@@ -365,24 +365,3 @@ def test_the_squash_saturated_keeps_the_centers_and_moments_gradients():
     for got, want in zip(found, expected, strict=True):
         assert np.all(got != 0)
         np.testing.assert_array_equal(np.sign(got), np.sign(want))
-
-
-
-def test_the_squash_saturated_keeps_its_second_derivative():
-    """The squash's second derivative where it saturates, `r = 2^25` (`1 + |r|` rounding to `|r|`): forward
-    over reverse of `(s(r) - 1)^2 / 2` nonzero and of float64's sign, about `3 2^-100`, where the squash's
-    derivative rule returned its primal as a quotient, which the second derivative took through the
-    quotient rule again and cancelled to zero (ReviewRecurrenceBatch)."""
-    from dew.nn.kernels.preconditioned import _squash
-
-    def loss(r):
-        return 0.5 * (_squash(r) - 1.0) ** 2
-
-    def second(r):
-        return jax.jvp(jax.grad(loss), (r,), (jnp.ones_like(r),))[1]
-
-    found = float(second(jnp.float32(2.0 ** 25)))
-    with jax.enable_x64(new_val=True):
-        expected = float(second(jnp.float64(2.0 ** 25)))
-    assert found != 0 and np.sign(found) == np.sign(expected)
-

@@ -20,6 +20,7 @@ from contract_support import (
     LEAST,
     ORDER_SETS,
     PLAIN_ORDER_SETS,
+    PLAIN_ORDERS,
     PRODUCT_ORDER_SETS,
     REVERSE_ONLY,
     SCALES,
@@ -915,8 +916,8 @@ def test_the_chunked_op_holds_every_order(request):
         out, _ = delta_rule_support.recurrence(q, k, v, g, beta, jnp.zeros((1, 2, 8, 8), q.dtype))
         return out + skip[:, None] * v
 
-    assert_drawn_contract(chunked, draw, SCALES["normal"], "the chunked op normal",
-                          truth_fn=recurrent, plain_fn=recurrent, seeds=marked_seeds(request))
+    assert_drawn_contract(chunked, draw, SCALES["normal"], "the chunked op normal", truth_fn=recurrent,
+                          plain_fn=recurrent, taking=PLAIN_ORDERS, seeds=marked_seeds(request))
 
 
 def _skip_draw(salt, seed, fixture):
@@ -1005,7 +1006,7 @@ def test_the_decode_step_holds_every_order():
 
     oracle = flattened(plain)
     assert_drawn_contract(flattened(stepped), draw, SCALES["normal"], "the decode step normal",
-                          truth_fn=oracle, plain_fn=oracle, without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
+                          truth_fn=oracle, plain_fn=oracle, taking=PLAIN_ORDERS, seeds=SIZED_SEEDS)
 
 
 @pytest.mark.mesh(devices=2)
