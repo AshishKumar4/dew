@@ -140,7 +140,6 @@ from dew.nn.protocols import (
 )
 from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, stored_paths
 from dew.quantization import (
-    FROZEN_FP8,
     QUANTIZATION,
     InputQuantization,
     decoded_frozen_fp8,

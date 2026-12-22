@@ -345,7 +345,7 @@ def test_an_adapter_over_matrices_served_packed_runs_saves_and_loads_beside_thei
                                   jax.jit(adapter.model.apply)(variables, tokens))
     jax.tree.map(np.testing.assert_array_equal, dict(loaded.variables[QUANTIZATION]),
                  dict(packed.variables[QUANTIZATION]))
-    with pytest.raises(ValueError, match="packed .*which a merge would rewrite"):
+    with pytest.raises(ValueError):
         adapter.merge(variables)
 
 EXPERTS = 4

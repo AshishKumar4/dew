@@ -1596,16 +1596,11 @@ def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats(exi
 @attending("reference")
 @pytest.mark.parametrize("shared", [False, True], ids=["own keys", "a prelude's keys"])
 def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_compute_them_apart(shared):
-    """A training step of a loop whose passes read their residuals a sub-block at a time (`ResidualReads`
-    of four layers, adapted reads by time that shift the anchor, the last estimate weighed in), its block a
-    3:1 hybrid's period repeated, the run naming no layer scan: each pass runs its sub-blocks as one scan of
-    the period (`looping._spans`), its reads' sources padded and masked, so one more sub-block grows its
-    program by a tenth of what it grows it traced apart (`layer_scan='plain'`), its reads' added sources
-    alone (row 16551: a 40-layer hybrid's looped core traced every sub-block of every pass), and its logits
-    and gradients are what its passes compute with every sub-block traced apart (an inference pass's) as
-    close as float64 reads them. So too where the block's attention reads the keys and values its
-    prelude's attention publishes (`kv_shared_layers`), each period reading them where they lie (row 19370:
-    a decoder whose layers publish ran every sub-block of every pass apart)."""
+    """A training loop reading its residuals a sub-block at a time (`ResidualReads` of four layers, adapted
+    reads by time shifting the anchor), its block a 3:1 hybrid's period, its attention reading its own keys
+    or its prelude's (`kv_shared_layers`, row 19370: a publishing decoder traced every sub-block apart), runs
+    each pass's sub-blocks as one scan of the period (`looping._spans`): one more sub-block grows its program
+    a tenth of what it grows traced apart (row 16551), its logits and gradients its passes' traced apart."""
     from test_residual_reads import moved_reads
 
     from dew.nn.kernels import generation
@@ -1616,7 +1611,6 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
 
     def model(blocks: int, dtype="float32"):
         layers = 4 * (blocks + 1)
-        # The prelude's attention (layer 3) provides each sub-block's attention its keys and values.
         return tiny(num_layers=layers, dtype=dtype, kinds=DELTA_NETS,
                     layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (blocks + 1),
                     kv_shared_layers=tuple(range(7, layers, 4)) if shared else None,

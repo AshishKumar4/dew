@@ -637,7 +637,7 @@ def matrix_geometry(variables: Variables, path: tuple[str, ...]) -> MatrixGeomet
         return MatrixGeometry(tuple(reversed(np.shape(site[FROZEN_FP8[0]]))), "fp8")
     if isinstance(site, Mapping) and isinstance(packed := site.get("kernel"), PACKED_FORMATS):
         return MatrixGeometry(tuple(packed.shape), "packed")
-    held = variables
+    held: Any = variables
     for name in (*path, "kernel"):
         held = held[name]
     return MatrixGeometry(tuple(np.shape(held)), "kernel")
