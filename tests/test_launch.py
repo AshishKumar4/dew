@@ -149,7 +149,9 @@ def test_a_line_holding_a_readers_pid_and_xlas_stuck_warning_asks_every_rank():
 
     warning = ("W1203 rendezvous.cc:439] This thread has been waiting for `first call to collective "
                "operation` for 20 seconds and may be stuck.")
-    for joined in (f"{ANSWERS} 392 reader 394{warning}", f"{warning}{ANSWERS} 392 reader 394"):
+    def asks(joined: str) -> list[tuple[int, int]]:
+        # Each rank's reader the watch asks, by rank, once rank 0's reader said its pid and rank 1 said
+        # `joined`: waited on until both are asked, or 30 s.
         asked: list[tuple[int, int]] = []
         both = threading.Event()
 
@@ -163,8 +165,11 @@ def test_a_line_holding_a_readers_pid_and_xlas_stuck_warning_asks_every_rank():
                        for rank in (0, 1)])
         watch.line(0, f"{ANSWERS} 388 reader 390")
         watch.line(1, joined)
-        assert both.wait(timeout=30), (joined, asked)
-        assert sorted(asked) == [(0, 390), (1, 394)], (joined, asked)
+        both.wait(timeout=30)
+        return sorted(asked)
+
+    for joined in (f"{ANSWERS} 392 reader 394{warning}", f"{warning}{ANSWERS} 392 reader 394"):
+        assert asks(joined) == [(0, 390), (1, 394)], joined
 
 
 # ssh -tt as the launcher runs it, to a host that is this machine: the remote command runs under a
