@@ -83,7 +83,9 @@ def on_mesh(variables: Variables, mesh: Mesh, tables: HeldRows = HeldRows()) -> 
     for index, leaf in zip(kept, moved([placed[index] for index in kept], [targets[index] for index in kept],
                                        phase="weights to the prefill mesh"), strict=True):
         placed[index] = leaf
-    for index in set(range(len(flat))) - set(kept):
+    # In the tree's order, every process alike: a leaf other processes hold parts of is gathered
+    # (`padded_leaf`).
+    for index in sorted(set(range(len(flat))) - set(kept)):
         placed[index] = padded_leaf(placed[index], shapes[index], targets[index])
     return structure.unflatten(placed)
 
