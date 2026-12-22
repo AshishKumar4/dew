@@ -25,6 +25,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from interop_support import extract_fixture
 from model_support import attending
 from qwen_image_draws import pipeline_draw, prompts_of
@@ -91,6 +92,7 @@ def cudnn_case():
     times = np.asarray([731.0, 42.0], np.float32)
 
     # XLA's attention initializes: cuDNN's is the pullback's under test.
+    @ShapedAlike
     @jax.jit
     @attending("xla")
     def draw(seed):

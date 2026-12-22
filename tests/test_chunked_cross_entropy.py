@@ -24,6 +24,7 @@ import ml_dtypes
 import numpy as np
 import optax
 import pytest
+from arm_store import ShapedAlike
 from confident_support import log_softmax
 from reference_error import as_given, assert_as_exact, with_gradients
 from residual_orders import order
@@ -472,8 +473,8 @@ def a_gemma_sized_vocabulary_is_as_exact_as_the_whole_logits(softcap):
     assert_as_exact(jax.jit(lambda *arguments: {count: pulled(scored(count), has_aux=True)(*arguments)
                                                 for count in CHUNKS}),
                     jax.jit(each(pulled(scored(None), has_aux=True))),
-                    with_cotangent(draw, scored(None), has_aux=True), f"{softcap} gemma vocabulary",
-                    seeds=SEEDS["gemma"])
+                    ShapedAlike(with_cotangent(draw, scored(None), has_aux=True)),
+                    f"{softcap} gemma vocabulary", seeds=SEEDS["gemma"])
 
 
 @as_given
