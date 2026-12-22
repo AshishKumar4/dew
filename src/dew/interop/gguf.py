@@ -313,13 +313,13 @@ def _refuse_uninstalled() -> None:
         raise ImportError("reading a GGUF file needs the gguf extra: pip install 'dewml[gguf]'")
 
 
-def read(path: str | os.PathLike[str]) -> File:
-    """The GGUF file at `path`."""
+def read(path: str | os.PathLike[str], header: Header | None = None) -> File:
+    """The GGUF file at `path`, whose `header` a caller read already, where it did (`described`)."""
     _refuse_uninstalled()
     from gguf import GGUFReader
 
     reader = GGUFReader(path)
-    return File(Header.of(reader), reader)
+    return File(Header.of(reader) if header is None else header, reader)
 
 
 def described(stream: IO[bytes]) -> Header:

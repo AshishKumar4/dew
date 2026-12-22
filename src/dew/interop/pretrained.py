@@ -1794,7 +1794,8 @@ def _gguf_file(source: sources.SourceReference, root: Path, name: str
         file = gguf.read(held)
         return file.header, file.tensors
     with source.streamed(root, name) as stream:
-        return gguf.described(stream), lambda: gguf.read(source.file(root, name)).tensors()
+        header = gguf.described(stream)
+    return header, lambda: gguf.read(source.file(root, name), header).tensors()
 
 
 def _source_config(name_or_dir: str | Path, directory: Path, commit: str | None) -> Mapping[str, object]:
