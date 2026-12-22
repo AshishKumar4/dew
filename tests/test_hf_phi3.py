@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from model_support import attending
+from reference_error import assert_rows_near
 
 from dew.interop import Pretrained
 
@@ -64,3 +65,6 @@ def test_phi3_dense_server_rebuilds_a_row_from_every_token_it_holds(switch, leng
         served, alone = ticket.result().host(), task(prompt[None].astype(np.int32), 16, key=index).host()
         np.testing.assert_array_equal(served.tokens, alone.tokens)
         np.testing.assert_array_equal(served.lengths, alone.lengths)
+        # So small a model may draw one token whatever it read: what it says of each tells.
+        assert_rows_near(served.raw_log_probs, alone.raw_log_probs, f"request {index}, a switch at {switch}",
+                         scaled=1e-4)
