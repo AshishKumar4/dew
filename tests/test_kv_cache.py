@@ -492,7 +492,7 @@ def test_mxfp8_kv_format_and_paged_decode_kernel_match_decoded_reference_with_ze
     edge_codes = jnp.ones((2, 64), jnp.float8_e4m3fn)
     edge_u8 = jnp.asarray([[0x00, 0x7F], [0xFF, 0x80]], jnp.uint8)
     edge_scales = jax.lax.bitcast_convert_type(edge_u8, jnp.float8_e8m0fnu)
-    got_edge = np.asarray(kv_formats.decode_mx_tile(edge_codes, edge_u8, jnp.float32))
+    got_edge = np.asarray(formats.decode_mx_tile(edge_codes, edge_u8, jnp.float32))
     ref_edge = np.asarray(formats.MxFp8(edge_codes, edge_scales).decoded(jnp.float32))
     np.testing.assert_array_equal(np.isnan(got_edge), np.isnan(ref_edge))
     np.testing.assert_array_equal(got_edge[~np.isnan(ref_edge)], ref_edge[~np.isnan(ref_edge)])
