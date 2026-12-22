@@ -612,9 +612,9 @@ def _mx_projection_step(retained: tuple[str, ...], generation: str = "sm100"):
         return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
 
 
-def _mx_chain_step(retained: tuple[str, ...]):
-    """An MX gated chain's step (its value and every gradient) over a B200's shapes, traced for a B200 with
-    `retained` the names its rung keeps (`recomputing`)."""
+def _mx_chain_step(retained: tuple[str, ...], generation: str = "sm100"):
+    """An MX gated chain's step (its value and every gradient) over a B200's shapes, traced for a
+    `generation` GPU (a B200's by default) with `retained` the names its rung keeps (`recomputing`)."""
     from dew.nn.kernels import generation as gpus, projections
     from dew.nn.residuals import Residual, recomputing
 
@@ -630,8 +630,8 @@ def _mx_chain_step(retained: tuple[str, ...]):
         out, pull = jax.vjp(chain, rows_of(x), gate, up, down)
         return out, pull(cotangent)
 
-    with (recomputing((), retained=retained), gpus.assumed("sm100"),
-          jax.default_device(gpus.compile_only_gpus("sm100")[0])):
+    with (recomputing((), retained=retained), gpus.assumed(generation),
+          jax.default_device(gpus.compile_only_gpus(generation)[0])):
         return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
 
 
@@ -675,8 +675,9 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     assert Residual.MX_CODES not in named and Residual.MX_CODES in offers, (named, offers)
     assert Residual.MX_CODES not in priced_saves(keeping_codes, 1.0)[1]
     # An H100's MX product decodes its gradient's operands off the template, holding no codes at any rung,
-    # so it offers none, its route asked of shapes alone (row 19329).
-    assert Residual.MX_CODES not in priced_saves(_mx_projection_step((), "sm90"), 1.0)[1]
+    # so it offers none, its route asked of shapes alone (row 19329); a gated chain's alike (row 19429).
+    for offering in (_mx_projection_step((), "sm90"), _mx_chain_step((), "sm90")):
+        assert Residual.MX_CODES not in priced_saves(offering, 1.0)[1]
     # The offer holds what keeping them holds, at every split's share of the rows; a gated chain's, every
     # operand's codes its forward's plan holds, its down matrix's among them (row 19385).
     chained, keeping_chain = (_mx_chain_step(names) for names in ((), (Residual.MX_CODES,)))

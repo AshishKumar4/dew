@@ -819,11 +819,12 @@ def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activa
     holds: _Holds = "joined" if grouped else "apart"
     held = holds if recipe == "mxfp8" and _codes_held(x) else None
     if recipe == "mxfp8" and held is None and not isinstance(x, MxFp8):
-        def retained() -> tuple:
+        def retained() -> tuple | None:
             options = _chain_options(rounded, grouped, names, held=holds)
             codes = _CHAINS[recipe].value(x, w_ins, w_down, group_blocks, tensor_scales, activation,
                                           out_dtype, interpret, **options)[3]
-            return (codes.rows, *codes.ins, codes.down)
+            # A chain whose kernel gradient reads its rows off the template holds none (`_held_rows`).
+            return None if codes is None else (codes.rows, *codes.ins, codes.down)
 
         x, *offered = _offered_codes(retained, x, *w_ins, w_down)
         w_ins, w_down = type(w_ins)(offered[:-1]), offered[-1]
