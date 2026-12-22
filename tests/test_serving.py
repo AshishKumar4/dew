@@ -367,14 +367,18 @@ def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_l
     assert launched(step) - launched(compiled(qk_norm=False)[2]) <= layers
 
 
-def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed():
+@pytest.mark.parametrize("boxes", [False, True], ids=["arrays", "a draw's boxes"])
+def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed(boxes):
     """A server of weights a caller keeps on the devices, a layer at a time, holds every projection group its
     model reads packed (`projections.packed_beside`), from its start and through a reload, beside the
     caller's arrays, none given up: its every step read each group's members apart, a launch each, where a
-    load's store and a scanned one were packed. It draws what a task draws over the same weights."""
+    load's store and a scanned one were packed. A draw's own tree, its leaves boxed with their axes' names,
+    is held so too. It draws what a task draws over the same weights."""
     from dew.nn.projections import pending, projection_groups
 
-    bound = measured_task(measured_decoder())
+    model = measured_decoder()
+    params = jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    bound = TextGeneration(model, params if boxes else nn.unbox(params), sampling=GREEDY)
     kept = jax.tree.leaves(bound.variables)
     assert projection_groups(bound.model, bound.variables)
     server = Server.from_task(bound, slots=2, capacity=64)

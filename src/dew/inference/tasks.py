@@ -66,6 +66,7 @@ from dew.batch import (
     VALIDITY_FIELD,
     Variables,
     thaw,
+    unboxed,
     under_roots,
 )
 from dew.diffusion.block import BlockProcess, CanvasGeneration, refuse_non_denoiser
@@ -1856,8 +1857,9 @@ class _HeldWeights:
 
 def _whole(variables: Variables) -> Variables:
     """`variables` as a task holds them, whole and frozen: a tree split for training, an adapter's or
-    `dew.batch.freeze`'s, joined (`thaw`); a frozen whole tree is itself."""
-    whole = thaw(variables)
+    `dew.batch.freeze`'s, joined (`thaw`), and a drawn one's boxes of axis names taken off (`unboxed`), whose
+    leaves no projection group packed while they stood; a frozen whole tree of arrays is itself."""
+    whole = unboxed(thaw(variables))
     return whole if isinstance(whole, FrozenDict) else freeze(dict(whole))
 
 
