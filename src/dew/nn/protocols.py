@@ -48,6 +48,7 @@ from flax import linen as nn, struct
 from flax.typing import Dtype, PrecisionLike, VariableDict
 from jax.typing import DTypeLike
 
+from dew.batch import thaw
 from dew.layout import Coordinates
 from dew.nn.inputs import ModelKwarg
 from dew.nn.precision import capped_logits, exact_float32, head_product, rounds_to_bf16, scaled_logits
@@ -777,8 +778,13 @@ class AffineHead(Protocol):
 def head_table(model: nn.Module, variables) -> OutputTable | None:
     """`model`'s head over `variables` as one matrix (`AffineHead.output_table`),
     or None for a model whose head no matrix alone is, or that names none: the
-    one checked read of a model's output table, which a loss and a readout share."""
-    table = model.apply(variables, method="output_table") if isinstance(model, AffineHead) else None
+    one checked read of a model's output table, which a loss and a readout share.
+    A run's frozen leaves are read among its parameters (`dew.batch.thaw`): a
+    frozen tied embedding is the head, as a frozen untied head is (row 19372:
+    read apart from them, a tied head's read failed and an untied one's whole
+    logits were taken)."""
+    table = (model.apply(thaw(variables), method="output_table") if isinstance(model, AffineHead)
+             else None)
     if table is not None and not isinstance(table, OutputTable):
         raise TypeError(f"{type(model).__name__}.output_table gives a {type(table).__name__}, "
                         f"not an OutputTable")
@@ -793,6 +799,7 @@ def label_logits(model: nn.Module, variables, answers: jax.Array, ids: Sequence[
     (`LogitsFromHidden`), the labels' columns taken. No product is rebuilt from the vocabulary's rows,
     which carry no bias and no softcap."""
     held = np.asarray(ids, np.int64)
+    variables = thaw(variables)
     table = head_table(model, variables)
     if table is not None:
         return table.columns(answers, held.reshape(-1).tolist(), exact=True).reshape(
