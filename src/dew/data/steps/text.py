@@ -1,4 +1,5 @@
-"""Over-length policies, fixed-length checks and target counts of token records."""
+"""Over-length policies, fixed-length checks, target counts and a distillation teacher's view of token
+records."""
 
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ import grain.python as grain
 import numpy as np
 
 from dew._records import boolean, integer, json_value, text
-from dew.batch import Batch
+from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT, Batch
 from dew.data.pipeline import ACCOUNTS, CONSUMED, Rejected, cut
 
 
@@ -281,3 +282,26 @@ class FixedTokens(grain.MapTransform):
         if size != self.max_length + self.extra:
             raise ValueError(f"fixed tokens need {self.max_length + self.extra} values, got {size}")
         return element
+
+
+@dataclasses.dataclass(frozen=True)
+class Prefixed(grain.MapTransform):
+    """A record's teacher view for context distillation (`dew.batch.TEACHER_TEXT`): its `field` tokens after
+    a context only the teacher reads, `context`'s tokens or the record's own under `context_field` (which
+    the record then drops), and each token's place in that view (`TEACHER_POSITIONS`), its own past the
+    context, so the student's prediction at a token is distilled toward the teacher's at the same token. A
+    context of one length for every record keeps the views one width, which batch whole; one of each
+    record's own packs its view along an axis of its own (`dew.data.pipeline.Pack.along`), the positions
+    beside the record's tokens (`Pack.fields`)."""
+
+    context: tuple[int, ...] = ()
+    context_field: str | None = None
+    field: str = "text"
+
+    def map(self, element: Batch) -> Batch:
+        tokens = np.asarray(element[self.field])
+        own = self.context if self.context_field is None else element[self.context_field]
+        context = np.asarray(own, tokens.dtype).reshape(-1)
+        kept = {name: value for name, value in element.items() if name != self.context_field}
+        return {**kept, TEACHER_TEXT: np.concatenate([context, tokens]),
+                TEACHER_POSITIONS: np.arange(len(tokens), dtype=np.int32) + len(context)}

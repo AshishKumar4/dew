@@ -234,6 +234,17 @@ validity field, `segment_ids` and `positions`."""
 TEXT_KEY = "text"
 """Batch key the token pipeline packs `[B, seq_len + 1]` int32 ids under."""
 
+TEACHER_TEXT = "teacher_text"
+"""Batch key of a distillation teacher's own view of each row (`dew.objectives.distillation`): its token ids
+`[B, St]` in the student's vocabulary, which the teacher reads in place of the student's (a context only the
+teacher sees before them, `dew.data.steps.text.Prefixed`), packed along an axis of its own beside the student's
+tokens (`dew.data.pipeline.Pack.along`), its documents' coordinates its own."""
+
+TEACHER_POSITIONS = "teacher_positions"
+"""Batch key, beside `TEACHER_TEXT`, of each student token's place in the teacher's view `[B, seq_len + 1]`:
+the teacher position whose next-token distribution the student's at that token is distilled toward, counted
+from its document's first teacher token, -1 where none is."""
+
 BLOCKS_FIELD = "block_groups"
 """The token field that numbers the tokens' blocks, which the attention layers that read blocks see whole
 (`AttentionMetadata.block_groups`, `prefix_blocks`)."""
@@ -539,6 +550,8 @@ __all__ = [
     "LOOP_PASSES",
     "PARAMETER_ROOTS",
     "PHASE",
+    "TEACHER_POSITIONS",
+    "TEACHER_TEXT",
     "TEXT_KEY",
     "VALIDITY_FIELD",
     "VALID_ROWS",
