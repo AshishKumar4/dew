@@ -1802,7 +1802,7 @@ def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
     compiles a handful of steps, and the shortest piece there is where that is longer."""
     from dew.inference.serving_room import shorter
 
-    shares = np.linspace(0, 0.999, 1000)
+    shares = np.arange(4096) / 4096
     assert {shorter(4096, 1, share) for share in shares} == {1 << power for power in range(12)}
     assert {shorter(4096, 300, share) for share in shares} == {300, 512, 1024, 2048}
     assert shorter(300, 300, 0.5) is None
