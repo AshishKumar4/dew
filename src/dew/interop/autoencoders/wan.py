@@ -12,6 +12,7 @@ from dew.nn.autoencoders.wan import WanAutoencoder, WanVAE
 
 from .common import PublishedAutoencoder
 
+
 def wan_vae_fields(config: Mapping[str, object]) -> NativeFields[WanVAE]:
     """Read an `AutoencoderKLWan` config into the fields `WanVAE` takes,
     refusing what the port does not compute."""
