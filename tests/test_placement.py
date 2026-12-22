@@ -421,7 +421,7 @@ def _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax) -> None:
     from test_compile_ahead import gpus
 
     from dew.nn.fake_quant import fp8_codes
-    from dew.sampling.decoding import _vocabulary_axes, nucleus_kept, top_k_kept, top_k_top_p_kept
+    from dew.sampling.decoding import _explicitly_split, nucleus_kept, top_k_kept, top_k_top_p_kept
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import _element
 
@@ -429,7 +429,7 @@ def _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax) -> None:
         # Live multi-device Explicit sampling over vocabulary split + reduced data axis.
         raw_scores = jnp.asarray([[0.1, 2.0, 0.5, 1.5], [1.2, 0.3, 2.5, 0.4]], jnp.float32)
         scores_red = jax.device_put(raw_scores, NamedSharding(mesh, P(None, "fsdp", reduced={"data"})))
-        assert _vocabulary_axes(scores_red) == "fsdp"
+        assert _explicitly_split(scores_red)
         got_kept = jax.jit(lambda s: top_k_top_p_kept(s, 2, 0.2))(scores_red)
         assert isinstance(got_kept.sharding, NamedSharding)
         assert got_kept.sharding.spec == P(None, "fsdp", reduced={"data"})

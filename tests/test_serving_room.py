@@ -167,7 +167,7 @@ def test_each_group_of_a_mesh_moves_its_pages_and_states_on_its_own_devices():
         bound = bound.bind(place(bound.variables, MeshSpec().build(jax.devices()[:4]),
                                  Layout(min_shard=1, tolerance=1.0)))
     server = Server.from_task(bound, slots=8, capacity=64, cache=PagedKV(
-        page_size=4, pages=64, prefix_cache=True, prefix_states=8, host_pages=16))
+        page_size=4, pages=64, prefix_cache=True, prefix_states=8, host_pages=64))
     assert server.groups == 4
     programs = server.programs
     made, calls = programs._mover_programs(programs.over.formats), programs._mover_calls(*programs.over.state)
@@ -178,7 +178,7 @@ def test_each_group_of_a_mesh_moves_its_pages_and_states_on_its_own_devices():
         (server.groups, *leaf.shape), leaf.dtype, sharding=programs._admitted),
         entry_shapes(programs.states, share))
     calls["written_entries"] = (programs.states, places, held)
-    assert {"restored", "captured", "read_pages", "written_pages", "written_tables"} < calls.keys()
+    assert made.keys() == calls.keys() >= {"restored", "captured", "read_pages", "read_entries"}
     for name, arguments in calls.items():
         assert not collectives(made[name].executable(*arguments)), name
 

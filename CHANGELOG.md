@@ -73,6 +73,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   process reads the prefix pages and row states it keeps on its host off its own devices. Each sent every
   array whole to every device and every host. On any mesh, a group's rows take and leave their kept states
   without an exchange between the groups' devices.
+- `top_p` samples over a mesh whose Explicit axes split the rows, which JAX refused.
 - A server that reloads its weights with a `prefill_mesh` hands them to that mesh in the default layout, where
   a GPU server that lays them out for its own steps handed them over as they lay, which the prefill refused.
 - `Server.from_task(prefill_mesh=...)` serves paged caches, reused prefixes and prompts in pieces, sampled or

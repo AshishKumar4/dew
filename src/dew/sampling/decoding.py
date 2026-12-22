@@ -305,9 +305,9 @@ class TopP(_Numerical):
     @staticmethod
     def apply(excluded_mass: float, state: StepState, logits: jax.Array) -> jax.Array:
         logits = sums_taken(logits)
-        if _vocabulary_axes(logits) is not None:
-            # No row's sort spans an Explicitly split vocabulary (`argsort` refuses it): its tail found where
-            # its entries lie (row 17469).
+        if _explicitly_split(logits):
+            # No row's sort spans an Explicitly split vocabulary (`argsort` refuses it), nor does a scatter of
+            # one lie over Explicitly split rows: its tail found where its entries lie (row 17469).
             return nucleus_kept(logits, excluded_mass)
         order = jnp.argsort(logits, axis=-1, stable=True)
         tail = nucleus_tail(jnp.take_along_axis(logits, order, axis=-1), excluded_mass)[0]
@@ -340,11 +340,11 @@ def nucleus_tail(ascending: jax.Array, excluded_mass, tied: tuple[jax.Array, jax
     return tail, jnp.clip(shed, 0, count - alone)[..., 0].astype(jnp.int32)
 
 
-def _vocabulary_axes(scores: jax.Array):
-    """The Explicit axes splitting `scores` `[rows, vocab]`'s vocabulary (`explicit_placement`), None where
-    none does."""
+def _explicitly_split(scores: jax.Array) -> bool:
+    """Whether a mesh's Explicit axes split `scores` `[rows, vocab]`, by row or by vocabulary
+    (`explicit_placement`)."""
     placed = explicit_placement(jax.typeof(scores))
-    return None if placed is None else spec_partitions(placed.spec, 2)[1]
+    return placed is not None and any(each is not None for each in spec_partitions(placed.spec, 2))
 
 
 def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
@@ -1347,11 +1347,14 @@ class LogitsChain:
             # A transform past the cut reads which token a score is of: the whole chain's, its best alone.
             cut, after = len(self.transforms), ()
         before = dataclasses.replace(self, transforms=self.transforms[:cut])
-        scores, ids = where_they_lie(before(state, logits), lambda values, vocab: highest(
-            values, few, vocab, logits.shape[-1]), few=True)
-        for transform in after:
-            scores = transform(state, scores).astype(jnp.float32)
-        return Kept(ids, scores)
+
+        def held(values: jax.Array, vocab) -> Kept:
+            scores, ids = highest(values, few, vocab, logits.shape[-1])
+            for transform in after:
+                scores = transform(state, scores).astype(jnp.float32)
+            return Kept(ids, scores)
+
+        return where_they_lie(before(state, logits), held, few=True)
 
     def __call__(self, state: StepState, logits: jax.Array) -> jax.Array:
         transforms, at = self.transforms, 0
