@@ -474,6 +474,48 @@ def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
     assert reloaded(owned, served, borrowed=True, formats=placed)["kernel"] is kernel
 
 
+def test_a_reload_of_a_trainers_wider_weights_forms_no_cast_copy_of_them_first():
+    """A bf16 server handed a trainer's fp32 weights, no run of layers stacked: as it starts to write them
+    where it serves them, no bf16 copy of a leaf lies beside the served one (row 19308: every leaf was cast
+    first, a second copy of the weights), and it draws then what a server built on those weights draws."""
+    from model_support import decoder, initialized
+    from serving_support import assert_same_draws
+
+    from dew.inference import Server, TextGeneration
+    from dew.sampling import Sampling
+
+    model = decoder()
+
+    def served(params) -> Server:
+        rounded = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), params)
+        return Server.from_task(TextGeneration(model, rounded, sampling=Sampling(temperature=0.0)), slots=1,
+                                capacity=model.max_seq_len)
+
+    trained, changed = initialized(model), initialized(model, key=1)
+    embedding = changed["params"]["embed_tokens"]["embedding"]
+
+    def copies() -> int:
+        """The bf16 arrays of the embedding's shape that live."""
+        return sum(leaf.shape == embedding.shape and leaf.dtype == jnp.bfloat16 for leaf in jax.live_arrays())
+
+    server = served(trained)
+    agreed, writing = server.programs.agreed, []
+
+    def watched(phase, operation, said):
+        writing.append(copies())
+        return agreed(phase, operation, said)
+
+    server.programs.agreed = watched
+    before = copies()
+    server.reload(changed)
+    assert before > 0 and writing[0] == before
+    prompt = [1, 2, 3]
+    drawn, built = (each.submit(prompt, 4, key=7) for each in (server, other := served(changed)))
+    server.run()
+    other.run()
+    assert_same_draws(drawn.result(), built.result())
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_reload_moves_a_leaf_committed_to_other_devices_once_cast():
     """A trainer's fp32 leaf committed to devices the server's leaf is not on (a CPU checkpoint, a disjoint

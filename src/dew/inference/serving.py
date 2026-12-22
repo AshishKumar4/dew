@@ -696,8 +696,8 @@ class Server:
         if progress is not None and (progress.updates is None) != (self.progress.updates is None):
             raise ValueError("a server serves the run's end or a run's progress, as it was built; build it "
                              "from a task at a run's progress (LMObjective.policy) to serve a run's versions")
-        # Check and cast on the stored layers before stacking could promote an integer row into
-        # a float bank. Rebuild the server's layout under the choices it opened with.
+        # Checked on the stored layers, and cast there where stacking could promote an integer row into a
+        # float bank. Rebuild the server's layout under the choices it opened with.
         sites, staged, served = self._scanned
         # A tree laid out as the served one already, leaf for leaf (a one-stage state's next snapshot), is
         # checked whole where it lies, its banks never cut and stacked again; any other layout is cut onto
@@ -707,10 +707,13 @@ class Server:
         with self.programs.context():
             if laid_out:
                 incoming = checked(variables, self._source_shapes)
+            elif staged:
+                incoming = normalized(restaged(sites, normalized(
+                    stored_layers(self.model, variables), self._layered_shapes), served), self._source_shapes)
             else:
-                incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
-                if staged:
-                    incoming = normalized(restaged(sites, incoming, served), self._source_shapes)
+                # Nothing stacks its rows: each leaf is cast as it is written (`reloaded`), no copy of the
+                # weights formed first.
+                incoming = checked(stored_layers(self.model, variables), self._layered_shapes)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822), straight into the layout the step reads it in (`parameter_formats`); a prefill mesh's
