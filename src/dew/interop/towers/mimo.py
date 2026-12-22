@@ -4,6 +4,7 @@ config's fields, both ways (`dew.interop.towers.common`), for the models `dew.nn
 from collections.abc import Mapping
 
 from dew import _records
+from dew.interop.config_records import flag
 from dew.interop.layouts import SCALE, Route, Table, block_routes, config_fields, same, unplaced
 from dew.nn.vision.mimo import MiMoVision
 from dew.registry import Record
@@ -39,6 +40,7 @@ def translate_mimo_vision_config(hf_config: Mapping[str, object]) -> Record:
     channels = vision.get("in_channels")
     stated = {"num_key_value_heads": vision["num_heads"], **vision,
               "in_channels": vision.get("in_chans", 3) if channels is None else channels,
+              "use_sink": flag(vision, "use_sink", default=False),
               "vit_window_attn_types": vision.get("vit_window_attn_types") or [-1] * depth}
     return {"class": "mimo", "fields": _MIMO_CONFIG.fields(MiMoVision, stated)}
 

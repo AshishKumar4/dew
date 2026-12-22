@@ -62,7 +62,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from functools import cache, partial
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -100,7 +100,11 @@ def _bytes(array: ArrayLike, dtypes: tuple[np.dtype, ...]) -> Stored:
     return values.view(np.uint8)
 
 
-def e8m0_scales[Held: (np.ndarray, Stored)](exponents: Held) -> Held:
+@overload
+def e8m0_scales(exponents: np.ndarray) -> np.ndarray: ...
+@overload
+def e8m0_scales(exponents: Stored) -> Stored: ...
+def e8m0_scales(exponents: Stored) -> Stored:
     """The float32 scale 2 ** (b - 127) of each E8M0 exponent byte b,
     uint8 or float8_e8m0fnu: exact down to byte 0's subnormal 2 ** -127,
     and NaN for byte 255, as float8_e8m0fnu reads."""
@@ -1591,8 +1595,14 @@ def _ct_codes(scheme: _WeightScheme, tensors: Mapping[str, Stored], name: str) -
     return _unpacked(unread.held(tensors[parts['packed']]), scheme.bits, inputs).reshape(outputs, inputs)
 
 
-def _ct_zero[Held: (np.ndarray, Stored)](scheme: _WeightScheme, tensors: Mapping[str, Held], name: str,
-                                         shape: tuple[int, int]) -> Held | int:
+@overload
+def _ct_zero(scheme: _WeightScheme, tensors: Mapping[str, np.ndarray], name: str,
+             shape: tuple[int, int]) -> np.ndarray | int: ...
+@overload
+def _ct_zero(scheme: _WeightScheme, tensors: Mapping[str, Stored], name: str,
+             shape: tuple[int, int]) -> Stored | int: ...
+def _ct_zero(scheme: _WeightScheme, tensors: Mapping[str, Stored], name: str,
+             shape: tuple[int, int]) -> Stored | int:
     parts = _ct_parts(scheme, name)
     if 'zero' not in parts:
         return 0
@@ -1603,8 +1613,14 @@ def _ct_zero[Held: (np.ndarray, Stored)](scheme: _WeightScheme, tensors: Mapping
     return zero
 
 
-def _nvfp4_scales[Held: (np.ndarray, Stored)](scheme: _WeightScheme, scales: Held, overall: Held,
-                                              shape: tuple[int, int]) -> Held:
+@overload
+def _nvfp4_scales(scheme: _WeightScheme, scales: np.ndarray, overall: np.ndarray,
+                  shape: tuple[int, int]) -> np.ndarray: ...
+@overload
+def _nvfp4_scales(scheme: _WeightScheme, scales: Stored, overall: Stored,
+                  shape: tuple[int, int]) -> Stored: ...
+def _nvfp4_scales(scheme: _WeightScheme, scales: Stored, overall: Stored,
+                  shape: tuple[int, int]) -> Stored:
     """NVFP4's effective per-input scale: the E4M3 group scale over the float32
     global scale, a float32 division, as `_dequantize` divides them."""
     spread = unread.held(_per_input(scales.astype(np.float32), scheme, shape, None))
