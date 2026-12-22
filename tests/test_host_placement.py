@@ -455,11 +455,11 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     a table on the device; its other weights lie packed and banked as that server's do; the step brings no
     array of the table's rows to the device; and a reload of a caller's device weights keeps the table where
     it was, the requests after it drawing by the new one."""
+    from flax.traverse_util import flatten_dict
+
     from dew.inference import TextGeneration
     from dew.inference.serving import Server
     from dew.nn import programs
-
-    from flax.traverse_util import flatten_dict
 
     model, variables, hosted, tables = looked_up_model(kind)
     weights = flatten_dict(variables["params"])

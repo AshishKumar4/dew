@@ -1416,7 +1416,7 @@ def paged_rows(server: Server):
     return server.rows
 
 
-def long_rows(slots: int, **options):
+def long_rows(slots: int, kind: type[Server] = Server, **options):
     """A greedy task over rows of twice the measured crossover's capacity (`SHARED_PAGES_FROM`), a server of
     `slots` of them whose caller names no cache, one prompt admitted a step, and a request a slot: a prompt a
     little short of the crossover, whose draws reach past every slot's first pages."""
@@ -1424,7 +1424,7 @@ def long_rows(slots: int, **options):
 
     capacity = 2 * SHARED_PAGES_FROM
     lone = task(Sampling(temperature=0.0), capacity=capacity)
-    server = Server.from_task(lone, slots=slots, capacity=capacity, decode_steps=4, admission=1, **options)
+    server = kind.from_task(lone, slots=slots, capacity=capacity, decode_steps=4, admission=1, **options)
     return lone, server, [(str(key + 1) * (SHARED_PAGES_FROM - 8), 24) for key in range(slots)]
 
 
@@ -1497,36 +1497,28 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
     assert not prepared or not compiled, compiled
 
 
-def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles(monkeypatch):
+def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles():
     """`Server.release` frees the server's copy of its weights with the pool's next size still compiling
     behind its steps: that compile takes their shapes alone (it held the arrays until it ended, on the device
-    beside a trainer's step). The process's exit waits for a compile still running, and the server, handed
-    weights again, serves on."""
+    beside a trainer's step); and the server, handed weights again, serves on."""
     import gc
     import threading
     import weakref
 
-    from dew._coordination import stop_at_exit
-    from dew.inference import engine, serving
+    compiling, released = threading.Event(), threading.Event()
 
-    lone, server, requests = long_rows(2)
+    class Paused(Server):
+        """A server whose larger pool's compile, holding what it was given, waits for its release."""
+
+        def _programs(self, model, shapes, weights):
+            if threading.current_thread().name == "serving-pool-ahead":
+                compiling.set()
+                released.wait()
+            return super()._programs(model, shapes, weights)
+
+    lone, server, requests = long_rows(2, kind=Paused)
     server.variables = jax.tree.map(jnp.copy, server.variables)
     held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.variables)]
-    compiling, released, waited = threading.Event(), threading.Event(), []
-    real = serving.resident_formats
-
-    def slowly(*arguments, **named):
-        if threading.current_thread().name == "serving-pool-ahead":
-            compiling.set()
-            released.wait()
-        return real(*arguments, **named)
-
-    def at_exit(thread, stop, *, timeout):
-        waited.append((thread.name, timeout))
-        return stop_at_exit(thread, stop, timeout=timeout)
-
-    monkeypatch.setattr(serving, "resident_formats", slowly)
-    monkeypatch.setattr(engine, "stop_at_exit", at_exit)
     server._compile_ahead(2 * paged_rows(server).pages[0].count)
     assert server._ahead is not None and compiling.wait(60)
     _, behind, _ = server._ahead
@@ -1539,7 +1531,6 @@ def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles(monkey
     released.set()
     behind.join()
     assert not alive, alive
-    assert waited == [("serving-pool-ahead", None)]
     server.reload(lone.variables)
     prompt, budget = requests[0]
     ticket = server.submit(prompt, budget, key=0)

@@ -303,7 +303,7 @@ feeds: the leaf's own path, the call's tokens an axis before the leaf's rows (`r
 
 
 @contextlib.contextmanager
-def staged(stages: bool = True) -> Iterator[None]:
+def staged(*, stages: bool = True) -> Iterator[None]:
     """Within the block, where `stages`, a decode call keeps each cache leaf it overwrites rather than
     appends to (a recurrent mixer's state, a convolution's window, a selection) after every token it feeds as
     well as after the call, in the `STAGED` collection (`kept`), which the call holds mutable, so `committed`
@@ -2400,7 +2400,7 @@ class AdmittedRows:
         slots, each = self.admitted.slots, is_staged()
         state, outs, steps = held, [], []
         # Each side runs as its own separate call does, which stages nothing.
-        with staged(False):
+        with staged(stages=False):
             for at in range(self.fed):
                 real = live[:, at]
                 token = jax.tree.map(lambda x, at=at: x[:, at:at + 1], decoding)

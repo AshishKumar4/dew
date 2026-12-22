@@ -630,8 +630,8 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
     from kernel_compile import Expected, lowered_for
 
     from dew.nn.kernels.lowered import TRITON_TARGET, kernel_calls, read_operations, triton_kernels, typed
-    from dew.nn.paged_entries import PagedEntries
     from dew.nn.mla import SELECTIONS
+    from dew.nn.paged_entries import PagedEntries
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
     from dew.nn.sparse_selection import summed_agreements
 

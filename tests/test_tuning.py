@@ -15,8 +15,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 import tokamax
-from lane_environment import DETERMINISTIC_OPS
 from generation_support import lowers
+from lane_environment import DETERMINISTIC_OPS
 from process_support import READ_ONLY, fresh, keeping_picks
 from reference_error import equations
 from tuned import recorded
@@ -2126,18 +2126,44 @@ def test_a_first_sweep_reads_the_shipped_calibration_and_times_every_unpriced_co
 
 
 @pytest.mark.distributed
-def test_a_thread_tuning_beside_another_lowers_as_often_on_every_rank(tmp_path):
-    """Two threads of each of two processes tune a program each at once, one agreeing in a stream of its own,
-    as a server over a pool compiles its next size beside its steps: the main thread's settlement moves the
-    process's count of tunes while process 0's second thread lowers and after process 1's has ended. Every
-    rank lowers each program alike and as many times: the main one again, to the pick process 0 held, and the
-    other's once, where the count sent process 0's round again to an agreement its peer had left."""
+def test_a_pool_lowers_again_by_what_it_settled_whatever_another_thread_does_to_one_rank(tmp_path):
+    """Two processes tune a program for which process 0 alone holds a pick, and process 0's count of tunes
+    moves as it lowers to that pick, as a thread tuning beside it moves it (a server compiling its next pool
+    behind its steps) before its peer's does. Both lower twice, to the pick alike: the count sent process 0
+    round again, alone, to an agreement its peer had left."""
     from pathlib import Path
 
     from process_support import run_pool
 
-    reports = run_pool("beside", tmp_path / "pool", 2, script=Path(__file__).with_name("tuning_worker.py"),
-                       timeout=300, rows="13,40")
-    assert reports[0] == reports[1], reports
-    main, beside = reports[0]["main"], reports[0]["beside"]
-    assert len(main) == 2 and main[0] != main[1] and len(beside) == 1, reports[0]
+    lowered, theirs = run_pool("moved", tmp_path / "pool", 2, timeout=300, rows=13,
+                               script=Path(__file__).with_name("tuning_worker.py"))
+    assert lowered == theirs, (lowered, theirs)
+    assert len(lowered) == 2 and lowered[0] != lowered[1], lowered
+
+
+def test_a_thread_reads_the_picks_its_own_stream_settled():
+    """A launch lowered over a pool takes the pick its thread's stream of agreements settled (`settled_only`)
+    and none another stream did, which its peers may not have reached."""
+    from dew._coordination import agreeing_apart
+
+    with generation.assumed("sm80"), tuning.reading(), tuning.seen() as found:
+        step().lower(*_shapes(15))
+        observed, pick = next((observed, held) for observed in found
+                              for config in observed.keyed.autotuning_configs
+                              if (held := tuning_run._usable(tuning.Timings({config: tokamax.BenchmarkData(
+                                  compile_time_ms=0.0, lower_time_ms=0.0, metadata={},
+                                  evaluation_times_ms=(1.0,))}), [observed])) is not None)
+
+        def taken():
+            with tuning.settled_only():
+                return tuning_run._effective(observed)
+
+        identity, key = tuning_run._launch_key(observed.keyed)
+        settled = tuning.settled_picks(identity, tuning_run._mesh_kind(observed.placed), "beside")
+        settled[key] = pick
+        try:
+            with agreeing_apart("beside"):
+                beside = taken()
+            assert (taken(), beside) == (None, next(iter(pick)))
+        finally:
+            settled.clear()
