@@ -594,3 +594,34 @@ def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path)
     with pytest.raises(ValueError), config._reading("run", prepared):
         pytest.fail("reopened a replaced persistent step")
 
+
+
+def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exactly(tmp_path):
+    """An explicit step list (`AtSteps`) of a run whose update adds up two batches: its evaluations fall at
+    the listed steps an update commits at and at the run's end, its periodic saves at their own cadence; a
+    run paused at its fourth step and resumed evaluates where the run straight through does and ends on its
+    weights; and a listed step no update commits at is refused (row 19371)."""
+    from dew.checkpoints import Keep
+    from dew.training.budget import Pause
+    from dew.training.cadence import AtSteps
+
+    def run(directory: str, listed=(4, 6), **options):
+        tracker = RecordingTracker()
+        saves = Checkpoints(str(tmp_path / directory), keep=Keep(latest=5, ranked=False))
+        state = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), accumulation=2, tracker=tracker,
+                        checkpoints=saves).fit(dataset(train=Training), steps=8, eval_every=AtSteps(listed),
+                                               checkpoint_every=4, log_every=2, validation=two_suites(),
+                                               **options)
+        return state, sorted({at for at, scalars in tracker.scalars if "near/loss" in scalars})
+
+    straight, evaluated = run("straight")
+    assert evaluated == [4, 6, 8], evaluated
+    assert sorted(record.step for record in Checkpoints(str(tmp_path / "straight")).kept()) == [4, 8]
+    _, paused = run("resumed", stop=Pause(0.5))
+    resumed, again = run("resumed", resume="require")
+    assert (paused, again) == ([4], [6, 8]), (paused, again)
+    assert int(resumed.step) == int(straight.step) == 8
+    np.testing.assert_array_equal(np.asarray(resumed.variables["params"]["w"]),
+                                  np.asarray(straight.variables["params"]["w"]))
+    with pytest.raises(ValueError):
+        run("refused", listed=(3, 6))

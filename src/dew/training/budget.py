@@ -121,11 +121,18 @@ class Plateau:
 def every_step(value: Cadence | str, steps: int | None, tokens: int | None, accumulation: int, *,
                name: str, examples: int | None = None) -> Cadence:
     """`value`, a cadence of steps, an explicit list of them (`parse_step_list`) or a share of the run such
-    as `5%`, resolved once against the run's planned length (`every_point`)."""
+    as `5%`, resolved once against the run's planned length (`every_point`). A list's steps are steps an
+    update commits at, each a multiple of the `accumulation` steps an update adds up: one between two
+    commits would read a window's state half added up, and is refused by `name` (row 19371)."""
+    if isinstance(value, str) and (explicit := parse_step_list(value)) is not None:
+        value = explicit
+    if isinstance(value, AtSteps):
+        if uncommitted := [step for step in value.steps if step % accumulation]:
+            raise ValueError(f"{name} lists steps {uncommitted} that no update commits at: an update adds up "
+                             f"{accumulation} steps, so give multiples of {accumulation}")
+        return value
     if not isinstance(value, str):
         return value
-    if (explicit := parse_step_list(value)) is not None:
-        return explicit
     return every_point(value, steps, tokens, accumulation, name=name, examples=examples)
 
 
