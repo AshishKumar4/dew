@@ -350,6 +350,8 @@ class PoolPrograms(NamedTuple):
     are compiled ahead of the pool."""
     grown: dict[int, Callable]
     """The program that moves a smaller pool's state onto this one, by a group's pages of it."""
+    reaches: set[int]
+    """The reaches its decoding step is compiled for (`Dense.reach`), beside `chosen`'s every slot."""
     rooms: dict[Hashable, float]
     """The share of its workspace each admitting step's devices have room for (`Server._room`), read once
     from its compile."""
@@ -513,6 +515,10 @@ class Server:
         pool grows to it (`prepare`)."""
         self._ahead: tuple[int, threading.Thread, Future[PoolPrograms]] | None = None
         """The size compiling behind the steps, its thread and what it settles (`_compile_ahead`)."""
+        self._reaching: tuple[int, Future[None]] | None = None
+        """The reach whose decoding step compiles behind the steps, and what it settles (`_reach_ahead`)."""
+        self._unreached: set[int] = set()
+        """The reaches whose step did not compile behind the steps."""
         self._agreed_ready = False
         """Whether every process held a larger pool's programs ready as the last step agreed
         (`_larger_ready`)."""
@@ -575,7 +581,7 @@ class Server:
         # The compile that chose the layout is the decoding step: compiling it again at the
         # formats would repeat the server's largest compile (`resident_formats`).
         return PoolPrograms(model, shapes_of(weights), formats, state_shapes(shapes, formats), chosen, step,
-                            admitting, {}, {}, {})
+                            admitting, {}, {}, set(), {})
 
     def _shapes_over(self, model: nn.Module, weights: Variables) -> Slots:
         """The shapes of the server's state over `model`'s cache and `weights` (`opened`)."""
@@ -780,9 +786,12 @@ class Server:
         step = over.taken(placement, admission)
         if not isinstance(step, Dispatched):
             return None
-        return step.prepared(over.model, over.weights, self.pad_id, placement, self.decode_steps,
-                             *over.state, admission, self.transforms, self.stopping, self.grammar,
-                             self.progress, self.sampling.head)[0]
+        executable, _ = step.prepared(over.model, over.weights, self.pad_id, placement, self.decode_steps,
+                                      *over.state, admission, self.transforms, self.stopping, self.grammar,
+                                      self.progress, self.sampling.head)
+        if admission is None and placement.reach is not None and not placement.counted:
+            over.reaches.add(placement.reach)
+        return executable
 
     def _compiled_over(self, part: int, calls: Iterable[tuple[Placement, Admission | None]],
                        smaller: Mapping[int, PoolPrograms]) -> PoolPrograms:
@@ -1396,8 +1405,7 @@ class Server:
             # the reach its rows' slots take (`_reached`).
             counted = any(held["counted"] for held in said)
             placement = (self._admitting(counted=counted) if admission is not None else dataclasses.replace(
-                self.rows.placement, counted=counted,
-                reach=self._reached(max(held["reach"] for held in said))))
+                self.rows.placement, counted=counted, reach=self._reaching_now(said, counted=counted)))
             if admission is not None and self.prefill_mesh is not None:
                 admission = self._prefilled_elsewhere(admission, placement)
             program = self._over.taken(placement, admission)
@@ -1418,6 +1426,7 @@ class Server:
         self._extent = max(held["reach"] for held in said)
         if ahead := max(held["ahead"] for held in said):
             self._compile_ahead(ahead)
+        self._reach_ahead(said)
         self.steps += self.decode_steps
         self._settle()
         # The call just made draws nothing at a withdrawn row's slot (`_stopped`), and the one before it has
@@ -1730,7 +1739,8 @@ class Server:
                          "restores": [list(pair) for pair in self._restores], "counted": counted,
                          "retired": retired, "running": bool(self._rows), "retiring": bool(self._retiring),
                          "holding": bool(self._holding), "part": part, "ready": self._larger_ready(),
-                         "ahead": self._foreseen(),
+                         "ahead": self._foreseen(), "reaches": sorted(self._over.reaches),
+                         "reaching": self._reaching is not None and not self._reaching[1].done(),
                          "reach": max((row.due if row.prefilled == len(row.prompt) else
                                        self._due(row, self._piece_end(row)) for row in self._rows.values()),
                                       default=0)}
@@ -1935,6 +1945,46 @@ class Server:
             "a server's pool of %d pages a group did not compile behind its steps; its rows draw on in the "
             "pool it has", part, exc_info=ended.exception()))
         self._ahead = part, thread, compiled
+
+    def _reaching_now(self, said: Sequence[Mapping], *, counted: bool) -> int | None:
+        """The reach the next decoding step reads to (`_reached`): the one its rows' slots take where every
+        process has compiled it, else the least compiled one past it, else every slot, whose step chose the
+        layout before any ran: a row's reach passes a power of two with no step waiting on a compile. A step
+        that runs rows at their own counts of a loop's passes compiles each reach as it meets it."""
+        needed = self._reached(max(held["reach"] for held in said))
+        if needed is None or counted:
+            return needed
+        return min((reach for reach in self._ready_reaches(said) if reach >= needed), default=None)
+
+    @staticmethod
+    def _ready_reaches(said: Sequence[Mapping]) -> set[int]:
+        """The reaches every process has compiled its decoding step for, as each `said`."""
+        return set.intersection(*(set(held["reaches"]) for held in said))
+
+    def _reach_ahead(self, said: Sequence[Mapping]) -> None:
+        """Compile behind the steps, on a thread of its own (`compiled_behind`), the decoding step of the
+        reach the rows' slots take where no process has it, or once a row holds past half of that one, of the
+        next. Every process starts it at one step, its agreements a stream of their own; one that did not
+        compile is not tried again, its rows read by the steps of longer reach."""
+        extent = max(held["reach"] for held in said)
+        needed = self._reached(extent)
+        if needed is None or any(held["reaching"] for held in said):
+            return
+        if self._reaching is not None and self._reaching[1].exception() is not None:
+            self._unreached.add(self._reaching[0])
+        self._reaching = None
+        wanted = (needed, *((self._reached(needed + 1),) if 2 * extent > needed else ()))
+        ready = self._ready_reaches(said) | self._unreached
+        if (reach := next((reach for reach in wanted if reach is not None and reach not in ready), None)) is None:
+            return
+        compiling = functools.partial(self._compiled_for, self._over,
+                                      [(dataclasses.replace(self.rows.placement, reach=reach), None)])
+        _, compiled = compiled_behind(self._context, compiling, name="serving-reach-ahead",
+                                      stream=None if self._stream is None else f"{self._stream}/reach")
+        compiled.add_done_callback(lambda ended: ended.exception() is None or _log.warning(
+            "a server's decoding step to %d slots did not compile behind its steps, which read further",
+            reach, exc_info=ended.exception()))
+        self._reaching = reach, compiled
 
     def _foreseen_calls(self) -> list[tuple[Placement, Admission | None]]:
         """The calls the server has made, and the decoding steps its rows come to over a larger pool: at the
