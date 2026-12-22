@@ -380,7 +380,7 @@ def test_a_draft_of_a_chains_few_tokens_and_what_a_rejection_draws_make_the_targ
     step = StepState(jnp.zeros((64, 1), jnp.int32), jnp.ones((64, 1), bool), jnp.zeros(64, jnp.int32),
                      jnp.ones(64, bool), jax.random.split(jax.random.key(0), 64))
     target, kept = transforms(step, jnp.asarray(scores[0])), transforms.kept(step, jnp.asarray(scores[1]))
-    assert kept.ids.shape == (64, top)
+    assert kept is not None and kept.ids.shape == (64, top)
     q = np.zeros((64, 13))
     np.put_along_axis(q, np.asarray(kept.ids), np.asarray(jax.nn.softmax(kept.scores), np.float64), axis=1)
     law = np.asarray(jax.nn.softmax(target), np.float64)
@@ -391,24 +391,44 @@ def test_a_draft_of_a_chains_few_tokens_and_what_a_rejection_draws_make_the_targ
     np.testing.assert_array_equal(less(target, kept, jnp.zeros(64, bool)), target)
 
 
+@pytest.mark.parametrize("top", [1, 3, 13])
+def test_a_rejection_with_nothing_left_of_the_target_draws_as_the_target(top):
+    """A draft alike to the target leaves nothing of it once taken away, so a row a rounding rejects in keeps
+    the target's own scores, a distribution to draw from, where every token's was none."""
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState, TopK
+    from dew.sampling.strategies import less
+
+    transforms = decoding.chain([TopK(top)])
+    rng = np.random.default_rng(0)
+    # No two scores of a row alike, so the target keeps the draft's own tokens and none beside them.
+    scores = jnp.asarray(rng.permuted(np.tile(np.arange(13, dtype=np.float32) / 3, (64, 1)), axis=1))
+    step = StepState(jnp.zeros((64, 1), jnp.int32), jnp.ones((64, 1), bool), jnp.zeros(64, jnp.int32),
+                     jnp.ones(64, bool), jax.random.split(jax.random.key(0), 64))
+    target, kept = transforms(step, scores), transforms.kept(step, scores)
+    assert kept is not None
+    alike = kept._replace(scores=jnp.take_along_axis(target, kept.ids, axis=1))
+    np.testing.assert_array_equal(less(target, alike, jnp.ones(64, bool)), target)
+
+
 def test_a_draft_under_a_top_k_draws_among_its_few_tokens():
     """A block of four under a top-k draws noise for the vocabulary twice, the target's first token and the
     one that ends the block, and for each candidate its draft proposes over the `k` alone; without a top-k,
     for every one of them over the vocabulary."""
     from dew.nn import programs
+    from dew.sampling.decoding import TopK
 
     model = predictor()
     prompt = jnp.asarray([[1, 2, 3]], jnp.int32)
     params = jax.jit(model.init)(jax.random.key(0), prompt)
 
-    def widths(top) -> list[int]:
-        sampling = Sampling(temperature=1.0, top_k=top, strategy=Speculative(block=4))
-        traced = jax.make_jaxpr(lambda params: generate(
-            model, params, prompt, 6, key=jax.random.key(0), sampling=sampling).tokens)(params)
+    def widths(*logits) -> list[int]:
+        block = block_program(model, params, prompt.shape, Speculative(block=4), logits)
+        traced = jax.make_jaxpr(block)(prompt)
         return [equation.outvars[0].aval.shape[-1] for equation in programs.equations(traced.jaxpr)
                 if equation.primitive.name == "random_bits" and equation.outvars[0].aval.shape]
 
-    few, whole = widths(5), widths(None)
+    few, whole = widths(TopK(5)), widths()
     assert few.count(model.vocab_size) == 2 and few.count(5) == 3, few
     assert whole.count(model.vocab_size) == 5, whole
 
@@ -543,9 +563,10 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
 
 
-def one_block(model, params, prompts, plan, logits, *, depths=None, budget: int = 4):
-    """One speculative block of `prompts`' rows under the chain `logits`, each row drafting as deep as
-    `depths` says where given: its tokens `[rows, block + 1]` and which of them it emitted."""
+def block_program(model, params, shape, plan, logits, *, depths=None, budget: int = 4):
+    """One speculative block of a prompt's rows, `shape` of them by their width, under the chain `logits`,
+    each row drafting as deep as `depths` says where given, as a function of the prompts: its checks' error,
+    its tokens `[rows, block + 1]` and which of them it emitted."""
     from dew.nn.inputs import ModelInputs
     from dew.sampling import decoding
     from dew.sampling.decoding import StepState
@@ -554,7 +575,7 @@ def one_block(model, params, prompts, plan, logits, *, depths=None, budget: int 
 
     transforms, finishing, _ = Sampling(logits=logits, strategy=plan).components()
     ops = decode_ops(model, params, 0, drafting_depths(model, plan))
-    rows, width = prompts.shape
+    rows, width = shape
 
     def drawn(prompts):
         state, real = prefill_state(model, params, ModelInputs(prompts), ops)
@@ -571,7 +592,13 @@ def one_block(model, params, prompts, plan, logits, *, depths=None, budget: int 
                            decoding.finish(finishing), budget)
         return block.tokens, block.kept
 
-    error, (tokens, kept) = jax.jit(checkify.checkify(drawn, errors=checkify.user_checks))(prompts)
+    return checkify.checkify(drawn, errors=checkify.user_checks)
+
+
+def one_block(model, params, prompts, plan, logits, *, depths=None):
+    """The tokens and the emitted ones of `block_program` over `prompts`."""
+    program = block_program(model, params, prompts.shape, plan, logits, depths=depths)
+    error, (tokens, kept) = jax.jit(program)(prompts)
     error.throw()
     return np.asarray(tokens), np.asarray(kept)
 

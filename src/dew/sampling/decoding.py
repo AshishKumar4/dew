@@ -1334,7 +1334,7 @@ class LogitsChain:
             # A transform past the cut reads which token a score is of: the whole chain's, its best alone.
             cut, after = len(self.transforms), ()
         before = dataclasses.replace(self, transforms=self.transforms[:cut])
-        scores, ids = lax.top_k(before(state, logits), few)
+        scores, ids = lax.top_k(sums_taken(before(state, logits)), few)
         for transform in after:
             scores = transform(state, scores).astype(jnp.float32)
         return Kept(ids, scores)

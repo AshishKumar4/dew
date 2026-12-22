@@ -1206,10 +1206,10 @@ def _taken(key: jax.Array, log_ratio: jax.Array) -> jax.Array:
 
 def _positive_part(p: jax.Array, q: jax.Array) -> jax.Array:
     """The normalized positive part of `p - q` over the last axis, the distribution a rejection draws from
-    (arXiv 2211.17192, algorithm 1); a row with none left keeps its unnormalized zeros."""
+    (arXiv 2211.17192, algorithm 1); a row with none left, the two alike to a rounding, keeps `p`."""
     residual = jnp.maximum(p - q, 0.0)
     weight = jnp.sum(residual, axis=-1, keepdims=True)
-    return residual / jnp.where(weight > 0, weight, 1.0)
+    return jnp.where(weight > 0, residual / jnp.where(weight > 0, weight, 1.0), p)
 
 
 def less(target: jax.Array, draft: Kept, rows: jax.Array) -> jax.Array:
@@ -1221,7 +1221,9 @@ def less(target: jax.Array, draft: Kept, rows: jax.Array) -> jax.Array:
     at = jnp.arange(target.shape[0])[:, None], draft.ids
     held = shifted[at] / total[:, None]
     left = jnp.maximum(held - categorical.probabilities(draft.scores), 0.0)
-    remains = jnp.sum(left, axis=-1) + jnp.maximum(1.0 - jnp.sum(held, axis=-1), 0.0) > 0
+    # Left at a token of the draft's, or at one the target holds beside them.
+    remains = jnp.any(left > 0, axis=-1) | (jnp.sum(jnp.isfinite(target), axis=-1)
+                                            > jnp.sum(jnp.isfinite(target[at]), axis=-1))
     scale = (peak + jnp.log(total))[:, None]
     return target.at[at].set(jnp.where((rows & remains)[:, None], jnp.log(left) + scale, target[at]))
 
