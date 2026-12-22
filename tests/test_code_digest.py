@@ -6,6 +6,7 @@ covers is keyed by the whole package."""
 import functools
 import json
 import shutil
+import sys
 from pathlib import Path
 
 from process_support import REPO_ROOT, fresh
@@ -655,11 +656,13 @@ def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a
     where the deepest value differs, never a literal for a reference; a list holding itself and a function
     calling itself are stated too, alike where they unfold alike (a 40-layer model's step, whose every
     layer's closures read the same shared values, walked each path apart and filled its host's memory before
-    any compile)."""
+    any compile). A graph of one long cycle is written in proportion to its length, each of its parts told
+    from the others and each cycle from one closed otherwise, whatever order its parts were made in; a chain
+    is stated past Python's recursion limit; and a mapping's and a set's observed orders are part of it."""
     import copy
     import json
 
-    from dew._stated import stated
+    from dew._stated import stated, stated_with_stats
 
     def levels(scale: float):
         def bottom(x):
@@ -715,6 +718,35 @@ def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a
     beside.extend((beside, twice))
     assert written(twice) != written(beside) and written(twice) != written(itself)
     assert written(((), ())) != written(((), ("same", 1)))
+
+    def ladder(rungs: int, flipped: int | None = None) -> dict:
+        # Rungs of two arms each onto the next, the last back to the first: one cycle through them all.
+        held: list[dict] = [{} for _ in range(rungs)]
+        for place, rung in enumerate(held):
+            names = ("other", "left") if place == flipped else ("left", "right")
+            rung["arms"] = [{"arm": f"{name}:{place}", "next": held[(place + 1) % rungs]} for name in names]
+        return held[0]
+
+    lengths = [stated_with_stats(ladder(rungs), "a cycle")[1]["encoded_bytes"] for rungs in (50, 200)]
+    assert lengths[1] < 5 * lengths[0], lengths
+    assert written(ladder(64)) == written(ladder(64)) != written(ladder(64, flipped=37))
+
+    def circulant(step: int, made: tuple[int, ...]) -> list:
+        # Four lists, each holding the next and the one `step` on, made in the order `made`.
+        held = {place: [] for place in made}
+        for place, each in held.items():
+            each.extend((held[(place + 1) % 4], held[(place + step) % 4]))
+        return held[0]
+
+    assert (written(circulant(2, (0, 1, 2, 3))) == written(circulant(2, (3, 1, 0, 2)))
+            != written(circulant(3, (0, 1, 2, 3))) == written(circulant(3, (2, 0, 3, 1))))
+    chain: list = []
+    for link in range(3_000):
+        chain = [link, chain]
+    assert written(chain) != written([0, chain])
+    assert written({"a": 1, "b": 2}) != written({"b": 2, "a": 1})
+    alike = (1, 1 + sys.hash_info.modulus)  # of one hash, so a set keeps the order they came in
+    assert set(alike) == set(alike[::-1]) and written(set(alike)) != written(set(alike[::-1]))
 
     from dew.data.plan import by_content, structured
 
