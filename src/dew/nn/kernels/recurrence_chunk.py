@@ -1780,9 +1780,10 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
     write gates, aligned keys under a decay a key dimension, documents
     resetting on chunk edges and every token at the decay's bound. Its error
     grows with the chunk's length, its prefix difference `exp2(gc_s - gc_t)`
-    one fp32 word's under the run's fast forms, as fla's, a decay a key
-    dimension clamped where it decays to zero (`mainloop.clamped`); under its
-    accurate forms the separated prefix's (`fla_gdn.bind_port`).
+    one fp32 word's where the call takes the run's fast forms' numbers
+    (`fast_rounding`), as fla's, a decay a key dimension clamped where it
+    decays to zero (`mainloop.clamped`); else the separated prefix's
+    (`fla_gdn.bind_port`).
 
     The operands go to their common dtype, beta with them, as fla's layer
     holds them. On a mesh the rule runs per shard (`manual_map`): rows where
@@ -1977,9 +1978,9 @@ def _blocked_rule(query, key, value, g, beta, state, starts, firsts=None, *, seg
     blocks = (max(64, 1 << (Dk - 1).bit_length()), max(64, 1 << (value.shape[3] - 1).bit_length()))
     query, key = (zero_padded(x, 3, blocks[0]) for x in (query, key))
     per_key = g.ndim == 4
-    if per_key and not generation.exact_sums():
-        # Under the fast forms the port's prefix is fla's one fp32 word (`fla_gdn.bind_port`): a decay a key
-        # dimension clamped where every pair across its token decays to zero, as the template clamps its
+    if per_key and fast_rounding(query.dtype):
+        # A call taking the fast forms' numbers cumulates fla's one fp32 word (`fla_gdn.bind_port`): a decay a
+        # key dimension clamped where every pair across its token decays to zero, as the template clamps its
         # rounded prefix's (`mainloop.clamps`), so a steep token's prefix keeps the mild decays after it.
         from .templates.recurrence import mainloop
 

@@ -69,17 +69,15 @@ by `seeds_for` paired on armada."""
 
 
 @ON_A_GPU
-@pytest.mark.usefixtures("accurate_forms")
 def test_the_keys_gradient_takes_the_gated_keys_range_under_a_steep_first_decay():
-    """Under the run's accurate forms, whose prefix is separated (`fla_gdn.bind_port`; the fast forms' is
-    fla's one fp32 word): the port's keys' gradient through its WY backward (`fla_kda.bwd_wy_dqkg`) over the
-    range the forward gates its keys by (`_w_u_kernel`), both prefix halves': one fp32 chunk whose first
-    token's log decay is -1e8 and every later one's near -0.02, so past the first token the rounded prefix
-    holds none of the later decays and only its remainder does; one token's key, value and write gate alone,
-    and the final memory's cotangent alone, so its key's gradient is its write's through the range to the
-    chunk's end (the chunk's pairs, whose decays the rounded prefix loses too, take nothing: ledger 2098's).
-    From the rounded prefix alone the gradient differentiated a write the forward did not make (1 where the
-    write decays by about exp(-62 * 0.02), row 2103). On par (check 1) with the portable math from float64,
+    """The port's keys' gradient through its WY backward (`fla_kda.bwd_wy_dqkg`) over the range the forward
+    gates its keys by (`_w_u_kernel`), both prefix halves': one fp32 chunk whose first token's log decay is
+    -1e8 and every later one's near -0.02, so past the first token the rounded prefix holds none of the
+    later decays and only its remainder does; one token's key, value and write gate alone, and the final
+    memory's cotangent alone, so its key's gradient is its write's through the range to the chunk's end
+    (the chunk's pairs, whose decays the rounded prefix loses too, take nothing: ledger 2098's). From the
+    rounded prefix alone the gradient differentiated a write the forward did not make (1 where the write
+    decays by about exp(-62 * 0.02), row 2103). On par (check 1) with the portable math from float64,
     over drawn operands in that shape."""
     alone = (jnp.arange(64) == 1)[None, :, None]
 

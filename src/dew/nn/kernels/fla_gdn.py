@@ -31,7 +31,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.experimental import pallas as pl
 
 from dew.nn import derivative_kinds, derivatives
-from dew.nn.kernels import generation, recurrence, recurrence_algebra as algebra, tables
+from dew.nn.kernels import recurrence, recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import (
     _CHUNK,
     BLOCKED_CHUNK,
@@ -1122,11 +1122,15 @@ def bind_port(keyed: KeyDecay | None = None):
     def forward(q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool,
                 keep: bool = True, wide: bool = False):
         spans = sequences(q.shape[0], q.shape[1], cu_seqlens, chunk=chunk)
-        # Under the run's fast forms the decay's prefix is fla's one fp32 word (its chunk_local_cumsum),
-        # every kernel's decay its difference's exp2. Under its accurate forms a steep token's rounded
-        # prefix would lose the mild decays after it: the kernels take differences of its separated whole
-        # part and fraction (`algebra.separated`), the low part their operand beside it (row 17525).
-        exact = generation.exact_sums()
+        from dew.nn.kernels.recurrence_chunk import fast_rounding
+
+        # A call taking the run's fast forms' numbers (`fast_rounding`: a 16-bit call's under the fast forms,
+        # an fp32 call's where the run rounds its products) cumulates its decay's prefix as fla's one fp32
+        # word (its chunk_local_cumsum), every kernel's decay its difference's exp2. Any other keeps what a
+        # steep token's rounded prefix would lose of the mild decays after it: the kernels take differences
+        # of its separated whole part and fraction (`algebra.separated`), the low part their operand beside
+        # it (row 17525).
+        exact = not fast_rounding(q.dtype)
         prefix = checkpoint_name(recurrence.cumulated(g, scale=RCP_LN2, chunk=chunk, spans=spans,
                                                       compensated=exact, interpret=interpret),
                                  Residual.DELTA_DECAY)
