@@ -15,18 +15,11 @@ from pathlib import Path
 import lane_environment
 import apart_records
 import check1_wire
+import rare_collection
 import tier_wire
 
 # The lane's environment, before JAX reads it.
 os.environ.update(lane_environment.configured(os.environ))
-
-STARTED_COLLECTING = gc.get_threshold()
-"""The collector's thresholds as the interpreter starts it (`interpreters_collector`)."""
-# Its youngest generation collected once 100,000 allocations, not the interpreter's 700: imports and traces
-# allocate millions of short-lived objects, and the full collections they led to walked every module's
-# long-lived ones again each time. What the run imports is frozen past them once collected
-# (`pytest_runtestloop`).
-gc.set_threshold(100_000, 20, 100)
 import jax
 import pytest
 from tool_support import load
@@ -485,11 +478,11 @@ def release() -> None:
 @pytest.fixture
 def interpreters_collector():
     """The collector as the interpreter starts it, nothing frozen, for a test of when a run's collections
-    fall, which under the suite's own (`STARTED_COLLECTING`) would fall in none of its steps whatever Dew
+    fall, which under the suite's own (`rare_collection`) would fall in none of its steps whatever Dew
     does."""
     suites = gc.get_threshold()
     gc.unfreeze()
-    gc.set_threshold(*STARTED_COLLECTING)
+    gc.set_threshold(*rare_collection.INTERPRETERS)
     yield
     gc.set_threshold(*suites)
 

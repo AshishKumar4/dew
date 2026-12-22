@@ -521,7 +521,9 @@ def test_ungated_template_attention_coalesces_context_and_attention_kept():
                           output_gate=output_gate).clone(**wide_kw)
         m_f64 = m_ref.clone(dtype=jnp.float64)
 
-        def _draw(seed, _initialized=jax.jit(m_remat.init)):
+        initialized = jax.jit(m_remat.init)
+
+        def _draw(seed, _initialized=initialized):
             x = jnp.asarray(np.random.default_rng(seed + 100).integers(1, 32, (8, 16)), jnp.int32)
             return nn.unbox(_initialized(jax.random.key(seed + 100), x)), x
 

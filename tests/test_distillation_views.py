@@ -145,6 +145,39 @@ def test_a_teacher_view_whose_paired_position_predicts_another_token_is_refused_
     assert verdicts == [True, False, True], verdicts
 
 
+def test_a_packed_pair_reading_another_documents_view_is_refused_on_the_host_and_device():
+    """Packed views (each student document's view the teacher's document of its number, `Pack.along`): a
+    student position paired past its own document's view, into the next document's, whose next token there
+    happens to be the student's target, is refused by the host's admission and the step's alike; and a pair
+    past the view's end is refused alike, where the host's gather raised an IndexError and the device's
+    clamped (row 19460: both checked only that the pair's two teacher places share a document)."""
+    from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT
+    from dew.layout import coordinates
+
+    objective, _ = paired_distillation(tiled=False)
+    # The student's two documents, the second's first token the first's last; each view a context token
+    # before its document's.
+    student = np.asarray([[10, 11, 12, 13, 13, 20, 21, 22, 23]], np.int32)
+    segments = np.asarray([[1, 1, 1, 1, 2, 2, 2, 2, 2]], np.int32)
+    positions = np.asarray([[0, 1, 2, 3, 0, 1, 2, 3, 4]], np.int32)
+    batch = {TEXT_KEY: student, "text_coordinates": coordinates(
+                 segments=segments, positions=positions, max_segments=9, right_padded=True, xp=np),
+             TEACHER_TEXT: np.asarray([[1, 10, 11, 12, 13, 2, 13, 20, 21, 22, 23]], np.int32),
+             f"{TEACHER_TEXT}_segment_ids": np.asarray([[1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2]], np.int32),
+             f"{TEACHER_TEXT}_positions": np.asarray([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5]], np.int32),
+             TEACHER_POSITIONS: np.asarray([[1, 2, 3, 4, 1, 2, 3, 4, 5]], np.int32)}
+    objective.admit(batch)
+    verdict = jax.jit(objective.admit_device)
+    assert bool(verdict(batch))
+    # The third token of the first document paired with the second's view's context, whose next token is the
+    # first document's fourth; and the first token paired past the view's end.
+    for places in ([[1, 2, 5, 4, 1, 2, 3, 4, 5]], [[30, 2, 3, 4, 1, 2, 3, 4, 5]]):
+        crossing = {**batch, TEACHER_POSITIONS: np.asarray(places, np.int32)}
+        with pytest.raises(ValueError):
+            objective.admit(crossing)
+        assert not bool(verdict(crossing)), places
+
+
 def test_a_teacher_reading_its_prompt_by_its_roles_reads_its_own_views():
     """A teacher that reads its prompt by its tokens' roles (`LMObjective(prefix="prompt")`) over its own view
     of records carrying their roles (`Prefixed`): the view carries its roles, its context's an

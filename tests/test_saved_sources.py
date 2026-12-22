@@ -349,12 +349,13 @@ def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(
     of two passes), which no family's layout holds, loop or none, exports as its native release, which
     loads as the source a run continuing it starts from (`PretrainedDecision.from_saved`): its backbone the
     subclass, its loop kept, with its weights and as their shapes alone; a run started from it holds the
-    run's final parameters, its head's among them, and trains; and its export is refused, no format holding the
-    subclass (row 16008: the release laid the backbone out without its loop and took it through the bundle
-    of a family's layout, which refused the subclass, so no run continued it)."""
+    run's final parameters, its head's among them, and trains; and its export is refused, no format holding
+    the subclass (row 16008: the release laid the backbone out without its loop and took it through the
+    bundle of a family's layout, which refused the subclass, so no run continued it)."""
     from dew.decision.sources import PretrainedDecision
     from dew.inference.models import ReleasedRun
     from dew.inference.tasks import saved_model
+    from dew.interop import PretrainedDecoder
     from dew.nn.backbones.decoder_stack import Loop
     from dew.registry import to_record
 
