@@ -329,8 +329,8 @@ def test_a_row_that_fits_its_prefill_mesh_waits_on_no_other_rows_piece():
         server._room(size)
         return sum(server._over.placed[size])
 
-    each = max(needs(Piece(64, 1024, True)), needs(Piece(256, 256), BLOCKS_FIELD))
-    both = needs(Piece(256, 1024, True), BLOCKS_FIELD)
+    each = max(needs(Piece(64, 1024, continues=True)), needs(Piece(256, 256), BLOCKS_FIELD))
+    both = needs(Piece(256, 1024, continues=True), BLOCKS_FIELD)
     assert each < both
     held = blocked_prompt(300, 200, 3)
     with stand_in_gpus(apart, (each + both) // 2, share=1.0):

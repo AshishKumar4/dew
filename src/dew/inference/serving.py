@@ -86,7 +86,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future
-from typing import Any, Literal
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -94,7 +94,7 @@ import numpy as np
 from flax import linen as nn
 from jax.experimental import checkify
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-from jax.typing import ArrayLike, DTypeLike
+from jax.typing import ArrayLike
 
 from dew import _cache
 from dew._coordination import agreed_reads
@@ -158,13 +158,14 @@ from dew.inference.serving_kernel import (
     state_shardings,
     table_program,
 )
-from dew.inference.serving_keys import key_data, row_keys, row_seed
+from dew.inference.serving_keys import compile_keys, key_data, row_keys, row_seed
 from dew.inference.serving_moves import Places, held_here, local_groups, padded, row_groups, without
 from dew.inference.serving_rows import (
     DenseRows,
     NextPiece,
     PagedRows,
     Row,
+    RowField,
     Rows,
     Ticket,
     admission_share,
@@ -618,9 +619,12 @@ class Server:
         return calls
 
     def _compiled_for(self, over: PoolPrograms, calls: Iterable[Call]) -> None:
-        """Compile `over`'s steps for `calls` before any runs."""
+        """Compile `over`'s steps for `calls` before any runs, and what makes the keys of each one's rows on
+        this process (`row_keys`)."""
         for call in calls:
             self._compiled(over, call)
+            if call.admission is not None:
+                compile_keys(call.admission.slots.shape[0] // self.groups * len(self._local), self.prng)
 
     def _compiled(self, over: PoolPrograms, call: Call) -> jax.stages.Compiled | None:
         """The executable `over`'s step of `call` runs, compiled where it is not yet; None for the step whose
@@ -1770,9 +1774,9 @@ class Server:
             elif len(groups) > 1:
                 groups = (min(groups, key=lambda group: (waiting[group][0].seat, group)),)
             else:
-                (piece,), (group,) = pieces, groups
-                self._cut(group, piece, shorter(size.piece.width, piece.most, piece.least - piece.start, room,
-                                                LEAST_PIECE))
+                piece = pieces[0]
+                self._cut(groups[0], piece, shorter(size.piece.width, piece.most, piece.least - piece.start,
+                                                    room, LEAST_PIECE))
                 return None
 
     def _cut(self, group: int, piece: NextPiece, most: int | None) -> None:
@@ -2198,34 +2202,33 @@ class Server:
                 settled(ticket, ended)
         return left
 
-    def _carries(self, width: int, grouped: Sequence[str]
-                 ) -> dict[str, tuple[tuple[int, ...], DTypeLike, object]]:
+    def _carries(self, width: int, grouped: Sequence[str]) -> dict[str, RowField]:
         """What each row of an admission of pieces padded to `width` tokens that carry the `grouped` fields
-        holds, by name: its array's shape past the rows, its dtype, and what a row that admits none holds."""
+        holds, by name."""
         key, opening = key_data(self.prng), self._opening
         # A row of no count of its own runs every pass of a looped model's (`Slots.passes`).
         loop = self.model.loop if isinstance(self.model, Looped) else None
         # Every piece carries its row's context, so a row continuing over a former occupant's slot, or after
         # shared prefix pages, reads its own; a row without one reads none.
         context = {} if self.cross is None else {
-            CONTEXT: ((self.cross[0].context_length, self.cross[1]), self.cross[2], 0),
-            CONTEXT_LENGTHS: ((), np.int32, 0)}
-        counts = {name: ((), np.int32, 0) for name in ("budgets", "cursors", "ran", "steps", "automatons")}
+            CONTEXT: RowField((self.cross[0].context_length, self.cross[1]), self.cross[2]),
+            CONTEXT_LENGTHS: RowField(())}
         return {
-            "tokens": ((width,), np.int32, 0), VALIDITY_FIELD: ((width,), np.bool_, False),
+            "tokens": RowField((width,)), VALIDITY_FIELD: RowField((width,), np.bool_),
             # A group field goes in where an admitted row carries it: prompts without groups keep the causal
             # call.
-            **{name: ((width,), np.int32, -1) for name in grouped}, **context, **counts,
-            "slots": ((), np.int32, self.slots // self.groups), "keys": (key.shape, key.dtype, 0),
-            "tables": ((self.rows.width,), np.int32, 0), "final": ((), np.bool_, False),
-            "history": ((self.capacity,), np.int32, 0), "history_valid": ((self.capacity,), np.bool_, False),
-            "adapters": ((), np.int32, -1), "passes": ((), np.int32, 0 if loop is None else loop.steps),
-            "pending": ((), np.int32, -1),
-            **({} if opening is None else {"acceptance": (opening.shape, opening.dtype, opening)})}
+            **dict.fromkeys(grouped, RowField((width,), fill=-1)), **context,
+            **dict.fromkeys(("budgets", "cursors", "ran", "steps", "automatons"), RowField(())),
+            "slots": RowField((), fill=self.slots // self.groups), "keys": RowField(key.shape, key.dtype),
+            "tables": RowField((self.rows.width,)), "final": RowField((), np.bool_),
+            "history": RowField((self.capacity,)), "history_valid": RowField((self.capacity,), np.bool_),
+            "adapters": RowField((), fill=-1), "passes": RowField((), fill=0 if loop is None else loop.steps),
+            "pending": RowField((), fill=-1),
+            **({} if opening is None else {"acceptance": RowField(opening.shape, opening.dtype, opening)})}
 
     @staticmethod
-    def _admission(held: Mapping[str, Any], grouped: Sequence[str]) -> Admission:
-        """An admission of what its rows hold by name (`_carries`), arrays or their shapes."""
+    def _admission(held: Mapping[str, jax.Array], grouped: Sequence[str]) -> Admission:
+        """An admission of the arrays its rows hold by name (`_carries`)."""
         fields = {name: held[name] for name in (VALIDITY_FIELD, *grouped)}
         conditioning = {name: held[name] for name in (CONTEXT, CONTEXT_LENGTHS) if name in held}
         rows = {name: leaf for name, leaf in held.items() if name not in ("tokens", *fields, *conditioning)}
@@ -2234,9 +2237,12 @@ class Server:
     def _blank(self, rows: int, width: int, grouped: Sequence[str]) -> Admission:
         """The shapes of an admission of `rows` rows a group whose pieces, padded to `width` tokens, carry
         the `grouped` fields, placed as a step's: no array of it is made."""
-        return self._admission({
-            name: jax.ShapeDtypeStruct((rows * self.groups, *shape), dtype, sharding=self._admitted)
-            for name, (shape, dtype, _) in self._carries(width, grouped).items()}, grouped)
+        def made() -> Admission:
+            return self._admission({name: jnp.zeros((rows * self.groups, *held.shape), held.dtype)
+                                    for name, held in self._carries(width, grouped).items()}, grouped)
+
+        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
+            leaf.shape, leaf.dtype, sharding=self._admitted), jax.eval_shape(made))
 
     def _admit(self, pending: list[list[tuple[int, Row]]], admitted: AdmittedSize) -> Admission | None:
         """This step's admission of the `pending` pieces (`_seated`), at the size every process agreed on
@@ -2253,8 +2259,8 @@ class Server:
         for _, slot, row in chosen:
             row.due, row.cut = self._due(row, ends[slot]), None
         count = share * len(self._local)
-        held = {name: np.full((count, *shape), fill, dtype)
-                for name, (shape, dtype, fill) in self._carries(width, admitted.fields).items()}
+        held = {name: np.full((count, *field.shape), field.fill, field.dtype)
+                for name, field in self._carries(width, admitted.fields).items()}
         keys: list[jax.Array | np.ndarray] = list(held["keys"])
         seeds = np.zeros((count,), np.int64)
         seeded = np.zeros((count,), bool)

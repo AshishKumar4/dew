@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import numpy as np
+from jax.typing import DTypeLike
 
 from dew.inference.engine import Timed
 from dew.inference.pages import Pages, States
@@ -90,6 +91,15 @@ class Ticket(Timed):
                 callback(self)
             except Exception as error:
                 _log.error("exception calling a tokens callback for %r", self, exc_info=error)
+
+
+class RowField(NamedTuple):
+    """What an admission's every row holds under one name (`Server._carries`): its array's `shape` past the
+    rows, its `dtype`, and what a row that admits nothing holds of it."""
+
+    shape: tuple[int, ...]
+    dtype: DTypeLike = np.int32
+    fill: int | np.ndarray = 0
 
 
 class NextPiece(NamedTuple):
