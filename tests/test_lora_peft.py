@@ -616,7 +616,7 @@ def test_a_trained_expert_drops_and_records_as_a_bank_holding_it_does(case):
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
 
     delayed = case == "delayed nvfp4"
-    recipe = LowPrecision(recipe="nvfp4", tensor_scaling="delayed") if delayed else None
+    recipe = LowPrecision(recipe="nvfp4", roles=("experts",), tensor_scaling="delayed") if delayed else None
     numerics = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=recipe)
     gate = ("layers_0", "mlp", "experts", "gate_proj")
     rng = np.random.default_rng(3)
