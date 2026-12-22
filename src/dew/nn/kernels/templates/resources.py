@@ -10,6 +10,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
+from fractions import Fraction
 from typing import TYPE_CHECKING, NamedTuple, Protocol, Self
 
 import jax
@@ -491,22 +492,11 @@ def joined_warpgroups(joined: JoinedShares) -> int:
 
 def role_registers(weights: tuple[float, ...], programs: int = 1,
                    floor: int | None = None) -> tuple[int, ...]:
-    """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg
-    (`handoffs.Schedule`'s roles), `programs` programs held by a multiprocessor at once: a warpgroup of weight
-    0 lowers to `floor` (`producer_floor` where none is given), and the rest of the program's launch pool is
-    shared among the others by weight, in setmaxnreg's steps and at most `raise_ceiling`, a share past the
-    ceiling given back to the rest. Each weight is the ratio of small counts it states (a dQ reader's 64 of a
-    consumer's 144), and nothing is rounded before a role's own step, so no step the pool has left is lost.
-
-    The pool is what the program launches with (`entry_registers`), which setmaxnreg moves between a program's
-    warps and never past ("The total number of registers allocated to all warps in the CTA cannot exceed the
-    initial CTA launch", NVIDIA forums 302068): four consumers' 640 threads launch at 96 a thread, so they
-    hold 104, where the multiprocessor's share would ask 112 and wait for registers no warp gives back. Each
-    warpgroup moves one way from the entry share to its own budget (`handoffs.Schedule.run`: setmaxnreg.inc
-    to one at or above it, .dec to one below, PTX ISA 9.7.21.5), a lowered warpgroup's `floor` too, above the
-    entry share where its warps hold more. ValueError where no split holds: a share off setmaxnreg's steps or
-    outside its range, or the budgets past the pool."""
-    if (split := _role_split(generation.gpu_target(), weights, programs, floor)) is None:
+    """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg: `_role_split`
+    on the multiprocessor the launches derive for (`facts`), the floor a producer lowers to `producer_floor`
+    where none is given; refused where no split holds."""
+    floor = producer_floor() if floor is None else floor
+    if (split := _role_split(weights, programs, floor, facts())) is None:
         raise ValueError(f"warpgroups of weights {weights} at floor {floor} split past setmaxnreg's range or "
                          f"the {entry_registers(len(weights), programs)} registers a thread launches with")
     return split
@@ -515,17 +505,49 @@ def role_registers(weights: tuple[float, ...], programs: int = 1,
 def role_split_holds(weights: tuple[float, ...], programs: int = 1, floor: int | None = None) -> bool:
     """Whether a program's warpgroups of `weights` split its registers at `programs` a multiprocessor
     (`role_registers`, which refuses a split that does not)."""
-    return _role_split(generation.gpu_target(), weights, programs, floor) is not None
+    return _role_split(weights, programs, producer_floor() if floor is None else floor, facts()) is not None
 
 
 @functools.lru_cache(maxsize=1024)
-def _role_split(target: "GpuTarget", weights: tuple[float, ...], programs: int,
-                floor: int | None) -> tuple[int, ...] | None:
-    """`role_registers`' split on `target`, None where none holds: what admits a residency
-    (`register_programs`) and what its roles then run at."""
-    if not _rime.schedule_role_split_holds(target, weights, programs, floor):
+def _role_split(weights: tuple[float, ...], programs: int, floor: int,
+                multiprocessor: Multiprocessor) -> tuple[int, ...] | None:
+    """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg
+    (`handoffs.Schedule`'s roles), `programs` programs held by a multiprocessor at once: a warpgroup of weight
+    0 lowers to `floor` (`producer_floor`), and the rest of the program's launch pool is shared among the
+    others by weight, in setmaxnreg's steps and at most `raise_ceiling`, a share past the ceiling given back
+    to the rest. The pool is what the program launches with (`entry_registers`), which setmaxnreg moves
+    between a program's warps and never past ("The total number of registers allocated to all warps in the CTA
+    cannot exceed the initial CTA launch", NVIDIA forums 302068): four consumers' 640 threads launch at 96 a
+    thread, so they hold 104, where the multiprocessor's share would ask 112 and wait for registers no warp
+    gives back. Each warpgroup moves one way from the entry share to its own budget (`handoffs.Schedule.run`:
+    setmaxnreg.inc to one at or above it, .dec to one below, PTX ISA 9.7.21.5), a lowered warpgroup's
+    `floor` too, above the entry share where its warps hold more; None where no split holds: a share off
+    setmaxnreg's steps or outside its range, or the budgets past the pool."""
+    # The facts `role_registers` keys this call on are the context's (`facts`), which `raise_ceiling` and
+    # `entry_registers` read.
+    steps, ceiling, entry = multiprocessor.raises(), raise_ceiling(), entry_registers(len(weights), programs)
+    step = steps.step
+    pool = (entry * len(weights) - floor * weights.count(0)) * THREADS
+    # Each weight as the ratio of small counts it states (a dQ reader's 64 of a consumer's 144), so a share
+    # its budget derives exactly is not floored a step short by a float's last place.
+    raised = {index: Fraction(weight).limit_denominator(1 << 16)
+              for index, weight in enumerate(weights) if weight}
+    held = {}
+    while raised:
+        share = pool // (sum(raised.values()) * THREADS)
+        capped = [index for index, weight in raised.items() if share * weight >= ceiling]
+        if not capped:
+            held |= {index: int(share * weight // step * step) for index, weight in raised.items()}
+            break
+        for index in capped:
+            held[index] = ceiling
+            pool -= ceiling * THREADS
+            del raised[index]
+    budgets = tuple(held.get(index, floor) for index in range(len(weights)))
+    if (sum(budgets) > entry * len(weights)
+            or any(budget % step or not steps.lowest <= budget <= steps.highest for budget in budgets)):
         return None
-    return tuple(_rime.schedule_role_registers(target, weights, programs, floor))
+    return budgets
 
 
 @dataclasses.dataclass(frozen=True)
