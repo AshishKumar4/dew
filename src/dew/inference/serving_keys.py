@@ -74,5 +74,6 @@ def compile_keys(count: int, impl: str) -> None:
     of no request, a few words each, as a request's key may lie on any device, which no one executable
     takes."""
     key = key_data(impl)
-    row_keys((np.zeros(key.shape, key.dtype),) * count, np.zeros((count,), np.int64), np.zeros((count,), bool),
-             np.zeros((count,), np.int32), np.zeros((count,), np.int32), impl)
+    folds = np.zeros((count,), np.int32)
+    row_keys((np.zeros(key.shape, key.dtype),) * count, np.zeros((count,), np.int64),
+             np.zeros((count,), bool), folds, folds, impl)
