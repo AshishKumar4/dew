@@ -4,7 +4,16 @@ config's fields, both ways (`dew.interop.towers.common`), for the models `dew.nn
 from collections.abc import Mapping
 
 from dew import _records
-from dew.interop.layouts import ConfigLayout, Table, block_routes, config_fields, same, tensor_routes
+from dew.interop.config_records import NativeFields
+from dew.interop.layouts import (
+    ConfigLayout,
+    ConfigPart,
+    Table,
+    block_routes,
+    config_fields,
+    same,
+    tensor_routes,
+)
 from dew.nn.vision.llama4 import Llama4Vision
 from dew.registry import Record
 
@@ -59,25 +68,36 @@ def translate_llama4_vision_config(hf_config: Mapping[str, object]) -> Record:
             "middle layer this trunk never returns")
     if vision.get("multi_modal_projector_bias", False):
         raise ValueError("multi_modal_projector_bias=True needs a projector bias this map lacks")
-    output_dim = _records.integer(
-        vision.get("vision_output_dim", vision.get("projector_output_dim", 0)), "vision_output_dim"
-    )
-    if output_dim != _records.integer(vision.get("projector_output_dim", output_dim), "projector_output_dim"):
-        raise ValueError(
-            f"vision_output_dim ({output_dim}) disagrees with projector_output_dim "
-            f"({vision.get('projector_output_dim')}), the adapter's width")
     return {"class": "llama4", "fields": _LLAMA4_CONFIG.fields(Llama4Vision, vision)}
+
+
+_ADAPTER_WIDTH = ("projector_output_dim", "vision_output_dim")
+"""The keys a Llama4VisionConfig states the adapter's width under, the projector's and the vision output's."""
+
+
+def _adapter_width(vision: Mapping[str, object], used: set[str], record: NativeFields[Llama4Vision]
+                   ) -> NativeFields[Llama4Vision]:
+    """Read the adapter's width under either key of `_ADAPTER_WIDTH`; two that disagree are refused."""
+    used.update(_ADAPTER_WIDTH)
+    stated = {key: _records.integer(vision[key], key) for key in _ADAPTER_WIDTH if key in vision}
+    if not stated:
+        raise ValueError(f"a Llama4VisionConfig states its adapter's width under {_ADAPTER_WIDTH}, this one "
+                         "under neither")
+    width, *others = stated.values()
+    if others != [width] * len(others):
+        raise ValueError(f"{stated} disagree on the adapter's one width")
+    record["projector_output_dim"] = width
+    return record
 
 
 _LLAMA4_CONFIG = ConfigLayout(
     config_fields(Llama4Vision, "hidden_size", "intermediate_size", "num_layers", "num_heads",
-                  "projector_input_dim", "projector_output_dim",
-                  under={**HF_DEPTHS, "layer_norm_eps": ("norm_eps", "layer_norm_eps")},
+                  "projector_input_dim", under={**HF_DEPTHS,
+                                                "layer_norm_eps": ("norm_eps", "layer_norm_eps")},
                   patch_size=14, num_channels=3, layer_norm_eps=1e-5, pixel_shuffle_ratio=0.5),
     side_field("image_size", 336), rope_part(10000.0),
-    # The adapter's width, which the vision output's width states again.
-    config_fields(Llama4Vision, "projector_output_dim",
-                  under={"projector_output_dim": ("vision_output_dim", "projector_output_dim")}))
+    ConfigPart(_adapter_width, lambda tower: dict.fromkeys(_ADAPTER_WIDTH, tower.projector_output_dim),
+               keys=_ADAPTER_WIDTH))
 """A Llama4VisionConfig's fields, both ways."""
 
 
