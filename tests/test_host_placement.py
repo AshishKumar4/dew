@@ -536,10 +536,11 @@ def test_a_residual_read_training_pass_leaves_a_layers_lookup_table_in_host_memo
         return jax.grad(loss)(trained, frozen)
 
     traced = jax.make_jaxpr(gradient)(hosted)
-    crossed = [eq.outvars[0].aval.size for eq in programs.equations(traced.jaxpr)
+    crossed = {eq.outvars[0].aval.shape for eq in programs.equations(traced.jaxpr)
                if eq.primitive.name == "device_put" and isinstance(eq.outvars[0].aval, ShapedArray)
-               and eq.outvars[0].aval.memory_space is jax.memory.Space.Device]
-    assert crossed and max(crossed) < np.size(flatten_dict(variables["params"])[table]), crossed
+               and eq.outvars[0].aval.memory_space is jax.memory.Space.Device}
+    # Its layers' other weights cross as each pass reads them; the table's rows alone.
+    assert crossed and np.shape(flatten_dict(variables["params"])[table]) not in crossed, crossed
     mine, theirs = (gradient(held) for held in (hosted, variables["params"]))
     assert identical(mine, theirs)
 
