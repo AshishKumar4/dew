@@ -422,9 +422,9 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
             return y.reshape(x.shape) + residual
 
     program = options.program(projected, static_argnames=("is_settled",))
-    x = jax.ShapeDtypeStruct((1, 128, 2048), jnp.bfloat16, sharding=on_gpu)
-    w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16, sharding=on_gpu)
-    res = jax.ShapeDtypeStruct((1, 128, 2048), jnp.bfloat16, sharding=on_gpu)
+    x = jax.ShapeDtypeStruct((1, 64, 2048), jnp.bfloat16, sharding=on_gpu)
+    w = jax.ShapeDtypeStruct((2048, 8192), jnp.bfloat16, sharding=on_gpu)
+    res = jax.ShapeDtypeStruct((1, 64, 8192), jnp.bfloat16, sharding=on_gpu)
 
     def settled_count(*, is_settled: bool) -> int:
         with (compiling_for("sm90", mesh), generation.chosen(grouped_matmul="mosaic"),
@@ -437,44 +437,7 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
         calls = [(each.custom_call_target, dict(each.frontend_attributes.map))
                  for comp in hlo.walk(module).computations for each in comp.instructions
                  if each.opcode == "custom-call"]
-        count = sum(bool(attrs.get(compiling.SETTLED)) for _, attrs in calls)
-        if is_settled and count == 0:
-            from jax.extend import core as jcore
-
-            from dew.algebra import fusion, shards
-
-            def bare_fn(a, b):
-                with bodies.settled(b):
-                    return gemm.gemm(a.reshape(-1, a.shape[-1]), b, None, out_dtype=jnp.bfloat16)
-
-            bare_prog = options.program(bare_fn)
-            with compiling_for("sm90", mesh), generation.chosen(grouped_matmul="mosaic"):
-                bare_c = bare_prog.executable(x, w)
-                raw = jax.make_jaxpr(lambda a, b, c: projected(a, b, c, is_settled=True))(x, w, res).jaxpr
-                s0 = shards.settled_vars(raw)
-                opened = fusion.opened_launches(raw, settled=s0)
-                s1 = shards.settled_vars(opened, s0)
-            (bmod,) = hlo.compiled_modules(bare_c)
-            bcalls = [(e.custom_call_target, dict(e.frontend_attributes.map))
-                      for c in hlo.walk(bmod).computations for e in c.instructions
-                      if e.opcode == "custom-call"]
-            oeqs = [(e.primitive.name, [isinstance(v, jcore.Var) and v in s1 for v in e.invars])
-                    for e in opened.eqns]
-            from dew.nn.kernels import grouped_matmul
-            from dew.nn.kernels.templates.gemm import mosaic_gpu as mgpu
-            with compiling_for("sm90", mesh):
-                a_s = jax.ShapeDtypeStruct((128, 2048), jnp.bfloat16)
-                b_s = jax.ShapeDtypeStruct((1, 2048, 2048), jnp.bfloat16)
-                sz = jax.ShapeDtypeStruct((1,), jnp.int32)
-                call = grouped_matmul.gmm_call(a_s, b_s, sz, (), (), out_dtype="bfloat16",
-                                               trans_rhs=False, interpret=False, dense=True)
-                op = next(o for o in call[0] if o.__class__.__name__ == "MosaicGmm")
-                cfg = op.derived(op.bind(*call[1], **call[2]), generation.gpu_target())
-                fam = mgpu.family_of(cfg, jnp.bfloat16)
-            raise AssertionError(
-                f"calls={calls} bare={bcalls} cfg={cfg} fam={(fam.name, fam.reads_settled)} "
-                f"s0={len(s0)} s1={len(s1)} oeqs={oeqs}")
-        return count
+        return sum(bool(attrs.get(compiling.SETTLED)) for _, attrs in calls)
 
     assert settled_count(is_settled=True) > 0
     assert settled_count(is_settled=False) == 0

@@ -585,8 +585,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     pairs, (stepped, read, fixed) = multiprocessors // pair, stepped_sides(family, prologue_axes, 'depth')
     rewritten, bounded = prologue_rewritten(family, prologue), None if when is None else chained
     plain = (tail, scales if scales is not None else packed_format, mx_scales, gather, chained, when)
-    reads = _ahead(settled, tiles, family, interpret, dense=dense,
-                   parts=(*plain[1:], step_scales, rewritten or None))
+    reads = _ahead(settled, tiles, family, interpret, dense=dense, parts=plain)
     _, rewriting, _, _, producer = launch_roles(tiles, family, rewritten)
     reading = read_out(family, part, dtypes, forms, tiles.staging, epilogue)
     allocations, (matrices, streamed, products) = _gmm_allocated(
@@ -912,11 +911,9 @@ def _ahead(settled: bool, tiles: Tiles, family: mosaic.Family, interpret, *, den
            parts: tuple) -> frozenset:
     """Dew: the streams a `gmm` launch reads ahead of its wait (`ring_family.persist`'s `settled`): its matrix
     where an engine states it settled (`bodies.is_settled`, `settled`), on a family whose producer reads
-    settled streams (`Family.reads_settled`), for any dense non-clustered launch (including balanced tails
-    and split-K, whose schedules are pure index arithmetic) with no scales, gathers, rewriting producer or
-    flags (`parts` all None)."""
-    held = (settled and family.reads_settled and dense and tiles.cluster == 1
-            and all(part is None for part in parts) and bodies.waits(interpret))
+    settled streams (`Family.reads_settled`), the launch a plain one (`_plain`): its schedule a program's
+    index alone, so every early copy's address and predicate are settled too. None otherwise."""
+    held = settled and family.reads_settled and _plain(tiles, interpret, dense=dense, parts=parts)
     return frozenset({'matrix'}) if held else frozenset()
 
 
