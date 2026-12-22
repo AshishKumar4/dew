@@ -64,10 +64,12 @@ def pytest_environment(environ: Mapping[str, str]) -> dict[str, str]:
     (`UNKEYED`), `environ` over it, the Hub closed, and tools/armada on the path, where the plugins a task
     loads (split.py, executed.py) import from: what a run selects and loads is its command's alone, which
     every row's key holds (row 2558: an inherited PYTEST_ADDOPTS could reuse a green row its run would not
-    give), and how it cuts its file its row's alone (`SPLIT_EVENLY`)."""
+    give), and how it cuts its file its row's alone (`SPLIT_EVENLY`). No plugin an installed package offers
+    pytest is loaded: the suite uses none (Hypothesis draws without its own), and loading them took a
+    CPU-second of every process."""
     path = os.pathsep.join(filter(None, [str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH")]))
     inherited = {name: value for name, value in os.environ.items() if name not in (*UNKEYED, SPLIT_EVENLY)}
-    return {**inherited, **environ, **CLOSED_HUB, "PYTHONPATH": path}
+    return {**inherited, **environ, **CLOSED_HUB, "PYTHONPATH": path, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
 
 
 UNKEYED = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
