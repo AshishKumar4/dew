@@ -18,7 +18,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import decoder, greedy_walk as walk
+from model_support import compiled_init, decoder, greedy_walk as walk
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
@@ -86,7 +86,7 @@ def test_gathered_cache_rows_decode_like_the_prefixes_they_came_from(kind):
     was copied from, which a cache that mixed rows cannot produce."""
     model = MODELS[kind]()
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
-    params = model.init(jax.random.key(0), prompts[:1])
+    params = compiled_init(model, jax.random.key(0), prompts[:1])
     rows = jnp.asarray([2, 0, 2, 1], jnp.int32)
 
     def continue_from(cache_rows):
@@ -114,7 +114,7 @@ def test_beam_branching_reuses_one_prefill_without_mixing_prompts():
     a leaf would break."""
     model = decoder()
     prompts = jnp.asarray([[1, 2, 3], [7, 8, 9]], jnp.int32)
-    params = model.init(jax.random.key(0), prompts[:1])
+    params = compiled_init(model, jax.random.key(0), prompts[:1])
     from dew.sampling import Beam
 
     found = generate(model, params, prompts, 4, key=jax.random.key(0),
@@ -131,7 +131,7 @@ def test_a_multimodal_cache_continues_each_row_where_its_response_does():
     model = multimodal()
     tokens = jnp.asarray([[2, 3, 4, 5], [6, 7, 8, 9]], jnp.int32)
     positions = jnp.asarray([[5, 6, 7, 0], [0, 1, 2, 3]], jnp.int32)
-    variables = model.init(jax.random.key(0), tokens, decode=True)
+    variables = compiled_init(model, jax.random.key(0), tokens, decode=True)
     _, state = model.apply(variables, tokens, positions=positions, decode=True, mutable=["cache"])
     response = ModelInputs(tokens, {"positions": positions}).extended(jnp.zeros((2, 1), jnp.int32))
     np.testing.assert_array_equal(state["cache"]["next_position"],
@@ -148,7 +148,7 @@ def test_a_multimodal_prefill_padded_either_way_continues_where_its_real_tokens_
 
     model = multimodal()
     tokens = jnp.asarray([[2, 3, 0, 0]], jnp.int32)
-    variables = model.init(jax.random.key(0), tokens, decode=True)
+    variables = compiled_init(model, jax.random.key(0), tokens, decode=True)
     padded = {"segments": coordinates(segments=jnp.asarray([[1, 1, 0, 0]]), max_segments=1),
               "masked": coordinates(valid=jnp.asarray([[True, True, False, False]]))}
 
@@ -200,7 +200,7 @@ def test_a_regrouped_step_is_its_reindex_and_advance_exactly(kind):
 
     model = REGROUPED[kind]()
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], jnp.int32)
-    params = model.init(jax.random.key(0), prompts[:1])
+    params = compiled_init(model, jax.random.key(0), prompts[:1])
     parents = (jnp.asarray([3, 3, 0, 1], jnp.int32), jnp.asarray([2, 0, 0, 3], jnp.int32))
     actives = (jnp.asarray([True, False, True, True]), jnp.ones(4, bool))
 

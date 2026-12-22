@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import test_checkpoint_banks as banks
 from flax import linen as nn
+from model_support import compiled_init
 
 from dew.checkpoints import Checkpoints
 from dew.lora import LoRA
@@ -24,7 +25,7 @@ def test_a_cpu_owned_lora_run_saves_across_its_two_meshes(tmp_path):
     such a run crashed on a GPU)."""
     base = banks.decoder()
     adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(
-        base, nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
+        base, nn.unbox(compiled_init(base, jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
     objective = LMObjective(adapter.model, 8, head_chunks=1, ema_decay=None,
                             variables=jax.tree.map(np.asarray, adapter.variables))
     banks.trained(tmp_path / "run", objective, banks.HOST)

@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from low_precision_support import nvfp4
+from model_support import compiled_init
 
 from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, column_product
 from dew.nn.kernels.formats import Bf16Window, TernaryWeights
@@ -183,7 +184,7 @@ def test_a_served_quantized_layers_columns_read_apart_are_its_calls_columns(weig
     rows = jnp.asarray(np.random.default_rng(15050).standard_normal((6, 64)), jnp.float32)
     spec = Quantization(weight_only=weight_only)
     whole = _Reads()
-    variables = whole.init(jax.random.key(0), rows)
+    variables = compiled_init(whole, jax.random.key(0), rows)
     served, stored = quantize_for_serving(whole, variables, spec, rows)
     apart, _ = quantize_for_serving(_Reads(SERVED_SPANS), variables, spec, rows)
     got = np.asarray(jax.jit(apart.apply)(stored, rows), np.float32)

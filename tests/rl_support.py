@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
+from model_support import compiled_init
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.protocols import OutputTable
@@ -133,7 +134,7 @@ def pooled_rollout() -> tuple:
     model = CausalTransformer(vocab_size=13, emb_features=16, num_layers=1, num_heads=2,
                               head_dim=8, mlp_features=32, max_seq_len=12,
                               dtype="float32")
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    params = nn.unbox(compiled_init(model, jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     batch = rollout_prompts()
     rows = len(batch["prompt"]) // processes
     local = {name: value[rank * rows:(rank + 1) * rows] for name, value in batch.items()}

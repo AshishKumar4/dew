@@ -13,7 +13,7 @@ import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict
 from interop_support import clearing_selections, fixture_ids, transformers_arms, transformers_model
-from model_support import attending, flat_tree, predicted, prediction_logits, unrolled
+from model_support import attending, compiled_init, flat_tree, predicted, prediction_logits, unrolled
 from one_draw import assert_as_exact_as_the_reference
 from reference_error import as_given, assert_as_exact, assert_moves, recording
 from test_hf_decoders import causal_logits, fixture_config, fp32_decoder
@@ -70,7 +70,7 @@ def _mxfp4_gpt_oss(directory: Path, config: dict = PACKED_CONFIG) -> Path:
 
     dense = {key: value for key, value in config.items() if key != "quantization_config"}
     model = translate_config(dense).value
-    variables = nn.unbox(model.init(jax.random.key(0), np.zeros((1, 4), np.int32)))
+    variables = nn.unbox(compiled_init(model, jax.random.key(0), np.zeros((1, 4), np.int32)))
     PretrainedDecoder.from_model(model, variables).save(directory / "dense")
     packed = {}
     for name, tensor in load_file(str(directory / "dense" / "model.safetensors")).items():

@@ -16,16 +16,8 @@ import selection_margins
 from flax import linen as nn
 from map_judge import marked_seeds
 from model_support import (
-    TINY_DECODER,
-    assert_leaves_equal,
-    attending,
-    compiled_apply,
-    decode_steps,
-    decode_with,
-    ids_beside,
-    model_draw,
-    prefixes_forward,
-    with_logit_cotangent,
+    TINY_DECODER, assert_leaves_equal, attending, compiled_apply, compiled_init, decode_steps, decode_with,
+    ids_beside, model_draw, prefixes_forward, with_logit_cotangent,
 )
 from reference_error import as_given, assert_as_exact, dew_path, equations, with_gradients
 
@@ -143,7 +135,7 @@ def test_a_messaged_loops_rows_exiting_whole_run_each_later_pass_with_their_memo
 
     looped = decoder("clocked", steps=3, exit_gate=True, exit_at="block", exit_by="row", exit_threshold=0.5)
     ids = jnp.asarray(np.random.default_rng(0x12927).integers(0, VOCAB, (8, 6)), jnp.int32)
-    drawn = gated(looped.init(jax.random.key(0), ids), 0x1292B)
+    drawn = gated(compiled_init(looped, jax.random.key(0), ids), 0x1292B)
     gate = np.random.default_rng(0x1292C).normal(0, 2.0, (looped.emb_features + 1,))
     variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
         "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
@@ -450,7 +442,7 @@ def test_a_looped_decoder_runs_under_a_capture_of_every_method():
     11882: the layers' structures read the captured submodule as an array and refused it)."""
     model = decoder("attention", steps=2)
     ids = jnp.asarray(np.random.default_rng(11882).integers(0, VOCAB, (2, 12)), jnp.int32)
-    variables = gated(model.init(jax.random.key(0), ids), 11882)
+    variables = gated(compiled_init(model, jax.random.key(0), ids), 11882)
     _, captured = model.apply(variables, ids, capture_intermediates=lambda module, method: True,
                               mutable=["intermediates"])
     # Each capture is kept under its method's name: the decoder's `looped`, which runs its passes, among them.
@@ -473,7 +465,7 @@ def qwix_unused(rules: Sequence[dict], spec: CrossPass = MESSAGES) -> list:
     # Its jit off, where Qwix finds a weight by its value.
     made = qwix.QtProvider([qwix.QtRule(**rule) for rule in rules], disable_jit=True)
     quantized = qwix.quantize_model(model, made)
-    variables = gated(quantized.init(jax.random.key(0), ids), 11716)
+    variables = gated(compiled_init(quantized, jax.random.key(0), ids), 11716)
 
     def loss(params):
         return jnp.sum(jnp.square(quantized.apply({**variables, "params": params}, ids).astype(jnp.float32)))
@@ -490,7 +482,7 @@ def test_a_bf16_merge_contracts_in_bf16_under_the_runs_precision():
     read = jnp.ones((2, 5, 16), jnp.bfloat16)
     bank = jnp.ones((2, 5, 3, 16), jnp.bfloat16)
     variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
-                             nn.unbox(merge.init(jax.random.key(0), read, bank)))
+                             nn.unbox(compiled_init(merge, jax.random.key(0), read, bank)))
     dots = products(jax.make_jaxpr(merge.apply)(variables, read, bank))
     assert dots
     assert {str(var.aval.dtype) for eqn in dots for var in eqn.invars} == {"bfloat16"}
@@ -652,9 +644,9 @@ def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
     merge (row 17450: the test listed the merges' names)."""
     once, thrice = decoder("clocked", steps=1), decoder("clocked", steps=3)
     ids = jnp.zeros((1, 6), jnp.int32)
-    params = nn.unbox(once.init(jax.random.key(0), ids))["params"]
-    drawn = nn.unbox(thrice.init(jax.random.key(0), ids))["params"]
-    unlooped = nn.unbox(decoder("clocked").init(jax.random.key(0), ids))["params"]
+    params = nn.unbox(compiled_init(once, jax.random.key(0), ids))["params"]
+    drawn = nn.unbox(compiled_init(thrice, jax.random.key(0), ids))["params"]
+    unlooped = nn.unbox(compiled_init(decoder("clocked"), jax.random.key(0), ids))["params"]
     assert jax.tree.structure(params) == jax.tree.structure(drawn)
     assert jax.tree.structure(params["layers_0"]) == jax.tree.structure(unlooped["layers_0"])
     assert np.all(np.isfinite(np.asarray(thrice.apply({"params": params}, ids))))
@@ -854,7 +846,7 @@ def test_a_cpu_owned_lora_runs_banks_an_earlier_dew_wrote_resume_as_their_clocks
 
     spec = dataclasses.replace(CLOCKED, read_at=TimeReads(9))
     base = decoder("attention", steps=9, messages=spec)
-    drawn = nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32)))
+    drawn = nn.unbox(compiled_init(base, jax.random.key(0), jnp.zeros((1, 8), jnp.int32)))
     adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(base, drawn, key=1)
     objective = LMObjective(adapter.model, 12, ema_decay=None,
                             variables=jax.tree.map(np.asarray, adapter.variables))

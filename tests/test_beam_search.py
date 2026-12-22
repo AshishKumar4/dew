@@ -23,7 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import attending, initialized_decoder
+from model_support import attending, compiled_init, initialized_decoder
 from recorded_runs import assert_arms_as_recorded
 
 from dew.interop import Pretrained
@@ -157,7 +157,7 @@ def test_a_search_over_a_paged_model_draws_what_it_draws_over_the_dense_one(mode
     # Rows long enough that a beam's own pages leave the prompt's shared ones to save.
     banked = store == "offloaded bank"
     decoder = model[0].clone(max_seq_len=24)
-    params = nn.unbox(decoder.init(jax.random.key(0), jnp.ones((1, 3), jnp.int32)))
+    params = nn.unbox(compiled_init(decoder, jax.random.key(0), jnp.ones((1, 3), jnp.int32)))
     prompts = jnp.asarray([[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]], jnp.int32)
     layout = KVCache(page_size=page_size, offloaded=banked)
     # The paged decode reads its gathered rows through the layer's attention, the dense cache's arithmetic,

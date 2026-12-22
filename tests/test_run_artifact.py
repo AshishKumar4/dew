@@ -8,7 +8,7 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
-from model_support import attending
+from model_support import attending, compiled_init
 
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
@@ -37,7 +37,7 @@ def test_an_adapted_run_records_its_base_and_adapter_and_loads_what_it_trained(t
 
     base = model()
     adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(
-        base, nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
+        base, nn.unbox(compiled_init(base, jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
     objective = LMObjective(adapter.model, seq_len=8, ema_decay=None, variables=adapter.variables)
     rows = [{'text': np.arange(9, dtype=np.int32)} for _ in range(8)]
     data = compile(Pipeline(Memory(grain.MapDataset.source(rows))).repeat().batch(8), read="indexed",
@@ -232,7 +232,7 @@ def test_an_adapted_policy_run_loads_and_saves_the_policy_it_trained(kind, tmp_p
 
     base = model()
     adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(
-        base, nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
+        base, nn.unbox(compiled_init(base, jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
     count = max(2, jax.device_count())
     if kind == "dpo":
         objective = DPOObjective(adapter.model, seq_len=2, variables=adapter.variables)
@@ -313,7 +313,7 @@ def test_a_policy_saved_beside_its_critic_loads_where_a_direct_read_places_it(ax
 
     base = CausalTransformer(**WIDE)
     adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(
-        base, nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
+        base, nn.unbox(compiled_init(base, jax.random.key(0), jnp.zeros((1, 8), jnp.int32))), key=1)
     objective = PPOObjective(adapter.model, seq_len=2, critic=ValueHead(base.clone()), beta=0.1,
                              variables=adapter.variables)
     count = max(2, jax.device_count())

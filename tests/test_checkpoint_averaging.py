@@ -14,7 +14,7 @@ import numpy as np
 import optax
 import pytest
 from etils import epath
-from model_support import attending
+from model_support import attending, compiled_init
 from reference_error import as_given
 from test_standalone_evaluation import tiny_decoder
 
@@ -47,7 +47,7 @@ def trained(directory, steps: int, *, adapted: bool, key: int = 0, ema_decay: fl
     parallel over every device by default), its model's `fields` set over `model`'s, its last step
     checkpointed."""
     base = model(**fields)
-    variables = base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))
+    variables = compiled_init(base, jax.random.key(0), jnp.zeros((1, 8), jnp.int32))
     if frozen:
         variables = freeze(variables, lambda path: "layers_0" not in path)
     if adapted:

@@ -22,6 +22,7 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
+from model_support import compiled_init
 from recorded_runs import assert_as_exact_as_recorded
 from recording import RecordingTracker
 from reference_error import assert_as_exact, declared_seeds, dew_path
@@ -196,7 +197,7 @@ def test_a_skipped_first_exits_indexer_observes_nothing():
     loop = Loop(3, layers=(0, 2), step_norm=False, exits=(0,))
     model = deepseek_stack(4, num_layers=3, loop=loop)
     ids = token_batch(batch=2)["text"][:, :SEQ]
-    variables = model.init(jax.random.key(0), ids)
+    variables = compiled_init(model, jax.random.key(0), ids)
     # The first pass's exit's coda layer, stored apart from the last pass's own (`PassView`).
     exited = f"layers_{exit_offset(loop, 3, 0)}"
 
@@ -362,7 +363,7 @@ def test_the_warmup_starts_a_fresh_indexer_beside_a_dense_checkpoint():
     dense = deepseek_stack(None, mixer={"class": "mla", "fields": {"q_lora_rank": 8, "kv_lora_rank": 8,
                                         "qk_nope_head_dim": 8, "qk_rope_head_dim": 8,
                                         "v_head_dim": 8}})
-    checkpoint = nn.unbox(dense.init(jax.random.key(5), jnp.zeros((1, SEQ), jnp.int32)))
+    checkpoint = nn.unbox(compiled_init(dense, jax.random.key(5), jnp.zeros((1, SEQ), jnp.int32)))
     objective = LMObjective(deepseek_stack(None), SEQ, indexer=IndexerTraining("warmup"),
                             variables=checkpoint)
     params = nn.unbox(objective.init(jax.random.key(0)))
