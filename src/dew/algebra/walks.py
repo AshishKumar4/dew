@@ -27,13 +27,10 @@ from dew.algebra.terms import Term
 from dew.nn.precision import float32_dot_general
 from dew.nn.programs import bound
 
-PLAIN_PRODUCT = (((1,), (0,)), ((), ()))
-"""A matrix product's dimension numbers, `a @ b`: the left's last axis with the right's first, no batch."""
-
 
 def _oriented(numbers, ranks: tuple[int, int]) -> tuple[bool, bool] | None:
     """Whether each operand of a contraction of one axis of each of two matrices (`ranks` 2), no batch axis,
-    is taken transposed to make it `[m, k] @ [k, n]` (`PLAIN_PRODUCT`'s): the left's where it contracts its
+    is taken transposed to make it `[m, k] @ [k, n]`: the left's where it contracts its
     first axis, the right's where it contracts its second; None for any other contraction."""
     (left, right), batch = numbers
     if batch != ((), ()) or len(left) != 1 or ranks != (2, 2):

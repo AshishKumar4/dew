@@ -345,6 +345,40 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     assert _settled_launches(unstated) == 0
 
 
+def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
+    """The prefill a server runs on a mesh of its own (`Server.from_task`'s `prefill_mesh`), compiled for an
+    H100 as the server compiles it (`serving_kernel.prefilling`) at a single-CTA prefill bucket (64 tokens,
+    where `sm90` derives `cluster=1` so `mosaic_gpu._plain` admits settled reads): its projections' launches
+    read their matrices ahead of their waits through the algebra rewrite (`compiling.SETTLED`), while
+    compiling the same program unstated emits zero settled launches (row 17550)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.inference import serving_kernel
+    from dew.nn.kernels import generation
+    from dew.nn.sharding import FORWARD, placing, whole
+
+    model = CausalTransformer(vocab_size=128, emb_features=2048, num_layers=1, num_heads=16, num_kv_heads=4,
+                              head_dim=128, mlp_features=2048, max_seq_len=256, dtype="bfloat16")
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(model))
+    server = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=2, capacity=256,
+                              prefill_mesh=MeshSpec().build(jax.devices()[:1]))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    admission = server._admit([[] for _ in range(server.groups)], 1, 64, [])
+    variables, rows = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu),
+                                   (server.variables, admission))
+    arguments = (server.model, variables, server.pad_id, server.rows.placement, rows, server.progress)
+    program = serving_kernel.prefill_program()
+    with compiling_for("sm90", mesh), whole(), placing(FORWARD):
+        compiled, settled = serving_kernel.settled_executable(program.executable, arguments)
+        unstated_args = (*arguments, False)
+        unstated = program.executable(*unstated_args)
+    assert settled is True
+    assert _settled_launches(compiled) > 0
+    assert _settled_launches(unstated) == 0
+
+
 @pytest.mark.parametrize("dtype, cache", [("bfloat16", DenseKV()), ("float32", DenseKV()),
                                           ("float32", PagedKV(page_size=16, pages=4)),
                                           ("bfloat16", PagedKV(page_size=16, pages=4))],
