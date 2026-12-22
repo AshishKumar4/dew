@@ -1315,9 +1315,10 @@ def _as_they_are(values: tuple) -> tuple:
 _UNBARRIERED = dict.fromkeys(MARKED_BACKENDS, _as_they_are)
 """`uncontracted`'s branches by the platform a program lowers for, each that fences the mark's."""
 
-_MARKING = contextvars.ContextVar("dew.nn.precision.marking", default=False)
+_MARKING = _cache.elided_at_default(contextvars.ContextVar("dew.nn.precision.marking", default=False))
 """Whether the arithmetic traced now is marked to round alone (`rounding_alone`), so the operands it reads
-need no barrier (`uncontracted`)."""
+need no barrier (`uncontracted`); lifted within a block (`rounding_as_compiled`: a model a solver's step
+calls), as one no block marks."""
 
 
 def no_contract(platform: str) -> str | None:

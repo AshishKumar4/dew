@@ -12,6 +12,7 @@ import pytest
 from flax import linen as nn
 from model_support import Digits, assert_forwards_alike, attending, compiled_apply, decoder
 from reference_error import as_given, assert_as_exact
+from serving_support import projections_priced
 
 from dew.inference import RunProcessor, TextGeneration
 from dew.inference.serving import Server
@@ -173,7 +174,6 @@ def test_an_adapter_set_whose_adapters_adapt_different_layers_runs_each_rows_own
 
     from dew.interop.pretrained import Pretrained
     from dew.lora import AdapterSet
-    from dew.nn.kernels import options
 
     decoder = Pretrained.load(Path(__file__).resolve().parent / "fixtures" / "hf" / "llama-tiny",
                               dtype="float32")
@@ -209,14 +209,7 @@ def test_an_adapter_set_whose_adapters_adapt_different_layers_runs_each_rows_own
 
     assert_as_exact(served, alone("float32"), draw, "adapter set over different layers",
                     seeds=ADAPTED_LAYERS_SEEDS, truth_fn=alone("float64"))
-    priced = []
-
-    def watched(call, args, kwargs, context):
-        if isinstance(context.module, nn.Dense) and context.method_name == "__call__":
-            priced.append(options.price_context())
-        return call(*args, **kwargs)
-
-    with nn.intercept_methods(watched):
+    with projections_priced() as priced:
         jax.jit(lambda tokens: adapters.model.apply(adapters.variables, tokens,
                                                     adapters=jnp.asarray([0, 1], jnp.int32)))(*draw(0))
     assert priced and None not in priced, len(priced)

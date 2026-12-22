@@ -75,7 +75,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
-from dew._cache import INTERCEPTED, QUANTIZED_TRACE
+from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
 from dew.batch import merge, unboxed
 from dew.layout import Coordinates
 from dew.nn.dense import (
@@ -910,8 +910,10 @@ class PackedDecode:
         return jnp.asarray(np.asarray(self))
 
 
-MOVING: contextvars.ContextVar[bool] = contextvars.ContextVar("dew.quantization.MOVING", default=False)
-"""Whether the products a trace forms multiply by moving weights (`moving_weights`)."""
+MOVING: contextvars.ContextVar[bool] = outside_pricing(
+    contextvars.ContextVar("dew.quantization.MOVING", default=False))
+"""Whether the products a trace forms multiply by moving weights (`moving_weights`), which the rule reads as
+it picks a product, no kernel."""
 
 
 @contextlib.contextmanager
