@@ -332,7 +332,7 @@ def released_run(name_or_dir: str | Path, *, step: int | str | None = None, ema:
     saved Dew run (`pinned_run`), the release its checkpoint at `step` with `ema` exports to
     (`export_run`), written once under Dew's cache by what the export reads (`_fingerprint`) and read
     again by every later load of it. A diffusion run, which has no release (`samples_images`), and a run
-    that is no `kind` of source, where given (`saved_kind`), are refused before anything is restored.
+    whose release is no `kind` of source, where given (`saved_kind`), are refused before anything is restored.
 
     Every process of a pool agrees on whether any of them lacks the release, and then all of them export
     it, each writing its own cache, as a restore is collective; the export restores where the load
@@ -347,7 +347,7 @@ def released_run(name_or_dir: str | Path, *, step: int | str | None = None, ema:
         raise ValueError(f"{name_or_dir} is a diffusion run, which Dew writes no release of: a diffusion run "
                          "starts from it (load_diffusion_source), and TextToImage.from_run serves it")
     if kind is not None:
-        saved_kind(run, kind, name_or_dir, "load")
+        saved_kind(run, kind, name_or_dir, "load", released=True)
     release = Path(dew_cache_dir()) / RELEASES / _fingerprint(run, ema)
     lacking = any(from_every_process(not release.is_dir()))
     if not lacking:
@@ -559,13 +559,16 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
 
 
 def saved_kind[Loaded: Pretrained](run: SavedRun, kind: type[Loaded], source: str | Path,
-                                   reader: str) -> type[Loaded]:
+                                   reader: str, *, released: bool = False) -> type[Loaded]:
     """The bundle `run`'s step is a source as, told by its record before any of its weights is read: its
     task's own where its task declares one (`ReleasedTask.source_kind`, a decision task's), else its model's
-    (`dew.interop.pretrained.recorded_bundle`). Every reader of a saved run asks it, `source` and `reader`
+    (`dew.interop.pretrained.recorded_bundle`); or, `released`, the bundle its release loads as (`run_plan`),
+    which a decoder's family's layout states by the model's fields alone (a masked run's of a family that
+    writes no mask id reads as a plain decoder). Every reader of a saved run asks it, `source` and `reader`
     the ones a refusal names: a run that is no `kind`, or whose record names no model of Dew's."""
     from dew.inference.tasks import saved_model
-    from dew.interop.pretrained import recorded_bundle
+    from dew.interop.layouts import Unwritable, source_layout
+    from dew.interop.pretrained import decoder_kind, recorded_bundle
     from dew.objectives.base import ReleasedTask
 
     task = run.objective.saved_task
@@ -573,7 +576,10 @@ def saved_kind[Loaded: Pretrained](run: SavedRun, kind: type[Loaded], source: st
     if task is not None and issubclass(task, ReleasedTask):
         found = task.source_kind(run)
     elif "model" in run.record:
-        found, _ = recorded_bundle(run, saved_model(run.record, None).build())
+        model = saved_model(run.record, None).build()
+        found, decoder, _ = recorded_bundle(run, model)
+        if released and decoder is not None and not isinstance(source_layout(model), Unwritable):
+            found = decoder_kind(vars(decoder))
     else:
         raise ValueError(f"{source} is a {run.objective.__name__} run, which records no model of Dew's and "
                          "declares no task a run starts from")

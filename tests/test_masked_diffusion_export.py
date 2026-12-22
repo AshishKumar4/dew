@@ -141,3 +141,34 @@ def test_a_masked_diffusion_run_exports_and_reloads_as_a_masked_decoder(fixture,
                                                                    saved.block)
     assert task.max_new_tokens == int(ids.shape[1])
     assert task(ids[:1, :4], 4, key=0).tokens.shape[-1] == 8
+
+
+def test_a_masked_run_of_a_family_stating_no_mask_loads_as_its_release_reads(tmp_path, monkeypatch):
+    """ModernBERT's config states no mask id, so a masked run over it, a masked decoder by its objective
+    (`from_run`), exports a release that reads as a plain decoder: its directory loads as that kind, and as
+    the other is refused before anything is exported."""
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.data import Loading
+    from dew.diffusion.discrete import MDLM
+    from dew.interop import PretrainedDecoder, PretrainedMaskedDecoder
+    from dew.interop.saved_sources import RELEASES
+    from dew.objectives.diffusion.masked import MaskedDiffusionObjective
+    from dew.training import Trainer
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    source = Pretrained.load(FIXTURES / "modernbert-tiny", dtype="float32")
+    objective = MaskedDiffusionObjective(source.model, MDLM(mask_id=4)(), 16, ema_decay=None,
+                                         variables=source.variables)
+    rows = {"text": np.random.default_rng(0).integers(5, 64, (jax.device_count(), 16))}
+    data = compile(Pipeline(Memory(rows)).repeat().batch(jax.device_count()), loading=Loading(workers=0))
+    checkpoints = Checkpoints(str(tmp_path / "run"))
+    Trainer(objective, optax.sgd(1.0), key=jax.random.key(0), checkpoints=checkpoints).fit(
+        data, steps=1, checkpoint_every=1)
+    checkpoints.wait()
+    assert isinstance(Pretrained.from_run(tmp_path / "run"), PretrainedMaskedDecoder)
+    with pytest.raises(TypeError):
+        PretrainedMaskedDecoder.load(tmp_path / "run")
+    assert not (tmp_path / "cache" / "dew" / RELEASES).exists()
+    assert isinstance(PretrainedDecoder.load(tmp_path / "run"), PretrainedDecoder)
