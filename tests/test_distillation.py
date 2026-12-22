@@ -2664,3 +2664,29 @@ def test_a_distillations_teacher_flops_count_its_own_views_tokens():
     assert objective.training_flops(None, batch) == pytest.approx(
         student + teacher + 3 * objective._projected_flops(batch))
     assert teacher > objective.teacher.model_flops(None, {TEXT_KEY: tokens})
+
+
+def test_a_read_resumed_under_another_teacher_view_is_refused():
+    """A read of rows with the teacher's view (`Prefixed`) saved its position under that view's context; a
+    read under another context refuses it (`PlanChanged`), its rows not the rows the saved one would have
+    read on."""
+    import contextlib
+
+    from dew.data.compile import compile
+    from dew.data.dataset import DataPartition, Loading
+    from dew.data.plan import PlanChanged
+    from dew.data.sources.memory import Memory
+    from dew.data.steps.text import Prefixed
+
+    docs = [{TEXT_KEY: np.arange(index, index + 9, dtype=np.int32)} for index in range(1, 9)]
+
+    def read(context: tuple[int, ...]):
+        loader = compile(Memory(docs).map(Prefixed(context=context)).repeat(1).batch(2), read="streamed",
+                         steps=2, loading=Loading(workers=0, threads=1, read_buffer=0, worker_buffer=1))
+        return loader.train(DataPartition())
+
+    with contextlib.closing(read((1, 2))) as first:
+        next(iter(first))
+        saved = first.get_state()
+    with contextlib.closing(read((3,))) as other, pytest.raises(PlanChanged):
+        other.set_state(saved)
