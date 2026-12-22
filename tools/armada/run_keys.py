@@ -759,8 +759,8 @@ def revocation(python: str, row_: Mapping, held: str, classes: Iterable[str]) ->
     own class `held`. A check-1 site's red (a map task's, its judge's, its run inline) revokes the site's
     verdict, its judge's row (`_site_judge`), on every class beside a lookup reads (`classes`), as a judge on
     any of them pooled draws of its class: a site pooled on one class and failing inline on another stands on
-    neither (2026-12-13). A judge that asks for its later map tasks (`more`) has given no verdict of the site's
-    yet."""
+    neither (2026-12-13). A judge that asks for its later map tasks (`more`) has given no verdict of the
+    site's yet."""
     name = row_["name"]
     site = invocation.SITE.fullmatch(parsed_row(name)[2])
     if site is None or (site["start"] is None and row_.get("more")):
@@ -769,8 +769,8 @@ def revocation(python: str, row_: Mapping, held: str, classes: Iterable[str]) ->
 
 
 def outboxed() -> bool:
-    """Whether trainci's controller begins the epochs of this task's reds: its outbox is then their one writer,
-    which each red asks (`requested`), and the task begins none of its own."""
+    """Whether trainci's controller begins the epochs of this task's reds: its outbox is then their one
+    writer, which each red asks (`requested`), and the task begins none of its own."""
     owned = os.environ.get("DEW_REQUIRED_OUTBOX_STORE")
     return bool(owned) and owned == os.environ.get("DEW_XLA_CACHE_URL") and (
         os.environ.get("DEW_OUTBOX_REVOCATION") == "1")
@@ -784,14 +784,16 @@ def requested(python: str, rows: list[dict], held: str, classes: Iterable[str], 
         if row_["exitCode"] != 0:
             place, on = revocation(python, row_, held, classes)
             row_["pending_revocations"] = [
-                {"key": records.epoch_key(python, place, each, common), "epoch": uuid.uuid4().hex} for each in on]
+                {"key": records.epoch_key(python, place, each, common), "epoch": uuid.uuid4().hex}
+                for each in on]
 
 
-def revokers(python: str, row_: Mapping, held: str, classes: Iterable[str], common: str, token: str) -> dict[str, str]:
+def revokers(python: str, row_: Mapping, held: str, classes: Iterable[str], common: str,
+             token: str) -> dict[str, str]:
     """The epoch red run `row_` begins on each class it revokes (`revocation`), by its name: the one it asked
     trainci's outbox for (`requested`), else one begun here (`records.revoked`; `UNREAD` where the Worker took
-    none), whatever the time: a red not ending its row's epoch would leave an earlier green standing, reused as
-    if no red had run."""
+    none), whatever the time: a red not ending its row's epoch would leave an earlier green standing, reused
+    as if no red had run."""
     place, on = revocation(python, row_, held, classes)
     if (asked := row_.get("pending_revocations")) is not None:
         return {each: request["epoch"] for each, request in zip(on, asked, strict=True)}
@@ -935,9 +937,10 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     row is written only within the epoch it began in (`began_in`, `epochs_of`): one a red run rotated while
     it ran is an older verdict, and is kept nowhere (row 12180). Every green row's read and write within
     `until` where one is given (a dry prepare's task's shared budget, row 13014), a write past it not made;
-    each red row's epoch ended first, whatever the time, on this host's class and each of `classes` its verdict
-    stands on (`revokers`), and `Unread` raised where the Worker took a red's revocation nowhere. Returns
-    the green rows whose baseline the store did not take (`baselined`), which stand stale (`unbaselined`)."""
+    each red row's epoch ended first, whatever the time, on this host's class and each of `classes` its
+    verdict stands on (`revokers`), and `Unread` raised where the Worker took a red's revocation nowhere.
+    Returns the green rows whose baseline the store did not take (`baselined`), which stand stale
+    (`unbaselined`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         return set()
@@ -1049,8 +1052,8 @@ def kept_evidence(python: str, row_name: str, began: Mapping[str, str], depends:
 def epoch_ran_in(python: str, row_name: str, held: str, common: str, token: str,
                  began_in: Mapping[str, str | None] | None, until: float | None) -> str | None:
     """The epoch green run `row_name` records, or None where it records none that stands: the one it ran in,
-    begun where the row has none, `UNREAD` where neither was read or written; None where it is not the epoch it
-    began in (a red's rotation while it ran, or one unread: `began_in`)."""
+    begun where the row has none, `UNREAD` where neither was read or written; None where it is not the epoch
+    it began in (a red's rotation while it ran, or one unread: `began_in`)."""
     try:
         current = epoch(python, row_name, held, common, token, until)[0]
     except Unread:

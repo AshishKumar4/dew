@@ -310,7 +310,7 @@ def flaky_row(root: Path) -> tuple[Path, str]:
 
 
 def controller_begins(stored: dict[str, bytes], rows: list[dict]) -> None:
-    """trainci's controller answering each red's request: the epoch it named begun after the reds before it."""
+    """trainci's controller answering each red's request: the epoch it named begun after earlier reds."""
     for asked in (each for row in rows for each in row["pending_revocations"]):
         before = json.loads(stored["/" + asked["key"]])
         stored["/" + asked["key"]] = json.dumps({

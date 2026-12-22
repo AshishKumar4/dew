@@ -495,8 +495,9 @@ def _record_and_flush(
     seal_progress: tuple[Path, int] | None = None,
 ) -> None:
     """Seal recall progress, persist unit verdict, and notify the lane BEFORE `kept_records`,
-    ensuring a failure in any local write never skips later writes or mandatory red revocation. Under trainci's
-    outbox (`run_keys.outboxed`) each red's revocation is a request its verdict carries from its first write."""
+    ensuring a failure in any local write never skips later writes or mandatory red revocation. Under
+    trainci's outbox (`run_keys.outboxed`) a red's revocation is a request its verdict carries from its first
+    write."""
     flush_error: BaseException | None = None
     if seal_progress is not None:
         pid_path, exit_code = seal_progress
@@ -505,8 +506,8 @@ def _record_and_flush(
         except BaseException as error:
             flush_error = error
     if recording and ci.run_keys.outboxed():
-        ci.run_keys.requested(python, ran, ci.run_keys.device_class(network) if held_class is None else held_class,
-                              ci.pinned_classes(), common)
+        held = ci.run_keys.device_class(network) if held_class is None else held_class
+        ci.run_keys.requested(python, ran, held, ci.pinned_classes(), common)
     try:
         ci.running.write_verdict(out, rows + ran)
         if on_local_verdict is not None:
