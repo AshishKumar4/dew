@@ -160,7 +160,7 @@ from dew.inference.serving_kernel import (
     step_cost,
     table_program,
 )
-from dew.inference.serving_keys import compile_keys, key_data, row_keys, row_seed
+from dew.inference.serving_keys import key_data, no_rows, row_keys, row_seed
 from dew.inference.serving_moves import Places, held_here, local_groups, padded, row_groups, without
 from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import Fit, Terms, cut_piece, expected_times, next_size, shorter, times_over
@@ -609,16 +609,15 @@ class Server:
         return calls
 
     def _compiled_for(self, over: PoolPrograms, calls: Iterable[Call]) -> None:
-        """Compile `over`'s steps for `calls` before any runs, and what makes the keys of each one's rows on
-        this process (`row_keys`)."""
+        """Compile `over`'s steps for `calls` before any runs, and what makes and places the keys of each
+        one's rows on this process (`_row_keys`)."""
         rows: set[int] = set()
         for call in calls:
             self._compiled(over, call)
             if call.admission is not None:
                 rows.add(call.admission.slots.shape[0] // self.groups * len(self._local))
-        with self._keying():
-            for count in sorted(rows):
-                compile_keys(count, self.prng)
+        for count in sorted(rows):
+            self._row_keys(*no_rows(count, self.prng))
 
     def _compiled(self, over: PoolPrograms, call: Call) -> jax.stages.Compiled | None:
         """The executable `over`'s step of `call` runs, compiled where it is not yet; None for the step whose
@@ -912,13 +911,6 @@ class Server:
               contextlib.nullcontext() if self.precision is None
               else generation.run_precision(self.precision),
               jax.default_prng_impl(self.prng)):
-            yield
-
-    @contextlib.contextmanager
-    def _keying(self) -> Iterator[None]:
-        """The context an admission's keys are made in (`row_keys`), as they are compiled ahead: the server's
-        own but for its mesh, as each process makes its own rows'."""
-        with self._context(), jax.set_mesh(None):
             yield
 
     @classmethod
@@ -2293,10 +2285,15 @@ class Server:
                 held[CONTEXT_LENGTHS][index] = len(row.context)
             if final:
                 self.rows.prefilled(row)
-        with self._keying():
-            named = {**held, "keys": row_keys(
-                held["keys"], seeds, seeded, folds, continuations, self.prng)}
-        return admission_of(self._named(named), admitted.fields)
+        drawn = self._row_keys(held.pop("keys"), seeds, seeded, folds, continuations)
+        return admission_of({**self._named(held), "keys": drawn}, admitted.fields)
+
+    def _row_keys(self, *rows: np.ndarray) -> jax.Array:
+        """The keys of an admission's `rows` on this process (`row_keys`), placed as the admission is: made in
+        the server's own context but for its mesh, as each process makes its own rows', and as they are
+        compiled ahead (`_compiled_for`)."""
+        with self._context(), jax.set_mesh(None):
+            return self._placed([row_keys(*rows, self.prng)])[0]
 
     @functools.cached_property
     def _grammar_tables(self) -> tuple[np.ndarray, np.ndarray]:
@@ -2315,7 +2312,7 @@ class Server:
             state = int(transitions[state, classes[token]])
         return state
 
-    def _named(self, local: Mapping[str, np.ndarray | jax.Array]) -> dict[str, jax.Array]:
+    def _named(self, local: Mapping[str, np.ndarray]) -> dict[str, jax.Array]:
         """`local`'s arrays placed as an admission's are (`_placed`), by their names."""
         return dict(zip(local, self._placed(list(local.values())), strict=True))
 

@@ -68,10 +68,9 @@ def row_keys(keys: jax.Array, seeds: jax.Array, seeded: jax.Array, folds: jax.Ar
     return jax.vmap(folded)(jnp.where(seeded[:, None], made, keys), folds, continuations)
 
 
-def compile_keys(count: int, impl: str) -> None:
-    """Compile `row_keys` for an admission of `count` rows in the context it is called in, ahead of the
-    first: called on rows of no request, a few words each."""
-    key = key_data(impl)
-    folds = np.zeros((count,), np.int32)
-    row_keys(np.zeros((count, *key.shape), key.dtype), np.zeros((count,), np.int64),
-             np.zeros((count,), bool), folds, folds, impl)
+def no_rows(count: int, impl: str) -> tuple[np.ndarray, ...]:
+    """What `row_keys` takes for an admission of `count` rows of no request: what it is compiled on ahead of
+    the first."""
+    key, folds = key_data(impl), np.zeros((count,), np.int32)
+    return (np.zeros((count, *key.shape), key.dtype), np.zeros((count,), np.int64), np.zeros((count,), bool),
+            folds, folds)
