@@ -506,7 +506,9 @@ def _aside_block() -> Iterator[Aside]:
             yield aside
     except BaseException:
         # Its captures, which no settle keeps once its trace raised, withdrawn: the next asking lowers afresh.
-        _withdrawn_captures(aside.pending.items())
+        with _GUARD:
+            pending = list(aside.pending.items())
+        _withdrawn_captures(pending)
         raise
     finally:
         aside.closed = True
@@ -516,10 +518,11 @@ def _aside_block() -> Iterator[Aside]:
 
 @contextlib.contextmanager
 def unblocked() -> Iterator[None]:
-    """Within it, none of a block's state (launch tracing, aside, settle), as a launch's certification
-    traced alone holds (`lowered_launch`, `replay.replayed`): its trace neither drains the block's pending
-    launches nor steps past its misses."""
-    with (_records.scoped(_TRACING, None), _records.scoped(_ASIDE, None), _records.scoped(_SETTLING, None)):
+    """Within it, none of a block's state (launch tracing, aside, settle, or enclosing fact recordings), as a
+    launch's certification traced alone holds (`lowered_launch`, `replay.replayed`): its trace neither drains
+    the block's pending launches, mutates a caller's fact recording, nor steps past its misses."""
+    with (_records.scoped(_TRACING, None), _records.scoped(_ASIDE, None), _records.scoped(_SETTLING, None),
+          _facts.detached()):
         yield
 
 

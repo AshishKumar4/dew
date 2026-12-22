@@ -247,6 +247,7 @@ def _flat_fields(value) -> tuple:
 
 
 _PROGRAMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PROGRAMS_LOCK = threading.Lock()
 
 
 def hooked_program(body) -> tuple[str, bool]:
@@ -258,10 +259,14 @@ def hooked_program(body) -> tuple[str, bool]:
     named a fused epilogue's kernel apart from its parent's, which typed it under its manual one."""
     from dew.algebra import terms
 
-    if (found := _PROGRAMS.get(body)) is None:
+    with _PROGRAMS_LOCK:
+        found = _PROGRAMS.get(body)
+    if found is None:
         with terms.unplaced():
             key, portable = _hook_key(body)
-        found = _PROGRAMS[body] = hashlib.sha256(repr(key).encode()).hexdigest(), portable
+        found = hashlib.sha256(repr(key).encode()).hexdigest(), portable
+        with _PROGRAMS_LOCK:
+            _PROGRAMS[body] = found
     return found
 
 
@@ -269,8 +274,10 @@ def owned_body(template):
     """Give a costed launch its own body without hashing an unchanged hooked program twice: a portable one's
     key is its program's, which the copy shares; a local one's its own objects', which it does not."""
     body = template.with_consts(template.consts)
-    if (held := _PROGRAMS.get(template)) is not None and held[1]:
-        _PROGRAMS[body] = held
+    with _PROGRAMS_LOCK:
+        held = _PROGRAMS.get(template)
+        if held is not None and held[1]:
+            _PROGRAMS[body] = held
     return body
 
 

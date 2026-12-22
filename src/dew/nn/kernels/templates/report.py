@@ -216,7 +216,8 @@ def settled_aside(aside: Aside, settlement: _Settlement) -> frozenset[tuple]:
     launch a derivation weighed and no trace called certified alone (`_unreached`), then each kept or
     refused in order (`_settled_captures`), the keys of those refused."""
     _unreached(aside)
-    captured = list(aside.pending.items())
+    with _GUARD:
+        captured = list(aside.pending.items())
     try:
         return _settled_captures(aside, captured, settlement)
     except BaseException:

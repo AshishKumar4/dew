@@ -90,7 +90,7 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
              **{_fact(setting): _facts.stated(value)
                 for setting, value in zip(SETTINGS, contexts[-len(SETTINGS):], strict=True)}}
     besides = []
-    for read, (_, answer) in reads.items():
+    for read, (_, answer) in _facts.copied(reads).items():
         if keyed.get(read, _UNKEYED) == answer:
             continue
         match read, answer:

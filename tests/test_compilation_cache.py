@@ -519,3 +519,108 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     assert ran.stdout.split() == ["memory://a-bucket/cache", "5.0", "-1", "all", "True", "True", "True", "3",
                                   "True", "True", "True", '["another\'s"]']
     assert not any(work.iterdir())
+
+
+def test_parallel_lowering_and_certification_workers_isolate_and_guard_shared_caches(tmp_path):
+    """Row 19587: background workers spawned via `compiling.submitted` or running under `refusals.unblocked`
+    must not mutate an enclosing thread's `_facts.recording()` dict while it is iterated; `storing_choices`
+    retains immediate visibility inside synchronous `unblocked` traces, publishes snapshots on success, and
+    publishes nothing on exception; shared caches (`_facts`, `kept_lowerings._PROGRAMS`,
+    `_cache._named_states`, `_code._TREE`) tolerate concurrent parallel lowering reads and writes."""
+    import contextvars
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import jax
+    import jax.numpy as jnp
+
+    from dew import _cache, _code, _facts
+    from dew.nn.kernels import options, verdict_store
+    from dew.nn.kernels.templates import compiling, kept_lowerings, refusals
+
+    @_facts.traced_fact
+    def _probe_fact(slot: int) -> int:
+        return slot
+
+    with _facts.recording() as reads:
+        _probe_fact(-1)
+        # 1. `compiling.submitted` and `refusals.unblocked` detach background workers from `reads`.
+        compiling.independent(list(range(64)), lambda i: _probe_fact(i))
+        with refusals.unblocked():
+            for i in range(64, 128):
+                _probe_fact(i)
+        assert len(reads) == 1 and _facts.still(reads)
+
+        # 2. Even if an external thread shares the same `recording` via `copy_context`, `_facts` guards
+        #    concurrent writes against `still`, `of`, `replay`, and `options._apart`.
+        shared_ctx = contextvars.copy_context()
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def writer() -> None:
+            def run() -> None:
+                for step in range(400):
+                    _probe_fact(1000 + step)
+
+            try:
+                shared_ctx.run(run)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                stop.set()
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        while not stop.is_set():
+            assert _facts.still(reads)
+            _facts.of(_probe_fact, reads)
+            options._apart(reads)
+        thread.join()
+        assert not errors, errors
+
+    # 3. `verdict_store.storing_choices` preserves immediate visibility inside synchronous `unblocked()`,
+    #    drops both synchronous and late-worker choices on exceptional exit, and publishes both in-scope
+    #    and late-worker choices cleanly on successful commit.
+    with verdict_store.verdicts_kept_in(str(tmp_path / "choices")):
+        aborted_ctx: list[contextvars.Context] = []
+        with pytest.raises(RuntimeError), verdict_store.storing_choices():
+            verdict_store.store_choice("sm103", "outer_key", (16, 32))
+            with refusals.unblocked():
+                assert verdict_store.stored_choice("sm103", "outer_key") == (16, 32)
+                verdict_store.store_choice("sm103", "inner_key", (64, 64))
+            aborted_ctx.append(contextvars.copy_context())
+            raise RuntimeError("abort batch")
+        # Late worker finishing after an aborted batch must not publish.
+        aborted_ctx[0].run(verdict_store.store_choice, "sm103", "late_aborted", (99, 99))
+        verdict_store.choices_written()
+        assert verdict_store.stored_choice("sm103", "outer_key") is None
+        assert verdict_store.stored_choice("sm103", "inner_key") is None
+        assert verdict_store.stored_choice("sm103", "late_aborted") is None
+
+        committed_ctx: list[contextvars.Context] = []
+        with verdict_store.storing_choices():
+            compiling.independent(
+                list(range(32)),
+                lambda slot: verdict_store.store_choice("sm103", f"par_{slot}", (slot, slot + 1)))
+            committed_ctx.append(contextvars.copy_context())
+        committed_ctx[0].run(verdict_store.store_choice, "sm103", "late_committed", (7, 8))
+        verdict_store.choices_written()
+        assert verdict_store.stored_choice("sm103", "par_0") == (0, 1)
+        assert verdict_store.stored_choice("sm103", "par_31") == (31, 32)
+        assert verdict_store.stored_choice("sm103", "late_committed") == (7, 8)
+
+    # 4. Concurrent `kept_lowerings.hooked_program`/`owned_body`, `_cache.trace_states`, and `_code.reached`.
+    bodies = [jax.make_jaxpr(lambda x, k=k: x + jnp.float32(k))(
+        jax.ShapeDtypeStruct((4,), jnp.float32)).jaxpr for k in range(8)]
+
+    def worker(slot: int) -> tuple[str, bool]:
+        body = bodies[slot % len(bodies)]
+        owned = kept_lowerings.owned_body(body)
+        found = kept_lowerings.hooked_program(owned)
+        _cache.trace_states()
+        _code.reached([kept_lowerings.hooked_program])
+        return found
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(worker, range(64)))
+    assert all(portable for _, portable in results)
