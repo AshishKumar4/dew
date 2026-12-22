@@ -50,6 +50,7 @@ def _wrapped(model: AutoencoderKL, params: Variables, config: dict) -> Flux2Auto
 
 load_flux2_vae = PublishedAutoencoder(
     ("AutoencoderKLFlux2",), _fields,
-    lambda name, rank: None if name in STATISTICS else _vae_path(name, rank), _wrapped, Flux2Autoencoder, metadata_tensors=LATENT_STATISTICS, stored_metadata=latent_statistics)
+    lambda name, rank: None if name in STATISTICS else _vae_path(name, rank), _wrapped, Flux2Autoencoder,
+    metadata_tensors=LATENT_STATISTICS, stored_metadata=latent_statistics)
 """Loads a published FLUX.2 VAE. The batch norm's running statistics are read from the weights even where
 `params` are supplied, since they are the latent normalization, not parameters."""
