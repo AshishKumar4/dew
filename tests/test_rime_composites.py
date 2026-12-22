@@ -651,7 +651,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
         expected = "rime" if supported else "pallas"
         assert norm_swiglu.rms_kernel(
             "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == expected
-        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec, jnp.bfloat16) == expected
+        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec) == expected
 
 
 def test_rime_supplied_total_fusion_decode_and_blend_contracts():
