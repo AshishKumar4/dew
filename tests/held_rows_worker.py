@@ -22,7 +22,8 @@ def padded_across(args) -> dict:
     from dew.distributed.held_rows import padded_leaf
 
     rows = np.arange(170 * 4, dtype=np.float32).reshape(170, 4)
-    firsts = [next(device for device in jax.devices() if device.process_index == process) for process in (0, 1)]
+    firsts = [next(device for device in jax.devices() if device.process_index == process)
+              for process in (0, 1)]
     source = jax.make_array_from_callback(
         rows.shape, NamedSharding(Mesh(np.array(firsts), ("x",)), P("x"), memory_kind="pinned_host"),
         lambda index: rows[index])
