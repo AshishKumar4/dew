@@ -1,0 +1,151 @@
+"""What a server of speculative rows shares with one of sampled rows: prompts in pieces, reused prefixes, a
+prefill mesh, weights reloaded under rows that run, and blocks as deep as each row's drafts have paid for."""
+
+import dataclasses
+
+import jax
+import numpy as np
+import pytest
+from model_support import decoder, initialized
+from serving_support import assert_same_draws
+from test_serving import hybrid_model
+
+from dew.inference import TextGeneration
+from dew.inference.serving import Server
+from dew.inference.serving_caches import PagedKV
+from dew.sampling import Sampling, Speculative
+
+PAGES = PagedKV(page_size=4, pages=40, prefix_cache=True)
+"""Pages of four prompt tokens, shared."""
+SHARED = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3]
+"""Three pages of prompt the requests begin with."""
+
+
+def drafting(kind: str, temperature: float = 1.0, **plan) -> TextGeneration:
+    """A task drawing speculative blocks over drawn weights: a decoder with two prediction depths (`depths`),
+    a stack of recurrent and attention layers with one (`hybrid`), or a loop drafting with its first passes
+    (`loop`). Sampled, its draws hang on what the drafter proposes: a drafter reading one wrong key draws
+    other tokens."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    if kind == "loop":
+        model = decoder().clone(max_seq_len=128, loop=Loop(3, step_norm=False))
+        plan = {"draft_passes": 2, **plan}
+    elif kind == "hybrid":
+        model = hybrid_model().clone(num_nextn_predict_layers=1)
+    else:
+        model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=2)
+    return TextGeneration(model, initialized(model), sampling=Sampling(
+        temperature=temperature, strategy=Speculative(**{"block": 3, **plan})))
+
+
+def served(server: Server, requests: list[tuple[list[int], int]], first: int = 0) -> list:
+    """`requests`' tickets, a prompt and its budget each, their keys from `first` on, once all have drawn."""
+    tickets = [server.submit(prompt, budget, key=first + index)
+               for index, (prompt, budget) in enumerate(requests)]
+    server.run()
+    return tickets
+
+
+@pytest.mark.parametrize("kind, options, hits", [
+    ("depths", {"chunk": 3}, 0),
+    ("depths", {"cache": PAGES}, 28),
+    ("depths", {"cache": PAGES, "chunk": 5, "decode_steps": 2}, 28),
+    ("hybrid", {"cache": PAGES, "chunk": 5}, 12),
+    ("loop", {"cache": PAGES, "chunk": 5}, 32),
+], ids=["pieces", "prefix", "prefix-in-pieces", "recurrent-prefix", "loop-prefix"])
+def test_speculative_rows_prefill_in_pieces_and_after_prefixes_as_a_lone_call(kind, options, hits):
+    """A prompt prefilled a few tokens a step, after pages an earlier prompt left, or both, draws what the lone
+    call draws, its drafter reading every token's keys and states as a whole prefill leaves them. A depth
+    holds token `t` past `t - 1`'s place, so a page's last keys at each depth are the tokens after it: two
+    prompts that part right after a page share up to the page before, where a sampled row, or a loop's
+    drafts, shares it; and a stack that keeps a recurrent state reads a prefix as deep as one was kept,
+    its drafter's last states among it."""
+    lone = drafting(kind)
+    server = Server.from_task(lone, slots=4, capacity=64, admission=2, **options)
+    first = [([*SHARED, 4, 5, 6], 9)]
+    after = [([*SHARED, 4, 5, 7, 8], 7), ([*SHARED, 9], 12), (SHARED, 5)]
+    tickets = served(server, first) + served(server, after, first=1)
+    assert server.prefix_hits == hits
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, first + after, strict=True)):
+        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+
+
+@pytest.mark.mesh(devices=3)
+def test_speculative_rows_prefilled_on_a_mesh_of_their_own_draft_as_a_lone_call():
+    """Prompts prefilled on two devices of their own move to the decoding device with their drafter's caches
+    and states, and draw what the lone call draws."""
+    from dew.training import MeshSpec
+
+    lone = drafting("depths")
+    requests = [([*SHARED, 4], 9), ([5, 6], 7), ([7, 8, 9, 1, 2], 11)]
+    server = Server.from_task(lone, slots=2, capacity=64, admission=2,
+                              prefill_mesh=MeshSpec(fsdp=2).build(jax.devices()[1:3]))
+    for key, (ticket, (prompt, budget)) in enumerate(zip(served(server, requests), requests, strict=True)):
+        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+
+
+@pytest.mark.parametrize("options", [{}, {"cache": PAGES, "chunk": 5}], ids=["dense", "paged-in-pieces"])
+@pytest.mark.parametrize("kind", ["sampled", "depths"])
+def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before(kind, options):
+    """Weights reloaded as rows draw, one of them still waiting for a slot: the tokens read before are the old
+    weights' greedy walk, and every one after the walk the new weights take from the prompt and those tokens,
+    as a call given them all as its prompt walks. A row that went on over keys, states or scores of the old
+    weights would leave that walk."""
+    old = drafting("depths", temperature=0.0)
+    if kind == "sampled":
+        old = dataclasses.replace(old, sampling=Sampling(temperature=0.0))
+    new = old.bind(initialized(old.model, key=1))
+    requests = [([*SHARED, 4, 5, 6], 20), ([*SHARED, 9], 24), ([5, 6], 16)]
+    server = Server.from_task(old, slots=2, capacity=64, admission=2, **options)
+    tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+    for _ in range(8):
+        server.step()
+    server.reload(new.variables)
+    before = [list(ticket.tokens) for ticket in tickets]
+    assert before[0] and before[1] and not before[2]
+    server.run()
+    for ticket, held, (prompt, budget) in zip(tickets, before, requests, strict=True):
+        drawn = np.asarray(ticket.result().tokens)[0, len(prompt):].tolist()
+        walked = [] if not held else np.asarray(
+            old([prompt], len(held), key=0).tokens)[0, len(prompt):].tolist()
+        assert drawn[:len(held)] == walked
+        on = np.asarray(new([[*prompt, *held]], budget - len(held), key=0).tokens)[0]
+        assert drawn[len(held):] == on[len(prompt) + len(held):].tolist()
+
+
+@pytest.mark.parametrize("decode_steps, cache", [
+    (1, None), (3, PagedKV(page_size=4, pages=12, prefix_cache=False))], ids=["dense", "tight-pages"])
+def test_a_priced_draft_deepens_as_it_pays_and_draws_the_same_at_any_width(decode_steps, cache):
+    """Rows whose untrained depths draft what the target seldom keeps, each drafting as deep as its own kept
+    candidates pay for (`Speculative.price`): the server's steps narrow as its deepest row does, and every
+    request draws what the lone call draws, whose every block is as wide as the plan's, beside whatever rows
+    and through a preemption."""
+    lone = drafting("depths", block=6, price=0.4)
+    requests = [([*SHARED, 4, 5, 6], 24), ([9, 8], 30), ([5, 6, 7, 1], 20)]
+    server = Server.from_task(lone, slots=3, capacity=64, decode_steps=decode_steps,
+                              **({} if cache is None else {"cache": cache}))
+    server.prepare([len(prompt) for prompt, _ in requests])
+    tickets = served(server, requests)
+    assert bool(server.preempted) == (cache is not None)
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+    if decode_steps == 1:
+        assert min(placement.width or 6 for placement, _ in server._calls.values()) < 6
+
+
+def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs():
+    """A row that kept every candidate drafts its whole block at a price below a token's worth, one that kept
+    none feeds its first token alone, and a free draft is always worth its block; and a server prices a
+    further token between nothing and a whole step of one."""
+    from dew.sampling.strategies import draft_depth
+
+    plan = Speculative(block=5, price=0.3)
+    kept, tested = np.array([40.0, 0.0, 20.0]), np.array([40.0, 40.0, 40.0])
+    whole, none, half = np.asarray(draft_depth(kept, tested, plan))
+    assert whole == 5 and none == 1 and 1 < half < 5
+    dear = np.asarray(draft_depth(kept, tested, dataclasses.replace(plan, price=0.9)))
+    assert dear[2] < half
+    assert (np.asarray(draft_depth(kept, tested, dataclasses.replace(plan, price=0.0))) == 5).all()
+    server = Server.from_task(drafting("depths"), slots=2, capacity=64)
+    assert 0 < server.draft_price() < 1

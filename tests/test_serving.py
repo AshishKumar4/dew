@@ -9,6 +9,7 @@ left, a queue longer than the slots, and a request too large for the cache.
 import contextlib
 import dataclasses
 import functools
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -852,9 +853,7 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     RBG the default, as an engine's thread serves it (3943; row 17578: rows a loop's passes drafted for,
     seated beside drafted ones, held no pending token's leaf); and over a pool of pages of four, each row
     taking its pages as its blocks reach them and the pool's rows outgrowing it, a block's rejected keys left
-    past its row's cursor in its own pages (`kv_cache.committed`), every request draws the same. Speculation
-    over chunked rows or a prefix cache is refused by name, and so is a reload with a row running, whose next
-    block would open on the old weights' logits."""
+    past its row's cursor in its own pages (`kv_cache.committed`), every request draws the same."""
     from dew.nn.backbones.decoder_stack import Loop
 
     if drafter == "depth":
@@ -882,13 +881,6 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     paged, tickets = served_by(paged)
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), lone)
-    for options in ({"cache": PagedKV(page_size=16, pages=12, prefix_cache=True)}, {"chunk": 3}):
-        with pytest.raises(ValueError):
-            Server.from_task(bound, slots=2, capacity=128, **options)
-    server.submit(PROMPTS[0], 50, key=0)
-    server.step()
-    with pytest.raises(ValueError):
-        server.reload(params)
 
 
 @pytest.mark.distributed
@@ -1546,6 +1538,79 @@ def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_wai
     ticket = server.submit(prompt, 4, key=0)
     server.run()
     assert_same_draws(ticket.result(), lone(prompt, 4, key=0))
+
+
+def test_a_row_reaching_further_waits_on_no_decoding_step_to_compile():
+    """A server that prepared nothing, whose row draws past the slots its first decoding steps read: each step
+    runs one already compiled, that of every slot until the shorter one its rows need has compiled behind it
+    (`Server._decode_ahead`), and the row draws what it draws alone."""
+    class Watched(Server):
+        """A server that keeps the decoding steps it would have waited on."""
+
+        waited: ClassVar[list[tuple[int, int]]] = []
+
+        def _read_to(self, said, *, counted):
+            held = super()._read_to(said, counted=counted)
+            if held not in {*self._over.decodes, (self.capacity, 1)}:
+                self.waited.append(held)
+            return held
+
+    lone, server, requests = long_rows(1, kind=Watched)
+    prompt, budget = requests[0]
+    for key, text in enumerate((prompt, prompt[:100])):
+        ticket = server.submit(text, budget, key=key)
+        server.run()
+        assert_same_draws(ticket.result(), lone(text, budget, key=key))
+        assert server._behind is not None
+        server._behind[1].result()
+    assert not Watched.waited
+    reaches = {placement.reach for placement, admission in server._calls.values() if admission is None}
+    assert None in reaches and len(reaches) > 1
+
+
+@pytest.mark.parametrize("cache", [DenseKV(), PagedKV(page_size=64)], ids=["dense", "paged"])
+def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_long_for_them(cache,
+                                                                                            monkeypatch):
+    """On a device that states less memory than one long prompt's step takes, a server prefills that prompt in
+    the pieces it has room for and as many short ones together as fit, launching no admission past its room,
+    and every request draws what it draws alone; with no memory stated the same server takes each whole."""
+    from dew._devices import STATED_GPUS, StatedGpu
+    from dew.nn.kernels.options import shapes_of
+    from dew.training.memory import step_admitted
+
+    device = jax.devices()[0]
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    requests = [("1234567" * 80, 6), *((str(digit) * 40, 9) for digit in range(1, 5))]
+
+    def taken(server: Server, placement, admission) -> int:
+        """The bytes an admitting step holds and places, as its compile states them."""
+        with server._context():
+            executable = server._compiled(server._over, placement, admission)
+        assert executable is not None
+        terms = step_admitted(executable, [device])[1]
+        assert terms is not None
+        return sum(terms)
+
+    def served() -> Server:
+        server = Server.from_task(lone, slots=8, capacity=1024, cache=cache)
+        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+        server.run()
+        for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+            assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+        return server
+
+    whole = served()
+    assert whole.rows.chunk is None
+    longest, short = (taken(whole, whole._admitting(), shapes_of(whole._admit([[]], 1, width, [])))
+                      for width in (560, 64))
+    limit = (longest + short) // 2
+    monkeypatch.setitem(STATED_GPUS, device, StatedGpu(memory=limit, share=1.0))
+    tight = served()
+    assert tight.rows.chunk is not None and tight.rows.chunk < 560
+    admissions = [(placement, admission) for placement, admission in tight._calls.values()
+                  if admission is not None]
+    assert all(taken(tight, *call) <= limit for call in admissions)
+    assert max(admission.slots.shape[0] for _, admission in admissions) > 1
 
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
