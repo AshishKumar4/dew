@@ -346,15 +346,18 @@ def evidence_in(stored: dict[str, bytes]) -> dict[str, bytes]:
 
 def flaky_red(ci, monkeypatch, stored: dict[str, bytes], verdict: Path, writer: str) -> None:
     """`flaky_row`'s row run red, its epoch begun by `writer`: the red is told before anything it ran on is
-    read, its request with it, and what it ran on is kept by its epoch, sent by its task, or, for one
-    cancelled before that, left by it for its node's agent."""
-    artifacts = verdict.parent / "artifacts"
+    read, its request with it, and what it ran on is kept by its epoch: sent by its task, whether or not it
+    could leave it for its node's agent, or, for a task cancelled before that, published by the agent."""
+    artifacts = verdict.parent / ("full" if writer.endswith("full") else "artifacts")
+    if writer.endswith("full"):
+        artifacts.write_text("no directory: nothing is written beneath it")
     monkeypatch.setenv("ARMADA_ARTIFACTS", str(artifacts))
     monkeypatch.setenv("FAIL", "1")
     verdict.unlink()
     if writer != "task":
         monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
         monkeypatch.setenv("DEW_OUTBOX_EPOCHS", "1")
+        monkeypatch.setenv("DEW_COMPILE_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
     epochs = {key: body for key, body in stored.items() if "-epochs/" in key}
     write, told, kept = ci.running.write_verdict, [], evidence_in(stored)
 
@@ -384,18 +387,21 @@ def flaky_red(ci, monkeypatch, stored: dict[str, bytes], verdict: Path, writer: 
         else:
             rows = armada_task(ci, monkeypatch, verdict, policy="off")
             assert [row["exitCode"] for row in rows] == [1, 0, 0]
-            assert not agent_publishes(stored, artifacts)
+            sent = evidence_in(stored)
+            assert agent_publishes(stored, artifacts) == (writer == "controller")
+            assert evidence_in(stored) == sent
     assert rows[0]["exitCode"] == 1 and len(evidence_in(stored)) == len(kept) + 1
     if writer != "task":
         assert {key: body for key, body in stored.items() if "-epochs/" in key} == epochs
         assert [row["pending_revocations"] for row in told[0]] == [rows[0]["pending_revocations"]]
         controller_begins(stored, rows[:1])
-        monkeypatch.delenv("DEW_OUTBOX_EPOCHS")
-        monkeypatch.delenv("DEW_REQUIRED_OUTBOX_STORE")
+        for name in ("DEW_OUTBOX_EPOCHS", "DEW_REQUIRED_OUTBOX_STORE", "DEW_COMPILE_OUTBOX_STORE"):
+            monkeypatch.delenv(name)
     monkeypatch.delenv("FAIL")
 
 
-@pytest.mark.parametrize("writer", ["task", "controller", "controller of a task cancelled"])
+@pytest.mark.parametrize("writer", ["task", "controller", "controller of a task cancelled",
+                                    "controller of a task whose artifacts are full"])
 def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not(
         ci, tmp_path, monkeypatch, cache_worker, writer):
     """A red of a row on another tree, whose change it executed (a train's breaking head), leaves this tree's
@@ -408,7 +414,8 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     red that executed another set revoked nothing by its own key). Each holds whichever begins a red's epoch
     (`writer`): the task, or trainci's controller for one its outbox has authority over, which the task leaves
     every epoch to. The red is told, its request with it, before anything it ran on is read; a task cancelled
-    before it sent that leaves it for its node's agent."""
+    before it sent that leaves it for its node's agent, and one that could not leave it sends it all the
+    same."""
     _, stored, _ = cache_worker
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     test_a, flaky = flaky_row(tmp_path)

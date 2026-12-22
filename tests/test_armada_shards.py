@@ -2100,7 +2100,7 @@ def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_
 
     def draw(where: Path, group: str, cell: str | None, depends: list[str]) -> None:
         monkeypatch.setenv("ARMADA_ARTIFACTS", str(where))
-        ci.run_keys.site_inputs("3.12", ci.row("3.12", name, group), depends)
+        ci.run_keys.drawn_inputs("3.12", ci.row("3.12", name, group), depends)
         start, stop = (int(end) for end in group.rpartition(".draws-")[2].split("-"))
         record = {"site": f"3.12::{name}::test_cells[{cell or 'par'}]::a product", "task_start": start,
                   "task_stop": stop, **({"cell": cell} if cell else {})}
