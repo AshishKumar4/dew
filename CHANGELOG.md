@@ -638,6 +638,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   memory. `AheadTarget.capacity_gib` is that memory, and `AheadOfTime.capacity` the limit the plan held to.
 
 
+- A published diffusion component, text encoder, vision tower or decision checkpoint is refused where its config
+  states a field as another type (a string for a boolean, an interpolation mode the tower does not compute) or a
+  tensor's name only resembles one the component holds. Such a config was read as whatever its value was taken
+  for, and such a tensor was loaded onto a leaf it does not name.
+- `Decide.compile_scoring` is gone: compile the passes a workload runs with `Decide.compile_passes`, or a
+  server's queue with `ScoringServer.compile_waiting`.
 - Dew requires its JAX build 0.12.0.1.post97 and its CUDA and PJRT plugins 0.12.0.1.post96 (post81's until now). A
   compiled Mosaic GPU kernel's record keeps what ptxas noted of a loss of performance (`assembler_notes`), so
   certification refuses a kernel whose warpgroup MMAs ptxas serialized as it refuses a spilling one; XLA builds

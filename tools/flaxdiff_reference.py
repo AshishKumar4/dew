@@ -11,7 +11,7 @@ a model small enough to commit, and the fixture holds everything a parity
 test needs without FlaxDiff installed:
 
 - `config.json`: the model's entry of the run config FlaxDiff's trainer logs,
-  the record `dew.interop.flaxdiff.simple_udit_fields` translates;
+  the record `dew.interop.flaxdiff` translates;
 - `reference.npz`: the parameter tree under FlaxDiff's own names, the Fourier
   table FlaxDiff's `FourierEmbedding` draws (`jax.random.normal` at
   PRNGKey(42), which jax 0.5 and later give the same), the inputs, the text

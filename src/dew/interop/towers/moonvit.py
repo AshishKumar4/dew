@@ -8,6 +8,7 @@ from dew.interop.config_records import NativeFields
 from dew.interop.layouts import (
     ConfigField,
     ConfigLayout,
+    ConfigPart,
     Route,
     Table,
     block_routes,
@@ -61,16 +62,27 @@ _SPELLINGS = {name: (name, other) for name, other in (
 
 
 def _check(vision: Mapping[str, object], record: NativeFields[MoonViT]) -> None:
-    """Refuse a trunk MoonViT is not: a position table that is no square, or a value beside `_FIXED`'s."""
+    """Refuse a trunk MoonViT is not: a value beside `_FIXED`'s, or another rotary base."""
     for keys, value in _FIXED.items():
         stated = next((vision[key] for key in keys if key in vision), value)
         if stated != value:
             raise ValueError(f"vision_config {keys[0]} {stated!r} is not MoonViT's {value!r} here")
     if rope_base(vision, 10000.0, axial=True) != 10000.0:
         raise ValueError("MoonViT's rotary turns at a base of 10000")
+
+
+def _square_table(vision: Mapping[str, object], used: set[str], record: NativeFields[MoonViT]
+                  ) -> NativeFields[MoonViT]:
+    """Read the position table's width, which this trunk holds as its height."""
+    used.update(_TABLE_WIDTH)
     height = record["init_pos_emb_height"]
-    if vision.get("init_pos_emb_width", vision.get("pos_emb_width", height)) != height:
+    if next((vision[key] for key in _TABLE_WIDTH if key in vision), height) != height:
         raise ValueError("MoonViT's position table resamples here as a square only")
+    return record
+
+
+_TABLE_WIDTH = ("init_pos_emb_width", "pos_emb_width")
+"""The position table's width under the release's name and transformers'."""
 
 
 _FIXED = {("merge_type",): "sd2_tpool", ("pos_emb_type",): "divided_fixed",
@@ -86,6 +98,7 @@ _CONFIG = ConfigLayout(
                   attn_bias=True, linear_bias=True, patch_embed_proj_bias=True, norm_type="layernorm"),
     ConfigField("merge_kernel_size", "merge_kernel_size", 2, parse=square_side,
                 spell=lambda side: [side, side]),
+    ConfigPart(_square_table, lambda tower: {_TABLE_WIDTH[0]: tower.init_pos_emb_height}, keys=_TABLE_WIDTH),
     checked(_check))
 """A Kimi K2.5 or K3 vision_config's fields, both ways."""
 
