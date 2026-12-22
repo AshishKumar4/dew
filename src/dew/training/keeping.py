@@ -329,13 +329,11 @@ class _Provenance:
               pricing: bool, offered: bool = False) -> None:
         """A name on a value: the microbatch's seeds the rows; any other prices it where the rows lead it, and
         a coded name's (`CODED`) where they reach it, at the rows' scale, or where they do not, whole at every
-        split (a matrix's codes). An `offered` residual's (`dew.nn.residuals.offer`) is priced alike, as wide
-        as its offer says, beside the names (`offers`)."""
+        split (a matrix's codes). An `offered` residual's (`dew.nn.residuals.offer`) is priced alike, its
+        value's bytes at the offer's scale, beside the names (`offers`)."""
         held = _token(values, equation.invars[0])
         values[equation.outvars[0]] = held
         aval, named = equation.invars[0].aval, equation.params["name"]
-        if offered and isinstance(aval, ShapedArray):
-            aval = ShapedArray((*aval.shape[:-1], equation.params["width"]), equation.params["dtype"])
         coded = named in CODED and held not in self.rowed
         if named == MICROBATCH_ROWS:
             self.rowed[held] = 1
@@ -349,8 +347,9 @@ class _Provenance:
             total = priced.get(named, (0, 0))
             scaled = held in self.reached if coded else held not in self.tainted
             shared = 1 if local or (coded and not scaled) else self.share
+            # An offered residual's bytes its value's at the offer's scale (`dew.nn.residuals.offer`).
             held_bytes = int(math.prod(aval.shape) * aval.dtype.itemsize * shared
-                             * (self.ratio if scaled else 1))
+                             * (self.ratio if scaled else 1) * (equation.params["scale"] if offered else 1))
             priced[named] = (total[0] + times * held_bytes,
                              total[1] + times * (0 if maker is None else _made(maker)))
 

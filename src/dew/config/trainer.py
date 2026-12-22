@@ -81,8 +81,8 @@ _AT_END = "100%"
 def _cadence_argument(*, timed: bool = True, names: tuple[str, ...] = _BASE_CADENCES,
                       step_list: bool = False):
     """A cadence's command-line form: steps, `names` (`epoch`, `passes`, and `checkpoint` for `eval_every`
-    alone), a share of the run such as `5%`, optional `steps:a,b,...` list (`step_list`), None, and with
-    `timed` a duration such as `30m`."""
+    alone), a share of the run such as `5%`, optional `steps:a,b,...` list of committed updates
+    (`step_list`, `AtSteps`), None, and with `timed` a duration such as `30m`."""
     def read(given):
         value = given[0]
         if value == 'None':

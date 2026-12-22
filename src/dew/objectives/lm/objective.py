@@ -1573,7 +1573,6 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         log_probs = -scores.losses
         if temperature == 1.0 and support is None:
             return log_probs
-        params = thaw(params)
         from dew.nn.scatter import slice_sequence, token_placed
 
         targets = slice_sequence(tokens, 1)

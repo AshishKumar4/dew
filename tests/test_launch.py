@@ -137,6 +137,48 @@ def test_a_launch_whose_rank_may_be_stuck_writes_every_ranks_stacks(tmp_path):
         launch.wait(timeout=60)
 
 
+def test_a_line_holding_a_readers_pid_and_xlas_stuck_warning_asks_every_rank():
+    """A rank's line holding both its stacks' reader's pid and XLA's warning that a device thread may be
+    stuck, either first, as a print of the rank's split around the reader's line joins them (an unbuffered
+    print writes its text and its newline apart): the watch reads both, and asks every rank's reader for its
+    stacks (row 19359: the line was read as neither, and no rank was asked)."""
+    import threading
+
+    from dew._cli.launch import Process, StackWatch
+    from dew._pool import ANSWERS
+
+    warning = ("W1203 rendezvous.cc:439] This thread has been waiting for `first call to collective "
+               "operation` for 20 seconds and may be stuck.")
+    def asks(*lines: tuple[int, str], expected: int = 2) -> list[tuple[int, int]]:
+        # Each rank's reader the watch asks, by rank, once rank 0's reader said its pid and each rank said
+        # its `lines`: waited on until the `expected` asks are made, or 30 s (1 s where none is).
+        asked: list[tuple[int, int]] = []
+        made = threading.Event()
+
+        class Asked(StackWatch):
+            def ask(self, process: Process, reader: int) -> None:
+                asked.append((process.rank, reader))
+                if len(asked) == expected:
+                    made.set()
+
+        watch = Asked([Process(rank, "localhost", (), {}, reach=lambda script, options: ())
+                       for rank in (0, 1)])
+        watch.line(0, f"{ANSWERS} 388 reader 390")
+        for rank, text in lines:
+            watch.line(rank, text)
+        made.wait(timeout=30 if expected else 1)
+        return sorted(asked)
+
+    for joined in (f"{ANSWERS} 392 reader 394{warning}", f"{warning}{ANSWERS} 392 reader 394"):
+        assert asks((1, joined)) == [(0, 390), (1, 394)], joined
+    # An application's line saying the words is no stall of XLA's rendezvous, and asks no rank; each
+    # rendezvous the pool stalls at asks every rank once, a later one again (row 19440).
+    assert asks((1, "loader shard 3 is slow and may be stuck"), expected=0) == []
+    later = warning.replace("first call to collective operation", "all-reduce.3")
+    stalls = asks((1, f"{ANSWERS} 392 reader 394"), (1, warning), (0, warning), (0, later), expected=4)
+    assert stalls == [(0, 390), (0, 390), (1, 394), (1, 394)], stalls
+
+
 # ssh -tt as the launcher runs it, to a host that is this machine: the remote command runs under a
 # terminal of its own whose input is ssh's, and closing the connection, as ssh exiting does, hangs that
 # terminal up.

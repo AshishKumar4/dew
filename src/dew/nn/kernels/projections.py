@@ -860,15 +860,18 @@ def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activa
     # Its reverse reads its first matrices joined where its first projections run as one product, its rows'
     # codes held where its chain value's gradient reads them on the template (`_held_rows`), offered them
     # where its rung keeps none (`_offered_codes`).
-    held = ("joined" if grouped else "apart") if recipe == "mxfp8" and _codes_held(x) else None
-    if recipe == "mxfp8" and held is None:
-        def tiled() -> bool:
-            matrices = tuple(map(as_groups, w_ins))
-            return _transposed_rows_tiled(x, matrices if grouped else matrices[-1:], group_blocks, out_dtype,
-                                          interpret)
+    holds: _Holds = "joined" if grouped else "apart"
+    held = holds if recipe == "mxfp8" and _codes_held(x) else None
+    if recipe == "mxfp8" and held is None and not isinstance(x, MxFp8):
+        def retained() -> tuple | None:
+            options = _chain_options(rounded, grouped, names, held=holds)
+            codes = _CHAINS[recipe].value(x, w_ins, w_down, group_blocks, tensor_scales, activation,
+                                          out_dtype, interpret, **options)[3]
+            # A chain whose kernel gradient reads its rows off the template holds none (`_held_rows`).
+            return None if codes is None else (codes.rows, *codes.ins, codes.down)
 
-        x, offered = _offered_codes(x, tiled, *w_ins)
-        w_ins = type(w_ins)(offered)
+        x, *offered = _offered_codes(retained, x, *w_ins, w_down)
+        w_ins, w_down = type(w_ins)(offered[:-1]), offered[-1]
     out, products, hidden, codes = _CHAINS[recipe].value(
         x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
         **_chain_options(rounded, grouped, names, held=held))
@@ -1129,9 +1132,12 @@ def _mx_decoded(*dtypes) -> jnp.dtype:
 def _mx_forward(x, w, group_blocks, out_dtype, interpret, rounded=None):
     held = _held_codes(x, w, group_blocks, out_dtype, interpret, rounded)
     if held is None:
-        tiled = functools.partial(_transposed_rows_tiled, x, (as_groups(w),), group_blocks, out_dtype,
-                                  interpret)
-        x, (w,) = _offered_codes(x, tiled, w)
+        if not isinstance(x, MxFp8):
+            def retained() -> tuple | None:
+                kept = _held_codes(x, w, group_blocks, out_dtype, interpret, rounded)
+                return None if kept is None else kept[3]
+
+            x, w = _offered_codes(retained, x, w)
         return _mx_value(x, w, group_blocks, out_dtype, interpret, rounded), (x, w, group_blocks)
     forward, rows, banks, kept = held
     value = _mx_quantized_product(rows, (as_groups(w),), group_blocks, transpose=True, rounded=rounded,
@@ -1166,31 +1172,24 @@ def _codes_held(x) -> bool:
     return not isinstance(x, MxFp8) and Residual.MX_CODES in RETAINED.value
 
 
-def _offered_codes(x, tiled: Callable[[], bool], *matrices):
-    """`x`, an MX product's rows, and its `matrices`, each offered the codes the product's backward would read
-    where its rung kept them (`residuals.offer`): a byte an entry and one a block of `MX_BLOCKS.depth`, the
-    rows' along their depth, each plain matrix's along its width; where its kernel gradient would read them
-    on the template (`tiled`), read off shapes alone (`_abstractly`, no operation of the step traced), and
-    rows that come coded offer none (rows 19329, 19356)."""
-    if isinstance(x, MxFp8) or not _abstractly(tiled):
-        return x, matrices
+def _offered_codes(retained: Callable[[], tuple | None], *operands) -> tuple:
+    """`operands`, an MX product's rows and matrices, each offered the codes its backward reads of it where
+    its rung kept them (`residuals.offer`), as its forward's own retention plan holds them (`retained`: the
+    codes it holds of each operand, in order, or none, traced abstractly under a rung keeping them,
+    `jax.eval_shape`, so no operation of it joins the step traced around it): each operand's codes' bytes,
+    an operand coded already or one the plan holds none of offered none (rows 19356, 19385)."""
+    with RETAINED(new_value=(*RETAINED.value, Residual.MX_CODES)):
+        held = jax.eval_shape(retained)
+    if held is None:
+        return operands
 
-    def coded(value):
-        # A matrix that comes coded holds its codes already.
-        if not isinstance(value, jax.Array):
-            return value
-        width = value.shape[-1]
-        return offer(Residual.MX_CODES, value, width + width // MX_BLOCKS.depth, jnp.uint8)
+    def offered(operand, codes):
+        if codes is None or not isinstance(operand, jax.Array):
+            return operand
+        return offer(Residual.MX_CODES, operand, sum(math.prod(leaf.shape) * jnp.dtype(leaf.dtype).itemsize
+                                                     for leaf in jax.tree.leaves(codes)))
 
-    return coded(x), tuple(map(coded, matrices))
-
-
-def _abstractly(query: Callable[[], bool]) -> bool:
-    """`query()`, a route's choice read off its operands' shapes, asked in a trace of its own
-    (`jax.eval_shape`), so no operation it traces of them joins the step traced around it."""
-    answer: list[bool] = []
-    jax.eval_shape(lambda: answer.append(query()))
-    return answer[0]
+    return tuple(map(offered, operands, held))
 
 
 def _held_rows(x, matrices: tuple, group_blocks, out_dtype, interpret, held: "_Holds") -> jax.Array | None:

@@ -17,14 +17,13 @@ from dew.checkpoints._state_trees import (
     TreePath,
     _at,
     _averages_of,
+    _located_profiles,
     _power_profiles,
     _profile_location,
     _replace_profile_averages,
-    _resolve_profile_node,
     _tree_of,
     _with,
     _with_averages,
-    _with_averages_at,
 )
 
 MODEL, PROFILES, RESUME = "model", "profiles", "resume"
@@ -112,11 +111,11 @@ def _in_payloads(tree: Mapping, profiles: TreePath | None,
     rest = dict(tree)
     payloads: dict[str, dict] = {MODEL: {}, PROFILES: {}, RESUME: {}}
     held = None if profiles is None else _at(rest, profiles)
-    found = _resolve_profile_node(held, node, allow_partial=True)
+    at, found = _located_profiles(held, node)
     if profiles is not None and found is not None:
         # Their place in the optimizer state holds no leaf, which every reader of a step's trees keeps.
         payloads[PROFILES] = {'averages': _averages_of(found)}
-        stripped = _replace_profile_averages(held, None, node, allow_partial=True)
+        stripped = _replace_profile_averages(held, None, at)
         if not jax.tree.leaves(stripped):
             rest = _drop_path(rest, profiles)
         else:
@@ -140,11 +139,11 @@ def _from_payloads(payloads: Mapping[str, Mapping], profiles: TreePath | None,
     if profiles is not None and averages is not None:
         if held is not None:
             if node is not None:
-                tree = _with(tree, profiles, _with_averages_at(held, node, averages['averages']))
+                tree = _with(tree, profiles, _with(held, (*node, 'averages'), averages['averages']))
             elif _power_profiles(held, allow_partial=True) is not None:
                 tree = _with(tree, profiles, _with_averages(held, averages['averages'], allow_partial=True))
         elif node:
-            tree = _with(tree, profiles, _with_averages_at({}, node, averages['averages']))
+            tree = _with(tree, profiles, _with({}, (*node, 'averages'), averages['averages']))
         else:
             tree = _with(tree, profiles, {'averages': averages['averages']})
     assert isinstance(tree, dict)
