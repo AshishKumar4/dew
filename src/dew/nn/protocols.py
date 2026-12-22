@@ -51,7 +51,14 @@ from jax.typing import DTypeLike
 from dew.batch import thaw
 from dew.layout import Coordinates
 from dew.nn.inputs import ModelKwarg
-from dew.nn.precision import capped_logits, exact_float32, head_product, rounds_to_bf16, scaled_logits
+from dew.nn.precision import (
+    capped_logits,
+    exact_float32,
+    head_product,
+    read_codes,
+    rounds_to_bf16,
+    scaled_logits,
+)
 
 if TYPE_CHECKING:
     from flax.linen.module import Interceptor
@@ -216,7 +223,10 @@ class OutputTable:
     logits come from `logits_from_hidden` or `logits` instead. A head scoring
     the first `scored` of the matrix's rows alone (`CausalTransformer.output_vocab`)
     keeps the matrix whole, the stored parameter itself, and contracts those rows
-    alone (`scored_matrix`); its `scale` and `bias` are theirs.
+    alone (`scored_matrix`); its `scale` and `bias` are theirs. A tied table held
+    as its rows' codes (`dew.formats.CodedRows`) is its codes as held, each row's
+    scale among the `scale` past the product, every read widening them exactly
+    (`scored_matrix`, `read_codes`), so no decoded table is formed first.
     """
 
     matrix: jax.Array
@@ -330,9 +340,11 @@ class OutputTable:
             return self._scored(self.matrix.astype(jnp.bfloat16))
 
     def _scored(self, matrix: jax.Array) -> jax.Array:
-        if self.scored is None:
-            return matrix
-        return matrix[:self.scored] if self.vocab_major else matrix[:, :self.scored]
+        """`matrix`'s scored rows (`scored`) as every product reads them, a matrix of 8-bit codes widened
+        there (`read_codes`)."""
+        if self.scored is not None:
+            matrix = matrix[:self.scored] if self.vocab_major else matrix[:, :self.scored]
+        return read_codes(matrix)
 
     @property
     def vocab(self) -> int:
