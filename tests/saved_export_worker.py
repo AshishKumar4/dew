@@ -4,7 +4,7 @@
 Driven by tests/test_saved_pool_exports.py. Every process places one small decoder over a mesh across the
 pool, extends each of its layers' attention with DEX (`dew.nn.dex`), whose export folds each output
 projection as it is written, and exports it as a saved run's release, the run's restore
-(`Pretrained.from_saved`) standing in for the placed decoder and the release cut into small shards,
+(`Pretrained.from_built`) standing in for the placed decoder and the release cut into small shards,
 process 0 publishing and the other reading every tensor as it does (`publishes`). Each records the
 files it wrote and, exporting a deeper decoder (`DEEP`), how far its allocated bytes rise during the
 export and while it holds that decoder's whole tree home (`allocated_growth`), and the decoder's size;
@@ -243,12 +243,12 @@ def exported(args) -> dict:
     except RuntimeError:
         refused = True
     # A run of a causal decoder, as its record states its model, which an export reads its layout by.
-    run = SimpleNamespace(objective=SimpleNamespace(saved_task=None),
+    run = SimpleNamespace(objective=SimpleNamespace(saved_task=None, settings=None),
                           record={"model": to_record(ModelConfig.from_model(model), ModelConfig)})
 
     def restoring(exported) -> None:
         """`export_run`'s model from here on: `exported`, which the run's restore stands in for."""
-        Pretrained.from_saved = classmethod(lambda cls, run, **options: exported)
+        Pretrained.from_built = classmethod(lambda cls, built, **options: exported)
 
     def export(name: str) -> None:
         export_run(run, root / name, publishes=rank == 0)
