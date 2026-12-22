@@ -558,6 +558,19 @@ def fit_three_steps(objective, layout: Layout):
     return trainer.fit(data, steps=3, log_every=3)
 
 
+def test_a_fit_keeping_a_trained_lookup_table_in_host_memory_is_refused_naming_it():
+    """A run that trains its n-gram table, its layout keeping that table in host memory, is refused as its
+    step is placed, naming the table: its layers read a table there by its rows, and the step's gradient of
+    it lies on the device (row 19525), where the step failed on its gradient's memory space."""
+    from dew.objectives.lm import LMObjective
+
+    model, variables, _, tables = looked_up_model("engram")
+    objective = LMObjective(model, 7, variables=variables, ema_decay=None)
+    layout = dataclasses.replace(DEVICE, host_parameters=("/".join(("params", *tables[0])),))
+    with pytest.raises(ValueError, match="trained lookup tables .*engram/embed/embedding"):
+        fit_three_steps(objective, layout)
+
+
 @pytest.mark.parametrize("coded", [False, True], ids=["float", "coded"])
 def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_device(coded):
     """A LoRA run over a decoder whose n-gram table its frozen base holds, or holds as its rows' codes

@@ -51,11 +51,11 @@ collection (a frozen base's, or as its rows' codes, `formats.CodedRows`, in `QUA
 def fetched_with_layers(params) -> bool:
     """Whether a stack brings any of `params` to the device with their layer: any in host memory but a table
     its layer looks rows up in (`LOOKUP_TABLES`)."""
-    return any(on_host(leaf) and not _looked_up(at)
+    return any(on_host(leaf) and not looked_up(at)
                for at, leaf in jax.tree_util.tree_leaves_with_path(params, is_leaf=_coded))
 
 
-def _looked_up(at: tuple) -> bool:
+def looked_up(at: tuple) -> bool:
     """Whether the parameter at `at` is a table read by its rows (`LOOKUP_TABLES`), which stays in host memory
     and sends those rows alone (`rows_at`)."""
     from .sharding import parameter_path
@@ -69,7 +69,7 @@ def fetched_layer(variables):
     stays where it lies (`LOOKUP_TABLES`), in whichever collection holds it: its parameters, or a frozen
     base's (`dew.batch.FROZEN`, a LoRA run's), whose table a training step reads by its rows alike."""
     return jax.tree_util.tree_map_with_path(
-        lambda at, leaf: leaf if _looked_up(at) else fetched(leaf), dict(variables), is_leaf=_coded)
+        lambda at, leaf: leaf if looked_up(at) else fetched(leaf), dict(variables), is_leaf=_coded)
 
 
 def _coded(leaf) -> bool:

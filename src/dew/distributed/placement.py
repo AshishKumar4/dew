@@ -43,6 +43,7 @@ from dew.mesh import (
     mesh_axes,
     spec_axes,
 )
+from dew.nn.host_memory import looked_up
 from dew.nn.sharding import boxed, boxed_axes, current_boxes, declared_axes, ruled_boxes, spec_partitions
 from dew.state import VARIABLE_FIELDS
 
@@ -559,11 +560,22 @@ class Layout:
         CompileTimeHostOffloadOutputLocationMismatch before a GH200's first step). Their bytes are none worth
         keeping off the device; the moments, one value a parameter's element, are. And each variable
         `host_parameters` names in pinned host memory (`_on_host`): a frozen base's lookup table, which its
-        layers read by their rows where it lies (`dew.nn.host_memory.rows_at`, row 19339)."""
+        layers read by their rows where it lies (`dew.nn.host_memory.rows_at`, row 19339). A trained lookup
+        table there is refused: the step's gradient of it lies on the device (row 19525)."""
         hosted = dataclasses.replace(placement, **{field: jax.tree.map(
             lambda sharding, leaf: sharding.with_memory_kind("pinned_host") if getattr(leaf, "shape", ())
             else sharding, getattr(placement, field), getattr(state, field)) for field in self.host})
-        return self._on_host(hosted) if self.host_parameters else hosted
+        if not self.host_parameters:
+            return hosted
+        trained = {"params": getattr(hosted, "variables", {}).get("params", {})}
+        paths = [(at, _variable_path(at)) for at, _ in jax.tree_util.tree_flatten_with_path(trained)[0]]
+        if tables := [path for at, path in paths if looked_up(at) and host_selected(self.host_parameters, path)]:
+            raise ValueError(
+                f"host_parameters keeps the trained lookup tables {tables[:3]} in pinned host memory, where a "
+                f"fit's layers read a table by its rows and its step's gradient of it lies on the device (row "
+                f"19525); keep a frozen base's table there (a LoRA run's, dew.batch.FROZEN), or train the "
+                f"table on the device")
+        return self._on_host(hosted)
 
     def shardings[TreeT](self, mesh: Mesh, tree: TreeT) -> Placement[TreeT]:
         """Return a NamedSharding for each leaf of `tree`, from the axes its module declared.
