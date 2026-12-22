@@ -152,21 +152,35 @@ def controlled_depths(ops, walk: jax.Array, prompt: int, wrong: jax.Array):
 
 
 @attending("reference")
-@pytest.mark.parametrize("kind", ["attention", "recurrent", "parallel"])
-def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kind):
+@pytest.mark.parametrize("kind", ["attention", "recurrent", "parallel", "fused"])
+def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kind, request):
     """A block feeds each row's pending token and its candidates to the target once (`block_step`) and
     keeps the states after the tokens it accepts (`DecodeOps.commit`): at zero temperature, its prediction
     depth drafting the greedy walk but where a row's pattern puts a token off it (no candidate, every third
     place, every candidate), so the rows keep their own counts of each block, every row emits the greedy
     walk (`greedy_walk`), a gated delta net's state and convolution window, and a Mamba-2 branch's beside
-    attention, each as its accepted tokens left it; and a block runs the target once (row 17289)."""
+    attention, each as its accepted tokens left it, a fused token's verify (`delta_decode="fused"`, its state
+    written once and its accepted tokens folded at the commit, `FusedSteps`, row 19341) too; and a block runs
+    the target once (row 17289)."""
+    import contextlib
+
     from dew.nn.inputs import ModelInputs
+    from dew.nn.kernels import generation
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
     from dew.sampling import decoding
     from dew.sampling.decoding import StepState
     from dew.sampling.strategies import block_step
     from dew.sampling.text import decode_ops, prefill_state
 
-    model = predictor(kind)
+    if kind == "fused":
+        # A gated delta net at a head's widths its fused decode kernel takes, interpreted off a GPU.
+        stack = contextlib.ExitStack()
+        request.addfinalizer(stack.close)
+        stack.enter_context(generation.chosen(delta_decode="fused"))
+        model = predictor(mixer=GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4,
+                                                   linear_key_head_dim=128, linear_value_head_dim=128))
+    else:
+        model = predictor(kind)
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
     (rows, prompt), steps, block = prompts.shape, 8, 3
     params = jax.jit(model.init)(jax.random.key(0), prompts)
