@@ -314,13 +314,28 @@ class _Pairs[A](NamedTuple):
     aligned: A
 
 
+def _places(batch: Batch, *, xp=jnp):
+    """Each student token's place in its document's teacher view `[B, S + 1]`: `TEACHER_POSITIONS` where the
+    batch states them, else its own place in its document (a view laid out as the student's tokens are,
+    each paired with itself): its packed coordinates' positions, else its column. Resolved once, for the
+    host's admission and the step alike (`_pairs`)."""
+    stated = batch.get(TEACHER_POSITIONS)
+    if stated is not None:
+        return xp.asarray(stated)
+    student = _documents(batch)
+    if student is not None and student.positions is not None:
+        return xp.asarray(student.positions)
+    shape = np.shape(batch[TEXT_KEY])
+    return xp.broadcast_to(xp.arange(shape[1], dtype=xp.int32), shape)
+
+
 def _pairs(batch: Batch, view: Batch, *, xp=jnp) -> _Pairs:
     """Each student predicting position's teacher position (`_Pairs`): its own place in its document's
-    teacher view (`TEACHER_POSITIONS`) past where that document's view begins in the teacher's row, its
+    teacher view (`_places`) past where that document's view begins in the teacher's row, its
     packed coordinates' first slots (`Coordinates.firsts`) where the views are packed, else the row's
     start. A position of no document (a row's padding) or placed at none (-1) reads none: its place clamped
     to the row's first, which no term reads (`aligned`)."""
-    places = xp.asarray(batch[TEACHER_POSITIONS])[:, :-1]
+    places = _places(batch, xp=xp)[:, :-1]
     aligned = places >= 0
     starts = 0
     student, teacher = _documents(batch), _documents(view)
@@ -340,7 +355,7 @@ def _refuse_misaligned(batch: Batch, view: Batch) -> None:
     (`_pairs`), the teacher's next token in its own document must be the student's target. Padding and
     positions paired with none are not read."""
     text, own = np.asarray(batch[TEXT_KEY]), np.asarray(view[TEXT_KEY])
-    if np.shape(batch[TEACHER_POSITIONS]) != text.shape:
+    if TEACHER_POSITIONS in batch and np.shape(batch[TEACHER_POSITIONS]) != text.shape:
         raise ValueError(f"teacher positions place each of the student's {text.shape} tokens, got "
                          f"{np.shape(batch[TEACHER_POSITIONS])}")
     at, aligned = (np.asarray(each) for each in _pairs(batch, view, xp=np))
@@ -558,13 +573,13 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
 
     def admit_shapes(self, batch: Batch) -> None:
         """Delegate post-`DeviceStep` shape admission to the student objective, and refuse a teacher view
-        whose positions (`TEACHER_POSITIONS`) do not place each of the student's tokens."""
+        whose stated positions (`TEACHER_POSITIONS`) do not place each of the student's tokens."""
         self.student.admit_shapes(batch)
         places = batch.get(TEACHER_POSITIONS)
-        if TEACHER_TEXT in batch and (places is None or np.shape(places) != np.shape(batch[TEXT_KEY])):
+        if TEACHER_TEXT in batch and places is not None and np.shape(places) != np.shape(batch[TEXT_KEY]):
             raise ValueError(f"a teacher's view (`{TEACHER_TEXT}`) places each of the student's "
                              f"{np.shape(batch[TEXT_KEY])} tokens in it (`{TEACHER_POSITIONS}`), got "
-                             f"{None if places is None else np.shape(places)}")
+                             f"{np.shape(places)}")
 
     def admit_device(self, batch: Batch) -> jax.Array | None:
         """Delegate post-`DeviceStep` value admission to the student objective."""

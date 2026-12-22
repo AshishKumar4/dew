@@ -71,8 +71,9 @@ def test_a_teacher_reading_its_own_view_distills_each_student_position_toward_it
     the teacher reads before the student's tokens (`Prefixed`): the KL it reports is the student's predictions
     against the teacher's at each position's paired one, past the context, over the student's targets, whole
     or a slice of positions at a time; a position paired with none (-1) is taught nothing and counted apart
-    (`distill/teacher_unaligned`), its gradient the student's own loss's alone; and a view that is the
-    student's own tokens, each paired with itself, distills exactly as reading them does."""
+    (`distill/teacher_unaligned`), its gradient the student's own loss's alone, where reading the teacher's
+    first position there would move the KL; and a view that is the student's own tokens, stating no
+    positions (each paired with itself), distills exactly as reading them does."""
     from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT
 
     objective, params = paired_distillation(tiled)
@@ -94,8 +95,10 @@ def test_a_teacher_reading_its_own_view_distills_each_student_position_toward_it
     assert_rows_near([[float(metrics["distill/kl"])]], [[kl]], "paired kl", scaled=1e-5)
     assert float(metrics["distill/teacher_unaligned"]) == unaligned == 2.0
     assert float(metrics["distill/teacher_nonfinite"]) == 0.0
-    own = {TEXT_KEY: jnp.asarray(tokens), TEACHER_TEXT: jnp.asarray(tokens),
-           TEACHER_POSITIONS: jnp.broadcast_to(jnp.arange(9, dtype=jnp.int32), (4, 9))}
+    # A position paired with none reads the teacher's first position, clamped, which no term takes.
+    clamped, _ = paired_kl(objective, params, batch, np.maximum(places[:, :-1], 0))
+    assert clamped != kl, (clamped, kl)
+    own = {TEXT_KEY: jnp.asarray(tokens), TEACHER_TEXT: jnp.asarray(tokens)}
     (alone, _), learned = run({TEXT_KEY: jnp.asarray(tokens)})
     (viewed, _), taught = run(own)
     np.testing.assert_array_equal(np.asarray(viewed), np.asarray(alone))

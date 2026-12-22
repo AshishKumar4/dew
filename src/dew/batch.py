@@ -243,7 +243,8 @@ student's tokens (`dew.data.pipeline.Pack.along`), its documents' coordinates it
 TEACHER_POSITIONS = "teacher_positions"
 """Batch key, beside `TEACHER_TEXT`, of each student token's place in the teacher's view `[B, seq_len + 1]`:
 the teacher position whose next-token distribution the student's at that token is distilled toward, counted
-from its document's first teacher token, -1 where none is."""
+from its document's first teacher token, -1 where none is. A view without it is laid out as the student's
+tokens are, each token paired with its own place in its document."""
 
 BLOCKS_FIELD = "block_groups"
 """The token field that numbers the tokens' blocks, which the attention layers that read blocks see whole
