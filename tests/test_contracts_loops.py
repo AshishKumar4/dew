@@ -11,7 +11,7 @@ import pytest
 from contract_support import assert_contract, normal_draw
 from flax import linen as nn
 from model_support import compiled_init
-from reference_error import as_given, assert_as_exact, assert_rows_near, dew_path
+from reference_error import as_given, assert_as_exact, assert_rows_near, dew_path, widened
 
 from dew.nn.backbones.decoder_block import REMAT_POLICIES, Mixture, RematPolicy
 from dew.nn.backbones.decoder_stack import Loop
@@ -369,20 +369,25 @@ def test_a_layers_taps_add_to_it_whichever_mapping_holds_it():
 def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     """With `Loop.remat` off and a rung that saves (`RematPolicy`), later residual-read passes keep their
     sub-blocks' pullbacks (`jax.vjp(..., saveable_args=False)`), stacking no bank of the pass's finished
-    offsets a sub-block, on par with the layers traced one by one at two passes and at six, its derivative
-    forward and back (check 1)."""
+    offsets a sub-block: at two passes on par with the layers traced one by one, its derivative forward and
+    back (check 1); at six, two of whose gradients' float32 errors resolve no paired ratio within 512 seeds,
+    it computes that reference's function in float64 (`_assert_one_function`)."""
     from test_loop import tiny
 
     loop = Loop(6, layers=(1, 7), step_norm=False, backprop_steps=4, sampler="exp", rule=WINDOW_READS)
     saved = tiny(**NARROW, dtype="float32", loop=loop,
                  remat=REMAT_POLICIES["save_dot_with_context_except_mlp"])
     kept = saved.clone(remat=None)
-    draw = _drawn(kept)
+    draw, truth = _drawn(kept), _step(kept.clone(dtype=jnp.float64), scan="plain")
     assert_as_exact(_each(_step(saved, scan="scanned", forward=True)),
-                    dew_path(_each(_step(kept, scan="plain"))),
-                    _windows(draw, lambda place: (2, 6)[place % 2]), "saved later-pass pullbacks", seeds=8,
-                    terms=False, truth_fn=_each(_step(kept.clone(dtype=jnp.float64), scan="plain")),
+                    dew_path(_each(_step(kept, scan="plain"))), _windows(draw, lambda place: 2),
+                    "saved later-pass pullbacks at two passes", seeds=8, terms=False, truth_fn=_each(truth),
                     examples=True)
+    with jax.enable_x64(new_val=True):
+        draws = [(*widened(draw(seed)), jnp.int32(6)) for seed in range(2)]
+        theirs = [jax.jit(truth)(*given) for given in draws]
+    _assert_one_function(jax.jit(_step(saved.clone(dtype=jnp.float64), scan="scanned", forward=True)), draws,
+                         theirs, "saved later-pass pullbacks at six passes")
     variables, tokens, *rest = draw(0)
     program = jax.make_jaxpr(_step(saved, scan="scanned"))(variables, tokens, *rest, jnp.int32(6)).jaxpr
     assert not _histories(program, (2, 2, *tokens.shape, saved.emb_features))
