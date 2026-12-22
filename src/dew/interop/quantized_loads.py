@@ -9,9 +9,11 @@ import logging
 from collections.abc import Mapping
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
+from jax.typing import DTypeLike
 
 from dew.interop import unread
 from dew.interop.codecs import SourceQuantization
@@ -107,6 +109,23 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
         for name, axes in bank.leaf_axes(dense).items():
             held[(QUANTIZATION, *path, name)] = axes
     return held
+
+
+def refuse_rounded_inputs(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization,
+                          dtype: DTypeLike) -> None:
+    """Refuse a packed load (`packed_banks`) computing in another `dtype` than bfloat16 of a weight whose
+    layer the source stores an input scale for (W4A4's; a weight-only bank, an MXFP4 or W4A16 expert's,
+    quantizes none), read off `tensors`' headers or the tensors themselves. A packed product rounds its rows
+    to bfloat16 (`dew.nn.dense.Dense._packed`), so an input its layer quantized and dequantized in another
+    dtype would round twice, which its source's product does not."""
+    if quantization.input_scale_dtype is None or np.dtype(dtype) == np.dtype(jnp.bfloat16):
+        return
+    for name in sorted(quantization.names(tensors)):
+        if (quantization.input_kind(name) != 'none'
+                and name.removesuffix('.weight') + quantization.input_suffix in tensors
+                and not isinstance(quantization.as_nvfp4(tensors, name), str)):
+            raise ValueError(f"{name} quantizes its input, which a packed product reads in bfloat16 alone; "
+                             "load it at dtype='bfloat16' or without packed_weights")
 
 
 def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization
