@@ -288,6 +288,66 @@ def _decoded_truth(model, dense):
     return truth
 
 
+
+@attending("reference")
+@pytest.mark.parametrize("experts", [0, 4], ids=["linears", "expert banks"])
+def test_an_adapter_over_matrices_served_packed_runs_saves_and_loads_beside_their_codes(tmp_path, experts):
+    """An adapter over a ModelOpt W4A16 source's down projections served packed (`packed_weights`: NVFP4
+    codes, its Linears' or its routed banks'), its factors bound to each packed matrix's shape
+    (`quantization.matrix_geometry`) and its update added beside the packed product: its logits and its
+    factors' gradients on par with the same adapter's over the codes decoded (check 1, the truth that
+    model in float64); saved and loaded back, its logits bit for bit, the codes as they were; a merge, which
+    would rewrite the codes, refused by name (row 19373: an adapter over a packed base was refused)."""
+    from reference_error import assert_as_exact, dew_path
+
+    from dew.lora import LoRA
+    from dew.quantization import QUANTIZATION, decoded_packed
+
+    source = _w4a16_qwen3(tmp_path / "source", experts=experts)
+    packed = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
+    adapter = LoRA(rank=4, modules=("down_proj",)).apply(packed.model, packed.variables, key=3,
+                                                         layouts=packed.layouts)
+    rng = np.random.default_rng(7)
+    # Its second factors moved off their zeros, so the update shows.
+    variables = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: (leaf + rng.normal(0.0, 0.05, leaf.shape).astype(leaf.dtype)
+                            if "lora_B" in jax.tree_util.keystr(path) else leaf), adapter.variables)
+    assert any("lora_A" in jax.tree_util.keystr(path)
+               for path, _ in jax.tree_util.tree_leaves_with_path(variables["params"]))
+    dense = decoded_packed(variables)
+
+    def run(model, tree):
+        def at(tokens):
+            def loss(params):
+                logits = model.apply({**tree, "params": params}, tokens)
+                return jnp.sum(jnp.square(logits.astype(jnp.promote_types(logits.dtype, jnp.float32))))
+
+            grads = jax.tree_util.tree_leaves_with_path(jax.grad(loss)(tree["params"]))
+            return (model.apply(tree, tokens),
+                    *(leaf for path, leaf in grads if "lora_" in jax.tree_util.keystr(path)))
+        return at
+
+    def draw(seed: int):
+        return (jax.random.randint(jax.random.key(seed), (2, 8), 0, 96),)
+
+    def truth(tokens):
+        with jax.enable_x64(new_val=True):
+            wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64) if jnp.issubdtype(
+                jnp.asarray(leaf).dtype, jnp.floating) else leaf, dense)
+            return run(adapter.model.clone(dtype=jnp.float64), wide)(tokens)
+
+    assert_as_exact(jax.jit(run(adapter.model, variables)), dew_path(jax.jit(run(adapter.model, dense))),
+                    draw, "an adapter over matrices served packed", seeds=8, truth_fn=truth)
+    adapter.save(variables, tmp_path / "adapter")
+    loaded = LoRA.load(packed.model, packed.variables, tmp_path / "adapter", layouts=packed.layouts)
+    tokens = draw(0)[0]
+    np.testing.assert_array_equal(jax.jit(loaded.model.apply)(loaded.variables, tokens),
+                                  jax.jit(adapter.model.apply)(variables, tokens))
+    jax.tree.map(np.testing.assert_array_equal, dict(loaded.variables[QUANTIZATION]),
+                 dict(packed.variables[QUANTIZATION]))
+    with pytest.raises(ValueError):
+        adapter.merge(variables)
+
 EXPERTS = 4
 @attending("reference")
 def test_a_modelopt_sources_w4a16_experts_served_packed_stack_each_members_tensor_scale(tmp_path):

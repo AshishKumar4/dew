@@ -72,7 +72,7 @@ def declared_slices(module: nn.Module, leaf: StackedLeaf, slices: tuple[int, ...
         whole = stack[stacked.layer] if isinstance(stacked, Layered) else stack
         return whole[np.asarray(slices) // variants]
 
-    module.param(KEPT_EXPERTS, declared(drawn, leaf.slice_axes()))
+    module.param(KEPT_EXPERTS, declared(drawn, leaf.slice_axes(len(slices))))
 
 
 def expert_matrix(stored, row: int, bank) -> Deferred:

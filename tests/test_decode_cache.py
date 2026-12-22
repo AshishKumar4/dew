@@ -150,6 +150,34 @@ def test_a_decode_step_norms_its_heads_as_its_norm_modules_do():
         cache = stepped["cache"]
 
 
+
+def test_a_decode_steps_head_norms_take_the_norm_kernel_its_run_names():
+    """A decode step's query and key head norms (`qk_norm`) under a run naming the norm's kernel
+    (`rms_norm="pallas"`), lowered for an H100: each takes a launch of that kernel, as the norm modules'
+    calls do (row 19397: the step's joined reduction of the heads ran XLA's arithmetic whatever the run
+    named)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    token = jax.ShapeDtypeStruct((2, 1), jnp.int32)
+
+    def norms(qk_norm: bool) -> int:
+        decoder = packed_decoder("full").clone(qk_norm=qk_norm)
+        params = jax.eval_shape(decoder.init, jax.random.key(0), jnp.zeros((2, 1), jnp.int32))
+        cache = jax.eval_shape(lambda params: allocated_cache(decoder, params, 2), params)
+
+        def step(params, cache, token):
+            return decoder.apply({**params, "cache": cache}, token, decode=True, mutable=["cache"])
+
+        with generation.chosen(rms_norm="pallas"):
+            calls = kernel_calls(lowered_for(step, (params, cache, token), "sm90", None), unrun=True)
+        return [call.name.split("__l")[0] for call in calls].count("rms_norm_forward")
+
+    # The query's norm and the key's, two launches more than the blocks' own norms in the layers' one body.
+    assert norms(qk_norm=True) - norms(qk_norm=False) == 2
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("explicit", [False, True], ids=["auto", "explicit data beside auto tensor"])
 def test_a_decode_step_over_a_tensor_mesh_norms_each_shards_heads_where_they_lie(explicit):

@@ -1317,9 +1317,10 @@ class ExpertLinear(nn.Module):
         """The bank (`kept_slices.StackedLeaf`)."""
         return self.kernel
 
-    def slice_axes(self) -> LogicalAxes | None:
-        """The axes of the experts an adapter trains whole (`kept_slices.StackedLeaf`): a batch of the bank's
-        matrices no mesh axis splits (`groups`), which its dispatch reads whole on every device."""
+    def slice_axes(self, count: int) -> LogicalAxes | None:
+        """The axes of the `count` experts an adapter trains whole (`kept_slices.StackedLeaf`): a batch of the
+        bank's matrices no mesh axis splits (`groups`), which its dispatch reads whole on every device."""
+        del count  # A batch of matrices whatever its count.
         return ('groups', *self.kernel_axes[1:]) if self.kernel_axes else None
 
     def kept(self) -> Kept | None:
