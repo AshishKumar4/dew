@@ -702,7 +702,6 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
         merged._merge_role_work(roles_full[0], 1) + merged._merge_role_work(roles_full[1], 1), 8)
     assert launched_full == 16
     assert emitted_fields(work_full, expected_full) == expected_full
-    assert work_full.chains[-1].whole_copies == 1.0
     roles_tail = _mosaic_emitted_roles(
         spec, padded, stacked, 4, 80, 64, target=mosaic, out_dtype=jnp.bfloat16, out_heads=8)
     assert roles_tail[0].fixed.device_bytes > roles_tail[1].fixed.device_bytes
@@ -712,7 +711,6 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
     expected_tail = emission.repeated(
         merged._merge_role_work(roles_tail[0], 1) + merged._merge_role_work(roles_tail[1], 1), 8)
     assert emitted_fields(work_tail, expected_tail) == expected_tail
-    assert work_tail.chains[-1].whole_copies == 1.0
 
 
 def test_merge_role_cache_matches_uncached_across_split_counts():

@@ -19,7 +19,8 @@ KERNELS = {"sparse_attention": frozenset({"template"}), "top_k": frozenset({"mos
            "indexer_scores": frozenset({"triton"}), "selected_bits": frozenset({"triton"})}
 """The non-generic kernels run under test: `sparse_attention`'s template by the cells; `top_k`'s Mosaic GPU
 kernel by tests/test_sparse_attention.py's top-k mask checks, bit for bit its sorted selection's mask
-interpreted as an H100's, and compiled for one as a single launch without a spill; `indexer_scores`'
+interpreted as an H100's and, by the attention kernels' GPU flow, launched on a GPU, and compiled for one as
+a single launch without a spill; `indexer_scores`'
 Pallas Triton launch by its interpreted parity with the written scores and its single query's tile; and
 `selected_bits`' Pallas Triton packer by the top-k checks' keys' bits, its own launch on a B300 and its
 placement on an Explicit mesh."""
