@@ -44,8 +44,8 @@ from dew.nn.kernels.templates import assembled, compiling, kernel_names
 
 SCHEMA = 3
 """The form of a kept record's body: a change to it takes the next, so no reader reads another's."""
-PREFIX = f"{compile_evidence.records.CACHE_PREFIX}/compile-records/"
-"""Where the test cache keeps compile records, beside compile evidence's."""
+PREFIX = "compile-records/"
+"""Where the test cache keeps compile records, beside compile evidence's (`compile_evidence.PREFIX`)."""
 DUMPS = "MOSAIC_GPU_DUMP_TO"
 """Where Mosaic GPU prints a module's PTX as it compiles it, which a gate reads (`kernel_compile._dumped`)."""
 PTX_ENTRY = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
