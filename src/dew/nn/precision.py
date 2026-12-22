@@ -991,8 +991,9 @@ def _summed_wide(product: Callable, preferred_element_type, *operands, counts: i
     `traced`, the product's program where its caller traced it (`ragged`'s), else traced here. `narrow`, the
     plain product where it is not `product` as written (`ragged`'s)."""
 
+    written = functools.partial(product, preferred_element_type=preferred_element_type)
     narrow = functools.partial(narrow or product, preferred_element_type=preferred_element_type)
-    traced = jax.make_jaxpr(narrow)(*operands) if traced is None else traced
+    traced = jax.make_jaxpr(written)(*operands) if traced is None else traced
     dtype = next(aval for aval in traced.out_avals if isinstance(aval, ShapedArray)).dtype
     if jnp.promote_types(dtype, jnp.float32) != jnp.float32 or _own_backward(traced.jaxpr):
         # A wider result converts the operands to it, so the products are not float32's; a product

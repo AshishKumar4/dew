@@ -237,7 +237,8 @@ def test_a_reference_ragged_dot_reaches_a_tpu_with_int32_counts_under_x64():
         return step
 
     for transposed in (False, True):
-        with jax.enable_x64(True), generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
+        with (jax.enable_x64(new_val=True), generation.assumed("v5e"),
+              jax.sharding.use_abstract_mesh(_mesh("v5e"))):
             given = (jax.ShapeDtypeStruct((12, 8), jnp.float32),
                      jax.ShapeDtypeStruct((3, 6, 8) if transposed else (3, 8, 6), jnp.float32),
                      jax.ShapeDtypeStruct((3,), jnp.int64))
@@ -278,7 +279,7 @@ def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_l
             d_rows, d_stack = second(split, compute, transposed=True)
             by_width = placed(jnp.swapaxes(stack, 1, 2), None, None, "tensor")
             swapped = second(by_width, compute, transposed=False)
-        assert jax.typeof(d_stack).sharding.is_equivalent_to(split.sharding, 3), jax.typeof(d_stack)
+        assert d_stack.sharding.is_equivalent_to(split.sharding, 3), d_stack.sharding
         np.testing.assert_array_equal(d_rows, swapped[0], err_msg=f"{summed} {compute}")
         np.testing.assert_array_equal(d_stack, jnp.swapaxes(swapped[1], 1, 2), err_msg=f"{summed} {compute}")
 
