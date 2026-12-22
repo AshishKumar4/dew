@@ -658,6 +658,156 @@ def test_a_current_nvfp4_projection_of_tokens_a_sequence_axis_splits_takes_the_w
     np.testing.assert_array_equal(np.asarray(split).view(np.uint16), np.asarray(whole).view(np.uint16))
 
 
+def test_a_current_nvfp4_projections_gradients_on_split_tokens_read_the_whole_tensors_scales():
+    """Rows 19361, 19403: tokens a sequence axis splits under NVFP4's current scaling, the halves' peaks
+    apart: the map's product, its rows' gradient and its matrix's are the one-device product's bitwise, each
+    share's rows and cotangent quantized under the whole tensor's scale (`split`, `bits.nvfp4_own_scale`) and
+    the matrix's gradient reading those scales, where it read each share's own."""
+    from dew.mesh import DEFAULT_RULES
+
+    rng = np.random.default_rng(19403)
+
+    # Each depth's rows on one shard alone (the first 64 depths' on the second shard, the rest on the first),
+    # so each gradient entry is one shard's sum, exact in fp32, rounded once either way; the halves' peaks
+    # apart, the whole tensors' 5.25, their scale 2^-9.
+    rows = np.zeros((2, 256, 128), np.float32)
+    rows[:, 128:, :64] = rng.choice([-0.75, -0.5, 0.0, 0.5, 0.75], (2, 128, 64))
+    rows[:, :128, 64:] = rng.choice([-0.75, -0.5, 0.0, 0.5, 0.75], (2, 128, 64))
+    rows[0, 0, 64] = 5.25
+    cotangent = rng.choice([-1.0, 0.0, 1.0], (2, 256, 256)).astype(np.float32)
+    cotangent[0, 0, 0] = 5.25
+    rows, cotangent = jnp.asarray(rows, jnp.bfloat16), jnp.asarray(cotangent, jnp.bfloat16)
+    matrix = jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16)
+    projected = functools.partial(_recipe_product, numerics=NVFP4)
+
+    def pulled(rows, matrix, cotangent):
+        value, pull = jax.vjp(projected, rows, matrix)
+        return (value, *pull(cotangent))
+
+    whole = jax.jit(pulled)(rows, matrix, cotangent)
+    mesh = MeshSpec(sequence=2).build(jax.devices()[:2])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split_on = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "sequence"))
+        split = jax.jit(pulled)(jax.device_put(rows, split_on), matrix, jax.device_put(cotangent, split_on))
+    for mine, theirs in zip(split, whole, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine).view(np.uint16), np.asarray(theirs).view(np.uint16))
+
+
+def test_a_delayed_nvfp4_chain_on_split_rows_reverses_as_its_projections_apart():
+    """Row 19403: a delayed NVFP4 recipe chain whose rows a data axis splits (`MeshSpec()` over two devices),
+    the cotangent's halves' peaks 64 times apart: its product and gradients are its projections apart's
+    bitwise, its reverse scaling each share's cotangents under the whole ones' scales (`split`) as each
+    projection apart does, where it scaled each share's at its own."""
+    from dew.mesh import DEFAULT_RULES
+
+    rng = np.random.default_rng(19403)
+    rows = jnp.asarray(rng.standard_normal((512, 128)), jnp.bfloat16)
+    up = jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16)
+    down = jnp.asarray(rng.standard_normal((256, 128)) / 8, jnp.bfloat16)
+    cotangent = rng.standard_normal((512, 128)).astype(np.float32)
+    cotangent[256:] *= 64
+    cotangent = jnp.asarray(cotangent, jnp.bfloat16)
+    scales = (jnp.float32(2.0 ** -9), jnp.float32(2.0 ** -8))
+
+    def chained(rows, up, down):
+        return projections.recipe_chain(rows, up, down, jax.nn.gelu, out_dtype=jnp.bfloat16,
+                                        tensor_scales=scales)
+
+    def apart(rows, up, down):
+        hidden = jax.nn.gelu(projections.recipe_projection(rows, up, out_dtype=jnp.bfloat16,
+                                                           tensor_scale=scales[0]))
+        return projections.recipe_projection(hidden, down, out_dtype=jnp.bfloat16, tensor_scale=scales[1])
+
+    def pulled(form, rows, up, down, cotangent):
+        with generation.run_precision(_delayed_nvfp4()), projection_role("mlp"):
+            value, pull = jax.vjp(form, rows, up, down)
+            return (value, *pull(cotangent))
+
+    mesh = MeshSpec().build(jax.devices()[:2])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split_on = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+        placed = (jax.device_put(rows, split_on), up, down, jax.device_put(cotangent, split_on))
+        ran = [jax.jit(functools.partial(pulled, form))(*placed) for form in (chained, apart)]
+    for mine, theirs in zip(*ran, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine).view(np.uint16), np.asarray(theirs).view(np.uint16))
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_current_nvfp4_expert_layer_sorting_its_split_tokens_takes_the_whole_layers_scales():
+    """Row 19404: an expert layer whose tokens a sequence axis splits, each device sorting its own slots
+    (`ExpertMLP(dispatch="global")`, `moe._sorted_locally`) on a sequence and expert mesh, under NVFP4's
+    current scaling, the halves' tokens and cotangents peaking 64 times apart: its slots and its tokens'
+    gradient are the one-device layer's bitwise, each projection's rows and cotangent quantized under the
+    whole layer's scales (`moe._dispatched`'s `projections.rows_split_over`), where each device took its
+    own."""
+    rng = np.random.default_rng(19404)
+    x = rng.standard_normal((2, 256, 128)).astype(np.float32)
+    x[:, 128:] *= 64
+    cotangent = rng.standard_normal((2, 256, 128)).astype(np.float32)
+    cotangent[:, :128] *= 64
+    x, cotangent = jnp.asarray(x, jnp.bfloat16), jnp.asarray(cotangent, jnp.bfloat16)
+    weights = jnp.asarray(rng.uniform(0.2, 0.8, (2, 256, 2)), jnp.float32)
+    indices = jnp.asarray(rng.choice(4, (2, 256, 2), p=[0.55, 0.25, 0.15, 0.05]), jnp.int32)
+    layer = moe.ExpertMLP(4, 128, 128, dispatch="global", dtype=jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(19404), x, weights, indices))
+
+    def pulled(params, x, weights, indices, cotangent):
+        with generation.run_precision(NVFP4):
+            out, pull = jax.vjp(lambda x: layer.apply(params, x, weights, indices), x)
+            return out, *pull(cotangent)
+
+    whole = jax.jit(pulled)(params, x, weights, indices, cotangent)
+    mesh = MeshSpec(sequence=2, expert=2, explicit=("sequence", "expert")).build(jax.devices()[:4])
+    rows_on = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "sequence", None))
+    banks_on = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("expert", None, None))
+    # The cotangent laid as the explicit mesh lays the slots.
+    slots_on = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("expert", "sequence", None))
+    with jax.set_mesh(mesh):
+        placed = (jax.device_put(each, rows_on) for each in (x, weights, indices))
+        laid = jax.device_put(cotangent, slots_on)
+        split = jax.jit(pulled)(jax.device_put(params, banks_on), *placed, laid)
+    for mine, theirs in zip(split, whole, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine).view(np.uint16), np.asarray(theirs).view(np.uint16))
+
+
+def test_a_current_nvfp4_general_product_in_a_rows_map_reads_its_stated_axes_as_the_direct_one_does():
+    """Row 19405: inside a map already manual over the axis splitting the rows, its body stating it
+    (`projections.rows_split_over`), under NVFP4's current scaling, the halves' peaks 64 times apart: a
+    general product (`recipe_general`, Dense's) and its gradients are the direct projection's bitwise, both
+    reading the stated axes (`stated_row_axes`), where the general one took each share's own scales."""
+    rng = np.random.default_rng(19405)
+    rows = rng.standard_normal((512, 128)).astype(np.float32)
+    rows[256:] *= 64
+    cotangent = rng.standard_normal((512, 256)).astype(np.float32)
+    cotangent[:256] *= 64
+    rows, cotangent = jnp.asarray(rows, jnp.bfloat16), jnp.asarray(cotangent, jnp.bfloat16)
+    matrix = jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16)
+    P = jax.sharding.PartitionSpec
+
+    def direct(rows, matrix):
+        return projections.recipe_projection(rows, matrix, out_dtype=jnp.bfloat16)
+
+    def general(rows, matrix):
+        return projections.recipe_general(rows, matrix, (((1,), (0,)), ((), ())), jnp.bfloat16)
+
+    def pulled(form, rows, matrix, cotangent):
+        with (generation.run_precision(NVFP4), projection_role("mlp"),
+              projections.rows_split_over(("sequence",))):
+            value, pull = jax.vjp(form, rows, matrix)
+            d_rows, d_matrix = pull(cotangent)
+            return value, d_rows, jax.lax.psum(d_matrix, "sequence")
+
+    mesh = MeshSpec(sequence=2).build(jax.devices()[:2])
+    with jax.set_mesh(mesh):
+        ran = [jax.jit(jax.shard_map(functools.partial(pulled, form), mesh=mesh,
+                                     in_specs=(P("sequence"), P(), P("sequence")),
+                                     out_specs=(P("sequence"), P("sequence"), P()), axis_names={"sequence"},
+                                     check_vma=False))(rows, matrix, cotangent)
+               for form in (direct, general)]
+    for mine, theirs in zip(*ran, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine).view(np.uint16), np.asarray(theirs).view(np.uint16))
+
+
 def test_a_current_nvfp4_experts_mapped_on_a_data_axis_take_their_routed_rows_scale():
     """Row 19361: experts' rows split on a data axis (`MeshSpec()` over two devices), their group sizes
     summing below the rows, under NVFP4's current tensor scaling: the map's scale is the admitted rows' by the
