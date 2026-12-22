@@ -14,12 +14,12 @@ from dew import _records
 from dew._records import JSON
 from dew.interop.processors import (
     HostMedia,
+    MediaInput,
     ProcessorCall,
     as_host_media,
     chat_images,
     hosts,
     is_image_collection,
-    row_padding,
 )
 from dew.nn.inputs import pad_token_rows
 
@@ -72,6 +72,8 @@ class OwnProcessor(ABC):
 
     source: ClassVar[str]
     """The source's name, as a refusal says it."""
+    others: ClassVar[str] = ""
+    """What a refusal adds of media this processor does not read, where the model takes them processed."""
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase) -> None:
         self.tokenizer = tokenizer
@@ -87,13 +89,14 @@ class OwnProcessor(ABC):
             raise TypeError(f"the tokenizer reads {name} {token_id} as {held!r}, not one token")
         return held
 
-    def asked(self, images: HostMedia | None, kwargs: ProcessorCall) -> tuple[list[str], list[object]]:
+    def asked(self, images: HostMedia | None, kwargs: ProcessorCall) -> tuple[list[str], list[MediaInput]]:
         """A call's text rows and its images, one encoded as a path, a URL, base64 or bytes opened
         (`opened`); a call for another medium, or for tensors but NumPy's, is refused."""
         text = kwargs.get("text")
         if text is None or {"audio", "videos", "video_metadata"} & kwargs.keys() \
                 or kwargs.get("return_tensors", "np") != "np":
-            raise ValueError(f"{self.source}'s processor here reads text and raw images into NumPy fields")
+            raise ValueError(f"{self.source}'s processor here reads text and raw images into NumPy fields"
+                             + self.others)
         given = [] if images is None else images if is_image_collection(images) else [images]
         return [text] if isinstance(text, str) else list(text), [
             opened(image) if isinstance(image, str | Path | bytes | bytearray) else image for image in given]
@@ -102,8 +105,8 @@ class OwnProcessor(ABC):
                grids: Sequence[tuple[int, int, int]]) -> dict[str, np.ndarray]:
         """The model's fields of token `rows`, padded as the tokenizer pads, and of the images' `patches`
         and `grids`, none where no image is given."""
-        pad, side = row_padding(self)
-        padded, valid = pad_token_rows(rows, pad_id=pad, padding_side=side)
+        side = "left" if self.tokenizer.padding_side == "left" else "right"
+        padded, valid = pad_token_rows(rows, pad_id=self.tokenizer.pad_token_id or 0, padding_side=side)
         fields = {"input_ids": padded, **valid}
         if patches:
             fields.update(pixel_values=np.concatenate(patches), image_grid_thw=np.asarray(grids, np.int64))
