@@ -770,19 +770,26 @@ def test_a_step_keeps_what_saves_the_most_work_in_its_room_and_every_process_kee
     from dew.training.planning import FitSearch
 
     up, down, gate = Residual.UP_PROJ, Residual.DOWN_PROJ, Residual.GATE_PROJ
-    assert keeping.chosen([(up, 6, 66), (down, 5, 50), (gate, 5, 50)], 10) == [down, gate]
+
+    def chosen(offers, *rooms: int) -> list[str]:
+        return keeping.chosen([keeping.Offer(*offer) for offer in offers], rooms)
+
+    assert chosen([(up, 66, (6,)), (down, 50, (5,)), (gate, 50, (5,))], 10) == [down, gate]
+    # Each process's bytes count against its own room, not the most of any against the least.
+    halved = [(up, 528, (96, 48)), (down, 400, (80, 40)), (gate, 400, (80, 40))]
+    assert chosen(halved, 256, 128) == [up, down, gate]
     # A policy names no value of a layer's own, and no room refuses a value of no bytes.
-    assert keeping.chosen([("a layer's own", 1, 5), (up, 0, 5)], 10) == []
+    assert chosen([("a layer's own", 5, (1,)), (up, 5, (0,))], 10) == []
     rng = np.random.default_rng(0)
-    for _ in range(40):
-        offered = [(name, int(held), int(work)) for name, held, work in zip(
-            RESIDUALS[:9], rng.integers(1, 1 << 33, 9), rng.integers(1, 1 << 44, 9), strict=True)]
-        room = int(rng.integers(0, 1 << 35))
-        fitting = [some for count in range(10) for some in itertools.combinations(offered, count)
-                   if sum(held for _, held, _ in some) <= room]
-        kept = tuple(each for each in offered if each[0] in keeping.chosen(offered, room))
-        assert kept in fitting, (offered, room, kept)
-        assert sum(work for *_, work in kept) == max(sum(work for *_, work in some) for some in fitting)
+    for processes in (1, 2) * 20:
+        offers = [(name, int(rng.integers(1, 1 << 44)), tuple(map(int, rng.integers(1, 1 << 33, processes))))
+                  for name in RESIDUALS[:9]]
+        rooms = tuple(map(int, rng.integers(0, 1 << 35, processes)))
+        fitting = [some for count in range(10) for some in itertools.combinations(offers, count)
+                   if all(sum(held[at] for *_, held in some) <= room for at, room in enumerate(rooms))]
+        kept = tuple(offer for offer in offers if offer[0] in chosen(offers, *rooms))
+        assert kept in fitting, (offers, rooms, kept)
+        assert sum(work for _, work, _ in kept) == max(sum(work for _, work, _ in some) for some in fitting)
 
     def loss(wide, rows, widened, narrowed, gated):
         wide, rows = rows_of(wide), rows_of(rows)

@@ -1773,19 +1773,20 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         `candidate` marks values by and each residual its producers offered as they traced it, making none
         of it here (`keeping.priced_saves`, `keeping.unmade`), both at `ratio` of its rows at the place's,
         that the place recomputes, chosen within `room` (`keeping.chosen`), sorted, each process's bytes its
-        own. Every process calls it and chooses alike: among what all of them offer, at the most bytes any
-        holds of it, within the least room (`gather`). The walk lowers the place keeping them alone, no step
-        lowered to price them (row 19356). Empty where the place saves by no list; with no room, its step's
-        names unread, an empty offer still gathered (row 15919)."""
+        own. Every process calls it and chooses alike: among what all of them offer, within the room of each
+        (`gather`). The walk lowers the place keeping them alone, no step lowered to price them (row 19356).
+        Empty where the place saves by no list; with no room, its step's names unread, an empty offer still
+        gathered (row 15919)."""
         kept = keeping.saved(place.modules)
         named, offered = ({}, {}) if kept is None or candidate is None or candidate.traced is None or (
             room <= 0) else keeping.priced_saves(candidate.traced, candidate.share, ratio)
         made = {name: offered[name] for name in keeping.unmade(named, kept or frozenset(), offered)}
         mine = {name: priced for name, priced in {**made, **named}.items() if name not in (kept or ())}
-        every = self.gather([room, mine])
-        shared = [(name, *(max(each) for each in zip(*(offers[name] for _, offers in every), strict=True)))
-                  for name in sorted(mine) if all(name in offers for _, offers in every)]
-        return [(name, mine[name][0]) for name in keeping.chosen(shared, min(left for left, _ in every))]
+        rooms, offers = zip(*self.gather([room, mine]), strict=True)
+        shared = [keeping.Offer(name, max(each[name][1] for each in offers),
+                                tuple(each[name][0] for each in offers))
+                  for name in sorted(mine) if all(name in each for each in offers)]
+        return [(name, mine[name][0]) for name in keeping.chosen(shared, rooms)]
 
     def kept_walked(self, candidates: Sequence[int], first: int, place: Rung,
                     after: Callable[[int], int | None], coarsest: int = 0) -> int | None:

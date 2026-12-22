@@ -9,7 +9,7 @@ import dataclasses
 import json
 import math
 from collections.abc import Mapping, Sequence
-from typing import Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax.extend.core as jcore
 import numpy as np
@@ -561,22 +561,38 @@ def unmade(named: Mapping[str, tuple[int, int]], kept: frozenset[str], offered: 
     return tuple(sorted(name for name in offered if name not in named and name not in kept))
 
 
-def chosen(offered: Sequence[tuple[str, int, int]], room: int) -> list[str]:
-    """The names of `offered` (each with a device's bytes and the operations its making takes) whose values
-    fit `room` together and save the most operations: those a remat policy may name alone (`RESIDUALS`), a
-    trace's other names (a layer's own, a step's bookkeeping) none of a policy's, and each with bytes to charge
-    (one a split's rows scaled to none is no offer, which no room could refuse).
+class Offer(NamedTuple):
+    """A value a step could keep: its name, the operations its making takes, and the bytes a device of each
+    process holds of it."""
 
-    Rust's planner chooses, and proves that no other choice saves more. Each value is a stack of its own to
-    it, which holds no memory at all where it is dropped."""
-    saveable = [each for each in offered if each[0] in RESIDUALS and each[1] > 0]
+    name: str
+    work: int
+    held: tuple[int, ...]
+
+
+def chosen(offers: Sequence[Offer], rooms: Sequence[int]) -> list[str]:
+    """The names of `offers` whose values fit each process's room of `rooms` together and save the most
+    operations: those a remat policy may name alone (`RESIDUALS`), a trace's other names (a layer's own, a
+    step's bookkeeping) none of a policy's, and each with bytes to charge (one a split's rows scaled to none
+    is no offer, which no room could refuse).
+
+    Rust's planner chooses, and proves that no other choice saves more. It plans memory over time, so each
+    process is a moment of its own, short of the roomiest by a buffer nothing can drop, and each value a stack
+    across them, which holds no memory at all where it is dropped."""
+    saveable = [offer for offer in offers if offer.name in RESIDUALS and any(offer.held)]
     if not saveable:
         return []
-    dropped = _rime.remat_plan_schedule(
-        [{"storage_group": place, "stack_group": place, "remat_unit": place, "bytes": held,
-          "start": 0, "end": 1, "recompute_start": 1} for place, (_, held, _) in enumerate(saveable)],
-        [float(work) for *_, work in saveable], room)["drop_units"]
-    return [name for (name, *_), drop in zip(saveable, dropped, strict=True) if not drop]
+    most, processes = max(rooms), len(rooms)
+    spans: list[_rime.RematSpanDict] = [
+        {"storage_group": place * processes + at, "stack_group": place, "remat_unit": place, "bytes": held,
+         "start": at, "end": at + 1, "recompute_start": at + 1}
+        for place, offer in enumerate(saveable) for at, held in enumerate(offer.held)]
+    short: list[_rime.RematSpanDict] = [
+        {"storage_group": len(spans) + at, "bytes": most - room, "start": at, "end": at + 1}
+        for at, room in enumerate(rooms)]
+    dropped = _rime.remat_plan_schedule([*spans, *short], [float(offer.work) for offer in saveable],
+                                        most)["drop_units"]
+    return [offer.name for offer, drop in zip(saveable, dropped, strict=True) if not drop]
 
 
 @runtime_checkable
