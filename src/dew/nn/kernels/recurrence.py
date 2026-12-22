@@ -858,7 +858,7 @@ ENTERING = ('state', 'held')
 """The operands of a token that enter it from the ones before, not its own: its state and its history."""
 
 
-def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False):
+def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outputs: bool = True):
     """`(output [rows, S, Hv, Dv], histories [S, rows, K - 1, C] or None, states [S, rows, Hv, Dk, Dv])` of
     `S` decode tokens in turn, a speculative block's one verify (`kv_cache.staged`): `step`'s operands, each
     token's own on an axis after the rows (its `active` `[rows, S]`) and the first's `ENTERING` as `step`
@@ -867,32 +867,34 @@ def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False):
     token's leaving them as they were: what a row keeps of its accepted tokens (`folded`). One launch where
     a program of the template's step holds its block of the state in shared memory
     (`templates.recurrence.step.steps`), the state read once whatever `S` and, with `last`, written once,
-    else a launch a token, each token's bits `step`'s either way. Bound as `step` is, its meaning
-    `step_reference` a token at a time."""
+    else a launch a token, each token's bits `step`'s either way; without `outputs` (a fold, `last`), the
+    output None, which the launch neither norms nor stores. Bound as `step` is, its meaning `step_reference`
+    a token at a time."""
     if hooks.ranks > 1:
         raise NotImplementedError(f"decode tokens of {hooks.ranks} ranks: a token's step takes one op token, "
                                   "its ranks the caller's (Mamba-3's `step_mamba3`)")
 
     def portable(rows, parameters):
         return _in_turn(functools.partial(step_reference, hooks, dtype=dtype), _joined(rows, parameters),
-                        last=last)
+                        last=last, outputs=outputs)
 
     def launched(rows, parameters):
         given = _joined(rows, parameters)
         if _referenced(hooks):
             return portable(rows, parameters)
         if _held_whole(hooks, given):
-            return _launched(hooks, given, dtype=dtype, tokens=True, last=last)
-        return _in_turn(functools.partial(_launched, hooks, dtype=dtype), given, last=last)
+            return _launched(hooks, given, dtype=dtype, tokens=True, last=last, outputs=outputs)
+        return _in_turn(functools.partial(_launched, hooks, dtype=dtype), given, last=last, outputs=outputs)
 
     stepped = bind(Statement("test_the_decode_step_holds_every_order", meaning=portable),
                    Realization(launched, launch=True))
     return stepped(*_parted(operands))
 
 
-def _in_turn(stepped, operands: Step, *, last: bool = False):
+def _in_turn(stepped, operands: Step, *, last: bool = False, outputs: bool = True):
     """`steps`' outputs of `operands`, `stepped` a token at a time from what the one before it left: the
-    history and the state after each token, or after the last alone (`last`), carried and not stacked."""
+    history and the state after each token, or after the last alone (`last`), carried and not stacked; the
+    output None without `outputs`."""
     own = {field.name: jnp.moveaxis(operand, 1, 0) for field in dataclasses.fields(operands)
            if field.metadata == ROW and field.name not in ENTERING
            and (operand := getattr(operands, field.name)) is not None}
@@ -900,11 +902,12 @@ def _in_turn(stepped, operands: Step, *, last: bool = False):
     def one(entering, token):
         state, held = entering
         out, held, state = stepped(dataclasses.replace(operands, state=state, held=held, **token))
-        return (state, held), ((out,) if last else (out, held, state))
+        kept = (out,) if outputs else ()
+        return (state, held), (kept if last else (*kept, held, state))
 
     (state, held), stacked = jax.lax.scan(one, (operands.state, operands.held), own)
-    out = jnp.moveaxis(stacked[0], 0, 1)
-    return (out, held, state) if last else (out, *stacked[1:])
+    out = jnp.moveaxis(stacked[0], 0, 1) if outputs else None
+    return (out, held, state) if last else (out, *stacked[-2:])
 
 
 def _held_whole(hooks: Hooks, operands: Step) -> bool:
@@ -942,7 +945,8 @@ def _joined(rows: Step, parameters: Step) -> Step:
                                         if field.metadata != ROW})
 
 
-def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last: bool = False):
+def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last: bool = False,
+              outputs: bool = True):
     """`step`'s launch on its operands, or over `tokens` `steps`' (what the last alone leaves, `last`): the
     recurrence template's decode step on Mosaic GPU (`templates.recurrence.step`), interpreted off a GPU,
     on each shard of the rows (`manual_map`): a launch left to the partitioner gathers its operands to
@@ -953,8 +957,8 @@ def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last
     if hooks.conv is not None and given['held'].shape[1] == 0:
         return _one_tap(hooks, hooks.conv, operands, given, dtype)
     family, interpret = mainloop.issued(jnp.float32)
-    launch = functools.partial(functools.partial(template.steps, last=last) if tokens else template.step,
-                               hooks, dtype=dtype, family=family, interpret=interpret)
+    launch = functools.partial(functools.partial(template.steps, last=last, outputs=outputs) if tokens
+                               else template.step, hooks, dtype=dtype, family=family, interpret=interpret)
     batch, heads, _, width = operands.state.shape
     rows, _ = grouped_heads((batch, 1, heads, width), 1)
     names = [field.name for field in dataclasses.fields(Step) if getattr(operands, field.name) is not None]

@@ -575,9 +575,9 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
         if token is not None:
             fused = token(sides, coordinates.valid, None)
             out, history, final = fused(mixed, conv_state.value, held.value, last=True)
-            kept(conv_state, history.astype(conv_state.value.dtype), 'conv_state', folded=True)
-            kept(held, final.astype(held.value.dtype), state, folded=True)
-            kept_steps(held, FusedSteps(fused, mixed, ('conv_state', state)))
+            kept_steps(FusedSteps(fused, mixed), {
+                'conv_state': (conv_state, history.astype(conv_state.value.dtype)),
+                state: (held, final.astype(held.value.dtype))})
             return recurrence_output(out) if named else out
         out, history, final = _staged_run(mixed, taps, bias, scan, mapped, coordinates.valid, sides,
                                           conv_state.value, held.value, parts=parts, dtype=dtype)
@@ -1183,10 +1183,12 @@ class FusedToken:
     dtype: jnp.dtype | None = dataclasses.field(metadata={"static": True})
     several: bool = dataclasses.field(metadata={"static": True})
 
-    def __call__(self, mixed, history, held, *, last: bool = False, kept: jax.Array | None = None):
+    def __call__(self, mixed, history, held, *, last: bool = False, kept: jax.Array | None = None,
+                 outputs: bool = True):
         """`(output [B, S, ...], history, state)` of the tokens of `mixed` from `history` and `held`: the
         history and state after each token, a leading axis of them, or after the last alone where `last`; a
-        row's tokens past its first `kept` `[B]` idle, as a padding token is."""
+        row's tokens past its first `kept` `[B]` idle, as a padding token is; the output None without
+        `outputs` (a fold of a row's accepted tokens, which reads none)."""
         hooks, heads, widths = self.hooks, self.heads, self.widths
         batch, count, value_heads = next(iter(self.per_row.values())).shape[:3]
         P, several = jax.sharding.PartitionSpec, self.several
@@ -1230,7 +1232,8 @@ class FusedToken:
 
         def local(token, history, taps, state, active, *values):
             given = dict(zip((*extras, *names), values, strict=True))
-            stepped = functools.partial(recurrence.steps, last=last) if several else recurrence.step
+            stepped = (functools.partial(recurrence.steps, last=last, outputs=outputs) if several
+                       else recurrence.step)
             out, moved, state = stepped(hooks, recurrence.Step(
                 state, token=token, held=history, taps=taps, active=active, **given), dtype=out_dtype)
             assert moved is not None, 'a step with a conv moves its history'
@@ -1245,7 +1248,7 @@ class FusedToken:
             ordered(own(mixed), -1), ordered(history, 2), ordered(self.taps, 0), held, active,
             *(value for value, _ in extras.values()), *per_token.values(), *self.per_head.values())
         history = history if shards == 1 else jnp.take(history, inverse, axis=-1)
-        return out.reshape(batch, count, -1), history, state
+        return None if out is None else out.reshape(batch, count, -1), history, state
 
 
 @jax.tree_util.register_dataclass
@@ -1254,19 +1257,23 @@ class FusedSteps:
     """A staged call's tokens as its fused token took them (`FusedToken`, `mixed` their conv's input), kept in
     its `STAGED` collection in place of the history and the state after each token (`kv_cache.kept_steps`):
     those a row keeps after its accepted tokens are one launch from what it held before them, the state
-    written once (`folded`), where the state after each of the call's tokens was written and one kept (row
-    19341). `names` are the conv history's leaf and the state's."""
+    written once and no output (`folded`), where the state after each of the call's tokens was written and
+    one kept (row 19341)."""
 
     token: FusedToken
     mixed: jax.Array
-    names: tuple[str, str] = dataclasses.field(metadata={"static": True})
 
-    def folded(self, held: Mapping[str, jax.Array], kept: jax.Array) -> dict[str, jax.Array]:
-        """The history and the state each row holds after its first `kept` `[rows]` tokens, from those it
-        held before the call (`held`, by their leaves' names), in their dtypes."""
-        history, state = (held[name] for name in self.names)
-        _, moved, final = self.token(self.mixed, history, state, last=True, kept=kept)
-        return dict(zip(self.names, (moved.astype(history.dtype), final.astype(state.dtype)), strict=True))
+    @property
+    def tokens(self) -> int:
+        """The call's tokens, `mixed`'s `[..., B, S, C]`."""
+        return self.mixed.shape[-2]
+
+    def folded(self, leaves: tuple[jax.Array, ...], kept: jax.Array) -> tuple[jax.Array, ...]:
+        """The history and the state (`leaves`, in that order) each row holds after its first `kept` `[rows]`
+        tokens, from those it held before the call, in their dtypes."""
+        history, state = leaves
+        _, moved, final = self.token(self.mixed, history, state, last=True, kept=kept, outputs=False)
+        return moved.astype(history.dtype), final.astype(state.dtype)
 
 
 def fused_token(hooks: recurrence.Hooks, taps, *, heads: tuple[int, int, int], widths: tuple[int, int, int],

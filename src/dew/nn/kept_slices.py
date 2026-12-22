@@ -234,17 +234,27 @@ def beside_kept(project: KeepsExperts, kept: KeptSite, tokens: jax.Array | Gathe
         # by its own bank, its experts' matrices in their places, under that bank's scale and its rows' own,
         # as it serves alone (row 19395: the bank's run and the kept experts' each took a scale of its own,
         # every adapter's rows the same).
-        # A variant's rows, counted as the dispatch counts its groups, every other variant's empty.
-        def other_variants(variant: int) -> Groups:
-            return Groups(tuple(group for group in range(kept.count) if group % kept.variants != variant),
-                          kept.count)
+        def run(variant: int) -> tuple:
+            # A variant's rows, counted as the dispatch counts its groups, every other variant's empty.
+            others = Groups(tuple(group for group in range(kept.count) if group % kept.variants != variant),
+                            kept.count)
+            return projected(others.parted(sizes, ids.shape[0])[0], plain,
+                             (*kept.variant_banks(banks, matrices, own, variant), *rest))
 
-        runs = [projected(other_variants(variant).parted(sizes, ids.shape[0])[0], plain,
-                          (*kept.variant_banks(banks, matrices, own, variant), *rest))
-                for variant in range(kept.variants)]
-        out = functools.reduce(jnp.add, (out for out, _ in runs))
-        observed = functools.reduce(lambda one, other: tuple(map(jnp.maximum, one, other)),
-                                    (observed for _, observed in runs))
+        def added(variant: int, held: tuple) -> tuple:
+            out, observed = run(variant)
+            return held[0] + out, tuple(map(jnp.maximum, held[1], observed))
+
+        # Only a variant some row routes to runs (a request's adapter alone, not every adapter the set
+        # loads), every device of the map taking the same branch, its collectives among them.
+        manual = tuple(jax.sharding.get_abstract_mesh().manual_axes)
+        routed = (sizes.reshape(-1, kept.variants) > 0).any(0).astype(jnp.int32)
+        routed = jax.lax.pmax(routed, manual) if manual else routed
+        held = jax.tree.map(lambda shape: jnp.zeros(shape.shape, shape.dtype), jax.eval_shape(lambda: run(0)))
+        for variant in range(kept.variants):
+            held = jax.lax.cond(routed[variant] > 0, functools.partial(added, variant), lambda held: held,
+                                held)
+        out, observed = held
         return _scattered(out, slots) if isinstance(slots, Combined) else out, observed
 
     scales, factors = rest[:sum(project.delayed)], iter(rest[sum(project.delayed):])

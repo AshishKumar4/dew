@@ -507,16 +507,22 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
         return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
                                                          rebuilds=False, staging=True)[1]
 
+    def committing(params, state, tokens, kept):
+        ops = decode_ops(model, params, 0, None)
+        after = ops.verify(state, tokens, jnp.ones(tokens.shape, bool), rebuilds=False, staging=True)[0]
+        return ops.commit(state, after, kept).cache
+
     calls = []
     with generation.assumed("sm103"), generation.chosen(delta_decode="fused"):
-        for step, width in ((decoded, ()), (verified, (block,))):
-            given = jnp.zeros((rows, *width), jnp.int32)
-            lowered = jax.jit(step).trace(params, state, given).lower(lowering_platforms=("cuda",))
+        for step, width in ((decoded, ()), (verified, (block,)), (committing, (block,))):
+            given = (jnp.zeros((rows, *width), jnp.int32),
+                     *((jnp.ones(rows, jnp.int32),) if step is committing else ()))
+            lowered = jax.jit(step).trace(params, state, *given).lower(lowering_platforms=("cuda",))
             # Each Mosaic launch some run reaches (every arm of a conditional, none behind a loop of no
             # trips) by its kernel's name and module and the typed arrays it reads and returns.
             calls.append(collections.Counter((call.name, call.ir, call.signature)
                                              for call in reached_calls(lowered) if call.kind == "mosaic_gpu"))
-    token, staged = calls
+    token, staged, commit = calls
     # The layer's state `[B, Hv, Dk, Dv]`, its conv's history `[B, taps - 1, width]` and its taps `[width,
     # taps]`, which the fused step reads beside the token's gates and norm, the step alone the state.
     cache = jax.tree.leaves(state.cache)
@@ -538,6 +544,12 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     assert not any(shape[:1] == (block,) and shape[1:] in states | histories
                    for call in verifies for shape, _ in call[2][1]), listed
     assert staged >= token - collections.Counter({call: token[call] for call in steps}), listed
+    # The commit's fold of a row's accepted tokens: a launch a layer, its results the state and the history
+    # alone, no output (row 19341's review: the commit replayed every token's conv, update, readout and
+    # norm and wrote an output it dropped).
+    folds = fused(commit - staged)
+    assert folds and all({shape for shape, _ in call[2][1]} <= states | histories for call in folds), [
+        signature for _, _, signature in folds]
 
 
 @pytest.mark.parametrize("layout", ["packed", "gapped"])

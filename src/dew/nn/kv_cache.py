@@ -339,28 +339,42 @@ STEPS = "staged_steps"
 each token."""
 
 
-@runtime_checkable
 class FoldsSteps(Protocol):
-    """A staged call's record of what each of its tokens steps (`STEPS`), in place of the leaves `names`
-    after each token: those a row keeps after its first accepted tokens are folded from the leaves before
-    the call (`dew.nn.linear.FusedSteps`: one launch, its state written once)."""
+    """A staged call's record of what each of its `tokens` steps, in place of some leaves after each token:
+    those a row keeps after its first accepted tokens are folded from the leaves before the call, in the
+    order the call wrote them (`kept_steps`; `dew.nn.linear.FusedSteps`: one launch, its state written once
+    and no output)."""
 
     @property
-    def names(self) -> tuple[str, ...]: ...
+    def tokens(self) -> int: ...
 
-    def folded(self, held: Mapping[str, jax.Array], kept: jax.Array) -> dict[str, jax.Array]: ...
+    def folded(self, leaves: tuple[jax.Array, ...], kept: jax.Array) -> tuple[jax.Array, ...]: ...
 
 
-def kept_steps(held: nn.Variable | Opening, record: FoldsSteps) -> None:
-    """Keep `record` in the `STAGED` collection of the module holding `held` (`STEPS`), the leaves it names
-    written after the call's last token alone (`kept`'s `folded`); a call that opened the cache keeps none,
-    as it writes none (`Opening`)."""
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class Folding:
+    """A module's kept steps (`STEPS`, `kept_steps`): `steps`, folding the leaves `names` in their order."""
+
+    steps: FoldsSteps
+    names: tuple[str, ...] = dataclasses.field(metadata={"static": True})
+
+
+def kept_steps(steps: FoldsSteps, finals: Mapping[str, tuple[nn.Variable | Opening, object]]) -> None:
+    """Write each of a staged call's `finals` (by its leaf's name: its variable and its value after the call's
+    last token alone) and keep `steps`, which fold them, in the `STAGED` collection of the module holding
+    them (`STEPS`): what a commit folds of each row's accepted tokens from the leaves before the call
+    (`committed`), the leaves declared once, here. A call that opened the cache keeps none, as it writes none
+    (`Opening`)."""
+    for name, (held, value) in finals.items():
+        _written(held, value, name, folded=True)
+    held = next(held for held, _ in finals.values())
     if isinstance(held, Opening):
         return
     if not held.scope.is_mutable_collection(STAGED):
         raise ValueError(f"a staged call keeps its tokens' steps in the {STAGED!r} collection, which this "
                          f"call holds immutable: apply it with {STAGED!r} mutable")
-    held.scope.put_variable(STAGED, STEPS, record)
+    held.scope.put_variable(STAGED, STEPS, Folding(steps, tuple(finals)))
 
 
 def committed(before: Mapping[str, object], after: Mapping[str, object], steps: Mapping[str, object],
@@ -377,7 +391,7 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
     its tokens' steps (`STEPS`, `FoldsSteps`) has the leaves they name folded from `before`'s, a scanned run's
     layer by layer."""
     stepped = dict(jax.tree_util.tree_flatten_with_path(steps)[0])
-    folded = _folded(before, steps, kept_tokens)
+    folded = _folded(before, after, steps, kept_tokens, whole)
 
     def keep(path: tuple[jax.tree_util.KeyEntry, ...], held, wrote):
         axis = row_axis(path)
@@ -399,29 +413,38 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
     return jax.tree_util.tree_map_with_path(keep, before, after)
 
 
-def _folded(before: Mapping[str, object], steps: Mapping[str, object], kept_tokens: jax.Array
-            ) -> dict[tuple, jax.Array]:
-    """Each leaf a module's kept steps (`STEPS`) name, by its path in `before`, folded from `before`'s leaves
-    over each row's `kept_tokens`: a scanned run's records and leaves a layer each, its layers leading."""
-    leaves = dict(jax.tree_util.tree_flatten_with_path(before)[0])
+def _folded(before: Mapping[str, object], after: Mapping[str, object], steps: Mapping[str, object],
+            kept_tokens: jax.Array, whole: jax.Array | None) -> dict[tuple, jax.Array]:
+    """Each leaf a module's kept steps (`STEPS`, `Folding`) fold, by its path in `before`: a row's `before`'s
+    where it keeps none of the call's tokens, `after`'s where it keeps them all or `whole` names it, and
+    otherwise folded from `before`'s over its `kept_tokens`, a launch run only where some row keeps a part
+    (a block whose rows accept all their tokens or none runs none), a scanned run's a layer at a time."""
+    befores, afters = (dict(jax.tree_util.tree_flatten_with_path(tree)[0]) for tree in (before, after))
     folded = {}
     for path, record in jax.tree_util.tree_flatten_with_path(
-            steps, is_leaf=lambda node: isinstance(node, FoldsSteps))[0]:
-        if not isinstance(record, FoldsSteps):
+            steps, is_leaf=lambda node: isinstance(node, Folding))[0]:
+        if not isinstance(record, Folding):
             continue
-        module = path[:-1]
-        paths = [(*module, jax.tree_util.DictKey(name)) for name in record.names]
-        held = {name: leaves[place] for name, place in zip(record.names, paths, strict=True)}
-        if row_axis(paths[-1]):
-            left = jax.lax.map(lambda layer: layer[0].folded(layer[1], kept_tokens), (record, held))
-        else:
-            left = record.folded(held, kept_tokens)
-        folded.update({place: left[name] for name, place in zip(record.names, paths, strict=True)})
+        paths = [(*path[:-1], jax.tree_util.DictKey(name)) for name in record.names]
+        held, left = (tuple(leaves[place] for place in paths) for leaves in (befores, afters))
+        axis = row_axis(paths[-1])
+        full = kept_tokens >= record.steps.tokens
+        full = full if whole is None else full | whole
+
+        def fold(record=record, held=held):
+            if axis:
+                return jax.lax.map(lambda layer: layer[0].folded(layer[1], kept_tokens), (record.steps, held))
+            return record.steps.folded(held, kept_tokens)
+
+        partial = jax.lax.cond(jnp.any((kept_tokens > 0) & ~full), fold, lambda left=left: left)
+        for place, was, wrote, part in zip(paths, held, left, partial, strict=True):
+            rows = (1,) * axis + (-1,) + (1,) * (jnp.ndim(was) - axis - 1)
+            folded[place] = jnp.where((kept_tokens == 0).reshape(rows), was,
+                                      jnp.where(full.reshape(rows), wrote, part.astype(was.dtype)))
     return folded
 
 
-def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = False,
-         folded: bool = False) -> None:
+def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = False) -> None:
     """Write `value` to the cache variable `held`, named `name`, which holds its dtypes and shapes as its
     holder's spec states (`Opened`), a leaf or a tree of them: a value of another is refused by the
     variable's name (`written_as`). Under a staged call (`staged`) a value after each token the call feeds,
@@ -429,8 +452,14 @@ def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = Fa
     after the call alone is refused, a rejected token's write left in it, but for a cursor (`ROW_CURSORS`)
     and a leaf `positioned`, written at its tokens' places behind the row's cursor or keyed by them (an
     index's keys, a compressor's pooled entries, a selection keyed by its origin), which the commit's cursor
-    sets back (`committed`), and a leaf `folded` from its module's kept steps (`kept_steps`). A variable the
-    call opened takes no write (`Opening`)."""
+    sets back (`committed`), and a leaf a module's kept steps fold (`kept_steps`). A variable the call opened
+    takes no write (`Opening`)."""
+    _written(held, value, name, positioned=positioned)
+
+
+def _written(held: nn.Variable | Opening, value, name: str, *, positioned: bool = False,
+             folded: bool = False) -> None:
+    """`kept`'s write, of a leaf a module's kept steps fold where `folded` (`kept_steps`)."""
     leaves, structure = jax.tree.flatten(held.value)
     written, written_structure = jax.tree.flatten(value)
     if written_structure != structure:

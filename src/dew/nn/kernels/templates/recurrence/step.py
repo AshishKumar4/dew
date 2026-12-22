@@ -188,11 +188,12 @@ def step(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: m
 
 
 def steps(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: mosaic.Family,
-          interpret: bool = False, last: bool = False):
+          interpret: bool = False, last: bool = False, outputs: bool = True):
     """`recurrence.steps`' launch on Mosaic GPU, over a state its shared memory holds a block of (`holds`):
     `(output [rows, S, Hv, Dv], the history after each token or None, the state after each token)`, each
     token `step`'s over the history and state the one before it left; with `last`, the history and the
-    state after the last token alone, an idle token's leaving them as they were, written once."""
+    state after the last token alone, an idle token's leaving them as they were, written once; without
+    `outputs` (a fold of a row's accepted tokens, `last`), no output, its tokens' norms and stores none."""
     rows, value_heads, key_width, value_width = shape = operands.state.shape
     block = _block(value_width)
     held = operands.state.dtype
@@ -200,12 +201,14 @@ def steps(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: 
     plan = _plan(key_width, rows * (value_heads // block.heads) * (value_width // block.columns),
                  _target(interpret), history, lambda halves: _shared(_scratch(hooks, shape, halves, held)))
     return _launched(hooks, operands, dtype=dtype, family=family, plan=plan, interpret=interpret,
-                     in_place=False, tokens=True, last=last)
+                     in_place=False, tokens=True, last=last, outputs=outputs)
 
 
-@tuning.lowered_once(("hooks", "dtype", "family", "plan", "interpret", "in_place", "tokens", "last"))
+@tuning.lowered_once(("hooks", "dtype", "family", "plan", "interpret", "in_place", "tokens", "last",
+                      "outputs"))
 def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: mosaic.Family,
-              plan: tuple[int, int], interpret: bool, in_place: bool, tokens: bool, last: bool = False):
+              plan: tuple[int, int], interpret: bool, in_place: bool, tokens: bool, last: bool = False,
+              outputs: bool = True):
     """`step`'s launch at `plan`, its warpgroups and residency (`_plan`), its state an operand it reads and
     writes where `in_place`, else an output of its own; or, over `tokens`, `steps`'. Lowered once a
     configuration (`tuning.lowered_once`), as a model's layers' identical steps share it."""
@@ -238,8 +241,9 @@ def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, fami
         rest = list(refs[len(names):])
         # In place, the state's ref the launch reads; else its own output.
         state_out = inputs['state'] if in_place else rest.pop(0)
-        moved, (out_ref, vectors, exchanged) = rest[:moving], rest[moving:moving + 3]
-        joining = rest[moving + 3:]
+        moved, rest = rest[:moving], rest[moving:]
+        out_ref = rest.pop(0) if outputs else None
+        (vectors, exchanged), joining = rest[:2], rest[2:]
         shared = joining.pop() if tokens else None
         partials, joined = joining if joining else (None, None)
         half = lax.axis_index("wg") if halves > 1 else 0
@@ -253,7 +257,7 @@ def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, fami
     history = ((jax.ShapeDtypeStruct((*left, *given['held'].shape), given['held'].dtype),)
                if hooks.conv is not None else ())
     out_type = (*(() if in_place else (jax.ShapeDtypeStruct((*left, *state.shape), state.dtype),)), *history,
-                jax.ShapeDtypeStruct((*lead, value_heads, value_width), out_dtype))
+                *((jax.ShapeDtypeStruct((*lead, value_heads, value_width), out_dtype),) if outputs else ()))
     launched = mosaic.kernel(entry, out_type=out_type,
                              grid=(rows, value_heads // block.heads, value_width // block.columns),
                              grid_names=("rows", "heads", "columns"), warpgroups=halves,
@@ -262,11 +266,13 @@ def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, fami
                              name="recurrence_steps" if tokens else "recurrence_step",
                              scratch=_scratch(hooks, state.shape, halves, state.dtype if tokens else None))
     if not in_place:
-        state_out, *moved, out = launched(active, *given.values())
-        return out, moved[0] if moved else None, state_out
-    given['state'] = jax.new_ref(state)
-    *moved, out = launched(active, *given.values())
-    return out, moved[0] if moved else None, jax.freeze(given['state'])
+        state_out, *moved = launched(active, *given.values())
+    else:
+        given['state'] = jax.new_ref(state)
+        moved = list(launched(active, *given.values()))
+        state_out = jax.freeze(given['state'])
+    out = moved.pop() if outputs else None
+    return out, moved[0] if moved else None, state_out
 
 
 JOINS = 3
@@ -443,8 +449,8 @@ def _program(hooks, inputs, active_ref, outputs, scratch, *, block: _Block, grou
              count: int | None, interpret: bool, last: bool = False):
     """A program's tokens in turn, `count` of them (`steps`) or the one (`step`, None): each's queries, keys
     and values (the conv's, `_Conv`, where the prologue takes one), each head's key vectors staged, its block
-    of the state stepped, its output and state stored, and the conv's history moved; an idle token's state
-    and history kept and its output zeros."""
+    of the state stepped, its output (where an `out_ref` takes one) and state stored, and the conv's history
+    moved; an idle token's state and history kept and its output zeros."""
     vectors, exchanged, halves, shared = scratch
     state_out, moved, out_ref = outputs
     first = lax.axis_index("heads") * block.heads
@@ -484,9 +490,10 @@ def _program(hooks, inputs, active_ref, outputs, scratch, *, block: _Block, grou
                               interpret=interpret) for p in range(block.heads)]
             mosaic.synced(interpret)
             out = _stepped(hooks, memory, value, vectors, token.per_head(writes), halves, interpret=interpret)
-            out = _epilogue(hooks, inputs, token, out, value, exchanged, dtype=out_ref.dtype,
-                            interpret=interpret)
-            halves.first(lambda: _put(out_ref, token, out))
+            if out_ref is not None:
+                out = _epilogue(hooks, inputs, token, out, value, exchanged, dtype=out_ref.dtype,
+                                interpret=interpret)
+                halves.first(lambda: _put(out_ref, token, out))
             if count is not None:
                 halves.met(interpret)
 
@@ -496,7 +503,9 @@ def _program(hooks, inputs, active_ref, outputs, scratch, *, block: _Block, grou
                 # An idle token's state as it came, where the next is an output of its own.
                 _walked_keys(span, lambda k: memory.tile(start + k),
                              lambda k, tile: memory.stored(start + k, tile))
-            halves.first(lambda: _put(out_ref, token, jnp.zeros((block.heads, block.columns), jnp.float32)))
+            if out_ref is not None:
+                halves.first(lambda: _put(out_ref, token,
+                                          jnp.zeros((block.heads, block.columns), jnp.float32)))
         return history
 
     history = None if conv is None else conv.held()
