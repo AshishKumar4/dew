@@ -234,7 +234,8 @@ def epoch(python: str, row_name: str, held: str, common: str, token: str,
 
 EPOCH_SECONDS = 30.0
 """The longest a recording run reads its rows' epochs before its pytest (`epochs_of`): what is left past it is
-read as `UNREAD`, its rows published green by no run."""
+read as `UNREAD`, its rows published green by no run. And the longest its reds' evidence holds back its
+verdict (running.py's `_record_and_flush`): a red whose evidence is not kept by then revokes on every tree."""
 
 
 def epochs_of(python: str, names: list[str], common: str, held: str, until: float) -> dict[str, str | None]:
@@ -254,34 +255,34 @@ def epochs_of(python: str, names: list[str], common: str, held: str, until: floa
 
 
 def begun(python: str, row_name: str, held: str, common: str, token: str, after: str | None = None,
-          fresh_only: bool = False, until: float | None = None, prior: str | None = None) -> str:
-    """A new epoch of row `row_name` on class `held` on these shared inputs, its fresh name written over the
-    epoch of ETag `after` (`epoch`; none: only where the row has none), and its name; `UNREAD` where the
-    Worker did not take it. Written only on that condition (If-Match, If-None-Match), so a write sent again
-    later, by a retry or by a connection that replays its request, never puts back an epoch a later one
-    replaced (review, 2026-11-12). A red run (`fresh_only` false) whose condition another write beat reads the
-    epoch again and begins the next after it, as it must revoke whatever stands; a green one gives up
-    (`UNREAD`): an epoch it did not read may be a red's. All within `until` where one is given. A red's
-    epoch names it after the reds of the epoch it replaces (`prior`, as read with `after`), back to their
-    base (`Epoch`).
+          fresh_only: bool = False, until: float | None = None, prior: Epoch | None = None,
+          name: str | None = None) -> str:
+    """A new epoch of row `row_name` on class `held` on these shared inputs, its name (`name`, else a fresh
+    one) written over the epoch of ETag `after` (`epoch`; none: only where the row has none), and its name;
+    `UNREAD` where the Worker did not take it. Written only on that condition (If-Match, If-None-Match), so a
+    write sent again later, by a retry or by a connection that replays its request, never puts back an epoch a
+    later one replaced (review, 2026-11-12). A red run (`fresh_only` false) whose condition another write beat
+    reads the epoch again and begins the next after it, as it must revoke whatever stands, unless that write
+    was its own, its answer lost; a green one gives up (`UNREAD`): an epoch it did not read may be a red's.
+    All within `until` where one is given. A red's epoch names it after the reds of the epoch it replaces
+    (`prior`, as read with `after`), back to their base (`Epoch`).
     """
+    name = name or uuid.uuid4().hex
     for attempt in range(RECORD_TRIES * 2):
         if attempt:
             if until is not None and time.monotonic() + min(2 ** attempt, 8) / 4 >= until:
                 return UNREAD
             time.sleep(min(2 ** attempt, 8) / 4)
-        name = uuid.uuid4().hex
         condition = {"If-Match": after} if after is not None else {"If-None-Match": "*"}
         body: dict[str, object] = {"epoch": name}
         if not fresh_only and prior is not None:
-            before = tuple(getattr(prior, "reds", ()))
-            reds = [*before, name]
-            base = getattr(prior, "base", None) if before else str(prior)
+            reds = [*prior.reds, name]
+            base = prior.base if prior.reds else str(prior)
             if len(reds) > RED_CHAIN:
                 base, reds = reds[-RED_CHAIN - 1], reds[-RED_CHAIN:]
             body.update(base=base, reds=reds)
-        if prior is not None and (kept_gens := getattr(prior, "outbox_gens", ())):
-            body["outbox_gens"] = list(kept_gens)
+        if prior is not None and prior.outbox_gens:
+            body["outbox_gens"] = list(prior.outbox_gens)
         try:
             with store(token).request("PUT", epoch_key(python, row_name, held, common), headers=condition,
                                       body=json.dumps(body).encode(), until=until):
@@ -293,6 +294,8 @@ def begun(python: str, row_name: str, held: str, common: str, token: str, after:
                 prior, after = epoch(python, row_name, held, common, token, until)
             except Unread:
                 return UNREAD
+            if prior is not None and name in (prior, *prior.reds):
+                return name
         except (r2.R2Error, ValueError) as error:
             print(f"the test cache did not take a new epoch of {row_name}: {error}", file=sys.stderr)
             if not isinstance(error, r2.Unavailable):
@@ -300,16 +303,16 @@ def begun(python: str, row_name: str, held: str, common: str, token: str, after:
     return UNREAD
 
 
-def revoked(python: str, row_name: str, held: str, common: str, token: str) -> str:
-    """A red run's revocation of row `row_name` on class `held` (`begun`): its next epoch begun over the one
-    read, whatever the time, or, where that read went unanswered, as where none stands, whose conflict with
-    the one that does reads it again (`begun`), so one dropped read never leaves an earlier green standing.
-    The new epoch's name; `UNREAD` where the Worker took none."""
+def revoked(python: str, row_name: str, held: str, common: str, token: str, name: str) -> str:
+    """A red run's revocation of row `row_name` on class `held` (`begun`): its next epoch, `name`, begun over
+    the one read, whatever the time, or, where that read went unanswered, as where none stands, whose conflict
+    with the one that does reads it again (`begun`), so one dropped read never leaves an earlier green
+    standing. The new epoch's name; `UNREAD` where the Worker took none."""
     try:
         prior, tag = epoch(python, row_name, held, common, token)
     except Unread:
         prior, tag = None, None
-    return begun(python, row_name, held, common, token, after=tag, prior=prior)
+    return begun(python, row_name, held, common, token, after=tag, prior=prior, name=name)
 
 
 MISSED = {"unread": "its records were not read", "shared": "no green run on these shared inputs",
