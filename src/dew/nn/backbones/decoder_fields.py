@@ -324,7 +324,7 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
             "copies through the layers, so a model has one or the other")
     _streams(model)
     _cross_attention(model)
-    _dex(model)
+    refuse_dex(model)
     _gate_and_values(model)
     if model.swiglu_limit is not None and model.swiglu_limit <= 0:
         raise ValueError(
@@ -343,7 +343,7 @@ def softmax_attention_layers(model: CausalTransformer) -> frozenset[int]:
                      if isinstance(model.mixer_of(index), HeadOutputs))
 
 
-def _dex(model: CausalTransformer):
+def refuse_dex(model: CausalTransformer):
     """Raise `ValueError` where DEX names a layer this model lacks or one whose mixer is no softmax
     attention, which takes no differential (`softmax_attention_layers`)."""
     if model.dex is None:
