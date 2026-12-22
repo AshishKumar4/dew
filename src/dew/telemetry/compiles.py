@@ -146,9 +146,6 @@ class _CompileThread(threading.local):
     outcome: str | None = None
 
 
-_held = _CompileThread()
-
-
 class CacheReads:
     """Count JAX cache requests, hits and writes, retaining each thread's pending lookup outcome."""
 
@@ -224,11 +221,6 @@ def _listening() -> None:
             jax.monitoring.register_event_listener(_reads.event)
             jax.monitoring.register_event_duration_secs_listener(_heard)
             _listener.append(True)
-
-
-def in_executable_only() -> bool:
-    """Whether the current thread is inside an `executable_only` block forbidding new JAX traces."""
-    return _cache.in_executable_only()
 
 
 @contextlib.contextmanager
