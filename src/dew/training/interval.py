@@ -19,13 +19,13 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
-from typing import Any, NamedTuple, Protocol, runtime_checkable
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.batch import CONSUMED_COUNT, TOKENS, TRAINING_FLOPS, Batch, ConsumedCount
+from dew.batch import CONSUMED_COUNT, TOKENS, TRAINING_FLOPS, Batch, ConsumedCount, Settled
 from dew.checkpoints._step_records import (
     COMMITTED_TOKENS,
     CONSUMED_COMMITTED,
@@ -293,7 +293,7 @@ class Interval:
     """`consumed` before the latest step."""
     consumed_committed: int = 0
     """`consumed` at the run's last update boundary (`FitRun.committed_examples`)."""
-    watched: collections.deque[tuple[int, _Settled]] = dataclasses.field(default_factory=collections.deque)
+    watched: collections.deque[tuple[int, Settled]] = dataclasses.field(default_factory=collections.deque)
     """The taken steps whose loss was not computed at their take, in order, which the loop looks at as it
     steps until it sees each done (`seen`)."""
     finished: dict[int, float] = dataclasses.field(default_factory=dict)
@@ -303,7 +303,7 @@ class Interval:
     noting: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False, compare=False)
     """Held by the loop as it notes a step done (`seen`) and by the writer's reader as it ends a log's
     interval (`retired`), so a step is noted before its log's read ends the interval or not at all."""
-    watching: Callable[[int, _Settled], None] | None = dataclasses.field(default=None, repr=False,
+    watching: Callable[[int, Settled], None] | None = dataclasses.field(default=None, repr=False,
                                                                           compare=False)
     """Where each watched step is handed as the loop watches it (`LogWriter.watch`): a thread that waits on
     each in order and notes when it finished (`noted`), so no commit finishes unseen between the loop's last
@@ -347,7 +347,7 @@ class Interval:
             with self.watch.turned:
                 self.watch.turned.wait_for(lambda: self.watch.through >= step)
 
-    def watched_step(self, step: int, loss: _Settled) -> None:
+    def watched_step(self, step: int, loss: Settled) -> None:
         """Watch `step`, its loss not computed at its take: the loop looks at it as it steps (`seen`) and
         the watching thread waits on it (`watching`)."""
         self.watched.append((step, loss))
@@ -397,7 +397,7 @@ class Interval:
         if self.window > 1 and committed is not None:
             self.tallies.append(Tally(self.since_log, self.samples, self.computed, self.flops, self.waited,
                                       self.compiling))
-            if isinstance(loss, _Settled):
+            if isinstance(loss, Settled):
                 self.watched_step(step, loss)
             self.seen()
 
@@ -493,7 +493,7 @@ class Interval:
                 leaf.copy_to_host_async()
         self.seen()
         done = None
-        if isinstance(loss, _Settled):
+        if isinstance(loss, Settled):
             if loss.is_ready():
                 # Every watched step before it finished first, noted no later than it.
                 self.seen(through=step)
@@ -618,14 +618,6 @@ def copied(state: TrainState) -> tuple[jax.Array | None, jax.Array | None]:
     return held(rate, scale, grouped=state.inner is not None)
 
 
-@runtime_checkable
-class _Settled(Protocol):
-    """An array that says, without waiting, whether its value is computed.
-    JAX's arrays do (`is_ready`), though `jax.Array` does not declare it."""
-
-    def is_ready(self) -> bool: ...
-
-
 Number = jax.Array | np.ndarray
 """One number a log reads: on the devices until the read, on the host after it."""
 
@@ -695,7 +687,7 @@ class Taken(NamedTuple):
 
     def ready(self) -> bool:
         """Whether the read would not wait on the devices."""
-        return all(leaf.is_ready() for leaf in jax.tree.leaves(self.reading) if isinstance(leaf, _Settled))
+        return all(leaf.is_ready() for leaf in jax.tree.leaves(self.reading) if isinstance(leaf, Settled))
 
     def read(self, display: TrainingDisplay, since: float | None
              ) -> tuple[Reading, float, float, Closed | None]:

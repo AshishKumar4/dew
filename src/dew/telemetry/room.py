@@ -41,7 +41,8 @@ def workspace_share(headroom: int | None, terms: tuple[int, int, int] | None) ->
 
 
 def spare_bytes(devices: Sequence, memory: Sequence[Mapping[str, int]], beside: int,
-                temporaries: int, *, placed: bool = True, ceiling: bool = False) -> int | None:
+                temporaries: int, *, placed: bool = True, ceiling: bool = False,
+                grows: Sequence[int | None] | None = None) -> int | None:
     """The bytes the tightest of `devices` has to spare for a compiled program at a fixed reading of their
     allocators, `memory` (`dew._devices.device_memory`), None where one states none: the least, over
     `devices`, of two margins. XLA takes a step's temporaries in one allocation, after the bytes placed
@@ -51,12 +52,15 @@ def spare_bytes(devices: Sequence, memory: Sequence[Mapping[str, int]], beside: 
     (`placeable_beside`); with the temporaries they need the free bytes in all (`available`). A search that
     builds what its step builds before it runs reads where those landed (copies built after a reading took
     the one block the temporaries were admitted to by it). Where the state is not `placed` yet, placing it
-    reshapes the blocks, so the free bytes in all judge the temporaries too."""
+    reshapes the blocks, so the free bytes in all judge the temporaries too. What each device's pool can
+    still take (`unclaimed`) is asked of its driver, but where the caller read it with `memory` (`grows`)."""
     if not stated(memory):
         return None
+    if grows is None:
+        grows = [None if ceiling else unclaimed(device, held)
+                 for device, held in zip(devices, memory, strict=True)]
     margins = []
-    for device, held in zip(devices, memory, strict=True):
-        free = None if ceiling else unclaimed(device, held)
+    for held, free in zip(memory, grows, strict=True):
         block = placeable_beside(held, free, beside) if placed else available(held, free)
         margins.append(min(block - temporaries, available(held, free) - beside - temporaries))
     return min(margins)

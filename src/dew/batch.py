@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -37,6 +37,14 @@ Besides the arrays a step consumes, a batch can hold the prepared text inputs
 of a language run, the file paths a video corpus loads lazily, the integer
 row counts a packer keeps and the record lists a mixture reads. A narrower
 value type would be wrong about what `dew.data` already builds."""
+
+
+@runtime_checkable
+class Settled(Protocol):
+    """An array that says, without waiting, whether its value is computed.
+    JAX's arrays do (`is_ready`), though `jax.Array` does not declare it."""
+
+    def is_ready(self) -> bool: ...
 
 
 def merge(tree: Variables, overlay: Variables) -> Variables:

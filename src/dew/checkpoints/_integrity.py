@@ -84,13 +84,14 @@ def _held_marks(leaves: list[jax.Array], pinned: bool) -> np.ndarray:
     return np.asarray(jax.device_get(_marks(leaves).addressable_data(0)))
 
 
-def _digest(tree) -> str:
+def _digest(tree, *, alone: bool = False) -> str:
     """The SHA-256 of `tree`'s paths, shapes, dtypes and each leaf's marks (`_marks`), taken of the bytes as
     stored, whatever dtypes JAX allows now. The device leaves are marked in one call a set of devices they
     sit on (a stage-local run's rows sit on their own stage's, `dew.training.stages`). A host array is
     marked on the host, so a float64 leaf restored with x64 off has the digest it was saved with. A device
     leaf in host memory is marked on the devices one leaf at a time, so no more than one is copied off the
-    host at once."""
+    host at once. Every process of the job digests a tree together, but one a process holds `alone`, on its
+    own devices, which it asks no other of."""
     flat = jax.tree_util.tree_flatten_with_path(tree)[0]
     # The plan: each set of devices' device-memory leaves marked in one call, each host-memory leaf alone.
     plan: list[tuple[frozenset, list[int], bool]] = []
@@ -104,9 +105,11 @@ def _digest(tree) -> str:
     # Each part's marks where its leaves are held, every process taking those it holds none of from one that
     # holds them, in one round where some part spans fewer than every process (a stage of one process's
     # devices, `dew.training.stages`): every process digests the tree alike.
-    reads = read_by_holders([_held_marks([flat[index][1] for index in indices], pinned).tolist()
-                             if flat[indices[0]][1].sharding.addressable_devices else None
-                             for _, indices, pinned in plan], [devices for devices, _, _ in plan])
+    held = [_held_marks([flat[index][1] for index in indices], pinned).tolist()
+            if flat[indices[0]][1].sharding.addressable_devices else None for _, indices, pinned in plan]
+    # A tree one process holds alone lies on its own devices, each part read here.
+    reads = ([read for read in held if read is not None] if alone
+             else read_by_holders(held, [devices for devices, _, _ in plan]))
     marks = {index: np.asarray(mark, np.uint32) for (_, indices, _), read in zip(plan, reads, strict=True)
              for index, mark in zip(indices, read, strict=True)}
     digest = hashlib.sha256()
