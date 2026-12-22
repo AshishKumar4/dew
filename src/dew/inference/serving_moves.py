@@ -100,7 +100,7 @@ def moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], ja
     # A leaf placed as its target is, in the default layout, stays as it is: none of it moves, nor is gathered
     # to every host. Every process finds the same, its leaves' global placements its peers'.
     moving = [index for index, (leaf, target) in enumerate(zip(leaves, targets, strict=True))
-              if _laid_apart(leaf) or not leaf.sharding.is_equivalent_to(target, leaf.ndim)]
+              if _reordered(leaf.format.layout) or not leaf.sharding.is_equivalent_to(target, leaf.ndim)]
     if not moving:
         return tree
     placed, direct, crossing = list(leaves), [], []
@@ -110,7 +110,7 @@ def moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], ja
         alone = _within_one_process(leaf.sharding, target)
         if not alone and not _held_where_placed(leaf.sharding, target, leaf.shape):
             crossing.append(index)
-        elif _laid_apart(leaf):
+        elif _reordered(leaf.format.layout):
             # A copy between devices keeps the layout its source lies in: the default one is made first, a
             # leaf at a time, each gone once it has arrived.
             plain = jax.device_put(leaf, Format(None, leaf.sharding))
@@ -127,7 +127,8 @@ def moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], ja
         # Gathered under the mesh the leaves lie on, whatever mesh the caller traces under; a process's own
         # arrays lie on none.
         held = [leaves[index] for index in crossing]
-        meshes = [leaf.sharding.mesh for leaf in held if isinstance(leaf.sharding, NamedSharding)]
+        meshes = [leaf.sharding.mesh for leaf in held if isinstance(leaf.sharding, NamedSharding)
+                  and isinstance(leaf.sharding.mesh, Mesh)]
         with jax.set_mesh(meshes[0]) if meshes else contextlib.nullcontext():
             home = collective_host(held, phase=phase)
         for index, value in zip(crossing, home, strict=True):
@@ -142,10 +143,9 @@ def _within_one_process(*placements: Sharding) -> bool:
     return len({device.process_index for placement in placements for device in placement.device_set}) == 1
 
 
-def _laid_apart(leaf: jax.Array) -> bool:
-    """Whether `leaf` lies with its axes in another order than their own."""
-    layout = leaf.format.layout
-    return isinstance(layout, Layout) and layout.major_to_minor != tuple(range(leaf.ndim))
+def _reordered(layout: Layout | None) -> bool:
+    """Whether an array of `layout` lies with its axes in another order than their own."""
+    return layout is not None and layout.major_to_minor != tuple(range(len(layout.major_to_minor)))
 
 
 type Region = tuple[tuple[int, int], ...]

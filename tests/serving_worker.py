@@ -164,6 +164,12 @@ def mode_moved(args) -> dict:
              "parts cut and joined": (P("process", "device"), rows, "device"),
              "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device"),
              "laid by columns": (rows, rows, "device")}
+
+    def axes(array: jax.Array) -> tuple[int, ...] | None:
+        """The order `array`'s axes lie in, None where its device states none."""
+        layout = array.format.layout
+        return layout.major_to_minor if isinstance(layout, Layout) else None
+
     found = {}
     for name, (lies, asked, memory) in moves.items():
         if jax.process_index() and name not in ("across processes", "laid by columns"):
@@ -172,12 +178,12 @@ def mode_moved(args) -> dict:
                                              lambda part: values[part])
         if name == "laid by columns":
             array = jax.device_put(array, Format(Layout((1, 0)), array.sharding))
-            assert array.format.layout.major_to_minor == (1, 0)
+            assert axes(array) == (1, 0)
         placement = NamedSharding(target, asked, memory_kind=memory)
         (arrived,) = moved([array], placement, phase=name)
         found[name] = arrived.sharding == placement and all(
-            shard.data.format.layout.major_to_minor == (0, 1)
-            and np.array_equal(shard.data, values[shard.index]) for shard in arrived.addressable_shards)
+            axes(shard.data) == (0, 1) and np.array_equal(shard.data, values[shard.index])
+            for shard in arrived.addressable_shards)
     return found
 
 
