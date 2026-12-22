@@ -610,26 +610,26 @@ def test_an_auto_loops_ladder_keeps_its_passes_whole_then_spans_then_recomputes_
     start, spanned, whole, rung = climbed(auto, 3)
     assert (start.loop.checkpoints, spanned.loop.checkpoints, whole.loop.checkpoints) == (False, True, True)
     assert spanned.remat == dataclasses.replace(minimal, spanned_local=True) and whole.remat == minimal
-    assert rung.loop.planned_remat is True and rung.remat == plain.recompute_more().remat
+    assert rung.loop.planned_remat == "whole" and rung.remat == plain.recompute_more().remat
     records = [place.recompute_record() for place in (start, spanned, whole, rung)]
     assert len({repr(record) for record in records}) == 4 and records[0] == plain.recompute_record(), records
     assert start.restore_recompute(records[2]) == whole
-    assert start.restore_recompute(records[3]).loop.planned_remat is True
-    # A run stating its rung moves its passes alone: to each pass recomputed whole, on its own rung.
-    assert same_rungs([whole], [start])
-    assert not same_rungs([spanned], [start]) and not same_rungs([rung], [start])
+    assert start.restore_recompute(records[3]) == rung
+    # A run stating its rung moves its passes alone, its layers' rung theirs.
+    assert same_rungs([spanned], [start]) and same_rungs([whole], [start]) and not same_rungs([rung], [start])
     for stated in (plain, plain.clone(loop=Loop(steps=2, remat=True))):
         assert stated.recompute_more() == stated.clone(remat=plain.recompute_more().remat)
         assert stated.recompute_record() == plain.recompute_record()
     unlisted = auto.clone(remat=None)
-    assert unlisted.recompute_more() == unlisted.clone(loop=Loop(steps=2, remat="auto", planned_remat=True))
+    whole_passes = Loop(steps=2, remat="auto", planned_remat="whole")
+    assert unlisted.recompute_more() == unlisted.clone(loop=whole_passes)
 
 
 def test_an_auto_loop_unsearched_keeps_its_passes_whole_and_recomputed_replays_its_block():
     """A looped decoder's training step (two passes of two layers, a save-list rung): under
     `Loop(remat="auto")` unsearched it keeps each pass whole, its compiled step issuing as many dots as with
-    the loop's remat off, and fewer than where its search recomputes each pass (`planned_remat=True`), which
-    replays each pass's layers before their own rung replays them again (row 17771)."""
+    the loop's remat off, and fewer than where its search recomputes each pass (`planned_remat="whole"`),
+    which replays each pass's layers before their own rung replays them again (row 17771)."""
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.backbones.decoder_stack import Loop
 
@@ -648,5 +648,5 @@ def test_an_auto_loop_unsearched_keeps_its_passes_whole_and_recomputed_replays_i
         return text.count(" dot(") + text.count("custom-call(")
 
     off, auto, whole = (dots(Loop(steps=2, remat=remat, planned_remat=planned))
-                        for remat, planned in ((False, None), ("auto", None), ("auto", True)))
+                        for remat, planned in ((False, None), ("auto", None), ("auto", "whole")))
     assert auto == off < whole, (off, auto, whole)

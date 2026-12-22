@@ -47,19 +47,20 @@ def passes_more[D: CausalTransformer](decoder: D) -> D | None:
     its loop is no `auto` one or recomputes each pass whole already: from passes kept whole, each pass
     recomputed with its sub-blocks spanned (`RematPolicy.spanned_local`, each replayed once outside its
     layers' checkpoint, where a pass recomputed whole replays its layers twice: once to recover their inputs,
-    again in their backwards) where its layers recompute by a save list, else each pass recomputed whole;
-    from spanned sub-blocks, each pass recomputed whole, its layers' own rung as it stood (row 17771)."""
+    again in their backwards) where its layers recompute by a save list not spanned already, else each pass
+    recomputed whole; from spanned sub-blocks, each pass recomputed whole, its layers' rung as it stood
+    before them (row 17771). Its layers' rung stays theirs throughout (`record`'s)."""
     loop, policy = decoder.loop, decoder.remat
-    if loop is None or loop.remat != "auto" or loop.planned_remat is True:
+    if loop is None or loop.remat != "auto" or loop.planned_remat == "whole":
         return None
     if loop.planned_remat == "spanned":
         assert isinstance(policy, RematPolicy)
-        return decoder.clone(loop=dataclasses.replace(loop, planned_remat=True),
+        return decoder.clone(loop=dataclasses.replace(loop, planned_remat="whole"),
                              remat=dataclasses.replace(policy, spanned_local=False))
-    if isinstance(policy, RematPolicy) and policy.listed:
+    if isinstance(policy, RematPolicy) and policy.listed and not policy.spanned_local:
         return decoder.clone(loop=dataclasses.replace(loop, planned_remat="spanned"),
                              remat=dataclasses.replace(policy, spanned_local=True))
-    return decoder.clone(loop=dataclasses.replace(loop, planned_remat=True))
+    return decoder.clone(loop=dataclasses.replace(loop, planned_remat="whole"))
 
 
 def more[D: CausalTransformer](decoder: D) -> D | None:
@@ -111,11 +112,15 @@ def offloaded[D: CausalTransformer](decoder: D) -> D | None:
 def record(decoder: CausalTransformer) -> JSON:
     """The decoder's place as a checkpoint records it: its rung's record (`remat_record`), beside its `auto`
     loop's resolved passes where a search resolved them (`Loop.planned_remat`), as `{"rung": ..., "passes":
-    ...}`; its rung's alone otherwise, as every record before them."""
-    rung, loop = remat_record(decoder.remat), decoder.loop
+    ...}`, the rung its layers' apart from the sub-blocks the passes span (`passes_more`); its rung's alone
+    otherwise, as every record before them."""
+    policy, loop = decoder.remat, decoder.loop
     if loop is None or loop.remat != "auto" or loop.planned_remat is None:
-        return rung
-    return {"rung": rung, "passes": loop.planned_remat}
+        return remat_record(policy)
+    if loop.planned_remat == "spanned":
+        assert isinstance(policy, RematPolicy)
+        policy = dataclasses.replace(policy, spanned_local=False)
+    return {"rung": remat_record(policy), "passes": loop.planned_remat}
 
 
 def rung_of(record: JSON) -> JSON:
@@ -167,16 +172,16 @@ def restored[D: CausalTransformer](decoder: D, record: JSON) -> D:
     decoder at it as a shape's earlier record left it. A save list a fit's walk kept more names beside is
     restored as itself, at its base's place (`standing`), every field it records its own (`remat_record`):
     one off the ladder (`RematPolicy.spanned_local`) leaves the decoder as it is. A record of an `auto` loop's
-    passes (`record`) moves them to the recorded place where it lies past the decoder's own (`passes_more`),
-    then restores its rung so."""
+    passes (`record`) restores its rung so, then moves the passes to the recorded place where it lies past
+    the decoder's own (`passes_more`), as the climb moved them before the rungs above."""
     if isinstance(record, dict) and set(record) == {"rung", "passes"}:
-        order = (None, "spanned", True)
-        moved = decoder
+        order = (None, "spanned", "whole")
+        moved = restored(decoder, record["rung"])
         while (moved.loop is not None and moved.loop.remat == "auto"
-               and order.index(moved.loop.planned_remat or None) < order.index(record["passes"] or None)
+               and order.index(moved.loop.planned_remat) < order.index(record["passes"])
                and (step := passes_more(moved)) is not None):
             moved = step
-        return restored(moved, record["rung"])
+        return moved
 
     def rank(policy: RematPolicy | None) -> int | None:
         stands = standing(policy)

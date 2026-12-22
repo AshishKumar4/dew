@@ -1323,14 +1323,15 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def ladder(self, start: Rung, narrow: bool, ns_group: int | None, *, remat_set: bool,
                defaults: Sequence[tuple[bool, bool]]) -> list[list[Rung]]:
         """Group unasked head and XLA alternatives by increasing remat, restoring the objective
-        afterwards. A user-pinned policy allows only the head changes within that policy, and the places its
-        `auto` loops' passes move to on its rungs (`keeping.same_rungs`, row 17771)."""
+        afterwards. A user-pinned policy allows only the head changes within that policy, and, short of a run
+        recomputing nothing ("none"), the places its `auto` loops' passes move to on its rungs
+        (`keeping.same_rungs`, row 17771)."""
         tiers = self.tiers(start, defaults)
         self.at(start)
         places = [Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)]
         while recompute_more(self.objective, self.base) and not self.past_selective():
             place = Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)
-            if remat_set and not keeping.same_rungs(place.modules, start.modules):
+            if remat_set and (self.remat == "none" or not keeping.same_rungs(place.modules, start.modules)):
                 continue
             places.append(place)
         ladder: list[list[Rung]] = []

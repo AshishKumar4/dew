@@ -428,11 +428,11 @@ class Loop:
     exit_gate: bool = False
     layers: tuple[int, int] | None = None
     remat: bool | Literal["auto"] = dataclasses.field(default=False, metadata={RUNS: True})
-    planned_remat: bool | Literal["spanned"] | None = dataclasses.field(default=None, repr=False,
-                                                                         metadata={RUNS: True})
-    """An `auto` `remat`'s resolution, its run's fit search's (`decoder_recompute.more`): passes recomputed
-    whole where True, recomputed with their sub-blocks spanned where 'spanned', kept whole where False or
-    None (no search resolved it). Unset beside any other `remat`."""
+    planned_remat: Literal["spanned", "whole"] | None = dataclasses.field(default=None, repr=False,
+                                                                          metadata={RUNS: True})
+    """An `auto` `remat`'s resolution, its run's fit search's (`decoder_recompute.more`): each pass
+    recomputed with its sub-blocks spanned ('spanned') or whole ('whole'), kept whole where None (no search
+    moved it). Unset beside any other `remat`."""
     reinject: bool = False
     shared_cache: bool = False
     implicit: bool = False
@@ -538,7 +538,7 @@ class Loop:
     def checkpoints(self) -> bool:
         """Whether a training step recomputes each pass whole (`spanned.recomputed_pass`): its `remat` says
         so, or an `auto` one's resolution (`planned_remat`) does."""
-        return self.remat is True or (self.remat == "auto" and self.planned_remat in (True, "spanned"))
+        return self.remat is True or (self.remat == "auto" and self.planned_remat is not None)
 
     @property
     def counted_per_call(self) -> bool:
@@ -654,6 +654,9 @@ class Loop:
             raise ValueError(f"a loop runs its stack at least once, got steps={self.steps}")
         if self.remat not in (False, True, "auto"):
             raise ValueError(f"a loop's remat is a bool or 'auto', got {self.remat!r}")
+        if self.planned_remat not in (None, "spanned", "whole"):
+            raise ValueError(f"a loop's planned_remat is 'spanned', 'whole' or None, got "
+                             f"{self.planned_remat!r}")
         if self.planned_remat is not None and self.remat != "auto":
             raise ValueError(f"planned_remat resolves an 'auto' remat, got it beside remat={self.remat!r}")
         if self.sampler not in SAMPLERS:
@@ -1546,17 +1549,13 @@ class PipelineStage(nn.Module):
     @nn.compact
     def __call__(self, x, per_layer_input=None, attention_metadata=None, *, train: bool | None = None,
                  decode: bool = False, kv_store=None, prior_bank=None,
-                 layer_slice: tuple[int, int] | None = None):
+                 running: tuple[tuple[int, int], ...] | None = None):
+        """`running`, the run of its groups it runs alone, a spanned replay's chunk (`spanned._chunk_slices`,
+        whole groups in order); all of them where None."""
         # A period's scan hands it the publications its layers read (`_run_store`): its layers repeat, so
         # none of them provides one, and they leave none; a pipeline's stage is handed none.
-        groups = self.groups
-        if layer_slice is not None:
-            start, stop = layer_slice
-            if len(self.groups) != len(self.specs) or any(count != 1 for _, count in self.groups):
-                raise ValueError("layer_slice requires singleton stage groups")
-            groups = self.groups[start:stop]
         # Singleton layers and scanned runs alike are built from this stage's own indices.
-        return run_stack(self.layers, self._block, self.specs, groups, x,
+        return run_stack(self.layers, self._block, self.specs, self.groups if running is None else running, x,
                          train=self.train if train is None else train, decode=decode, kv_store=kv_store,
                          per_layer_input=per_layer_input, attention_metadata=attention_metadata,
                          prior_bank=prior_bank, publishes=False)

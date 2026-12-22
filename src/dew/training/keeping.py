@@ -20,6 +20,7 @@ from jax.core import ShapedArray
 
 from dew.nn import programs
 from dew.nn.backbones.decoder_block import RematPolicy, Rematted
+from dew.nn.backbones.decoder_recompute import rung_of
 from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
 from dew.nn.protocols import RecomputeStatement, Recomputing, StatesRecompute
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, RESIDUALS, Residual, offered_p
@@ -542,8 +543,6 @@ def same_rungs(modules: Sequence[nn.Module], start: Sequence[nn.Module]) -> bool
     (`Recomputing.recompute_record`) the same but for an `auto` loop's passes
     (`decoder_recompute.rung_of`), which a run stating its rung leaves to its search (row 17771); every other
     module the same."""
-    from dew.nn.backbones.decoder_recompute import rung_of
-
     def rungs(each: Sequence[nn.Module]) -> list:
         return [rung_of(module.recompute_record()) if isinstance(module, Recomputing) else module
                 for module in each]
