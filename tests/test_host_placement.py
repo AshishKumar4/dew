@@ -554,16 +554,18 @@ def test_a_residual_read_training_pass_leaves_a_layers_lookup_table_in_host_memo
 
 
 def fit_three_steps(objective, layout: Layout, checkpoints: Checkpoints | None = None,
-                    devices: int | None = None, rows: int | None = None, **options):
-    """`objective` trained three steps of SGD on `rows` rows (a row a device where None) of fixed tokens,
-    placed by `layout` over `devices` devices split by fsdp (every device where None), saving into
-    `checkpoints` where given, `options` the fit's."""
+                    devices: int | None = None, rows: int | None = None, optimizer=None,
+                    accumulation: int = 1, **options):
+    """`objective` trained three steps of `optimizer` (SGD where None) on `rows` rows (a row a device where
+    None) of fixed tokens, each update of `accumulation` microbatches, placed by `layout` over `devices`
+    devices split by fsdp (every device where None), saving into `checkpoints` where given, `options` the
+    fit's."""
     rows = (jax.device_count() if devices is None else devices) if rows is None else rows
     tokens = (np.arange(8 * rows).reshape(rows, 8) % VOCAB).astype(np.int32)
     data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=rows, batch=rows)
     mesh = MeshSpec() if devices is None else MeshSpec(fsdp=devices).build(jax.devices()[:devices])
-    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3), checkpoints=checkpoints, mesh=mesh,
-                      advanced=TrainerAdvanced(layout=layout))
+    trainer = Trainer(objective, optimizer or optax.sgd(0.1), key=jax.random.key(3), checkpoints=checkpoints,
+                      mesh=mesh, accumulation=accumulation, advanced=TrainerAdvanced(layout=layout))
     return trainer.fit(data, steps=3, log_every=3, **options)
 
 
@@ -753,19 +755,124 @@ def test_a_host_table_two_processes_hold_parts_of_is_padded_with_every_row_it_ho
     assert [report["held"] for report in reports] == [True, True]
 
 
-def test_a_fit_keeping_a_trained_lookup_table_in_host_memory_is_refused_naming_it():
-    """A run that trains its n-gram table, its layout keeping that table in host memory, is refused as its
-    step is placed, a layout it does not run (`LayoutRefused`): its layers read a table there by its rows,
-    and the step's gradient of it lies on the device (row 19525), where the step failed on its gradient's
-    memory space."""
-    from dew.mesh import LayoutRefused
+def trained_engram_run():
+    """`looked_up_model`'s engram decoder trained whole, its n-gram table of 168 rows among the parameters
+    the run trains, and the layout that keeps that table in host memory, by its path."""
     from dew.objectives.lm import LMObjective
 
     model, variables, _, tables = looked_up_model("engram")
-    objective = LMObjective(model, 7, variables=variables, ema_decay=None)
-    layout = dataclasses.replace(DEVICE, host_parameters=("/".join(("params", *tables[0])),))
+    table = ("params", *tables[0])
+    layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
+    return LMObjective(model, 7, variables=variables, ema_decay=None), layout, table
+
+
+def table_copies(opt_state, table) -> list:
+    """The leaves of `opt_state` that copy `table` (its moments), by the path they end in."""
+    from dew.nn.sharding import parameter_path
+
+    return [leaf for path, leaf in jax.tree_util.tree_flatten_with_path(opt_state)[0]
+            if tuple(parameter_path(path))[-(len(table) - 1):] == table[1:]]
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("spec, accumulation", [("adamw", 1), ("muon", 1), ("adamw", 2)])
+def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory_beside_it(
+        spec, accumulation):
+    """A run that trains its n-gram table of 168 rows, its layout keeping the table in host memory over five
+    devices that hold it padded to 170 rows (row 19475), by a clipped AdamW with weight decay, or Muon, whose
+    AdamW updates the table, each update of one microbatch or two: its table's gradient added into its rows
+    on the host, pooled over the window there, and its update taken there, clipped by the whole gradient's
+    norm (row 19525: a trained table in host memory was refused), it trains as the run with the table on
+    the device does; the table and its moments lie in host memory, split 34 rows a device, its own rows the
+    device run's and the rows past them zero."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.optim import AdamW, Muon, OptimConfig
+
+    objective, layout, table = trained_engram_run()
+    made = {"adamw": AdamW(weight_decay=0.1), "muon": Muon(weight_decay=0.1, adam_weight_decay=0.1)}[spec]
+    config = OptimConfig(optimizer=made, lr=0.05, clip=0.5)
+    resident, hosted = (fit_three_steps(objective, placed, devices=5, rows=40, optimizer=config,
+                                        accumulation=accumulation) for placed in (DEVICE, layout))
+    # The clip's norm summed leaf by leaf where each lies, and each table row's cotangents added on the host:
+    # float32 sums in another order than the device run's.
+    near = functools.partial(np.testing.assert_allclose, rtol=1e-4, atol=1e-5)
+    theirs, mine = flatten_dict(resident.variables), flatten_dict(hosted.variables)
+    for path, leaf in theirs.items():
+        if path != table:
+            near(np.asarray(mine[path]), np.asarray(leaf), err_msg=str(path))
+    # The table, then each of its moments.
+    moments = zip(table_copies(resident.opt_state, table), table_copies(hosted.opt_state, table), strict=True)
+    pairs = [(theirs[table], mine[table]), *moments]
+    assert len(pairs) >= 3, pairs
+    for own, held in pairs:
+        assert isinstance(held, jax.Array)
+        assert held.shape[0] == 170 and held.sharding.memory_kind == "pinned_host", held.sharding
+        assert {shard.data.shape[0] for shard in held.addressable_shards} == {34}
+        near(np.asarray(held)[:168], np.asarray(own))
+        assert not np.asarray(held)[168:].any()
+
+
+def test_a_trained_host_tables_run_whose_update_reads_several_parameters_together_is_refused():
+    """A run that trains its n-gram table in host memory by an update reading several parameters into one
+    result, a global-norm clip other than Dew's (`optax.clip_by_global_norm` before Adam), is refused as its
+    step is traced (`LayoutRefused`): the step updates the table on the host apart from the rest (row
+    19525)."""
+    from dew.mesh import LayoutRefused
+
+    objective, layout, _ = trained_engram_run()
     with pytest.raises(LayoutRefused):
-        fit_three_steps(objective, layout)
+        fit_three_steps(objective, layout,
+                        optimizer=optax.chain(optax.clip_by_global_norm(1.0), optax.adam(0.1)))
+
+
+@COMPILES_ON_CPU
+def test_a_host_tables_update_compiles_for_a_gpu_leaving_the_table_and_its_moments_in_host_memory():
+    """A step's update of a 65536-row table in host memory (row 19525), its rows read, their gradient added
+    into the table on the host and its clipped AdamW update with weight decay taken there
+    (`optimizer_update`), compiled by XLA for a B300: the table and its moments are the program's host
+    arguments and its host outputs, and the device's arguments and outputs a small part of the table's."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.nn.host_memory import rows_at, shifted
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.sharding import parameter_path
+    from dew.optim import AdamW, OptimConfig
+    from dew.training.transaction import optimizer_update
+
+    mesh = Mesh(np.array(compile_only_gpus("sm103")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    on_host = on_gpu.with_memory_kind("pinned_host")
+    path = ("layers_1", "engram", "embed", "embedding")
+    table = jax.ShapeDtypeStruct((65536, 256), jnp.float32)
+    shapes = {"layers_1": {"engram": {"embed": {"embedding": table}}},
+              "head": jax.ShapeDtypeStruct((256, 256), jnp.float32)}
+    optimizer = OptimConfig(optimizer=AdamW(weight_decay=0.1), lr=1e-3, clip=1.0).build(10)
+
+    def placed(tree):
+        return jax.tree_util.tree_map_with_path(lambda at, leaf: jax.ShapeDtypeStruct(
+            leaf.shape, leaf.dtype, sharding=on_host if tuple(parameter_path(at))[-4:] == path else on_gpu),
+            tree)
+
+    params, opt_state = placed(shapes), placed(jax.eval_shape(optimizer.init, shapes))
+    ids = jax.ShapeDtypeStruct((4, 8), jnp.int32, sharding=on_gpu)
+    rows = jax.ShapeDtypeStruct((4, 8, 256), jnp.float32, sharding=on_gpu)
+
+    def step(params, opt_state, ids, rows):
+        def loss(params):
+            looked = rows_at(params["layers_1"]["engram"]["embed"]["embedding"], ids)
+            return jnp.sum(looked * rows) + jnp.sum(jnp.square(params["head"]))
+
+        updates, opt_state = optimizer_update(optimizer, jax.grad(loss)(params), opt_state, params)
+        return shifted(params, updates), opt_state
+
+    with compiling_for("sm103", mesh):
+        compiled = jax.jit(step).trace(params, opt_state, ids, rows).lower().compile()
+    held, stats = table.size * table.dtype.itemsize, compiled.memory_analysis()
+    assert stats is not None
+    assert stats.host_argument_size_in_bytes == stats.host_output_size_in_bytes == 3 * held, stats
+    assert stats.argument_size_in_bytes + stats.output_size_in_bytes < held // 10, stats
 
 
 @pytest.mark.parametrize("coded", [False, True], ids=["float", "coded"])

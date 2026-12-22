@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import optax
 
 from dew._coordination import read_by_holders
+from dew.nn.host_memory import lying
 from dew.nn.kernels.options import program
 from dew.optim_schedules import injected_edited
 
@@ -27,8 +28,9 @@ def _inexact(leaf) -> bool:
     return isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jnp.inexact)
 
 
+@lying
 def leaf_finite(leaf: jax.Array) -> jax.Array:
-    """Whether `leaf` is finite throughout."""
+    """Whether `leaf` is finite throughout, read where it lies (`lying`: a host table's on the host)."""
     return jnp.isfinite(leaf).all()
 
 
@@ -48,11 +50,14 @@ def all_finite(tree) -> jax.Array:
 
 def zeroed_unless(ok: jax.Array, tree):
     """`tree` where `ok`, its every floating leaf zero otherwise: an elementwise select against a constant,
-    which the computation reading it fuses, so no second copy of the tree is held."""
-    def gate(leaf):
-        return jnp.where(ok, leaf, jnp.zeros((), leaf.dtype)) if _inexact(leaf) else leaf
+    which the computation reading it fuses, so no second copy of the tree is held; each leaf where it lies
+    (`lying`)."""
+    return jax.tree.map(lambda leaf: _gated(ok, leaf) if _inexact(leaf) else leaf, tree)
 
-    return jax.tree.map(gate, tree)
+
+@lying
+def _gated(ok: jax.Array, leaf: jax.Array) -> jax.Array:
+    return jnp.where(ok, leaf, jnp.zeros((), leaf.dtype))
 
 
 def checked(state: TrainState | ReplicaState) -> dict[str, Variables | optax.OptState | None]:

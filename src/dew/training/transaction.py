@@ -36,10 +36,12 @@ from dew.batch import EXAMPLE_ROWS, FROZEN, Batch, Variables, dicts, leaves_by_p
 from dew.data.dataset import rows_of
 from dew.gauss_newton import solves_equations
 from dew.held_updates import holds_back, refuse_untold, update_applied, update_status
+from dew.mesh import LayoutRefused
 from dew.newton_schulz import spread_on
 from dew.nn import in_backward
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, rolled, rolled_waiting
 from dew.nn.finite import all_finite, checked, zeroed_unless
+from dew.nn.host_memory import global_norm, held, lying, on_host
 from dew.nn.inspection import (
     PROBES,
     Watched,
@@ -56,7 +58,14 @@ from dew.nn.numerics import Numerics
 from dew.nn.precision import at_least_fp32
 from dew.nn.programs import called, computed
 from dew.nn.protocols import COPIES, GATHERED_COPY, UPDATE_SCOPE
-from dew.nn.sharding import constrained, handed_layout, manual_map, reordered_placement, rows_spec
+from dew.nn.sharding import (
+    constrained,
+    handed_layout,
+    manual_map,
+    parameter_path,
+    reordered_placement,
+    rows_spec,
+)
 from dew.objectives.base import (
     EXAMPLE_STREAM,
     Aux,
@@ -71,6 +80,7 @@ from dew.objectives.base import (
 from dew.objectives.routing import refuse_fixed_routers
 from dew.optim import clips_qk, pooled_update, post_step_order, stepped, widens
 from dew.state import Accumulation, TokenCount, TrainState, apart, occupancy, started_fields, together
+from dew.training import host_tables
 from dew.training.distributed import microbatch
 from dew.training.inspection import Inspection, Summaries, stacked, summaries
 from dew.training.model_flops import step_counts
@@ -156,15 +166,20 @@ class Committed:
 
 
 def _chosen(take, taken, kept):
-    """`taken` where `take` holds and `kept` elsewhere, leaf by leaf."""
-    return jax.tree.map(lambda new, old: jnp.where(take, new, old), taken, kept)
+    """`taken` where `take` holds and `kept` elsewhere, leaf by leaf, each where it lies (`lying`)."""
+    return jax.tree.map(lambda new, old: _selected(take, new, old), taken, kept)
+
+
+@lying
+def _selected(take, new, old):
+    return jnp.where(take, new, old)
 
 
 def cleared(acc: Accumulation) -> Accumulation:
     """`acc` emptied for its next window: its sums zero, its QK maxima and statistics stamp at their
     identities."""
     return dataclasses.replace(
-        jax.tree.map(jnp.zeros_like, acc),
+        jax.tree.map(lying(jnp.zeros_like), acc),
         qk_stats=jax.tree.map(lambda x: (jnp.full_like(x, -jnp.inf) if jnp.issubdtype(x.dtype, jnp.inexact)
                                          else jnp.zeros_like(x)), acc.qk_stats),
         statistics_stamp=None if acc.statistics_stamp is None else jnp.full_like(acc.statistics_stamp, -1))
@@ -467,21 +482,58 @@ def optimizer_update(optimizer: optax.GradientTransformation, gradient, opt_stat
     holds its update back over several calls (`optax.MultiSteps`, which runs its inner update at the
     window's last call alone, or `optax.apply_every`), each call's maxima are pooled in its QK-Clip's state
     (`dew.optim.pooled_update`), so the update that applies is clipped by every microstep's, as the
-    trainer's own accumulation pools them."""
-    clocked = {} if progress is None else {"progress": progress}
-
-    def update(state) -> tuple:
+    trainer's own accumulation pools them. Trained tables in host memory are updated there, apart from the
+    leaves on the device (`host_tables.split`), an update reading several parameters into one result refused
+    (`_parameters_apart`)."""
+    def update(gradient, state, params, extras: tuple) -> tuple:
+        qk, statistics, progress = extras
+        clocked = {} if progress is None else {"progress": progress}
         if isinstance(optimizer, optax.GradientTransformationExtraArgs):
             solved = {"statistics": statistics} if solves_equations(state) else {}
             return optimizer.update(gradient, state, params, qk_stats=qk, **solved, **clocked)
         clipped = {"qk_stats": qk} if clips_qk(state) else {}
         return optimizer.update(gradient, state, params, **clipped)
 
+    extras = (qk, statistics, progress)
+
+    def taken(state) -> tuple:
+        if not any(host_tables.hosted(params)):
+            return update(gradient, state, params, extras)
+        _parameters_apart(update, gradient, state, params, extras)
+        return host_tables.split(update, gradient, state, params, extras, widening=widens(optimizer))
+
     # Under its own scope, so a compile's live set tells its values (`UPDATE_SCOPE`).
     with jax.named_scope(UPDATE_SCOPE):
         if qk is not None and clips_qk(opt_state) and holds_back(opt_state):
-            return pooled_update(update, opt_state, params, qk)
-        return update(opt_state)
+            return pooled_update(taken, opt_state, params, qk)
+        return taken(opt_state)
+
+
+def _parameters_apart(update: Callable[..., tuple], gradient, state, params, extras: tuple) -> None:
+    """Refuse an update of a step whose trained tables lie in host memory (`host_tables.split`) that reads a
+    table's leaves (its gradient, value or state) and another parameter's on the device into one result,
+    naming them: its update on the host reads the tables' alone, and the device's the rest, each of which
+    may read its own side's together (a fused update's concatenation). Dew's clip reads every leaf by the
+    norm the step holds for it (`dew.nn.host_memory.held`), which it reads as given here. Traced over the
+    leaves' shapes and dtypes alone, as one call over every leaf on the device would read them."""
+    trees = (gradient, params, state)
+    places = [place for tree in trees for place in host_tables.positions(tree, params)]
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(jnp.shape(leaf), jnp.result_type(leaf)), trees)
+    with held(jnp.ones((), jnp.float32)):
+        program = jax.make_jaxpr(lambda gradient, params, state: update(gradient, state, params, extras))(
+            *shapes).jaxpr
+    read = [frozenset() if place is None else frozenset([place]) for place in places]
+    names = ["/".join(map(str, parameter_path(path)))
+             for path, _ in jax.tree_util.tree_leaves_with_path(params)]
+    hosted = host_tables.hosted(params)
+    for together in gradients_read(program, read):
+        if len({hosted[place] for place in together}) > 1:
+            raise LayoutRefused(
+                f"the optimizer's update reads {sorted(names[place] for place in together)[:4]} into one "
+                "result, a transformation over a trained lookup table in host memory and parameters on the "
+                "device together (a clip other than Dew's, OptimConfig.clip, which reads the whole "
+                "gradient's norm as the step holds it), where the step updates the table there apart from "
+                "the rest (row 19525); clip by OptimConfig.clip, or keep the tables on the device")
 
 
 def leaf_local(optimizer: optax.GradientTransformation, gradients, state, *, progressed: bool) -> bool:
@@ -717,6 +769,7 @@ def _unscaled_beside(gradient: Variables, factor, pooled: Sequence[tuple[str, ..
         lambda path, leaf: leaf if under_roots(path, tuple(pooled)) else _unscale(leaf, factor), gradient)
 
 
+@lying
 def _pooled_leaf(fill, old_weight, new_weight, old, new):
     return jnp.where(
         fill == 0, new,
@@ -774,7 +827,7 @@ def write_back(params: Variables, variables: Variables | None) -> Variables:
     return {**params, **variables}
 
 
-def _unscale(gradient: jax.Array, factor: jax.typing.ArrayLike) -> jax.Array:
+def _unscaled(gradient: jax.Array, factor: jax.typing.ArrayLike) -> jax.Array:
     """Divide a gradient by the loss scale it was computed under.
 
     The division happens in fp32 or wider, so a bf16 gradient does not round
@@ -784,17 +837,32 @@ def _unscale(gradient: jax.Array, factor: jax.typing.ArrayLike) -> jax.Array:
     return gradient.astype(dtype) / jnp.asarray(factor, dtype)
 
 
+_unscale = lying(_unscaled)
+"""`_unscaled` where its gradient lies (`lying`)."""
+
+
+@lying
+def _summed_unscaled(accumulated: jax.Array, contribution: jax.Array, factor) -> jax.Array:
+    """`accumulated` plus `contribution` unscaled by `factor`, where they lie."""
+    return accumulated + _unscaled(contribution, factor)
+
+
 def placed_as(tree, placement):
-    """`tree` constrained to where `placement` places each of its leaves (`constrained`)."""
-    return jax.tree.map(lambda leaf, sharding: constrained(leaf, sharding.spec), tree, placement)
+    """`tree` constrained to where `placement` places each of its leaves (`constrained`), but a leaf in host
+    memory, a trained table's gradient, which its read placed as the table is (`dew.nn.blocks.host_rows`):
+    a constraint to a device placement would bring it to the device."""
+    return jax.tree.map(lambda leaf, sharding: leaf if on_host(leaf) else constrained(leaf, sharding.spec),
+                        tree, placement)
 
 
+@lying
 def _descending(gradient: jax.Array, parameter: jax.Array) -> jax.Array:
     """`gradient` in its parameter's dtype, as optax descends along it. JAX's gradient of a real
     loss in a complex parameter is the conjugate of its steepest ascent."""
     return (jnp.conj(gradient) if jnp.iscomplexobj(gradient) else gradient).astype(parameter.dtype)
 
 
+@lying
 def _handed(gradient: jax.Array, parameter: jax.Array, *, widening: bool) -> jax.Array:
     """`gradient` as the optimizer reads it: in its parameter's dtype (`_descending`), or, to one that widens
     each leaf it reads (`dew.optim.widens`), as it arrived where that widening gives its parameter's dtype (a
@@ -1448,7 +1516,7 @@ class Transaction:
     @staticmethod
     def add_contribution(accumulated, contribution, factor):
         """Add one replayed microbatch's unscaled gradient into the running sum."""
-        return jax.tree.map(lambda a, b: a + _unscale(b, factor), accumulated, contribution)
+        return jax.tree.map(lambda a, b: _summed_unscaled(a, b, factor), accumulated, contribution)
 
     def progress(self, current: TrainState) -> jax.Array:
         """The share of the run's bound in examples `current` has consumed, float32: what its dispatched
@@ -1504,7 +1572,7 @@ class Transaction:
         # The gradient's global norm, which the run logs and a clip reads, and its finiteness by it: a value
         # not finite anywhere makes the norm so, with no pass of its own. Each leaf widened as the optimizer
         # reads it, in the sum's own read.
-        norm = optax.global_norm(jax.tree.map(lambda leaf: leaf.astype(at_least_fp32(leaf.dtype)), native))
+        norm = global_norm(jax.tree.map(lying(lambda leaf: leaf.astype(at_least_fp32(leaf.dtype))), native))
         norm = norm.astype(at_least_fp32(norm.dtype))
         native_finite = jnp.isfinite(norm)
         if applied is not None:
@@ -1929,7 +1997,10 @@ class Transaction:
         The backward writes where the step commits (`dew.nn.in_backward.gated`, its loss's `active`): a
         window of one under no loss scale (`consumed_where_made` refuses `TrainState.scale`) commits every
         attempt it takes, so what the backward wrote is what the commit keeps (`Applied.onto`), on the
-        state the window leaves as on the one it commits."""
+        state the window leaves as on the one it commits. A state whose trained tables lie in host memory
+        has none: its step updates them on the host after its backward (`host_tables.split`)."""
+        if any(host_tables.hosted(state.variables["params"])):
+            return None
         if self.size > 1:
             # A step that inspects what its layers made reads their scan's own collections, which a layer
             # applied on its own opens none of: it pools no run in its backward; nor one whose window holds a

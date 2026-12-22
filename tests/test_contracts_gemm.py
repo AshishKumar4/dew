@@ -42,6 +42,54 @@ def test_an_embedding_lookup_holds_every_order():
                     "an embedding lookup")
 
 
+def test_a_host_tables_rows_hold_every_order():
+    """`host_memory.rows_at` of a table in host memory, as a host parameter reaches its step: its rows
+    gathered on the host, its reverse mode adding each token's cotangent into its row there, in host memory
+    as the table lies (row 19525); on one device, as each device reads its own rows (`blocks.host_rows`)."""
+    from dew.nn import host_memory
+
+    def hosted(leaf: jax.Array) -> jax.Array:
+        return jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host"))
+
+    (table,) = normal_draw(19525, (11, 6))
+    ids = jnp.asarray([[0, 3, 3, 10], [7, 0, 2, 2]], jnp.int32)
+    (direction,) = normal_draw(19526, table.shape)
+    (cotangent,) = normal_draw(19527, (2, 4, 6))
+    assert_contract(lambda table: host_memory.rows_at(table, ids), (hosted(table),), (hosted(direction),),
+                    cotangent, "a host table's rows", placement="local")
+
+
+@pytest.mark.mesh
+def test_a_split_host_tables_rows_hold_every_order():
+    """`blocks.host_rows` of a table in host memory whose rows a mesh's tensor axis splits, its ids split over
+    the data axis beside it, as a step reads a layer's table (`Layout.host_parameters`): each device's rows
+    read from its own host shard and summed, its reverse mode adding each token's cotangent, gathered over
+    the data axis, into the rows of the device's own shard on the host (row 19525)."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.blocks import host_rows
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(tensor=2).build(jax.devices()[:4])
+    split = NamedSharding(mesh, PartitionSpec("tensor"), memory_kind="pinned_host")
+    ids = jax.device_put(jnp.asarray([[0, 3, 3, 11], [7, 0, 2, 2]], jnp.int32),
+                         NamedSharding(mesh, PartitionSpec("data")))
+    (table,) = normal_draw(19528, (12, 6))
+    (direction,) = normal_draw(19529, table.shape)
+    (cotangent,) = normal_draw(19530, (2, 4, 6))
+
+    def plain(table):
+        # The table read on the device, where it lies in host memory.
+        return jnp.take(jax.device_put(table, jax.memory.Space.Device), ids, axis=0)
+
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        assert_contract(lambda table: host_rows(table, ids, table.dtype, ("vocab", None)),
+                        (jax.device_put(table, split),), (jax.device_put(direction, split),), cotangent,
+                        "a split host table's rows", truth_fn=plain, plain_fn=plain, placement="local")
+
+
 def test_a_grouped_gemm_holds_every_order():
     """`gemm.gemm`'s grouped product, its custom derivative through `derivatives.linear_tangent`."""
     def inputs(seed: int, scale: float) -> tuple:

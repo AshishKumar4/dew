@@ -11,19 +11,22 @@ optimization barrier, so the slice stays the dynamic one a scanned layer takes.
 """
 
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 from flax import struct
-from jax._src import core as jax_core
+from jax._src import config as jax_config, core as jax_core
 from jax.core import ShapedArray
 from jax.dtypes import float0
 from jax.experimental.compute_on import compute_on
+from jax.typing import DTypeLike
 from numpy.lib.array_utils import normalize_axis_tuple
 from typing_extensions import TypeIs
 
@@ -151,15 +154,149 @@ def rows_at(table: jax.Array | CodedRows, ids: jax.Array) -> jax.Array:
 
 def _held_rows_of(table: jax.Array | np.ndarray, ids: jax.Array) -> jax.Array:
     """`table`'s rows at `ids`, each a row it holds, in device memory: gathered on the host where it lies
-    there (`compute_on`), the ids sent and the rows alone brought back, else on the device."""
-    def taken(table: jax.Array | np.ndarray, ids: jax.Array) -> jax.Array:
-        return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0, mode="clip")
+    there (`_host_rows`), else on the device."""
+    return _host_rows(table, ids) if on_host(table) else _taken(table, ids)
 
-    if not on_host(table):
-        return taken(table, ids)
+
+def _taken(table: jax.Array | np.ndarray, ids: jax.Array) -> jax.Array:
+    """`table`'s rows at `ids`, its leading axes counted in order, where it lies."""
+    return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0, mode="clip")
+
+
+def _host_gathered(table: jax.Array, ids: jax.Array) -> jax.Array:
+    """A host-memory `table`'s rows at `ids` gathered on the host (`compute_on`), the ids sent there and the
+    rows alone brought back to the device."""
     host = jax.memory.Space.Host
-    gathered = compute_on(compute_type="device_host", out_memory_spaces=host)(taken)
+    gathered = compute_on(compute_type="device_host", out_memory_spaces=host)(_taken)
     return fetched(gathered(table, jax.device_put(ids, host)))
+
+
+def _host_gathered_forward(table: jax.Array, ids: jax.Array) -> tuple[jax.Array, jax.Array]:
+    return _host_gathered(table, ids), ids
+
+
+def _host_scattered(ids: jax.Array, operands: tuple, cotangent: jax.Array, live: tuple[int, ...]) -> tuple:
+    """The cotangents of a host-memory table and its `ids` at `live` (`_host_rows`): the table's in host
+    memory, as JAX's reverse pass holds a host-memory primal's, each row's cotangent and its id sent to the
+    host alone and added into its row there (`compute_on`), so no array of the table's size reaches the
+    device (row 19525); the ids' float0's zero."""
+    table, _ = operands
+    untouched = jax.custom_derivatives.zero_from_primal(ids)
+    gradient = host_added(table.shape, table.dtype, ids, cotangent) if 0 in live else untouched
+    return tuple(gradient if index == 0 else untouched for index in live)
+
+
+def host_added(shape: tuple[int, ...], dtype: DTypeLike, ids: jax.Array, rows: jax.Array) -> jax.Array:
+    """A table of `shape` and `dtype` in host memory holding `rows` (`[..., D]`, a lookup's cotangents)
+    added into the rows `ids` name (its leading axes counted in order), zeros elsewhere: the ids and the
+    rows sent to the host alone and added there (`compute_on`), so no array of the table's size reaches the
+    device (row 19525)."""
+    def added(ids: jax.Array, rows: jax.Array) -> jax.Array:
+        flat = jnp.zeros((math.prod(shape[:-1]), shape[-1]), dtype)
+        return flat.at[ids].add(rows.reshape(-1, shape[-1])).reshape(shape)
+
+    host = jax.memory.Space.Host
+    return compute_on(compute_type="device_host", out_memory_spaces=host)(added)(
+        jax.device_put(ids.reshape(-1), host), jax.device_put(rows.astype(dtype), host))
+
+
+def _fetched_rows(table: jax.Array, ids: jax.Array) -> jax.Array:
+    """`table`'s rows at `ids` read from it brought to the device whole: the meaning of `_host_rows`' orders
+    past the first and of its forward mode, each typed where its operand lies (JAX's reverse of the copy
+    brings a cotangent back to host memory), which no step's own reverse reads."""
+    return _taken(fetched(table), ids)
+
+
+_host_rows = bind(Statement("test_a_host_tables_rows_hold_every_order", meaning=_fetched_rows),
+                  Realization(_host_gathered, forward=_host_gathered_forward, pulled=_host_scattered))
+"""`_host_gathered` with its reverse in host memory (`_host_scattered`): the first order a step takes reads
+no array of the table's size on the device."""
+
+
+def lying[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """`function`, of arrays leaf by leaf, run where its operands lie: on the host where any lies in host
+    memory (`compute_on`), each other array operand (a scalar the device computed) brought there, each result
+    of a dimension left there and a scalar brought back to the device (a sum, a finiteness), so no array of
+    a host leaf's size reaches the device (row 19525: a trained table's gradient, moments and update); as it
+    is where none does, or within a computation on the host already."""
+    @functools.wraps(function)
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        leaves, structure = jax.tree.flatten((args, kwargs))
+        arrays = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array)]
+        if (jax_config.compute_on_context_manager.value == "device_host"
+                or not any(on_host(leaves[index]) for index in arrays)):
+            return function(*args, **kwargs)
+
+        def hosted(*values: jax.Array) -> R:
+            given = list(leaves)
+            for index, value in zip(arrays, values, strict=True):
+                given[index] = value
+            called, named = structure.unflatten(given)
+            return function(*called, **named)
+
+        host = jax.memory.Space.Host
+        made = compute_on(compute_type="device_host", out_memory_spaces=host)(hosted)(
+            *(leaves[index] if on_host(leaves[index]) else jax.device_put(leaves[index], host)
+              for index in arrays))
+        return jax.tree.map(lambda leaf: fetched(leaf) if leaf.ndim == 0 else leaf, made)
+
+    return run
+
+
+@lying
+def _summed_squares(leaf: jax.Array) -> jax.Array:
+    """`leaf`'s sum of squared magnitudes, as `optax.global_norm` sums each leaf's (`numerics.abs_sq`)."""
+    return jnp.sum((leaf.conj() * leaf).real)
+
+
+def global_norm(tree) -> jax.Array:
+    """`optax.global_norm` of `tree`, each leaf's sum of squares taken where it lies (`lying`), the scalars
+    summed on the device in the tree's order: optax's own where every leaf lies on the device."""
+    leaves = jax.tree.leaves(tree)
+    if not on_host(leaves):
+        return optax.global_norm(leaves)
+    return jnp.sqrt(sum(_summed_squares(leaf) for leaf in leaves))
+
+
+@lying
+def _moved(parameter: jax.Array, update: jax.Array) -> jax.Array:
+    return jnp.asarray(parameter + update).astype(jnp.asarray(parameter).dtype)
+
+
+_HELD: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("held_norm", default=None)
+"""The whole gradient's norm a step holds while its optimizer's update reads part of its leaves (`held`)."""
+
+
+@contextlib.contextmanager
+def held(norm: jax.Array) -> Iterator[None]:
+    """The context in which Dew's clip (`dew.optim._widened_clip`) scales by `norm`, the whole gradient's,
+    rather than by its own leaves': a step whose trained tables lie in host memory updates them there, apart
+    from the leaves on the device (`dew.training.host_tables`), each call clipping its leaves by the norm a
+    call over all of them takes, the norm's sum taken once where each leaf lies (`global_norm`)."""
+    token = _HELD.set(norm)
+    try:
+        yield
+    finally:
+        _HELD.reset(token)
+
+
+def held_norm() -> jax.Array | None:
+    """The norm held in context (`held`), None outside one."""
+    return _HELD.get()
+
+
+def clipped(updates, norm: jax.Array, max_norm: float):
+    """`updates` scaled as `optax.clip_by_global_norm(max_norm)` scales them where their global norm is
+    `norm`: as they are below `max_norm`, else each leaf by `max_norm / norm`."""
+    trigger = jnp.squeeze(norm < max_norm)
+    return jax.tree.map(
+        lambda leaf: jax.lax.select(trigger, leaf, (leaf / norm.astype(leaf.dtype)) * max_norm), updates)
+
+
+def shifted(params, updates):
+    """`optax.apply_updates` of `updates` to `params`, each leaf moved where it lies (`lying`)."""
+    return jax.tree.map(lambda parameter, update: None if parameter is None else _moved(parameter, update),
+                        params, updates, is_leaf=lambda leaf: leaf is None)
 
 
 class HeldRow:
