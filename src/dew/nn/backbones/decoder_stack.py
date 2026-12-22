@@ -42,7 +42,7 @@ from ..attention_residuals import PassRead, PeriodReads, ReadBank, SpanCarry, Sp
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..expert_parameters import BANKED_EXPERTS, at_iteration, experts_apart, holds_experts
-from ..host_memory import fetched, fetched_at, fetched_layer, fetched_row, fetched_with_layers, on_host
+from ..host_memory import Index, fetched, fetched_at, fetched_layer, fetched_row, fetched_with_layers, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
@@ -165,6 +165,14 @@ parameters, which each iteration reads where it lies (`_rows_read`), where a sta
 The collection holds each run's rows by the collection they join."""
 
 
+def weights_on_host(variables: Mapping) -> bool:
+    """Whether a module's layers' weights lie in host memory: in a host bank (`params`, but a table a layer
+    looks rows up in, which stays there: `fetched_with_layers`) or as rows read where they lie (`LAYER_ROWS`,
+    a run held wholly as rows keeping no bank). A stack fetches such weights a layer at a time, and no
+    resident scan's body reads them."""
+    return fetched_with_layers(variables.get('params', {})) or on_host(variables.get(LAYER_ROWS, {}))
+
+
 def rowed(trees: Sequence) -> dict:
     """A run's layers of a collection it reads a row an iteration (`LAYER_ROWS`), in run order: what a run's
     `LAYER_ROWS` collection holds for that collection."""
@@ -181,20 +189,22 @@ def row_containers(tree, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ..
     return [found for name, value in tree.items() for found in row_containers(value, (*path, name))]
 
 
-def _rows_read(tree, index: jax.Array):
+def _rows_read(tree, index: Index):
     """`tree` with every run's rows read at the iteration's `index`: one switch, each branch returning its
     row of every run in device memory (`fetched_row`), so no copy of the run is stacked and the step reads
-    one layer's. A row may lie in host memory beside one on the device, or be another bank's row read where
-    it lies (`BankRow`, a teacher's row its student's bank holds): fetched in its branch, every branch
-    returns its row alike, and the bank enters the switch whole, as an operand."""
+    one layer's; at an index the program knows, that row alone. A row may lie in host memory beside one on
+    the device, or be another bank's row read where it lies (`BankRow`, a teacher's row its student's bank
+    holds): fetched in its branch, every branch returns its row alike, and the bank enters the switch whole,
+    as an operand."""
     found = row_containers(tree)
     branches = [functools.partial(lambda held, offset: [fetched_row(rows[offset]) for rows in held],
                                   offset=offset)
                 for offset in range(len(found[0][1]))]
     # Named so the scan's body recomputes them in the backward from the index (`_rows_recomputed`): kept,
     # each iteration's rows would stack the run a second time among the scan's residuals.
-    read = jax.tree.map(lambda leaf: checkpoint_name(leaf, LAYER_ROWS),
-                        jax.lax.switch(index, branches, [rows for _, rows in found]))
+    operand = [rows for _, rows in found]
+    read = jax.tree.map(lambda leaf: checkpoint_name(leaf, LAYER_ROWS), branches[index](operand)
+                        if isinstance(index, int) else jax.lax.switch(index, branches, operand))
     flat = flatten_dict(tree)
     for (path, _), row in zip(found, read, strict=True):
         flat = {key: value for key, value in flat.items() if key[:len(path) + 1] != (*path, LAYER_ROWS)}
@@ -229,7 +239,7 @@ def _rows_recomputed(remat: RematPolicy | None) -> Callable[..., bool]:
     return policy
 
 
-def _rows_joined(variables: Mapping[str, Mapping], index: jax.Array) -> dict:
+def _rows_joined(variables: Mapping[str, Mapping], index: Index) -> dict:
     """A run's variables at an iteration: its rows (`LAYER_ROWS`) read at `index` (`_rows_read`) and joined
     into the collections they belong to, beside those collections' own slices."""
     read = _rows_read(variables[LAYER_ROWS], index)
@@ -1234,8 +1244,9 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
               kv_store, per_layer_input, attention_metadata=None, banked: bool = False,
               periods: Sequence[int] = (), prior_bank=None):
     """Run resident layers through the same boundary regardless of period. Providers publish
-    into `kv_store` from singleton runs. Training refetches offloaded banks under remat. In
-    inference prefetch at most the next row, crossing a run boundary only on the last row."""
+    into `kv_store` from singleton runs. Training, and a looped pass reading the bank its pass before left
+    (`prior_bank`), refetches offloaded banks under remat. In inference prefetch at most the next row,
+    crossing a run boundary only on the last row."""
     runs = [layers[first] if count == 1 else _run_module(block, specs, first, count, period)
             for (first, count), period in zip(groups, periods or (1,) * len(groups), strict=True)]
     # Periodic bodies are selected only for resident layers. Avoid opening a second
@@ -1244,20 +1255,16 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     streaming = not periodic and any('streaming' in run.variables for run in runs)
     if streaming and train:
         raise ValueError("disk streaming is inference-only")
-    fetching = not periodic and (
-        streaming or banked or any(
-            fetched_with_layers(run.variables.get('params', {})) for run in runs))
-    # A run reading rows where they lie (`LAYER_ROWS`: a teacher's rows its student's bank holds) scans,
-    # each iteration reading its row (`_rows_read`); the prefetch below reads banks alone.
-    if not fetching or train or any(LAYER_ROWS in run.variables for run in runs):
+    if streaming and prior_bank is not None:
+        raise LayoutRefused("a looped pass reads the bank its pass before left in every layer, which a stack "
+                            "streamed from disk reads none of: run the loop's layers resident or from host "
+                            "banks")
+    fetching = not periodic and (streaming or banked or any(weights_on_host(run.variables) for run in runs))
+    if not fetching or train or prior_bank is not None:
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
                              kv_store=kv_store, per_layer_input=per_layer_input,
                              attention_metadata=attention_metadata,
                              remats=[layers[first].remat for first, _ in groups], prior_bank=prior_bank)
-    if prior_bank is not None:
-        raise LayoutRefused("a looped pass reads the bank its pass before left in every layer, and a forward "
-                            "reading its layers one at a time from banks or the host reads none: run the "
-                            "loop's layers resident")
 
     # Split each collection once, before the first prefetch. Reads of the first row and
     # the remaining rows then agree on which leaves stay on device.
@@ -1267,28 +1274,23 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
         for name, tree in values.items():
             if name == "streaming":
                 continue
-            if name == "params" or not run.is_mutable_collection(name):
+            if name in ("params", LAYER_ROWS) or not run.is_mutable_collection(name):
                 read[name] = tree
             elif name != "cache":
                 mutable[name] = tree
-        banks, in_place = (read, {}) if count == 1 else _apart(read)
+        reading, in_place = _layer_reader(read, count, values.get("streaming", {}).get("bank"))
         cache = values.get("cache") if run.is_mutable_collection("cache") else None
-        return run, banks, in_place, values.get("streaming", {}).get("bank"), mutable, cache or None
+        return run, reading, in_place, mutable, cache or None
 
     stored = [parts(run, count) for run, (_, count) in zip(runs, groups, strict=True)]
 
     def first_of(index: int, dependency):
-        if index == len(stored):
-            return None
-        _, banks, _, reader, _, _ = stored[index]
-        if reader is not None:
-            return reader.fetch(0, dependency)
-        return fetched_layer(banks) if groups[index][1] == 1 else fetched_at(banks, 0)
+        return None if index == len(stored) else stored[index][1](0, dependency)
 
     probed: list[tuple[LayerSpec, list[str]]] = []
     staged = first_of(0, x)
     for index, (first, count) in enumerate(groups):
-        run, banks, in_place, reader, state, cached = stored[index]
+        run, reading, in_place, state, cached = stored[index]
         inputs = None if per_layer_input is None else per_layer_input.span(first, count)
         store = kv_store if count == 1 or specs[first].kv_shared else None
         first_slice = None if inputs is None else inputs.layer(0)
@@ -1306,8 +1308,8 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
             x, changed = layer(staged, state, cached, x, first_slice)
         else:
             x, changed, following = _prefetched_run(
-                banks, staged, state, cached, x, inputs, layer, count,
-                following=functools.partial(first_of, index + 1), reader=reader, in_place=in_place,
+                reading, staged, state, cached, x, inputs, layer, count,
+                following=functools.partial(first_of, index + 1), in_place=in_place,
                 parents=None if cached is None else regrouped_rows(run.path))
         staged = following
         for collection, tree in changed.items():
@@ -1316,7 +1318,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     return x
 
 
-def _applied[Hidden: (jax.Array, Carried)](run: DecoderBlock, store, read, state, cache, hidden: Hidden,
+def _applied[Hidden: (jax.Array, Carried)](run: nn.Module, store, read, state, cache, hidden: Hidden,
                      per_layer_slice, *, opened: bool | list[str], train: bool, decode: bool,
                      attention_metadata) -> tuple[Hidden, dict]:
     """One layer of `run` applied in a scope of its own: `read` its read-only variables, `state`
@@ -1332,7 +1334,7 @@ def _applied[Hidden: (jax.Array, Carried)](run: DecoderBlock, store, read, state
                     if bound.is_mutable_collection(name)}
 
 
-def _opened(run: DecoderBlock, spec: LayerSpec, probed: list[tuple[LayerSpec, list[str]]], read, state,
+def _opened(run: nn.Module, spec: LayerSpec, probed: list[tuple[LayerSpec, list[str]]], read, state,
             cache, hidden, per_layer_slice, *, store, train: bool, decode: bool,
             attention_metadata) -> list[str]:
     """The collections a run applied in a scope of its own opens: those its caller
@@ -1363,9 +1365,29 @@ def _opened(run: DecoderBlock, spec: LayerSpec, probed: list[tuple[LayerSpec, li
                   if name not in ('params', 'streaming', BANKED_EXPERTS) and run.is_mutable_collection(name))
 
 
-def _prefetched_run(banks, primed, state, cache, x, inputs, layer, count: int, *, following, reader=None,
+def _layer_reader(read: dict, count: int, stream) -> tuple[Callable[[Index, jax.Array], dict], dict]:
+    """How a prefetched run of `count` layers brings one of them to the device: a function of its row, the
+    copy issued after its second argument where a disk's `stream` orders its reads by it, wherever the run's
+    read-only variables `read` lie: in its stream, its host banks, and beside them in rows each kept where it
+    lies (`LAYER_ROWS`: a teacher's rows its student's bank holds). And the variables its layers read in
+    place, no copy staged (`_apart`)."""
+    rows = read.get(LAYER_ROWS)
+    banked = {name: tree for name, tree in read.items() if name != LAYER_ROWS}
+    banks, in_place = (banked, {}) if count == 1 else _apart(banked)
+    if stream is not None:
+        return stream.fetch, in_place
+
+    def reading(index: Index, dependency: jax.Array) -> dict:
+        del dependency
+        held = fetched_layer(banks) if count == 1 else fetched_at(banks, index)
+        return held if rows is None else _rows_joined({**held, LAYER_ROWS: rows}, index)
+
+    return reading, in_place
+
+
+def _prefetched_run(reading, primed, state, cache, x, inputs, layer, count: int, *, following,
                     in_place=None, parents=None):
-    """Run `count` layers under `jax.lax.scan`, read one layer at a time.
+    """Run `count` layers under `jax.lax.scan`, read one layer at a time (`reading`, `_layer_reader`'s).
 
     `primed` is layer 0's read-only variables, already on the device. Iteration
     `i` issues layer `i + 1`'s copy, then computes layer `i`; the last layer is
@@ -1385,7 +1407,7 @@ def _prefetched_run(banks, primed, state, cache, x, inputs, layer, count: int, *
     in_place = in_place or {}
     def body(carry, index):
         hidden, current, held = carry
-        staged = fetched_at(banks, index + 1) if reader is None else reader.fetch(index + 1, hidden)
+        staged = reading(index + 1, hidden)
         per_layer_slice = None if inputs is None else inputs.layer(index)
         hidden, changed = layer(_with(current, in_place, index), _layer_slice(state, index),
                                 None if held is None else cache_at_layer(held, index, parents),

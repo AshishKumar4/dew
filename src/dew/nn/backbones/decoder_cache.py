@@ -18,12 +18,11 @@ from typing import TYPE_CHECKING
 
 from flax import linen as nn
 
-from ..host_memory import fetched_with_layers
 from ..kv_cache import CacheSpec, stacked_spec
 from ..rope import LongRopeScaling
 from ..sharding import pipeline_stages
 from . import decoder_stages
-from .decoder_stack import StackView, stored_by_stage
+from .decoder_stack import StackView, stored_by_stage, weights_on_host
 from .looping import pass_entries
 
 if TYPE_CHECKING:
@@ -43,7 +42,7 @@ def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
                   for spec in [model.layers[first].clone(parent=None).bind(shapes).cache_spec(rows)] * count]
     else:
         if (decoder_stages.scanned() and pipeline_stages() == 1 and "streaming" not in storage
-                and not fetched_with_layers(storage.get("params", {}))):
+                and not weights_on_host(storage)):
             layout = decoder_stages.resident_view(model)
         else:
             layout = StackView.plain(0, model.num_layers)

@@ -143,15 +143,13 @@ def rows_at(table: jax.Array, ids: jax.Array) -> jax.Array:
     return jnp.where(real[..., None], rows, jnp.nan)
 
 
-class BankRow(struct.PyTreeNode):
-    """A row of a bank read where it lies: the bank whole, as an operand, and the row's index along its
-    leading axes, static, read in device memory by whatever reads it (`fetched_row`). A tree may hold a
-    layer's leaf so where another tree's bank holds it (a distillation's teacher sharing its student's
-    frozen rows, `dew.objectives.distillation`; a placed objective's held rows, `dew.objectives.drawn`), so
-    no second bank of those rows is made; its shape is the row's."""
+class HeldRow:
+    """A row of a `bank` another holds, at its `index` along the bank's leading axes: its shape and dtype are
+    the row's, and nothing of it is read. What reads it says how: a leaf read home as it is written
+    (`dew.nn.backbones.layer_names.StoredRow`), or an operand a program reads in place (`BankRow`)."""
 
     bank: jax.Array
-    index: tuple[int, ...] = struct.field(pytree_node=False)
+    index: tuple[int, ...]
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -160,6 +158,28 @@ class BankRow(struct.PyTreeNode):
     @property
     def dtype(self) -> np.dtype:
         return np.dtype(self.bank.dtype)
+
+
+def whole_bank(rows: Sequence, shape: tuple[int, ...]) -> jax.Array | None:
+    """The bank whose leading axes are `shape` and whose every row `rows` are, in its order (`HeldRow`): the
+    rows stacked, held already. None for any others."""
+    bank = rows[0].bank if isinstance(rows[0], HeldRow) else None
+    if bank is None or tuple(np.shape(bank)[:len(shape)]) != shape or len(rows) != math.prod(shape):
+        return None
+    held = all(isinstance(row, HeldRow) and row.bank is bank and row.index == index
+               for row, index in zip(rows, np.ndindex(*shape), strict=True))
+    return bank if held else None
+
+
+class BankRow(HeldRow, struct.PyTreeNode):
+    """A bank's row a program reads where it lies: the bank whole, as an operand, and the row's index static,
+    read in device memory by whatever reads it (`fetched_row`). A tree may hold a layer's leaf so where
+    another tree's bank holds it (a distillation's teacher sharing its student's frozen rows,
+    `dew.objectives.distillation`; a placed objective's held rows, `dew.objectives.drawn`), so no second bank
+    of those rows is made."""
+
+    bank: jax.Array
+    index: tuple[int, ...] = struct.field(pytree_node=False)
 
 
 def bank_row(value) -> TypeIs[BankRow]:

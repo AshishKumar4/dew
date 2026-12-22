@@ -724,9 +724,12 @@ def placed_host(objective, fresh: Callable[[], TrainState], state_mesh: Mesh,
             def stack(rows, path):
                 target = at_path(shardings.variables, path)
                 assert isinstance(target, jax.sharding.Sharding), path
-                bank = place_leaf(jnp.stack(rows), target)
-                for row in rows:
-                    evict(np.asarray(row))
+                # Stacked on the host, whatever memory each row lies in: a held tree an earlier run placed
+                # holds some rows on the host and some on the device (a shared layer it pruned stays).
+                read = [np.asarray(row) for row in rows]
+                bank = place_leaf(np.stack(read), target)
+                for row in read:
+                    evict(row)
                 return bank
 
             def release(tree, namespace, index, keys, row):
