@@ -788,8 +788,8 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name):
         if capped.loop.backprop_steps is not None:
             assert any(map(_handing_on, _skips(program))) and sum(map(_runs_nothing, _skips(program))) >= 2
         if name == STREAMED:
-            forward = jax.make_jaxpr(lambda tree, ids, count: capped.apply(
-                tree, ids, train=True, loop_passes=count, mutable=["exits"]))(tree, rest[0], jnp.int32(2))
+            forward = jax.make_jaxpr(functools.partial(capped.apply, train=True, mutable=["exits"]))(
+                tree, rest[0], loop_passes=jnp.int32(2))
             ran, stepped = (sum(_span_scan(eqn, reverse=False) for eqn in equations(each))
                             for each in (forward.jaxpr, program))
             assert ran and stepped == ran, (ran, stepped)
