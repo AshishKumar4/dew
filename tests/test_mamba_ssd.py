@@ -557,8 +557,8 @@ def test_the_port_keeps_the_kernel_contract_on_a_mesh(axis, split):
 @lowers("sm80")
 def test_the_seeded_bf16_ssd_training_step_compiles_for_an_a100():
     """The seeded bf16 SSD training step (`the_template_is_as_exact_as_mamba_ssm`'s) compiled for a
-    compile-only A100: its query/key launch, which spills at its derived value block, narrows that block and holds, where
-    it once refused the call (rows 14261, 14264)."""
+    compile-only A100: its query/key launch, which spills at its derived value block, narrows that block and
+    holds, where it once refused the call (rows 14261, 14264)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -572,6 +572,32 @@ def test_the_seeded_bf16_ssd_training_step_compiles_for_an_a100():
 
     records = compile_mosaic_kernels([KernelCase("seeded-bf16-ssd", lambda: (step, (shapes,)))], "sm80")
     assert mosaic_failures(records) == [], records
+
+
+def test_a_spilled_query_key_launch_narrows_its_own_block_alone():
+    """The seeded bf16 SSD's training on an A100 whose query/key launch a compile spills with no producer or
+    residency rung left (rows 14261, 14264): the call derives legal tiles that walk a narrower value block in
+    that launch, and every other launch as it was."""
+    (batch, length, heads, width, groups, state), _, dtype, documents = seeded_case("bf16")
+    shape, target = jax.ShapeDtypeStruct, generation.gpu_target("sm80")
+    keys, gates = shape((batch, length, groups, state), dtype), shape((batch, length, heads), jnp.float32)
+    starts = shape((batch, length), jnp.bool_) if documents else None
+    bound = template.MOSAIC.bind(keys, keys, shape((batch, length, heads, width), dtype), gates, gates, None,
+                                 starts, delta=False, rounded=True)
+
+    def launches() -> tuple:
+        tiles = template.MOSAIC.derived(bound, target)
+        assert tiles is not None and template.MOSAIC.legal(bound, tiles, target), tiles
+        return tiles, {launch.name: launch
+                       for launch in template.MOSAIC.launches(bound, tiles, target, backward=True)}
+
+    with refusals.scope(), generation.assumed(target):
+        tiles, before = launches()
+        refusals.refuse_launch(template.MOSAIC, bound, tiles, {"recurrence_query_key"})
+        _, after = launches()
+    spilled, narrowed = before.pop("recurrence_query_key"), after.pop("recurrence_query_key")
+    assert narrowed.block < spilled.block and spilled.block % narrowed.block == 0, (spilled, narrowed)
+    assert after == before
 
 
 def test_a_nemotron_ssd_derives_its_tiles_under_an_fsdp_mesh_and_in_fp16():

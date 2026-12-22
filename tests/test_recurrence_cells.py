@@ -68,8 +68,9 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
 
 def test_a_skips_pullback_joins_its_rows_bands_and_keeps_a_nan(accurate_forms):
     """Under the accurate forms a skip's gradient sums its rows in two bands
-    (`recurrence_algebra.skipped_bands`, `mainloop_backward._summed_skip`): over padded values, rows whose high words alone pass fp32's range sum
-    to their exact finite total, and a row's NaN is never hidden behind another's infinity."""
+    (`recurrence_algebra.skipped_bands`, `mainloop_backward._summed_skip`): over padded values, rows whose
+    high words alone pass fp32's range sum to their exact finite total, and a row's NaN is never hidden behind
+    another's infinity."""
     from dew.nn.kernels.templates.recurrence import mainloop, template
 
     length, width, heads = 128, 18, (1, 128, 1)

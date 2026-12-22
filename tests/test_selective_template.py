@@ -994,16 +994,16 @@ def test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100():
 
 
 def test_fast_selective_repairs_the_blocks_its_forward_flags_and_replays_them_backward():
-    """The fast forms' flags reach the backward (`Scan.native_io`'s stored table): channel 5's rate
-    `A = -3 2^126` passes fp32's range in base 2 (`A log2(e)` is `-inf`), so its forward's ordinary decays
-    `exp2(dt A log2(e))` are NaN at its first token's zero step, the forward flags its block and its repair
-    walks it at `exp(dt A)`, its output finite and falling. The backward replays that block the same way:
-    decays of 1 at the zero step and `e^-3` at the least normal one `2^-126` after it, every gradient finite (its states held at `1/16`, so the
-    step's, four states' `g h A`, is) and C's, `dy h` with only channel 5's output cotangent, its held state
-    decayed, `e^(-3 t) / 16` at token `t`: positive and falling while it stays normal at the backward's
-    state scale (`selective.STATE_SCALE`). Replayed by the
-    ordinary decays, as an unflagged block is, its first decay was NaN and every later one 0 (row 15666: a
-    witness of zero steps and writes replayed both ways alike)."""
+    """The fast forms' flags reach the backward (`Scan.native_io`'s stored table): channel 5's rate `A = -3
+    2^126` passes fp32's range in base 2 (`A log2(e)` is `-inf`), so its forward's ordinary decays `exp2(dt A
+    log2(e))` are NaN at its first token's zero step, the forward flags its block and its repair walks it at
+    `exp(dt A)`, its output finite and falling. The backward replays that block the same way: decays of 1 at
+    the zero step and `e^-3` at the least normal one `2^-126` after it, every gradient finite (its states held
+    at `1/16`, so the step's, four states' `g h A`, is) and C's, `dy h` with only channel 5's output
+    cotangent, its held state decayed, `e^(-3 t) / 16` at token `t`: positive and falling while it stays
+    normal at the backward's state scale (`selective.STATE_SCALE`). Replayed by the ordinary decays, as an
+    unflagged block is, its first decay was NaN and every later one 0 (row 15666: a witness of zero steps and
+    writes replayed both ways alike)."""
     rows, length, channels, states = 1, 128, selective.block_scan.THREADS, 4
     x = jnp.zeros((rows, length, channels), jnp.float32)
     dt = jnp.full_like(x, 2. ** -126).at[:, 0, :].set(0.)
