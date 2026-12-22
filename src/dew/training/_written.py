@@ -71,7 +71,7 @@ def saved_checkpoint[L, E](
     if persistent and interval.steps and interval.book is not None:
         metadata.setdefault("train/loss", float(jax.device_get(interval.book.loss) / interval.steps))
         if not ranking and training_best:
-            ranking = (Ranking("train/loss", metadata["train/loss"]),)
+            ranking = (Ranking("train/loss", metadata["train/loss"], implicit=True),)
     with run.outside_window(), run.held():
         envelope = checkpoint_envelope(trainer, state, position, interval, run,
                                         weights_only=weights_only and not local)

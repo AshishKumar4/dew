@@ -530,8 +530,9 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     starts)`, where given, builds a decode token's conv and scan in one over
     that token's own `sides`, `step(mixed, history, held)` from the history
     and state as they are stored, returning `(output, history', final
-    state)`: a decode call's one token's, and a staged call's each token's in
-    turn; the cache stays this function's either way.
+    state)`: a decode call's one token's, and a staged call's whole, the
+    history and state after each of its tokens on a leading axis; the cache
+    stays this function's either way.
 
     A server's mixed call (`admitted`, its `[1, rows + A * W]` tokens over the cache's rows, `spec` stating
     them) runs the conv and the scan apart over the decoding rows and the admitted pieces, each from the
@@ -602,22 +603,23 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
 
 
 def _staged_run(mixed, taps, bias, scan, mapped, valid, sides, history, state, *, parts, dtype, token=None):
-    """A staged call's `held_scan` (`kv_cache.staged`): each token's conv and scan as a decode token's, its
-    token kernel's where the module builds one (`token`, over the token's own `sides`), from the cache's
-    `history` and `state`, in one pass over the call's few tokens: its output `[B, S, ...]`, and the conv
-    history and the state after each token, a leading axis of them in the cache's dtypes, a padding token
-    leaving both as they were."""
+    """A staged call's `held_scan` (`kv_cache.staged`): each token's conv and scan as a decode token's, from
+    the cache's `history` and `state`, in one pass over the call's few tokens: its output `[B, S, ...]`, and
+    the conv history and the state after each token, a leading axis of them in the cache's dtypes, a padding
+    token leaving both as they were. Its token kernel takes them whole where the module builds one (`token`,
+    over the call's `sides`, `fused_token`)."""
+    if token is not None:
+        out, histories, finals = token(sides, valid, None)(mixed, history, state)
+        return out, histories.astype(history.dtype), finals.astype(state.dtype)
+
     def one(carry, given):
         history, state = carry
         x, real, side = given
         x, real = x[:, None], None if real is None else real[:, None]
         side = jax.tree.map(lambda leaf: leaf[:, None], side)
-        if token is not None:
-            out, moved, final = token(side, real, None)(x, history, state)
-        else:
-            convolved, moved = held_conv1d(x, taps, real, history.astype(x.dtype), bias=bias, parts=parts,
-                                           dtype=dtype)
-            out, final = scan(mapped(convolved, real), starts=None, valid=real, held=state, sides=side)
+        convolved, moved = held_conv1d(x, taps, real, history.astype(x.dtype), bias=bias, parts=parts,
+                                       dtype=dtype)
+        out, final = scan(mapped(convolved, real), starts=None, valid=real, held=state, sides=side)
         if real is not None:
             def chosen(new, old):
                 return jnp.where(real[:, 0].reshape(-1, *(1,) * (old.ndim - 1)), new.astype(old.dtype), old)
@@ -1168,17 +1170,21 @@ def fused_token(hooks: recurrence.Hooks, taps, *, heads: tuple[int, int, int], w
                 per_row: dict, per_head: dict, weight: Callable[[], jax.Array] | None, valid, dtype=None,
                 starts=None, conv_bias=None):
     """A delta rule layer's decode token whole in one launch (`recurrence.step` under `hooks`: its conv over
-    the held history, gates, update and gated norm), `held_scan`'s `token`, each shard's rows and heads on
-    their own (`manual_map`), as `decode_gated_delta_rule` places them. The conv's channels are the
-    queries', keys' and values' (`heads` and `widths` each) in the conv's order (`recurrence.Conv.order`); a
+    the held history, gates, update and gated norm), or a staged call's every token (`kv_cache.staged`,
+    `recurrence.steps`), the history and state after each a leading axis of them: `held_scan`'s `token`, each
+    shard's rows and heads on their own (`manual_map`), as `decode_gated_delta_rule` places them. The conv's
+    channels are the queries', keys' and values' (`heads` and `widths` each) in the conv's order
+    (`recurrence.Conv.order`); a
     mesh splitting the heads holds them by shard, so they are reordered so each shard's slice is its heads'
-    pieces in turn, and back after. `per_row` are the step's operands of a row and value head (`[B, Hv,
+    pieces in turn, and back after. `per_row` are the step's operands of a token and value head (`[B, S, Hv,
     ...]`), `per_head` a value head's (`[Hv]`), `weight()` the gated norm's (None without one), `conv_bias`
     the conv's bias `[C]` where it has one; `dtype` the output's, at least fp32 of the projections' where
     None. A row `starts` marks enters a zero memory and history: a new document's token."""
-    batch, value_heads = next(iter(per_row.values())).shape[:2]
-    P = jax.sharding.PartitionSpec
+    batch, count, value_heads = next(iter(per_row.values())).shape[:3]
+    P, several = jax.sharding.PartitionSpec, is_staged()
     rows, split = grouped_heads((batch, 1, value_heads, widths[2]), heads[0])
+    # A token's own operands' leading axes, and those of what it leaves.
+    lead, left = ((rows, None), (None, rows)) if several else ((rows,), (rows,))
     mesh = jax.sharding.get_abstract_mesh()
     shards = math.prod(mesh.shape[axis] for axis in mesh_axes(split))
     # Each channel's place in the shards' order: by shard, then piece in the conv's order, then the
@@ -1190,8 +1196,13 @@ def fused_token(hooks: recurrence.Hooks, taps, *, heads: tuple[int, int, int], w
     order = np.concatenate([first[i] + np.arange(shard * h * w // shards, (shard + 1) * h * w // shards)
                             for shard in range(shards) for i, (h, w) in enumerate(pieces)])
     inverse = np.argsort(order)
-    active = jnp.ones((batch,), bool) if valid is None else jnp.asarray(valid, bool)[:, 0]
-    names = (*per_row, *per_head)
+
+    def own(x):
+        return x if several else x[:, 0]
+
+    active = own(jnp.ones((batch, count), bool) if valid is None else jnp.asarray(valid, bool))
+    per_token = {name: own(x) for name, x in per_row.items()}
+    names = (*per_token, *per_head)
 
     def ordered(x, axis):
         return x if shards == 1 else jnp.take(x, order, axis=axis)
@@ -1208,20 +1219,22 @@ def fused_token(hooks: recurrence.Hooks, taps, *, heads: tuple[int, int, int], w
 
         def local(token, history, taps, state, active, *values):
             given = dict(zip((*extras, *names), values, strict=True))
-            out, moved, state = recurrence.step(hooks, recurrence.Step(
+            stepped = recurrence.steps if several else recurrence.step
+            out, moved, state = stepped(hooks, recurrence.Step(
                 state, token=token, held=history, taps=taps, active=active, **given), dtype=out_dtype)
             assert moved is not None, 'a step with a conv moves its history'
             return out, moved, state
 
-        specs = (P(rows, split), P(rows, None, split), P(split, None), P(rows, split, None, None), P(rows),
+        specs = (P(*lead, split), P(rows, None, split), P(split, None), P(rows, split, None, None), P(*lead),
                  *(spec for _, spec in extras.values()),
-                 *(P(rows, split, *(None,) * (x.ndim - 2)) for x in per_row.values()),
+                 *(P(*lead, split, *(None,) * (x.ndim - len(lead) - 1)) for x in per_token.values()),
                  *(P(split) for _ in per_head))
-        out, history, state = manual_map(local, specs, (P(rows, split, None), specs[1], specs[3]))(
-            ordered(mixed[:, 0], 1), ordered(history, 2), ordered(taps, 0), held, active,
-            *(value for value, _ in extras.values()), *per_row.values(), *per_head.values())
-        history = history if shards == 1 else jnp.take(history, inverse, axis=2)
-        return out.reshape(batch, 1, -1), history, state
+        out, history, state = manual_map(local, specs, (
+            P(*lead, split, None), P(*left, None, split), P(*left, split, None, None)))(
+            ordered(own(mixed), -1), ordered(history, 2), ordered(taps, 0), held, active,
+            *(value for value, _ in extras.values()), *per_token.values(), *per_head.values())
+        history = history if shards == 1 else jnp.take(history, inverse, axis=-1)
+        return out.reshape(batch, count, -1), history, state
 
     return token
 
@@ -1719,7 +1732,7 @@ class GatedDeltaNet(nn.Module):
             return fused_token(
                 hooks, taps, heads=(self.num_k_heads, self.num_k_heads, self.num_v_heads),
                 widths=(self.head_k_dim, self.head_k_dim, self.head_v_dim),
-                per_row={'gate': sides['a'][:, 0], 'beta': sides['b'][:, 0], 'z': sides['z'][:, 0]},
+                per_row={'gate': sides['a'], 'beta': sides['b'], 'z': sides['z']},
                 per_head={'log_a': self.A_log, 'bias': self.dt_bias},
                 weight=lambda: self.norm.variables['params']['weight'], valid=valid, dtype=self.norm.dtype)
         return built

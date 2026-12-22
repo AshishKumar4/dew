@@ -443,12 +443,13 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
 
 
 def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
-    """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) each run as a decode
-    token does, through the kernel a decode token takes on a GPU (`held_scan`'s `token` over the token's own
-    operands, `decode_kernel`): lowered for an sm103, the decode token's fused kernel, the Mosaic launch
-    that reads the layer's state, its conv's history and taps, is one the verify reaches, the same kernel
-    (its name and its module) over the same typed operands and results, as is every other Mosaic launch the
-    token reaches, the fused step named for both (`delta_decode`, whose preference is the step alone) (row
+    """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) run through the kernel a
+    decode token takes on a GPU (`held_scan`'s `token`, `decode_kernel`), every token of the call in its one
+    launch a layer (`recurrence.steps`), not a launch a token: lowered for an sm103, the verify reaches as
+    many Mosaic launches that read the layer's state, its conv's history and taps as a decode token does,
+    each over the whole call's tokens, and every other Mosaic launch the token reaches, the same kernel (its
+    name and its module) over the same typed operands and results; the fused step named for both
+    (`delta_decode`, whose preference is the step alone) (row
     17289's review: its tokens ran the portable recurrence or the stepped rule alone, the decode token's
     fused kernel switched off by the staging; row 17420: a launch's target and shapes alone matched another
     kernel's of them, and a launch no run reaches counted; row 17467: the selector's step, which reads the
@@ -465,7 +466,8 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
                                linear_value_head_dim=128)
     model = decoder().clone(mixer=mixer, max_seq_len=16)
-    rows, block = 4, 3
+    # Two tokens, one fewer than its conv holds, so no operand of the history's stands for the tokens'.
+    rows, block = 4, 2
     ids = jnp.ones((rows, 8), jnp.int32)
     params = jax.eval_shape(model.init, jax.random.key(0), ids)
     state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(ids),
@@ -500,7 +502,11 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
                                               for shapes in (states, histories, taps))]
 
     listed = [[(name, signature) for name, _, signature in each] for each in (token, staged)]
-    assert fused(token) and fused(staged) and staged >= token, listed
+    steps, verifies = fused(token), fused(staged)
+    assert steps and len(verifies) == len(steps), listed
+    whole = {(rows, block, width) for _, _, width in histories}
+    assert all(whole & {shape for shape, _ in call[2][0]} for call in verifies), listed
+    assert staged >= token - collections.Counter({call: token[call] for call in steps}), listed
 
 
 @pytest.mark.parametrize("layout", ["packed", "gapped"])

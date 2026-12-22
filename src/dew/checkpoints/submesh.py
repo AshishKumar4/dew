@@ -28,8 +28,9 @@ import base64
 import dataclasses
 import json
 import logging
+import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import TypeGuard
+from typing import Protocol, TypeGuard
 
 import jax
 import jax.numpy as jnp
@@ -37,7 +38,6 @@ import numpy as np
 import orbax.checkpoint as ocp
 import tensorstore as ts
 from jax.experimental.layout import Format
-from jax.sharding import make_single_device_sharding
 from orbax.checkpoint import future
 
 from dew._coordination import from_every_process, pool_size, spans_part_of_pool
@@ -49,7 +49,11 @@ from dew.checkpoints._planes import (
     dtype_from_name,
     eligible_plane_array,
     manifest_key,
+    open_validated_plane_stores,
+    place_plane_slice,
     plane_names_for,
+    plane_storage_name,
+    plane_store_prefix,
     read_json_manifest,
     read_plane_slice,
     write_plane_arrays,
@@ -231,17 +235,27 @@ async def _plane_metadata(infos, base_metadata, *, with_sharding: bool):
         for i, meta in zip(std_slots, await base_metadata([infos[i] for i in std_slots]), strict=True):
             out[i] = meta
     if plane_slots:
-        exp_params = [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_slots]
+        exp_params = []
+        plane_descs: list[Mapping[str, object]] = []
+        for i in plane_slots:
+            desc = manifest[manifest_key(infos[i].name)]
+            assert isinstance(desc, Mapping)
+            plane_descs.append(desc)
+            exp_params.append(infos[i].replace(name=plane_storage_name(infos[i].name, "exp", desc)))
+        validated_coro = asyncio.gather(*(
+            open_validated_plane_stores(infos[i], desc)
+            for i, desc in zip(plane_slots, plane_descs, strict=True)))
         if with_sharding:
-            exp_metas, sharding_map = await asyncio.gather(
+            exp_metas, validated, sharding_map = await asyncio.gather(
                 ocp.type_handlers.NumpyHandler().metadata(exp_params),
+                validated_coro,
                 read_json_manifest(infos[0], SHARDINGS))
         else:
-            exp_metas, sharding_map = await base_metadata(exp_params), {}
-        for i, exp_meta in zip(plane_slots, exp_metas, strict=True):
+            exp_metas, validated = await asyncio.gather(base_metadata(exp_params), validated_coro)
+            sharding_map = {}
+        for i, exp_meta, (domain_shape, dtype, _, _) in zip(
+                plane_slots, exp_metas, validated, strict=True):
             key = manifest_key(infos[i].name)
-            desc = manifest[key]
-            assert isinstance(desc, Mapping)
             extra = {}
             if with_sharding:
                 raw_sharding = sharding_map.get(key)
@@ -249,7 +263,7 @@ async def _plane_metadata(infos, base_metadata, *, with_sharding: bool):
                             if isinstance(raw_sharding, str | Mapping) else None)
                 extra["sharding"] = sharding
             out[i] = dataclasses.replace(
-                exp_meta, name=infos[i].name, dtype=dtype_from_name(str(desc["dtype"])), **extra)
+                exp_meta, name=infos[i].name, shape=domain_shape, dtype=dtype, **extra)
     return out
 
 
@@ -294,6 +308,92 @@ def _unique_shards(value: jax.Array, *, replica_id: int | None
             continue
         first.setdefault(_unique(shard.index), (shard.index, shard.data))
     return tuple(first.values())
+
+
+class _HasProcessIndex(Protocol):
+    @property
+    def process_index(self) -> int: ...
+
+    @property
+    def id(self) -> int: ...
+
+
+def _replica_plane_shards(
+    value: jax.Array, *, replica_id: int | None, parallel: bool, min_slice: int,
+    host_of: Callable[[_HasProcessIndex], int] = lambda dev: dev.process_index,
+) -> tuple[tuple[tuple[tuple[slice, ...], jax.Array], ...], tuple[int, ...]]:
+    """Plan this process's `(global_index, shard_slice)` fragments and Zarr chunk shape.
+
+    When `parallel` holds and multiple processes hold replicas of shards at or above `min_slice`, splits
+    each replicated shard into disjoint Zarr-chunk-aligned fragments across replica hosts deterministically
+    via `devices_indices_map`, matching Orbax's multi-host replica parallelism without chunk races."""
+    shape = tuple(value.shape)
+    shard_shape = tuple(value.sharding.shard_shape(shape))
+    if not parallel or replica_id is None or pool_size() <= 1 or not shape:
+        return _unique_shards(value, replica_id=replica_id), shard_shape
+    itemsize = int(value.dtype.itemsize)
+    slice_bytes = math.prod(shard_shape) * itemsize
+    if slice_bytes < max(1, min_slice):
+        return _unique_shards(value, replica_id=replica_id), shard_shape
+    global_map = value.sharding.devices_indices_map(shape)
+    hosts_by_slice: dict[tuple, list[int]] = {}
+    slice_by_key: dict[tuple, tuple[slice, ...]] = {}
+    for dev, g_idx in global_map.items():
+        if g_idx is None:
+            continue
+        skey = _unique(g_idx)
+        slice_by_key.setdefault(skey, g_idx)
+        hosts = hosts_by_slice.setdefault(skey, [])
+        pid = host_of(dev)
+        if pid not in hosts:
+            hosts.append(pid)
+    if not hosts_by_slice:
+        return _unique_shards(value, replica_id=replica_id), shard_shape
+    for hosts in hosts_by_slice.values():
+        hosts.sort()
+    replicas = min(len(hosts) for hosts in hosts_by_slice.values())
+    max_splits = min(replicas, max(1, slice_bytes // max(1, min_slice)))
+    if max_splits < 2:
+        return _unique_shards(value, replica_id=replica_id), shard_shape
+    split_axis = -1
+    splits = 1
+    chunk_dim = 0
+    for axis, dim in enumerate(shard_shape):
+        if dim < 2:
+            continue
+        if dim == shape[axis]:
+            # Unsharded axis (`g_start == 0`): ceil-div chunks are exact disjoint Zarr chunks.
+            cand = min(max_splits, dim)
+            if cand > splits:
+                split_axis, splits, chunk_dim = axis, cand, math.ceil(dim / cand)
+        else:
+            for cand in range(min(max_splits, dim), splits, -1):
+                if dim % cand == 0:
+                    split_axis, splits, chunk_dim = axis, cand, dim // cand
+                    break
+    if splits < 2 or split_axis < 0:
+        return _unique_shards(value, replica_id=replica_id), shard_shape
+    chunk_shape = tuple(chunk_dim if ax == split_axis else dim for ax, dim in enumerate(shard_shape))
+    me = jax.process_index()
+    local_by_key: dict[tuple, jax.Array] = {}
+    for shard in value.addressable_shards:
+        local_by_key.setdefault(_unique(shard.index), shard.data)
+    out: list[tuple[tuple[slice, ...], jax.Array]] = []
+    for skey, g_idx in slice_by_key.items():
+        hosts = hosts_by_slice[skey][:splits]
+        if me not in hosts or skey not in local_by_key:
+            continue
+        pos = hosts.index(me)
+        lo = pos * chunk_dim
+        hi = min(shard_shape[split_axis], (pos + 1) * chunk_dim)
+        if lo >= hi:
+            continue
+        g_start = g_idx[split_axis].indices(shape[split_axis])[0]
+        sub_g = tuple(slice(g_start + lo, g_start + hi) if ax == split_axis else s
+                      for ax, s in enumerate(g_idx))
+        sub_l = tuple(slice(lo, hi) if ax == split_axis else slice(None) for ax in range(len(shape)))
+        out.append((sub_g, local_by_key[skey][sub_l]))
+    return tuple(out), chunk_shape
 
 
 class SubmeshArrays(ocp.type_handlers.ArrayHandler):
@@ -360,9 +460,14 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
         recording = primary in (None, jax.process_index())
         futures: list = []
         if planed:
+            stock_indices = [*whole, *(i for m in shared.values() for i in m), *alone]
+            stock_bytes = sum(
+                int(shard.data.size) * int(shard.data.dtype.itemsize)
+                for index in stock_indices for shard in values[index].addressable_shards
+            )
             futures.extend(await self._serialize_planes(
                 values, infos, args, planed, held_apart_indices,
-                primary=primary, local=local, recording=recording))
+                primary=primary, local=local, recording=recording, stock_bytes=stock_bytes))
         if whole:
             futures.extend(await super().serialize(*picked(whole)))
         for owner, members in shared.items():
@@ -395,7 +500,7 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
 
     async def _serialize_planes(
         self, values, infos, args, planed: list[int], held_apart_indices: set[int], *,
-        primary: int | None, local: bool, recording: bool,
+        primary: int | None, local: bool, recording: bool, stock_bytes: int = 0,
     ) -> list:
         """Stage plane-encoded arrays on this `serialize` loop before `super().serialize` so all
         `ParamInfo.byte_limiter` reservations stay on one loop and all D2H copies finish before return."""
@@ -413,22 +518,26 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
                            for name, cmap in rank_map.items()}
         else:
             agreed_maps = local_maps
-        plane_entries = [
-            PlaneWriteEntry(
-                shards=_unique_shards(values[index], replica_id=rep_id),
+        parallel = self._parallel is not False and not local
+        min_slice = 0 if self._min_slice is None else int(self._min_slice)
+        plane_entries = []
+        for index in planed:
+            shards, chunk_shape = _replica_plane_shards(
+                values[index], replica_id=rep_id,
+                parallel=parallel and index not in held_apart_indices, min_slice=min_slice)
+            plane_entries.append(PlaneWriteEntry(
+                shards=shards,
                 shape=tuple(values[index].shape),
-                shard_shape=tuple(values[index].sharding.shard_shape(values[index].shape)),
+                shard_shape=chunk_shape,
                 dtype=np.dtype(values[index].dtype),
                 param=infos[index],
                 arg=args[index],
                 compress_map=agreed_maps[infos[index].name],
                 write_meta=meta_writers[index],
-            )
-            for index in planed
-        ]
+            ))
         futures: list = []
         plane_commit = await write_plane_arrays(
-            plane_entries, codec, concurrent_bytes=self._concurrent_bytes)
+            plane_entries, codec, concurrent_bytes=self._concurrent_bytes, stock_bytes=stock_bytes)
         if plane_commit is not None:
             futures.append(future.CommitFutureAwaitingContractedSignals(
                 plane_commit, name="serialize_plane_arrays"))
@@ -436,6 +545,7 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
             manifest_entries = [
                 (entry.param, {
                     "format": "zipnn_v1",
+                    "prefix": plane_store_prefix(entry.param.name),
                     "dtype": entry.dtype.name,
                     "shape": list(entry.shape),
                     "chunks": list(entry.shard_shape),
@@ -496,15 +606,14 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
                 key = manifest_key(param.name)
                 desc = manifest[key]
                 assert isinstance(desc, Mapping)
-                shape_field = desc["shape"]
-                assert isinstance(shape_field, Sequence) and not isinstance(shape_field, str)
-                global_shape = tuple(int(dim) for dim in shape_field)
+                opened = await open_validated_plane_stores(param, desc)
+                global_shape = opened[0]
                 arg = None if args is None else args[index]
                 _, target_dtype = _plane_target_dtype(desc, arg)
                 if isinstance(arg, ocp.ArrayRestoreArgs) and arg.restore_type is np.ndarray:
                     [full] = await read_plane_slice(
                         param, desc, None, target_dtype=target_dtype,
-                        concurrent_bytes=self._concurrent_bytes)
+                        concurrent_bytes=self._concurrent_bytes, opened=opened)
                     return full
                 target_format = (arg.sharding if isinstance(arg, ocp.ArrayRestoreArgs)
                                  and isinstance(arg.sharding, Format) else None)
@@ -516,7 +625,7 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
                 if not isinstance(placed, jax.sharding.Sharding):
                     [full] = await read_plane_slice(
                         param, desc, None, target_dtype=target_dtype,
-                        concurrent_bytes=self._concurrent_bytes)
+                        concurrent_bytes=self._concurrent_bytes, opened=opened)
                     return jnp.asarray(full)
                 if not placed.addressable_devices:
                     return jax.make_array_from_single_device_arrays(
@@ -533,12 +642,12 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
                         devs_by_key.setdefault(_unique(shard_slices), []).append(dev)
 
                 async def place_slice(skey: tuple, shard_slices: tuple[slice, ...]) -> None:
-                    [piece] = await read_plane_slice(
-                        param, desc, [shard_slices], target_dtype=target_dtype,
-                        concurrent_bytes=self._concurrent_bytes)
-                    for dev in devs_by_key[skey]:
-                        by_dev[dev] = jax.device_put(
-                            piece, make_single_device_sharding(dev, memory_kind=placed.memory_kind))
+                    placed_map = await place_plane_slice(
+                        param, desc, shard_slices, devs_by_key[skey],
+                        memory_kind=placed.memory_kind, target_dtype=target_dtype,
+                        concurrent_bytes=self._concurrent_bytes, opened=opened,
+                    )
+                    by_dev.update(placed_map)
 
                 await asyncio.gather(*(place_slice(k, s) for k, s in unique_map.items()))
                 shards = [by_dev[dev] for dev, shard_slices in dev_map.items() if shard_slices is not None]

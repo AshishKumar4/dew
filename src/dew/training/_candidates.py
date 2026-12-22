@@ -64,7 +64,7 @@ from dew.training.ahead import stepping_whole, whole_steps
 from dew.training.candidate import Candidate
 from dew.training.diloco import group_of
 from dew.training.distributed import microbatch, microbatch_shapes
-from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
+from dew.training.memory import at_effort, layer_gathers, resident_on, step_options, unlimited
 from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
 from dew.training.narrow import (
     HandedCopies,
@@ -660,16 +660,12 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
     step_args = ((*apart(prepared), given, prep_micro_aval, part, prep_admitted_aval)
                  if prepares_apart else (*apart(prepared), given, part))
-    # What its updates' joined stacks a plan's release would part hold by count, each trace's summed over
-    # its Muon transforms (`newton_schulz.joined_held`), and the product its head took (`head_products`),
-    # each trace's; a trace JAX's cache answered notes neither.
-    joined: list[int] = []
-    products: list[jax.lax.PrecisionLike | None] = []
+    # Each trace's notes (`_Noted`); a trace JAX's cache answered notes none of them.
+    notes: list[_Noted] = []
 
     def noted[T](trace: Callable[[], T]) -> T:
         (traced, count), product = head_products(lambda: newton_schulz.joined_held(trace))
-        joined.append(count)
-        products.append(product)
+        notes.append(_Noted(count, product))
         return traced
 
     # The step's own traced program, the last traced: where a derivative rule's forward makes the
@@ -707,11 +703,21 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         traced = _Traced(made, tuple(found))
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
                           queued=queued, prepared_live=prepared_live, prepared_arg=prepared_arg, once=once,
-                          joined=max(joined, default=0), head_product=products[-1] if products else None,
+                          joined=max((note.joined for note in notes), default=0),
+                          head_product=notes[-1].product if notes else None,
                           traced=programs[-1] if programs else None, share=_rows_share(given),
                           prepare_signature=((prep_micro_aval, prep_admitted_aval)
                                              if prepares_apart else None))
     return candidate, traced
+
+
+class _Noted(NamedTuple):
+    """What one trace of a step noted as it traced (`_candidate`'s `noted`): what its updates' joined stacks
+    a plan's release would part hold by count, summed over its Muon transforms (`newton_schulz.joined_held`),
+    and the product its head took (`head_products`)."""
+
+    joined: int
+    product: jax.lax.PrecisionLike | None
 
 
 def head_templated[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
@@ -979,7 +985,7 @@ def commit_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
 
 def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective: Objective[LossT, EffectsT],
                                  state: TrainState, batch: Batch, generation: str | GpuTarget, narrow: bool,
-                                 xla_defaults: bool = False
+                                 xla_defaults: bool = False, pipelined: bool = True
                                  ) -> tuple[list[tuple[str, jax.stages.Lowered]],
                                             jax.stages.CompilerOptions | None]:
     """The step (and optional split `prepare` companion; row 18949) `compile` builds first, traced as on a
@@ -989,8 +995,9 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
     that rung keeps them (`narrow`), and the plan's first split: a run that does not fit splits its batch
     or recomputes more, no other kernel. A step whose state the host holds lowers its programs apart
     (`StepCompiler._lowered_host`). Beside it, the XLA options its plan compiles it under, a compile's limit
-    aside (`unlimited`): the step's own (`step_options`), or at a rung of XLA's defaults (`xla_defaults`)
-    those its modules need alone (`compiler_options`), as `FitSearch.compiled_options` chooses them; a
+    aside (`unlimited`): the step's own (`step_options`), at XLA's effort where its rung is `pipelined`
+    (`at_effort`), or at a rung of XLA's defaults (`xla_defaults`) those its modules need alone
+    (`compiler_options`), as `FitSearch.compiled_options` chooses them; a
     step's fingerprint is its program under them (`dew.training.ahead._fingerprint`)."""
     settings = stepping.settings
     mesh = gpu_mesh(settings.device_mesh, generation)
@@ -1004,8 +1011,8 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
         # the candidate's canonical per-leaf narrow copy dtypes (`candidate.copies`, row 18762).
         variables = candidate.prepared.variables
         gathered = layer_gathers(objective, variables, mesh.size, copies=candidate.copies)
-        options = (compiler_options() or None if xla_defaults
-                   else step_options(objective, candidate.micro, variables, mesh, gathered))
+        own = None if xla_defaults else step_options(objective, candidate.micro, variables, mesh, gathered)
+        options = compiler_options() or None if xla_defaults else at_effort(own, pipelined=pipelined)
         programs = [("step", candidate.lowered)]
         if candidate.prepare is not None:
             programs.append(("prepare", candidate.prepare()))

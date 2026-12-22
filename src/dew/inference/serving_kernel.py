@@ -48,9 +48,9 @@ from dew.nn.kernels.options import (
 from dew.nn.kernels.templates import bodies, compiling
 from dew.nn.kernels.templates.recurrence.step import donated_state
 from dew.nn.kv_cache import (
-    PER_TOKEN_HEAD,
     POOLED,
     ROW_CURSORS,
+    SCALES,
     SLOT_LEAVES,
     TABLE,
     as_words,
@@ -423,8 +423,10 @@ class Dense:
 
 @inference_exchanges()
 def _prefilled_rows(model: nn.Module, params: Variables, pad_id: int, placement: Dense, admission: Admission,
-                    progress: Progress) -> tuple[DecoderState, jax.Array]:
-    return _rows_first(*placement.rows_prefilled(model, params, pad_id, admission, progress))
+                    progress: Progress, settled: bool = False) -> tuple[DecoderState, jax.Array]:
+    """`Dense.rows_prefilled`'s rows, its weights stated settled where `settled` (`_stepped`'s)."""
+    with bodies.settled(*(jax.tree.leaves(params) if settled else ())):
+        return _rows_first(*placement.rows_prefilled(model, params, pad_id, admission, progress))
 
 
 def _rows_first(decoder: DecoderState, real: jax.Array, *,
@@ -443,7 +445,28 @@ def prefill_program() -> OuterProgram:
     """The program a server that prefills on a mesh of its own runs there (`Dense.rows_prefilled`), over
     the admission where its caller places it on that mesh (`Server._prefilled_elsewhere`): its state rows
     first (`_rows_first`), as the admission travels."""
-    return outer_program(_prefilled_rows, static_argnums=(0, 2, 3))
+    return outer_program(_prefilled_rows, static_argnums=(0, 2, 3, 6))
+
+
+def prefilling(program: OuterProgram) -> Callable[..., tuple[DecoderState, jax.Array]]:
+    """`program` (`prefill_program`) as a server calls it: its executables, one for each placement, size of
+    admission and trace context, stating the mesh's own copy of the weights settled as a step's state
+    theirs (`settled_executable`, `dispatched`; row 17550)."""
+    executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
+
+    def prefilled(model, params, pad_id, placement, admission, progress):
+        arguments = (model, params, pad_id, placement, admission, progress)
+        key = (placement, _admitted_size(admission), jax_config.trace_context())
+        if (held := executables.get(key)) is None:
+            held = executables[key] = settled_executable(program.executable, arguments)
+        executable, settled = held
+        return program.invoked(executable, (*arguments, settled), {}, params, admission, progress)
+    return prefilled
+
+
+def _admitted_size(admission: Admission | None) -> tuple[tuple[int, ...], ...] | None:
+    """Each of an admission's leaves' shapes, by which a server keeps its programs; None for no admission."""
+    return None if admission is None else tuple(jnp.shape(leaf) for leaf in jax.tree.leaves(admission))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -905,8 +928,8 @@ def state_shardings(mesh: Mesh | None, state: Slots, *, offloaded: bool = False)
         if leaf_name(path) in SLOT_LEAVES:
             # A dense row's slot leaf, `[rows, entries, *shape]` (`SlotLeaf`): its entries hold no heads.
             return placed(leaf, *layers, "activation_batch")
-        if leaf_name(path) in PER_TOKEN_HEAD:
-            # A dense cache's scales and value bound head-major, `[rows, heads, capacity]`
+        if leaf_name(path) in SCALES:
+            # A dense cache's scales head-major, `[rows, heads, capacity]`
             # (`dew.nn.kv_cache.scale_shape`).
             return placed(leaf, *layers, "activation_batch", "activation_kv")
         return placed(leaf, *layers, "activation_batch", None, "activation_kv")
@@ -1283,10 +1306,9 @@ def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool 
 
     def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
              grammar, progress, head=0):
-        size = None if admission is None else tuple(jnp.shape(leaf) for leaf in jax.tree.leaves(admission))
         # A server's head (`Sampling.head`) is one for its life, and static: a program a head. Its placement
         # is static too, and varies (a decoding step's reach, `Dense.reach`; a count of passes a row runs).
-        key = (placement, size, jax_config.trace_context(), head)
+        key = (placement, _admitted_size(admission), jax_config.trace_context(), head)
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
                      stopping, grammar, progress, head)
         held = executables.get(key)

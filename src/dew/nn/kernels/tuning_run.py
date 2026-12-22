@@ -1559,12 +1559,13 @@ class Tuned(NamedTuple):
 
 def tuned_compiled(program, *args, measure: bool = False, collective: bool = True, **kwargs
                    ) -> jax.stages.Compiled:
-    """Compile `program` after settling its tuned lowering through `tune`, compiling the settled lowering
-    directly without discarding it or pulling `tuning_run` into `options.py`'s store digest (row 18968)."""
+    """Compile `program` after settling its tuned lowering (and any certification spill relowering) through
+    `tune`, preserving pooled `settled_only` pick scope and pool-agreed spill retry decisions (rows 18968,
+    19211)."""
     return program.compiled_with(
         args, kwargs,
         lower_with=functools.partial(tune, measure=measure, collective=collective),
-        relower_context=reading,
+        pool_gather=_coordination.from_every_process if collective else None,
     )
 
 
@@ -1605,9 +1606,9 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
           collective: bool = True) -> Tuned:
     """An opt-in tuning run's program and what it may launch (`reach`, its last lowering's): what `lower()`
     lowers with every launch's config settled across the pool (or locally when `collective=False`). In a
-    multi-process pool, lowering reads only previously settled picks (`settled_only`) before `_settle`
-    broadcasts rank 0's picks and loops to fixed point so divergent local disk caches never break
-    `_agreed_reach` (row 19118)."""
+    multi-process pool, lowering reads only previously settled picks (`settled_only`) before `_settle_step`
+    broadcasts rank 0's picks and loops on its agreed collective change bit so concurrent local servers can
+    never desynchronize ranks (rows 19118, 19209)."""
     oracle_active = oracle_enabled(collective=collective)
     if not (generation.triton_runs() or _on_its_tpu() or oracle_active):
         return Tuned(lower(), None)
@@ -1623,15 +1624,16 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
     use_settled = collective and _coordination.pool_size() > 1
     with reading(), tuning_evidence.measuring(evidence_target):
         while True:
-            tunes = _cache.KERNEL_TUNES.get_global()
             with (settled_only() if use_settled else contextlib.nullcontext()), seen() as found:
                 lowered = lower()
             reached = reach(found, lowered)
-            # Every process the same reach before any returns or raises: one settles only beside its peers.
-            _settle(reached, measurer=measurer, collective=collective, record_settled=use_settled)
+            # Every process the same reach before any returns or raises: terminate on `_settle_step`'s
+            # agreed collective change bit rather than process-global `KERNEL_TUNES` (row 19209).
+            _, changed = _settle_step(
+                reached, measurer=measurer, collective=collective, record_settled=use_settled)
             if measure and not reached.observed and reached.foreign:
                 raise Untunable(reached.foreign)
-            if _cache.KERNEL_TUNES.get_global() == tunes:
+            if not changed:
                 break
     return Tuned(lowered, reached)
 
@@ -1853,15 +1855,16 @@ def _chosen_for(placed: Placement, target: targets.GpuTarget) -> bool:
     return (placed.assumption is None or not placed.assumption.interpreted) and chosen == target
 
 
-def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = True,
-            record_settled: bool = False) -> int:
-    """Install rank zero's choices for the agreed launches and count those with a pickless call.
-    Every call must accept the chosen config at its own placement. A change on any rank relowers all."""
+def _settle_step(reached: Reach, *, measurer: Measurer | None, collective: bool = True,
+                 record_settled: bool = False) -> tuple[int, bool]:
+    """Install rank zero's choices for the agreed launches and return `(unresolved_count, changed)`:
+    `changed` is the collective OR across peers (or local change when `collective=False`) used to terminate
+    `tuned`'s fixed-point loop cleanly even beside concurrent unpooled servers (row 19209)."""
     from dew.nn.kernels.tuning import _SETTLED_PICKS, settled_only
 
     kind, calls = _agreed_reach(reached, collective=collective)
     if kind is None:
-        return 0
+        return 0, False
 
     def decided() -> list[JSON] | None:
         if collective and jax.process_index() != 0:
@@ -1954,7 +1957,14 @@ def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = Tru
             if record_settled:
                 agreed_picks[key] = fastest
     installed = launched()
-    if (any(_coordination.from_every_process(installed != traced))
-            if collective else (installed != traced)):
+    changed = (any(_coordination.from_every_process(installed != traced))
+               if collective else (installed != traced))
+    if changed:
         _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
-    return sum(any(config is None for config in group) for group in installed)
+    return sum(any(config is None for config in group) for group in installed), changed
+
+
+def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = True,
+            record_settled: bool = False) -> int:
+    """Install rank zero's choices for the agreed launches and count those with a pickless call."""
+    return _settle_step(reached, measurer=measurer, collective=collective, record_settled=record_settled)[0]

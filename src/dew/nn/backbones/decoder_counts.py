@@ -352,8 +352,10 @@ def matrix_usage(decoder: CausalTransformer, path: tuple[str, ...], lengths, *, 
     if index is None and group_layers(relative[0]) is not None:
         raise ValueError(f"adapter matrix scope {relative[0]!r} names a run of layers, not one layer")
     passes = 1 if index is None else layer_passes(decoder, index)
-    if expert_kernel((*relative, 'kernel')) and decoder.mixture is not None:
-        passes *= decoder.mixture.top_k
+    # A bank's router: its layer's routed values' (`v_proj`), else its routed MLP's.
+    routed = decoder.value_experts if relative[-1] == 'v_proj' else decoder.mixture
+    if expert_kernel((*relative, 'kernel')) and routed is not None:
+        passes *= routed.top_k
     if decoder.altup is not None and relative[-1] == 'modality_router':
         site = AltUpLayer(decoder.altup, decoder.emb_features, parent=None)
         passes *= site.projection_uses()['modality_router']

@@ -36,6 +36,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.sharding import NamedSharding, is_single_device_sharding, make_single_device_sharding
 
 from dew.batch import FROZEN, PACKED_FROZEN, Variables, merge, select, thaw, under
+from dew.nn.host_memory import whole_bank
 from dew.nn.protocols import Adapted, ProjectionGroup, Serving
 from dew.quantization import QUANTIZATION, Quantization, QuantizedClass
 
@@ -292,11 +293,9 @@ def _handed_rows(rows: Sequence, shape: tuple[int, ...]):
     from dew.nn.backbones.layer_names import StoredRow, stacked_rows
 
     first = rows[0]
+    if (bank := whole_bank(rows, shape)) is not None:
+        return bank
     if all(isinstance(row, StoredRow) for row in rows):
-        bank = first.bank
-        if (all(row.bank is bank for row in rows) and tuple(np.shape(bank)[:len(shape)]) == shape
-                and [row.index for row in rows] == list(np.ndindex(*shape))):
-            return bank
         return stacked_rows([jnp.asarray(row) for row in rows], shape)
     if not all(isinstance(row, jax.Array) for row in rows):
         return stacked_rows(rows, shape)
@@ -423,6 +422,15 @@ def packed_owned(model: nn.Module, variables: Variables, *, banks: bool = False)
     groups = pending(model, whole, banks=banks)
     frozen, flags = _frozen_packed(_frozen_leaves(variables), whole, groups)
     return _held_apart(_joined(whole, groups, _handed_over), frozen, {**_flags(variables), **flags})
+
+
+def packed_beside(model: nn.Module, variables: Variables) -> Variables:
+    """`variables`, a tree whose arrays another keeps, with each group it holds unpacked packed into arrays of
+    this tree's own (`pending`, `_concatenated`), no member freed or moved: a decode's resident store of
+    weights it borrows (`dew.inference.tasks.resident`), which every step reads packed where a generation
+    packed them again each call and a server's step never did. The rest is read where it lies, as is a store
+    a call cuts onto its layers first (`_cut`), which that call packs."""
+    return variables if _cut(variables) else _joined(variables, pending(model, variables))
 
 
 def packed_like(model: nn.Module, variables: Variables, like: Variables) -> Variables:

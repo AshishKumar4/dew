@@ -24,7 +24,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import ClassVar, Protocol, runtime_checkable
+from typing import ClassVar, Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -71,6 +71,7 @@ from .activations import (
 from .blocks import normal_kernel
 from .expert_exchange import (
     WIRES,
+    MxFp8Only,
     Runs,
     _exchanged,
     _landed,
@@ -91,9 +92,11 @@ from .expert_parameters import (
     _read_parameter,
     _read_wide,
     over_experts,
+    recipe_takes_experts,
 )
 from .expert_routes import (
     Gathered,
+    Variants,
     _combined_routes,
     _combined_with,
     _inverted,
@@ -105,11 +108,12 @@ from .expert_routes import (
     _whole_rows,
     capacity_positions,
     expert_order,
+    expert_sizes,
     gathered,
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
-from .kept_slices import Kept, KeptSite, beside_kept, selected_axes
+from .kept_slices import BankReads, Kept, KeptSite, beside_kept, stated_updates
 from .kernels import formats, gemm, generation, projections
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, RouterCase, routed
@@ -1017,7 +1021,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
                                  jax.ShapeDtypeStruct(down_stack.shape, compute)),
             precision, None if isinstance(activation, Situ) else (activation, limit),
             paired=paired is not None and down_layer is paired[-1],
-            down_prologue=not _recipe_takes_experts(down_stack),
+            down_prologue=not recipe_takes_experts(down_stack),
             whole=launched_whole(paired, down_stack, group_sizes, permutation), group_sizes=group_sizes,
             gather=rows, scatter=permutation, layer=down_layer, prologue=prologue.get('prologue'),
             adapted=adapted is not None)
@@ -1069,16 +1073,17 @@ def low_rank_added(out: jax.Array, x: jax.Array | Gathered | formats.MxFp8, upda
                    sizes: jax.Array, dtype: Dtype, implementation: str, precision: PrecisionLike,
                    scatter: jax.Array | None = None) -> jax.Array:
     """`out`, an expert bank's product (`expert_projection`) of the rows `x`, with an adapter's low-rank
-    `update` of the same rows added where given, each output row where `scatter` places the product's: its
-    factors' products no recipe's, read as stored, its dropout's rows whole."""
+    `update` of the same rows added where given, `sizes` counting its groups' (an adapter set's an expert's
+    adapters apart), each output row where `scatter` places the product's: its factors' products no
+    recipe's, read as stored, its dropout's rows whole."""
     if update is None:
         return out
 
-    def project(rows, factor: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
-        return expert_projection(rows, factor, sizes, dtype, implementation, precision, scatter=scatter,
+    def project(rows, factor: jax.Array, counts: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
+        return expert_projection(rows, factor, counts, dtype, implementation, precision, scatter=scatter,
                                  recipe=False)
 
-    return update.added(out, x if update.key is None else _whole_rows(x, dtype), project, scatter)
+    return update.added(out, x if update.key is None else _whole_rows(x, dtype), project, sizes, scatter)
 
 
 def adapted_rows(adapted: Callable[..., jax.Array], index: int, rows, product: Callable[..., jax.Array],
@@ -1196,7 +1201,7 @@ def _paired(x: jax.Array | Gathered | formats.MxFp8, first: jax.Array | Layered,
         for kernel in (first, second))
     compute = _projection_dtype(x, first_stack, second_stack, dtype=dtype)
     if (layer is not second_layer or isinstance(first_stack, formats.NvFp4)
-            or isinstance(second_stack, formats.NvFp4) or _recipe_takes_experts(first_stack)):
+            or isinstance(second_stack, formats.NvFp4) or recipe_takes_experts(first_stack)):
         return compute, None
     tokens, rows, prologue = _streamed(_plain_rows(x, compute), compute)
     return compute, (tokens, rows, prologue, first_stack, second_stack, layer)
@@ -1224,32 +1229,7 @@ def narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, comput
     where it lies), a packed bank and a matrix a run's low-precision recipe takes (`_recipe_takes_experts`,
     its gradient the master's) are read as stored."""
     return (isinstance(kernel, jax.Array) and narrower(jnp.dtype(compute), kernel.dtype)
-            and not _recipe_takes_experts(kernel))
-
-
-def _recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
-    """Whether the run's low-precision recipe takes experts of `matrix`'s widths (`recipe_refusal`), in the
-    experts' role `expert_projection` multiplies them in, whatever role its caller traces in: never a packed
-    bank's, its checkpoint's own codes, frozen, its product the NVFP4 one under any recipe (as
-    `expert_projection` multiplies one)."""
-    if isinstance(matrix, formats.NvFp4):
-        return False
-    with projection_role("experts"):
-        return projections.recipe_takes(*matrix.shape[-2:])
-
-
-def kept_apart(kernels: tuple, kept: tuple[Kept | None, ...], updates: Iterable[LowRank | None],
-               count: int) -> tuple[tuple, tuple[Kept | None, ...]]:
-    """An expert layer's banks (`count` experts') and those of the experts an adapter trains whole (`kept`, a
-    projection each) that run apart from them (`kept_slices.beside_kept`): in a draw, whose bits are the
-    composed bank's where no recipe scales a bank or its rows as one tensor and no update drops its rows.
-    Anywhere else none does, the banks holding them (`KeptSite.composed`)."""
-    site = KeptSite.of(kept, count)
-    banks = [kernel.stack if isinstance(kernel, Layered) else kernel for kernel in kernels]
-    if site is None or (_cache.EXPERT_WIRE.value and not any(map(_recipe_takes_experts, banks))
-                        and all(update is None or update.key is None for update in updates)):
-        return kernels, kept
-    return site.composed(kernels, [own.values for own in kept if own is not None], count), (None,) * len(kept)
+            and not recipe_takes_experts(kernel))
 
 
 @contextlib.contextmanager
@@ -1274,7 +1254,7 @@ def rows_wire(first: jax.Array | Layered | formats.NvFp4, compute: Dtype, rows: 
     if (held is None or held[0].recipe not in WIRES
             or not jnp.issubdtype(jnp.dtype(rows), jnp.floating)
             or not jnp.issubdtype(jnp.dtype(compute), jnp.floating)
-            or not _recipe_takes_experts(stack)):
+            or not recipe_takes_experts(stack)):
         return None
     return held[0].recipe
 
@@ -1333,12 +1313,22 @@ class ExpertLinear(nn.Module):
         """An adapter's update of this bank's products (`dew.lora`, `expert_low_rank`); None for none."""
         return None
 
-    def stacked(self) -> tuple[jax.Array | formats.NvFp4 | Layered, LogicalAxes | None]:
-        """The bank and its logical axes (`kept_slices.StackedLeaf`)."""
-        return self.kernel, self.kernel_axes
+    def stacked(self) -> jax.Array | formats.NvFp4 | Layered:
+        """The bank (`kept_slices.StackedLeaf`)."""
+        return self.kernel
+
+    def slice_axes(self) -> LogicalAxes | None:
+        """The axes of the experts an adapter trains whole (`kept_slices.StackedLeaf`): a batch of the bank's
+        matrices no mesh axis splits (`groups`), which its dispatch reads whole on every device."""
+        return ('groups', *self.kernel_axes[1:]) if self.kernel_axes else None
 
     def kept(self) -> Kept | None:
         """The experts of this bank an adapter trains whole (`dew.lora`, `kept_slices`); None for none."""
+        return None
+
+    def variants(self) -> Variants | None:
+        """The adapters a call's rows run over this bank under, of an adapter set of it (`dew.lora`); None
+        where every row runs one."""
         return None
 
 
@@ -1369,7 +1359,8 @@ def expert_dispatch[Parameters](
         capacity_factor: float | None = None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
         sizes: jax.Array | None = None, combined: bool = False, initial: jax.Array | None = None,
-        wire: str | None = None, wire_dtype: Dtype | None = None) -> Projected:
+        wire: str | None = None, wire_dtype: Dtype | None = None, variants: Variants | None = None
+        ) -> Projected:
     """Run every routed token through its expert, and return the slots in
     token order, or with `combined` each token's slots weighed by `input_weights` and summed, after its
     `initial` row (`[..., width]`, a mixture's shared experts' output) where given: the sum's first term,
@@ -1420,22 +1411,14 @@ def expert_dispatch[Parameters](
     capacity's dropped slots, an exchange's padding and its shards' counts, rows split over the devices),
     it counts its own, as without them.
 
+    `variants`, an adapter set's rows: `project`'s groups are then each expert's adapters apart
+    (`Variants.groups`), its sizes and ids theirs, the slots, their capacity and the shards that own them the
+    experts' as without it.
+
     `wire`, a low-precision recipe (`WIRES`, `rows_wire`) derived automatically in draws when None: exchanges
     move rows as quantized codes and scales (`Wired`, sender-rounded to `wire_dtype` when stated) and decode
     them in the projection; differentiated calls and `wire=None` elsewhere move raw rows."""
-    if wire is not None and wire not in WIRES:
-        raise ValueError(f"an exchange's wire is a recipe of {WIRES}, whose quantization of a row is its "
-                         f"own, got {wire!r}")
-    if dispatch not in EXPERT_DISPATCHES:
-        raise ValueError(f"dispatch must be one of {EXPERT_DISPATCHES}, got {dispatch!r}")
-    if indices.shape[:-1] != x.shape[:-1] or (
-            input_weights is not None and input_weights.shape != indices.shape):
-        raise ValueError(f"routing {indices.shape} does not describe tokens {x.shape}")
-    if combined and input_weights is None:
-        raise ValueError("a combined dispatch sums each token's slots by their weights, `input_weights`")
-    if initial is not None and (not combined or initial.shape[:-1] != x.shape[:-1]):
-        raise ValueError(f"an initial term {initial.shape} starts a combined dispatch's sum of each of the "
-                         f"tokens {x.shape} (`combined`)")
+    _checked_dispatch(x, indices, input_weights, initial, dispatch=dispatch, combined=combined, wire=wire)
     with typed_mesh(x):
         mesh = jax.sharding.get_abstract_mesh()
         shards = mesh.shape.get(EXPERT_AXIS, 1)
@@ -1458,13 +1441,16 @@ def expert_dispatch[Parameters](
             indices = jnp.where(positions < capacity, indices, num_experts)
             # Its dropped slots are counted by no group: the routing's counts no longer its slots'.
             sizes = None
+        each = 1 if variants is None else variants.count
+        if variants is not None:
+            indices, sizes = variants.groups(indices, num_experts), None
         if capacity == 0 or not indices.size:
-            return _admitted_none(project, x, indices, parameters, num_experts=num_experts,
+            return _admitted_none(project, x, indices, parameters, groups=num_experts * each,
                                   output_dtype=output_dtype, combined=combined, initial=initial)
         # The slots and their counts where given, as one argument the dispatch's rule holds undifferentiated.
         routing = indices if sizes is None else (indices, sizes)
         run = functools.partial(
-            _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts,
+            _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts, variants=each,
             dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
             capacity=capacity, gathered_project=gathered_project, combined=combined, wire=wire,
             wire_dtype=wire_dtype)
@@ -1479,7 +1465,27 @@ def expert_dispatch[Parameters](
         return _stored_primal(at_rung, x, routing, parameters, input_weights, initial)
 
 
-def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, parameters, *, num_experts: int,
+def _checked_dispatch(x: jax.Array, indices: jax.Array, input_weights: jax.Array | None,
+                      initial: jax.Array | None, *, dispatch: str, combined: bool, wire: str | None) -> None:
+    """Refuse an `expert_dispatch` its arguments do not describe: a wire no recipe names, a dispatch of no
+    known kind, routing of other tokens or weights, a combine without weights, an initial term of no
+    combined sum of these tokens."""
+    if wire is not None and wire not in WIRES:
+        raise ValueError(f"an exchange's wire is a recipe of {WIRES}, whose quantization of a row is its "
+                         f"own, got {wire!r}")
+    if dispatch not in EXPERT_DISPATCHES:
+        raise ValueError(f"dispatch must be one of {EXPERT_DISPATCHES}, got {dispatch!r}")
+    if indices.shape[:-1] != x.shape[:-1] or (
+            input_weights is not None and input_weights.shape != indices.shape):
+        raise ValueError(f"routing {indices.shape} does not describe tokens {x.shape}")
+    if combined and input_weights is None:
+        raise ValueError("a combined dispatch sums each token's slots by their weights, `input_weights`")
+    if initial is not None and (not combined or initial.shape[:-1] != x.shape[:-1]):
+        raise ValueError(f"an initial term {initial.shape} starts a combined dispatch's sum of each of the "
+                         f"tokens {x.shape} (`combined`)")
+
+
+def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, parameters, *, groups: int,
                    output_dtype: Dtype, combined: bool, initial: jax.Array | None) -> Projected:
     """`expert_dispatch`'s output where it admits no slot (a capacity keeping none of a sequence too short for
     its experts at its factor, or no token): each token's initial term (`combined`'s, a mixture's shared
@@ -1488,7 +1494,7 @@ def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, paramete
     quantized, of no row, zero; no slot exchanged, sorted or projected (row 17671: an exchange of no
     admitted slot divided its rows by its empty share)."""
     rows, observed = jax.eval_shape(project, jax.ShapeDtypeStruct((1, x.shape[-1]), x.dtype),
-                                    jax.ShapeDtypeStruct((num_experts,), jnp.int32),
+                                    jax.ShapeDtypeStruct((groups,), jnp.int32),
                                     jax.ShapeDtypeStruct((1,), jnp.int32), parameters)
     width = rows.shape[-1]
     positions = ('activation_batch', 'activation_length')[:x.ndim - 1]
@@ -1594,12 +1600,14 @@ def _dispatched[Parameters](
         x: jax.Array, indices: jax.Array | tuple[jax.Array, jax.Array], parameters: Parameters,
         input_weights: jax.Array | None, initial: jax.Array | None = None, *,
         parameter_axes: Sequence[LogicalAxes],
-        num_experts: int, dispatch: str, output_dtype: Dtype, initializing: bool,
+        num_experts: int, variants: int, dispatch: str, output_dtype: Dtype, initializing: bool,
         capacity: int | None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
         combined: bool = False, wire: str | None = None, wire_dtype: Dtype | None = None) -> Projected:
-    """Dispatch the checked routes, their counts where supplied, and the selected local or exchange map."""
+    """Dispatch the checked routes, their counts where supplied, and the selected local or exchange map, the
+    routes each a group's: an expert's, or one of its `variants`' (`expert_dispatch`)."""
     indices, sizes = indices if isinstance(indices, tuple) else (indices, None)
+    groups = num_experts * variants
     mesh = jax.sharding.get_abstract_mesh()
     shards = mesh.shape.get(EXPERT_AXIS, 1)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
@@ -1612,14 +1620,14 @@ def _dispatched[Parameters](
 
             def init_local(rows_in, routed_indices, params_in, weights_in, initial_in, sizes_in):
                 return _sorted_locally(
-                    project, rows_in, routed_indices, params_in, weights_in, num_experts=num_experts,
+                    project, rows_in, routed_indices, params_in, weights_in, num_experts=groups,
                     gathered_project=gathered_project, sizes=sizes_in, combined=combined,
                     dropped=capacity is not None, initial=initial_in)
 
             return jax.sharding.auto_axes(
                 axes=mesh.explicit_axes, out_sharding=(out_spec, P()),
             )(init_local)(x, indices, parameters, input_weights, initial, sizes)
-        return _sorted_locally(project, x, indices, parameters, input_weights, num_experts=num_experts,
+        return _sorted_locally(project, x, indices, parameters, input_weights, num_experts=groups,
                                gathered_project=gathered_project, sizes=sizes, combined=combined,
                                dropped=capacity is not None, initial=initial)
     rows = x.shape[0]
@@ -1631,7 +1639,7 @@ def _dispatched[Parameters](
         padding = ((0, -rows % share),)
         x = jnp.pad(x, padding + ((0, 0),) * (x.ndim - 1))
         routed = padding + ((0, 0),) * (indices.ndim - 1)
-        indices = jnp.pad(indices, routed, constant_values=num_experts)
+        indices = jnp.pad(indices, routed, constant_values=groups)
         if input_weights is not None:
             input_weights = jnp.pad(input_weights, routed)
         if initial is not None:
@@ -1662,10 +1670,10 @@ def _dispatched[Parameters](
         # A combined dispatch's tokens each sent once to each shard holding any of its experts, its slots
         # summed there (`_exchange_combined`); any other's slots each sent (`_exchange_shard`).
         inner = functools.partial(_exchange_combined if combined else _exchange_shard, project,
-                                  num_experts=num_experts, shards=shards, output_dtype=output_dtype,
+                                  num_experts=groups, shards=shards, output_dtype=output_dtype,
                                   capacity=capacity, wire=wire, wire_dtype=wire_dtype)
     else:
-        inner = functools.partial(_sorted_locally, project, num_experts=num_experts,
+        inner = functools.partial(_sorted_locally, project, num_experts=groups,
                                   gathered_project=gathered_project, combined=combined,
                                   dropped=capacity is not None)
     # Every device holds every row where no axis larger than one splits them: its slots are the routing's
@@ -1853,15 +1861,14 @@ def _exchange_shard[Parameters](
 
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
                                  slots=slots, landing_rows=shards * share, updates=updates, wire=wire,
-                                 wire_dtype=wire_dtype,
-                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8)
+                                 wire_dtype=wire_dtype, project=project)
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
 
 
 def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array], parameters,
             rounds: jax.Array, *, share: int, most: int, slots: int, landing_rows: int, updates: int | None,
-            wire: str | None, wire_dtype: Dtype | None, wired_mxfp8: bool = False) -> Projected:
+            wire: str | None, wire_dtype: Dtype | None, project: Callable) -> Projected:
     """An exchange's rounds (`_exchange_shard`, `_exchange_combined`), its `slots` rows sent from `routed()`
     (every slot's row, in the order the exchange sends them; under a `wire`, rounded to `wire_dtype` when
     stated before encoding as its recipe's quantization, `Wired`, matching the first projection's compute
@@ -1874,27 +1881,28 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     past the first taken where the routing needs it (`rounds`, every device's alike, from the gathered
     table). Each round's rows go back over its runs into the rounds' total (`_exchanged`, into rows no other
     round writes), and their largest magnitudes are kept. The rounds past the first run as one bound loop
-    (`overflow_rounds`)."""
+    (`overflow_rounds`), a wire's rows in each form `project` takes (`AcceptsMxFp8`, `MxFp8Only`)."""
     leaves, wide, read = _read_wide(parameters)
 
     def read_projected(rows, leaves, wide, runs):
         return projected(rows, read(leaves, wide), runs)
 
-    use_mxfp8 = wire == 'mxfp8' and wired_mxfp8
+    use_mxfp8 = wire == 'mxfp8' and isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8
+    takes_rows = not (isinstance(project, MxFp8Only) and project.mxfp8_only)
     if most <= share:
         send = routed()
         sent, received, held_runs = runs_of(0)
         if wire is not None:
             return wired_round(read_projected, send, leaves, wide, sent, received, held_runs,
                                landing_rows=landing_rows, slots=slots, updates=updates,
-                               wire=wire, wire_dtype=wire_dtype, wire_mxfp8=use_mxfp8)
+                               wire=wire, wire_dtype=wire_dtype, wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
         return round_exchange(read_projected, send, leaves, wide, sent, received, held_runs,
                               landing_rows=landing_rows, slots=slots, updates=updates)
 
     return overflow_rounds(runs_of, read_projected, routed, rounds, leaves, wide,
                            slots=slots, landing_rows=landing_rows, most_rounds=-(-most // share),
                            share=share, updates=updates, wire=wire, wire_dtype=wire_dtype,
-                           wire_mxfp8=use_mxfp8)
+                           wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
 
 
 def _exchange_combined[Parameters](
@@ -2011,8 +2019,7 @@ def _exchange_combined[Parameters](
 
     returned, observed = _rounds(runs_of, projected, routed, (parameters, weights), rounds, share=share,
                                  most=most, slots=slots, landing_rows=landing, updates=moves, wire=wire,
-                                 wire_dtype=wire_dtype,
-                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8)
+                                 wire_dtype=wire_dtype, project=project)
     # Each token's pairs' sums after its initial term, a slot leading no pair weighing nothing.
     combined = _combined_routes(returned, paired.lead.astype(jnp.float32), paired.order, paired.inverse,
                                 None if initial is None else initial.reshape(count, -1))
@@ -2041,7 +2048,19 @@ class ExpertProjection:
     """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
     contiguous: bool = False
     """Whether its banks lie depth-contiguous (a server's), each product reading them so (`_laid`)."""
+    variants: int = 1
+    """The groups an expert its dispatch counts: an adapter set's, one an adapter (`Variants`)."""
     accepts_mxfp8: ClassVar[bool] = True
+
+    def plain(self) -> Self:
+        """The projection of rows no adapter's own experts take (`kept_slices.beside_kept`)."""
+        return dataclasses.replace(self, kept=None)
+
+    def alone(self, updates: tuple[LowRankSite | None, ...]) -> Self:
+        """The projection of rows an adapter's own experts take, a matrix a group in the layer's own layout,
+        with those groups' `updates`."""
+        return dataclasses.replace(self, kept=None, contiguous=False, variants=1,
+                                   updates=stated_updates(updates))
 
     def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool):
         """Plan active local routes before forming a sort or any group tables."""
@@ -2058,7 +2077,7 @@ class ExpertProjection:
             return None
         layer = kernels[0].layer if stacked else None
         banks = tuple(w.stack if stacked else w for w in kernels)
-        if any(isinstance(w, formats.NvFp4) or _recipe_takes_experts(w) for w in banks):
+        if any(isinstance(w, formats.NvFp4) or recipe_takes_experts(w) for w in banks):
             return None
         kept = None if self.kept is None else (
             self.kept, self.kept.banks(kernels, parameters[len(self.delayed):], self.kept.count))
@@ -2069,9 +2088,9 @@ class ExpertProjection:
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  expert_ids: jax.Array, parameters: tuple) -> Projected:
         if self.kept is not None:
-            plain = dataclasses.replace(self, kept=None)
-            return beside_kept(plain, dataclasses.replace(plain, contiguous=False), self.kept,
-                               len(self.delayed), tokens, sizes, expert_ids, parameters)
+            return beside_kept(self, self.kept, tokens, sizes, expert_ids, parameters)
+        # The banks read an expert's rows whole, an update its adapters' apart.
+        grouped, sizes = sizes, expert_sizes(sizes, self.variants)
         kernels = _one_layer(parameters[:len(self.delayed)])
         held = iter(parameters[len(self.delayed):])
         # Each projection's delayed-scaling tensor scale, and the largest magnitude among the rows it
@@ -2098,7 +2117,7 @@ class ExpertProjection:
                 tensor_scale=tensor_scale, contiguous=self.contiguous))
 
         def adapted(index: int, x, out: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
-            return low_rank_added(out, x, updates[index], sizes, self.dtype, self.implementation,
+            return low_rank_added(out, x, updates[index], grouped, self.dtype, self.implementation,
                                   self.precision, scatter)
 
         # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
@@ -2237,35 +2256,28 @@ class ExpertMLP(nn.Module):
                         if narrowed_before_dispatch(kernel, compute) else kernel
                         for name, kernel in zip(names, kernels, strict=True))
         histories = tuple(layer.history for layer in self._projections())
-        # Each projection's adapter update (`ExpertLinear.low_rank`), its factors carried after the scales,
-        # and the experts it trains whole that run apart (`kept_apart`), their matrices last.
-        updates = tuple(layer.low_rank() for layer in self._projections())
-        held = [update for update in updates if update is not None]
-        kernels, kept = kept_apart(kernels, tuple(layer.kept() for layer in self._projections()), updates,
-                                   self.num_experts)
+        # Each projection's adapter update, its factors carried after the scales, and the experts it trains
+        # whole that run apart, their matrices last (`BankReads`).
+        reads = BankReads.of(self._projections(), kernels, self.num_experts)
+        kernels = reads.kernels
         contiguous = all(projections.depth_contiguous(projections.kernel_path(getattr(self, name)))
                          for name in names)
         project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,
-                                   compute, tuple(history is not None for history in histories),
-                                   tuple(None if update is None else update.site for update in updates)
-                                   if held else (), KeptSite.of(kept, self.num_experts), contiguous)
+                                   compute, tuple(history is not None for history in histories), reads.sites,
+                                   reads.site, contiguous, reads.each)
         scales = delayed_scales(histories)
         joined = (initial if initial is not None and not self.scale_inputs
                   and initial.dtype == jnp.dtype(compute) else None)
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
         axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
                   for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales),
-                *(axes for update, name in zip(updates, names, strict=True) if update is not None
-                  for axes in update.axes(EXPERT_AXES[name])),
-                *(selected_axes(EXPERT_AXES[name])
-                  for own, name in zip(kept, names, strict=True) if own is not None))
-        factors = (*(leaf for update in held for leaf in update.leaves()),
-                   *(own.values for own in kept if own is not None))
+                *reads.axes(tuple(EXPERT_AXES[name] for name in names)))
         slots, observed = expert_dispatch(
-            project, x, indices, (*kernels, *scales, *factors), axes, num_experts=self.num_experts,
+            project, x, indices, (*kernels, *scales, *reads.leaves()), axes, num_experts=self.num_experts,
             dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,
             input_weights=weights, capacity_factor=self.capacity_factor, gathered_project=project,
-            sizes=sizes, combined=not self.scale_inputs, initial=joined, wire_dtype=compute)
+            sizes=sizes, combined=not self.scale_inputs, initial=joined, wire_dtype=compute,
+            variants=reads.variants)
         # What each projection holding a history quantized, the largest over the dispatch's calls, rounds and
         # devices, recorded here, outside its transformations (row 12721).
         held = [layer for layer in self._projections() if layer.history is not None]

@@ -8,19 +8,23 @@ import dataclasses
 import json
 from collections.abc import Callable, Mapping, Sequence
 
+import jax
 import orbax.checkpoint as ocp
 from etils import epath
 
 from dew import _records
-from dew._records import text
 from dew.checkpoints._state_trees import (
     TreePath,
     _at,
     _averages_of,
     _power_profiles,
+    _profile_location,
+    _replace_profile_averages,
+    _resolve_profile_node,
     _tree_of,
     _with,
     _with_averages,
+    _with_averages_at,
 )
 
 MODEL, PROFILES, RESUME = "model", "profiles", "resume"
@@ -81,48 +85,81 @@ def _frozen_held[T](frozen: Mapping[str, T], payloads: Sequence[str]) -> dict[st
             if ONE_ITEM in payloads or _payload_of(tree) in payloads}
 
 
-def _in_payloads(tree: Mapping, profiles: TreePath | None) -> dict[str, dict]:
+def _drop_path(tree: Mapping, path: TreePath) -> dict:
+    """Drop an emptied profile container at `path` so profiles-only reads never ask for `RESUME`."""
+    out = dict(tree)
+    head = path[0]
+    if len(path) == 1:
+        out.pop(head, None)
+        return out
+    child = out.get(head)
+    if isinstance(child, Mapping):
+        updated = _drop_path(child, path[1:])
+        if updated:
+            out[head] = updated
+        else:
+            out.pop(head, None)
+    return out
+
+
+def _in_payloads(tree: Mapping, profiles: TreePath | None,
+                 node: TreePath | None = None) -> dict[str, dict]:
     """A step's named state tree, or a restore's template or arguments over one, as its items hold it
     (`ROLES`): the model's fields in `model`; the averages of the profiles its optimizer state keeps at
-    `profiles` in `profiles`, their place there left empty; every other field in `resume`; no item of no
-    field."""
+    `profiles` (and optional `node` subpath) in `profiles`, their place there left empty; every other
+    field in `resume`; no item of no field."""
     from dew.state import MODEL_STATE
     rest = dict(tree)
     payloads: dict[str, dict] = {MODEL: {}, PROFILES: {}, RESUME: {}}
     held = None if profiles is None else _at(rest, profiles)
-    found = None if held is None else _power_profiles(held, allow_partial=True)
+    found = _resolve_profile_node(held, node, allow_partial=True)
     if profiles is not None and found is not None:
         # Their place in the optimizer state holds no leaf, which every reader of a step's trees keeps.
         payloads[PROFILES] = {'averages': _averages_of(found)}
-        if isinstance(held, Mapping) and set(held) == {'averages'} and len(profiles) == 1:
-            rest.pop(profiles[0], None)
+        stripped = _replace_profile_averages(held, None, node, allow_partial=True)
+        if not jax.tree.leaves(stripped):
+            rest = _drop_path(rest, profiles)
         else:
-            rest = _with(rest, profiles, _with_averages(held, None, allow_partial=True))
+            updated = _with(rest, profiles, stripped)
+            assert isinstance(updated, dict)
+            rest = updated
     for name, value in rest.items():
         payloads[MODEL if name in MODEL_STATE else RESUME][name] = value
     return {payload: fields for payload, fields in payloads.items() if fields}
 
 
-def _from_payloads(payloads: Mapping[str, Mapping], profiles: TreePath | None) -> dict:
+def _from_payloads(payloads: Mapping[str, Mapping], profiles: TreePath | None,
+                   node: TreePath | None = None) -> dict:
     """A step's named state tree from what was read of its items (`_in_payloads`'s inverse): the profiles'
-    averages back in their optimizer state where both were read."""
+    averages back in their optimizer state where both were read, rejoining by `node` identity even when a
+    partial restore requested only a subset of `PowerProfilesState` fields."""
     tree = {name: value for payload in (MODEL, RESUME, ONE_ITEM)
             for name, value in (payloads.get(payload) or {}).items()}
     averages = payloads.get(PROFILES)
     held = None if profiles is None else _at(tree, profiles)
     if profiles is not None and averages is not None:
         if held is not None:
-            tree = _with(tree, profiles, _with_averages(held, averages['averages'], allow_partial=True))
+            if node is not None:
+                tree = _with(tree, profiles, _with_averages_at(held, node, averages['averages']))
+            elif _power_profiles(held, allow_partial=True) is not None:
+                tree = _with(tree, profiles, _with_averages(held, averages['averages'], allow_partial=True))
+        elif node:
+            tree = _with(tree, profiles, _with_averages_at({}, node, averages['averages']))
         else:
             tree = _with(tree, profiles, {'averages': averages['averages']})
+    assert isinstance(tree, dict)
     return tree
 
 
 def _profile_path(custom: Mapping[str, object]) -> TreePath | None:
     """Where the step whose custom metadata is `custom` kept its profiles in its state (`_profiles_at`)."""
-    profiles = custom.get('profiles')
-    at = profiles.get('at') if isinstance(profiles, Mapping) else None
-    return None if at is None else tuple(text(at, 'profiles at').split('/'))
+    return _profile_location(custom)[0]
+
+
+def _profile_node(custom: Mapping[str, object]) -> TreePath | None:
+    """Subpath inside `opt_state` to the `PowerProfilesState` node (`_profile_metadata`), or None for
+    legacy checkpoints written before `node` was recorded."""
+    return _profile_location(custom)[1]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -147,7 +184,8 @@ def _facts(metadata: ocp.metadata.StepMetadata, payloads: tuple[str, ...] = ()) 
         return _StepFacts(custom, _tree_of(metadata.item_metadata))
     held = dict(metadata.item_metadata or {})
     trees = {payload: dict(_tree_of(held[payload])) for payload in payloads if held.get(payload) is not None}
-    return _StepFacts(custom, _from_payloads(trees, _profile_path(custom)), payloads, trees)
+    return _StepFacts(custom, _from_payloads(trees, _profile_path(custom), _profile_node(custom)),
+                      payloads, trees)
 
 
 _PAYLOADS = {MODEL: "its model (counters, variables and EMA)", PROFILES: "its post-hoc EMA profiles",

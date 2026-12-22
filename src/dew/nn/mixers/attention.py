@@ -16,6 +16,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.typing import DTypeLike
 
 from dew.layout import Coordinates
+from dew.mesh import logical_spec
 from dew.nn.activations import GATE_ACTIVATIONS, logistic
 from dew.nn.attention import (
     AttentionImpl,
@@ -49,7 +50,7 @@ from dew.nn.attention_terms import (
 )
 from dew.nn.blocks import normal_kernel
 from dew.nn.cross_attention import sow_context_logits, with_context_logits
-from dew.nn.dense import Dense, column_product, intercepting, observed
+from dew.nn.dense import Dense, column_product, intercepting, observed, watched_or_owned
 from dew.nn.dex import DEX_COLLECTION, DexStart, LayerDex, annealed, differential
 from dew.nn.documents import CrossDocuments
 from dew.nn.flops import attention_flops, cross_attention_flops, projection_flops
@@ -102,7 +103,7 @@ from dew.nn.local_attention import local_attention
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm, RmsRead
-from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rounded_to, scaled
+from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rms_statistics, rounded_to, scaled
 from dew.nn.protocols import ProjectionGroup
 from dew.nn.qsa import (
     QSA,
@@ -122,7 +123,7 @@ from dew.nn.qsa import (
 )
 from dew.nn.residuals import QKV_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, axis_halves, axis_tables, rotary_freqs, rotate, rotation_prologue
-from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, constrain, declared
+from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, auto_part, constrain, declared, explicit_spec
 from dew.nn.short_conv_site import ShortConvs, ShortConvSite
 from dew.nn.value_experts import RoutedValues
 from dew.nn.visibility import windowed
@@ -226,6 +227,16 @@ def _keys_valid(metadata: AttentionMetadata | None, batch: int, keys: int) -> ja
     if valid.shape != (batch, keys) or valid.dtype != jnp.bool_:
         raise ValueError("attention_key_valid must be boolean [B, keys]")
     return valid
+
+
+def _splits_heads(heads: jax.Array, axes: LogicalAxes) -> bool:
+    """Whether a mesh axis splits `heads` `[B, S, heads, D]` along its heads: an Explicit one its type places
+    there (`explicit_spec`), or an Auto one its constraint does (`logical_spec` over the Auto axes,
+    `auto_part`, as `constrain` places it), either beside the other."""
+    placed, mesh = explicit_spec(heads), jax.sharding.get_abstract_mesh()
+    specs = ((() if placed is None else (placed.spec,))
+             + (() if mesh.empty else (auto_part(logical_spec(axes, heads.shape), mesh),)))
+    return any((*spec, None, None, None)[2] is not None for spec in specs)
 
 
 class _Groups(NamedTuple):
@@ -797,6 +808,32 @@ class CausalSelfAttention(nn.Module):
             return False
         return not local
 
+    def _norms_together(self) -> bool:
+        """Whether a decoding token's query and key heads are normed in one step (`_step_normed`): each head's
+        alone, before its rotation, by norms whose calls no watch or wrapper takes."""
+        return (self.ctx.qk_norm
+                and not (self.ctx.kv_shared or self._whole_norm or self.qk_norm_after_rotary)
+                and not (watched_or_owned(self.q_norm) or watched_or_owned(self.k_norm)))
+
+    def _step_normed(self, query, key) -> tuple[jax.Array, jax.Array]:
+        """A decoding token's query and key heads `[B, 1, heads, D]` as their norms' own calls norm them.
+        Where those are plain arithmetic of the rows (`RMSNorm.rows`), every head's mean square is one
+        reduction and its division and weight are left to the fusion that rotates the heads: these few
+        rows took a launch a norm beside it. Where a mesh axis splits the heads, each side's statistics are
+        its own shards' heads': the partitioner replicates a concatenate's own dimension, which gathered
+        every head of the token a layer."""
+        q_weight, k_weight = (norm.weight(self.ctx.head_dim) for norm in (self.q_norm, self.k_norm))
+        read, kept_rows = self.q_norm.rows(query.dtype, q_weight), self.k_norm.rows(key.dtype, k_weight)
+        if read is None or kept_rows is None or read.epsilon != kept_rows.epsilon:
+            return self.q_norm(query, axes=HEADS), self.k_norm(key, axes=KV_HEADS)
+        if _splits_heads(query, HEADS) or _splits_heads(key, KV_HEADS):
+            of_query, of_key = (rms_statistics(heads, read.epsilon)[1] for heads in (query, key))
+        else:
+            inverse = rms_statistics(jnp.concatenate([query, key], axis=-2), read.epsilon)[1]
+            of_query, of_key = jnp.split(inverse, [query.shape[-2]], axis=-2)
+        return (constrain(read(query, q_weight, inverse=of_query), HEADS),
+                constrain(kept_rows(key, k_weight, inverse=of_key), KV_HEADS))
+
     def _prologues(self, query, key, freqs_cos, freqs_sin, tokens: int
                    ) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook]]:
         """Build query/key rotation prologues, folding per-head RMSNorm where `RMSNorm.rows` supports it."""
@@ -965,13 +1002,15 @@ class CausalSelfAttention(nn.Module):
         local = (self._runs_local(attention_metadata, decode)
                  and not (self.ctx.attention_dropout_rate and train))
         deferred = self._defers(decode, kv_store, local)
-        query, gate, projected_kv = self._query(x, sites=call.site_inputs, normed=not deferred)
+        together = decode and S == 1 and self._norms_together()  # a decoding token's heads (`_step_normed`)
+        normed = not (deferred or together)
+        query, gate, projected_kv = self._query(x, sites=call.site_inputs, normed=normed)
         reference = call.reference
         if reference is not None:
-            # The reference's queries, through the same projection, norms and rotation, each beside the call's
-            # own head, so one attention reads both (`ReadsReference`).
+            # The reference's queries, through the same projection, norms (`_step_normed`'s too) and rotation,
+            # each beside the call's own head, so one attention reads both (`ReadsReference`).
             self._refuse_reference(attention_metadata, decode)
-            referenced, _, _ = self._query(reference.x, keys=False, normed=not deferred)
+            referenced, _, _ = self._query(reference.x, keys=False, normed=normed)
             query = constrain(paired_heads(query, referenced), HEADS)
         held = None
         if self.ctx.kv_shared:
@@ -986,7 +1025,9 @@ class CausalSelfAttention(nn.Module):
                                  "too")
         else:
             key, value = self._projected_kv(x, self._whole_norm, projected_kv, call.site_inputs, call,
-                                            normed=not deferred)
+                                            normed=normed)
+            if together:
+                query, key = self._step_normed(query, key)
 
         # A whole call whose places are its indices (none given, none counted), its keys more than a band
         # holds and no QK-Clip maxima sown (whose probe writes every logit out): its relative bias in both
@@ -1540,6 +1581,9 @@ class CausalSelfAttention(nn.Module):
         """The call's keys' documents' first slots `[B, S]` (`call_starts`, reading the documents of the
         call's slots and the ones before alone), kept at their slots, of `rows` where given (a mixed call's
         pieces')."""
+        if not store.layout.documents:
+            # A row's one document starts at slot 0, as the leaf's slots open.
+            return jnp.zeros_like(slots)
         capacity = self.ctx.max_seq_len
         first = jnp.min(jnp.where(slots >= 0, slots, capacity), axis=1, keepdims=True)
         starts = call_starts(slots, store.read_slots_at(DOCUMENTS, jnp.maximum(slots, 0), rows),
@@ -2053,7 +2097,7 @@ class CausalSelfAttention(nn.Module):
         from dew.nn.kernels.templates import attention as template
 
         own_start = None
-        if DOCUMENTS in history:
+        if DOCUMENTS in history and self.ctx.kv_cache.documents:
             held = history[DOCUMENTS]
             slot = jnp.maximum(jnp.asarray(positions, jnp.int32).reshape(rows, -1)[:, :1], 0)
             same = held == jnp.take_along_axis(held, slot, axis=1)

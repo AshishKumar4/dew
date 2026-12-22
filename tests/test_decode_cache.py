@@ -4,12 +4,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import TINY_DECODER, allocated_cache, attending
+from model_support import TINY_DECODER, allocated_cache, attending, decode_steps
 
 from dew.layout import coordinates
 from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.kv_cache import KVCache
 from dew.nn.pass_rules import ResidualReads, TimeReads
 
 PACKED_VOCAB = 29
@@ -26,6 +27,17 @@ COUNTED_LOOPS = {
 at, its loop's every pass first, a tuple a prompt's own."""
 
 
+def packed_decoder(kind: str) -> CausalTransformer:
+    """A tiny decoder of `kind`'s attention: a window of 12, QSA keeping two windows of two keys, or full."""
+    kinds = {"window": {"sliding_attention": {"window": 12}},
+             "qsa": {"full_attention": {"mixer": {"class": "qsa_attention", "fields": {
+                 "indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
+                 "indexer_compress_ratio": 2}}}}}.get(kind, {"full_attention": {}})
+    types = tuple(kinds) * TINY_DECODER["num_layers"]
+    return CausalTransformer(vocab_size=PACKED_VOCAB, **TINY_DECODER, num_kv_heads=2, dtype="float32",
+                             layer_types=types, kinds=kinds)
+
+
 @attending("xla")
 @pytest.mark.parametrize("kind", ["full", "window", "qsa", "full, padded", "full, padded chunk"])
 def test_a_packed_prompts_continuation_reads_its_last_document_alone(kind):
@@ -39,13 +51,7 @@ def test_a_packed_prompts_continuation_reads_its_last_document_alone(kind):
     of one document padded so (its bound one document, `max_segments=1`), which the cache keeps none of:
     its continuation the same bits as that of the prompt or chunk whose padding a mask states (`valid`),
     B's keys read past it."""
-    kinds = {"window": {"sliding_attention": {"window": 12}},
-             "qsa": {"full_attention": {"mixer": {"class": "qsa_attention", "fields": {
-                 "indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
-                 "indexer_compress_ratio": 2}}}}}.get(kind, {"full_attention": {}})
-    types = tuple(kinds) * TINY_DECODER["num_layers"]
-    decoder = CausalTransformer(vocab_size=PACKED_VOCAB, **TINY_DECODER, num_kv_heads=2, dtype="float32",
-                                layer_types=types, kinds=kinds)
+    decoder = packed_decoder(kind)
     b = jax.random.randint(jax.random.key(1), (1, 5), 0, PACKED_VOCAB)
     params = decoder.init(jax.random.key(0), jnp.zeros((1, 7), jnp.int32))
 
@@ -89,6 +95,102 @@ def test_a_packed_prompts_continuation_reads_its_last_document_alone(kind):
             assert ours.tobytes() == masked.tobytes()
 
 
+@attending("xla")
+@pytest.mark.parametrize("page_size", [None, 8], ids=["dense", "paged"])
+@pytest.mark.parametrize("kind", ["full", "window", "qsa"])
+def test_a_cache_of_one_document_a_row_decodes_as_one_keeping_each_keys_document(kind, page_size):
+    """A cache told its rows are one document each (`KVCache.documents` False, a server's), which keeps no
+    key's document, gives the bits one keeping them gives, over a prompt, decode steps of one token and a
+    call of two, past a window of 12 and over QSA's kept windows; and it refuses a call packing two documents
+    a row, whose keys it could not tell apart."""
+    decoder = packed_decoder(kind)
+    ids = jax.random.randint(jax.random.key(4), (2, 16), 0, PACKED_VOCAB)
+    params = decoder.init(jax.random.key(0), ids[:, :7])
+
+    def served(documents):
+        return decoder.with_kv_cache(KVCache(page_size=page_size, documents=documents))
+
+    def decoded(model):
+        made, step = decode_steps(model)
+        cache, logits = made(params, 2), []
+        for start, stop in ((0, 7), *((at, at + 1) for at in range(7, 14)), (14, 16)):
+            out, cache = step(params, cache, ids[:, start:stop])
+            logits.append(out)
+        return np.concatenate(logits, axis=1), len(jax.tree.leaves(cache))
+
+    (alone, fewer), (kept, leaves) = decoded(served(documents=False)), decoded(served(documents=True))
+    np.testing.assert_array_equal(alone, kept)
+    assert fewer < leaves
+    model = served(documents=False)
+    packed = coordinates(segments=jnp.asarray([[1] * 4 + [2] * 3] * 2))
+    with pytest.raises(ValueError):
+        model.apply({**params, "cache": allocated_cache(model, params, 2)}, ids[:, :7], decode=True,
+                    coordinates=packed, mutable=["cache"])
+
+
+@attending("xla")
+def test_a_decode_step_norms_its_heads_as_its_norm_modules_do():
+    """A decode step's query and key heads, normed together in one reduction, are what its norm modules'
+    calls give a caller who watches them (`capture_intermediates`), to the bit."""
+    decoder = packed_decoder("full").clone(qk_norm=True)
+    ids = jax.random.randint(jax.random.key(5), (2, 5), 0, PACKED_VOCAB)
+    params = decoder.init(jax.random.key(0), ids)
+    # Each head's norm its own scale, so a query's read as a key's shows.
+    rng = np.random.default_rng(6)
+    params = jax.tree.map(lambda leaf: leaf + rng.normal(0.0, 0.1, leaf.shape).astype(leaf.dtype), params)
+    cache = allocated_cache(decoder, params, 2)
+    for at in range(ids.shape[1]):
+        token = ids[:, at:at + 1]
+        own, stepped = decoder.apply({**params, "cache": cache}, token, decode=True, mutable=["cache"])
+        watched, seen = decoder.apply({**params, "cache": cache}, token, decode=True,
+                                      capture_intermediates=True, mutable=["cache", "intermediates"])
+        assert any("q_norm" in jax.tree_util.keystr(path)
+                   for path, _ in jax.tree_util.tree_leaves_with_path(seen["intermediates"]))
+        np.testing.assert_array_equal(own, watched)
+        cache = stepped["cache"]
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("explicit", [False, True], ids=["auto", "explicit data beside auto tensor"])
+def test_a_decode_step_over_a_tensor_mesh_norms_each_shards_heads_where_they_lie(explicit):
+    """A decode step whose heads a two-way tensor mesh splits, its rows over a data axis, Auto or Explicit,
+    norms its query and key heads on their own shards: it moves what the same step with no head norms moves,
+    and no more (one reduction of the token's every head joined the two along the heads, which the
+    partitioner gathers whole, a layer a token; beside an Explicit data axis the heads' type names it alone,
+    and the heads read as whole there were joined)."""
+    import re
+
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), devices=jax.devices()[:4],
+                         axis_types=(AxisType.Explicit if explicit else AxisType.Auto, AxisType.Auto))
+    rows = 4
+
+    def typed(tree, by_rows: bool):
+        # The weights whole; the cache's and the token's leaves whose first dimension is the rows' split over
+        # the data axis.
+        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=NamedSharding(
+            mesh, PartitionSpec("data") if by_rows and leaf.shape[:1] == (rows,) else PartitionSpec())), tree)
+
+    token = jnp.zeros((rows, 1), jnp.int32)
+
+    def moved(qk_norm: bool) -> list[str]:
+        decoder = packed_decoder("full").clone(qk_norm=qk_norm)
+        params = jax.eval_shape(decoder.init, jax.random.key(0), token)
+        cache = jax.eval_shape(lambda params: allocated_cache(decoder, params, rows), params)
+
+        def step(params, cache, token):
+            return decoder.apply({**params, "cache": cache}, token, decode=True, mutable=["cache"])
+
+        with jax.set_mesh(mesh):
+            placed = typed(params, by_rows=False), *typed((cache, token), by_rows=True)
+            text = jax.jit(step).lower(*placed).compile().as_text()
+        return sorted(re.findall(r"\b(all-gather|all-to-all|collective-permute|all-reduce)(?:-start)?\(",
+                                 text))
+
+    assert moved(qk_norm=True) == moved(qk_norm=False)
+
+
 def test_an_unnamed_cached_continuation_takes_a_named_flash_route_on_a_hopper():
     """A bf16 decoder's two-token cached call naming no documents (a prompt's continuation, a speculative
     replay's), FlashAttention named (`generation.chosen`) on a Hopper: the call's row holds its one document
@@ -121,8 +223,6 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
     as its decode draws none (its review): the same count for each loop (row 17288:
     a scan of the passes stacked every pass's cache into one buffer and back each token, most of a decode
     step; its review: the sampled walk traced each evaluation apart)."""
-    from model_support import decode_steps
-
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.pass_rules import ResidualReads, TimeReads
     from dew.telemetry import hlo
