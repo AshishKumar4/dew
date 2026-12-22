@@ -2137,7 +2137,7 @@ def test_a_thread_tuning_beside_another_lowers_as_often_on_every_rank(tmp_path):
     from process_support import run_pool
 
     reports = run_pool("beside", tmp_path / "pool", 2, script=Path(__file__).with_name("tuning_worker.py"),
-                       timeout=300, cache=tmp_path / "cache", picks=tmp_path, rows="13,40")
+                       timeout=300, rows="13,40")
     assert reports[0] == reports[1], reports
     main, beside = reports[0]["main"], reports[0]["beside"]
     assert len(main) == 2 and main[0] != main[1] and len(beside) == 1, reports[0]

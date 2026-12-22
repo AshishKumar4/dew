@@ -1059,8 +1059,8 @@ def shares(flags: Mapping[str, object]) -> bool:
 
 OWN_PROCESS = frozenset({"tuning_worker.py", "rollout_state_worker.py"})
 """The worker scripts a shared pool serves none of: each sets process-wide state its run reads (a tuning
-run its own compilation cache directory, which JAX takes once a process; a rollout's trainer made before
-its process joins the pool, for the one mode it starts in)."""
+run its picks and its agreements' patience; a rollout's trainer made before its process joins the pool, for
+the one mode it starts in)."""
 
 
 def shared_pool(script: Path, processes: int, devices: int) -> SharedPool:

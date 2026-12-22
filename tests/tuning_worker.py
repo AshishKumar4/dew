@@ -1,48 +1,9 @@
-"""One process of a pool settling a step's kernel configs, driven by tests/test_tuning.py.
+"""One process of a pool, two of whose threads tune a program each at once, driven by tests/test_tuning.py."""
 
-Each process keeps its picks in a store of its own, which starts as
-`--picks`'s `process<index>.json` where the test wrote one and empty
-otherwise. Every process tunes the same program, the step at each token count
-of `--rows`, as on an sm80 GPU (`generation.assumed`), as a pool compiling one
-program does, and records each launch of the program `tune` returns; or two
-threads of each tune a program at once (`beside`).
-"""
-
-import os
-from pathlib import Path
-
-import jax
-from kernel_compile import lowered_for
 from process_support import serve_mode, worker_parser
-from test_tuning import launched, operands, step
-
-from dew import _cache
-from dew._files import write_atomically
-from dew.nn.kernels import generation, tuning_run
 
 
-def mode_settle(args) -> list:
-    jax.config.update("jax_compilation_cache_dir", str(args.cache / f"process{args.process_id}"))
-    held = args.picks / f"process{args.process_id}.json"
-    if held.exists():
-        # The store of the GPU its launches are chosen for, an sm80's: the step is lowered for one.
-        path = _cache.kernel_picks_path(generation.gpu_target("sm80").device_kind)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        write_atomically(path, held.read_text())
-    rows = [int(count) for count in args.rows.split(",")]
-
-    def program():
-        return [step()(*operands(count)) for count in rows]
-
-    # Lowered for an sm80 GPU as `tune` reads a step (its reach), the trace of its last lowering kept: the
-    # configs each launch took once the pool settled them.
-    traces: list = []
-    with generation.assumed("sm80"):
-        tuning_run.tune(lambda: lowered_for(program, (), "sm80", kept=traces))
-    return launched(traces[-1].jaxpr)
-
-
-def mode_beside(args) -> dict:
+def beside(args) -> dict:
     """The launches of each lowering of two programs, the step at each of `--rows`' two token counts, tuned
     at once by the main thread and by one agreeing apart (`agreeing_apart`), as a server compiles a larger
     pool beside its steps, process 0 alone holding a pick for the main thread's. The main thread's settlement
@@ -54,10 +15,13 @@ def mode_beside(args) -> dict:
     from concurrent.futures import ThreadPoolExecutor
     from unittest import mock
 
+    import jax
     import tokamax
+    from kernel_compile import lowered_for
+    from test_tuning import launched, operands, step
 
-    from dew import _coordination
-    from dew.nn.kernels import options, tuning
+    from dew import _cache, _coordination
+    from dew.nn.kernels import generation, options, tuning, tuning_run
 
     _coordination.agreement_patience(60)
     options.pallas_backends_imported()
@@ -88,7 +52,7 @@ def mode_beside(args) -> dict:
             lowering.set()
             counted.wait()
 
-    def beside() -> None:
+    def second_thread() -> None:
         try:
             with _coordination.agreeing_apart("beside"):
                 tuned("beside", second, began)
@@ -109,7 +73,7 @@ def mode_beside(args) -> dict:
                     kind = tuning_run._mesh_kind(observed.placed)
                     tuning._TIMINGS.setdefault((identity, kind), tuning._Picks())[key] = pick
     with mock.patch.object(_cache.KERNEL_TUNES, "set_global", counting), ThreadPoolExecutor(1) as pool:
-        held = pool.submit(contextvars.copy_context().run, beside)
+        held = pool.submit(contextvars.copy_context().run, second_thread)
         try:
             if rank == 0:
                 lowering.wait()
@@ -120,14 +84,12 @@ def mode_beside(args) -> dict:
     return {name: [launched(trace.jaxpr) for trace in kept] for name, kept in traces.items()}
 
 
-MODES = {"settle": mode_settle, "beside": mode_beside}
+MODES = {"beside": beside}
 
 
 def main(argv=None) -> None:
     parser = worker_parser(MODES, __doc__)
-    parser.add_argument("--cache", type=Path, required=True, help="each process's own cache's directory")
-    parser.add_argument("--picks", type=Path, required=True, help="the stores processes start with")
-    parser.add_argument("--rows", required=True, help="the step's token counts, comma-separated")
+    parser.add_argument("--rows", required=True, help="the two programs' token counts, comma-separated")
     serve_mode(MODES, parser.parse_args(argv))
 
 
