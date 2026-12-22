@@ -14,6 +14,7 @@ from reference_error import assert_as_exact, assert_rows_near
 
 from dew.batch import FROZEN, at_path, freeze, leaves_by_path
 from dew.distributed.host import companion_mesh
+from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import LAYER_ROWS, rowed
 from dew.nn.backbones.layer_names import StoredRow, group_layers
@@ -138,7 +139,10 @@ def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
     (`LAYER_ROWS`): rows of another host bank (`BankRow`) beside rows on the device. Its layers' shapes are
     its banks' whole; it scores on par from float64 with the banks it was cut from (check 1) and decodes
     their greedy tokens wherever each step's choice is decided; and its forward compiles for an sm103 GPU,
-    each branch's fetch of its row taken by XLA's host offloading."""
+    each branch's fetch of its row taken by XLA's host offloading. Every run of it stages its next layer
+    while it computes one, over two banks as from whole ones: its scans run a layer fewer than their banks
+    hold, the last computed as the next bank's first is staged (one such row sent every bank of the stack
+    to a scan staging nothing)."""
     from model_support import float64_twin
     from selection_margins import MARGIN, top_margin
     from test_host_placement import HOST_SCAN_SEEDS, VOCAB, pair, stores
@@ -175,6 +179,22 @@ def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
                     lambda drawn_tokens: scanned.apply(on_host, jnp.asarray(drawn_tokens)), draw,
                     "a fetched run reading a leaf's rows where they lie", seeds=HOST_SCAN_SEEDS,
                     truth_fn=wide_logits)
+
+    split = scanned.clone(bank_layers=2)
+    _, two_banks = stores(split, variables)
+    (first, second) = sorted(name for name in two_banks["params"] if len(group_layers(name) or ()) > 1)
+    lone = flatten_dict(two_banks["params"][first])
+    row = lone.pop(inner)
+    apart = {**two_banks, "params": {**two_banks["params"], first: unflatten_dict(lone)}, LAYER_ROWS: {
+        first: {"params": rowed([unflatten_dict({inner: BankRow(row, (at,))}) for at in range(2)])}}}
+
+    def scans(store):
+        traced = jax.make_jaxpr(split.apply)(store, tokens)
+        return [equation.params["length"] for equation in programs.equations(traced.jaxpr)
+                if equation.primitive.name == "scan"]
+
+    assert second in apart["params"] and scans(apart) == scans(two_banks)
+    np.testing.assert_array_equal(split.apply(apart, tokens), split.apply(two_banks, tokens))
 
     greedy = Sampling(temperature=0.0)
     read = generate(scanned, mixed, tokens, 4, key=0, sampling=greedy).host()
