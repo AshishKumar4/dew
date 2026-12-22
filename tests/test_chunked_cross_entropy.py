@@ -574,10 +574,11 @@ def _check_sm103_fsdp_untied_bf16_narrow_head_vjp() -> None:
             assert any(inst.op == "reduce-scatter" and inst.element == "f32"
                        and tuple(inst.dims) == (vocab // 4, features) for _, inst in insts), mode
 
-    # Numerical forward + backward parity on 4-device CPU FSDP vs single-device reference. At 64 tokens a row
-    # the states outweigh the bf16 table, so each device gathers it and scatters its fp32 gradient, a rule of
-    # the whole head's and of the tiled head's own; at 16 the table outweighs them, and both score its split
-    # columns. A fused head always gathers.
+    # Numerical forward + backward parity on 4-device CPU FSDP vs single-device reference, at a run's default
+    # precision: at the CPU lane's 'highest' a head multiplies in fp32 and gathers no bf16 table. At 64 tokens
+    # a row the states outweigh the bf16 table, so each device gathers it and scatters its fp32 gradient, by a
+    # rule each head has of its own; at 16 the table outweighs them, and the whole and tiled heads score its
+    # split columns. A fused head always gathers.
     rng = np.random.default_rng(18904)
     t_np = jnp.asarray(rng.normal(size=(128, 32)) * 0.25, jnp.float32)
     cpu_mesh = Mesh(np.asarray(jax.devices()[:4]), ("fsdp",))
@@ -586,8 +587,10 @@ def _check_sm103_fsdp_untied_bf16_narrow_head_vjp() -> None:
         y_np = jnp.asarray(rng.integers(0, 128, size=(4, length)), jnp.int32)
         w_np = jnp.asarray(rng.uniform(0.5, 1.5, size=(4, length)), jnp.float32)
         fn = head_loss(mode)
-        ref_v, (ref_ds, ref_dt) = jax.jit(jax.value_and_grad(fn, argnums=(0, 1)))(s_np, t_np, y_np, w_np)
-        with jax.set_mesh(cpu_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        with jax.default_matmul_precision("default"):
+            ref_v, (ref_ds, ref_dt) = jax.jit(jax.value_and_grad(fn, argnums=(0, 1)))(s_np, t_np, y_np, w_np)
+        with (jax.default_matmul_precision("default"), jax.set_mesh(cpu_mesh),
+              nn.logical_axis_rules(DEFAULT_RULES)):
             s_sh = jax.device_put(s_np, NamedSharding(cpu_mesh, P("fsdp", None, None)))
             t_sh = jax.device_put(t_np, NamedSharding(cpu_mesh, P("fsdp", None)))
             y_sh = jax.device_put(y_np, NamedSharding(cpu_mesh, P("fsdp", None)))
