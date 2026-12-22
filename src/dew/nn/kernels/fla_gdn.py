@@ -1102,6 +1102,22 @@ class KeyDecay:
     key_grad: Callable
 
 
+def prefix_limbs(g, dtype, chunk: int, decay_bound: float | None = None) -> int:
+    """The fp32 words a port call's decay prefix takes, the template's rule for its call
+    (`mainloop.prefix_limbs` over `g`'s decay a head or a key dimension, its least log decay a token
+    `decay_bound`, `chunk` and the operands' `dtype`, rounded as the call takes the run's fast forms' numbers,
+    `fast_rounding`): one, fla's
+    one fp32 word (its chunk_local_cumsum), every kernel's decay its difference's exp2; two where a steep
+    token's rounded prefix would lose the mild decays after it, the kernels taking differences of its
+    separated whole part and fraction (`algebra.separated`), the low part their operand beside it (row
+    17525). A decay a key dimension's one word is clamped where no bound holds it (`mainloop.clamps`,
+    `recurrence_chunk.fla_rule`)."""
+    from dew.nn.kernels.recurrence_chunk import fast_rounding
+    from dew.nn.kernels.templates.recurrence import mainloop
+
+    return mainloop.prefix_limbs(g.ndim == 4, decay_bound, chunk, dtype, rounded=fast_rounding(dtype))
+
+
 def bind_port(keyed: KeyDecay | None = None):
     """FLA's scalar and per-key schedules share the state walk and its transpose.
 
@@ -1120,17 +1136,9 @@ def bind_port(keyed: KeyDecay | None = None):
         return (w, h, corrected, *gated), final
 
     def forward(q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool,
-                keep: bool = True, wide: bool = False):
+                keep: bool = True, wide: bool = False, decay_bound: float | None = None):
         spans = sequences(q.shape[0], q.shape[1], cu_seqlens, chunk=chunk)
-        from dew.nn.kernels.recurrence_chunk import fast_rounding
-
-        # A call taking the run's fast forms' numbers (`fast_rounding`: a 16-bit call's under the fast forms,
-        # an fp32 call's where the run rounds its products) cumulates its decay's prefix as fla's one fp32
-        # word (its chunk_local_cumsum), every kernel's decay its difference's exp2. Any other keeps what a
-        # steep token's rounded prefix would lose of the mild decays after it: the kernels take differences
-        # of its separated whole part and fraction (`algebra.separated`), the low part their operand beside
-        # it (row 17525).
-        exact = not fast_rounding(q.dtype)
+        exact = prefix_limbs(g, q.dtype, chunk, decay_bound) == 2
         prefix = checkpoint_name(recurrence.cumulated(g, scale=RCP_LN2, chunk=chunk, spans=spans,
                                                       compensated=exact, interpret=interpret),
                                  Residual.DELTA_DECAY)
@@ -1150,7 +1158,7 @@ def bind_port(keyed: KeyDecay | None = None):
         saved = checkpoint_name(memory, Residual.DELTA_MEMORY) if keep else None
         return (out, final), (q, k, v, g, low, beta, a, scores, h0, saved, spans)
 
-    def backward(scale, chunk, interpret, keep, wide, residual, cotangent):
+    def backward(scale, chunk, interpret, keep, wide, decay_bound, residual, cotangent):
         q, k, v, g, low, beta, a, scores, h0, memory, spans = residual
         do, dht = cotangent
         if wide:
@@ -1180,12 +1188,13 @@ def bind_port(keyed: KeyDecay | None = None):
         return dq, dk, dv, dg.astype(jnp.float32), db, dh0, None
 
     def primal(q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool,
-               keep: bool = True, wide: bool = False):
-        return forward(q, k, v, g, beta, h0, cu_seqlens, scale, chunk, interpret, keep, wide)[0]
+               keep: bool = True, wide: bool = False, decay_bound: float | None = None):
+        return forward(q, k, v, g, beta, h0, cu_seqlens, scale, chunk, interpret, keep, wide, decay_bound)[0]
 
     return derivatives.bind(
         derivatives.Statement("test_the_delta_rule_ports_hold_their_orders",
-                              law=derivatives.Reverse(forward, backward), nondiff_argnums=(7, 8, 9, 10, 11)),
+                              law=derivatives.Reverse(forward, backward),
+                              nondiff_argnums=(7, 8, 9, 10, 11, 12)),
         derivatives.Realization(primal, kind=derivative_kinds.KernelGlue()))
 
 
@@ -1196,6 +1205,7 @@ chunk_gated_delta_rule = bind_port()
 final one each row's. `cu_seqlens` (`[N + 1]` int32 over the `B * T` tokens, fla's varlen) splits the
 rows into sequences, the memory starting from zero at each one a row does not begin with; None runs
 each row as one. `keep` keeps the rule's memory for the backward, which otherwise recomputes it, as
-fla's does. Its numbers are fla's: bf16 operands store `A`, `w`, `u`, `h` and the
+fla's does; `decay_bound`, the least log decay a token the layer proves, sets its prefix's words
+(`prefix_limbs`). Its numbers are fla's: bf16 operands store `A`, `w`, `u`, `h` and the
 corrected values in bf16, with fp32 accumulation and fp32 decay, the memory fp32 across chunks; the
 output in the values' dtype, or fp32 where `wide`, for an epilogue to read unrounded."""

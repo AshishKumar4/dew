@@ -108,20 +108,27 @@ def test_a_gated_delta_net_on_fla_matches_it_on_xla(dtype):
                     truth_fn=on(wide, port=False))
 
 
-@pytest.mark.parametrize(("dtype", "precision", "separated"), [
-    (jnp.bfloat16, "default", False), (jnp.float32, "default", False), (jnp.float32, "highest", True)],
-    ids=["bf16", "fp32 rounded", "fp32 whole"])
-@pytest.mark.parametrize("per_key", [False, True], ids=["gated delta rule", "kimi delta attention"])
-def test_a_call_rounding_as_fla_reads_its_decay_prefix_as_one_word(dtype, precision, separated, per_key):
-    """A port call's training (`fla_rule`'s forward and reverse) on an A100 under the run's fast forms: one
-    taking their numbers (`recurrence_chunk.fast_rounding`: a 16-bit call's, an fp32 call's at the default
-    precision, its products TF32 as fla's) cumulates its decay's prefix as fla's one fp32 word, no launch
-    reading a low part of it (`g_lo`); an fp32 call at 'highest', whose products the run keeps whole, carries
-    the separated prefix's low part into every launch reading the prefix (row 17525)."""
+@pytest.mark.parametrize(("per_key", "dtype", "precision", "bound", "separated"), [
+    (False, jnp.bfloat16, "default", None, False), (False, jnp.float32, "default", None, False),
+    (False, jnp.float32, "highest", None, True), (True, jnp.bfloat16, "default", None, False),
+    (True, jnp.float32, "default", None, False), (True, jnp.float32, "highest", None, True),
+    (True, jnp.float32, "highest", -5.0, False)],
+    ids=["gated delta rule bf16", "gated delta rule fp32 rounded", "gated delta rule fp32 whole",
+         "kimi delta attention bf16", "kimi delta attention fp32 rounded", "kimi delta attention fp32 whole",
+         "kimi delta attention fp32 whole bounded"])
+def test_a_port_call_reads_its_decay_prefix_in_the_templates_words(per_key, dtype, precision, bound,
+                                                                    separated):
+    """A port call's training (`fla_rule`'s forward and reverse) on an A100 under the run's fast forms reads
+    its decay's prefix in the words the template's rule gives its call (`fla_gdn.prefix_limbs`,
+    `mainloop.prefix_limbs`): fla's one fp32 word, no launch reading a low part of it (`g_lo`), where the call
+    takes the fast forms' numbers (`recurrence_chunk.fast_rounding`: a 16-bit call's, an fp32 call's at the
+    default precision, its products TF32 as fla's) or a layer's decay bound holds a chunk's prefix (Kimi delta
+    attention's -5 a token); an fp32 call at 'highest', whose products the run keeps whole, of decays no bound
+    holds, carries the separated prefix's low part into every launch reading the prefix (row 17525)."""
     q, k, v, g, beta, *_ = support.delta_operands(0, 1, 64, 1, 1, 64, 64, dtype, per_key=per_key)
 
     def loss(*operands):
-        out, final = fla_rule(*operands)
+        out, final = fla_rule(*operands, decay_bound=bound)
         return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
 
     with (generation.assumed("sm80"), jax.default_matmul_precision(precision), tuning.seen() as launches):
