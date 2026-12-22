@@ -2345,6 +2345,8 @@ class QSAAttentionMixer(AttentionMixer):
     """Qwen4-Exp's `qwen_sparse_attention` layer: the attention reading the keys its QSA indexer picks
     (`dew.nn.qsa`), the indexer's geometry by the release's config names."""
 
+    works_by_slot = True
+
     indexer_n_heads: int = 4
     indexer_head_dim: int = 128
     indexer_budget: int = 2048

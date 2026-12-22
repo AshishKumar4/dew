@@ -1668,11 +1668,10 @@ def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_lo
     limit = sum(admission_bytes(whole, 1, width) for width in (560, 64)) // 2
     with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
         tight = served()
-    assert tight.rows.chunk is not None and tight.rows.chunk < 560
-    sizes = {(admission.slots.shape[0], admission.prompts.tokens.shape[1])
-             for _, admission, _ in tight._calls.values() if admission is not None}
-    assert all(admission_bytes(tight, *size) <= limit for size in sizes)
-    assert max(rows for rows, _ in sizes) > 1
+    sizes = {call.size for call in tight._calls.values() if call.size is not None}
+    assert max(size.piece.width for size in sizes) < 560
+    assert all(sum(tight._over.placed[size]) <= limit for size in sizes)
+    assert max(size.rows for size in sizes) > 1
 
 
 @pytest.mark.parametrize("cache", [None, PagedKV(page_size=16, pages=64)], ids=["dense", "paged"])
@@ -1689,7 +1688,6 @@ def test_a_server_cuts_its_pieces_below_a_tile_where_its_devices_have_room_for_n
         server = Server.from_task(lone, slots=2, capacity=1024, cache=cache)
         tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
         server.run()
-    assert server.rows.chunk is not None and server.rows.chunk < 64
     assert max(call.size.piece.width for call in server._calls.values() if call.size is not None) < 64
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
@@ -1698,7 +1696,8 @@ def test_a_server_cuts_its_pieces_below_a_tile_where_its_devices_have_room_for_n
 def test_a_server_reads_its_devices_room_at_each_admission():
     """Four prompts a server admitted together, the memory its device had then taken by another since: the
     next four go in fewer at a time (row 19435: the room was read once a size, and the step that passed it
-    launched), every request drawing what it draws alone; and together again once it is given back."""
+    launched), and one too long for what is left in pieces, every request drawing what it draws alone; and
+    once it is given back, four together and the long one whole again."""
     from dew.training.ahead import stand_in_gpus
 
     lone = task(Sampling(temperature=0.0), capacity=1024)
@@ -1719,6 +1718,21 @@ def test_a_server_reads_its_devices_room_at_each_admission():
     with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
         assert together() < 4
     assert together() == 4
+
+    prompt = "1234567" * 80
+
+    def widest() -> int:
+        """The widest piece one long prompt went in."""
+        server._calls.clear()
+        ticket = server.submit(prompt, 4, key=0)
+        server.run()
+        assert_same_draws(ticket.result(), lone(prompt, 4, key=0))
+        return max(call.size.piece.width for call in server._calls.values() if call.size is not None)
+
+    limit = sum(admission_bytes(server, 1, width) for width in (64, len(prompt))) // 2
+    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+        assert widest() < len(prompt)
+    assert widest() >= len(prompt)
 
 
 @pytest.mark.mesh(devices=3)

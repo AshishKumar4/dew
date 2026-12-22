@@ -223,7 +223,7 @@ def test_a_served_prefix_run_scores_what_each_request_scores_alone(prefix, servi
     """A server prefills each prompt with the blocks the run trained (`with_served_blocks`), so requests of
     several lengths, queued past the slots, draw what the lone task draws and score it as a full forward
     over those blocks does (check 1). A server prefilling in pieces shorter than a block prefills that block
-    in one longer piece (`Server._piece_end`), as a layer reads it whole, and the rest of the prompt in
+    in one longer piece (`serving_rows.piece_end`), as a layer reads it whole, and the rest of the prompt in
     pieces."""
     label = f"served prefix {prefix} run"
     assert_served_as_exact(served_blocky(prefix), THREE, label, serving=serving, seeds=(SEEDS[label],) * 2)
@@ -250,7 +250,8 @@ def test_a_request_whose_block_no_device_has_room_for_fails_and_no_other_waits_o
     """A prompt whose first 200 tokens are one block, which no piece splits, on a device with room for pieces
     of 64 tokens and not for 200: the server fails that request, by the workspace it lacks, and launches no
     step it knows to pass its room (row 19425), and a prompt with no block beside it draws what it draws
-    alone. A step that asked again for shorter pieces than the block's would never end."""
+    alone. A step that asked again for shorter pieces than the block's would never end, and the plain
+    prompt's pieces are cut by its own room, none by the block's."""
     from dew.training.ahead import stand_in_gpus
 
     decoder = blocky().clone(max_seq_len=512)
@@ -271,8 +272,72 @@ def test_a_request_whose_block_no_device_has_room_for_fails_and_no_other_waits_o
         server.run()
     with pytest.raises(MemoryError):
         tickets[0].result()
-    assert server.rows.chunk is not None and server.rows.chunk < 200
+    assert not any(call.size.fields for call in server._calls.values() if call.size is not None)
     assert_same_draws(tickets[1].result(), lone([plain], NEW, key=1))
+
+
+def blocked_prompt(length: int, block: int, step: int) -> ModelInputs:
+    """A prompt of `length` tokens, `step` apart, whose first `block` are one block."""
+    tokens = 1 + (np.arange(length) * step) % (VOCAB - 1)
+    return ModelInputs(tokens[None].astype(np.int32),
+                       {BLOCKS_FIELD: np.where(np.arange(length) < block, 0, -1)[None].astype(np.int32)})
+
+
+def test_a_server_prepares_the_pieces_a_prompts_block_makes():
+    """A prompt whose first 200 tokens are one block, prefilled 64 tokens a piece: the piece that holds the
+    block runs its 200 whole and the next goes on from there. `Server.prepare` given the prompt compiled the
+    steps of those pieces, so serving it compiles none, and it draws what it draws alone."""
+    from process_support import compiled_while
+
+    decoder = blocky().clone(max_seq_len=512)
+    lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
+                          sampling=Sampling(temperature=0, pad_token_id=0))
+    server = Server.from_task(lone, slots=2, capacity=512, admission=1, chunk=64,
+                              cache=PagedKV(page_size=16, pages=64))
+    held = blocked_prompt(300, 200, 3)
+    server.prepare([held])
+    with compiled_while(Server, "step") as compiled:
+        ticket = server.submit(held, NEW, key=0)
+        server.run()
+    assert not compiled, compiled
+    assert_same_draws(ticket.result(), lone(held, NEW, key=0))
+
+
+@pytest.mark.mesh(devices=3)
+def test_a_row_that_fits_its_prefill_mesh_waits_on_no_other_rows_piece():
+    """A prompt going on 64 tokens a piece over a long row, and one that begins with a block of 200, on a
+    prefill mesh with room for either and not for a step of both, as wide as the one and over the slots of the
+    other: each goes in a step of its own and draws what it draws alone. Judged by the two together, even one
+    a step, both failed for want of room."""
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+    from dew.training import MeshSpec
+    from dew.training.ahead import stand_in_gpus
+
+    decoder = blocky().clone(max_seq_len=1024)
+    lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
+                          sampling=Sampling(temperature=0, pad_token_id=0))
+    apart = jax.devices()[1:3]
+    server = Server.from_task(lone, slots=2, capacity=1024, admission=2, chunk=64,
+                              cache=PagedKV(page_size=16, pages=160),
+                              prefill_mesh=MeshSpec(fsdp=2).build(apart))
+    going_on = server.submit([1 + at % (VOCAB - 1) for at in range(900)], NEW, key=0)
+    while not any(row.prefilled > 512 for row in server._rows.values()):
+        server.step()
+
+    def needs(piece: Piece, *fields: str) -> int:
+        size = AdmittedSize(1, piece, fields)
+        server._room(size)
+        return sum(server._over.placed[size])
+
+    each = max(needs(Piece(64, 1024, True)), needs(Piece(256, 256), BLOCKS_FIELD))
+    both = needs(Piece(256, 1024, True), BLOCKS_FIELD)
+    assert each < both
+    held = blocked_prompt(300, 200, 3)
+    with stand_in_gpus(apart, (each + both) // 2, share=1.0):
+        blocked = server.submit(held, NEW, key=1)
+        server.run()
+    assert_same_draws(blocked.result(), lone(held, NEW, key=1))
+    assert_same_draws(going_on.result(), lone([[1 + at % (VOCAB - 1) for at in range(900)]], NEW, key=0))
 
 
 def test_two_prompts_alike_but_in_what_their_groups_are_each_run_their_own_step():

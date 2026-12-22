@@ -382,6 +382,7 @@ class KPoolSparseAttentionMixer(MixerBase):
     residuals = ATTENTION_CONTEXT_RESIDUALS
     reads_phase = True
     shares_prediction_index = True
+    works_by_slot = True
 
     def fork_refusal(self) -> str | None:
         """Why the layer reads no forks (`MixerBase.fork_refusal`): its indexer scores pools of

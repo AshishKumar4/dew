@@ -485,7 +485,7 @@ def admission_bytes(server, rows: int, width: int, fields: tuple[str, ...] = (),
     and places, as its compile states them; `alone`, the one that runs them and no iteration after."""
     from dew.inference.serving_kernel import AdmittedSize
 
-    size = AdmittedSize(rows, server._piece([(0, width)]), fields, alone=alone)
+    size = AdmittedSize(rows, server._piece([(0, width, server.rows.chunk or 0)]), fields, alone=alone)
     server._room(size)
     placed = server._over.placed[size]
     assert placed is not None

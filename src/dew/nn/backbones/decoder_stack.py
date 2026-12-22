@@ -988,10 +988,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # host operand and refetches only this layer in backward
             # (MaxText layers/decoders.py:544-565).
             # Its policy no rung's: the whole layer recomputed in the backward (`fixed_remat`).
-            # Out of training a table its layer looks rows up in stays on the host (`fetched_layer`).
             stepped = nn.remat(fixed_remat(nn.map_variables(
-                step, mapped_collections=True, trans_in_fn=fetched if train else fetched_layer, init=False,
-                mutable=True)))
+                step, mapped_collections=True, trans_in_fn=fetched, init=False, mutable=True)))
         following = runs[position + 1] if position + 1 < len(runs) else None
         held, tied = tied, None
         if ties and position + 1 in tying and following is not None and weights_apart(following):

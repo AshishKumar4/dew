@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import numpy as np
@@ -92,6 +92,64 @@ class Ticket(Timed):
                 _log.error("exception calling a tokens callback for %r", self, exc_info=error)
 
 
+class NextPiece(NamedTuple):
+    """A seated row's next prompt piece as every process reads it to size a step (`Server._sized`): the tokens
+    of its prompt it covers, `start` to `end`; `least`, the end of the shortest it could be instead; `most`,
+    the tokens a piece of it holds at most (0 for no bound, `Row.cut`), which it is padded to where that is
+    fewer than a bucket's; whether it ends its prompt (`final`); the group `fields` it carries; and the row's
+    `seat`."""
+
+    start: int
+    end: int
+    least: int
+    most: int
+    final: bool
+    fields: tuple[str, ...]
+    seat: int
+
+
+def group_spans(groups: Mapping[str, np.ndarray]) -> list[tuple[int, int]]:
+    """The first and last token of each group a prompt's `groups` hold, a block or an image, by field; its
+    members need not be adjacent."""
+    return [(int(members[0]), int(members[-1])) for held in groups.values()
+            for group in np.unique(held[held >= 0]) for members in [np.flatnonzero(held == group)]]
+
+
+def piece_end(length: int, start: int, *, most: int | None, least: int, spans: Sequence[tuple[int, int]],
+              kept: Sequence[int]) -> int:
+    """Where the piece from token `start` of a prompt of `length` tokens ends: the prompt's end, or `most`
+    tokens on where the rows prefill in pieces, `least` at the fewest, and on past those to the last member of
+    a group the cut would split (`group_spans`). A layer reads a group whole, so its tokens' keys and values
+    are computed in one piece: a group longer than `most` is one longer piece. A page boundary whose state the
+    row keeps (`kept`) ends the piece before it, so the state the call leaves is that boundary's."""
+    end = length if most is None else min(length, start + max(most, least))
+    # The cut moves past the last member of every group with members on both sides of it, until none
+    # straddles it.
+    while (last := max((last for first, last in spans if first < end <= last), default=None)) is not None:
+        end = last + 1
+    # A boundary whose state is kept for a later prompt ends a piece, where no group straddles it.
+    return next((boundary for boundary in kept if start + least <= boundary < end
+                 and not any(first < boundary <= last for first, last in spans)), end)
+
+
+def cut_piece(ends: Callable[..., int], start: int, end: int, most: int) -> int:
+    """`most`, the tokens the piece from `start` to `end` is cut to (`shorter`); those of the shortest piece
+    there is where so many end it no sooner, a group lying across the cut. `ends` is its `piece_end`."""
+    return most if end - start <= most or ends(most=most) < end else ends(most=1) - start
+
+
+def shorter(width: int, most: int, least: int, room: float, tile: int) -> int | None:
+    """The tokens the next piece of a row alone holds at most where one padded to `width`, cut to `most` (0
+    uncut), passes its devices' room, `room` of its workspace: as many as fit, the workspace taken to grow
+    with them, in whole `tile`s or short of one the least power of two, fewer than before and no fewer than
+    `least`, the shortest piece there is; None where it is that one already."""
+    before = min(width, most or width)
+    if before <= least:
+        return None
+    fits = max(1, min(int(width * room), before - 1))
+    return max(least, fits // tile * tile if fits >= tile else 1 << (fits.bit_length() - 1))
+
+
 @dataclass(eq=False)
 class Row:
     """One request on the host: its prompt, budget and key, and what it drew."""
@@ -168,6 +226,10 @@ class Row:
     ones its step writes (`Server._tables`)."""
     seat: int = 0
     """The row's place in its server's seating order: a full pool preempts the row seated last first."""
+    cut: int | None = None
+    """The tokens its next piece holds at most where its devices have room for no more as this step is sized
+    (`Server._sized`); None where the server's `chunk` alone bounds it, as at every later step until its own
+    room is read."""
 
     @property
     def asked(self) -> np.ndarray:
@@ -243,6 +305,15 @@ class DenseRows:
 
     def release(self, row: Row) -> None:
         """A dense row's slot is its storage; freeing the slot frees it."""
+
+    def least(self, after_pages: bool) -> int:
+        """The fewest tokens a piece runs: one."""
+        del after_pages
+        return 1
+
+    def deferred(self, row: Row) -> None:
+        """No other row reads a dense row's slots."""
+        del row
 
     def unwritten(self, row: Row) -> set[tuple[int, int]]:
         """No other row reads a dense row's slots."""
@@ -426,6 +497,16 @@ class PagedRows:
             return None
         entry = part.states.take(part.names(history, pages, row.salt)[-1], transient=True)
         return None if entry is None else row.group * self.states + entry
+
+    def least(self, after_pages: bool) -> int:
+        """The fewest tokens a piece runs: one, or straight `after_pages` a row shares, holding no state of
+        its drafter's, those that drafter's first predecessors reach past them too (`Pages.lookahead`)."""
+        return 1 + (self.pages[0].lookahead if after_pages else 0)
+
+    def deferred(self, row: Row) -> None:
+        """`row` writes the rest of its prompt's pages in later steps than the one it was seated in: a prompt
+        seated from here on waits for them (`Pages.waits`) and names none now."""
+        self.pages[row.group].deferred(row.writing)
 
     def unwritten(self, row: Row) -> set[tuple[int, int]]:
         """The pages, `(group, page)`, that `row` has not filled: a prompt seated with it may name one it was

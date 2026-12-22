@@ -130,9 +130,39 @@ def test_pieces_that_end_no_prompt_are_admitted_by_the_room_their_own_step_takes
         server = Server.from_task(lone, **options)
         ticket = server.submit(prompt, 9, key=0)
         server.step()
-        assert server.rows.chunk == chunk and server.steps == 0
+        assert [row.prefilled for row in server._rows.values()] == [chunk] and server.steps == 0
     server.run()
     assert_same_draws(ticket.result(), lone([prompt], 9, key=0))
+
+
+def test_pieces_alone_are_one_program_whatever_the_blocks_they_run_beside_none_of():
+    """A server whose rows draft as deep as pays, prepared for a prompt it prefills in pieces: the step that
+    runs pieces alone feeds no block, and compiles once for each size of them, not once for each width a
+    block may have."""
+    lone = drafting("depths", block=6, price=0.4)
+    server = Server.from_task(lone, slots=2, capacity=64, admission=1, chunk=3)
+    server.prepare([14])
+    alone = {held for size, compiled in server._over.admits.items() if size.alone for held in compiled}
+    beside = {held for size, compiled in server._over.admits.items() if not size.alone for held in compiled}
+    assert alone == {(64, 6)} and len(beside) > 1
+
+
+def test_a_server_prepares_the_piece_after_shared_pages_its_drafters_depths_reach_back_in():
+    """A prompt prefilled two tokens a piece after the pages it shares: its first piece runs the tokens its
+    two prediction depths reach past those pages too, three of them, whatever `chunk` asks. `Server.prepare`
+    compiled every step it takes, and it draws what the lone call draws."""
+    from process_support import compiled_while
+
+    lone = drafting("depths")
+    server = Server.from_task(lone, slots=2, capacity=64, admission=1, cache=PAGES, chunk=2)
+    requests = [([*SHARED, 4, 5, 6], 5), ([*SHARED, 4, 5, 7, 8], 5)]
+    server.prepare([len(prompt) for prompt, _ in requests])
+    with compiled_while(Server, "step") as compiled:
+        tickets = [ticket for key, request in enumerate(requests)
+                   for ticket in served(server, [request], first=key)]
+    assert server.prefix_hits and not compiled, compiled
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
 
 
 def test_a_prompt_continuing_a_row_its_draft_stopped_draws_as_one_no_state_was_kept_for():

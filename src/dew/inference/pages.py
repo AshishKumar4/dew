@@ -455,6 +455,12 @@ class Pages:
         self._this_step.clear()
         return owed
 
+    def deferred(self, writing: Sequence[bytes]) -> None:
+        """A row writes its pages of `writing` past the step it was seated in after all (`reserve`'s
+        `whole`): no later prompt names them until it publishes them."""
+        for digest in writing:
+            self._this_step.pop(digest, None)
+
     def written(self, writing: Sequence[bytes]) -> None:
         """A row's pages of `writing` (`reserve`'s) are written no more: it published them (`publish`) or
         gave its pages back first."""

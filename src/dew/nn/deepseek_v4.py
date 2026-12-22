@@ -1109,6 +1109,7 @@ class DeepseekV4Mixer(MixerBase):
 
     # Its attention the reference's (`reference_attention`), which keeps nothing of a kernel route's.
     residuals = (*ATTENTION_RESIDUALS, Residual.CONTEXT)
+    works_by_slot = True
 
     def fork_refusal(self) -> str | None:
         """Why the layer reads no forks (`MixerBase.fork_refusal`): its compressed kinds pool a document's

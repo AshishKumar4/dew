@@ -68,15 +68,14 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   speculative, where it took only whole prompts over a dense cache: a piece is lent what its row holds on the
   decoding mesh and hands back the pages it wrote.
 - A server never launches an admission it knows its devices have no room for: it reads the room at each one,
-  cuts prompts down to a token, and fails a request whose piece fits nowhere with a `MemoryError`.
+  cuts the next piece of a prompt too long for it, down to a token, and takes prompts whole again once they
+  fit. A request whose piece fits nowhere fails alone with a `MemoryError`.
 - An admitting step of speculative rows feeds each row as few tokens as its deepest row drafts by, as the
   steps between do, and pieces of a prompt run as short as `chunk` asks.
 - A speculative row that drafts less than the row beside it draws its next token by a chain that sees it still
   drawing: a grammar, a penalty or a forced token was dropped there.
 - `Server.reload` places the new weights on every mesh before it serves any of them, so a reload that fails
   leaves the server as it was; and `Server.prepare` waits for what compiles behind the steps before it compiles.
-- A loop whose passes read their residuals leaves a layer's lookup table in host memory, as other forwards do,
-  where each pass brought the table to the device whole.
 - `Layout.host_parameters` may name a lookup table inside a layer (an n-gram or per-layer embedding's) on its
   own: the table stays in host memory, the host gathers the rows a call names and those alone cross to the
   device, where the layer copied the whole table at every step and no other weight was packed or scanned. A

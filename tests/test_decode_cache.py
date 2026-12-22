@@ -165,6 +165,38 @@ def test_a_layer_that_works_over_each_cached_slot_works_over_its_rows_reach_alon
     assert not widths(40) & whole
 
 
+@pytest.mark.parametrize("kind", ["latents", "latent", "k-pool", "csa", "attention"])
+def test_a_dense_server_steps_to_its_rows_reach_where_its_layers_work_over_each_slot(kind):
+    """A server of dense rows of twice the least reach a step reads (`SHARED_PAGES_FROM`), prepared for its
+    prompts: over layers that expand or score each slot they are handed (`MixerBase.works_by_slot`) every
+    step stops at the slots its rows reach (row 19466: each expanded and scored the whole capacity), over
+    plain attention, whose kernels stop at a row's count, it compiles no such step; and each request draws
+    what it draws alone."""
+    from serving_support import assert_same_draws
+
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import SHARED_PAGES_FROM, DenseKV
+    from dew.registry import mixers
+    from dew.sampling import Sampling
+
+    capacity, (name, fields, overrides) = 2 * SHARED_PAGES_FROM, SELECTING.get(kind, (kind, {}, {}))
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "max_seq_len": capacity},
+                              mixer=mixers.build(name, **fields),
+                              **{**overrides, "num_nextn_predict_layers": 0})
+    lone = TextGeneration(model, nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32))),
+                          sampling=Sampling(temperature=0.0, pad_token_id=0))
+    server = Server.from_task(lone, slots=2, capacity=capacity, admission=1, cache=DenseKV())
+    requests = [(1 + np.arange(length, dtype=np.int32) % 7, budget) for length, budget in ((12, 8), (5, 6))]
+    server.prepare([len(prompt) for prompt, _ in requests])
+    tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+    server.run()
+    reaches = {call.placement.reach for call in server._calls.values()}
+    assert reaches == {None if kind == "attention" else SHARED_PAGES_FROM}
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+
+
 @attending("reference")
 @pytest.mark.parametrize("queries", [1, 3])
 @pytest.mark.parametrize("kind, page_size, stated", [

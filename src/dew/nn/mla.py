@@ -1225,6 +1225,7 @@ class MLAMixer(MixerBase):
     # Dense and indexed layers alike read each token's ancestors' keys and its own (`call_visibility`).
     reads_forks = True
     reads_phase = True
+    works_by_slot = True
 
     q_lora_rank: int | None = None
     kv_lora_rank: int = 512
