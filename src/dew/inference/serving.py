@@ -2042,7 +2042,7 @@ class Server:
         """What a step reads and feeds each row: as many slots and tokens as its rows take, `needed`, where
         every process has `compiled` that step, else the least one compiled that holds them, the step of every
         slot and the plan's whole block last, whose compile chose the layout or stated the step's workspace
-        (`_room`) before any ran: a row that reaches further or drafts deeper waits on no compile."""
+        (`_terms`) before any ran: a row that reaches further or drafts deeper waits on no compile."""
         slots, tokens = needed
         ready = held_by_all(compiled) | {(self.capacity, self._block)}
         return min((held for held in ready if held[0] >= slots and held[1] >= tokens),
