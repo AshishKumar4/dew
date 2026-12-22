@@ -421,13 +421,7 @@ class Profiler:
                     except BaseException as cleanup:
                         primary.add_note(f"Owned profile start cleanup failed: {cleanup}")
             finally:
-                with _lifecycle:
-                    _active = None
-                    self._phase = None
-                    self._capture = None
-                    self._converter = None
-                    self._session = None
-                    self._metadata = {}
+                self._released()
             raise
         return self
 
@@ -439,8 +433,18 @@ class Profiler:
         once, so its manifest records why, as it raises."""
         self._stop("completed", wait=wait)
 
-    def _stop(self, body: str, *, wait: bool = True) -> None:
+    def _released(self) -> None:
+        """Hold no capture, so another profiler may start one in this process."""
         global _active
+        with _lifecycle:
+            _active = None
+            self._phase = None
+            self._capture = None
+            self._converter = None
+            self._session = None
+            self._metadata = {}
+
+    def _stop(self, body: str, *, wait: bool = True) -> None:
         failures: list[BaseException] = []
         with _lifecycle:
             if _active is not self or self._phase != "running":
@@ -459,13 +463,7 @@ class Profiler:
             except BaseException as error:
                 failures.append(error)
         finally:
-            with _lifecycle:
-                _active = None
-                self._phase = None
-                self._capture = None
-                self._converter = None
-                self._session = None
-                self._metadata = {}
+            self._released()
         assert capture is not None
         self._captures.append(capture)
         metadata["body_status"] = body

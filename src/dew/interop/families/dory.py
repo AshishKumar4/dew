@@ -36,6 +36,7 @@ from dew.interop.decoder_parts import (
     DecoderFamily,
     DecoderFields,
     RopeSpelling,
+    kind_a_layer,
     kinds_of,
     layer_type,
     native_fields,
@@ -110,13 +111,10 @@ _ROUTES = Table(
 def _layers(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
     """Each layer's kind, the stated ones or DoryConfig's default pattern (`_PATTERN`), as DoryConfig
     validates them (configs/dory.py:63-74): one a layer, an attention, sliding or full, or an MLP."""
-    types = _records.strings(record['layer_types'], 'layer_types')
     layers = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
-    if len(types) != layers:
-        refuse(f'layer_types of {len(types)} entries', f'num_hidden_layers is {layers}')
-    unknown = sorted(set(types) - {*_SUBLAYERS, 'mlp'})
-    if unknown:
-        refuse(f'layer_types {unknown}', 'a Dory layer is sliding_attention, full_attention or mlp')
+    kind_a_layer(_records.strings(record['layer_types'], 'layer_types'), 'layer_types', layers,
+                 {*_SUBLAYERS, 'mlp'},
+                 'a Dory layer is sliding_attention, full_attention or mlp')
     return record
 
 

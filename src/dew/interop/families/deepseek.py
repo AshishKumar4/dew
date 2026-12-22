@@ -54,6 +54,7 @@ from dew.interop.decoder_parts import (
     WrapperFields,
     declared_depths,
     in_trunk,
+    kind_a_layer,
     layer_depth,
     prediction_routes,
     read_partial_rope,
@@ -563,15 +564,8 @@ def _v4_layer_types(hf_config: Mapping[str, object], layers: int,
                  + ['compressed_sparse_attention' if index % 2
                     else 'heavily_compressed_attention'
                     for index in range(max(layers - 2, 0))])
-    resolved = _records.strings(types, 'layer_types')[:layers]
-    if len(resolved) != layers:
-        refuse(f"layer_types of {len(resolved)} entries",
-                f"the model has {layers} layers, one attention kind each")
-    unknown = sorted(set(resolved) - set(_V4_KINDS))
-    if unknown:
-        refuse(f"layer_types entries {unknown}",
-                f"a deepseek_v4 layer is one of {sorted(_V4_KINDS)}")
-    return resolved
+    return kind_a_layer(_records.strings(types, 'layer_types')[:layers], 'layer_types', layers, _V4_KINDS,
+                        f"a deepseek_v4 layer is one of {sorted(_V4_KINDS)}")
 
 
 def _v4_mlp_kinds(hf_config: Mapping[str, object], layers: int,
@@ -588,15 +582,8 @@ def _v4_mlp_kinds(hf_config: Mapping[str, object], layers: int,
     if types is None:
         hashed = record_int(hf_config, 'num_hash_layers', 3)
         types = ['hash_moe'] * min(layers, hashed) + ['moe'] * max(layers - hashed, 0)
-    resolved = _records.strings(types, 'mlp_layer_types')[:layers]
-    if len(resolved) != layers:
-        refuse(f"mlp_layer_types of {len(resolved)} entries",
-                f"the model has {layers} layers, one routing kind each")
-    unknown = sorted(set(resolved) - set(_V4_MLP_KINDS))
-    if unknown:
-        refuse(f"mlp_layer_types entries {unknown}",
-                f"a deepseek_v4 feed-forward is one of {sorted(_V4_MLP_KINDS)}")
-    return resolved
+    return kind_a_layer(_records.strings(types, 'mlp_layer_types')[:layers], 'mlp_layer_types', layers,
+                        _V4_MLP_KINDS, f"a deepseek_v4 feed-forward is one of {sorted(_V4_MLP_KINDS)}")
 
 
 def _v4_rope_width(hf_config: Mapping[str, object], used: set[str],
