@@ -34,6 +34,7 @@ from flax import linen as nn
 
 from .. import _cache
 from .._records import ADDED
+from ..batch import FROZEN
 from .activations import logistic
 from .derivative_kinds import Protected
 from .derivatives import contracted, declared_tangent
@@ -543,6 +544,27 @@ def legacy_tables(names: Collection[str], stored: Collection[str]) -> dict[str, 
 def legacy_named(name: str) -> bool:
     """Whether `name` is a memory table's under the names an earlier Dew gave them (`legacy_tables`)."""
     return re.fullmatch(rf"(?:{'|'.join(_LEGACY.values())})_\d+(?:_\d+)?", name) is not None
+
+
+BRIDGE_CALIBRATION = frozenset({'align_matrix', 'align_src_mean', 'align_dst_mean', 'align_scale'})
+"""A loop bridge's calibration (`LoopBridge`), held among the model's constants."""
+
+
+def legacy_collections(path: Sequence[str], names: Mapping[str, tuple[int, ...]]
+                       ) -> dict[str, tuple[tuple[str, ...], ...]]:
+    """The module paths a checkpoint an earlier Dew wrote may hold each of a loop bridge's calibration leaves
+    under (`BRIDGE_CALIBRATION`), among `names` (each leaf's shape by its name) of the template's module at
+    `path`, a bridge among the model's constants (`('variables', 'constants', ..., 'loop_bridge')`): its
+    parameters' (`params`, where a Dew that kept the calibration among them, stepped by its optimizer, held
+    it), then a frozen split's (`dew.batch.FROZEN`, a run that froze it), in that order and in `path`'s
+    address space; none for any other module or leaf. A restore reads each from the first the step holds
+    (`dew.checkpoints._legacy.Migration`), its optimizer's mirrors of it left out (row 19376)."""
+    *outer, module = path
+    if module != 'loop_bridge' or 'constants' not in outer:
+        return {}
+    at = outer.index('constants')
+    held = tuple((*outer[:at], collection, *outer[at + 1:], module) for collection in ('params', FROZEN))
+    return {name: held for name in names if name in BRIDGE_CALIBRATION}
 
 
 def _memory_logits(rows, inverse, weights, query, bias):
