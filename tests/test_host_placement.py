@@ -421,10 +421,10 @@ TABLES = {"engram": {}, "per-layer embedding": {"ple_conv_kernel_size": 2, "tabl
 layers' of their own sizes, which no scanned run stacks."""
 
 
-def looked_up_model(kind: str, dtype="float32"):
+def looked_up_model(kind: str, dtype="float32", **options):
     """A decoder of three layers whose second looks n-grams up in a table of its own (and its third, where
-    `kind` names two), its weights, those with the tables alone in host memory, as `Layout.host_parameters`
-    names them, and the tables' paths."""
+    `kind` names two), built with `options` beside (a `loop`), its weights, those with the tables alone in
+    host memory, as `Layout.host_parameters` names them, and the tables' paths."""
     from flax.traverse_util import flatten_dict, path_aware_map
 
     from dew.nn.engram import Engram
@@ -434,7 +434,7 @@ def looked_up_model(kind: str, dtype="float32"):
                        "n_heads": 2, "head_dim": 4, "compressed_vocab_size": VOCAB, **TABLES[kind]})
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=3, num_heads=2,
                          mlp_features=32, max_seq_len=32, dtype=dtype, engram=lookup,
-                         hyper_connections=HyperConnections(hc_mult=2, head="weighted"))
+                         hyper_connections=HyperConnections(hc_mult=2, head="weighted"), **options)
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
     tables = [path for path in flatten_dict(variables["params"])
               if "engram" in path and path[-1] == "embedding"]
@@ -500,6 +500,48 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
         np.testing.assert_array_equal(mine, theirs)
     assert [path for path, kept in kinds(served).items() if kept == "pinned_host"] == on_host
     assert any(not np.array_equal(new, old) for new, old in zip(after, before, strict=True))
+
+
+def test_a_residual_read_training_pass_leaves_a_layers_lookup_table_in_host_memory():
+    """A loop whose passes read their residuals, its layers in host memory and one of them looking n-grams
+    up in a frozen table there, differentiated as a training step differentiates it (row 19419: each
+    training pass brought the table to the device whole with its layer): no array of the table's entries
+    crosses to the device, and its gradient is the one over weights on the device."""
+    from flax.traverse_util import flatten_dict, path_aware_map, unflatten_dict
+
+    from dew.nn import programs
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    loop = Loop(2, layers=(0, 3), step_norm=False, rule=ResidualReads(1, TimeReads(3)))
+    model, variables, _, (table,) = looked_up_model("engram", loop=loop)
+    def placed(path, leaf):
+        held = str(path[0]).startswith("layers_")
+        return jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host")) if held else leaf
+
+    hosted = path_aware_map(placed, variables["params"])
+    tokens = jnp.arange(8, dtype=jnp.int32)[None] % VOCAB
+
+    def loss(trained, frozen):
+        params = unflatten_dict({**flatten_dict(frozen), **flatten_dict(trained)})
+        return jnp.sum(model.apply({**variables, "params": params}, tokens, train=True) ** 2)
+
+    def split(params):
+        flat = flatten_dict(params)
+        return ({path: leaf for path, leaf in flat.items() if path != table},
+                {path: leaf for path, leaf in flat.items() if path == table})
+
+    def gradient(params):
+        trained, frozen = (unflatten_dict(part) for part in split(params))
+        return jax.grad(loss)(trained, frozen)
+
+    traced = jax.make_jaxpr(gradient)(hosted)
+    crossed = [eq.outvars[0].aval.size for eq in programs.equations(traced.jaxpr)
+               if eq.primitive.name == "device_put" and isinstance(eq.outvars[0].aval, ShapedArray)
+               and eq.outvars[0].aval.memory_space is jax.memory.Space.Device]
+    assert crossed and max(crossed) < np.size(flatten_dict(variables["params"])[table]), crossed
+    mine, theirs = (gradient(held) for held in (hosted, variables["params"]))
+    assert identical(mine, theirs)
 
 
 def three_steps(objective, layout: Layout):
