@@ -182,9 +182,9 @@ def _shared_leaf(variables: Variables, path: Sequence[str]):
     return at_path(held, path) if isinstance(held, Mapping) else None
 
 
-def _beside(tree: Variables, leaves: Mapping[tuple[str, ...], object]) -> Variables:
-    """`tree` with `leaves`, each by its path, merged into its `params`."""
-    return {**tree, "params": merge(tree.get("params", {}), unflatten_dict(dict(leaves)))}
+def _beside(tree: Variables, leaves: Variables) -> Variables:
+    """`tree` with `leaves` merged into its `params`."""
+    return {**tree, "params": merge(tree.get("params", {}), leaves)}
 
 
 def _site_of(sites: Sequence[DecoderBank], path: tuple[str, ...]) -> DecoderBank | None:
@@ -594,10 +594,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                     f"shared_frozen path {'/'.join(path)!r} differs between student FROZEN {s_spec} "
                     f"and teacher['params'] {t_spec}")
 
-    def _shared_leaves(self, params: Variables) -> dict[tuple[str, ...], object]:
-        """Each `shared_frozen` leaf by its path, by reference, read where the student's tree holds it: at its
-        path (`_shared_leaf`), or in a run's bank (a placed run's, a host step's snapshot), its row read where
-        it lies (`_student_row`)."""
+    def _shared_leaves(self, params: Variables) -> Variables:
+        """The `shared_frozen` leaves at their paths, by reference, each read where the student's tree holds
+        it: at its path (`_shared_leaf`), or in a run's bank (a placed run's, a host step's snapshot), its row
+        read where it lies (`_student_row`)."""
         leaves: dict[tuple[str, ...], object] = {}
         sites: tuple[DecoderBank, ...] | None = None
         for path in self.shared_frozen:
@@ -609,14 +609,13 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             if leaf is None or isinstance(leaf, Mapping):
                 raise ValueError(f"shared_frozen path {'/'.join(path)!r} is missing from the student's tree")
             leaves[path] = leaf
-        return leaves
+        return unflatten_dict(leaves)
 
-    def _teacher_sites(self, teacher: Variables, shared: Mapping[tuple[str, ...], object]
-                       ) -> tuple[DecoderBank, ...]:
+    def _teacher_sites(self, teacher: Variables, shared: Variables) -> tuple[DecoderBank, ...]:
         """The teacher's stacks over its own tree beside the student's leaves it reads (`shared`,
         `_shared_leaves`), each by its layer's shape: one plan of its runs for the banks a host layout makes
         of its tree and for its step's join of them (`_teacher_variables`)."""
-        shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), dict(shared),
+        shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), shared,
                               is_leaf=bank_row)
         return self.teacher.bank_sites(_beside(teacher, shapes))
 
@@ -636,7 +635,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         sites = self._teacher_sites(teacher, shared)
         runs: dict[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], dict[int, dict]] = {}
         apart: dict[tuple[str, ...], object] = {}
-        for path, leaf in shared.items():
+        for path, leaf in flatten_dict(shared).items():
             site = _site_of(sites, path)
             located = None if site is None else site.view.run_of(path[len(site.namespace)])
             if site is None or located is None:
@@ -645,7 +644,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             keys, row, layers = located
             held = runs.setdefault((site.namespace, keys, layers), {})
             held.setdefault(row, {})[path[len(site.namespace) + 1:]] = leaf
-        joined = _beside(teacher, apart)
+        joined = _beside(teacher, unflatten_dict(apart))
         for (namespace, keys, layers), held in runs.items():
             joined = _joined_run(joined, namespace, keys, layers, held)
         return joined
