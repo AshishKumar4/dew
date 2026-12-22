@@ -1587,9 +1587,9 @@ def test_a_prompt_cancelled_before_its_prefill_leaves_none_reading_the_pages_it_
     """Three prompts seated together on a device with room to prefill one a step, the last two sharing their
     first two pages, which the third names as the second is to write them in the same step: the second
     cancelled once it is put off, the third writes those pages itself and draws what it draws alone."""
-    from dew.training.ahead import stand_in_gpus
-
     from concurrent.futures import CancelledError
+
+    from dew.training.ahead import stand_in_gpus
 
     lone, shared = task(Sampling(), capacity=1024), "1234567" * 20
     requests = [("9" * 130, 4), (shared + "1", 6), (shared + "2", 12)]
