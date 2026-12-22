@@ -599,28 +599,34 @@ def looked_entry(path: str, looked: str) -> bool:
             or (parent == looked and entry.partition(".")[0] == "__init__"))
 
 
-def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[str] | None:
-    """What row `row_name` of a check-1 site's task ran on (`invocation.SITE`), given what its own run
-    executed and read (`depends`, None where that is not known): a map task's own, kept among its artifacts
-    for its judge, which reads every one of its map tasks' among its inputs and keys on them with its own
-    (`cache_key`), so the site's key covers what its draws ran, which the judge runs none of (an arm run as
-    given, a branch of a later seed): its first wave's map tasks', and its later waves' where they ran
-    (`costs.waves_of`), and each cell's drawn alone (`cell_task`), every draw its pool holds keyed; None where
-    one of those is not known or not found. Any other row's, as it is."""
+def drawn_inputs(python: str, row_name: str, depends: list[str] | None) -> None:
+    """Keep what check-1 map task `row_name` ran on (`depends`, None where that is not known) among its
+    artifacts, for its judge (`site_inputs`)."""
     _, name, group = parsed_row(row_name)
     site = invocation.SITE.fullmatch(group)
-    if site is None:
+    assert site is not None and site["start"] is not None, row_name
+    test, span = site["test"], (int(site["start"]), int(site["stop"]))
+    cell = drawn_cell(test, [name])
+    task = (site_task(python, name, test, span) if cell is None
+            else f"{cell_task(python, name, test.partition('[')[0], cell)}-draws-{span[0]}-{span[1]}")
+    kept = armada_dir("ARMADA_ARTIFACTS", ARTIFACTS) / f"{task}.inputs.json"
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_text(json.dumps(depends))
+
+
+def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[str] | None:
+    """What row `row_name` of a check-1 site's task ran on (`invocation.SITE`), given what its own run
+    executed and read (`depends`, None where that is not known): a judge's is its own and every one of its map
+    tasks' (`drawn_inputs`), which it keys on with its own (`cache_key`), so the site's key covers what its
+    draws ran, which the judge runs none of (an arm run as given, a branch of a later seed): its first wave's
+    map tasks', and its later waves' where they ran (`costs.waves_of`), and each cell's drawn alone
+    (`cell_task`), every draw its pool holds keyed; None where one of those is not known or not found. Any
+    other row's, a map task's among them, as it is."""
+    _, name, group = parsed_row(row_name)
+    site = invocation.SITE.fullmatch(group)
+    if site is None or site["start"] is not None:
         return depends
     test = site["test"]
-    if site["start"] is not None:
-        span = (int(site["start"]), int(site["stop"]))
-        cell = drawn_cell(test, [name])
-        task = (site_task(python, name, test, span) if cell is None
-                else f"{cell_task(python, name, test.partition('[')[0], cell)}-draws-{span[0]}-{span[1]}")
-        kept = armada_dir("ARMADA_ARTIFACTS", ARTIFACTS) / f"{task}.inputs.json"
-        kept.parent.mkdir(parents=True, exist_ok=True)
-        kept.write_text(json.dumps(depends))
-        return depends
     # Each map task's inputs, an attempt again's beside the first's, by the directory its artifacts are in,
     # the cell it drew alone ("" for the site whole, `cell_task`) and the span it drew, whatever cut the plan
     # made of its units (`cut_draws`).
@@ -984,9 +990,10 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         file = grading.owning(parsed_row(row_["name"])[1])
         ran, why = run.ran, run.why
         # A check-1 site's map task is never reused (ci.py's `unrun`): its inputs are its judge's, kept among
-        # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day).
+        # its artifacts, and a record of it is read by none (2026-11-25: ~196,000 a day).
         site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
         if site is not None and site["start"] is not None:
+            drawn_inputs(python, row_["name"], ran["depends"])
             continue
         if ran["depends"] is not None and file in unkeyed:
             why.append("its dry prepare collected otherwise than the durations record (unkeyed)")
