@@ -1617,7 +1617,7 @@ def load_processor(source: sources.SourceReference, model: nn.Module, *, run: st
     description = _composite_description(directory)
     component = None if description is None else description.backbone
     if component is None:
-        config, _ = _source_config(source.name, directory, source.revision, None)
+        config = _source_config(source.name, directory, source.revision)
         # The folders' configs beside it, which its media read (`_with_folders`).
         config = _with_folders(config, source if copied is None else replace(
             source, name=copied, revision=None), root)
@@ -2283,7 +2283,7 @@ def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping
 
     folder = Path(directory)
     description = _composite_description(folder)
-    component = (NativeComponent(_source_config(str(folder), folder, None, None)[0]) if description is None
+    component = (NativeComponent(_source_config(str(folder), folder, None)) if description is None
                  else description.backbone)
     if component is None:
         raise ValueError(f"{folder} holds a standalone readout and no native backbone")
@@ -2375,12 +2375,6 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
         # Read once, by the refusals and by a load of shapes alone; a GGUF file states no codec to ask of it.
         return None if gguf_file is not None else sources.stored_tensors(source, root)
 
-    @functools.cache
-    def headers() -> Mapping[str, unread.Stored] | None:
-        held = stored()
-        return None if held is None else _routed_tensors(held, stated, routed, configured, root, options,
-                                                         weights=False)
-
     if routed is None:
         def inventory() -> Collection[str] | None:
             held = stored()
@@ -2390,8 +2384,18 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
                                overrides=options.overrides, prediction_depths=options.prediction_depths,
                                inventory=inventory, folders=lambda raw: _with_folders(raw, configured, root))
         options.refuse_another(name_or_dir, *_routed_kinds(routed.route))
-        options.refuse_unserved(routed, headers)
-    config, route, language, released = routed
+    chosen = routed
+
+    @functools.cache
+    def headers() -> Mapping[str, unread.Stored] | None:
+        held = stored()
+        return None if held is None else _routed_tensors(held, stated, chosen, configured, root, options,
+                                                         weights=False)
+
+    if component is None:
+        # A composite refused its backbone's before it read a tensor (`_load_composite_source`).
+        options.refuse_unserved(chosen, headers)
+    config, route, language, released = chosen
     if isinstance(route, TorchRoute):
         return _torch_forward(configured, root, options, route.admitted), False
     if tensors is None and not options.weights:
@@ -2403,7 +2407,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
             root = source.weights(root)
             directory = source.directory(root)
             read = sources.load_shards(directory)
-        tensors = _routed_tensors(read, stated, routed, configured, root, options, weights=options.weights)
+        tensors = _routed_tensors(read, stated, chosen, configured, root, options, weights=options.weights)
     translated = _translated(config, route, tensors, directory, options)
     model, variables, record, built, layouts, retained, export_adapter, drawn = translated.built
     quantized, scale_dtype = translated[1:]
