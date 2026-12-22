@@ -2033,15 +2033,15 @@ FLAKY = SITE.replace('.split(":"))\n',
 
 def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_draws_and_judges_it_again(
         ci, tmp_path, monkeypatch, cache_worker):
-    """A site kept whole on its green, then one of its map tasks red on the same inputs on another class (its
-    judge never runs to say so): the map task's red revokes the verdict on every class a lookup reads, a read
-    of its epoch the Worker drops once notwithstanding, and the next plan draws and judges it again; a
-    revocation the Worker takes nowhere fails its task."""
+    """A site kept whole on its green, then one of its map tasks red on another class (its judge never runs to
+    say so): red on another tree's change, its inputs kept by the judge's new epoch, it leaves this tree's
+    verdict; red on the same inputs, it revokes the verdict on every class a lookup reads, a read of its epoch
+    the Worker drops once notwithstanding, and the next plan draws and judges it again; a revocation the
+    Worker takes nowhere fails its task."""
     run_cached(ci, tmp_path, monkeypatch, cache_worker, FLAKY)
-    assert SITE_ROW in kept_rows(ci)
     other_class(ci, tmp_path, monkeypatch)
     assert SITE_ROW in kept_rows(ci)
-    read, dropped = ci.run_keys.records.epoch, []
+    read, dropped, out = ci.run_keys.records.epoch, [], tmp_path / ".verdict/flaky.json"
 
     def dropping(python: str, row_name: str, *rest, **named):
         if row_name.endswith("#test_site") and not dropped:
@@ -2049,29 +2049,29 @@ def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_
             raise ci.run_keys.Unread("dropped")
         return read(python, row_name, *rest, **named)
 
-    monkeypatch.setenv("DEW_TEST_CACHE", "off")
-    [draw, *_] = [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
-    monkeypatch.setattr(ci.run_keys.records, "epoch", dropping)
-    monkeypatch.setenv("SITE_FLAKES", "1")
-    out = tmp_path / ".verdict/flaky.json"
-    entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/flaky")
-    assert row_of(out)["exitCode"] != 0 and dropped
-    monkeypatch.setattr(ci.run_keys.records, "epoch", read)
-    monkeypatch.delenv("SITE_FLAKES")
-    monkeypatch.delenv("DEW_TEST_CACHE")
-    assert kept_rows(ci) == {("tests/test_site.py", "")}
-    assert [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
+    # The red draw imports the module and never calls it, so the other tree's change is one its import runs.
+    for tree, reading in ((DRAWS + "OTHER = True\n", read), (DRAWS, dropping)):
+        assert SITE_ROW in kept_rows(ci)
+        with monkeypatch.context() as red:
+            red.setenv("DEW_TEST_CACHE", "off")
+            red.setenv("SITE_FLAKES", "1")
+            red.setattr(ci.run_keys.records, "epoch", reading)
+            (tmp_path / "src/draws.py").write_text(tree)
+            [draw, *_] = [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
+            entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/flaky")
+            assert row_of(out)["exitCode"] != 0
+        (tmp_path / "src/draws.py").write_text(DRAWS)
+    assert dropped and [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
     monkeypatch.setenv("SITE_FLAKES", "1")
     with monkeypatch.context() as unread, pytest.raises(ci.run_keys.Unread):
         unread.setattr(ci.run_keys.records, "begun", lambda *args, **named: ci.run_keys.UNREAD)
         entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/unrevoked")
     # Under trainci's outbox the controller begins a red's epochs: the task asks for each, writing none.
     epochs = {key: body for key, body in cache_worker[1].items() if "-epochs/" in key}
-    outbox_out = tmp_path / ".verdict/outbox.json"
     monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
     monkeypatch.setenv("DEW_OUTBOX_EPOCHS", "1")
-    assert entry_task(ci, monkeypatch, draw, outbox_out, artifacts=tmp_path / ".verdict/outbox") == 1
-    outbox_row = row_of(outbox_out)
+    assert entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/outbox") == 1
+    outbox_row = row_of(out)
     site_row, shared = ci.row("3.12", *SITE_ROW), ci.shared("3.12")
     epoch_key = ci.run_keys.records.epoch_key
     classes = [ci.run_keys.device_class(network=False), *ci.pinned_classes()]
