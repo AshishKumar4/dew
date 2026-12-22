@@ -715,6 +715,19 @@ def test_a_server_of_a_runs_host_table_its_devices_do_not_divide_draws_and_reloa
         servers[170].reload(unflatten_dict({**flatten_dict(tail), path: padded}))
 
 
+@pytest.mark.mesh
+def test_a_host_table_two_processes_hold_parts_of_is_padded_with_every_row_it_holds(tmp_path):
+    """A host table of 170 rows split over a device of each of two processes, cut to 168 rows split over all
+    eight (`held_rows.padded_leaf`, a reload's or a restore's): each process's shards hold the source's rows
+    at their places, those the other process held among them, gathered first (row 19475: a shard reaching
+    rows another process held read zeros there)."""
+    from process_support import run_pool
+
+    reports = run_pool("padded_across", tmp_path / "pool", 2, devices=4, timeout=300,
+                       script=Path(__file__).with_name("held_rows_worker.py"))
+    assert [report["held"] for report in reports] == [True, True]
+
+
 def test_a_fit_keeping_a_trained_lookup_table_in_host_memory_is_refused_naming_it():
     """A run that trains its n-gram table, its layout keeping that table in host memory, is refused as its
     step is placed, a layout it does not run (`LayoutRefused`): its layers read a table there by its rows,
