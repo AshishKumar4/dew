@@ -163,13 +163,16 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     else:
         x = reductions_dropped(x)
         pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
+        rime_fits = short_conv._rime_conv_eligible(x, valid, segments, pieces, dtype)
         case = short_conv.ConvCase(placed=_template_runs(), whole=not automatic_axes(), shape=x.shape,
-                                   dtype=jnp.dtype(x.dtype), out=dtype, taps=kernel.shape[-1], parts=pieces)
-        if select(short_conv.CONV, case).kernel == 'mosaic_gpu':
+                                   dtype=jnp.dtype(x.dtype), out=dtype, taps=kernel.shape[-1],
+                                   parts=pieces, rime_fits=rime_fits)
+        chosen = select(short_conv.CONV, case).kernel
+        if chosen in ('rime', 'mosaic_gpu'):
             out = short_conv.conv(x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int8),
                                   None if segments is None else jnp.asarray(segments, jnp.int32),
                                   pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype,
-                                  interpret=generation.backend() != 'gpu')
+                                  interpret=generation.backend() != 'gpu', kernel=chosen)
             out = out[0] if parts is None else out
         else:
             out = short_conv.xla_conv1d(x, kernel, activation, bias, valid=valid, segments=segments,

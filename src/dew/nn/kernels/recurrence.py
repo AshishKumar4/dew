@@ -878,7 +878,10 @@ def _joined(rows: Step, parameters: Step) -> Step:
 
 def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
     """Whether `step` maps directly onto `rime.recurrence_step`."""
-    return (hooks.conv is None and hooks.output is None and operands.active is None
+    from dew._rime import composites
+
+    return (composites.rime_composites_supported()
+            and hooks.conv is None and hooks.output is None and operands.active is None
             and hooks.reads == 'after' and not hooks.own_weight and hooks.erase == 'tied'
             and not hooks.value_decay and hooks.ranks == 1 and hooks.turns == 0
             and hooks.substeps == 1 and hooks.coupled is None

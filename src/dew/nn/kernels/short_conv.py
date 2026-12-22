@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew._rime import composites as _rime_composites
 from dew.nn.activations import silu
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.precision import at_least_fp32, broadcast_summed, l2_normed
@@ -49,6 +50,7 @@ class ConvCase:
     out: np.dtype
     taps: int
     parts: tuple[tuple[int, int | None], ...]
+    rime_fits: bool = False
 
 
 SUPPORTS: tuple[Requirement[ConvCase], ...] = (
@@ -90,10 +92,22 @@ def _laid(case: ConvCase, taps: int | None) -> bool:
     return conv.takes(case.parts, case.dtype, taps)
 
 
-CONV: Op[ConvCase] = Op(Choice.SHORT_CONV, (Kernel('mosaic_gpu', SUPPORTS), Kernel('xla', (), generic=True)),
-                        lambda case: 'mosaic_gpu' if generation.backend() == 'gpu' else 'xla')
-"""The conv selector: the template's kernels on a GPU where their requirements hold, else XLA's conv
-(`xla_conv1d`)."""
+RIME_CONV_SUPPORTS: tuple[Requirement[ConvCase], ...] = (
+    *SUPPORTS,
+    Requirement('rime_runtime', lambda _: _rime_composites.rime_composites_supported(),
+                "the active JAX build does not support Rime composites across vmap/checkify",
+                row=INHERENT),
+    Requirement('rime_conv', lambda case: case.rime_fits,
+                "rime.depthwise_conv1d requires unmasked, unnormalized matching-dtype convs",
+                row=INHERENT),
+)
+
+CONV: Op[ConvCase] = Op(
+    Choice.SHORT_CONV,
+    (Kernel('rime', RIME_CONV_SUPPORTS), Kernel('mosaic_gpu', SUPPORTS), Kernel('xla', (), generic=True)),
+    lambda case: ('rime' if case.rime_fits and _rime_composites.rime_composites_supported()
+                  else 'mosaic_gpu') if generation.backend() == 'gpu' else 'xla')
+"""The conv selector: `rime` or `mosaic_gpu` on a GPU where its requirements hold, else XLA's conv."""
 
 
 def preactivation(window, taps, bias):
@@ -149,12 +163,11 @@ def _rime_conv_eligible(x, valid, documents, parts, dtype) -> bool:
             and x.dtype in DTYPES and jnp.dtype(dtype) == x.dtype)
 
 
-def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: float, dtype, interpret: bool):
-    """Each piece's output, via `rime.depthwise_conv1d_fwd` where eligible else Mosaic GPU."""
-    if _rime_conv_eligible(x, valid, documents, parts, dtype):
-        from dew._rime import composites
-
-        y = composites.depthwise_conv1d_fwd(
+def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: float, dtype, interpret: bool,
+             kernel: str = 'mosaic_gpu'):
+    """Each piece's output, via `rime.depthwise_conv1d_fwd` (`kernel='rime'`) else Mosaic GPU."""
+    if kernel == 'rime' and _rime_conv_eligible(x, valid, documents, parts, dtype):
+        y = _rime_composites.depthwise_conv1d_fwd(
             x, taps.astype(jnp.float32),
             bias=None if bias is None else bias.astype(jnp.float32),
             has_silu=activation, accurate=generation.numerics().forms == "accurate")
@@ -173,14 +186,12 @@ def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: floa
 
 
 def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bool, eps: float,
-              interpret: bool, dtype=None):
-    """Every piece's gradients, via `rime.depthwise_conv1d_bwd` where eligible else Mosaic GPU."""
+              interpret: bool, dtype=None, kernel: str = 'mosaic_gpu'):
+    """Every piece's gradients, via `rime.depthwise_conv1d_bwd` (`kernel='rime'`) else Mosaic GPU."""
     out_dtype = x.dtype if dtype is None else dtype
-    if _rime_conv_eligible(x, valid, documents, parts, out_dtype):
-        from dew._rime import composites
-
+    if kernel == 'rime' and _rime_conv_eligible(x, valid, documents, parts, out_dtype):
         dy = cotangents[0] if len(cotangents) == 1 else jnp.concatenate(cotangents, axis=-1)
-        dx, dw, *rest = composites.depthwise_conv1d_bwd(
+        dx, dw, *rest = _rime_composites.depthwise_conv1d_bwd(
             x, taps.astype(jnp.float32), dy.astype(x.dtype),
             bias=None if bias is None else bias.astype(jnp.float32),
             has_silu=activation, accurate=generation.numerics().forms == "accurate")
@@ -197,19 +208,12 @@ def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bo
     return dx, d_taps, d_bias
 
 
-def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float, dtype, interpret: bool):
-    """`linear.causal_conv1d` on the kernels: `x` `[B, T, C]` convolved causally by `taps` `[C, K]` behind
-    K-1 zero tokens, plus `bias` `[C]` or None, silu'd where `activation`, as the `parts` pieces
-    `((width, head), ...)` of its channels in order, each `[B, T, width]` in `dtype`, a piece with a `head`
-    l2-normalised (`eps`) over each `head` channels. `valid` `[B, T]` int8 or None zeroes padding tokens'
-    outputs; `documents` `[B, T]` int32 or None numbers packed documents, a tap reading a token only in
-    its output token's. Bound as a launch of XLA's conv (`xla_conv1d`, the same arithmetic;
-    `derivatives.bind`): reverse mode runs the backward kernels (its own pullback, `Realization.pulled`), and
-    forward mode and every higher order take XLA's conv's derivatives however a jit, a scan or a remat
-    staged the call (row 2395)."""
+def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float, dtype, interpret: bool,
+         kernel: str = 'mosaic_gpu'):
+    """`linear.causal_conv1d` on `kernel` (`'rime'` or `'mosaic_gpu'`)."""
 
     def value(x, taps, bias, valid, documents):
-        return _forward(x, taps, bias, valid, documents, parts, activation, eps, dtype, interpret)
+        return _forward(x, taps, bias, valid, documents, parts, activation, eps, dtype, interpret, kernel)
 
     def forward(*operands):
         return value(*operands), ()
@@ -220,7 +224,8 @@ def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float
         del saved
         x, taps, bias, valid, documents = operands
         formed = jax.tree.leaves(
-            _backward(x, taps, bias, valid, documents, cotangents, parts, activation, eps, interpret, dtype))
+            _backward(x, taps, bias, valid, documents, cotangents, parts, activation, eps, interpret,
+                      dtype, kernel))
         return tuple(formed[index] for index in live)
 
     def portable(x, taps, bias, valid, documents):

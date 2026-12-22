@@ -143,6 +143,7 @@ def test_a_router_of_4096_experts_compiles_for_an_h100_unspilled():
     over 8192 (64 a thread) is XLA's."""
     from kernel_compile import lowered_for
 
+    from dew._rime import composites
     from dew.nn.kernels import router, selection
     from dew.nn.kernels.templates import assembled
 
@@ -154,7 +155,11 @@ def test_a_router_of_4096_experts_compiles_for_an_h100_unspilled():
 
     with generation.assumed("sm90"):
         chosen = [selection.select(ROUTER, case(experts)).kernel for experts in (4096, 8192)]
-    assert chosen == ["fused", "xla"], chosen
+        with generation.chosen(router="fused"):
+            named = selection.select(ROUTER, case(4096)).kernel
+    want_default = "rime" if composites.rime_composites_supported() else "fused"
+    assert chosen == [want_default, "xla"], chosen
+    assert named == "fused", named
     compiled = lowered_for(routed, (jax.ShapeDtypeStruct((4, 4096), jnp.float32),), "sm90").compile()
     found = [binary for binary in assembled.binaries(compiled) if "router" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found

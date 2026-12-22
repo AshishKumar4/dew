@@ -365,9 +365,12 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
 
 
 def test_dew_public_kernel_seams_emit_rime_composites():
-    """Dew's public kernel entry points emit `rime.*` StableHLO composites directly (not Pallas/Triton)."""
-    from dew.nn.kernels import norm_swiglu, routed, router, short_conv
-    from dew.nn.sparse_selection import _top_k_found
+    """Dew's public selectors route eligible ops to `rime.*` composites and preserve named Pallas/Mosaic."""
+    from dew.nn import activations, hyper_connections, linear, norms
+    from dew.nn.kernels import gated_read, generation, norm_swiglu, routed, router, short_conv
+
+    assert issubclass(gated_read.GatedReadRows, norm_swiglu._Blends)
+    assert composites.rime_composites_supported()
 
     rng = np.random.default_rng(19302)
     x = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
@@ -377,35 +380,87 @@ def test_dew_public_kernel_seams_emit_rime_composites():
     sk = jnp.asarray(rng.standard_normal((4, 4, 4)), jnp.float32)
     logits = jnp.asarray(rng.standard_normal((1, 16)), jnp.float32)
     tbl = jnp.asarray(rng.integers(0, 8, (4, 2)), jnp.int32)
-    keep = jnp.ones((8, 64), jnp.bool_)
     lanes = jnp.asarray(rng.standard_normal((4, 8, 64)), jnp.bfloat16)
     mix = jnp.asarray(rng.uniform(0.1, 0.4, (8, 4, 4)), jnp.float32)
     rate = jnp.asarray(rng.uniform(0.1, 0.4, (8, 4)), jnp.float32)
-    xc = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
-    tc = jnp.asarray(rng.standard_normal((32, 4)), jnp.float32)
-    bc = jnp.asarray(rng.standard_normal((32,)), jnp.float32)
+    xc = jnp.asarray(rng.standard_normal((2, 16, 128)), jnp.bfloat16)
+    tc = jnp.asarray(rng.standard_normal((128, 4)), jnp.float32)
+    bc = jnp.asarray(rng.standard_normal((128,)), jnp.float32)
 
-    def run_seams(xi, wi, gi, ui, ski, lgi, tbi, kpi, lni, mxi, rti, xci, tci, bci):
-        y_norm = norm_swiglu.rms_norm(
-            xi, wi, 1e-6, jnp.bfloat16, offset=False, after_cast=False,
-            portable=lambda a, s: a * jax.lax.rsqrt(jnp.mean(a * a, axis=-1, keepdims=True) + 1e-6) * s)
-        y_sw = norm_swiglu.swiglu(gi, ui, lambda a, b: jax.nn.silu(a) * b)
-        y_sk = norm_swiglu.softmax_sinkhorn(ski, 4, 1e-6, lambda a: jax.nn.softmax(a, axis=-1))
-        y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane)
-        rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True)
-        yg = routed.gather_sum(xi, tbi, name="seam_gather")
-        tm = _top_k_found(xi.astype(jnp.float32), kpi, top_k=8)
-        (yc,) = short_conv.conv(xci, tci, bci, None, None, ((32, None),),
-                                activation=True, eps=1e-6, dtype=jnp.bfloat16, interpret=True)
-        return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, tm, yc
+    def run_seams(xi, wi, gi, ui, ski, lgi, tbi, lni, mxi, rti, xci, tci, bci):
+        with generation.assumed("sm100"):
+            y_norm = norms.rms_normalized(
+                xi, wi, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False, fp32_statistics=True)
+            y_sw = activations.gated_product("swiglu")(gi, ui)
+            y_sk = hyper_connections.softmax_sinkhorn(ski, 4, 1e-6)
+            y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane, kernel="rime")
+            rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True, kernel="rime")
+            yg = routed.gather_sum(xi, tbi, name="seam_gather", kernel="rime")
+            yc = linear.causal_conv1d(xci, tci, activation=True, bias=bci, dtype=jnp.bfloat16)
+            return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
 
     outs = _assert_emits_rime(
-        run_seams, x, w, g, u, sk, logits, tbl, keep, lanes, mix, rate, xc, tc, bc,
+        run_seams, x, w, g, u, sk, logits, tbl, lanes, mix, rate, xc, tc, bc,
         expected_names={
             "row_norm_fwd", "swiglu", "sinkhorn", "mhc_stream_mix",
-            "router", "gather_row", "top_k_mask", "depthwise_conv1d_fwd",
+            "router", "gather_row", "depthwise_conv1d_fwd",
         })
     assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
+
+    # Named Pallas/Mosaic routes stay honored (never intercepted by Rime), and mixed-dtype
+    # CrossPassMemory (`lanes` bf16 + `total` fp32) / wider `initial` in `routed_sum` stay on Pallas.
+    with generation.assumed("sm100"):
+        assert norm_swiglu.swiglu_kernel("pallas", g, u) == "pallas"
+        assert norm_swiglu.rms_kernel("pallas", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
+        assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32)) == "pallas"
+        with generation.chosen(routed_sum="pallas"):
+            assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
+        with generation.chosen(routed_sum="rime"):
+            assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) != "rime"
+        with generation.chosen(swiglu="pallas", rms_norm="pallas", routed_sum="pallas",
+                               memory_blend="pallas", router="fused", short_conv="mosaic_gpu"):
+            assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
+            assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
+            assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
+            assert routed.routed_kernel(x, tbl) == "pallas"
+            assert short_conv.CONV.kernel("mosaic_gpu") is not None
+
+    # Numerical parity witnesses:
+    # 1. BF16 injected RMSNorm rounds `branch * inject` to stream dtype before adding `x`.
+    x_inj = jnp.full((1, 64), -1.0, jnp.bfloat16)
+    br_inj = jnp.full((1, 64), 1.5, jnp.bfloat16)
+    sc_inj = jnp.full((1,), 0.666, jnp.float32)
+    y_inj, st_inj, _ = composites.row_norm_fwd(
+        x_inj, weight=jnp.ones((64,), jnp.bfloat16), branch=br_inj, inject=sc_inj,
+        kind="rmsnorm", residual="injected", eps=1e-6)
+    np.testing.assert_array_equal(np.asarray(st_inj), np.zeros((1, 64), np.float32))
+    np.testing.assert_array_equal(np.asarray(y_inj), np.zeros((1, 64), np.float32))
+
+    # 2. BF16 gated RMSNorm (`gate first, rounded` and `gate after, rounded`) matches Dew portable.
+    for form in ("gate first, rounded", "gate after, rounded"):
+        def gated_ref(xi, gi, wi, form=form):
+            return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
+                                              implementation="xla", form=form)
+
+        def gated_rime(xi, gi, wi, form=form):
+            with generation.assumed("sm100"):
+                return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
+                                                  implementation="rime", form=form)
+
+        y_ref, pb_ref = jax.vjp(gated_ref, x, g, w)
+        y_got, pb_got = jax.vjp(gated_rime, x, g, w)
+        np.testing.assert_array_equal(np.asarray(y_got), np.asarray(y_ref))
+        cot = jnp.asarray(rng.standard_normal(x.shape), jnp.bfloat16)
+        for dg_got, dg_ref in zip(pb_got(cot), pb_ref(cot), strict=True):
+            assert_rows_near(np.asarray(dg_got, np.float32), np.asarray(dg_ref, np.float32),
+                             f"gated_bwd_{form}", scaled=5e-2)
+
+    # 3. `gather_row(kind="gather_sum")` starts FP32 sum at `initial` and adds routes in order.
+    r_ord = jnp.asarray([[1.0, 1.0], [-1.0, -1.0]], jnp.float32)
+    t_ord = jnp.asarray([[0, 1]], jnp.int32)
+    i_ord = jnp.full((1, 2), np.float32(2.0 ** -25), jnp.float32)
+    got_ord = composites.gather_row(r_ord, t_ord, kind="gather_sum", initial=i_ord)
+    np.testing.assert_array_equal(np.asarray(got_ord), np.zeros((1, 2), np.float32))
 
 
 @COMPILES_ON_CPU

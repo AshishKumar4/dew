@@ -18,7 +18,7 @@ from dew.mesh import mesh_axes, spec_axes
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
 from .kernels.combined import Combined, weighted
-from .kernels.routed import gather_sum, interpreted, routed_launch, routes_summed
+from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
 from .precision import at_least_fp32
 from .sharding import explicit_placement, mapped_part, spec_partitions, with_partitions
 
@@ -206,9 +206,10 @@ def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array, 
     """`_combined_routes`' value: its meaning, summed by the rows' launch where its selector takes it
     (`routed.ROUTED`), from the `initial` term where given."""
     table = inverse.reshape(weights.shape)
-    if routed_launch(projected, table, weights, *initial):
-        return gather_sum(projected, table, weights, name="combined_routes",
-                          initial=next(iter(initial), None))
+    init = next(iter(initial), None)
+    chosen = routed_kernel(projected, table, weights, initial=init)
+    if chosen in ('rime', 'pallas'):
+        return gather_sum(projected, table, weights, name="combined_routes", initial=init, kernel=chosen)
     return _combined_meaning(projected, weights, order, inverse, *initial)
 
 
@@ -227,11 +228,10 @@ def _combined_pulled(saved, operands, cotangent, live) -> tuple:
                 projected.dtype)
         if index == 1:
             table = inverse.reshape(rows, top_k)
-            if routed_launch(projected, table, cotangent):
-                from dew.nn.kernels.templates.rows import gather_dot
-
+            chosen = routed_kernel(projected, table, against=cotangent, output=weights.dtype)
+            if chosen in ('rime', 'pallas'):
                 return gather_dot(projected, table, cotangent, dtype=weights.dtype, name="combined_weights",
-                                  interpret=interpreted())
+                                  kernel=chosen)
             slots = projected[inverse].reshape(rows, top_k, projected.shape[-1]).astype(wide)
             return jnp.sum(slots * summed[:, None, :], axis=-1).astype(weights.dtype)
         if index == 4:

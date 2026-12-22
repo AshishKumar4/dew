@@ -10,6 +10,7 @@ import math
 import jax
 import jax.numpy as jnp
 
+from dew._rime import composites as _rime_composites
 from dew.nn.precision import at_least_fp32
 
 from . import generation
@@ -29,6 +30,7 @@ class RoutedCase:
     whole: bool
     dtypes: frozenset[jnp.dtype]
     pull: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct, jnp.dtype] | None = None
+    rime_fits: bool = False
 
 
 ROUTED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
@@ -71,32 +73,60 @@ def _preferred(case: RoutedCase) -> str:
     programs = math.prod(grid)
     scheduled = -(-programs // slots) * slots * (tile * column_bytes + indices)
     streamed = tokens * (width * column_bytes + indices)
-    return 'pallas' if scheduled <= generation.PARITY * streamed else 'xla'
+    if scheduled <= generation.PARITY * streamed:
+        return 'rime' if case.rime_fits and _rime_composites.rime_composites_supported() else 'pallas'
+    return 'xla'
 
+
+RIME_ROUTED_SUPPORTS: tuple[Requirement[RoutedCase], ...] = (
+    *ROUTED_SUPPORTS,
+    Requirement('rime_runtime', lambda _: _rime_composites.rime_composites_supported(),
+                "the active JAX build does not support Rime composites across vmap/checkify",
+                row=INHERENT),
+    Requirement('rime_dtypes', lambda case: case.rime_fits,
+                "rime.gather_row requires matching rows, initial/against, and output dtypes",
+                row=INHERENT),
+)
 
 ROUTED: Op[RoutedCase] = Op(
-    generation.Choice.ROUTED_SUM, (Kernel('pallas', ROUTED_SUPPORTS), Kernel('xla', (), generic=True)),
+    generation.Choice.ROUTED_SUM,
+    (Kernel('rime', RIME_ROUTED_SUPPORTS), Kernel('pallas', ROUTED_SUPPORTS),
+     Kernel('xla', (), generic=True)),
     _preferred)
 
 
-def routed_launch(rows: jax.Array, *operands: jax.Array, output=None) -> bool:
-    """Whether a routed sum over `rows` (and its table and weights, `operands`) runs on the rows' launch, as
-    its selector decides (`ROUTED`), its route reported."""
+def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
+                  initial: jax.Array | None = None, against: jax.Array | None = None,
+                  output=None) -> str:
+    """Resolve `ROUTED` (`'rime'`, `'pallas'`, or `'xla'`) for a routed sum or weight-gradient dot."""
     cuda = generation.capability(generation.device_generation())
+    extras = tuple(op for op in (weights, initial, against) if op is not None)
     pull = None
-    if output is not None:
-        table, = operands
+    if output is not None and weights is None and initial is None and against is None:
         pull = (jax.ShapeDtypeStruct(rows.shape, rows.dtype), jax.ShapeDtypeStruct(table.shape, table.dtype),
                 jnp.dtype(output))
-    # A storage type need not promote with the accumulator (FP8). The
-    # portable sum widens before reducing and casts once on the way out.
-    dtypes = {jnp.dtype(rows.dtype), *(jnp.dtype(operand.dtype) for operand in operands
-                                      if jnp.issubdtype(operand.dtype, jnp.floating))}
+    rows_dt = jnp.dtype(rows.dtype)
+    dtypes = {rows_dt, *(jnp.dtype(op.dtype) for op in extras if jnp.issubdtype(op.dtype, jnp.floating))}
     if output is not None:
         dtypes.add(jnp.dtype(output))
-    case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, *operands),
-                      frozenset(dtypes), pull)
-    return select(ROUTED, case).kernel == 'pallas'
+    out_dt = rows_dt if output is None else jnp.dtype(output)
+    if against is not None:
+        rime_fits = (rows_dt in ROUTED_DTYPES and jnp.dtype(against.dtype) == rows_dt
+                     and out_dt == jnp.dtype(jnp.float32))
+    else:
+        rime_fits = (rows_dt in ROUTED_DTYPES and out_dt == rows_dt
+                     and (initial is None or jnp.dtype(initial.dtype) == rows_dt))
+    case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, table, *extras),
+                      frozenset(dtypes), pull, rime_fits)
+    return select(ROUTED, case).kernel
+
+
+def routed_launch(rows: jax.Array, *operands: jax.Array, output=None) -> bool:
+    """Whether a routed sum over `rows` (and its table and weights, `operands`) runs on a fused launch."""
+    table, *rest = operands
+    weights = rest[0] if len(rest) >= 1 else None
+    initial = rest[1] if len(rest) >= 2 else None
+    return routed_kernel(rows, table, weights, initial=initial, output=output) in ('rime', 'pallas')
 
 
 def interpreted() -> bool:
@@ -107,22 +137,39 @@ def interpreted() -> bool:
 
 
 def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
-               name: str, initial: jax.Array | None = None, dtype=None) -> jax.Array:
-    """`rows.gather_sum` of `rows` at `table`, weighed by `weights` where given, each token's sum starting
-    from its `initial` row where given (`ROUTED`'s launch)."""
+               name: str, initial: jax.Array | None = None, dtype=None,
+               kernel: str = 'pallas') -> jax.Array:
+    """Gather and sum `rows` at `table` (`kernel='rime'` or `'pallas'`), starting from `initial`."""
+    if kernel == 'rime':
+        w = None if weights is None else weights.astype(jnp.float32)
+        return _rime_composites.gather_row(
+            rows, table.astype(jnp.int32), kind="gather_sum", weights=w, initial=initial)
     from .templates.rows import gather_sum as launched
 
     return launched(rows, table, weights, initial=initial, dtype=dtype, name=name, interpret=interpreted())
 
 
+def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *,
+               dtype, name: str, kernel: str = 'pallas') -> jax.Array:
+    """Dot each routed row of `rows` at `table` with `against` (`kernel='rime'` or `'pallas'`)."""
+    if kernel == 'rime':
+        dots = _rime_composites.gather_row(
+            rows, table.astype(jnp.int32), kind="gather_dot", against=against)
+        return dots if dots.dtype == jnp.dtype(dtype) else dots.astype(dtype)
+    from .templates.rows import gather_dot as launched
+
+    return launched(rows, table, against, dtype=dtype, name=name, interpret=interpreted())
+
+
 def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
     """Each token's routes' cotangent rows (`table`'s, `[tokens, top_k]` rows of `cotangent`) read at their
     slots and summed wide, rounded once to `dtype`: the routed sum's launch where its selector takes it
-    (`routed_launch`), else XLA's gather and sum of the same terms; never a scatter, whose atomic adds JAX's
+    (`routed_kernel`), else XLA's gather and sum of the same terms; never a scatter, whose atomic adds JAX's
     transpose of a gather would make (row 16705). The routes' reverse (`moe._routes_pulled`) and a gathered
     product's (`gemm.gemm`'s `gathered`)."""
-    if routed_launch(cotangent, table, output=dtype):
-        return gather_sum(cotangent, table, name="routes_pulled", dtype=dtype)
+    chosen = routed_kernel(cotangent, table, output=dtype)
+    if chosen in ('rime', 'pallas'):
+        return gather_sum(cotangent, table, name="routes_pulled", dtype=dtype, kernel=chosen)
     # At least fp32 and the cotangent's own width (an fp64 output's rows under x64), rounded after the sum.
     wide = at_least_fp32(dtype, cotangent.dtype)
     slots = cotangent[table.ravel()].astype(wide)

@@ -599,8 +599,9 @@ def _blended_lanes(lanes, mixing, rate, total, axes: LogicalAxes):
     a mesh of automatic axes, each token's lanes and features whole."""
     from .kernels import norm_swiglu
 
-    if norm_swiglu.blend_kernel('auto', lanes, mixing, rate, total, axes=axes) == 'pallas':
-        return norm_swiglu.memory_blend(lanes, mixing, rate, total, mixed_lanes, axes=axes)
+    chosen = norm_swiglu.blend_kernel('auto', lanes, mixing, rate, total, axes=axes)
+    if chosen in ('rime', 'pallas'):
+        return norm_swiglu.memory_blend(lanes, mixing, rate, total, mixed_lanes, axes=axes, kernel=chosen)
     return mixed_lanes(lanes, mixing, rate, total)
 
 

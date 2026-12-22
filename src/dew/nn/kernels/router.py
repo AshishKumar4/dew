@@ -22,7 +22,9 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 
+from dew._rime import composites as _rime_composites
 from dew.nn import categorical
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -98,24 +100,30 @@ SUPPORTS: tuple[Requirement[RouterCase], ...] = (
 """What the kernel needs of a router: a GPU it compiles for, whole rows, the softmax router's arithmetic,
 float32 logits, and the experts and choices it holds."""
 
-ROUTER: Op[RouterCase] = Op(Choice.ROUTER, (Kernel('fused', SUPPORTS), Kernel('xla', (), generic=True)),
-                            lambda case: 'fused' if generation.backend() == 'gpu' else 'xla')
-"""The router selector: the kernel on a GPU where its requirements hold, else XLA's router."""
+RIME_SUPPORTS: tuple[Requirement[RouterCase], ...] = (
+    *SUPPORTS,
+    Requirement('rime_runtime', lambda _: _rime_composites.rime_composites_supported(),
+                "the active JAX build does not support Rime composites across vmap/checkify",
+                row=INHERENT),
+)
+
+ROUTER: Op[RouterCase] = Op(
+    Choice.ROUTER,
+    (Kernel('rime', RIME_SUPPORTS), Kernel('fused', SUPPORTS), Kernel('xla', (), generic=True)),
+    lambda case: ('rime' if _rime_composites.rime_composites_supported() else 'fused')
+    if generation.backend() == 'gpu' else 'xla')
+"""The router selector: `rime` or `fused` on a GPU where its requirements hold, else XLA's router."""
 
 
 def routed(logits: jax.Array, *, top_k: int, normalized: bool,
-           counted: bool = False) -> tuple[jax.Array, ...]:
-    """A softmax router's choice over its gate `logits` `[..., E]` float32 on the kernel: the chosen experts'
-    weights `[..., top_k]`, their logits' softmax where `normalized`, else their scores, the experts
-    `[..., top_k]` int32, best first, and every expert's score `[..., E]`, as XLA's router gives them
-    (`moe.Router`, its generic route); with `counted`, of one token row alone, also each expert's count of
-    the row's chosen slots `[E]` int32, written in the same launch, which a dispatch whose slots are these
-    choices reads as its group sizes (`moe.expert_dispatch`'s `sizes`, row 14176)."""
+           counted: bool = False, kernel: str | None = None) -> tuple[jax.Array, ...]:
+    """A softmax router's choice over its gate `logits` `[..., E]` float32 on `kernel` (`'rime'` or `'fused'`)."""
     *leading, experts = logits.shape
     if counted and math.prod(leading) != 1:
         raise ValueError(f"the router counts one token row's choices, and these logits hold "
                          f"{math.prod(leading)} rows")
-    weights, indices, scores, *counts = _differentiated(top_k, normalized, counted)(
+    chosen = ('rime' if _rime_composites.rime_composites_supported() else 'fused') if kernel is None else kernel
+    weights, indices, scores, *counts = _differentiated(top_k, normalized, counted, chosen)(
         logits.reshape(-1, experts))
     held = [weights.reshape(*leading, top_k), indices.reshape(*leading, top_k),
             scores.reshape(*leading, experts)]
@@ -123,15 +131,16 @@ def routed(logits: jax.Array, *, top_k: int, normalized: bool,
 
 
 @functools.cache
-def _differentiated(top_k: int, normalized: bool, counted: bool = False):
-    """`_launch` over `[T, E]` logits, its outputs cut to `top_k` and the experts, with the tangent XLA's
-    router takes, read from the kernel's own outputs, so a step's forward runs the kernel alone: the scores'
-    softmax tangent and the chosen weights' (`categorical.probabilities`), of the chosen logits'
-    directions where they renormalize, else the chosen scores' tangents; the experts' integers none, and
-    with `counted` their counts' none. The rule reads its outputs through itself, so a second order meets it
-    again."""
+def _differentiated(top_k: int, normalized: bool, counted: bool = False, kernel: str = 'fused'):
+    """`_launch` or `rime.router` over `[T, E]` logits with the softmax tangent."""
     def value(logits):
-        return _launch(logits, top_k, normalized, counted)
+        if kernel == 'rime':
+            accurate = generation.numerics().forms == "accurate"
+            return _rime_composites.router(
+                logits, top_k=top_k, renormalize=normalized, emit_counts=counted, accurate=accurate)
+        weights, indices, scores, *counts = _launch(logits, top_k, normalized, counted)
+        return (weights[:, :top_k], indices[:, :top_k], scores[:, :logits.shape[1]],
+                *(held[:logits.shape[1]] for held in counts))
 
     def meaning(logits, *, value):
         # The kernel's own choices read again: the scores a softmax's at the logits (`categorical`'s, its
@@ -149,11 +158,51 @@ def _differentiated(top_k: int, normalized: bool, counted: bool = False):
 
 
 def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = False):
-    """Emit the `rime.router` StableHLO composite over `[T, E]` float32 `logits`."""
-    from dew._rime import composites
+    """The kernel over `[T, E]` float32 `logits`, a warpgroup a row (`rows.map_rows`): `(weights, indices,
+    scores)`, the first two `[T, S]` (`slots`, the first `top_k` read), the scores `[T, E']`, `E'` the
+    experts padded to whole warpgroups with -inf logits, which score zero and are never chosen (the first `E`
+    read); with `counted` (one row, `routed`'s), then each expert's count of the row's chosen slots `[E']`
+    int32, a padded expert's none."""
+    from dew.nn.kernels.templates import outputs, rows
 
     if counted and logits.shape[0] != 1:
         raise ValueError(f"the router counts one token row's choices, not {logits.shape[0]} rows'")
-    accurate = generation.numerics().forms == "accurate"
-    return composites.router(logits, top_k=top_k, renormalize=normalized, emit_counts=counted,
-                             accurate=accurate)
+    written = slots(top_k)
+
+    def choose(row, x):
+        width = x.size
+        shifted = jnp.exp(x - jnp.max(x))
+        scores = shifted / row.sum(shifted)
+        at, slot_at = row.iota(width), row.iota(written)
+
+        def chose(slot, carried):
+            # The best open score, a NaN above every number as `lax.top_k` ranks it (a row whose largest logit
+            # is infinite scores NaN throughout), the lowest expert holding it (`row.argmax`, `lax.top_k`'s
+            # order), and where the weights renormalize its logit, else its score as it is; each expert's
+            # count of the slots that chose it beside them (`counted`).
+            chosen, kept, open_scores, tally = carried
+            best, expert = row.argmax(open_scores)
+            picked = at == expert
+            # A score is never infinite: the ranked best's infinity is a NaN score, read back as one.
+            taken = (jnp.max(jnp.where(picked, x, -jnp.inf)) if normalized
+                     else jnp.where(best == jnp.inf, jnp.nan, best))
+            return (jnp.where(slot_at == slot, expert, chosen), jnp.where(slot_at == slot, taken, kept),
+                    jnp.where(picked, -jnp.inf, open_scores), jnp.where(picked, tally + 1, tally))
+
+        # An unused slot's logit -inf, its exponential none of the chosen logits' softmax.
+        empty = (row.full(written, 0, jnp.int32),
+                 row.full(written, -jnp.inf if normalized else 0.0, jnp.float32))
+        tally = row.full(width, 0, jnp.int32)
+        chosen, kept, _, tally = lax.fori_loop(0, top_k, chose, (*empty, scores, tally))
+        if normalized:
+            exponentials = jnp.exp(kept - jnp.max(kept))
+            kept = exponentials / row.sum(exponentials)
+        return (kept, chosen, scores, *((tally,) if counted else ()))
+
+    def out_type(padded):
+        return (outputs.output(jnp.float32, outputs.axis(padded, 0), written),
+                outputs.output(jnp.int32, outputs.axis(padded, 0), written),
+                outputs.output(jnp.float32, outputs.axis(padded, 0), outputs.axis(padded, 1)),
+                *((outputs.output(jnp.int32, outputs.axis(padded, 1)),) if counted else ()))
+
+    return rows.map_rows(logits, choose, out_type=out_type, name="router", pad=-jnp.inf)

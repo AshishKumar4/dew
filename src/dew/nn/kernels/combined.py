@@ -21,7 +21,7 @@ import jax
 import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
-from dew.nn.kernels.routed import gather_sum, routed_launch
+from dew.nn.kernels.routed import gather_sum, routed_kernel
 from dew.nn.kernels.templates.gemm import Gather, rows_permuted
 from dew.nn.kernels.templates.gemm.hooks import Parted
 from dew.nn.precision import at_least_fp32, widened_reduction
@@ -57,8 +57,9 @@ def summed(out, combined: Combined | None):
     if combined is None:
         return out
     table, weights, initial = combined.table, combined.weights, combined.initial
-    if routed_launch(out, table, weights, *(() if initial is None else (initial,))):
-        return gather_sum(out, table, weights, name="combined_routes", initial=initial)
+    chosen = routed_kernel(out, table, weights, initial=initial)
+    if chosen in ('rime', 'pallas'):
+        return gather_sum(out, table, weights, name="combined_routes", initial=initial, kernel=chosen)
     return weighted(out, table, weights, initial)
 
 
