@@ -56,8 +56,9 @@ def test_packed_weights_whose_inputs_would_round_twice_are_refused_off_their_hea
 
 def test_a_hub_gguf_files_header_alone_refuses_what_it_cannot_serve(tmp_path):
     """Packed weights, or an extension over a layer or a head the model lacks, are refused of a GGUF file on
-    the Hub by its header's ranges, its tensors left there; a load it serves fetches it, and reads the model
-    and the weights the file read off this disk holds."""
+    the Hub by its header's ranges, its tensors left there, and a load without weights reads their shapes and
+    dtypes and the file's tokenizer off the same (row 19530: it fetched the file); a load it serves fetches
+    it, and reads the model and the weights the file read off this disk holds."""
     import gguf
     import jax
     from test_gguf import hf_tensors, write_gguf
@@ -86,15 +87,52 @@ def test_a_hub_gguf_files_header_alone_refuses_what_it_cannot_serve(tmp_path):
             np.testing.assert_array_equal(fetched[name], leaf)
 
 
+def test_a_gguf_headers_shapes_are_its_tensors(tmp_path):
+    """Every tensor is stated by its file's header in the shape and dtype it loads in: in each storage
+    llama.cpp writes, floats and blocks, and through what a load undoes of its converter's, Llama's row order,
+    Gemma's norm offset and an MoE's stacked experts. A header read off a stream leaves no file of its own
+    mapped, which Windows and NFS would not let it delete."""
+    import gguf
+    from test_gguf import hf_tensors, stacked_experts, write_gguf
+
+    from dew.interop.gguf import described, read
+
+    rng = np.random.default_rng(0)
+    cases = [*(("llama", form, False) for form in ("F32", "F16", "BF16", "Q8_0", "Q4_K")),
+             ("gemma2", "Q8_0", False), ("llama", "Q8_0", True), ("qwen2moe", "Q8_0", True)]
+    for number, (architecture, form, moe) in enumerate(cases):
+        path = tmp_path / f"{number}.gguf"
+        tensors = {name: value for name, value in hf_tensors(architecture, rng).items()
+                   if not (moe and ".mlp." in name)}
+        write_gguf(path, architecture, gguf.GGMLQuantizationType[form], tensors, rng,
+                   experts=stacked_experts(rng, shared=architecture == "qwen2moe") if moe else None)
+        with path.open("rb") as stream:
+            header = described(stream)
+        if sys.platform == "linux":
+            assert "header.gguf" not in Path("/proc/self/maps").read_text()
+        shapes, loaded = ({name: (held.shape, held.dtype) for name, held in tree.items()}
+                          for tree in (header.shapes(), read(path).tensors()))
+        assert shapes == loaded and (".experts.1." in "".join(shapes)) == moe
+
+
 LOADED = """
 import sys
 import jax
 import numpy as np
+from huggingface_hub import try_to_load_from_cache
 from dew.interop import Pretrained
+stated, left = (Pretrained.load(sys.argv[1], gguf_file=sys.argv[2], dtype="float32", weights=False),
+                try_to_load_from_cache(sys.argv[1], sys.argv[2]))
 held = Pretrained.load(sys.argv[1], gguf_file=sys.argv[2], dtype="float32")
+shapes, loaded = (jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), bundle.variables)
+                  for bundle in (stated, held))
+assert left is None and shapes == loaded
+words = [np.asarray(bundle.processor("the llama reads lollo").tokens) for bundle in (stated, held)]
+np.testing.assert_array_equal(*words)
 np.savez(sys.argv[3], *map(np.asarray, jax.tree.leaves(held.variables)))
 """
-"""A Hub GGUF file loaded in a process of its own, its leaves in order."""
+"""A Hub GGUF file loaded in a process of its own, without its weights and then with them, its leaves in
+order."""
 
 
 TRAIN_DECISION = """
