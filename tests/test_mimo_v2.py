@@ -359,6 +359,13 @@ def test_a_source_dew_runs_the_processor_of_reads_one_image_alike_however_it_is_
         np.testing.assert_array_equal(processor(text=texts, images=tmp_path / name)["pixel_values"],
                                       processor(text=texts, images=shown)["pixel_values"])
 
+    if mimo:
+        # An EXIF block that cannot be read states no orientation, as the reference's loader takes one.
+        for name, stated in (("whole.jpg", b""), ("broken.jpg", b"Exif\0\0no TIFF header")):
+            Image.fromarray(pixels).save(tmp_path / name, dpi=(72, 72), exif=stated)
+        np.testing.assert_array_equal(processor(text=texts, images=tmp_path / "broken.jpg")["pixel_values"],
+                                      processor(text=texts, images=tmp_path / "whole.jpg")["pixel_values"])
+
     chat = [{"role": "user", "content": [{"type": "image", "image": str(path)},
                                          {"type": "text", "text": "what?"}]}]
     asked = processor.apply_chat_template(chat, tokenize=True, return_dict=True)

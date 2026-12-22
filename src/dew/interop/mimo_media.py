@@ -166,12 +166,15 @@ class MiMoProcessor(OwnProcessor):
 def _rgb(image: object) -> np.ndarray:
     """An image as `[height, width, 3]` uint8, as vLLM loads one for the reference
     (`ImageMediaIO.load_bytes`): a PIL image, as an encoded one is opened (`own_processors.opened`), turned
-    upright by its EXIF orientation, laid over white where it holds transparency, and converted to RGB; an RGB
-    array as it is."""
+    upright by its EXIF orientation, one that cannot be read stating none, laid over white where it holds
+    transparency, and converted to RGB; an RGB array as it is."""
     from PIL import Image, ImageOps
 
     if isinstance(image, Image.Image):
-        upright = ImageOps.exif_transpose(image)
+        try:
+            upright = ImageOps.exif_transpose(image)
+        except SyntaxError:  # Pillow's of an EXIF block that is no TIFF
+            upright = image
         if upright.has_transparency_data:
             over = upright.convert("RGBA")
             upright = Image.new("RGB", over.size, (255, 255, 255))
