@@ -560,7 +560,7 @@ def legacy_collections(path: Sequence[str], names: Mapping[str, tuple[int, ...]]
     records apart in its store), in that order and in `path`'s address space; none for any other module or
     leaf. A restore reads each from the first the step holds (`dew.checkpoints._legacy.Migration`), its
     optimizer's mirrors of it left out (row 19376)."""
-    if tuple(path[-1:]) != ('loop_bridge',) or 'constants' not in path[:-1]:
+    if tuple(path[-1:]) != (BRIDGE,) or 'constants' not in path[:-1]:
         return {}
     *outer, module = path
     at = outer.index('constants')
@@ -897,6 +897,26 @@ def initial_bank(reads: ResidualReads, point: jax.Array | SpanOffsets, stream, *
     return MemoryBank(point, lanes, pending)
 
 
+READ_SITES = "loop_read_"
+"""The prefix of each layer's residual read a loop declares (`read_modules`: `loop_read_<layer>`, and under
+`sublayers` `loop_read_mlp_<layer>`)."""
+
+SHIFT, STEP_GATE, MEMORY, KEYS = "loop_shift", "loop_step_gate", "loop_memory", "loop_keys"
+CORE_READ, CORE_KEYS, BRIDGE = "loop_core_read", "loop_core_keys", "loop_bridge"
+"""The scopes a residual-read loop (`read_modules`) and a message loop (`cross_pass.message_modules`) declare
+beside their layers' reads: its anchor shift, step gate, cross-pass memory, its reads' source keys, its core
+read and that read's keys, and its bridge."""
+
+READ_SCOPES = frozenset({SHIFT, STEP_GATE, MEMORY, KEYS, CORE_READ, CORE_KEYS, BRIDGE})
+
+
+def read_scope(own: str) -> bool:
+    """Whether the decoder's own subtree `own` is one a loop's reads or messages declare (`READ_SITES`,
+    `READ_SCOPES`): the one statement of those parameters' roles that the modules' setup names them by and a
+    gathered region's planning reads (`loop_gathering`)."""
+    return own.startswith(READ_SITES) or own in READ_SCOPES
+
+
 def residual_reads(loop) -> ResidualReads | None:
     """`loop`'s residual reads (`Loop.rule`; `loop` a `Loop`, or None), None where it moves its later passes
     some other way: the one reading of it every reader takes, the loop's execution (`looping`), its work
@@ -1117,15 +1137,14 @@ def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weigh
     return module.loop_core_read.shifted(state, values, weights, keys, valid=valid).shifted
 
 
-def read_modules(model, num_layers: int, features: int, norm_eps: float, stream) -> None:
-    """Declare the reads and optional pass controls in the looped module's own scope: a read a layer of the
-    loop's block (`loop_read_<layer>`), and under `sublayers` its feed-forward's (`loop_read_mlp_<layer>`)."""
+def read_modules(model, reads: ResidualReads, num_layers: int, features: int, norm_eps: float,
+                 stream) -> None:
+    """Declare `reads` (the loop's rule as its caller classified it, `residual_reads`) and its optional pass
+    controls in the looped module's own scope: a read a layer of the loop's block (`loop_read_<layer>`), and
+    under `sublayers` its feed-forward's (`loop_read_mlp_<layer>`), each scope as `read_scope` states it."""
     from .attention_residuals import DepthAttention
 
-    loop = model.loop
-    reads = loop.rule
-    assert isinstance(reads, ResidualReads)
-    span = loop.span(num_layers)
+    span = model.loop.span(num_layers)
     rows = reads.read_at.rows
 
     def site(layer: int, name: str, *, mid: bool = False):
@@ -1136,40 +1155,39 @@ def read_modules(model, num_layers: int, features: int, norm_eps: float, stream)
                               scaled=reads.scaled, identity_keys=reads.identity_keys,
                               mixture=not reads.anchored)
 
-    model.loop_reads = [site(layer, f'loop_read_{layer}') for layer in range(*span)]
-    model.loop_mid_reads = ([site(layer, f'loop_read_mlp_{layer}', mid=True) for layer in range(*span)]
+    model.loop_reads = [site(layer, f'{READ_SITES}{layer}') for layer in range(*span)]
+    model.loop_mid_reads = ([site(layer, f'{READ_SITES}mlp_{layer}', mid=True) for layer in range(*span)]
                             if reads.sublayers else [])
     if reads.identity_keys:
         # A key a source slot, drawn apart (N(0, I)), which each read's identity query, drawn at zero, scores.
-        model.loop_keys = model.param('loop_keys', nn.initializers.normal(1.0),
+        model.loop_keys = model.param(KEYS, nn.initializers.normal(1.0),
                                       (reads.source_count(span), features), jnp.float32)
     if reads.core_read:
         starts = reads.core_starts(span)
         model.loop_core_read = DepthAttention(
-            emb_features=features, norm_eps=norm_eps, sources=len(starts), rows=rows, name='loop_core_read',
+            emb_features=features, norm_eps=norm_eps, sources=len(starts), rows=rows, name=CORE_READ,
             anchored=starts, scaled=reads.scaled, identity_keys=reads.identity_keys,
             mixture=not reads.anchored)
         if reads.identity_keys:
-            model.loop_core_keys = model.param('loop_core_keys', nn.initializers.normal(1.0),
+            model.loop_core_keys = model.param(CORE_KEYS, nn.initializers.normal(1.0),
                                                (len(starts), features), jnp.float32)
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
-        model.loop_shift = AnchorShift(rows, features, name='loop_shift')
+        model.loop_shift = AnchorShift(rows, features, name=SHIFT)
     if reads.step_gate:
-        model.loop_step_gate = StepGate(rows, features, norm_eps, name='loop_step_gate')
+        model.loop_step_gate = StepGate(rows, features, norm_eps, name=STEP_GATE)
     if reads.memory_lanes:
         model.loop_memory = CrossPassMemory(rows, reads.memory_rows, reads.memory_lanes, features, norm_eps,
-                                            mixed=reads.memory_mixed, name='loop_memory')
+                                            mixed=reads.memory_mixed, name=MEMORY)
     if reads.bridge_init is not None:
         model.loop_bridge = LoopBridge(rows, features, reads.bridge_init, reads.bridge_rank,
-                                       name='loop_bridge')
+                                       name=BRIDGE)
 
 
-def draw_reads(model, x) -> None:
-    """Draw every read of a residual-read loop (`ResidualReads`) on stand-in sources, each as many as its
-    layer reads, and its anchor shift and bridge where it holds them: a model drawn at any count of passes,
-    one among them, holds every parameter its loop reads at any other."""
-    reads = model.loop.rule
-    assert isinstance(reads, ResidualReads)
+def draw_reads(model, reads: ResidualReads, x) -> None:
+    """Draw every read of a residual-read loop's `reads` (its rule as its caller classified it,
+    `residual_reads`) on stand-in sources, each as many as its layer reads, and its anchor shift and bridge
+    where it holds them: a model drawn at any count of passes, one among them, holds every parameter its loop
+    reads at any other."""
     span = model.loop.span(model.num_layers)
     rows = jnp.zeros((reads.read_at.rows,), jnp.float32)
     for mid, sites in ((False, model.loop_reads), (True, model.loop_mid_reads)):

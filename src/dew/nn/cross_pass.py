@@ -46,7 +46,8 @@ from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import residual_rmsnorm
-from .pass_rules import CrossPassMemory, MemoryBank, TimeReads, bank_point, halving_time, knot_weights
+from .pass_rules import (CORE_READ, MEMORY, CrossPassMemory, MemoryBank, TimeReads, bank_point, halving_time,
+                         knot_weights)
 from .precision import at_least_fp32, computed_dot
 from .sharding import declared
 
@@ -249,11 +250,11 @@ def message_modules(model, features: int, norm_eps: float) -> None:
     if spec.core_read:
         model.loop_core_read = DepthAttention(
             emb_features=features, norm_eps=norm_eps, sources=blocks + 1, rows=spec.rows,
-            anchored=(*(0.0,) * blocks, 1.0), scaled=True, name='loop_core_read')
+            anchored=(*(0.0,) * blocks, 1.0), scaled=True, name=CORE_READ)
     if spec.memory_lanes:
         model.loop_memory = CrossPassMemory(spec.rows, spec.rows, spec.memory_lanes, features, norm_eps,
                                             mixed=spec.memory_mixed, knots=spec.clock_rows,
-                                            name='loop_memory')
+                                            name=MEMORY)
 
 
 def message_pass(module, x, bank, span: tuple[int, int], stack: Callable
