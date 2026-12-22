@@ -22,26 +22,31 @@ def first_step() -> Step:
     return Step(step=jnp.zeros((), jnp.int32), key=jax.random.key(1), ema=None)
 
 
-def paired_distillation(tiled: bool) -> tuple[DistillationObjective, dict]:
+def paired_distillation(tiled: bool, prefix=None) -> tuple[DistillationObjective, dict]:
     """A float32 distillation whose teacher reads up to 16 tokens, its student 8 (`TEACHER_TEXT`'s witnesses
-    below), its student's head tiled where `tiled`, and its drawn parameters."""
+    below), its student's head tiled where `tiled`, its teacher reading the `prefix` it states, and its drawn
+    parameters."""
     def model(width):
         return CausalTransformer(vocab_size=64, emb_features=width, num_layers=2, num_heads=2,
                                  mlp_features=2 * width, max_seq_len=32, dtype=jnp.float32)
 
     objective = DistillationObjective(LMObjective(model(32), 8, ema_decay=None),
-                                      LMObjective(model(48), 16, ema_decay=None))
+                                      LMObjective(model(48), 16, ema_decay=None, prefix=prefix))
     if tiled:
         assert objective.tile_head((4, 64)) is not None
     return objective, nn.unbox(objective.init(jax.random.key(0)))
 
 
-def prefixed_batch(tokens: np.ndarray, contexts: np.ndarray) -> dict:
-    """`tokens`' rows each after its row of `contexts`, the teacher's view (`Prefixed`), batched."""
+def prefixed_batch(tokens: np.ndarray, contexts: np.ndarray, roles: np.ndarray | None = None) -> dict:
+    """`tokens`' rows each after its row of `contexts`, the teacher's view (`Prefixed`), batched, each row
+    carrying its row of `roles` where given."""
+    from dew.data.chat import ROLES_KEY
     from dew.data.steps.text import Prefixed
 
-    rows = [Prefixed(context=tuple(int(token) for token in context)).map({TEXT_KEY: row})
-            for row, context in zip(tokens, contexts, strict=True)]
+    records = ({TEXT_KEY: row} if roles is None else {TEXT_KEY: row, ROLES_KEY: roles[index]}
+               for index, row in enumerate(tokens))
+    rows = [Prefixed(context=tuple(int(token) for token in context)).map(record)
+            for record, context in zip(records, contexts, strict=True)]
     return {name: jnp.asarray(np.stack([row[name] for row in rows])) for name in rows[0]}
 
 
@@ -50,14 +55,17 @@ def paired_kl(objective, params, batch, at: np.ndarray) -> tuple[float, float]:
     the teacher's over its view, read at `at` (each student position's paired teacher position, -1 none),
     over the student's targets, and the student targets' weight no teacher position is paired with."""
     from dew.batch import TEACHER_TEXT
+    from dew.data.chat import ROLES_KEY
     from dew.nn import categorical
 
     _, _, student = objective.student.predict(objective.student_variables(params),
                                               {TEXT_KEY: batch[TEXT_KEY]}, first_step(), train=True,
                                               logits=True)
-    _, _, teacher = objective.teacher.predict(objective._teacher_variables(params),
-                                              {TEXT_KEY: batch[TEACHER_TEXT]}, first_step(), train=False,
-                                              logits=True)
+    # The teacher's view, its roles where it carries them.
+    view = {TEXT_KEY: batch[TEACHER_TEXT], **({ROLES_KEY: batch[f"{TEACHER_TEXT}_roles"]}
+                                               if f"{TEACHER_TEXT}_roles" in batch else {})}
+    _, _, teacher = objective.teacher.predict(objective._teacher_variables(params), view, first_step(),
+                                              train=False, logits=True)
     aligned = at >= 0
     paired = np.take_along_axis(np.asarray(teacher.logits), np.maximum(at, 0)[..., None], axis=1)
     kl = np.asarray(categorical.kl_divergence(student.logits, jnp.asarray(paired)))
@@ -105,10 +113,12 @@ def test_a_teacher_reading_its_own_view_distills_each_student_position_toward_it
     jax.tree.map(np.testing.assert_array_equal, taught, learned)
 
 
-def test_a_teacher_view_whose_paired_position_predicts_another_token_is_refused_on_the_host():
+def test_a_teacher_view_whose_paired_position_predicts_another_token_is_refused_on_the_host_and_device():
     """The host's admission of a batch carrying the teacher's view (`DistillationObjective.admit`) refuses a
     position whose paired teacher position's next token is not the student's target, naming the row and
-    position; a position paired with none, or whose target is padding of no document, is not read."""
+    position; a position paired with none, or whose target is padding of no document, is not read. A step
+    whose `DeviceStep`s pass the host's admission by checks the same in its own (`admit_device`, row 19426:
+    it read the student's verdict alone)."""
     from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT
 
     objective, _ = paired_distillation(tiled=False)
@@ -124,6 +134,32 @@ def test_a_teacher_view_whose_paired_position_predicts_another_token_is_refused_
     unread = batch[TEACHER_POSITIONS].copy()
     unread[1, 5] = -1
     objective.admit({**batch, TEACHER_TEXT: wrong, TEACHER_POSITIONS: unread})
+    verdict = jax.jit(objective.admit_device)
+    verdicts = [bool(verdict(held)) for held in (batch, {**batch, TEACHER_TEXT: wrong},
+                                                 {**batch, TEACHER_TEXT: wrong, TEACHER_POSITIONS: unread})]
+    assert verdicts == [True, False, True], verdicts
+
+
+def test_a_teacher_reading_its_prompt_by_its_roles_reads_its_own_views():
+    """A teacher that reads its prompt by its tokens' roles (`LMObjective(prefix="prompt")`) over its own view
+    of records carrying their roles (`Prefixed`): the view carries its roles, its context's an
+    instruction's, the teacher admits it, and the KL the distillation reports is the student's predictions
+    against the teacher's over its view and its roles (row 19441: the view carried its tokens alone, which
+    the teacher refused)."""
+    from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT
+    from dew.data.chat import Role
+
+    objective, params = paired_distillation(tiled=False, prefix="prompt")
+    rng = np.random.default_rng(19441)
+    tokens = rng.integers(1, 64, (2, 9)).astype(np.int32)
+    roles = np.repeat(np.where(np.arange(9) < 4, Role.USER, Role.ASSISTANT)[None], 2, axis=0).astype(np.int32)
+    batch = prefixed_batch(tokens, rng.integers(1, 64, (2, 3)).astype(np.int32), roles)
+    viewed = np.asarray(batch[f"{TEACHER_TEXT}_roles"])
+    np.testing.assert_array_equal(viewed, np.concatenate([np.full((2, 3), Role.SYSTEM), roles], axis=1))
+    objective.admit({name: np.asarray(value) for name, value in batch.items()})
+    _, aux = jax.jit(lambda batch: objective.scalar_loss(params, batch, first_step()))(batch)
+    kl, _ = paired_kl(objective, params, batch, np.asarray(batch[TEACHER_POSITIONS])[:, :-1])
+    assert_rows_near([[float(aux.metrics["distill/kl"])]], [[kl]], "prompt-read kl", scaled=1e-5)
 
 
 def test_packed_teacher_views_pair_each_document_with_its_own_through_the_data_chain():

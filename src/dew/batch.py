@@ -238,7 +238,9 @@ TEACHER_TEXT = "teacher_text"
 """Batch key of a distillation teacher's own view of each row (`dew.objectives.distillation`): its token ids
 `[B, St]` in the student's vocabulary, which the teacher reads in place of the student's (a context only the
 teacher sees before them, `dew.data.steps.text.Prefixed`), packed along an axis of its own beside the
-student's tokens (`dew.data.pipeline.Pack.along`), its documents' coordinates its own."""
+student's tokens (`dew.data.pipeline.Pack.along`), its documents' coordinates its own. Its other token
+fields lie beside it under `teacher_` and their names (`teacher_text_roles`, its roles), which the teacher
+reads under theirs (`distillation.teacher_view`)."""
 
 TEACHER_POSITIONS = "teacher_positions"
 """Batch key, beside `TEACHER_TEXT`, of each student token's place in the teacher's view `[B, seq_len + 1]`:

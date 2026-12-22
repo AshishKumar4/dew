@@ -283,20 +283,30 @@ _COORDINATES = "text_coordinates"
 """The packing columns' key a token batch lays its documents out under (`dew.objectives.lm.text_columns`)."""
 
 
+_TEACHER = "teacher_"
+"""The prefix of each field a batch carries of the teacher's own view (`TEACHER_TEXT`, its tokens; any other
+of its token fields beside them, `teacher_text_roles` a prompt prefix's roles), which the teacher reads under
+the name past it (`teacher_view`)."""
+
+
 def teacher_view(batch: Batch) -> Batch | None:
     """The batch a distillation's teacher reads where `batch` carries its own view (`TEACHER_TEXT`): its
-    tokens, as the student's are a token batch's, and its documents' coordinates where it is packed, from
-    the packer's segment ids and positions along its own axis (`dew.data.pipeline.Pack.along`); None where
-    the teacher reads the student's tokens."""
+    tokens, as the student's are a token batch's, its other token fields the batch carries of it (`_TEACHER`:
+    its roles, its blocks), and its documents' coordinates where it is packed, from the packer's segment ids
+    and positions along its own axis (`dew.data.pipeline.Pack.along`), each field packed beside them its
+    own coordinates unread; None where the teacher reads the student's tokens (row 19441)."""
     if TEACHER_TEXT not in batch:
         return None
+    own = {name.removeprefix(_TEACHER): value for name, value in batch.items()
+           if name.startswith(_TEACHER) and name != TEACHER_POSITIONS
+           and not name.endswith(("_segment_ids", "_positions"))}
     segments = batch.get(f"{TEACHER_TEXT}_segment_ids")
     if segments is None:
-        return {TEXT_KEY: batch[TEACHER_TEXT]}
+        return own
     xp = np if isinstance(segments, np.ndarray) else jnp
     laid = coordinates(segments=segments, positions=batch[f"{TEACHER_TEXT}_positions"],
                        max_segments=np.shape(segments)[-1], right_padded=True, xp=xp)
-    return {TEXT_KEY: batch[TEACHER_TEXT], _COORDINATES: laid}
+    return {**own, _COORDINATES: laid}
 
 
 def _documents(view: Batch) -> Coordinates | None:
@@ -349,28 +359,37 @@ def _pairs(batch: Batch, view: Batch, *, xp=jnp) -> _Pairs:
     return _Pairs(xp.where(aligned, starts + places, 0), aligned)
 
 
-def _refuse_misaligned(batch: Batch, view: Batch) -> None:
-    """Refuse, on the host, a teacher view whose paired positions predict other tokens than the student's:
-    at each position a student's target follows in its document and a teacher position is paired with
-    (`_pairs`), the teacher's next token in its own document must be the student's target. Padding and
-    positions paired with none are not read."""
-    text, own = np.asarray(batch[TEXT_KEY]), np.asarray(view[TEXT_KEY])
-    if TEACHER_POSITIONS in batch and np.shape(batch[TEACHER_POSITIONS]) != text.shape:
-        raise ValueError(f"teacher positions place each of the student's {text.shape} tokens, got "
-                         f"{np.shape(batch[TEACHER_POSITIONS])}")
-    at, aligned = (np.asarray(each) for each in _pairs(batch, view, xp=np))
+def _misaligned(batch: Batch, view: Batch, *, xp=jnp) -> tuple:
+    """Each student predicting position's teacher position (`_pairs`) and whether it predicts another token
+    than the student's: at each position a student's target follows in its document and a
+    teacher position is paired with, the teacher's next token in its own document must be the student's
+    target. Padding and positions paired with none are not read. One check, the host's admission's
+    (`_refuse_misaligned`) and the step's after its `DeviceStep`s (`DistillationObjective.admit_device`,
+    row 19426)."""
+    text, own = xp.asarray(batch[TEXT_KEY]), xp.asarray(view[TEXT_KEY])
+    at, aligned = _pairs(batch, view, xp=xp)
     student, teacher = _documents(batch), _documents(view)
     targets = aligned
     if student is not None:
-        documents = np.asarray(student.segments)
+        documents = xp.asarray(student.segments)
         targets = targets & (documents[:, 1:] == documents[:, :-1])
-    following = np.minimum(at + 1, own.shape[1] - 1)
+    following = xp.minimum(at + 1, own.shape[1] - 1)
     within = at + 1 < own.shape[1]
     if teacher is not None:
-        documents = np.asarray(teacher.segments)
-        within = within & (np.take_along_axis(documents, following, axis=1)
-                           == np.take_along_axis(documents, at, axis=1))
-    wrong = targets & ~(within & (np.take_along_axis(own, following, axis=1) == text[:, 1:]))
+        documents = xp.asarray(teacher.segments)
+        within = within & (xp.take_along_axis(documents, following, axis=1)
+                           == xp.take_along_axis(documents, at, axis=1))
+    return at, targets & ~(within & (xp.take_along_axis(own, following, axis=1) == text[:, 1:]))
+
+
+def _refuse_misaligned(batch: Batch, view: Batch) -> None:
+    """Refuse, on the host, a teacher view whose paired positions predict other tokens than the student's
+    (`_misaligned`)."""
+    text = np.asarray(batch[TEXT_KEY])
+    if TEACHER_POSITIONS in batch and np.shape(batch[TEACHER_POSITIONS]) != text.shape:
+        raise ValueError(f"teacher positions place each of the student's {text.shape} tokens, got "
+                         f"{np.shape(batch[TEACHER_POSITIONS])}")
+    at, wrong = _misaligned(batch, view, xp=np)
     if wrong.any():
         row, position = (int(index) for index in np.argwhere(wrong)[0])
         raise ValueError(f"row {row}'s position {position} distills toward its teacher's position "
@@ -582,8 +601,15 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                              f"{np.shape(places)}")
 
     def admit_device(self, batch: Batch) -> jax.Array | None:
-        """Delegate post-`DeviceStep` value admission to the student objective."""
-        return self.student.admit_device(batch)
+        """The post-`DeviceStep` verdict on the batch's values (`Objective.admit_device`), whose host
+        admission the step's `DeviceStep`s pass by (`compiler.admit_batch`): the student's, and where the
+        batch carries the teacher's own view (`teacher_view`) the teacher's of it and each student
+        position's pairing with it, as `admit` checks them (`_misaligned`, row 19426)."""
+        verdicts = [self.student.admit_device(batch)]
+        if (view := teacher_view(batch)) is not None:
+            verdicts += [self.teacher.admit_device(view), ~jnp.any(_misaligned(batch, view)[1])]
+        held = [verdict for verdict in verdicts if verdict is not None]
+        return functools.reduce(jnp.logical_and, held) if held else None
 
     def model_flops(self, model, batch: Batch) -> float:
         """The student's forward, the frozen teacher's and the feature projections' on the batch's real

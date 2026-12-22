@@ -289,19 +289,32 @@ class Prefixed(grain.MapTransform):
     """A record's teacher view for context distillation (`dew.batch.TEACHER_TEXT`): its `field` tokens after
     a context only the teacher reads, `context`'s tokens or the record's own under `context_field` (which
     the record then drops), and each token's place in that view (`TEACHER_POSITIONS`), its own past the
-    context, so the student's prediction at a token is distilled toward the teacher's at the same token. A
-    context of one length for every record keeps the views one width, which batch whole; one of each
-    record's own packs its view along an axis of its own (`dew.data.pipeline.Pack.along`), the positions
-    beside the record's tokens (`Pack.fields`)."""
+    context, so the student's prediction at a token is distilled toward the teacher's at the same token;
+    where the record carries its tokens' roles (`{field}_roles`, `dew.data.chat.ROLES_KEY`), the view's
+    (`teacher_text_roles`), the context's tokens `context_role`'s, so a teacher that reads its prompt by
+    them reads its own (row 19441). A context of one length for every record keeps the views one width,
+    which batch whole; one of each record's own packs its view along an axis of its own
+    (`dew.data.pipeline.Pack.along`, its roles along another of its length), the positions beside the
+    record's tokens (`Pack.fields`)."""
 
     context: tuple[int, ...] = ()
     context_field: str | None = None
     field: str = "text"
+    context_role: int | None = None
+    """The role the context's tokens hold in the view's roles (`dew.data.chat.Role`): an instruction's,
+    `Role.SYSTEM`, unless stated."""
 
     def map(self, element: Batch) -> Batch:
+        from dew.data.chat import Role
+
         tokens = np.asarray(element[self.field])
         own = self.context if self.context_field is None else element[self.context_field]
         context = np.asarray(own, tokens.dtype).reshape(-1)
         kept = {name: value for name, value in element.items() if name != self.context_field}
-        return {**kept, TEACHER_TEXT: np.concatenate([context, tokens]),
+        view = {TEACHER_TEXT: np.concatenate([context, tokens]),
                 TEACHER_POSITIONS: np.arange(len(tokens), dtype=np.int32) + len(context)}
+        if (roles := element.get(f"{self.field}_roles")) is not None:
+            role = Role.SYSTEM if self.context_role is None else self.context_role
+            roles = np.asarray(roles)
+            view[f"{TEACHER_TEXT}_roles"] = np.concatenate([np.full(len(context), role, roles.dtype), roles])
+        return {**kept, **view}
