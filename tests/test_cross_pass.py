@@ -578,6 +578,7 @@ def test_a_merge_is_its_formula(spec):
     summaries normed or raw and joins at unit RMS or as the mixture left it, its scores over the root of the
     width or not (Inkling 2's, row 12939)."""
     merge = CrossPassMerge(spec, 16, 1e-6)
+    initialized = jax.jit(merge.init)
 
     def draw(seed):
         rng = np.random.default_rng([0xC405, seed])
@@ -585,7 +586,7 @@ def test_a_merge_is_its_formula(spec):
         bank = rng.normal(size=(2, 5, 3, 16)).astype(np.float32)
         # Every parameter drawn off its init, its gates and its depth query among them.
         params = jax.tree.map(lambda leaf: jnp.asarray(rng.normal(scale=0.3, size=leaf.shape), leaf.dtype),
-                              nn.unbox(merge.init(jax.random.key(seed), read, bank)))
+                              nn.unbox(initialized(jax.random.key(seed), read, bank)))
         return params, read, bank
 
     def by_hand(dtype):

@@ -932,12 +932,18 @@ def test_a_biased_short_convolution_reads_its_padded_slots_as_its_source_does(tm
         return (rng.integers(0, vocab, (2, 12)).astype(np.int32),
                 rng.integers(0, vocab, (2, 1)).astype(np.int32))
 
-    def ours(ids, token):
+    @jax.jit
+    def decoded(ids, token):
+        """The prompt's logits, the token's after it, and the cache between the two."""
         _, cache = loaded.model.apply(loaded.variables, ids, attention_mask=mask, decode=True,
                                       mutable=["cache"])
         prompt, cache = loaded.model.apply({**loaded.variables, **cache}, ids, attention_mask=mask,
                                            decode=True, mutable=["cache"])
         step, _ = loaded.model.apply({**loaded.variables, **cache}, token, decode=True, mutable=["cache"])
+        return prompt, step, cache
+
+    def ours(ids, token):
+        prompt, step, _ = decoded(ids, token)
         return {"prompt": np.asarray(prompt, np.float64)[mask], "step": np.asarray(step, np.float64)[:, -1]}
 
     def theirs(source, precision=None):
@@ -954,9 +960,7 @@ def test_a_biased_short_convolution_reads_its_padded_slots_as_its_source_does(tm
                     seeds=BIASED_CONV_SEEDS, truth_fn=theirs(wide, float64))
 
     ids, token = draw(0)
-    _, cache = loaded.model.apply(loaded.variables, ids, attention_mask=mask, decode=True, mutable=["cache"])
-    _, cache = loaded.model.apply({**loaded.variables, **cache}, ids, attention_mask=mask, decode=True,
-                                  mutable=["cache"])
+    cache = decoded(ids, token)[2]
     paused = np.array([[True], [False]])
     _, stepped = loaded.model.apply({**loaded.variables, **cache}, token, attention_mask=paused, decode=True,
                                     mutable=["cache"])

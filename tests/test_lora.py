@@ -436,11 +436,12 @@ def test_adapters_over_a_loaded_tasks_store_hold_its_base_once(stack_scan, tmp_p
     def served(held):
         return jax.jit(lambda ids: held.model.apply(held.variables, ids, adapters=rows))
 
+    wide_run = jax.jit(lambda variables, ids: wide_set.model.apply(variables, ids, adapters=rows))
+
     @as_given
     def set_truth(ids):
         with jax.enable_x64(new_val=True):
-            return jax.device_get(wide_set.model.apply(widened(wide_set.variables), jnp.asarray(ids),
-                                                       adapters=rows))
+            return jax.device_get(wide_run(widened(wide_set.variables), jnp.asarray(ids)))
 
     assert_as_exact(served(held), dew_path(served(twin_set)), draw,
                     "an adapter set over a loaded task's store",
