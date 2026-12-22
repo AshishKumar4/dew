@@ -548,11 +548,14 @@ def _batched_fixed_scores(tables, fixed: tuple, weights, *, eps: float, scaled: 
 
 
 def _scan_reads(module) -> bool:
-    """Only resident banks with no stochastic layer or intercepted read can scan the same body."""
+    """Only resident banks with no stochastic layer or intercepted read can scan the same body. A decoder
+    whose layers publish keys, values or selections (`provides`) scans its pass's sub-blocks too: a
+    provider runs alone, and a scanned run's layers read what the layers before it left
+    (`decoder_stack._run_store`)."""
     from ..host_memory import on_host
     from .decoder_stages import scanned
 
-    return (scanned() and not module.is_initializing() and not module.provides
+    return (scanned() and not module.is_initializing()
             and not module.drops_masks and not adapter_dropout()
             and not on_host(module.variables.get("params", {}))
             and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
@@ -1750,9 +1753,11 @@ class _Passes:
         # Any other step whose block draws from a stream of the call's (`draws`, its first pass's: a memory
         # mixer's network's dropout, row 15800) keeps the scan too: one program's call draws from no stream
         # (`once`), which stacks no pass's residuals (the module's account), the block traced once for them.
+        # A decoder whose layers publish (`provides`) too: each pass publishes anew into the store the parts
+        # after its block read (`_passed`), which a scan of the passes would hold none of.
         if (self.train and not dropped and not self.draws
                 and (residual_reads(loop) is None or not isinstance(model, BankedStacks)
-                     or not _scan_reads(model))):
+                     or not _scan_reads(model) or model.provides)):
             return "once"
         return "scanned"
 

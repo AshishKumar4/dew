@@ -900,8 +900,8 @@ def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Mod
 def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[LayerSpec], x: jax.Array, *,
                   fetching: bool, train: bool, decode: bool, kv_store, per_layer_input, attention_metadata,
                   remats: Sequence[RematPolicy | None],
-                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None
-                  ) -> jax.Array | SpanCarry:
+                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None,
+                  publishes: bool = True) -> jax.Array | SpanCarry:
     """`run_stack` without the inference prefetch: each run of one layer called as the plain loop calls it,
     and each longer run under flax's scan, a periodic run's (a `PipelineStage` of its period) over its
     repeats. Training, or a forward that keeps intermediates, through host-resident banks scans with
@@ -929,7 +929,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
         periodic = isinstance(run, PipelineStage)
         inputs, store, read_rows = _run_inputs_and_rows(
             run, specs[first], first, count, periodic=periodic, kv_store=kv_store,
-            per_layer_input=per_layer_input, prior_bank=prior_bank)
+            per_layer_input=per_layer_input, prior_bank=prior_bank, publishes=publishes)
 
         def step(layer, carry, per_layer_input, store, *, row=None, bank=prior_bank):
             # A provider writes its keys and values into the store it is given; inside a lifted
@@ -1009,11 +1009,26 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
     return x
 
 
+def _run_store(kv_store, specs: Sequence[LayerSpec], count: int, *, publishes: bool):
+    """The publications (`kv_store`) a run of `count` layers of `specs` (a period's every layer) is handed:
+    a run of one where its stack publishes, a provider being always one (`LayerSpec.provider`: its spec holds
+    its index, which no other layer's equals), and any run holding a layer that reads its keys and values from
+    an earlier one (`LayerSpec.kv_shared`), which only reads them. A periodic run's layers repeat, so none
+    provides, and they read what the layers before the run left; a period's own layers publish nothing
+    (`publishes`, `PipelineStage`). None for the rest: a layer handed a store leaves its keys and values in
+    it, and defers no prologue (`Attention._defers`)."""
+    if kv_store is None or not ((publishes and count == 1) or any(spec.kv_shared for spec in specs)):
+        return None
+    return kv_store
+
+
 def _run_inputs_and_rows(run, first_spec: LayerSpec, first: int, count: int, *, periodic: bool,
-                         kv_store, per_layer_input, prior_bank):
-    """Prepare per-layer inputs, KV store, and residual-read rows for one scanned or singleton run."""
+                         kv_store, per_layer_input, prior_bank, publishes: bool = True):
+    """Prepare per-layer inputs, KV store (`_run_store`), and residual-read rows for one scanned or singleton
+    run."""
     inputs = None if per_layer_input is None else per_layer_input.span(first, count)
-    store = None if periodic else (kv_store if count == 1 or first_spec.kv_shared else None)
+    store = _run_store(kv_store, run.specs if periodic else (first_spec,), count,
+                       publishes=publishes and not periodic)
     if periodic and inputs is not None:
         period = len(run.specs)
         inputs = jax.tree.map(lambda leaf, period=period: leaf.reshape(
@@ -1227,9 +1242,10 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],
               groups: Sequence[tuple[int, int]], x, *, train: bool, decode: bool,
               kv_store, per_layer_input, attention_metadata=None, banked: bool = False,
-              periods: Sequence[int] = (), prior_bank=None):
+              periods: Sequence[int] = (), prior_bank=None, publishes: bool = True):
     """Run resident layers through the same boundary regardless of period. Providers publish
-    into `kv_store` from singleton runs. Training refetches offloaded banks under remat. In
+    into `kv_store` from singleton runs, and a run reading it is handed it (`_run_store`); a period's
+    layers (`publishes` False) read it alone. Training refetches offloaded banks under remat. In
     inference prefetch at most the next row, crossing a run boundary only on the last row."""
     runs = [layers[first] if count == 1 else _run_module(block, specs, first, count, period)
             for (first, count), period in zip(groups, periods or (1,) * len(groups), strict=True)]
@@ -1245,7 +1261,8 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
                              kv_store=kv_store, per_layer_input=per_layer_input,
                              attention_metadata=attention_metadata,
-                             remats=[layers[first].remat for first, _ in groups], prior_bank=prior_bank)
+                             remats=[layers[first].remat for first, _ in groups], prior_bank=prior_bank,
+                             publishes=publishes)
     if prior_bank is not None:
         raise LayoutRefused("a looped pass reads the bank its pass before left in every layer, and a forward "
                             "reading its layers one at a time from banks or the host reads none: run the "
@@ -1282,7 +1299,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     for index, (first, count) in enumerate(groups):
         run, banks, in_place, reader, state, cached = stored[index]
         inputs = None if per_layer_input is None else per_layer_input.span(first, count)
-        store = kv_store if count == 1 or specs[first].kv_shared else None
+        store = _run_store(kv_store, (specs[first],), count, publishes=publishes)
         first_slice = None if inputs is None else inputs.layer(0)
         opened = _opened(run, specs[first], probed, _with(staged, in_place, 0),
                          state if count == 1 else _layer_slice(state, 0),
@@ -1468,8 +1485,8 @@ class PipelineStage(nn.Module):
     def __call__(self, x, per_layer_input=None, attention_metadata=None, *, train: bool | None = None,
                  decode: bool = False, kv_store=None, prior_bank=None,
                  layer_slice: tuple[int, int] | None = None):
-        # A period's scan calls it as it calls a layer, which leaves nothing a later layer reads.
-        assert kv_store is None, "a stage's or a period's layers leave nothing a later layer reads"
+        # A period's scan hands it the publications its layers read (`_run_store`): its layers repeat, so
+        # none of them provides one, and they leave none; a pipeline's stage is handed none.
         groups = self.groups
         if layer_slice is not None:
             start, stop = layer_slice
@@ -1478,9 +1495,9 @@ class PipelineStage(nn.Module):
             groups = self.groups[start:stop]
         # Singleton layers and scanned runs alike are built from this stage's own indices.
         return run_stack(self.layers, self._block, self.specs, groups, x,
-                         train=self.train if train is None else train, decode=decode, kv_store=None,
+                         train=self.train if train is None else train, decode=decode, kv_store=kv_store,
                          per_layer_input=per_layer_input, attention_metadata=attention_metadata,
-                         prior_bank=prior_bank)
+                         prior_bank=prior_bank, publishes=False)
 
 
 class BlockStage(nn.Module):
