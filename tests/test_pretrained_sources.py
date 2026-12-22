@@ -171,12 +171,12 @@ def test_a_gpt2_release_holding_its_legacy_buffers_loads_without_its_weights(tmp
 
 
 def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weight(tmp_path, monkeypatch):
-    """A diffusion pipeline takes no packed weights, no modeling overrides and no DEX, and a release that
-    states no quantization no packed weights: each is refused off the metadata, its weights neither fetched
-    nor read (row 19457: a pipeline's were downloaded and placed first)."""
+    """An option a source cannot serve, or another kind of source than the one asked for, is refused off the
+    metadata, the weights neither fetched nor read (row 19457: a pipeline's were downloaded and placed
+    first)."""
     import shutil
 
-    from dew.interop import Pretrained, pretrained
+    from dew.interop import Pretrained, PretrainedDecoder, pretrained
     from dew.nn.dex import DifferentialExtension
 
     def read(*_, **__):
@@ -185,18 +185,29 @@ def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weig
     monkeypatch.setattr(pretrained, "_pipeline_weights", read)
     monkeypatch.setattr(pretrained, "assemble_pipeline", read)
     monkeypatch.setattr(pretrained.sources, "load_shards", read)
-    pipeline, decoder = tmp_path / "pipeline", tmp_path / "decoder"
-    for directory in (pipeline, decoder):
-        directory.mkdir()
+    pipeline = tmp_path / "pipeline"
+    pipeline.mkdir()
     (pipeline / "model_index.json").write_text(json.dumps({"_class_name": "FluxPipeline"}))
-    shutil.copy(Path(__file__).resolve().parent / "fixtures/hf/gpt2-tiny/config.json", decoder)
-    for source, options, refusal in (
-            (pipeline, {"packed_weights": True}, ValueError),
-            (pipeline, {"modeling_overrides": {"attention": {"full_attention": "causal"}}}, ValueError),
-            (pipeline, {"dex": DifferentialExtension(((0, (0,)),))}, TypeError),
-            (decoder, {"packed_weights": True}, ValueError)):
+    decoder, denoiser = tmp_path / "decoder", tmp_path / "denoiser"
+    for directory, fixture in ((decoder, "gpt2-tiny"), (denoiser, "diffusion-gemma-workflow")):
+        directory.mkdir()
+        shutil.copy(Path(__file__).resolve().parent / "fixtures/hf" / fixture / "config.json", directory)
+    dex = DifferentialExtension(((0, (0,)),))
+    for kind, source, options, refusal in (
+            (Pretrained, pipeline, {"packed_weights": True}, ValueError),
+            (Pretrained, pipeline, {"modeling_overrides": {"attention": {"full_attention": "causal"}}},
+             ValueError),
+            (Pretrained, pipeline, {"dex": dex}, TypeError),
+            (Pretrained, pipeline, {"max_seq_len": 32}, ValueError),
+            (PretrainedDecoder, pipeline, {}, TypeError),
+            (Pretrained, decoder, {"packed_weights": True}, ValueError),
+            (Pretrained, decoder, {"text_only": True, "fallback": "torchax"}, ValueError),
+            (pretrained.PretrainedPipeline, decoder, {}, TypeError),
+            (pretrained.PretrainedMaskedDecoder, decoder, {}, TypeError),
+            (Pretrained, denoiser, {"dex": dex}, TypeError),
+            (PretrainedDecoder, denoiser, {}, TypeError)):
         with pytest.raises(refusal):
-            Pretrained.load(source, **options)
+            kind.load(source, **options)
 
 
 def test_a_probe_whose_source_builds_no_model_is_unavailable():
