@@ -19,7 +19,7 @@ from flax import linen as nn
 from generation_support import lowers
 from kernel_compile import lowered_for
 from port_support import row_names_port
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, widened, with_gradients
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, equations, widened, with_gradients
 from sharded import assert_runs_per_shard
 
 from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, mamba_ssd, recurrence_chunk, tuning
@@ -136,8 +136,8 @@ def test_a_port_call_reads_its_decay_prefix_in_the_templates_words_and_form(per_
     differences, no launch reading a low part (`g_lo`); under the accurate forms, or at 'highest', its one
     word is summed in float64 and rounded once, and every launch reading the prefix reads its words
     separated, one word's too, as the template's (`mainloop.Call.plain_decays`; row 17525)."""
+    from dew.nn import programs
     from dew.nn.numerics import Numerics
-    from dew.nn.programs import equations
 
     q, k, v, g, beta, *_ = support.delta_operands(0, 1, 64, 1, 1, 64, 64, dtype, per_key=per_key)
 
@@ -152,12 +152,15 @@ def test_a_port_call_reads_its_decay_prefix_in_the_templates_words_and_form(per_
                  if isinstance(launch.op, chunked_launch.ChunkLocalCumsum)
                  and not launch.arguments.arguments["reverse"]]
     assert [held["form"] for held in cumulated] == [form], cumulated
-    sums = [launch for launch in equations(traced.jaxpr) if launch.primitive.name == "pallas_call"
-            and "cumulated" in str(launch.params.get("name_and_src_info", ""))]
+    walked = list(equations(traced.jaxpr))
+    sums = [launch for launch in walked if launch.primitive in programs.NATIVE_KERNELS
+            and "cumulated" in str(launch.params.get("name_and_src_info", launch.params.get("name")))]
     # Each value's kind as its abstract value prints it, `f64[64]`'s `f64`.
     widths = {str(var.aval).split("[")[0] for launch in sums for each in equations(launch.params["jaxpr"])
               for var in each.outvars}
-    assert widths and ("f64" in widths) == (form != "fp32"), widths
+    assert widths, sorted({str(each.params.get("name_and_src_info", each.primitive.name)) for each in walked
+                           if each.primitive in programs.NATIVE_KERNELS})
+    assert ("f64" in widths) == (form != "fp32"), widths
     lows = [launch.arguments.arguments["g_lo"] for launch in launches if "g_lo" in launch.arguments.arguments]
     assert lows and all((low is not None) == (form != "fp32") for low in lows), [each.op for each in launches]
 
