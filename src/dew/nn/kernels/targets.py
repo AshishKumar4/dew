@@ -129,29 +129,6 @@ _NATIVE_SCALAR_FIELDS = frozenset({
 
 
 _GPU_TARGET_PICKLE_VERSION = 1
-_GPU_TARGET_HANDLE_KEYS = (
-    "generation",
-    "device_kind",
-    "shared_limit",
-    "dense_peaks",
-    "aliases",
-    "multiprocessors",
-    "clock_hz",
-    "memory_bandwidth",
-    "memory",
-    "l2_bytes",
-    "l2_partitions",
-    "measured",
-    "clocked",
-    "int8_triton_gemm",
-    "triton_gemm_fusions",
-    "dot_merger",
-    "vmem_rate",
-    "compile_topology",
-    "host_links",
-    "provenance",
-    "provenance_deps",
-)
 
 
 def _restore_gpu_target(version: int, state: object) -> GpuTarget:
@@ -161,7 +138,8 @@ def _restore_gpu_target(version: int, state: object) -> GpuTarget:
             f"unsupported serialized GpuTarget format version {version} "
             f"(expected {_GPU_TARGET_PICKLE_VERSION}): compile it ahead again"
         )
-    return GpuTarget._from_handle(_facts.TargetHandle(**state))
+    normalized = state if "schema_version" in state else {"schema_version": 1, **state}
+    return GpuTarget._from_handle(_facts.TargetHandle.from_state_dict(normalized))
 
 
 class GpuTarget(_facts.TargetView):
@@ -279,15 +257,9 @@ class GpuTarget(_facts.TargetView):
         return views[name]
 
     def __reduce__(self) -> tuple:
-        _, args = self._native_target.__reduce__()
-        if len(args) != len(_GPU_TARGET_HANDLE_KEYS):
-            raise ValueError(
-                f"TargetHandle.__reduce__ returned {len(args)} fields, "
-                f"expected {len(_GPU_TARGET_HANDLE_KEYS)}"
-            )
         return (
             _restore_gpu_target,
-            (_GPU_TARGET_PICKLE_VERSION, dict(zip(_GPU_TARGET_HANDLE_KEYS, args, strict=True))),
+            (_GPU_TARGET_PICKLE_VERSION, self._native_target.to_state_dict()),
         )
 
     def __setstate__(self, state: dict) -> None:

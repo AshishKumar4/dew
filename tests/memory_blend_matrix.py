@@ -30,8 +30,9 @@ def _entry(kernel: str):
     """The blend as its caller takes it, its selector asked (`norm_swiglu.blend_kernel`), `kernel` named."""
     def call(lanes, mixing, rate, total):
         with generation.chosen(memory_blend=kernel):
-            if norm_swiglu.blend_kernel("auto", lanes, mixing, rate, total) == "pallas":
-                return norm_swiglu.memory_blend(lanes, mixing, rate, total, portable)
+            chosen = norm_swiglu.blend_kernel("auto", lanes, mixing, rate, total)
+            if chosen in ("rime", "pallas"):
+                return norm_swiglu.memory_blend(lanes, mixing, rate, total, portable, kernel=chosen)
             return portable(lanes, mixing, rate, total)
     return call
 

@@ -40,8 +40,9 @@ def _entry(kernel: str):
     named."""
     def call(logits):
         with generation.chosen(sinkhorn=kernel):
-            if norm_swiglu.sinkhorn_kernel("auto", logits, ITERS) == "pallas":
-                return norm_swiglu.softmax_sinkhorn(logits, ITERS, EPS, portable)
+            chosen = norm_swiglu.sinkhorn_kernel("auto", logits, ITERS)
+            if chosen in ("rime", "pallas"):
+                return norm_swiglu.softmax_sinkhorn(logits, ITERS, EPS, portable, kernel=chosen)
             return portable(logits)
     return call
 
