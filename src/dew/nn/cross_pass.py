@@ -46,8 +46,16 @@ from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import residual_rmsnorm
-from .pass_rules import (CORE_READ, MEMORY, CrossPassMemory, MemoryBank, TimeReads, bank_point, halving_time,
-                         knot_weights)
+from .pass_rules import (
+    CORE_READ,
+    MEMORY,
+    CrossPassMemory,
+    MemoryBank,
+    TimeReads,
+    bank_point,
+    halving_time,
+    knot_weights,
+)
 from .precision import at_least_fp32, computed_dot
 from .sharding import declared
 
