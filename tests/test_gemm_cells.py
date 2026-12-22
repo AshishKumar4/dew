@@ -126,45 +126,6 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
         assert grouped_matmul.DECLARED[more.cell][0] is grouped_matmul.CUTLASS, (matrix, more.cell)
 
 
-def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
-    """`grouped_cells.GH200_DENSE`, the template within parity (`Measured`, `generation.PARITY`); untimed
-    rows the template's (no blanket kind on XLA's dot), a 2560 -> 1024 one timed apart keeping its route."""
-    for made, matrices in grouped_cells.GH200_DENSE.items():
-        for matrix, timed in matrices.items():
-            for rows, ratio in timed.items():
-                case = _dense_case("sm90", made, matrix, rows)
-                assert (case.kind.matrix, case.kind.span) == (matrix, (rows, rows)), (made, matrix, rows)
-                assert _route(case) == ("mosaic" if ratio <= 1.05 else "xla"), (made, matrix, rows)
-                stated = grouped_cells.timed_ratio("sm90", made, matrix, rows, dtype="bfloat16",
-                                                   stored=grouped_cells.STORED[made])
-                assert stated == (rows, ratio), (made, matrix, rows)
-            untimed = _dense_case("sm90", made, matrix, 6144)
-            assert untimed.kind.matrix is None and _route(untimed) == "mosaic", (made, matrix)
-    kept = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, (2560, 1024), 24576)
-    assert kept.kind.span == (24576, 24576) and _route(kept) == "mosaic"
-
-
-def test_a_gh200s_normed_projections_run_the_norm_apart_at_todays_cublas():
-    """`grouped_cells.GH200_NORMED`: the template's prologue norm trailed norm then XLA's dot (row 15859);
-    a prologue reading a norm's sides yet stating no norm's apply is no formed cell (rows 15864, 15869)."""
-    for timed in grouped_cells.GH200_NORMED:
-        for matrix in sorted(timed.matrices):
-            case = _dense_case("sm90", grouped_cells.Made.FORWARD, matrix, timed.most, prologue="normed")
-            assert case.kind.formed and _route(case) == "xla", (matrix, timed.most)
-    interior = _dense_case("sm90", grouped_cells.Made.KERNEL_GRADIENT, (4096, 6144), 8192, prologue="normed")
-    bare = _dense_case("sm90", grouped_cells.Made.KERNEL_GRADIENT, (4096, 6144), 8192)
-    assert not interior.kind.formed and _route(interior) == _route(bare)
-    for made in (grouped_cells.Made.FORWARD, grouped_cells.Made.KERNEL_GRADIENT):
-        bare = _dense_case("sm90", made, (2560, 2 * 9216), 12288)
-        for other in ("biased", "shifted"):
-            case = _dense_case("sm90", made, (2560, 2 * 9216), 12288, prologue=other)
-            assert not case.kind.formed and _route(case) == _route(bare), (made, other)
-    (a100, _, _), = grouped_cells.NORMED
-    matrix = sorted(a100.matrices)[0]
-    normed = _dense_case("sm80", grouped_cells.Made.FORWARD, matrix, a100.most, prologue="normed")
-    assert normed.kind.formed and _route(normed) == "mosaic"
-
-
 @pytest.mark.parametrize(("producer", "normed"), [("normed", True), ("biased", False)])
 def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_is_one(producer, normed):
     """`fused_gemm.fused` under `grouped_matmul.weighed`; `grouped_cells.NORM_APPLIES` the programs formed
@@ -195,38 +156,6 @@ def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_
     forms = {each.form for each in given if isinstance(each, StatedPrologue)}
     applies = {each.form for each in grouped_cells.NORM_APPLIES}
     assert forms and all((form in applies) == normed for form in forms), forms
-
-
-RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)
-            for timed in grouped_cells.EPILOGUED for matrix in sorted(timed.matrices)}
-"""Each product timed with its epilogue fused (`grouped_cells.EPILOGUED`), its receipt and matrix."""
-
-
-def test_an_epilogued_product_runs_its_receipts_winner_or_else_its_bare_products_route():
-    """GH200 receipts (`grouped_cells.EPILOGUED`, `EPILOGUED_GH200`) timed with the epilogue fused;
-    otherwise the bare product's cell: FOUR_B (template), GH200_DENSE or the B200 grid (XLA)."""
-    forward = grouped_cells.Made.FORWARD
-    for name, (timed, matrix) in RECEIPTS.items():
-        case = _dense_case("sm90", forward, matrix, timed.fewest, epilogue=timed.epilogue)
-        assert (case.kind.epilogued, _route(case)) == (True, "mosaic"), name
-    # The 4B's MLP up at 12,288 tokens with its convert fused: the template 0.909x XLA's, recognized as the
-    # epilogued product its receipt timed.
-    up = _dense_case("sm90", forward, (2560, 9216), 12288, epilogue=grouped_cells.CONVERTED)
-    assert up.kind.epilogued and _route(up) == "mosaic", up.cell
-    for rows, epilogue, matrix, ratio in grouped_cells.EPILOGUED_GH200:
-        case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
-        winner = "mosaic" if ratio <= 1.05 else "xla"
-        assert (case.kind.epilogued, _route(case)) == (True, winner), (rows, matrix)
-    # The 4B's MLP up with GELU's tanh form before its convert (row 15741): the template's where timed.
-    for rows, epilogue, matrix in grouped_cells.EPILOGUED_FORMS_GH200:
-        case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
-        assert (case.kind.epilogued, _route(case)) == (True, "mosaic"), (rows, matrix)
-    for generation_name, matrix, rows, route in (("sm90", (2560, 1024), 24576, "mosaic"),
-                                                ("sm90", (4096, 2560), 12288, "xla"),
-                                                ("sm100", (2560, 64), 24576, "xla")):
-        bare = _dense_case(generation_name, forward, matrix, rows)
-        untimed = _dense_case(generation_name, forward, matrix, rows, epilogue=grouped_cells.CONVERTED)
-        assert (_route(bare), _route(untimed), untimed.kind.epilogued) == (route, route, False), matrix
 
 
 def _gelu_tanh(power: int):

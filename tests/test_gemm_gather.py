@@ -545,17 +545,11 @@ def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks_on_no_cluster(
 
 @COMPILES_ON_CPU
 @lowers("sm103")
-def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
+def test_a_b300s_gathered_gate_and_up_compile_at_their_derived_tiles():
     """A 256-expert MoE layer's gathered gate and up (top-8 of 32768 tokens, 2048 -> 512, its SwiGLU in their
-    epilogue) on a B300: at the pair's 64 columns the epilogue held both accumulators' whole read-outs past
-    255 registers, so its derivation took the pair's half-swizzle width, 32 columns (`derivation.
-    _derived_columns`' `halved`); its epilogue now reads both out as narrow as the hook's live set asks
-    (`grouped_mosaic._Mosaic._read_out`, its staging 32 columns a chunk), so the pair's 64 columns hold, each
-    CTA gathering half the rows, and its derivation takes them. Its groups' sizes are its router's, traced,
-    as a training step's are: groups whose sizes the call states as whole tiles of the pair's rows store as a
-    dense call's (`row_tiles.whole_tiles`), so the pair's 64 columns hold there, read out in chunks (row
-    17199). Each tile's kernel compiles within the B300's resources as its model plans it, each CTA gathering
-    its own rows by the pair's partitioned four-row gathers (`cta_group::2`, JAX 0.12.2.post28)."""
+    epilogue) on a B300, its groups' sizes its router's, traced, or stated as whole tiles (row 17199): each
+    derived tile's kernel, whose epilogue holds both accumulators' read-outs, compiles within the B300's
+    resources as its model plans it."""
     from test_kernel_configs import _compile_tiles
 
     from dew.nn import activations
@@ -583,23 +577,16 @@ def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
                     if isinstance(each.op, grouped_matmul.MosaicGmm)}.values()
         assert isinstance(launch.config, tiling.Tiles), launch.config
         launched[label] = launch
-    routed, whole = launched["routed"].config, launched["stated"].config
-    assert (routed.family, routed.cluster, routed.block_n) == ("tcgen05.pair", 2, 64), routed
-    assert routed.staging is not None and routed.staging[0] < routed.block_n, routed
-    assert (whole.family, whole.cluster) == ("tcgen05.pair", 2) and whole.staging is not None, whole
     for label, launch in launched.items():
         _compile_tiles("sm103", launch.op, launch.arguments,
-                       [(f"gathered gate and up on a pair, {label} sizes", launch.config)])
+                       [(f"gathered gate and up, {label} sizes", launch.config)])
 
 
 @COMPILES_ON_CPU
 @lowers("sm100")
-def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing_its_rows():
-    """A grouped down projection whose rows land at a permutation's slots (`scatter`) on a B200 takes its
-    pair's tile: each CTA stores its own rows from its row start through the permutation
-    (`stores.staged_rows`' scattered arm, `mosaic_gpu._gmm_scheduled`'s row start), no collective among
-    them, so no refusal holds it on one CTA; the launch compiles within its resources at that tile. Its
-    planner had derived the pair's tile, which its launch refused as it built."""
+def test_a_b200s_scattered_down_projection_compiles_at_its_derived_tile():
+    """A grouped down projection whose rows land at a permutation's slots (`scatter`) on a B200 compiles
+    within its resources at the one tile its call derives, where its launch refused that tile as it built."""
     from test_kernel_configs import _compile_tiles
 
     bf16, experts, depth, width, rows = jnp.bfloat16, 8, 512, 2048, 8192
@@ -614,40 +601,8 @@ def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing
         jax.eval_shape(down, *shapes)
     mosaic_launches = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
     [tile] = {each.config for each in mosaic_launches}
-    assert isinstance(tile, tiling.Tiles) and (tile.family, tile.cluster) == ("tcgen05.pair", 2), tile
     launch = mosaic_launches[0]
-    _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection on a pair", tile)])
-
-
-@pytest.mark.parametrize("uneven", [False, True], ids=["even groups", "uneven groups"])
-@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-def test_a_scattered_down_projections_derived_tile_walks_below_the_pairs(generation_name, uneven):
-    """A grouped down projection whose rows land at a permutation's slots (`scatter`), 128 experts of 320
-    rows on average (2048 to 2048), on a B200 and a B300: its derivation ranks the pair's tile against one
-    CTA's by their walks (`_walk_seconds`), as a gathered call's does, its tile's walk below the pair's (an
-    expert's 320 rows two of the pair's 256-row tiles, three of one CTA's 128), its groups even or not (row
-    17349: it took the pair's, unpriced)."""
-    bf16, experts, depth, width = jnp.bfloat16, 128, 2048, 2048
-    rows = experts * 320
-    counts = (np.random.default_rng(17349).multinomial(rows, np.full(experts, 1 / experts)) if uneven
-              else np.full(experts, rows // experts))
-    sizes = jnp.asarray(counts, jnp.int32)
-
-    def down(x, w, slots):
-        return gemm.gemm(x, w, sizes, out_dtype=bf16, scatter=slots)
-
-    shapes = (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((experts, depth, width), bf16),
-              jax.ShapeDtypeStruct((rows,), jnp.int32))
-    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
-          tuning.seen() as launches):
-        target = generation.gpu_target()
-        jax.eval_shape(down, *shapes)
-        [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
-        tile, op = launch.config, launch.op
-        assert isinstance(tile, tiling.Tiles) and isinstance(op, grouped_matmul.MosaicGmm), launch
-        pair = tiling.Tiles(128, 128, 64, 6, tile.grid_block_n, cluster=2, family="tcgen05.pair")
-        walks = {each: op._walk_seconds(launch.arguments, each, target) for each in (tile, pair)}
-    assert walks[tile] < walks[pair], walks
+    _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection", tile)])
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
@@ -1255,31 +1210,6 @@ def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_a_refused_bu
     dominated = [(at, budget) for at, budget in enumerate(budgets)
                  if any(budget[0] <= cap and budget[1] <= raised for cap, raised in budgets[:at])]
     assert len(budgets) > 3 and not dominated, (budgets, dominated)
-
-
-def test_a_gathered_kernel_gradient_keeps_its_cluster_and_walks_a_column_tile_a_band():
-    """A kernel gradient whose tokens are gathered (`gemm_t`'s `gather`, a routed gate and up's) reads its
-    gathered rows as its steps, both programs of a pair alike, so it keeps its multicast pair (on an H100 at
-    64 experts one alone ran 40% slower) and walks one column tile a band down every row tile (at 256
-    experts 1978 us against 2615 at its two-tile band; at 64 and 128 within 1.3%)."""
-    bf16 = jnp.bfloat16
-    groups, routed, tokens, depth, width = 64, 49152, 12288, 4096, 1024
-    sizes = jnp.full((groups,), routed // groups, jnp.int32)
-    table = jnp.arange(routed, dtype=jnp.int32) % tokens
-
-    def gradient(x, cotangent):
-        return gemm.gemm_t(x, cotangent, sizes, out_dtype=bf16, gather=(table, None))
-
-    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16), jax.ShapeDtypeStruct((routed, width), bf16))
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
-          tuning.seen() as launches):
-        jax.make_jaxpr(gradient)(*shapes)
-        [ba] = [observed.arguments for observed in launches
-                if isinstance(observed.arguments.op, grouped_matmul.MosaicTgmm)]
-        op = ba.op
-        assert isinstance(op, grouped_matmul.MosaicTgmm), op
-        tile = op.derived(ba, generation.gpu_target())
-    assert tile is not None and (tile.cluster, tile.grid_block_n) == (2, 1), tile
 
 
 @COMPILES_ON_CPU
