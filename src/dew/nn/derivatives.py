@@ -1739,9 +1739,10 @@ def _held_still(forward: Callable, portable: Callable, kind: TangentKind) -> Cal
     return run
 
 
-def symbolic_tangent(portable: Callable, operands, tangents, output):
-    """Differentiate a launch's portable implementation along its live directions."""
-    return live_tangent(portable, operands, tangents, output)
+def symbolic_tangent(portable: Callable, operands, tangents, output, *, kept: bool = False):
+    """Differentiate a launch's portable implementation along its live directions, an output no direction
+    reaches a symbolic zero where `kept` (`held_tangent`)."""
+    return live_tangent(portable, operands, tangents, output, kept=kept)
 
 
 def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *, kind: TangentKind,
@@ -1814,7 +1815,11 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
         pullback = functools.partial(_portable_pullback, portable, live=live, wide=wide_orders,
                                      zero_cotangents=zero_cotangents)
         value = pulled(saved, operands, cotangent, live)
-        return value, symbolic_tangent(pullback, (operands, cotangent), (doperands, dcotangent), value)
+        # A cotangent no direction reaches (a linear map's along its operand) keeps its symbolic zero, typed
+        # as its value: JAX's jvp hands it back instantiated in device memory (`zeros_like_aval` types no
+        # memory space), where a host table's cotangent lies in host memory (row 19525).
+        return value, symbolic_tangent(pullback, (operands, cotangent), (doperands, dcotangent), value,
+                                       kept=True)
 
     pulled = pulled_by if traced else contracted("test_an_embedding_lookup_holds_every_order")(
         declared_tangent(kind if pulled_kind is None else pulled_kind, pulled_by, pulled_jvp,

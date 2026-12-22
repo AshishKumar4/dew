@@ -51,7 +51,7 @@ from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_plac
 from dew.mesh import LogicalAxes, inferred_like
 from dew.nn.activations import logistic
 from dew.nn.blocks import TokenEmbedding, host_rows, table_rows
-from dew.nn.dense import Dense, packed_matrix
+from dew.nn.dense import Dense, lookup_table
 from dew.nn.kernels.formats import CodedRows
 from dew.nn.protocols import ProjectionGroup
 
@@ -526,11 +526,10 @@ class Embedded(nn.Module):
         return table_axes(self.parts)
 
     def setup(self):
-        # A frozen table its run holds as its rows' codes (`dew.quantization.coded_tables`) is read as it is
-        # held (`dense.packed_matrix`).
-        drawn = declared(nn.initializers.normal(1.0), self._axes)
-        self.embedding = packed_matrix(self, 'embedding', lambda: self.param(
-            'embedding', drawn, (self.parts, self.rows, self.features), jnp.float32))
+        # A frozen table its run holds as its rows' codes (`dew.quantization.coded_tables`), or one its
+        # placement holds padded, is read as it is held (`dense.lookup_table`).
+        self.embedding = lookup_table(self, 'embedding', declared(nn.initializers.normal(1.0), self._axes),
+                                      (self.parts, self.rows, self.features), jnp.float32)
 
     def stacked(self) -> jax.Array | CodedRows:
         """The table's shards (`kept_slices.StackedLeaf`)."""

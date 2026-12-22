@@ -42,9 +42,18 @@ from dew.mesh import (
     logical_spec,
     mesh_axes,
     spec_axes,
+    vocabulary_held,
 )
 from dew.nn.host_memory import looked_up
-from dew.nn.sharding import boxed, boxed_axes, current_boxes, declared_axes, ruled_boxes, spec_partitions
+from dew.nn.sharding import (
+    boxed,
+    boxed_axes,
+    current_boxes,
+    declared_axes,
+    parameter_path,
+    ruled_boxes,
+    spec_partitions,
+)
 from dew.state import VARIABLE_FIELDS
 
 if TYPE_CHECKING:
@@ -559,24 +568,27 @@ class Layout:
         lies, and which XLA computes on in device memory alone (row 15761: E1200
         CompileTimeHostOffloadOutputLocationMismatch before a GH200's first step). Their bytes are none worth
         keeping off the device; the moments, one value a parameter's element, are. And each variable
-        `host_parameters` names in pinned host memory (`_on_host`): a frozen base's lookup table, which its
-        layers read by their rows where it lies (`dew.nn.host_memory.rows_at`, row 19339). A trained lookup
-        table there is refused: the step's gradient of it lies on the device (row 19525)."""
+        `host_parameters` names in pinned host memory (`_on_host`): a lookup table, which its layers read by
+        their rows where it lies (`dew.nn.host_memory.rows_at`, row 19339); a trained one with every copy
+        of it the step keeps beside it, its moments and its window's sum (`dew.training.host_tables`, row
+        19525), so its step's update reads none of it on the device."""
         hosted = dataclasses.replace(placement, **{field: jax.tree.map(
             lambda sharding, leaf: sharding.with_memory_kind("pinned_host") if getattr(leaf, "shape", ())
             else sharding, getattr(placement, field), getattr(state, field)) for field in self.host})
         if not self.host_parameters:
             return hosted
         trained = {"params": state.variables.get("params", {})}
-        paths = [(at, _variable_path(at)) for at, _ in jax.tree_util.tree_flatten_with_path(trained)[0]]
-        if tables := [path for at, path in paths
-                      if looked_up(at) and host_selected(self.host_parameters, path)]:
-            raise LayoutRefused(
-                f"host_parameters keeps the trained lookup tables {tables[:3]} in pinned host memory, "
-                f"where a fit's layers read a table by its rows and its step's gradient of it lies on the "
-                f"device (row 19525); keep a frozen base's table there (a LoRA run's, dew.batch.FROZEN), "
-                f"or train the table on the device")
-        return self._on_host(hosted)
+        tables = [tuple(parameter_path(at))[1:] for at, _ in jax.tree_util.tree_flatten_with_path(trained)[0]
+                  if looked_up(at) and host_selected(self.host_parameters, _variable_path(at))]
+
+        def mirrored(at, sharding):
+            names = tuple(parameter_path(at))
+            held = any(names[-len(table):] == table for table in tables)
+            return sharding.with_memory_kind("pinned_host") if held else sharding
+
+        return self._on_host(dataclasses.replace(hosted, **{
+            field: jax.tree_util.tree_map_with_path(mirrored, getattr(hosted, field))
+            for field in ("opt_state", "accumulation") if tables and getattr(hosted, field) is not None}))
 
     def shardings[TreeT](self, mesh: Mesh, tree: TreeT) -> Placement[TreeT]:
         """Return a NamedSharding for each leaf of `tree`, from the axes its module declared.
@@ -692,6 +704,19 @@ class Layout:
         """
         placed = self.shardings(mesh, tree)
         return self._on_host(placed) if self.host_parameters else placed
+
+    def held_shape(self, mesh: Mesh | AbstractMesh, path, shape: tuple[int, ...]) -> tuple[int, ...]:
+        """The shape a placement holds the leaf at `path` (a variables tree's, or a train state's) of `shape`
+        in, under the axes its module declared in context (`_declared`): a variable `host_parameters` names
+        held in host memory, each of its vocabulary axes (a declared `vocab`, rows read by their ids alone)
+        rounded up to a multiple of the devices its rule splits it over where they do not divide it, so its
+        host shards stay split rather than copied whole to every host, the rows past it addressed by no id
+        (row 19475); every other leaf as it is."""
+        within = _within_variables(path)
+        if (not self.host_parameters or within is None
+                or not host_selected(self.host_parameters, _variable_path(within))):
+            return shape
+        return vocabulary_held(shape, self._axes(path, len(shape)) or (), rules=self.axis_rules, mesh=mesh)
 
     def _on_host[TreeT](self, placed: TreeT) -> TreeT:
         """`placed`, the shardings of a variables tree or a train state's, each variable `host_parameters`

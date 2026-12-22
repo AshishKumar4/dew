@@ -154,6 +154,7 @@ from dew.checkpoints._state_trees import (
     _profile_deltas,
     _profile_metadata,
     _profiles_at,
+    _refuse_reshaped,
     _snapshot_weights,
     _variable_trees,
     _with,
@@ -193,6 +194,7 @@ from dew.checkpoints.averaging import (
     averaged_pinned as averaged_pinned,
 )
 from dew.checkpoints.submesh import save_args
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.mesh import LogicalAxes
 from dew.nn import sharding
 from dew.nn.finite import refuse_non_finite
@@ -400,13 +402,15 @@ def _read(want, dtype) -> ocp.ArrayRestoreArgs:
     Orbax casts it to on the host, where `want` places it (a leaf `want` does not place, where it was saved),
     or on the host where there is no template or JAX cannot hold that dtype now (a float64 saved with x64 on,
     read with it off). A step's leaves read in the template's dtype; a stored collection's in its own, which
-    its digest checks, and `_placed` casts and places them. A key reads as its data."""
+    its digest checks, and `_placed` casts and places them. A key reads as its data. A leaf reads into its
+    template's shape, which `_refuse_reshaped` holds to the stored one but for a host table's zero rows past
+    its own, which Orbax pads or cuts (row 19475)."""
     if jnp.issubdtype(dtype, jax.dtypes.prng_key):
         return ocp.ArrayRestoreArgs(sharding=getattr(want, 'sharding', None))
     if want is None or jax.dtypes.canonicalize_dtype(dtype) != np.dtype(dtype):
         return ocp.ArrayRestoreArgs(restore_type=np.ndarray)
     return ocp.ArrayRestoreArgs(sharding=getattr(want, 'sharding', None), dtype=dtype,
-                                global_shape=getattr(want, 'shape', None))
+                                global_shape=getattr(want, 'shape', None), strict=False)
 
 
 def _keyed(leaf, want, keys: Mapping[str, str]):
@@ -443,20 +447,6 @@ def _keys(snapshot: _StepFacts) -> Mapping[str, str]:
     """The implementation of each key a step holds, by its dtype's name (`key_record`); none for a
     step an earlier Dew wrote."""
     return (snapshot.custom_metadata or {}).get("keys") or {}
-
-
-def _refuse_reshaped(template, stored, where: str) -> None:
-    """Refuse the leaves of `template` that `stored` (Orbax's metadata) holds
-    in another shape, by their names; a key is stored as its key data."""
-    held = ocp.tree.to_flat_dict(stored)
-    wrong = [f"{'/'.join(name)} {tuple(held[name].shape)} for {tuple(want.shape)}"
-             for name, want in ocp.tree.to_flat_dict(template).items()
-             if name in held and not jnp.issubdtype(want.dtype, jax.dtypes.prng_key)
-             and tuple(held[name].shape) != tuple(want.shape)]
-    if wrong:
-        raise ValueError(f"The checkpoint at {where} holds {', '.join(wrong[:6])}"
-                         f"{f' and {len(wrong) - 6} more' if len(wrong) > 6 else ''}: restore it into "
-                         f"the shapes it was written with.")
 
 
 def _paths(tree) -> set[str]:
@@ -1483,7 +1473,8 @@ class Checkpoints:
             # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
             self._hold(artifact, tokenizer)
             profiles = None if weights_only else _profiles_at(snapshot.tree)
-            held, frozen = self._frozen(snapshot.tree, _laid.held_apart, frozen_ema=_laid.frozen_ema)
+            held, frozen = self._frozen(snapshot.tree, _laid.held_apart, frozen_ema=_laid.frozen_ema,
+                                        rows=NO_TABLES if _laid.staging is None else _laid.staging.tables)
             state_tree, deltas, profile_deltas = (
                 _with_ema_deltas(held) if any(frozen.values()) else snapshot.encoded)
             payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
@@ -1639,15 +1630,16 @@ class Checkpoints:
             raise failures[0]
 
     def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False, *,
-                frozen_ema: bool = False
+                frozen_ema: bool = False, rows: HeldRows = NO_TABLES
                 ) -> tuple[Mapping[str, object], dict[str, dict[str, str]]]:
-        """Deduplicate frozen collections (and `ema['params']` when `frozen_ema`) into `FROZEN_STORE`."""
+        """Deduplicate frozen collections (and `ema['params']` when `frozen_ema`) into `FROZEN_STORE`, each
+        by its digest, a host table's at its own rows (`rows`)."""
         trees = _variable_trees(state_tree)
         held = {_named(path): {str(name): value for name, value in collections.items()
                                if (name != 'params' or (frozen_ema and path[-1] == 'ema'))
                                and jax.tree.leaves(value)}
                 for path, collections in trees.items()}
-        digests = {tree: {name: _planes.frozen_store_key(_digest(value), value, self.codec)
+        digests = {tree: {name: _planes.frozen_store_key(_digest(value, rows), value, self.codec)
                           for name, value in values.items()} for tree, values in held.items()}
         root = epath.Path(self.directory) / FROZEN_STORE
         recorded = {digest for values in digests.values() for digest in values.values()}
@@ -1745,7 +1737,7 @@ class Checkpoints:
                 tree = checkpointer.restore(path, args=ocp.args.PyTreeRestore(
                     item=stored, restore_args=restore_args, partial_restore=not whole))
                 if whole:
-                    found = _digest(tree)
+                    found = _digest(tree, HeldRows.read())
                     if found != digest.split("-", 1)[0]:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
                                          f"step recorded for its {name} collection")
@@ -2085,7 +2077,8 @@ class Checkpoints:
         return merge(params, values["ema"]) if "ema" in values else params
 
     def stored(self, step: int | str | None = None) -> Variables:
-        """Return what the checkpoint at `step` holds, without reading its values."""
+        """Return what the checkpoint at `step` holds, without reading its values, each host table its
+        placement held padded at its own rows (`HeldRows`)."""
         step = self.pinned(step)
         snapshot = self._step_metadata(step, local=step == self._local_latest())
         _refuse_profiles_alone(step, snapshot)
@@ -2104,7 +2097,8 @@ class Checkpoints:
                         name: stored_shapes(_item_metadata(checkpointer.metadata(frozen / digest)))
                         for name, digest in names.items()}})
         assert isinstance(stored, Mapping)
-        return stored
+        # Each host table at its own rows, which the step records (row 19475).
+        return HeldRows.recorded((snapshot.custom_metadata or {}).get('held')).trimmed(stored)
 
     def accumulation_template(self, step: int):
         """Return the persisted pending-array shapes, a DiLoCo run's groups' stacked, without reading them."""
@@ -2232,15 +2226,18 @@ class Checkpoints:
         typed, template = template, None if template is None else _stored_template(template, checked_meta)
         held: dict[str, dict] | None = None
         legacy = Migration({}, {}, {})
-        if template is None:
-            restored = self._host_restored(step, snapshot, metadata, local=from_local)
-        else:
-            restored, held, legacy = self._restore_device_tree(
-                step, template, snapshot, metadata, checked_meta, stored, frozen, frozen_top,
-                where, share, from_local=from_local, mapping=mapping)
-        # Each compacted leaf where the run's template places it, derived on the rows it holds (row 17320).
-        restored = migrated_fields(self._with_frozen(dict(restored), frozen, held), legacy,
-                                   _fields_of(placed, restored))
+        # Each host table compared, read and digested at its own rows, which the step records (row 19475).
+        recorded = HeldRows.recorded((snapshot.custom_metadata or {}).get('held'))
+        with HeldRows.read().merged(recorded).reading():
+            if template is None:
+                restored = self._host_restored(step, snapshot, metadata, local=from_local)
+            else:
+                restored, held, legacy = self._restore_device_tree(
+                    step, template, snapshot, metadata, checked_meta, stored, frozen, frozen_top,
+                    where, share, from_local=from_local, mapping=mapping)
+            # Each compacted leaf where the run's template places it, derived on the rows it holds (17320).
+            restored = migrated_fields(self._with_frozen(dict(restored), frozen, held), legacy,
+                                       _fields_of(placed, restored))
         table = None if mapping else restored.pop('position', None)
         saved = (None if table is None or share is None else read_position(
             table, where, share, provenance=lambda: step_provenance(self, step, snapshot, from_local)))

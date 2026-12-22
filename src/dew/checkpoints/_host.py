@@ -17,6 +17,7 @@ from dew.checkpoints._state_trees import (
     parameter_storage,
     stored_shapes,
 )
+from dew.distributed.held_rows import HeldRows
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
@@ -50,11 +51,14 @@ def host_variables(checkpoints: Checkpoints, step: int, template: Mapping[str, V
     _held_apart(files, frozen)
     held = _held_apart({name: dict(tree) for name, tree in template.items()}, frozen)
     asked = stored_shapes(files)
-    restored = (checkpoints._host_restored(step, snapshot, metadata, local=False, asked=asked)
-                if jax.tree.leaves(asked) else {})
-    # Each tree the template asks, one whose every leaf the store holds or `unread` names among them.
-    restored = checkpoints._with_frozen({name: restored.get(name, {}) for name in template}, frozen, held,
-                                        on_host=True)
+    # Each host table read as the step holds it, digested and handed back at its own rows (row 19475).
+    tables = HeldRows.recorded((snapshot.custom_metadata or {}).get('held'))
+    with tables.reading():
+        restored = (checkpoints._host_restored(step, snapshot, metadata, local=False, asked=asked)
+                    if jax.tree.leaves(asked) else {})
+        # Each tree the template asks, one whose every leaf the store holds or `unread` names among them.
+        asked_trees = {name: restored.get(name, {}) for name in template}
+        restored = tables.trimmed(checkpoints._with_frozen(asked_trees, frozen, held, on_host=True))
     cast = set() if storage is None else parameter_paths(template["variables"], parameter_roots)
     restored = jax.tree_util.tree_map_with_path(
         lambda path, leaf: leaf.astype(jax.dtypes.canonicalize_dtype(

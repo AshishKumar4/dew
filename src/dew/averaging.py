@@ -36,6 +36,7 @@ import numpy as np
 import optax
 
 from dew.batch import Variables
+from dew.nn.host_memory import lying
 
 
 def exponent(std: float) -> float:
@@ -124,19 +125,24 @@ def ema_update(ema, params, decay):
     `ema` does not hold are not averaged. The arithmetic runs in fp32 or
     wider, so fp64 leaves keep fp64 precision. A decay of 1 or more returns
     the average leaf as it was, even when it holds nonfinite values, as a
-    frozen reference can.
+    frozen reference can. Each leaf is averaged where it lies (`lying`): a
+    trained table's in host memory, on the host (row 19525).
     """
-    def step(average, live):
-        dtype = jnp.result_type(average.dtype, live.dtype, decay, jnp.float32)
-        if average.dtype != dtype or live.dtype != dtype:
-            average, live = jax.lax.optimization_barrier((average, live))
-        weight = jnp.asarray(decay, dtype)
-        wide, moved = average.astype(dtype), live.astype(dtype)
-        weighted = weight * wide + (1 - weight) * moved
-        updated = jnp.where((moved == wide) & jnp.isfinite(weighted), wide, weighted)
-        stored = updated.astype(average.dtype)
-        return jnp.where(jnp.asarray(decay) >= 1.0, average, stored)
-    return jax.tree.map(step, ema, _project(params, ema))
+    return jax.tree.map(lambda average, live: _averaged(average, live, decay), ema, _project(params, ema))
+
+
+@lying
+def _averaged(average, live, decay):
+    """`ema_update`'s step of one leaf."""
+    dtype = jnp.result_type(average.dtype, live.dtype, decay, jnp.float32)
+    if average.dtype != dtype or live.dtype != dtype:
+        average, live = jax.lax.optimization_barrier((average, live))
+    weight = jnp.asarray(decay, dtype)
+    wide, moved = average.astype(dtype), live.astype(dtype)
+    weighted = weight * wide + (1 - weight) * moved
+    updated = jnp.where((moved == wide) & jnp.isfinite(weighted), wide, weighted)
+    stored = updated.astype(average.dtype)
+    return jnp.where(jnp.asarray(decay) >= 1.0, average, stored)
 
 
 def _project(tree: optax.Params, like: optax.Params) -> optax.Params:

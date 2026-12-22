@@ -34,7 +34,9 @@ from jax.sharding import Mesh, NamedSharding
 from dew import _cache
 from dew._coordination import agreed, agreeing_apart, stop_at_exit
 from dew.batch import Variables
+from dew.distributed.held_rows import NO_TABLES, HeldRows, held_past, padded_leaf
 from dew.nn.projections import Members
+from dew.nn.sharding import parameter_path
 
 if TYPE_CHECKING:
     from jaxlib._jax import Device
@@ -78,29 +80,48 @@ def _thawed(tree: Variables) -> Variables:
     return jax.tree.map(thawed, tree, is_leaf=lambda node: isinstance(node, FrozenDict))
 
 
-def checked(variables: Variables, served: Variables) -> Variables:
+def checked(variables: Variables, served: Variables, tables: HeldRows = NO_TABLES) -> Variables:
     """`variables`, each leaf as given, once the entire tree is checked against `served`: its nodes and static
     fields (a packed matrix's form) the served tree's, frozen and plain mappings alike, and each leaf the
-    served one's shape and a dtype it casts to (a float to a float). A leaf placed as it is cast is written
-    once (`reloaded`), no cast of it formed first."""
+    served one's shape, a host table the server holds (`tables`, row 19475) at its own rows whatever rows it
+    is handed in (its own, or a trainer's placement's padding of them, whose rows past its own are zeros),
+    and a dtype it casts to (a float to a float). A leaf placed as it is cast is written once (`reloaded`),
+    no cast of it formed first, a table padded or cut to the served rows as it is placed."""
     if jax.tree.structure(_thawed(variables)) != jax.tree.structure(_thawed(served)):
         raise ValueError("reloaded variables must have the served tree's nodes, their static fields (a "
                          "packed matrix's form) among them")
-    for new, old in zip(jax.tree.leaves(variables), jax.tree.leaves(served), strict=True):
+    for new, (path, old) in zip(jax.tree.leaves(variables), jax.tree_util.tree_flatten_with_path(served)[0],
+                                strict=True):
         kind = jnp.result_type(new)
-        if np.shape(new) != old.shape or (kind != old.dtype and not (
+        names = tuple(parameter_path(path))
+        own = tables.own_shape(names, np.shape(new))
+        if own != tables.own_shape(names, old.shape) or (kind != old.dtype and not (
                 jnp.issubdtype(kind, jnp.floating) and jnp.issubdtype(old.dtype, jnp.floating))):
             raise ValueError(f"a reloaded leaf is {kind}{list(np.shape(new))}, "
                              f"the served leaf {old.dtype}{list(old.shape)}")
     return variables
 
 
-def normalized(variables: Variables, served: Variables, *, place: bool = False) -> Variables:
-    """`variables` checked against `served` (`checked`) and each leaf cast to the served one's dtype where it
-    lies: what packing and restacking read on the source device, before stacking could promote an integer
-    row into a float bank. With `place`, a tree already in serving layout placed directly, each leaf cast as
-    it is placed (`reloaded`)."""
-    checked(variables, served)
+def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Variables:
+    """`variables` (`checked`), once each host table among them handed at rows past its own (another
+    placement's padding of them) is found to hold zeros there (`held_past`), else refused: read where they
+    lie, each process its own shards, so its server calls it where its processes agree (`Server.reload`)."""
+    for new, (path, old) in zip(jax.tree.leaves(variables), jax.tree_util.tree_flatten_with_path(served)[0],
+                                strict=True):
+        own = tables.own_shape(tuple(parameter_path(path)), old.shape)
+        if np.shape(new) not in (tuple(old.shape), own) and held_past(new, own):
+            raise ValueError(f"a reloaded table of {list(np.shape(new))} holds values past its own rows "
+                             f"{list(own)}, which a placement's padding holds zero")
+    return variables
+
+
+def normalized(variables: Variables, served: Variables, *, place: bool = False,
+               tables: HeldRows = NO_TABLES) -> Variables:
+    """`variables` checked against `served` (`checked`, a host table at its own rows where `tables` names it)
+    and each leaf cast to the served one's dtype where it lies: what packing and restacking read on the source
+    device, before stacking could promote an integer row into a float bank. With `place`, a tree already in
+    serving layout placed directly, each leaf cast as it is placed (`reloaded`)."""
+    checked(variables, served, tables)
     if place:
         return reloaded(variables, served)
     incoming, given = jax.tree.flatten(variables)
@@ -128,6 +149,11 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
         else:
             return _cast_into(jnp.dtype(old.dtype), placement)(*arrays)
         return _placed(joined, old, borrowed=True, form=form)
+    if np.shape(new) != tuple(old.shape):
+        # A host table at its own rows or another placement's, which the served one holds padded or cut
+        # (`checked`), made on its placement in the served dtype, a shard at a time from wherever it lies,
+        # the server's own (row 19475).
+        new, borrowed = padded_leaf(new, tuple(old.shape), target, old.dtype), True
     if not isinstance(new, jax.Array):
         host = np.array(new, dtype=old.dtype, copy=None if borrowed else True)
         if target is None or target.is_fully_addressable:

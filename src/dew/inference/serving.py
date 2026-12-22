@@ -104,7 +104,8 @@ from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import pinned_get
-from dew.inference.engine import Waiting, checked, normalized, reloaded, settled
+from dew.distributed.held_rows import HeldRows
+from dew.inference.engine import Waiting, checked, normalized, reloaded, settled, zero_padded
 from dew.inference.prefix_store import Kind, Opening, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
@@ -147,6 +148,7 @@ from dew.inference.serving_rows import (
 )
 from dew.inference.serving_sizes import StepSizes, reads_to_reach
 from dew.inference.tasks import Processor, TextGeneration, generation_budget, prepared_inputs
+from dew.interop.drawn import held_tables
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.lora import adapter_names
 from dew.nn.backbones.layer_names import restaged, stacked_by_stage, stage_count, stored_layers
@@ -265,7 +267,8 @@ class Server:
             transforms=transforms, stopping=stopping, grammar=grammar, progress=progress, precision=precision,
             mesh=self.mesh, context=None if self.cross is None else (
                 self.cross[0].context_length, *self.cross[1:]),
-            apart=None if prefill_mesh is None else PrefillMesh(prefill_mesh, self.mesh, variables))
+            apart=None if prefill_mesh is None else PrefillMesh(prefill_mesh, self.mesh, variables,
+                                                                self._held_tables))
         """What it compiled over its cache, and runs."""
         self.prefill_mesh, self._local = prefill_mesh, self.programs.local
         self.pooled = self.programs.pooled
@@ -392,7 +395,8 @@ class Server:
         prefilling = () if self.prefill_mesh is None else self.prefill_mesh.devices.flat
         identity = store_identity(self.model, variables, shapes, progress=progress, alone=not self.pooled,
                                   prng=self.prng if self.keyed else None, lookahead=rows.pages[0].lookahead,
-                                  devices={*self.programs.landing.device_set, *prefilling})
+                                  devices={*self.programs.landing.device_set, *prefilling},
+                                  tables=self._held_tables)
         return self.programs.agreed("the prefix store", lambda: store.opening(identity, shapes),
                                     lambda _: None)[0]
 
@@ -661,6 +665,13 @@ class Server:
                 progress=task.progress, prefill_mesh=prefill_mesh, n=task.n,
             )
 
+    @functools.cached_property
+    def _held_tables(self) -> HeldRows:
+        """The host tables the weights hold, padded past their own rows or not, which a reload hands at any
+        placement's rows (`engine.checked`) and a prefill mesh copies at their own (row 19475): as the
+        weights are placed, which a reload or a release keeps."""
+        return held_tables(self.model, self.variables)
+
     @property
     def cache(self) -> Variables:
         """The resident cache, updated in place by every step."""
@@ -732,14 +743,16 @@ class Server:
             path for path, _ in jax.tree_util.tree_flatten_with_path(self._source_shapes)[0]]
         with self.programs.context():
             if laid_out:
-                incoming = checked(variables, self._source_shapes)
+                incoming = checked(variables, self._source_shapes, self._held_tables)
             elif staged:
                 incoming = normalized(restaged(sites, normalized(
-                    stored_layers(self.model, variables), self._layered_shapes), served), self._source_shapes)
+                    stored_layers(self.model, variables), self._layered_shapes, tables=self._held_tables),
+                    served), self._source_shapes, tables=self._held_tables)
             else:
                 # Nothing stacks its rows: each leaf is cast as it is written (`reloaded`), no copy of the
                 # weights formed first.
-                incoming = checked(stored_layers(self.model, variables), self._layered_shapes)
+                incoming = checked(stored_layers(self.model, variables), self._layered_shapes,
+                                   self._held_tables)
         # A packed group's members are joined and cast in the one write that places it (`Members`, row 19308),
         # and each leaf is placed once, on the served placement (`reloaded`, row 10822), straight into the
         # layout the step reads it in (`parameter_formats`); a prefill mesh's copy placed from it on its own.
@@ -748,6 +761,9 @@ class Server:
         packed = pack_projections(incoming, self._weight_groups, Members)
 
         def placed() -> tuple[Variables, Variables | None]:
+            # A host table handed at another placement's padding holds zeros past its rows (row 19475), each
+            # process reading its own shards: refused on every process where one finds otherwise.
+            zero_padded(incoming, self._source_shapes, self._held_tables)
             held = reloaded(packed, self.variables, borrowed=borrowed, formats=self.programs.weight_formats)
             return held, None if self.programs.apart is None else self.programs.apart.copied(held)
 

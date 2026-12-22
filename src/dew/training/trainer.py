@@ -541,16 +541,16 @@ class Trainer(Generic[Loss, Effects]):
         return self._staging.supplied(self._staging.received(self.objective, state), self.shardings)[0]
 
     def stored(self, state: TrainState) -> TrainState:
-        """`state` with a stage-local run's layers back on `layers_N`, whole on every stage, every mirror
-        alike: for a reader by layer name (an export), at the cost of every layer on every device."""
-        return self._staging.stored(state)
+        """`state` with a stage-local run's layers on `layers_N`, whole on every stage, every mirror alike,
+        each host table at its own rows: for a reader by layer name (an export), each layer on each device."""
+        return self._staging.state(self._staging.stored(state), self._staging.tables.trimmed)
 
     def _staged_start(self, initializer: Initializer | None = None, key: int | jax.Array | None = None
                       ) -> TrainState:
         """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`_as_step`): the
         state built first, so the layout reads the shapes its draw recorded (`Objective.drawn_shapes`)."""
         state = self.initial_state(initializer, key)
-        return self._staging.state(state, self._staging.staged)
+        return self._staging.state(state, self._staging.held_staged)
 
     @property
     def key(self) -> jax.Array:
@@ -685,7 +685,7 @@ class Trainer(Generic[Loss, Effects]):
         built = self._config.stacked() if self._config is not None else self._layerwise
         local = self.layout.stage_local and self.diloco is None and not self.host_master
         return StageLocal.of(self.objective, self.device_mesh, optimizer=None if built else self.optimizer,
-                             local=local, progressed=self._shape.examples is not None)
+                             local=local, progressed=self._shape.examples is not None, layout=self.layout)
 
     def _groups(self, state: TrainState) -> dict[str, str] | None:
         """Where the optimizer's split sent each parameter (`OptimConfig.groups`), read under the axes the
@@ -1836,7 +1836,7 @@ class Trainer(Generic[Loss, Effects]):
         started = FitStarted(current, steps,
             None if checkpoints is None or position is None else checkpoints.source(run.replays_to or
                                                                                    current),
-            sum(leaf.size for leaf in jax.tree.leaves(state.variables["params"])), mesh.devices.size,
+            self._staging.tables.own_size(state.variables["params"]), mesh.devices.size,
             jax.devices()[0].device_kind, jax.process_count(), dict(mesh.shape),
             split_share(state.variables), seed=self.seed, tokens=plan.tokens, examples=self._shape.examples,
             cadences=plan.recorded(self._config, self.accumulation, clocked=self._shape.examples is not None),

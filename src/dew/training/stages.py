@@ -56,12 +56,13 @@ import optax
 from jax.sharding import Mesh, NamedSharding
 
 from dew.algebra.terms import parameter_key, parameters_key
+from dew.distributed.held_rows import HeldRows
 from dew.mesh import STAGE_AXIS, LayoutRefused
 from dew.nn import programs
 from dew.nn.kernels.options import owned_program, program
 from dew.nn.kernels.templates.layout import entrywise
 from dew.nn.programs import branches, cumulative, reduction, scan_body, scan_counts
-from dew.nn.sharding import held_by_stage, spec_partitions, with_partitions
+from dew.nn.sharding import boxed, held_by_stage, spec_partitions, with_partitions
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
@@ -142,10 +143,25 @@ class StageLocal:
     sites: tuple[DecoderBank, ...]
     mesh: Mesh
     read_whole: tuple[str, ...] = ()
+    tables: HeldRows = dataclasses.field(default_factory=HeldRows)
+    """The host tables the run holds padded past their own rows (`HeldRows`, row 19475): its checkpoints write
+    them as it holds them and record their own rows, a restore reads them onto its placement's rows from any
+    count of devices', and an export holds their own rows alone (`Trainer.stored`)."""
 
     @classmethod
     def of(cls, objective, mesh: Mesh, *, local: bool = True,
-           optimizer: optax.GradientTransformation | None = None, progressed: bool = False) -> StageLocal:
+           optimizer: optax.GradientTransformation | None = None, progressed: bool = False,
+           layout: Layout | None = None) -> StageLocal:
+        """`_of`'s stage-local runs, and the host tables `layout` holds padded (`HeldRows.of`)."""
+        staged = cls._of(objective, mesh, local=local, optimizer=optimizer, progressed=progressed)
+        if layout is None or not layout.host_parameters:
+            return staged
+        with boxed(objective.parameter_axes):
+            return dataclasses.replace(staged, tables=HeldRows.of(layout, mesh, objective.drawn_shapes()))
+
+    @classmethod
+    def _of(cls, objective, mesh: Mesh, *, local: bool = True,
+            optimizer: optax.GradientTransformation | None = None, progressed: bool = False) -> StageLocal:
         """How a trainer over `mesh` keeps `objective`'s pipelined runs, or on one stage the runs its
         decoder's scan reads (`Objective.stage_sites` at one stage), from its tree's shapes, traced only
         where a run may keep them stage-local: no run where the objective declares none (which a log names
@@ -212,6 +228,11 @@ class StageLocal:
         return _walked(tree, self.sites, lambda site, where, node: site.view.stage_form(where, node, stack)
                        if self._stacks(site, where) else node)
 
+    def held_staged(self, tree):
+        """`staged`'s tree, each host table it holds padded to its placement's rows (`HeldRows.padded`):
+        what a fresh run's step holds."""
+        return self.tables.padded(self.staged(tree))
+
     def layered[Leaf](self, tree, cut: RowCut[Leaf] = _layer_rows):
         """`staged`'s inverse, `cut(path, leaf, shape)` giving a stacked leaf's rows
         (`StackView.layer_form`)."""
@@ -227,7 +248,8 @@ class StageLocal:
 
         held = stage_count(state.variables)
         if not stacked_by_stage(state.variables) or (self.sites and held == self.stages):
-            return state
+            # A host table it holds padded taken at its own rows, as a run hands it on, onto its placement's.
+            return self.state(state, self.tables.padded) if self.tables.entries else state
         shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype), state.variables)
         sites = objective.stage_sites(shapes, held)
         return self.state(state, lambda tree: _walked(
@@ -381,7 +403,11 @@ class StageLocal:
                 ) -> tuple[TrainState | Mapping[str, object], bytes | None]:
         """`checkpoints.restore` of `template`, a state or some of its fields, each stacked run's
         layers read onto their own stage's devices (`checkpointed`) and stacked there (`restored`)."""
-        restored, position = checkpoints.restore(self.state(template, self.checkpointed), step, share=share)
+        # A host table read onto its placement's rows from the rows the step holds it in, its own or another
+        # count of devices' (`HeldRows.reading`).
+        with self.tables.reading():
+            restored, position = checkpoints.restore(self.state(template, self.checkpointed), step,
+                                                     share=share)
         return self.state(restored, self.restored), position
 
     def stored(self, state: TrainState, *, consumed: bool = False) -> TrainState:

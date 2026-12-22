@@ -43,6 +43,7 @@ from flax import linen as nn
 
 from dew._files import Unlocking, locked, replacing, reserved, write_atomically
 from dew.batch import Variables
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.nn.progress import Progress
 from dew.nn.protocols import Layered
 
@@ -435,7 +436,7 @@ def _described(shapes: Variables) -> list[tuple[tuple[int, ...], np.dtype]]:
 
 def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind, Variables], *,
                    progress: Progress, prng: str | None, lookahead: int, devices: Iterable[Device],
-                   alone: bool) -> str:
+                   alone: bool, tables: HeldRows = NO_TABLES) -> str:
     """The name of everything a prefix's keys depend on but its tokens: the settings of `model`, over a pool
     of whatever size, split over whatever rows, and the code that computes with them; the numerics in effect,
     which a server calls this under as its steps trace (`generation.numerics`, and JAX's own matmul precision,
@@ -443,7 +444,8 @@ def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind,
     (`dew.kernels.use`), whose keys are on par with the picks' and not their bits (row 19529); the kinds of
     the `devices` that compute them, for which Dew picks its kernels, and the jaxlib that compiles them; the
     point of its run it serves (`progress`); the values of
-    the `variables` as they are served, an adapter's among them; the PRNG implementation of the rows' keys
+    the `variables` as they are served, an adapter's among them, a host table `tables` names at its own rows
+    (row 19475), however many devices the pool pads it to; the PRNG implementation of the rows' keys
     where the cache rounds by them (`prng`, else None); the tokens past a page its keys read
     (`dew.inference.pages.Pages.lookahead`); and the `shapes` an entry's leaves take. Refused where a setting
     has no statement another process could make of it (`dew._stated.stated`). Every process of the job calls
@@ -469,5 +471,5 @@ def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind,
     leaves = sorted([kind, [[list(shape), str(dtype)] for shape, dtype in _described(tree)]]
                     for kind, tree in shapes.items())
     # Dew's own code is digested whole; a user's, and an installed plugin's, by what the settings read of it.
-    name = [FORMAT, served, whole_digest(), tree_digest(variables, alone=alone), leaves]
+    name = [FORMAT, served, whole_digest(), tree_digest(variables, tables, alone=alone), leaves]
     return hashlib.blake2b(json.dumps(name).encode(), digest_size=16).hexdigest()
