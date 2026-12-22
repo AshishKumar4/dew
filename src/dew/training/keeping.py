@@ -583,15 +583,14 @@ def chosen(offers: Sequence[Offer], rooms: Sequence[int]) -> list[str]:
     if not saveable:
         return []
     most, processes = max(rooms), len(rooms)
-    spans: list[_rime.RematSpanDict] = [
-        {"storage_group": place * processes + at, "stack_group": place, "remat_unit": place, "bytes": held,
-         "start": at, "end": at + 1, "recompute_start": at + 1}
-        for place, offer in enumerate(saveable) for at, held in enumerate(offer.held)]
-    short: list[_rime.RematSpanDict] = [
-        {"storage_group": len(spans) + at, "bytes": most - room, "start": at, "end": at + 1}
-        for at, room in enumerate(rooms)]
-    dropped = _rime.remat_plan_schedule([*spans, *short], [float(offer.work) for offer in saveable],
-                                        most)["drop_units"]
+    # Each value by what each process holds of it, with the unit that drops it; then what no unit drops.
+    rows = [*((offer.held, place) for place, offer in enumerate(saveable)),
+            (tuple(most - room for room in rooms), None)]
+    dropped = _rime.remat_plan_schedule(
+        [{"storage_group": row * processes + at, "stack_group": unit, "remat_unit": unit, "bytes": held,
+          "start": at, "end": at + 1, "recompute_start": at + 1}
+         for row, (each, unit) in enumerate(rows) for at, held in enumerate(each)],
+        [float(offer.work) for offer in saveable], most)["drop_units"]
     return [offer.name for offer, drop in zip(saveable, dropped, strict=True) if not drop]
 
 
