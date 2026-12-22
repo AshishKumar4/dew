@@ -37,7 +37,6 @@ from diffusion_support import (
     walk,
 )
 from flax import linen as nn
-from model_support import compiled_init
 from reference_error import (
     assert_as_exact,
     assert_computes_the_oracle,
@@ -436,7 +435,7 @@ def _heun_denoiser_at_the_endpoint(solver):
 
     model, x = Clean(), jnp.full((1, 1), 8., jnp.float32)
     process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
-    weights = compiled_init(model, jax.random.key(0), x, jnp.ones(1))
+    weights = model.init(jax.random.key(0), x, jnp.ones(1))
     def walked(grid):
         return sample(process.denoiser(model, weights, {}), x, solver=solver, times=grid, initial=(),
                       final_denoise=False, key=0, record=lambda x, state, denoised: x)[1]
