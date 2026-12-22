@@ -3,14 +3,13 @@ template metamorphic properties (causal prefix equivalence and decode split-coun
 
 import functools
 
-import hypothesis
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from attention_oracle import qkv
+from drawn_examples import given, settings, strategies
 from generation_support import INTERPRETS
-from hypothesis import strategies as st
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn import decode_geometry
@@ -218,8 +217,8 @@ def _causal_cut_masked(query, key, value, prefix):
     return jnp.where(mask, template.reference(query, key, value, cut), 0)
 
 
-@hypothesis.settings(max_examples=10, deadline=None)
-@hypothesis.given(prefix=st.integers(1, _META_Q - 1))
+@settings(max_examples=10, deadline=None)
+@given(prefix=strategies.integers(1, _META_Q - 1))
 def test_a_causal_calls_first_queries_are_the_call_cut_to_them(prefix):
     """Causal prefix invariance: first `prefix` queries of a whole causal call match the cut call."""
     limit = jnp.asarray(prefix, jnp.int32)
