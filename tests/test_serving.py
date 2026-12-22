@@ -1887,7 +1887,7 @@ def _check_pooled_tuning_dispatch(
     two-pass settled-only discovery preventing rank-local pick divergence across `_agreed_reach`
     (row 19118)."""
     from dew import _coordination
-    from dew.inference import serving_kernel
+    from dew.inference import serving, serving_kernel
     from dew.nn.kernels import tuning, tuning_run
 
     pooled_collectives: list[bool] = []
@@ -1907,13 +1907,19 @@ def _check_pooled_tuning_dispatch(
     def dispatch(over) -> list[tuple[bool, bool]]:
         return [(step.read_picks, step.pooled) for step in (over.decoding, over.admitting)]
 
-    assert dispatch(small_server._over) == [(True, False)] * 2
-    with pytest.MonkeyPatch.context() as spanning, small_server._context():
+    held, chosen_over = small_server._over, []
+
+    def layout_chosen(*_arguments, pooled: bool, **_named):
+        chosen_over.append(pooled)
+        return held.formats, held.chosen
+
+    assert dispatch(held) == [(True, False)] * 2
+    with pytest.MonkeyPatch.context() as spanning:
         spanning.setattr(small_server, "pooled", True)
-        weights = small_server._over.weights
-        over = small_server._programs(small_server.model,
-                                      small_server._shapes_over(small_server.model, weights), weights)
-    assert dispatch(over) == [(True, True)] * 2 and pooled_collectives == [True, True], pooled_collectives
+        spanning.setattr(serving, "resident_formats", layout_chosen)
+        over = small_server._programs(held.model, small_server._shapes_over(held.model, held.weights),
+                                      held.weights)
+    assert dispatch(over) == [(True, True)] * 2 and chosen_over == [True], chosen_over
 
     tuning._SETTLED_PICKS.clear()
     mp.setattr(_coordination, "pool_size", lambda: 2)
