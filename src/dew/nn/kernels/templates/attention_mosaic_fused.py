@@ -59,6 +59,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     batch_head,
     k_working_bytes,
     launch_grid,
+    rotary_stored,
     uses_anchor_key,
 )
 
@@ -519,7 +520,7 @@ class _FusedProgram(NamedTuple):
 
 
 def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout | None, *, walk: _Backward,
-                   rounded: bool) -> _FusedProgram:
+                   rounded: bool, key_rotary: tuple | None = None) -> _FusedProgram:
     """The queries-first fused backward's launch at `walk` (`_fused_launch`): `rounded`, dK/dV typed where
     they fit."""
     batch, queries, heads, width = query.shape
@@ -543,7 +544,7 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
     # A step of consumers sharing dQ holds its scores unsplit (`_Backward.overlapped`).
     walk = dataclasses.replace(walk, overlapped=not plan.shared)
     columns = width // consumers if plan.shared else width
-    leaves, treedef = jax.tree.flatten((spans, drop))
+    leaves, treedef = jax.tree.flatten((spans, drop, key_rotary))
     kv_shape = ((batch, kv_heads, keys_padded, width) if head_first(family, jnp.float32)
                 else (batch, keys_padded, kv_heads, width))
     shapes = [kv_shape] * 2
@@ -553,7 +554,7 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
         working_bytes=k_working_bytes(queries, width, value.shape[-1], query.dtype, dout.dtype, fused=True))
     def body(*refs, streams, after=None):
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
-        (spans_of, drop_of), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
+        (spans_of, drop_of, k_rotary_refs), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
         if grouped:
             dq_ref, dkv_ref, *refs = refs
             dk_ref, dv_ref = stacked.views([dkv_ref], groups)
@@ -606,6 +607,7 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
             # none of its keys sees masked whole); paired consumers' segments the same (`_walked_run`).
             dk, dv = walked_sums(walk, streams, views, (lo, hi), streamed, index, segments, shapes,
                                  scaled=staged_parts(query.dtype) > 1, common=summed)
+            dk = rotary_stored(family, dk, walk.key_rotary, k_rotary_refs, row, k_first)
             out_view = head_slice(family, row, key_head, pl.ds(k_first, block_k), dk_ref.dtype, width=width)
             outs = (dk_ref.at[out_view], dv_ref.at[out_view])
             finished = functools.partial(_fused_out, family, (dk, dv), outs, index, block_k, grouped=grouped,
@@ -630,7 +632,8 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
 
 @tuning.lowered_once(("walk",))
 def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
-                  drop: Dropout | None, folded: tuple | None = None, *, walk: _Backward
+                  drop: Dropout | None, folded: tuple | None = None, *, walk: _Backward,
+                  key_rotary: tuple | None = None
                   ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Queries-first fused backward launch returning fp32 dQ and dK/dV (typed when ungrouped and fitting):
     with `folded` (`(normalizer, centre)`, `attention_backward_algebra.folded_rows`) the folded fast form's
@@ -640,9 +643,10 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     family = walk.program.family
     rows = (peak, total, anchor, delta) if folded is None else (folded[0], folded[0], folded[1], folded[1])
     program = _fused_program(query, key, value, dout, spans, drop, rounded=walk.rounded,
-                             walk=walk if folded is None else dataclasses.replace(walk, folded=True))
+                             walk=walk if folded is None else dataclasses.replace(walk, folded=True),
+                             key_rotary=key_rotary)
     laid = tuple(head_layout(family, arr) for arr in (query, key, value, dout))
-    operands = (*laid, *rows, key_index, *jax.tree.leaves((spans, drop)))
+    operands = (*laid, *rows, key_index, *jax.tree.leaves((spans, drop, key_rotary)))
     dq, dk, dv = fused_called(program.launch, operands, (program.shapes, program.groups),
                               copies=walk.consumers if walk.interpret else 1, grouped=heads != kv_heads,
                               dq_shape=program.dq_shape)

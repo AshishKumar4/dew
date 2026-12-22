@@ -17,7 +17,6 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
-    stores,
     swizzling,
 )
 from dew.nn.kernels.templates.attention import Dropout
@@ -44,6 +43,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     walk_held,
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import (
+    RotarySpec,
     _Backward,
     _query_program,
     _query_tile_loaded,
@@ -54,6 +54,8 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     column_launches,
     kv_working_bytes,
     launch_grid,
+    rotary_stage_columns,
+    rotary_stored,
     walk_streams,
 )
 from dew.nn.kernels.templates.hooks import Side
@@ -76,14 +78,15 @@ def dq_sums(dq: jax.Array, keyed: jax.Array, rows, count: int) -> gradient.DqSum
 
 
 def _dq_allocations(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype,
-                    stages: int, params: tuple = ()) -> tuple[list, dict, list]:
+                    stages: int, params: tuple = (), *, query_rotary: RotarySpec | None = None
+                    ) -> tuple[list, dict, list]:
     """Scoped shared-memory, stream, and post-walk allocations for `_dq_launch`."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     # A family placing its products on a role reads dQ out of tensor memory a stage's columns at a time
     # (`placed.Tcgen05Placed.stored`): its stage that many columns.
     out_width = width // config.columns
     if family.places_on_role:
-        out_width = stores.staged_columns(out_width, (jnp.float32,))
+        out_width = rotary_stage_columns(query_rotary, out_width, jnp.float32)
     out = family.staged_memory((consumers, block_q, out_width), jnp.float32)
     after = [out] if stages_after_walks(family) else []
     scoped = [family.staged_memory((consumers, block_q, width), dtype),
@@ -222,18 +225,20 @@ def _placed_dq_step(walk: _Backward, stats: tuple, coords_of, params_of, tile, i
 
 
 def _dq_launch(query, key, value, dout, peak, prior, anchor, delta, key_index, spans: _Spans | None,
-               score_params: tuple, drop: Dropout | None, *, walk: _Backward):
+               score_params: tuple, drop: Dropout | None, *, walk: _Backward,
+               query_rotary: tuple | None = None):
     """Launch `_dq_columns` across `walk.program.tiles.columns` and join column shares."""
     return column_launches(
         walk.program.tiles.columns, (query.shape[-1],), DQ_KERNEL,
         lambda shares, name: _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index,
-                                         spans, score_params, drop, walk=walk, share=shares[0], name=name))
+                                         spans, score_params, drop, query_rotary, walk=walk, share=shares[0],
+                                         name=name))
 
 
 @tuning.lowered_once(("walk", "share", "name"))
 def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, spans: _Spans | None,
-                score_params: tuple, drop: Dropout | None, *, walk: _Backward, share: tuple[int, int],
-                name: str):
+                score_params: tuple, drop: Dropout | None, query_rotary: tuple | None, *, walk: _Backward,
+                share: tuple[int, int], name: str):
     """Unfinished dQ sums over key tiles (`gradient.dq_issued`), optional accurate `DqSums.keyed`, and rows
     for `dq_finish`, over column `share` `(first, count)`."""
     batch, queries, heads, width = query.shape
@@ -243,7 +248,7 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     pair, summed = consumers * block_q, walk.summed
     mass_only = walk.query_only and not walk.accurate
     rows_count = 1 if mass_only else len(DQ_ROWS) + 2 * sum(summed)
-    leaves, treedef = jax.tree.flatten((spans, score_params, drop))
+    leaves, treedef = jax.tree.flatten((spans, score_params, drop, query_rotary))
     group = heads // kv_heads
     grid, grid_names = launch_grid(
         family, heads, batch, queries // pair, "q_tiles", causal=walk.spec.form == "causal",
@@ -253,7 +258,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     def body(*refs, streams, after=None):
         (q_ref, k_ref, v_ref, do_ref, peak_ref, prior_ref, anchor_ref, delta_ref, index_ref), refs = (
             refs[:9], refs[9:])
-        (spans_of, score_refs, drop_of), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
+        (spans_of, score_refs, drop_of, q_rotary_refs), refs = (
+            treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):])
         dq_ref, refs = refs[0], refs[1:]
         keyed_ref, refs = (refs[0], refs[1:]) if walk.accurate else (None, refs)
         rows_ref, (q_smem, do_smem, *refs) = refs[0], refs[1:]
@@ -301,6 +307,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                     ((block_q, share[1]),) * (2 if walk.accurate else 1),
                     walk.interpret, first=counted))
             dq, *keyed = accumulated
+            dq = rotary_stored(family, dq, walk.query_rotary, q_rotary_refs, row, first,
+                               share_first=share[0])
             if lanes is not None:
                 residual, mass = residual.sum(axis=-1), mass.sum(axis=-1)
             rows = head_slice(family, row, head, pl.ds(first, block_q), dq_ref.dtype, width=dq.shape[1])
@@ -322,7 +330,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                         functools.partial(family.stream, streams, views, *streamed), issued)
 
     scoped, rings, after = _dq_allocations(family, program.tiles, width, value_width, query.dtype,
-                                           program.stages, params=param_types(map(Side, score_params, kinds)))
+                                           program.stages, params=param_types(map(Side, score_params, kinds)),
+                                           query_rotary=walk.query_rotary)
     products = placed_scratch(family, block_k, query.dtype, (), (share[1],))
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after),

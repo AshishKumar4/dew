@@ -46,6 +46,7 @@ from dew.nn.kernels.templates.attention import (
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side, lowers
 from dew.nn.precision import configured_precision, float32_einsum, two_product
 from dew.nn.residuals import Residual
+from dew.nn.rope import pullback_without_rotation, rotary_pullback
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates import attention_algebra as algebra
@@ -433,6 +434,24 @@ def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
                for kept in (False, True))
 
 
+def holds_backward_rotary(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
+                          hooks: Hooks) -> tuple[bool, bool]:
+    """Whether Mosaic backward stores absorb inverse-RoPE + scale pullback for `(hooks.query, hooks.key)`."""
+    natural, accurate = run_forms()
+    if accurate or generation.backend() != "gpu":
+        return False, False
+    q_rot, k_rot = rotary_pullback(hooks.query), rotary_pullback(hooks.key)
+    if q_rot is None and k_rot is None:
+        return False, False
+    if generation.kernel_named(generation.Choice.ATTENTION_MAINLOOP) not in (None, "mosaic"):
+        return False, False
+    from dew.nn.kernels.templates import attention_mosaic_scores
+
+    plain_hooks = dataclasses.replace(hooks, query=NO_HOOK, key=NO_HOOK, output=NO_HOOK)
+    return attention_mosaic_scores.backward_rotary_held(
+        query, key, value, spans, plain_hooks, natural=natural, query_rotary=q_rot, key_rotary=k_rot)
+
+
 @overload
 def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
              config: _Config, *, residuals: Literal[False]) -> jax.Array: ...
@@ -460,11 +479,29 @@ def rounded(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     return out if output.fn is None else output_hooked_rows(out, output.fn, output.sides).astype(query.dtype)
 
 
+def _hook_angles_live(operands: tuple, live: tuple) -> tuple[bool, bool]:
+    """Whether `operands[4]` (`Hooks`)'s query or key angle sides (`sides[-2:]`) carry live cotangents."""
+    live_set = frozenset(live)
+    hooks: Hooks = operands[4]
+    prefix = sum(len(jax.tree.leaves(op)) for op in operands[:4])
+    before_q = prefix + sum(len(jax.tree.leaves(field))
+                            for field in (hooks.score, hooks.initial, hooks.output, hooks.drop))
+    q_leaves = len(jax.tree.leaves(hooks.query))
+    q_angles = len(jax.tree.leaves(hooks.query.sides[-2:])) if len(hooks.query.sides) >= 2 else 0
+    q_live = any(idx in live_set for idx in range(before_q + q_leaves - q_angles, before_q + q_leaves))
+    before_k = before_q + q_leaves
+    k_leaves = len(jax.tree.leaves(hooks.key))
+    k_angles = len(jax.tree.leaves(hooks.key.sides[-2:])) if len(hooks.key.sides) >= 2 else 0
+    k_live = any(idx in live_set for idx in range(before_k + k_leaves - k_angles, before_k + k_leaves))
+    return q_live, k_live
+
+
 def _attend_backward(config: _Config, kept: tuple[Residuals | OutputResiduals, jax.Array | None],
                      operands: tuple, dout: jax.Array, live: tuple) -> tuple:
     """Compute cotangents for the live inputs of `attend`: an output hook's pulled back at fp32 from the input
     `_attend_forward` kept for it, then the attention's."""
     query, key, value, spans, hooks = operands
+    q_angles_live, k_angles_live = _hook_angles_live(operands, live)
     saved, before = kept
     output, hooks = hooks.output, dataclasses.replace(hooks, output=NO_HOOK)
     pulled_output = zero_from_primal(output)
@@ -476,6 +513,9 @@ def _attend_backward(config: _Config, kept: tuple[Residuals | OutputResiduals, j
         dout, pulled_output = pull(dout.astype(query.dtype))
     narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
     query_only = live == (0,)
+    q_rot = None if config.accurate else rotary_pullback(hooks.query, angles_live=q_angles_live)
+    k_rot = (None if config.accurate or query_only
+             else rotary_pullback(hooks.key, angles_live=k_angles_live))
     offset = None
     if config.stats:
         # A cotangent on the denominator takes `total` times it off D (`gradients`' `offset`); the held
@@ -484,31 +524,41 @@ def _attend_backward(config: _Config, kept: tuple[Residuals | OutputResiduals, j
         total = saved.total if isinstance(saved, OutputResiduals) else saved[1]
         offset = dtotal.astype(jnp.float32) * total.astype(jnp.float32)
 
+    fused_rotary: list[tuple[bool, bool]] = []
+
     def backward(cotangent):
-        return _backward(narrow_query, narrow_key, narrow_value, spans, hooks, cotangent, residuals=saved,
-                         scale=config.scale, natural=config.natural, accurate=config.accurate,
-                         rounded=config.operand_dtypes is None, query_only=query_only, interpret=False,
-                         offset=offset)
+        out, absorbed = _backward(narrow_query, narrow_key, narrow_value, spans, hooks, cotangent,
+                                  residuals=saved, scale=config.scale, natural=config.natural,
+                                  accurate=config.accurate, rounded=config.operand_dtypes is None,
+                                  query_only=query_only, interpret=False, offset=offset,
+                                  query_rotary=q_rot, key_rotary=k_rot, return_rotary=True)
+        fused_rotary.append(absorbed)
+        return out
 
     narrowed = not config.stats and narrow_query.dtype != dout.dtype
     grads = _by_range(backward, dout, narrow_query.dtype) if narrowed else backward(dout)
+    fused_q, fused_k = fused_rotary[0]
     if query_only:
         dq = grads.query if isinstance(grads, Gradients) else grads
         # Only q is live: no parameter gradient (including key prologue or initial state) may depend
         # on the omitted dK/dV walk. Differentiate the query prologue in its original units.
         if hooks.query.fn is not None:
-            def applied(q):
-                return prologued(q, hooks.query.fn, hooks.query.sides)
-            transformed, pull = jax.vjp(applied, narrow_query)
-            dq, = pull(dq.astype(transformed.dtype))
+            if fused_q:
+                dq, _ = pullback_without_rotation(narrow_query, hooks.query, dq)
+            else:
+                def applied(q):
+                    return prologued(q, hooks.query.fn, hooks.query.sides)
+                transformed, pull = jax.vjp(applied, narrow_query)
+                dq, = pull(dq.astype(transformed.dtype))
         return (dq.astype(query.dtype),)
     # The mainloops' gradients are of the query and key under their prologues, which each takes where it
     # loads them, of the operands as the forward took them (`narrowed`); the prologues' own pullbacks run
-    # here, in XLA, beside their neighbours, at those operands.
+    # here, in XLA, beside their neighbours, at those operands (skipping inverse RoPE + scale where the
+    # attention backward store already absorbed it).
     if not isinstance(grads, Gradients):
         raise TypeError("a full attention pullback must return its parameter gradients")
-    dquery, q_hook = _pulled(narrow_query, hooks.query, grads.query)
-    dkey, k_hook = _pulled(narrow_key, hooks.key, grads.key)
+    dquery, q_hook = _pulled(narrow_query, hooks.query, grads.query, rotary_absorbed=fused_q)
+    dkey, k_hook = _pulled(narrow_key, hooks.key, grads.key, rotary_absorbed=fused_k)
     sides = tuple(Side(grad if jnp.issubdtype(side.value.dtype, jnp.inexact)
                        else zero_from_primal(side.value), side.axes)
                   for side, grad in zip(hooks.score.sides, grads.score_params, strict=True))
@@ -569,10 +619,16 @@ def _lift(dout: jax.Array, dtype) -> jax.Array:
     return jax.lax.stop_gradient(power)
 
 
-def _pulled(operand: jax.Array, hook: Hook, cotangent: jax.Array) -> tuple[jax.Array, Hook]:
+def _pulled(operand: jax.Array, hook: Hook, cotangent: jax.Array, *,
+            rotary_absorbed: bool = False) -> tuple[jax.Array, Hook]:
     """Pull back the operand and its hook together, including integer sides' float0 tangents."""
     if hook.fn is None:
         return cotangent, NO_HOOK
+    if rotary_absorbed:
+        dx, d_weights = pullback_without_rotation(operand, hook, cotangent)
+        sides = (*(Side(dw, side.axes) for dw, side in zip(d_weights, hook.sides[:-2], strict=True)),
+                 *(zero_from_primal(side) for side in hook.sides[-2:]))
+        return dx, Hook(hook.fn, sides)
     _, pull = jax.vjp(lambda x, h: prologued(x, h.fn, h.sides), operand, hook)
     return pull(cotangent.astype(operand.dtype))
 
@@ -646,9 +702,22 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     return found
 
 
+@overload
+def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate, rounded,
+              interpret, query_only, offset=None, query_rotary=None, key_rotary=None,
+              return_rotary: Literal[True]) -> tuple[Gradients | jax.Array, tuple[bool, bool]]: ...
+
+
+@overload
+def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate, rounded,
+              interpret, query_only, offset=None, query_rotary=None, key_rotary=None,
+              return_rotary: Literal[False] = False) -> Gradients | jax.Array: ...
+
+
 @tuning.one_call
 def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate, rounded,
-              interpret, query_only, offset=None):
+              interpret, query_only, offset=None, query_rotary=None, key_rotary=None,
+              return_rotary: bool = False):
     walked_initial(hooks.initial)
     call = (query, key, value, spans, hooks, dout)
     form = {"scale": scale, "natural": natural, "accurate": accurate}
@@ -683,9 +752,17 @@ def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natura
 
     mainloop = _mainloop(mosaic, spans, hooks, lambda **check: triton()[0](**check), interpret=interpret)
     if mainloop == "mosaic":
+        from dew.nn.kernels.templates import attention_mosaic_scores
+
         op, ba, _ = admitted()
-        return op.run_bound(ba)
+        op, ba = attention_mosaic_scores.with_rotary_pullback(
+            op, ba, query_rotary=query_rotary, key_rotary=None if query_only else key_rotary)
+        out = op.run_bound(ba)
+        absorbed = (op.query_rotary is not None, op.key_rotary is not None)
+        return (out, absorbed) if return_rotary else out
     if mainloop == "triton":
-        return triton()[1]()
+        out = triton()[1]()
+        return (out, (False, False)) if return_rotary else out
     portable, plain = _plain()
-    return portable.backward(plain, *call, residuals=expanded(), rounded=rounded, offset=offset, **form)
+    out = portable.backward(plain, *call, residuals=expanded(), rounded=rounded, offset=offset, **form)
+    return (out, (False, False)) if return_rotary else out

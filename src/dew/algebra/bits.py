@@ -732,7 +732,7 @@ the stored layout's version: weights stored in it decode by this form alone."""
 E4M3_SCALE = BitTransform.placed(
     "e4m3-scale", 8, (0x87F00000,), {**{bit: (0, 20 + bit) for bit in range(7)}, 7: (0, 31)}, free=False)
 """A block scale's E4M3 code (the low byte of a 32-bit word) decoded into a float32 register, the code's value
-times 2^-120 (`E4M3_SCALE_OWED`): its fields placed where float32's own lie, mantissa at bits 20 to 22,
+times 2^-120: its fields placed where float32's own lie, mantissa at bits 20 to 22,
 exponent at 23 to 26, sign at 31. Its layout is fixed: a form may re-encode a format's codes, never its
 scales, which feed the GEMM template's promotion and epilogue as stored (algebra.md 7.4)."""
 
@@ -744,10 +744,6 @@ E4M3_SCALE_FORM = BitForm(
 """`E4M3_SCALE`'s form as `synthesized(E4M3_SCALE)` finds it, checked in: a right shift by 3, left shifts of
 the code by 20 and of that by 27 (on the FMA pipe), one masked XOR (2 issues on the busiest pipe, 4
 instructions, 2 live registers); its encoder the identity, its layout fixed."""
-
-E4M3_SCALE_OWED = 2.0 ** 120
-"""The factor `E4M3_SCALE`'s register owes its scale: the code's value is the register's float32 times
-2^120, restored exactly by integer exponent arithmetic (`float_bits.raised_exactly`)."""
 
 
 def scales_decoded(codes: jax.Array) -> jax.Array:

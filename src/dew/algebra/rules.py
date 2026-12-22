@@ -24,9 +24,6 @@ from dew._cache import ALGEBRA, Same
 from dew._rime.algebra import RuleSpec
 from dew.algebra import terms
 
-FACTS = "facts"
-"""Schedule name of the shape/dtype propagation ruleset in Rust `rime-algebra`."""
-
 CONTRACTED = {"mul": "fmul", "add": "fadd", "sub": "fsub"}
 """Fused multiply-add operation tags priced as one FMA instruction."""
 
