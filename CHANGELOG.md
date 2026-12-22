@@ -8,9 +8,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 ## Unreleased
 
 - Speculative decoding under a top-k drafts among exactly its `k` tokens, and holds those tokens' scores for
-  each candidate where it held the whole vocabulary's; a rejected candidate is replaced by a draw that
-  changes the target's own scores at those tokens alone. The law of the tokens is as it was; a seed's own
-  tokens may differ from an earlier version's.
+  each candidate where it held the whole vocabulary's, on a mesh that splits the vocabulary too; a rejected
+  candidate is replaced by a draw that changes the target's own scores at those tokens alone. The law of the
+  tokens is as it was; a seed's own tokens may differ from an earlier version's.
 - MiMo-V2.6's image processor takes an image as a path, a URL, base64 or its encoded bytes, as Inkling 2's
   does, turns a photo upright by its EXIF orientation, and lays a transparent image over white, each as
   vLLM loads one. It took only arrays and PIL images, and read a rotated photo on its side.
@@ -68,6 +68,14 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `Server.prepare` takes prompts as well as their lengths, compiles what a step admitting prompts of image
   groups, of block groups or of both runs, and compiles a `prefill_mesh`'s prefills without running any. A pool
   that grows behind the steps compiles the steps its waiting prompts need too.
+- A server over several processes that prefills on a mesh of its own copies each process's shards of its
+  weights and rows between that process's devices, at its start, at each reload and at each admission; and a
+  process reads the prefix pages and row states it keeps on its host off its own devices. Each sent every
+  array whole to every device and every host. On any mesh, a group's rows take and leave their kept states
+  without an exchange between the groups' devices.
+- `top_p` samples over a mesh whose Explicit axes split the rows, which JAX refused.
+- A server that reloads its weights with a `prefill_mesh` hands them to that mesh in the default layout, where
+  a GPU server that lays them out for its own steps handed them over as they lay, which the prefill refused.
 - `Server.from_task(prefill_mesh=...)` serves paged caches, reused prefixes and prompts in pieces, sampled or
   speculative, where it took only whole prompts over a dense cache: a piece is lent what its row holds on the
   decoding mesh and hands back the pages it wrote.
@@ -90,7 +98,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   it, or as the device reclaims it, with the row state and the drafter's keys it is read with, and a later
   request reads it back before it is seated, on this server or the next over the same model and weights.
   Files are named by what computed them, so other weights, settings or code read none of them; a missing or
-  damaged one is computed again.
+  damaged one is computed again. Servers that share a directory hold it to the smallest `store_bytes` any of
+  them names while they run, and one that waits for a read holds up no other server of its `Engine`. A kind
+  of your own that an `Engine` serves states `Kind.awaiting`, False where it never waits.
 - A served step that reads fewer slots than its cache holds runs with DeepSeek V3.2's sparse latent attention
   over pages and with a QSA model under an adapter over a dense cache, neither of which had a trace, and
   scores GLM-5.3-Flash's pools over those slots alone: a layer's selection is formed over the slots its keys

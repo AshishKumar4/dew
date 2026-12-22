@@ -86,8 +86,9 @@ import itertools
 import logging
 import threading
 import time
+import weakref
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from typing import Literal
 
@@ -102,9 +103,9 @@ from jax.typing import ArrayLike
 from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
-from dew.collective import collective_host, pinned_get
+from dew.collective import pinned_get
 from dew.inference.engine import Waiting, checked, normalized, reloaded, settled
-from dew.inference.prefix_store import Kind, Opening, next_read, store_identity
+from dew.inference.prefix_store import Kind, Opening, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
     DenseKV as DenseKV,
@@ -127,7 +128,7 @@ from dew.inference.serving_kernel import (
     split_donated,
 )
 from dew.inference.serving_keys import row_seed
-from dew.inference.serving_moves import Places, abstract, held_here, padded, row_groups, without
+from dew.inference.serving_moves import Places, abstract, by_group, held_here, row_groups, without
 from dew.inference.serving_programs import Programs
 from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import cut_piece, shorter
@@ -240,6 +241,10 @@ class Server:
         self._waiting: Waiting[Row] = Waiting("the server stopped after a device check failed")
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
+        self._stirred = threading.Event()
+        """Set by whatever a step may find something to run after (`_stir`), cleared as each step begins."""
+        self._stalled = False
+        """Whether the last step had nothing to run while a waiting request read its prefix (`awaiting`)."""
         self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
         self._rows: dict[int, Row] = {}
         self._pending: tuple[checkify.Error, Draws | None] | None = None
@@ -396,8 +401,11 @@ class Server:
         the weights before."""
         if opening is not None:
             opening.store.use(opening)
+            # Weakly, so a read under way keeps no server that is dropped.
+            opening.store.read_ended = functools.partial(_read_ended, weakref.ref(self))
             for row in list(self._waiting.queue):
                 row.fetch = None
+            self._stir()
 
     def release(self) -> None:
         """Free what the server holds on its devices between uses, as a rollout engine beside a trainer
@@ -447,13 +455,13 @@ class Server:
         """The (slot, entry) pairs the next call restores before it runs: rows seated after a prefix, up
         to every slot, whether or not their first piece goes in that call."""
         self._captures: list[tuple[int, int]] = []
+        """The (slot, entry) pairs whose state the last call left at a kept boundary."""
         self._dropped: Counter[Ticket] = Counter()
         """Each request cancelled while it waited whose continuations are not all dropped yet: how many are
         (`_seat`)."""
         self._gathering: dict[Ticket, dict[int, Generation[np.ndarray]]] = {}
         """Each request drawing several continuations whose rows are not all finished: their generations
         by continuation (`_finish`)."""
-        """The (slot, entry) pairs whose state the last call left at a kept boundary."""
         self._finished: list[tuple[int, int]] = []
         """The (slot, entry) pairs keeping a finished row's state at its history's end (`PagedRows.finished`),
         which the next step keeps before anything reads or moves an entry: a continuation it seats restores
@@ -477,8 +485,8 @@ class Server:
             def store(path, leaf):
                 # Each entry where a slot's row is: a run's bank holds its layers first (`row_axis`).
                 axis = row_axis(path)
-                return jax.device_put(jnp.zeros((*leaf.shape[:axis], entries, *leaf.shape[axis + 1:]),
-                                                leaf.dtype), leaf.sharding)
+                return jnp.zeros((*leaf.shape[:axis], entries, *leaf.shape[axis + 1:]), leaf.dtype,
+                                 device=leaf.sharding)
 
             self._states = jax.tree_util.tree_map_with_path(
                 store, prefix_rows(joined(self._resident, self._carried).decoder))
@@ -678,6 +686,24 @@ class Server:
         """Whether a request waits or runs, or a call's draws wait to be read."""
         return bool(self._waiting.queue or self._rows or self._pending is not None)
 
+    @property
+    def awaiting(self) -> bool:
+        """Whether the last step found nothing to run while the store reads a waiting request's prefix, and
+        nothing stirred the server since: a read's end, a submission or a withdrawal does, and calls
+        `arrived`."""
+        return self._stalled and not self._stirred.is_set()
+
+    def wait_for_reads(self) -> None:
+        """Return once a step may find something to run: at once, but where the server is `awaiting` a read.
+        For a loop that steps this server alone; an engine turns to its other kinds."""
+        if self.awaiting:
+            self._stirred.wait()
+
+    def _stir(self) -> None:
+        """Say that a step may find something to run."""
+        self._stirred.set()
+        self.arrived()
+
     def reload(self, variables: Variables, progress: Progress | None = None, *,
                borrowed: bool = False) -> None:
         """Install a new snapshot before the next step. Serialize this call with `step`. Shapes,
@@ -774,11 +800,15 @@ class Server:
         drawing nothing more from that step and its pages back before any request seated after reads them
         (`_retired`), its ticket settled with `CancelledError` (row 17628: a rollout its scheduler cancelled
         kept its slot and its pages to its budget's end). A finished request is left as it is."""
-        if ticket.done() or ticket.cancel():
+        if ticket.done():
+            return
+        if ticket.cancel():
+            # A step drops it from the queue, its prefix read or not.
+            self._stir()
             return
         with self._withdrawal:
             self._withdrawing.setdefault(ticket, CancelledError("the request was withdrawn while it ran"))
-        self.arrived()
+        self._stir()
 
     def _enqueued(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array,
                   fold: int, adapter: str | None = None, passes: int | None = None) -> Ticket:
@@ -799,7 +829,7 @@ class Server:
                     self._waiting.append(row)
                 else:
                     self._waiting.check()
-        self.arrived()
+        self._stir()
         for row in rows:
             if not row.budget:
                 self._finish(row, terminated=False)
@@ -924,7 +954,10 @@ class Server:
 
     def step(self) -> None:
         """Advance the running rows, seat new ones and resolve finished requests. One thread owns
-        stepping. The previous call's device results can overlap the current call."""
+        stepping. The previous call's device results can overlap the current call. It waits for no read of
+        the prefix store: where nothing else is left to do it returns, `awaiting` one."""
+        self._stirred.clear()
+        self._stalled = False
         while True:
             (pending, _), said = self.programs.agreed("serving step", self._seated, lambda held: held[1])
             retired = sorted({slot for held in said for slot in held["retired"]})
@@ -951,10 +984,11 @@ class Server:
             holding = any(held["holding"] for held in said)
             if not (holding or any(held["retiring"] for held in said)):
                 # Work is left that no seating took (a request queued after the seating read the queue, or one
-                # whose prefix the store is reading) and no slot a step frees: the next step seats it, no call
-                # driving no row (row 17725's review).
+                # whose prefix the store is reading) and no slot a step frees: a later step seats it, no call
+                # driving no row (row 17725's review), once something stirs the server (`awaiting`).
                 self._settle()
-                next_read(row.fetch for row in list(self._waiting.queue))
+                self._stalled = any(row.fetch is not None and not row.fetch.ready
+                                    for row in list(self._waiting.queue))
                 return
             # Requests wait, and no row runs anywhere, the slots they would take held only until the last
             # call's draws there are read or a finished row's state is kept: read them, keep those states,
@@ -995,10 +1029,10 @@ class Server:
             self._copied("page", booked)
             # A state giving way goes to the host, and one a seated row reads comes back, before restores.
             self._copied("state", booked)
-            if restores:
+            for slots, entries in self._by_group(restores, self.slots // self.groups, 0):
                 self._resident, self._carried = self.programs.movers["restored"](
-                    self._resident, self._carried, self._states, *padded(restores, self.slots, 0))
-                self._restores = []
+                    self._resident, self._carried, self._states, slots, entries)
+            self._restores = []
             if any(held["tables"] for held in booked):
                 self._resident, self._carried = self.programs.movers["written_tables"](
                     self._resident, self._carried, *self.programs.placed(tables))
@@ -1007,10 +1041,8 @@ class Server:
                 row.held = row.due
             error, (self._resident, self._carried, draws) = self.programs.run(
                 call, self.variables, self._resident, self._carried)
-            if captures:
-                self._states = self.programs.movers["captured"](
-                    self._states, self._resident, self._carried, *padded(captures, self.admission, 1))
-                self._captures = []
+            self._capture(captures)
+            self._captures = []
         self.programs.extent = max(held["reach"] for held in said)
         if ahead := max(held["ahead"] for held in said):
             self.programs.compile_ahead(ahead, self._sizes_said(said))
@@ -1029,14 +1061,25 @@ class Server:
 
     def _kept_states(self, finished: list[tuple[int, int]]) -> None:
         """Keep each finished row's state at the entry its history names (`finished`, every process's `(slot,
-        entry)`, `_kept_history`), an admission's width of them a call of the capture's one program, and free
-        the slots their capture held (`_holding`)."""
-        for start in range(0, len(finished), self.admission):
-            self._states = self.programs.movers["captured"](
-                self._states, self._resident, self._carried,
-                *padded(finished[start:start + self.admission], self.admission, 1))
+        entry)`, `_kept_history`), and free the slots their capture held (`_holding`)."""
+        self._capture(finished)
         self._finished = []
         self._holding.clear()
+
+    def _capture(self, pairs: Sequence[tuple[int, int]]) -> None:
+        """Keep the state of each of `pairs`' slots at its entry, every process's, an admission's width of a
+        group's a call of the capture's one program."""
+        for slots, entries in self._by_group(pairs, self.admission // self.groups, 1):
+            self._states = self.programs.movers["captured"](
+                self._states, self._resident, self._carried, slots, entries)
+
+    def _by_group(self, pairs: Sequence[tuple[int, int]], count: int, dropped: int
+                  ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """`pairs`, (slot, entry) each, as the programs that move row states take them (`by_group`)."""
+        if not pairs:
+            return iter(())
+        assert isinstance(self.rows, PagedRows), "a state moves where rows keep one"
+        return by_group(pairs, self.groups, self.slots // self.groups, self.rows.states, count, dropped)
 
     def _stopped(self, slots: list[int]) -> None:
         """The device's `slots`, every process's retired rows' (`_retired`), drawing nothing more from the
@@ -1045,7 +1088,8 @@ class Server:
         carried = self._carried
         held = np.zeros(carried.active.shape, bool)
         held[slots] = True
-        stopped = jax.device_put(held, carried.active.sharding)
+        # Every process made the same, which `jax.device_put` onto a pool's mesh would exchange to check.
+        stopped = jax.make_array_from_callback(held.shape, carried.active.sharding, lambda part: held[part])
         decoder = carried.decoder
         if decoder.pending is not None:
             decoder = dataclasses.replace(decoder, pending=jnp.where(stopped, -1, decoder.pending))
@@ -1086,17 +1130,16 @@ class Server:
                 self._states = self.programs.movers[writing](self._states, places, held)
 
         def home(leaves: Variables) -> Sequence[np.ndarray]:
-            # A pool's places come home with every process agreeing; a server of one process's alone.
-            return (jax.tree.leaves(collective_host(leaves, phase=f"the prefix cache's {kind}s"))
-                    if self.pooled else pinned_get(jax.tree.leaves(leaves)))
+            held = jax.tree.leaves(leaves)
+            return [held_here(leaf) for leaf in held] if self.pooled else pinned_get(held)
 
         if kind == "page":
             shapes = page_shapes(self._resident, self._carried, rows.width)
         else:
             assert self._state_shapes is not None, "a state moves where rows keep one"
             shapes = entry_shapes(self._state_shapes, rows.width)
-        self._places[kind].move(out, back, rows.pages[0].pool if kind == "page" else rows.states, read=read,
-                                home=home, write=write, shapes=shapes, placed=self.programs.placed)
+        self._places[kind].move(out, back, read=read, home=home, write=write, shapes=shapes,
+                                placed=self.programs.placed)
 
     def run(self) -> None:
         """Step until every queued and running request has resolved. A step that fails stops the server:
@@ -1104,6 +1147,7 @@ class Server:
         try:
             while any(self.programs.agreed("serving run", self._busy, bool)[1]):
                 self.step()
+                self.wait_for_reads()
             self._settle()
         except BaseException as failure:
             self.fail(failure)
@@ -1678,6 +1722,12 @@ def _counted(n: int) -> int:
     if type(n) is not int or n < 1:
         raise ValueError("n must be a positive integer number of continuations")
     return n
+
+
+def _read_ended(server: weakref.ref[Server]) -> None:
+    """Stir `server`, a read of its prefix store ended (`Server._stir`), where it is not gone."""
+    if (held := server()) is not None:
+        held._stir()
 
 
 def _nothing() -> None:
