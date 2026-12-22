@@ -22,7 +22,7 @@ from port_support import row_names_port
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, widened, with_gradients
 from sharded import assert_runs_per_shard
 
-from dew.nn.kernels import fla_gdn, fla_kda, generation, mamba_ssd, recurrence_chunk, tuning
+from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, mamba_ssd, recurrence_chunk, tuning
 from dew.nn.kernels.recurrence_chunk import fla_rule
 from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.linear import GatedDeltaNet
@@ -147,7 +147,8 @@ def test_a_port_call_reads_its_decay_prefix_in_the_templates_words_and_form(per_
           jax.default_matmul_precision(precision), tuning.seen() as launches):
         jax.eval_shape(jax.grad(loss, argnums=tuple(range(5))), q, k, v, g, beta)
     cumulated = [launch.arguments.arguments for launch in launches
-                 if launch.op.NAME == "cumulated" and not launch.arguments.arguments["reverse"]]
+                 if isinstance(launch.op, chunked_launch.ChunkLocalCumsum)
+                 and not launch.arguments.arguments["reverse"]]
     assert [1 + held["compensated"] for held in cumulated] == [words], cumulated
     lows = [launch.arguments.arguments["g_lo"] for launch in launches if "g_lo" in launch.arguments.arguments]
     assert lows and all((low is not None) == separated for low in lows), [launch.op for launch in launches]
