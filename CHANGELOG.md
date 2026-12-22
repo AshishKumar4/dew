@@ -642,6 +642,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   states a field as another type (a string for a boolean, an interpolation mode the tower does not compute) or a
   tensor's name only resembles one the component holds. Such a config was read as whatever its value was taken
   for, and such a tensor was loaded onto a leaf it does not name.
+- `Pretrained.load` refuses what a source cannot serve before it fetches a weight: packed weights, modeling
+  overrides or DEX on a diffusion pipeline, packed weights on a release that states no quantization, or a
+  source of another kind than the class it is called on. `max_seq_len` on a pipeline and `text_only` with the
+  transformers fallback were ignored and are refused. A `CompositeSource` names its bundle's class (`kind`),
+  which a source kind registered outside Dew must state.
 - `Decide.compile_scoring` is gone: compile the passes a workload runs with `Decide.compile_passes`, or a
   server's queue with `ScoringServer.compile_waiting`.
 - Dew requires its JAX build 0.12.0.1.post97 and its CUDA and PJRT plugins 0.12.0.1.post96 (post81's until now). A
