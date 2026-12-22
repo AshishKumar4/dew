@@ -156,13 +156,16 @@ def shorter(size: AdmittedSize, least: int, known: Mapping[AdmittedSize, Sequenc
     moves from step to step comes to a handful of programs. What a mesh places grows with the tokens by what
     two widths say, and in proportion to them where one alone is known: a workspace that is mostly the rows
     that draw, as on a server's own devices beside a prefill mesh, is not cut for in vain, width after width.
-    Where none comes to fit, `least`, the shortest piece there is, which a step then judges by its own
-    program; and None where it is that one already."""
+    A piece that goes on is lent as many slots as its row holds, so each kind is read by its own, one that
+    goes on by those lent no more than it. Where none comes to fit, `least`, the shortest piece there is,
+    which a step then judges by its own program; and None where it is that one already."""
     width = size.piece.width
     if width <= least:
         return None
-    lone = sorted((held for held in known if held.rows == 1 and held[2:] == size[2:]),
-                  key=lambda held: (abs(held.piece.width - width), held))
+    smaller = smaller_sizes(size, known)
+    alike = [held for held in known if held.rows == 1 and held[2:] == size[2:]
+             and held.piece.continues == size.piece.continues and held.piece.slots <= size.piece.slots]
+    lone = sorted(alike or smaller, key=lambda held: (held != size, abs(held.piece.width - width), held))
     first, second = lone[0], next((held for held in lone if held.piece.width != lone[0].piece.width), None)
 
     def fits(cut: int) -> bool:
@@ -174,6 +177,6 @@ def shorter(size: AdmittedSize, least: int, known: Mapping[AdmittedSize, Sequenc
                 return False
         return True
 
-    passing = min((held.piece.width for held in lone if least_times(known[held]) < 1), default=width)
+    passing = min((held.piece.width for held in smaller if least_times(known[held]) < 1), default=width)
     cuts = (1 << power for power in range((min(width, passing) - 1).bit_length() - 1, -1, -1))
     return next((cut for cut in cuts if cut > least and fits(cut)), least)
