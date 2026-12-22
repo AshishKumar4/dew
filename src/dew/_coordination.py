@@ -13,6 +13,7 @@ reads none of.
 from __future__ import annotations
 
 import atexit
+import collections
 import contextlib
 import hashlib
 import itertools
@@ -302,7 +303,24 @@ def agreement_patience(seconds: float) -> None:
         raise ValueError(f"an agreement's patience is a positive number of seconds, not {seconds!r}")
     _patience_seconds = seconds
 
-_agreements = itertools.count()
+_agreements: collections.defaultdict[str | None, Iterator[int]] = collections.defaultdict(itertools.count)
+"""The rounds each stream of agreements has met at (`_round`), the pool's own (None) and each named one."""
+_stream = threading.local()
+"""The stream this thread agrees in (`agreeing_apart`), as its `name`."""
+
+
+@contextlib.contextmanager
+def agreeing_apart(stream: str) -> Iterator[None]:
+    """Within the block, this thread's agreements are `stream`'s own rounds, numbered apart from the pool's
+    and from every other stream's, so work beside the main thread's (a program compiled behind a server's
+    steps) agrees while that thread does, whichever of them meets first on each rank. Every rank runs the same
+    agreements of a stream in the same order, one thread at a time, as it does the pool's. A failure is the
+    process's, heard on any stream (`publish_failure`)."""
+    held, _stream.name = getattr(_stream, "name", None), stream
+    try:
+        yield
+    finally:
+        _stream.name = held
 
 
 def agree_process_phase(error: BaseException | None, *, phase: str,
@@ -430,10 +448,13 @@ def _round(word: str, phase: str) -> list[str]:
     others waiting there rather than inside an execution, which the pool's
     bound (`dew.training.runtime.EXECUTION_TIMEOUT`) would end, and no device
     computation runs, so a round costs a few round trips to process 0 at any
-    pool size (`docs/performance.md`).
+    pool size (`docs/performance.md`). A round is the next of the thread's
+    stream (`agreeing_apart`), its number and its place in the service the
+    stream's own.
     """
-    client, number = _client(), next(_agreements)
-    directory, patience = f"dew/agreement/{number}", int(_patience_seconds * 1000)
+    client, stream = _client(), getattr(_stream, "name", None)
+    place = f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
+    directory, patience = f"dew/agreement/{place}", int(_patience_seconds * 1000)
     client.key_value_set(f"{directory}/{jax.process_index()}", word)
     with _watched(directory, phase):
         client.wait_at_barrier(directory, patience)

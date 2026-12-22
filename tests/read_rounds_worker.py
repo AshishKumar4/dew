@@ -54,16 +54,53 @@ def read_rounds(args) -> dict:
                            loading=Loading(workers=0))
             flags.update(validation=Pipeline(Memory(rows(BATCH))).batch(BATCH),
                          cooldowns=Cooldowns(at=(steps,), length=steps))
-        before = next(_coordination._agreements)
+        before = next(_coordination._agreements[None])
         state = trainer.fit(data, log_every=10 * steps, **flags)
         assert int(state.step) == 2 * steps, (kind, int(state.step))
-        return next(_coordination._agreements) - before - 1
+        return next(_coordination._agreements[None]) - before - 1
 
     return {kind: [rounds(kind, steps) for steps in (args.steps, 2 * args.steps)]
             for kind in ("global", "whole", "map", "cooldown")}
 
 
-MODES = {"read_rounds": read_rounds}
+def streams(args) -> dict:
+    """What each of two threads of a rank hears in `--steps` agreements, the main thread's and one agreeing
+    apart (`agreeing_apart`) beside it, the threads meeting their rounds in the other order on each rank:
+    rank 0's main thread waits until the other waits at a round, and rank 1's other until the main one
+    does."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    import jax
+
+    from dew import _coordination
+
+    rank, main = jax.process_index(), threading.get_ident()
+
+    def met(thread: int, done=lambda: False) -> None:
+        while thread not in _coordination._waiting and not done():
+            time.sleep(0.001)
+
+    def apart(step: int) -> list:
+        if rank == 1:
+            met(main)
+        with _coordination.agreeing_apart("beside"):
+            return _coordination.from_every_process(["beside", rank, step])
+
+    heard: dict[str, list] = {"main": [], "beside": []}
+    with ThreadPoolExecutor(1) as pool:
+        other = pool.submit(threading.get_ident).result()
+        for step in range(args.steps):
+            held = pool.submit(apart, step)
+            if rank == 0:
+                met(other, held.done)
+            heard["main"].append(_coordination.from_every_process(["main", rank, step]))
+            heard["beside"].append(held.result())
+    return heard
+
+
+MODES = {"read_rounds": read_rounds, "streams": streams}
 
 
 def main(argv=None) -> None:

@@ -1946,6 +1946,19 @@ def test_a_pools_reads_after_its_first_agree_nothing_where_no_share_can_run_out_
 
 
 @pytest.mark.distributed
+def test_a_thread_agreeing_apart_hears_its_own_rounds_whichever_thread_meets_first_on_each_rank(tmp_path):
+    """Two threads of each of two processes agree at once, one in a stream of its own (`agreeing_apart`), as a
+    server compiling behind its steps does: rank 0's second thread meets each round before its main one, and
+    rank 1's after it. Each hears both ranks' words of its own rounds, in order, where one count of the
+    rounds paired a thread's with the other's."""
+    steps = 3
+    reports = run_pool("streams", tmp_path / "streams", 2, script=READ_ROUNDS, timeout=300, steps=steps)
+    said = {name: [[[name, rank, step] for rank in range(2)] for step in range(steps)]
+            for name in ("main", "beside")}
+    assert reports == [said, said], reports
+
+
+@pytest.mark.distributed
 def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_path):
     """Each process opens its own stream over its own copy of the corpus, reads
     its batches on its own prefetch thread and lists the checkpoints itself.
