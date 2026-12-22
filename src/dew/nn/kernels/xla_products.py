@@ -242,10 +242,8 @@ def _transposed_meaning(tokens: jax.Array, matrices: jax.Array, group_sizes: jax
     matrices' each group's cotangent rows contracted with its rows into `[groups, width, depth]`
     (`_contracted_rows`), placed as the matrices are. JAX's own transpose of the ragged dot formed the
     matrices' `[groups, depth, width]` and swapped it after: a standalone transpose of a stack, which XLA:TPU
-    compiling a reference as written lowers none of, the matrices' placement given to its swapped axes first
-    (a width an Explicit axis splits placed on the depth, refused where the axis does not divide it; row
-    19496). Each sum the work dtype's and rounded once to its operand's dtype; every order a contraction of
-    two of the three."""
+    compiling a reference as written lowers none of (row 19496). Each sum the work dtype's and rounded once to
+    its operand's dtype; every order a contraction of two of the three."""
     rows_dtype, matrices_dtype = tokens.dtype, matrices.dtype
     placed = ragged_placement(((matrices, 0), (matrices, 1), (matrices, 2)), group_sizes)
 

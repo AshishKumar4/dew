@@ -210,10 +210,9 @@ PLACEMENTS = {"split": "a two-device explicit mesh, the bank split by its width"
 def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_lies(compute):
     """A grouped GEMM over a `[groups, width, depth]` stack an Explicit axis splits along its width, its
     reference route's reverse derivative of its forward one (`xla_products.xla_ragged_dot`'s transposed read,
-    alone or in its protected projection, `portable_projection`): the stack's gradient placed as the stack is,
-    each bit the swapped stack's read gives. JAX's own transpose of the ragged dot gave the stack's placement
-    to its `[groups, depth, width]` before swapping it, the width's axis on a depth of 3 it does not divide
-    (row 19496)."""
+    alone or in its protected projection, `portable_projection`): the stack's gradient, which its transpose
+    forms in the stack's own order (row 19496), placed as the stack is, a depth of 3 its axis does not divide,
+    each bit the swapped stack's read gives."""
     mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
     sizes = jnp.asarray([5, 0, 7], jnp.int32)
     rng = np.random.default_rng(19496)
