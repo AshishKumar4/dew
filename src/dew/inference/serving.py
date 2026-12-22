@@ -657,7 +657,6 @@ class Server:
                 progress=task.progress, prefill_mesh=prefill_mesh, n=task.n,
             )
 
-    @property
     @functools.cached_property
     def _held_tables(self) -> HeldRows:
         """The host tables the weights hold, padded past their own rows or not, which a reload hands at any
