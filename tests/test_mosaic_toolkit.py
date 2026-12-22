@@ -219,6 +219,9 @@ def test_a_programs_register_split_holds_within_its_launch(target):
                            for budget in budgets), (weights, floor, budgets)
         # A reader's 64 of 144 beside a lowered 160, split as the ratio it states (floats gave 136 and 56).
         assert resources.role_registers((1, 1, 64 / 144, 0), floor=160) == (144, 144, 64, 160)
+        # A reader's 40 of 264: its consumer capped at the ceiling, it takes all 56 the pool has left (a share
+        # rounded before its weight left it 48, and 8 of a thread's registers to nobody).
+        assert resources.role_registers((1, 40 / 264, 0), floor=200) == (248, 56, 200)
         with pytest.raises(ValueError):
             resources.role_registers((1, 1, 0.1, 0))
 
