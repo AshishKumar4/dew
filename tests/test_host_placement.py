@@ -415,14 +415,14 @@ def test_a_held_back_update_with_an_infinite_injected_bound_on_the_host_trains_a
 
 
 TABLES = {"engram": {}, "per-layer embedding": {"ple_conv_kernel_size": 2, "table_parts": 2},
-          "stacked engrams": {"layer_ids": (1, 2), "num_embeddings": (168, 168)}}
+          "two engrams": {"layer_ids": (1, 2), "num_embeddings": (168, 240)}}
 """The lookup layers whose tables a layout may keep on the host: one table whole, one in two parts, and two
-alike layers' that a scanned run stacks."""
+layers' of their own sizes, which no scanned run stacks."""
 
 
 def looked_up_model(kind: str, dtype="float32"):
     """A decoder of three layers whose second looks n-grams up in a table of its own (and its third, where
-    `kind` stacks two), its weights, those with the tables alone in host memory, as `Layout.host_parameters`
+    `kind` names two), its weights, those with the tables alone in host memory, as `Layout.host_parameters`
     names them, and the tables' paths."""
     from flax.traverse_util import flatten_dict, path_aware_map
 
@@ -461,7 +461,7 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     from flax.traverse_util import flatten_dict
 
     model, variables, hosted, tables = looked_up_model(kind)
-    entries = flatten_dict(variables["params"])[tables[0]].size
+    entries = min(flatten_dict(variables["params"])[table].size for table in tables)
     greedy = Sampling(temperature=0.0)
     resident, served = (Server.from_task(TextGeneration(model, held, sampling=greedy), slots=2, capacity=32)
                         for held in (variables, hosted))
@@ -480,8 +480,7 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     for mine, theirs in zip(drawn(served), before, strict=True):
         np.testing.assert_array_equal(mine, theirs)
     on_host = [path for path, kept in kinds(served).items() if kept == "pinned_host"]
-    # Two layers' tables may lie in one bank, as their other weights do.
-    assert kinds(served).keys() == kinds(resident).keys() and 1 <= len(on_host) <= len(tables), on_host
+    assert kinds(served).keys() == kinds(resident).keys() and len(on_host) == len(tables), on_host
 
     tokens = jnp.asarray(prompts[0])[None]
     traced = jax.make_jaxpr(model.apply)(hosted, tokens)
