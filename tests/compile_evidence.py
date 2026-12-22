@@ -29,8 +29,6 @@ from typing import NamedTuple
 
 from tool_support import load
 
-from dew._files import written_once
-
 records = load("records", "tools/armada")
 
 SCHEMA = 2
@@ -43,8 +41,8 @@ WRITE_TOKEN, READ_TOKEN = "DEW_XLA_CACHE_TOKEN", "DEW_XLA_CACHE_READ_TOKEN"
 """The test cache's tokens: a run that may write keeps what it makes; one that may only read reads."""
 
 
-# Only compile artifacts use this spool. Result epochs, verdicts, and required evidence keep their own
-# publication rules. Within a task an immutable key can be sealed by any compiler thread or child.
+# Each record is left for the node's agent where one publishes this task's (`records.left`). Within a task an
+# immutable key can be sealed by any compiler thread or child.
 class Publications:
     def __init__(self):
         self.queued = 0
@@ -53,17 +51,10 @@ class Publications:
 
     def put(self, key: str, token: str, body: bytes) -> None:
         try:
-            artifacts = os.environ.get("ARMADA_ARTIFACTS")
-            owned_store = os.environ.get("DEW_COMPILE_OUTBOX_STORE")
-            if artifacts and owned_store and owned_store == os.environ.get("DEW_XLA_CACHE_URL"):
-                target = Path(artifacts, "compile-cache-outbox", key)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                written_once(target, body)
-            else:
-                # A non-fleet tool has no agent/outbox. One bounded request, never a cross-kernel circuit.
-                ok = records.written(key, token, body, tries=1, until=time.monotonic() + 1)
-                if not ok:
-                    raise OSError("optional store unavailable")
+            # A non-fleet tool has no agent/outbox. One bounded request, never a cross-kernel circuit.
+            if not records.left(key, body) and not records.written(key, token, body, tries=1,
+                                                                   until=time.monotonic() + 1):
+                raise OSError("optional store unavailable")
         except (OSError, ValueError, records.Unread) as error:
             with self.lock:
                 self.skipped += 1
