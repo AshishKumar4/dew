@@ -1579,6 +1579,9 @@ class CausalSelfAttention(nn.Module):
                             kept=x.size * x.dtype.itemsize)
             return masking._replace(runs=bits)
 
+        # The call as it came where every window is visible: its decode route tells its mask by identity
+        # (`_attended`).
+        whole = masking
         if store is not None:
             # A selection written out as a mask (a layer some interceptor watches, an adapter's; one whose
             # weights are observed or biased), as wide as the slots its keys are read at.
@@ -1591,7 +1594,7 @@ class CausalSelfAttention(nn.Module):
         visible = jnp.broadcast_to(visible, (B, 1, S, keys.shape[1]))[:, 0]
         selected = qsa_selection(self.qsa, query, keys, visible, turn, self.indexer)
         if all_visible:
-            return masking
+            return whole
         kernel = self._mask_kernel(masking.query, masking.key, decode)
         return masking._replace(mask=selected[:, None], causal=False, window=None, documents=None,
                                 max_segments=None, valid=None, runs=None, groups=_Groups(), cursor=None,
