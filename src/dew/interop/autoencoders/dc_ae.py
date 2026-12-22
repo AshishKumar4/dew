@@ -5,29 +5,15 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from pathlib import Path
-from typing import TYPE_CHECKING
-
-import jax
-import jax.numpy as jnp
 
 from dew import _records
 from dew._records import JSON
-from dew.batch import Variables
-from dew.interop.components import bind_component
 from dew.interop.config_records import NativeFields
 from dew.interop.layouts import config_fields
-from dew.interop.unread import Stored
 from dew.interop.weights import indexed_path
 from dew.nn.autoencoders.dc_ae import ACTIVATIONS, DCAE, DCAutoencoder
 
-from .common import published_source
-
-if TYPE_CHECKING:
-    from dew.interop.streaming import WeightLayout
-
-PUBLISHED = ("AutoencoderDC",)
-"""The `_class_name` a published AutoencoderDC's config states."""
+from .common import PublishedAutoencoder
 
 
 def _per_level(config: Mapping[str, object], name: str, levels: int) -> tuple[JSON, ...]:
@@ -111,29 +97,10 @@ def dc_ae_path(name: str, ndim: int) -> tuple[str, ...] | None:
     return (*path, leaf)
 
 
-def load_dc_ae(name_or_dir: str | Path, compute=jnp.float32, *, revision: str | None = None,
-               subfolder: str = "", param_dtype: str = "float32", params: Variables | None = None,
-               lazy: bool = False, shapes: Mapping[str, tuple[int, ...]] | None = None,
-               tensors: Mapping[str, Stored] | None = None,
-               read: Mapping[str, object] | None = None
-               ) -> tuple[DCAutoencoder, Variables, tuple[WeightLayout, ...], dict]:
-    """Build a published DC-AE, its parameters and their source layouts from
-    `subfolder` of a directory or Hub repo holding its config.json and
-    weights, such as `mit-han-lab/dc-ae-f32c32-sana-1.1-diffusers` (the root)
-    or a SANA pipeline (`vae`); only that component downloads. Every tensor
-    the module declares must be published, in the shape it declares.
-
-    Supplied `params` are bound unchanged: only the config is read, and no
-    source layouts are returned. `lazy` leaves read ones `SourceLeaf`s for a
-    placement to read (`dew.interop.weights.record_layouts`)."""
-    directory, config = published_source(name_or_dir, revision, subfolder, PUBLISHED,
-                                         weights=params is None and tensors is None, read=read)
-    model = dc_ae_fields(config).value.clone(dtype=compute)
-    frame = jax.ShapeDtypeStruct((1, model.downscale_factor, model.downscale_factor, model.image_channels),
-                                 jnp.float32)
-    return bind_component(
-        directory, "vae", config, model, dc_ae_path,
-        lambda bound: DCAutoencoder(model=model, params=bound,
-                                    latent_scale=config.get("scaling_factor", 1.0)),
-        prefix=("autoencoder",), params=params, param_dtype=param_dtype, lazy=lazy, inputs=(frame,),
-        shapes=shapes, tensors=tensors)
+load_dc_ae = PublishedAutoencoder(
+    ("AutoencoderDC",), dc_ae_fields, dc_ae_path,
+    lambda model, params, config: DCAutoencoder(model=model, params=params,
+                                                latent_scale=config.get("scaling_factor", 1.0)),
+    DCAutoencoder, subfolder="")
+"""Loads a published DC-AE, such as `mit-han-lab/dc-ae-f32c32-sana-1.1-diffusers` (its root) or a SANA
+pipeline's (`vae`)."""

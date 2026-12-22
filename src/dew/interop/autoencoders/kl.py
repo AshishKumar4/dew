@@ -6,18 +6,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from flax.typing import Dtype
-
 from dew import _records
-from dew.interop.config_records import flag
+from dew.interop.config_records import NativeFields, flag
 from dew.interop.layouts import config_fields
 from dew.nn.autoencoders.kl import AutoencoderKL
 
 
-def autoencoder_kl_from_diffusers(config: Mapping[str, object], dtype: Dtype) -> AutoencoderKL:
-    """The model a diffusers `AutoencoderKL` config describes, computing in `dtype`. The stack
-    computes SiLU, attention in the bottleneck, a decoder writing the image's channels and the
-    plain encoder and decoder levels; a config asking for anything else is refused by name."""
+def kl_fields(config: Mapping[str, object]) -> NativeFields[AutoencoderKL]:
+    """Read a diffusers `AutoencoderKL` config into the fields `AutoencoderKL` takes. The stack computes SiLU,
+    attention in the bottleneck, a decoder writing the image's channels and the plain encoder and decoder
+    levels; a config asking for anything else is refused by name."""
     fields = _CONFIG.fields(AutoencoderKL, config)
     channels = _records.integers(fields["channels"], "block_out_channels")
     refused = [name for name, holds in (
@@ -34,7 +32,7 @@ def autoencoder_kl_from_diffusers(config: Mapping[str, object], dtype: Dtype) ->
         raise ValueError(f"the KL autoencoder does not compute {named}")
     fields.update(quantize=flag(config, "use_quant_conv", default=True),
                   post_quantize=flag(config, "use_post_quant_conv", default=True))
-    return fields.value.clone(dtype=dtype)
+    return fields
 
 
 _CONFIG = config_fields(
@@ -45,10 +43,9 @@ _CONFIG = config_fields(
     decoder_channels=None)
 
 
-def published_kl(config: Mapping[str, object], dtype: Dtype) -> tuple[AutoencoderKL, float, float]:
-    """An AutoencoderKL config's model, computing in `dtype`, and its latent shift and scale: its
-    `shift_factor` (0 where absent or null) and `scaling_factor` (SD1's 0.18215 where absent or null), built
-    alike by a standalone load and a pipeline's (`load_kl_vae`)."""
+def latent_scaling(config: Mapping[str, object]) -> tuple[float, float]:
+    """An AutoencoderKL config's latent shift and scale: its `shift_factor` (0 where absent or null) and
+    `scaling_factor` (SD1's 0.18215 where absent or null)."""
     shift, scale = config.get("shift_factor") or 0.0, config.get("scaling_factor")
-    return (autoencoder_kl_from_diffusers(config, dtype), _records.number(shift, "shift_factor"),
+    return (_records.number(shift, "shift_factor"),
             0.18215 if scale is None else _records.number(scale, "scaling_factor"))

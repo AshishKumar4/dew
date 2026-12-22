@@ -15,18 +15,14 @@ from dew.batch import Variables
 from dew.interop.components import bind_component, component_source
 from dew.interop.config_records import NativeFields
 from dew.interop.layouts import ConfigField, ConfigLayout, config_fields
-from dew.interop.unread import Stored
 from dew.nn.autoencoders.rae import ENCODERS, HEAD_WIDTH, RAE, RAEAutoencoder, RepresentationEncoder
 from dew.nn.blocks import IMAGENET_MEAN, IMAGENET_STD
+from dew.registry import Configured
 
-from .common import published_source
+from .common import PublishedAutoencoder
 
 if TYPE_CHECKING:
     from dew.interop.streaming import WeightLayout
-
-PUBLISHED = ("AutoencoderRAE",)
-"""The `_class_name` a published AutoencoderRAE's config states."""
-
 
 RAE_ENCODERS = ("dinov2", "siglip2", "mae")
 
@@ -55,7 +51,7 @@ def rae_fields(config: Mapping[str, object]) -> NativeFields[RAE]:
 
 def _per_channel(key: str, field: str, default: tuple[float, ...]) -> ConfigField[RAE]:
     """One number per image channel, `default` where the config states none or null."""
-    def parse(value: object, name: str) -> tuple[float, ...]:
+    def parse(value: Configured, name: str) -> tuple[float, ...]:
         numbers = default if value is None else _records.numbers(value, name)
         if len(numbers) != 3:
             raise ValueError(f"{name}={value!r}: this field is one number per image channel")
@@ -159,38 +155,14 @@ def rae_path(name: str, ndim: int) -> tuple[str, ...] | None:
     raise ValueError(f"{name!r} is not an AutoencoderRAE tensor")
 
 
-def load_rae(
-    name_or_dir: str | Path,
-    compute=jnp.float32,
-    *,
-    revision: str | None = None,
-    subfolder: str = "",
-    param_dtype: str = "float32",
-    params: Variables | None = None,
-    lazy: bool = False,
-    shapes: Mapping[str, tuple[int, ...]] | None = None,
-    tensors: Mapping[str, Stored] | None = None,
-    read: Mapping[str, object] | None = None,
-) -> tuple[RAEAutoencoder, Variables, tuple[WeightLayout, ...], dict]:
-    """Build a published RAE, its parameters and their source layouts from
-    `subfolder` of a directory or Hub repo, such as
-    `nyu-visionx/RAE-dinov2-wReg-base-ViTXL-n08`. Every tensor the module
-    declares must be published, in the shape it declares.
+load_rae = PublishedAutoencoder(
+    ("AutoencoderRAE",), rae_fields, rae_path,
+    lambda model, params, config: RAEAutoencoder(
+        model=model, params=params, latents_mean=config.get("latents_mean"),
+        latents_std=config.get("latents_std"), scaling_factor=config.get("scaling_factor", 1.0)),
+    RAEAutoencoder, sample=lambda model: (1, model.input_size, model.input_size, 3), subfolder="")
+"""Loads a published RAE, such as `nyu-visionx/RAE-dinov2-wReg-base-ViTXL-n08`."""
 
-    Supplied `params` are bound unchanged: only the config is read, and no
-    source layouts are returned. `lazy` leaves read ones `SourceLeaf`s for a
-    placement to read (`dew.interop.weights.record_layouts`)."""
-    directory, config = published_source(name_or_dir, revision, subfolder, PUBLISHED,
-                                         weights=params is None and tensors is None, read=read)
-    model = rae_fields(config).value.clone(dtype=compute)
-    image = jax.ShapeDtypeStruct((1, model.input_size, model.input_size, 3), jnp.float32)
-    return bind_component(
-        directory, "vae", config, model, rae_path,
-        lambda bound: RAEAutoencoder(model=model, params=bound, latents_mean=config.get("latents_mean"),
-                                     latents_std=config.get("latents_std"),
-                                     scaling_factor=config.get("scaling_factor", 1.0)),
-        prefix=("autoencoder",), params=params, param_dtype=param_dtype, lazy=lazy, inputs=(image,),
-        shapes=shapes, tensors=tensors)
 
 def load_dinov2(name_or_dir: str | Path, compute=jnp.float32, *, revision: str | None = None,
                 param_dtype: str = "float32", params: Variables | None = None

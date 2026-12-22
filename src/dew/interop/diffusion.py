@@ -51,7 +51,7 @@ from dew.nn.backbones.sd3 import SD3Transformer
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.backbones.wan import WanTransformer
 from dew.nn.backbones.z_image import ZImageTransformer
-from dew.registry import resolve_dtype
+from dew.registry import Configured, resolve_dtype
 
 if TYPE_CHECKING:
     from dew.interop.streaming import LazyTree, WeightLayout
@@ -310,7 +310,7 @@ def _axes(count: int) -> ConfigPart:
     return checked(check)
 
 
-def _states(why: str, **values: object) -> ConfigPart:
+def _states(why: str, **values: Configured) -> ConfigPart:
     """Controls the port computes at one value alone, refused at any other a config states, saying `why`."""
     def check(config: Mapping[str, object], record: NativeFields) -> None:
         for key, value in values.items():
@@ -355,7 +355,7 @@ def _joint_blocks(*attentions: str) -> tuple[Route, Route]:
     return modules(maps, *_BLOCK), modules(_head_norms(*attentions), *_BLOCK, tensors=SCALE)
 
 
-def _one_norm(stated: object, computed: str) -> None:
+def _one_norm(stated: Configured, computed: str) -> None:
     """Refuse a query and key norm beside none and the `computed` one."""
     if stated not in (None, computed):
         raise ValueError(f"the port computes qk_norm {computed!r}, not {stated!r}")

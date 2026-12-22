@@ -778,12 +778,12 @@ def checked[Model](check: Callable[[Mapping[str, object], NativeFields[Model]], 
     return ConfigPart(read, lambda model: {})
 
 
-_SCALARS: Mapping[object, Callable[[object, str], Configured]] = MappingProxyType({
+_SCALARS: Mapping[Annotation, Callable[[Configured, str], Configured]] = MappingProxyType({
     bool: _records.boolean, int: _records.integer, float: _records.number, str: _records.text})
 """The reader of each scalar type a native field declares (`_reader`)."""
 
 
-def _reader(declared: Annotation) -> Callable[[object, str], Configured]:
+def _reader(declared: Annotation) -> Callable[[Configured, str], Configured]:
     """The reader of a config value for a field of the `declared` type: a scalar, one of a `Literal`'s, a
     list of either, or any of them or null."""
     declared = resolve_alias(declared)
@@ -800,10 +800,10 @@ def _reader(declared: Annotation) -> Callable[[object, str], Configured]:
     return _SCALARS[declared]
 
 
-def _one_among(choices: Collection[Configured], value: object, key: str) -> Configured:
+def _one_among(choices: Collection[Configured], value: Configured, key: str) -> Configured:
     if value not in choices:
         raise ValueError(f"{key}={value!r}: this field is one of {', '.join(map(repr, choices))}")
-    return configured(value)
+    return value
 
 
 @dataclass(frozen=True)

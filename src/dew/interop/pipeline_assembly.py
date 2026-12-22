@@ -742,17 +742,17 @@ def _diffusion_vae(directory: Path, compute, *, param_dtype: str = "float32",
                    params: Variables | None = None, lazy: bool = False, stored: StoredWeights | None = None,
                    weights: bool = True
                    ) -> tuple[AutoEncoder, Variables, tuple[WeightLayout, ...], dict]:
-    """Build the published autoencoder `vae/` holds, as `LOADERS` names its
-    class and an AutoencoderKL otherwise, with its parameters and their source
+    """Build the published autoencoder `vae/` holds, by the class its config
+    names and an AutoencoderKL otherwise, with its parameters and their source
     layouts; supplied `params` are bound without a weight read, and `lazy`
     leaves read ones `SourceLeaf`s."""
-    from dew.interop.autoencoders.pretrained import LOADERS, load_kl_vae, registration
+    from dew.interop.autoencoders.pretrained import load_kl_vae, registration
 
     class_name = _component_config(directory, "vae").get("_class_name")
-    entry = registration(class_name if isinstance(class_name, str) else None)
-    load = LOADERS.get(class_name or "", load_kl_vae)
+    # A class no built-in loads is refused by name as the KL loader checks it.
+    load = registration(class_name if isinstance(class_name, str) else None) or load_kl_vae
     tensors = _component_tensors(directory, "vae", stored, params, weights=weights,
-                                 metadata=() if entry is None else entry.metadata_tensors)
+                                 metadata=load.metadata_tensors)
     return load(directory, compute, subfolder="vae", param_dtype=param_dtype, params=params, lazy=lazy,
                 shapes=_shapes(stored, "vae"), tensors=tensors)
 
@@ -790,7 +790,7 @@ def _t5_tower(directory: Path, compute, component: str, tokens: int, *, param_dt
     encoder, a Flux directory's second one; `tokens` is the sequence budget
     the pipeline pads to.
     """
-    from dew.interop.text_encoders import t5_path, t5_embedding, translate_t5_config
+    from dew.interop.text_encoders import t5_embedding, t5_path, translate_t5_config
 
     return _conditioning_tower(
         directory, component, translate_t5_config, t5_path, compute,
@@ -807,7 +807,7 @@ def _wan_conditioning(directory: Path, compute, *, tokens: int,
     """Build Wan's conditioner (`_EncoderText`): the UMT5 encoder, its tokenizer, the parameters and their
     layouts; it embeds no guidance, and retains no tensor."""
     del guidance
-    from dew.interop.text_encoders import t5_path, t5_embedding, translate_t5_config
+    from dew.interop.text_encoders import t5_embedding, t5_path, translate_t5_config
 
     def umt5(config):
         if config.get("model_type") != "umt5":
