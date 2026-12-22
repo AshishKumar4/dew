@@ -44,7 +44,6 @@ from dew.interop.decoder_config import (
     sparse_layers,
 )
 from dew.interop.decoder_parts import (
-    NO_AUDIO,
     PREDICTION_INPUTS,
     PREDICTION_STEP_END,
     DecoderFamily,
@@ -65,6 +64,7 @@ from dew.interop.decoder_parts import (
     refuse,
     spelled,
     translated,
+    wrapper_record,
 )
 from dew.interop.families.deepseek import V3_ROUTER, deepseek_experts
 from dew.interop.layouts import (
@@ -363,17 +363,13 @@ def _mimo_v2_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrapper
     width = record_int(text, 'emb_features')
     # A section that states nothing builds no tower (MiMoV2ForCausalLM tests each for truth).
     vision = bool(hf_config.get('vision_config'))
-    fields: WrapperFields = {
-        'model_type': 'mimo_v2', 'text_model_type': 'mimo_v2', 'text': text,
-        'tower': translate_mimo_vision_config(hf_config) if vision else None,
-        'projector': translate_mimo_projector_config(hf_config, width) if vision else None,
-        'image_token_id': (record_int(hf_config, 'image_token_id')
-                           if vision or hf_config.get('image_token_id') is not None else None),
-        'tokens_per_image': None,
-        'video_token_id': (None if hf_config.get('video_token_id') is None
-                           else record_int(hf_config, 'video_token_id')),
-        'extra_placeholder_ids': (), 'text_unprefixed': ('embed_tokens.', 'layers.', 'norm.', 'mtp.'),
-        **NO_AUDIO}
+    marked = vision or hf_config.get('image_token_id') is not None
+    fields = wrapper_record(
+        'mimo_v2', text, translate_mimo_vision_config(hf_config) if vision else None,
+        translate_mimo_projector_config(hf_config, width) if vision else None,
+        record_int(hf_config, 'image_token_id') if marked else None,
+        video=None if hf_config.get('video_token_id') is None else record_int(hf_config, 'video_token_id'))
+    fields['text_unprefixed'] = ('embed_tokens.', 'layers.', 'norm.', 'mtp.')
     stated = hf_config.get('audio_config') or None
     tokenizer = hf_config.get(folder_config(_AUDIO_TOKENIZER))
     if stated is not None and tokenizer is None:

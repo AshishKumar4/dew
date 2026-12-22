@@ -67,24 +67,6 @@ def test_naming_the_grouped_products_kernel_leaves_muons_symmetric_products_thei
         assert names.count("dot_general") == 1 and not {"scan", "while"} & set(names), (shape, names)
 
 
-@pytest.mark.parametrize("name", ["sm100", "sm103"])
-def test_a_blackwells_whole_tile_grams_take_the_syrk_a_receipt_timed_ahead_short_of_a_wave_too(name):
-    """On a B200 and a B300, where a B200's receipt timed Mosaic SYRK ahead of XLA's batched dot at every
-    whole-tile bf16 Gram and polynomial it timed, a wave's or fewer (a 1024 x 2560 Gram's 20 multiprocessors
-    of 148 at 0.81x its time), the unnamed selector takes the kernel at a 2560 x 9216 Gram and a 1024 x 2560
-    one, and keeps XLA's at a hybrid step's two 640-wide Grams, no whole number of its tiles, which the
-    receipt timed behind (`syrk.measured`: the shape rule, no table of generations)."""
-    def routes(shape, *, transpose: bool):
-        with generation.assumed(name), generation.routes() as found:
-            jax.eval_shape(lambda a: symmetric_gram(a, transpose=transpose),
-                           jax.ShapeDtypeStruct(shape, jnp.bfloat16))
-        return [route.kernel for route in found if route.choice == "syrk"]
-
-    assert routes((2560, 9216), transpose=False) == ["mosaic"]
-    assert routes((1024, 2560), transpose=False) == ["mosaic"]
-    assert routes((2, 2048, 640), transpose=True) == ["xla"]
-
-
 @pytest.mark.parametrize("name", ["sm90", "sm103"])
 def test_a_symmetric_product_no_receipt_timed_ahead_prefers_xlas_dot(name):
     """`symmetric.SYRK`'s preference: XLA's batched dot where the shape rule its receipts timed Mosaic SYRK

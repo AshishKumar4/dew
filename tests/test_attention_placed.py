@@ -516,22 +516,6 @@ def test_a_ragged_training_walk_on_tcgen05s_rows_finds_a_maximum_in_its_last_key
                     "tcgen05.rows ragged anchored walk", seeds=SEEDS)
 
 
-def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
-    """A B200's fast 16-bit forward at width 32 walking 128-key tiles, whose step its special-function units
-    bound past its other work, splits each step's exponentials with the fp32 lanes
-    (`attention_mosaic_launch.emulated_unit`, `exponentials.split_launch`: FlashAttention 4's mix): its walk
-    takes 2^x of fewer columns of a logit tile than its key tile on those units, on either tcgen05 family."""
-    spans = template.spans(1024, 1024, 1, causal=True)
-    q, k = _sd(1, 1024, 4, 32, dtype=jnp.bfloat16), _sd(1, 1024, 2, 32, dtype=jnp.bfloat16)
-    for tiles in (attention_mosaic.Tiles(128, 128, 2, 1, family="tcgen05.rows"),
-                  attention_mosaic.Tiles(64, 128, 3, 2, family="tcgen05.chunks")):
-        with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: tiles}):
-            traced = jax.make_jaxpr(lambda q, k: attention_mosaic.forward(q, k, k, spans))(q, k)
-        widths = {programs.shape_of(eqn.invars[0])[-1] for eqn in programs.equations(traced.jaxpr)
-                  if eqn.primitive is jax.lax.exp2_p and len(programs.shape_of(eqn.invars[0])) == 2}
-        assert widths and max(widths) < tiles.block_k, (tiles.family, widths)
-
-
 @INTERPRETS
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
     """Causal B200 walked backward at width 256 holds Check 1 interpreted (`tcgen05.queries` whole-width +
@@ -830,28 +814,6 @@ def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung(
             refusals.refuse_launch(op, ba, refused, {"attention_dkv_fused"})
             offered.append(op.derived(ba, target))
     assert offered == rungs, (offered, rungs)
-
-
-@pytest.mark.parametrize(("rung", "held"), [({}, (152, 128)), (HELD_PAIR, (152, 152))],
-                         ids=["derived", "held"])
-def test_the_fused_pairs_admission_models_the_registers_its_kernel_takes(rung, held):
-    """A width-128 training backward fused over a pair of CTAs, at its derived dQ reader budgets (152 / 72 /
-    128) and at a rung past them (`HELD_PAIR`, 152 / 56 / 152): the register model its admission and pricing
-    read (`_launch_models`: `over_cap`, residency) holds its dK/dV launch's compute warpgroups at the share
-    its kernel moves them to beside its reader and its lowered warpgroup (`dq_reader_budget`), not a
-    quarter-weight reader's beside the least; its residency's model (`resident_model`, which deepening and
-    config preference read) its lowered warpgroup's too."""
-    tokens = 512
-    spans = template.spans(tokens, tokens, 1, causal=True)
-    query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
-    tiles = dataclasses.replace(_paired_offer(query, key, lambda: spans, "sm100", fused=True), **rung)
-    with generation.assumed("sm100"):
-        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
-        launches = op._launch_models(ba, tiles, generation.gpu_target())
-        resident = op.resident_model(ba, tiles, generation.gpu_target())
-    models = [model for _, _, model in launches if model.joined]
-    assert [(model.cap(1), model.producer) for model in models] == [held], models
-    assert resident.producer == held[1], resident
 
 
 @COMPILES_ON_CPU

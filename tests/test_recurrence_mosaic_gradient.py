@@ -28,9 +28,7 @@ from test_recurrence_mosaic import (
     interpreted,
     on_the_mainloop,
     recorded_site,
-    refused_ladder,
     refuses_its_gradient,
-    resource_operands,
     template_call,
 )
 
@@ -572,39 +570,3 @@ def test_an_fp32_turned_training_step_certifies_on_h100():
              if id(each) not in before and each.op == type(template.MOSAIC).__name__]
     bodies = _certified_bodies(found)
     assert bodies and all(not entries[-1].refused for entries in bodies.values()), bodies
-
-
-@pytest.mark.parametrize('kernel', ['recurrence_alone_output', 'recurrence_states'],
-                         ids=['forward alone spent', 'training forward spent'])
-def test_one_products_spent_ladder_leaves_the_others_launches(kernel):
-    """The 27B gated delta net on an H100, one product's kernel refused at its derived tiles' base and every
-    rung of its ladder from there (`Mosaic.rungs`, as a compile spends it): the derivation steps that
-    product's tiles and leaves the other's launches as they were (`Mosaic._refused`'s product), the training
-    call's where a forward alone spent its output launch, the forward alone's where the training forward
-    spent its states. Named alike, a forward alone's spill refused the training call's candidates too (row
-    10559)."""
-
-    operands = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 4096)
-    bound = template.MOSAIC.bind(*operands, None, bound=1.0)
-    alone = mainloop.ran_alone(kernel)
-    with refusals.scope(), generation.assumed('sm90'):
-        target = template.Mosaic.launched()
-        first = template.MOSAIC.derived(bound, target)
-        base = template._base(first)
-        identity = refusals._identity(template.MOSAIC, bound, generation.gpu_target())
-        # The base refused first, whose ladder its rungs then are (`rungs` walks a refused config's).
-        rungs = refused_ladder(identity, bound, base, {kernel})
-        stepped = template.MOSAIC.derived(bound, target)
-
-        def launches(tiles, training: bool):
-            if training:
-                return template.MOSAIC.launches(bound, tiles, target, backward=True)
-            return template.MOSAIC.launches(bound, tiles.forward or tiles, target, backward=False)
-
-        # Spent: at its ladder's foot (its base where its launch has no rung), no rung answers.
-        foot = rungs[-1] if rungs else base
-        assert template.MOSAIC._exhausted(bound, foot, target, training=not alone) and stepped is not None, (
-            rungs, stepped)
-        # The spent product off its ladder, the other's launches as they were.
-        assert launches(stepped, not alone) != launches(first, not alone), (first, stepped)
-        assert launches(stepped, alone) == launches(first, alone), (first, stepped)

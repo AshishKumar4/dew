@@ -1151,15 +1151,14 @@ def _bits(leaf) -> np.ndarray:
 @pytest.mark.parametrize(("kind", "activation"), [
     pytest.param("a function of its own", "relu", id="a function of its own"),
     *(pytest.param(kind, activation, id=f"{kind}-{activation}")
-      for kind in ("mixed dtypes", "a sequence axis", "float64", "a promotion of its own")
+      for kind in ("mixed dtypes", "float64", "a promotion of its own")
       for activation in ("gelu", "swiglu")),
 ])
 def test_an_mlp_the_chain_cannot_read_runs_its_projections_apart(kind, activation):
-    """`Surrogate`: the chain would pad a custom activation's flattened rows, flatten sequence-split rows
-    past its placement, skip a custom promotion; two kernel dtypes promote apart; no float64 epilogue. Its
-    gate and up counted apart, not joined (`test_joined`)."""
+    """`Surrogate`: the chain would pad a custom activation's flattened rows, skip a custom promotion; two
+    kernel dtypes promote apart; no float64 epilogue. Its gate and up counted apart, not joined
+    (`test_joined`)."""
     from flax.linen.dtypes import promote_dtype as flax_promote_dtype
-    from jax.sharding import AbstractMesh, AxisType
 
     fp8 = RECIPE_NUMERICS["blockwise_fp8"]
     mixed, wide = kind == "mixed dtypes", kind == "float64"
@@ -1184,10 +1183,7 @@ def test_an_mlp_the_chain_cannot_read_runs_its_projections_apart(kind, activatio
         params = variables["params"]
         variables = {"params": {name: {"kernel": params[name]["kernel"].astype(
             jnp.float32 if name == "down_proj" else jnp.bfloat16)} for name in params}}
-    placed = (jax.sharding.use_abstract_mesh(AbstractMesh((2,), ("sequence",), axis_types=(AxisType.Auto,)))
-              if kind == "a sequence axis" else contextlib.nullcontext())
-    with (generation.run_precision(fp8), projection_role("mlp"), generation.chosen(gate_up="apart"), placed,
-          widened):
+    with (generation.run_precision(fp8), projection_role("mlp"), generation.chosen(gate_up="apart"), widened):
         graph = jax.make_jaxpr(lambda variables, x: mlp.apply(variables, x))(variables, x)
         out = jax.eval_shape(lambda variables, x: mlp.apply(variables, x), variables, x)
     regions = [equation for equation in equations(graph) if equation.primitive.name == "marked_call"

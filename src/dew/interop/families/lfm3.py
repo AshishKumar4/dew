@@ -33,6 +33,7 @@ from dew.interop.decoder_parts import (
     Renames,
     Ropes,
     SourceCode,
+    kind_a_layer,
     kind_mixers,
     kinds_of,
     read_rope_theta,
@@ -91,10 +92,8 @@ def _layer_types(hf_config: Mapping[str, object], used: set[str], record: Decode
         count = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
         layer_types = tuple('full_attention' if index % 4 == 2 else 'sliding_attention' if index % 4 == 0
                             and index else 'conv' for index in range(count))
-    unknown = sorted(set(layer_types) - set(_KINDS))
-    if unknown:
-        refuse(f"layer_types {unknown}", f"an LFM3 layer is one of {list(_KINDS)}")
-    record['layer_types'] = layer_types
+    record['layer_types'] = kind_a_layer(layer_types, 'layer_types', len(layer_types), _KINDS,
+                                         f"an LFM3 layer is one of {list(_KINDS)}")
     return record
 
 

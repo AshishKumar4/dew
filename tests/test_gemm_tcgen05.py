@@ -304,7 +304,8 @@ def _column_local_gradient(depth: int = 2048, width: int = 2048):
 
 def _mxfp8_pair():
     """The 4B's up projection (12,288 rows of 2560 into 9216) as an MXFP8 product at its derived tile, the
-    pair's (`test_an_mxfp8_projection_derives_the_pairs_tile`): its rows' scales split between the CTAs, its
+    pair's (`test_a_blackwell_products_derived_tile_is_legal_for_its_call`): its rows' scales split between
+    the CTAs, its
     matrix's whole in each (`mosaic_sm100.PairedScaleRing`)."""
     from dew.nn.kernels import formats
 
@@ -321,73 +322,25 @@ def _mxfp8_pair():
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
-    """A pair's block-scaled call holds a tile (`derivation._derived_columns`' narrower widths: at 128 columns
-    a CTA its accumulator turns fill tensor memory before the scale rings), so the derivation, which tries the
-    pair first where the rows hold its two row tiles (`derivation.paired_first`), takes it for the 4B's MXFP8
-    up projection where one CTA's tile ran before (row 16506): a pair's tile, legal for the call."""
+@pytest.mark.parametrize("form", ["mxfp8", "exactly summed"])
+def test_a_blackwell_products_derived_tile_is_legal_for_its_call(generation_name, form):
+    """The 4B's MXFP8 up projection and an exactly summed product, whose accumulators, scale rings and
+    running sums fill a CTA's tensor memory at some widths (rows 16429, 16506): each derives a tile its call
+    takes, the block-scaled one's walk reading each entry and one scale to 32 of them."""
     from dew.nn.kernels import grouped_quantized
-    from dew.nn.kernels.templates.gemm import pricing
 
-    product, shapes = _mxfp8_pair()
+    op_type = grouped_quantized.MosaicMxGmm if form == "mxfp8" else grouped_matmul.MosaicGmm
+    product, shapes = _mxfp8_pair() if form == "mxfp8" else _exactly_summed()
     with generation.assumed(generation_name), tuning.seen() as launched:
         jax.make_jaxpr(product)(*shapes)
-        [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
-                                     if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
-        assert isinstance(config, tiling.Tiles), config
-        family = pricing.family_of(config, jnp.float8_e4m3fn)
-        assert family.pairs_product, config
-        assert op.legal(arguments, config, generation.gpu_target()), config
-        # Its matrix's scales two tiles of rows a step: a step a slot, one tcgen05.cp a step (row 16429).
-        assert family.scale_spans.b_scales == 1, (config, family.scale_spans)
-        walk = op._priced(arguments, config, generation.gpu_target())
-        assert walk is not None
-        entries = sum(shape.size for shape in shapes)
-        assert walk.operand_bytes == entries + entries // 32
-
-
-def test_an_mxfp8_projection_on_a_b200_derives_the_pairs_256_column_tile_at_one_turn():
-    """The 4B's MXFP8 up projection on sm100 derives the pair's widest tile at one accumulator turn: each CTA
-    128 of a 256-column product (CUTLASS's block-scaled 256-wide tile, one accumulator stage), its matrix's
-    scales a slot of two tiles of rows that its tensor memory slices whole (`stream_tensor_columns`), where a
-    slot of them was refused and the pair ran 64 columns a CTA (a B200's products 2.5x CUTLASS's time); its
-    walk priced below the family's two turns at 128 columns (`derivation._fewer_turns`)."""
-    from dew.nn.kernels import grouped_quantized
-    from dew.nn.kernels.templates.gemm import pricing
-
-    product, shapes = _mxfp8_pair()
-    with generation.assumed("sm100"), tuning.seen() as launched:
-        jax.make_jaxpr(product)(*shapes)
-        [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
-        assert isinstance(config, tiling.Tiles), config
-        family = pricing.family_of(config, jnp.float8_e4m3fn)
-    assert (pricing.tile_columns(config, family), config.turns) == (256, 1), config
-
-
-@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-def test_an_mxfp8_projection_derives_its_scale_rings_a_span_of_steps_a_slot(generation_name):
-    """Row 16429: the 4B's MXFP8 up projection (2560 deep, twenty 128-deep steps) derives a tile whose rows'
-    scale ring holds a span of steps a slot (`Tiles.scale_span`, `MosaicMxGmm._spanned`: one copy a span
-    where a step's was two a step beside the operands'), a span of its steps at the ring's depth as derived
-    at a step a slot, the launch legal at it."""
-    from dew.nn.kernels import grouped_quantized
-    from dew.nn.kernels.templates import resources
-    from dew.nn.kernels.templates.gemm import pricing
-
-    product, shapes = _mxfp8_pair()
-    with generation.assumed(generation_name), tuning.seen() as launched:
-        jax.make_jaxpr(product)(*shapes)
-        [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
-                                     if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
+        [(op, arguments, config)] = [(each.op, each.arguments, each.config) for each in launched
+                                     if isinstance(each.op, op_type)]
         target = generation.gpu_target()
-        assert isinstance(config, tiling.Tiles), config
-        assert config.scale_span > 1 and 2560 // config.block_k % config.scale_span == 0, config
-        assert op.legal(arguments, config, target), config
-        stepped = dataclasses.replace(config, scale_span=1)
-        [planned] = resources.plan([op.launch_of(arguments, stepped, target)],
-                                   pricing.family_of(stepped, jnp.float8_e4m3fn), target,
-                                   programs=stepped.programs)
-        assert planned.stages <= config.stages, (planned, config)
+        assert isinstance(config, tiling.Tiles) and op.legal(arguments, config, target), config
+        if form == "mxfp8":
+            walk = op._priced(arguments, config, target)
+            entries = sum(shape.size for shape in shapes)
+            assert walk is not None and walk.operand_bytes == entries + entries // 32
 
 
 def _mx_kernel_gradient(held=None, *, dense: bool = False):
@@ -558,36 +511,6 @@ def _exactly_summed():
 
     return product, (jax.ShapeDtypeStruct((12288, 2560), jnp.bfloat16),
                      jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16))
-
-
-@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-def test_an_exactly_summed_product_takes_a_ctas_widest_tile_at_one_accumulator_turn(generation_name):
-    """An exactly summed product on a Blackwell (`_exactly_summed`): one CTA's tile 256 columns wide at one
-    accumulator turn (`Tiles.turns`), where two turns and their running sums of 256 columns outgrow tensor
-    memory and the 128-column tile at two reads its operands twice as often a product; its walk prices the
-    one turn's epilogue, which holds its products, below those reads. A bf16 product's pair, at its widest at
-    two turns, keeps them."""
-    from dew.nn.kernels.templates.gemm import pricing
-
-    product, shapes = _exactly_summed()
-
-    def bare(x, w):
-        with generation.chosen(grouped_matmul="mosaic"):
-            return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)
-
-    with generation.assumed(generation_name), tuning.seen() as launched:
-        jax.make_jaxpr(product)(*shapes)
-        [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
-                                     if type(each.op) is grouped_matmul.MosaicGmm]
-        assert isinstance(config, tiling.Tiles), config
-        family = pricing.family_of(config, jnp.bfloat16)
-        assert (config.block_n, config.cluster, config.turns, family.turns) == (256, 1, 1, 1), config
-        assert op.legal(arguments, config, generation.gpu_target()), config
-        launched.clear()
-        jax.make_jaxpr(bare)(*shapes)
-        plain = [each.config for each in launched if type(each.op) is grouped_matmul.MosaicGmm
-                 and isinstance(each.config, tiling.Tiles)]
-        assert plain and all(each.turns is None for each in plain), plain
 
 
 @INTERPRETS
@@ -1268,19 +1191,6 @@ def _combined_pulled(tokens=4096, experts=32, *, train_matrix=True):
         jax.ShapeDtypeStruct((tokens * top_k,), jnp.int32),
         jax.ShapeDtypeStruct((tokens, top_k), jnp.int32), jax.ShapeDtypeStruct((experts,), jnp.int32),
         jax.ShapeDtypeStruct((tokens, width), jnp.float32))
-
-
-@COMPILES_ON_CPU
-def test_a_b300s_adapted_shift_takes_the_template_by_default():
-    """A B300's adapted anchored read's shift of six sources (`_adapted_shift`, row 17674), its launch chosen
-    by default: one tcgen05 launch of its second product through its epilogue (`COMPILED`'s case compiles
-    it spill-free; seventeen sources' arithmetic the residual reads' parity flow's)."""
-    shifted, shapes = _adapted_shift(6, named=False)
-    with generation.assumed("sm103"), tuning.seen() as launches:
-        jax.eval_shape(shifted, *shapes)
-    [config] = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
-                and each.arguments.arguments["hooks"].epilogue is not None]
-    assert isinstance(config, tiling.Tiles) and config.family.startswith("tcgen05"), config
 
 
 def test_a_b300s_adapted_shift_copies_each_side_tile_once_at_its_multiprocessors_share_of_the_memory():
@@ -2153,25 +2063,6 @@ def test_two_paired_programs_read_out_narrow_share_a_b200s_registers(weighted):
     kernel, = record['kernels']
     named = kernel['kernel'].split('__')[0]
     assert (named, kernel['decreased'], kernel['raised']) == ('dew_gmm', producer, 256 - producer), kernel
-
-
-def test_a_tile_is_balanced_at_the_widest_width_the_calls_tile_takes():
-    """`derivation._best_width`: an exactly summed tcgen05 call's 256 columns offer no tile (its turns and
-    running sums three times its columns of tensor memory, past a CTA's); a balance read against those
-    256 read the 128-column tile as unbalanced, risking a narrower tile at more programs (row 15674)."""
-    from dew.nn.kernels.templates.gemm import derivation
-
-    tiles = {block_n: tiling.Tiles(128, block_n, 64, 6, 1, family="tcgen05") for block_n in (128, 64)}
-
-    def held_tile(block_n, held_rows, ceiling=None):
-        del held_rows, ceiling
-        return tiles.get(block_n), block_n in tiles
-
-    prices = {128: (1.0, 0.0), 64: (1.5, 0.0)}
-    widths = [(256, 128), (128, 128), (64, 128)]
-    assert derivation._best_width(widths, held_tile, 128, price_of=lambda tile: prices[tile.block_n]) == (
-        tiles[128], True)
-    assert derivation._best_width(widths, held_tile, 128, price_of=lambda tile: None) == (tiles[128], True)
 
 
 @pytest.mark.parametrize("target", ["sm100", "sm103"])

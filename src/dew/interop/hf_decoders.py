@@ -66,6 +66,7 @@ from dew.interop.decoder_parts import (
     refuse_drafter,
     stored_order,
     translated,
+    wrapper_record,
 )
 from dew.interop.layouts import ConfigField, ConfigLayout
 from dew.interop.streaming import LazyTree, SourceLeaf, WeightLayout, materialize
@@ -300,19 +301,28 @@ def _defaulted_token_id(hf_config: Mapping[str, object], used: set[str], name: s
     return _records.integer(hf_config.get(name, default), name)
 
 
+def _video_token_id(hf_config: Mapping[str, object]) -> int | None:
+    """A video's placeholder id, None where the wrapper states none."""
+    video = hf_config.get("video_token_id")
+    return None if video is None else _records.integer(video, "video_token_id")
+
+
+def _text_type(hf_config: Mapping[str, object]) -> str:
+    """The model type a wrapper's own text_config states."""
+    return _records.text(_text_config(hf_config)["model_type"], "text_config.model_type")
+
+
 def _wrapper_fields(model_type: str, used: set[str], text: DecoderFields, tower: Mapping[str, object] | None,
                     projector: Mapping[str, object] | None, image: int, tokens: int | None,
-                    audio: AudioFields = NO_AUDIO, *, video: int | None = None,
-                    extra: tuple[int, ...] = ()) -> WrapperFields:
-    """A wrapper's record, its text decoder typed `<model_type>_text`, with the
-    vision section and the wrapper-level keys every multimodal repo carries
-    counted as read."""
+                    audio: AudioFields = NO_AUDIO, *, text_type: str | None = None,
+                    video: int | None = None, extra: tuple[int, ...] = ()) -> WrapperFields:
+    """A wrapper's record, its text decoder typed `<model_type>_text` where `text_type` names no other,
+    with the vision section and the wrapper-level keys every multimodal repo carries counted as read."""
     used.update(("vision_config", "architectures", "tie_word_embeddings", "torch_dtype",
                  "transformers_version", "initializer_range", "boi_token_id", "boi_token_index",
                  "eoi_token_id", "eoi_token_index", "image_token_id", "image_token_index"))
-    return {"model_type": model_type, "text_model_type": f"{model_type}_text", "text": text,
-            "tower": tower, "projector": projector, "image_token_id": image, "tokens_per_image": tokens,
-            "video_token_id": video, "extra_placeholder_ids": extra, **audio}
+    return wrapper_record(model_type, text, tower, projector, image, tokens=tokens, video=video, extra=extra,
+                          text_type=text_type or f"{model_type}_text", audio=audio)
 
 
 def _gemma3_wrapper(hf_config: Mapping[str, object], used: set) -> WrapperFields:
@@ -449,10 +459,8 @@ def _qwen35_wrapper(hf_config: Mapping[str, object], used: set) -> WrapperFields
     # One resolution per call, so the soft-token count varies with the image
     # and the record leaves it open the way the Gemma 4 wrapper does.
     used.update(("video_token_id", "vision_start_token_id", "vision_end_token_id"))
-    video = hf_config.get("video_token_id")
-    if video is not None:
-        video = _records.integer(video, "video_token_id")
-    return _wrapper_fields(family, used, text, tower, projector, image, None, video=video)
+    return _wrapper_fields(family, used, text, tower, projector, image, None,
+                           video=_video_token_id(hf_config))
 
 
 def _sensenova_loop_wrapper(hf_config: Mapping[str, object], used: set) -> WrapperFields:
@@ -507,9 +515,8 @@ def _lfm3_vl_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrapper
     # Lfm3VlConfig's placeholders where a config leaves them out (configuration_lfm3_vl.py).
     image = _defaulted_token_id(hf_config, used, "image_token_id", 125030)
     video = _defaulted_token_id(hf_config, used, "video_token_id", 125029)
-    fields = _wrapper_fields("lfm3_vl", used, text, tower, projector, image, None, video=video)
-    fields["text_model_type"] = _records.text(_text_config(hf_config)["model_type"], "text_config.model_type")
-    return fields
+    return _wrapper_fields("lfm3_vl", used, text, tower, projector, image, None, video=video,
+                           text_type=_text_type(hf_config))
 
 
 def _gemma3n_wrapper(hf_config: Mapping[str, object], used: set[str]) -> WrapperFields:
@@ -542,9 +549,7 @@ def _text_vlm_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrappe
                  "bos_token_id", "eos_token_id", "pad_token_id", "dtype"))
     image = _wrapper_token_id(hf_config, used, "image_token_id")
     fields = _wrapper_fields(model_type, used, text, None, None, image, None,
-                             video=_records.integer(hf_config["video_token_id"], "video_token_id")
-                             if hf_config.get("video_token_id") is not None else None)
-    fields["text_model_type"] = _records.text(_text_config(hf_config)["model_type"], "text_config.model_type")
+                             video=_video_token_id(hf_config), text_type=_text_type(hf_config))
     fields["unported"] = {"visual.": f"{model_type}'s vision tower has no Dew port"}
     fields["text_unprefixed"] = ("embed_tokens.", "layers.", "norm.")
     return fields
