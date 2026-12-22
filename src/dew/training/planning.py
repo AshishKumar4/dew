@@ -620,12 +620,17 @@ def refusal_record(identity: str, config: Hashable, names: frozenset[str]) -> di
     return {"launch": identity, "config": repr(config), "kernels": kernels}
 
 
-
 def spill_record(miss: refusals.Miss) -> dict[str, JSON]:
     """A kernel a compile refused, or a launch whose program's block XLA refused (`refusals.Miss`): every
-    field the miss holds, read from its declaration so a field it gains is saved with the plan too, its
-    launch's config by its text."""
-    record = {field.name: getattr(miss, field.name) for field in dataclasses.fields(miss)}
+    field the miss holds, read from its declaration so a field it gains is saved with the plan too (a typed
+    one, its block's need, `assembled.BlockNeed`, by its fields), its launch's config by its text."""
+    def held(value):
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return dataclasses.asdict(value)
+        return value
+
+    record = {field.name: held(getattr(miss, field.name)) for field in dataclasses.fields(miss)
+              if field.name != "config"}
     return {**record, "config": None if miss.config is None else repr(miss.config)}
 
 

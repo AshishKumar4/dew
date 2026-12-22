@@ -49,6 +49,7 @@ from dew.nn.kernels.chunked_launch import (
     _span,
     laid,
     read_rows,
+    relieving,
     sequences,
     slots,
     spanned,
@@ -774,6 +775,14 @@ class ChunkBwdDqkwg(_Launch):
     # One stage elsewhere: its loop over a key head's value heads holds every block of a head, and a
     # second stage stages the next head's whole, past a 99 KB block at two value heads a key.
     PICKS = _picks(Tiles(64, 64, 4, 1), wide_bf16=Tiles(128, 128, 8, 1))
+
+    def relief(self, ba, config: Tiles) -> tuple[Tiles, ...]:
+        """`relieving`'s steps of its value blocks, then again at each narrower key block its grid splits the
+        keys by: on a B300, Qwen3.5-27B's 128-wide keys spilled at 128- and 64-wide value blocks and asked
+        960 and 1,856 of its 512 tensor memory columns at 32 and 16, where 64-wide key blocks of 128-wide
+        value blocks compile spilling nothing (row 19543)."""
+        del ba
+        return relieving(config, block="bv", outer="bk")
 
     def _fwd(self, q: jax.Array, k: jax.Array, v: jax.Array, w: jax.Array, g: jax.Array,
              g_lo: jax.Array | None, h: jax.Array, dv: jax.Array, do: jax.Array, dh: jax.Array,

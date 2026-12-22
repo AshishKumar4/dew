@@ -107,6 +107,37 @@ def test_kimi_delta_attentions_kernels_compile_on_tritons_compiler_within_each_g
     assert not failures(found), "\n".join(failures(found))
 
 
+def test_qwen35_27bs_gated_delta_rule_trains_on_the_port_for_a_b300_within_its_tensor_memory():
+    """Qwen3.5-27B's gated delta net trained in bf16 (its 4,096-token row, 16 key heads of 48 value heads,
+    each 128 wide: three value heads a key head) on the route a run choosing the port takes
+    (`recurrence_chunk.chunk_gated_delta_rule` under `gated_delta_rule="fla"`), lowered as on a B300 and
+    compiled by XLA's CUDA backend for a compile-only device on this CPU: it takes the port, its reverse's
+    dqkwg among its launches, and every launch compiles within a block, dqkwg stepping past a config whose
+    kernel XLA refuses for asking more of a B300's 512 tensor memory columns than it holds (960 at 32-wide
+    value blocks, row 19543) as past a block's shared memory, where the route refused the port and its
+    program refused to compile."""
+    from dew.nn.kernels import recurrence_chunk
+
+    def call():
+        bf16 = jnp.bfloat16
+        keys = jax.ShapeDtypeStruct((1, 4096, 16, 128), bf16)
+        values = jax.ShapeDtypeStruct((1, 4096, 48, 128), bf16)
+        gates = jax.ShapeDtypeStruct((1, 4096, 48), jnp.float32)
+
+        def grads(q, k, v, g, beta):
+            def loss(*operands):
+                out, final = recurrence_chunk.chunk_gated_delta_rule(*operands)
+                return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
+            with generation.chosen(gated_delta_rule="fla"):
+                return jax.grad(loss, argnums=(0, 1, 2, 3, 4))(q, k, v, g, beta)
+
+        return grads, (keys, keys, values, gates, gates.update(dtype=bf16))
+
+    found = compile_kernels([support.KernelCase("gdn 27b training", call)], "sm103")
+    assert len(found) == 1 and not failures(found), "\n".join(failures(found))
+    assert any(name.startswith("fla_chunk_bwd_dqkwg") for name in found[0]["launches"]), found[0]["launches"]
+
+
 @COMPILES_ON_CPU
 @lowers("sm90")
 def test_the_cooperative_grouped_matmul_compiles_for_hopper_within_its_resources():

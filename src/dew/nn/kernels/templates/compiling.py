@@ -240,15 +240,21 @@ def out_of_device_memory(code: str, payloads: Mapping[str, bytes], *, backend: s
     return code == "RESOURCE_EXHAUSTED" and (backend or generation.backend()) == "tpu"
 
 
-def resource_asked(payloads: Mapping[str, bytes], resource: str) -> int | None:
-    """What a kernel of the program XLA refused asked of `resource` (a `KernelResourceExceeded` need's, by
-    its name: 'SHARED_MEMORY_BYTES', 'TENSOR_MEMORY_COLUMNS') past a block's, read from the refusal's
-    payload among its error's `payloads` (`KERNEL_RESOURCE_EXCEEDED`); None where none states it."""
+def resources_asked(payloads: Mapping[str, bytes]) -> dict[str, int]:
+    """What a kernel of the program XLA refused asked past a block's of each resource it names
+    (`KernelResourceExceeded`'s needs, by name: 'SHARED_MEMORY_BYTES', 'TENSOR_MEMORY_COLUMNS'), read from the
+    refusal's payload among its error's `payloads` (`KERNEL_RESOURCE_EXCEEDED`); empty where none states
+    one."""
     if (exceeded := _payload(payloads, KERNEL_RESOURCE_EXCEEDED)) is None:
-        return None
-    return next((need.requested for need in exceeded.needs
-                 if need.DESCRIPTOR.fields_by_name["resource"].enum_type.values_by_number[need.resource].name
-                 == resource), None)
+        return {}
+    return {need.DESCRIPTOR.fields_by_name["resource"].enum_type.values_by_number[need.resource].name:
+            need.requested for need in exceeded.needs}
+
+
+def resource_asked(payloads: Mapping[str, bytes], resource: str) -> int | None:
+    """What a kernel of the program XLA refused asked of `resource` past a block's (`resources_asked`); None
+    where none states it."""
+    return resources_asked(payloads).get(resource)
 
 
 class Untuned(RuntimeError):

@@ -29,6 +29,7 @@ from dew.nn.kernels.templates import assemblers, compiling, lowering_workers, lo
 from dew.nn.kernels.templates.assembled import (
     SERIALIZED,
     Binary,
+    BlockNeed,
     binaries,
     carried_entries,
     decoded_entries,
@@ -439,12 +440,13 @@ def _result(key: tuple, op, device, stored: str | None, future: Future) -> tuple
     return _kept_certification(key, op, kernels, unstored, device, read=read)
 
 
-def _blocked(name: str, asked: int, kind: str) -> "Binary":
-    """Kernel `name`'s (`launch_name`'s) binary where XLA refused its launch, compiled alone, for asking
-    `asked` shared bytes past a block (`certified`): refused for them (`Binary.blocked`)."""
+def _blocked(name: str, asked: Mapping[str, int], kind: str) -> "Binary":
+    """Kernel `name`'s (`launch_name`'s) binary where XLA refused its launch, compiled alone, for asking past
+    a block what `asked` states of each resource (`compiling.resources_asked`, `certified`): refused for the
+    first (`Binary.blocked`), its shared bytes its `shared` where stated."""
     kernel, launch, index = kernel_of(name)
-    return Binary(kernel, launch, registers=0, frame=0, kind=kind, shared=asked, index=index,
-                  blocked=asked)
+    return Binary(kernel, launch, registers=0, frame=0, kind=kind, shared=asked.get("SHARED_MEMORY_BYTES"),
+                  index=index, blocked=BlockNeed(*next(iter(asked.items()))))
 
 
 def _traced_for(device) -> bool:
@@ -829,10 +831,12 @@ def _add_entry(entries: dict, modules: dict, binary: Binary) -> None:
 def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str]
                      ) -> dict[str, tuple[str, "Binary"]]:
     """A launch `lowered_launch` lowered, compiled: its kernels' modules (`modules`) and binaries, by name
-    and launch, none for a launch of none. A launch XLA refuses for a Pallas-Triton kernel asking more shared
-    memory than a block (XLA names Triton's figure, no kernel): each of its kernels refused at those bytes
+    and launch, none for a launch of none. A launch XLA refuses for a Pallas-Triton kernel asking more of a
+    block than its GPU's (shared bytes, or a Blackwell's tensor memory columns past its 512: XLA names
+    Triton's figure, no kernel, `compiling.resources_asked`): each of its kernels refused at that figure
     (`Binary.blocked`), so its derivation steps down as from a spill before its program's compile, which
-    would refuse the whole program."""
+    would refuse the whole program (row 19543: Qwen3.5-27B's dqkwg at 32-wide value blocks asked 960
+    columns)."""
     if not modules and not triton:
         return {}
     entries = {}
@@ -848,7 +852,7 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str
         with compiling.kernels_read():
             thunks = compiled(lowered) if alone is None else alone(lowered, compiled)
     except jax.errors.JaxRuntimeError as error:
-        if (asked := shared_asked(error.payloads)) is None:
+        if not (asked := compiling.resources_asked(error.payloads)):
             raise
         for kind, names in (("mosaic_gpu", modules), ("triton", sorted(triton))):
             for name in names:
@@ -1147,7 +1151,7 @@ def _recorded(found: list, *, stepped: bool) -> None:
     for _, report, launch in found:
         miss = Miss(report.kernel, None if launch is None else launch.op,
                     None if launch is None else launch.config, report.registers, report.spills,
-                    stepped and launch is not None, shared=report.blocked,
+                    stepped and launch is not None, blocked=report.blocked,
                     serialized=tuple(note.code for note in report.notes if note.code in SERIALIZED),
                     modelled=report.with_model(traced).modelled)
         if _new_miss(miss):

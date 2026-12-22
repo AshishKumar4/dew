@@ -58,16 +58,20 @@ LEAST_BLOCK = 16
 narrowest operand."""
 
 
-def relieving[C: tuning.Stepped](config: C, *, block: str | None = None) -> tuple[C, ...]:
-    """A port's launch's `config` (`triton_call`'s), then each config a compile finding it spilling steps it
-    to in turn (`tuning.relieved`): twice its warps up to `tuning.MOST_WARPS`, each thread holding a
-    smaller share of its tiles, then a stage fewer down to one, then, where `block` names one of its blocks
-    (the values', which each kernel grids or walks a block at a time, any power of two dividing them), that
-    block halved down to `LEAST_BLOCK`. Warps and stages change how Triton issues a kernel, never what it
-    computes; a narrower block, only the order a product over the values sums its blocks in fp32."""
+def relieving[C: tuning.Stepped](config: C, *, block: str | None = None, outer: str | None = None
+                                 ) -> tuple[C, ...]:
+    """A port's launch's `config` (`triton_call`'s), then each config a compile finding it spilling or
+    refusing its block steps it to in turn (`tuning.relieved`): twice its warps up to `tuning.MOST_WARPS`,
+    each thread holding a smaller share of its tiles, then a stage fewer down to one, then, where `block`
+    names one of its blocks (the values', which each kernel grids or walks a block at a time, any power of
+    two dividing them), that block halved down to `LEAST_BLOCK`; where `outer` names another (the keys' of a
+    kernel gridding them), each of its halvings down to `LEAST_BLOCK` walks those steps again from it. Warps
+    and stages change how Triton issues a kernel, never what it computes; a narrower block, only the order a
+    product over its block sums them in fp32."""
     blocks = () if block is None else ((block, tuning.halved, LEAST_BLOCK),)
-    return tuning.relieved(config, ("warps", tuning.twice, tuning.MOST_WARPS), ("stages", tuning.fewer, 1),
-                           *blocks)
+    walks = (("warps", tuning.twice, tuning.MOST_WARPS), ("stages", tuning.fewer, 1), *blocks)
+    starts = (config,) if outer is None else tuning.relieved(config, (outer, tuning.halved, LEAST_BLOCK))
+    return tuple(found for start in starts for found in tuning.relieved(start, *walks))
 
 
 def _even(batch: int, length: int, count: int) -> jax.Array:

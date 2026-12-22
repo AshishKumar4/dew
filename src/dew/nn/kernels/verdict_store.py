@@ -143,7 +143,7 @@ def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdic
                 raise tuning.Unreadable("a certification must identify the binaries it judged")
             if any(binary.refused for _, binary in kernels.values()) != (kind == REFUSED):
                 raise tuning.Unreadable(f"the kernels do not support the {kind} verdict")
-            return kernels
+            return {name: (module, assembled.stored(binary)) for name, (module, binary) in kernels.items()}
         return None
 
     return _rebuilt(decide, "certification verdict", target)
