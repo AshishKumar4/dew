@@ -502,6 +502,36 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     assert any(not np.array_equal(new, old) for new, old in zip(after, before, strict=True))
 
 
+def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_device():
+    """A LoRA run over a decoder whose n-gram table its frozen base holds, its layout keeping that table in
+    host memory (`Layout.host_parameters` over the frozen collection, `Layout.hosted`; row 19339: a fit's
+    placement read no pattern, and a layer fetched a frozen base's table whole): it trains the factors the
+    run with every weight on the device trains, exactly, and its table stays in host memory through it."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.batch import FROZEN
+    from dew.lora import LoRA
+    from dew.objectives.lm import LMObjective
+
+    model, variables, _, tables = looked_up_model("engram")
+    adapter = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=0)
+    objective = LMObjective(adapter.model, 7, variables=adapter.variables, ema_decay=None)
+    tokens = (np.arange(16).reshape(2, 8) % VOCAB).astype(np.int32)
+    table = (FROZEN, *tables[0])
+
+    def trained(layout: Layout):
+        data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=2, batch=2)
+        trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3),
+                          advanced=TrainerAdvanced(layout=layout))
+        return trainer.fit(data, steps=3, log_every=3)
+
+    resident = trained(DEVICE)
+    hosted = trained(dataclasses.replace(DEVICE, host_parameters=("/".join(table),)))
+    assert identical(hosted.variables["params"], resident.variables["params"])
+    kinds = {path: leaf.sharding.memory_kind for path, leaf in flatten_dict(hosted.variables).items()}
+    assert {path for path, kind in kinds.items() if kind == "pinned_host"} == {table}, kinds
+
+
 @COMPILES_ON_CPU
 def test_a_host_tables_lookup_compiles_for_a_gpu_with_the_table_left_in_host_memory():
     """The rows of a 65536-row table in host memory (`host_memory.rows_at`), compiled by XLA for a B300: the

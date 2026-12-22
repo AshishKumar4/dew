@@ -64,10 +64,10 @@ def _looked_up(at: tuple) -> bool:
 
 def fetched_layer(variables):
     """A layer's read-only `variables` in device memory (`fetched`), but its table read by its rows, which
-    stays where it lies (`LOOKUP_TABLES`)."""
-    return {collection: jax.tree_util.tree_map_with_path(
-        lambda at, leaf: leaf if _looked_up(at) else fetched(leaf), tree)
-        if collection == "params" else fetched(tree) for collection, tree in variables.items()}
+    stays where it lies (`LOOKUP_TABLES`), in whichever collection holds it: its parameters, or a frozen
+    base's (`dew.batch.FROZEN`, a LoRA run's), whose table a training step reads by its rows alike."""
+    return jax.tree_util.tree_map_with_path(
+        lambda at, leaf: leaf if _looked_up(at) else fetched(leaf), dict(variables))
 
 
 def fetched(tree):
