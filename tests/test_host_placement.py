@@ -794,6 +794,7 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
     from dew.distributed.batches import shard_batch
     from dew.objectives.lm import LMObjective
     from dew.optim import AdamW, Muon, OptimConfig
+    from dew.state import TrainState
 
     objective, layout, table = trained_engram_run()
     made = {"adamw": AdamW(weight_decay=0.1), "muon": Muon(weight_decay=0.1, adam_weight_decay=0.1)}[spec]
@@ -801,7 +802,7 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
     optimizer = OptimConfig(optimizer=made, lr=0.05, clip=0.5)
 
     @functools.cache
-    def trainer(placed: str, wide: bool) -> Trainer:
+    def trainer(placed: str, *, wide: bool) -> Trainer:
         model = float64_twin(objective.model) if wide else objective.model
         return Trainer(LMObjective(model, 7, variables=objective.held_variables(), ema_decay=None),
                        optimizer.build(3), key=jax.random.key(3), mesh=mesh,
@@ -809,17 +810,19 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
                        advanced=TrainerAdvanced(layout={"host": layout, "device": DEVICE}[placed],
                                                 param_dtype="float64" if wide else None))
 
-    steps, last = {}, {}
+    steps: dict = {}
+    last: dict[str, TrainState] = {}
 
     def run(placed: str, seed):
         wide = x64()
-        stepping = trainer(placed, wide)
-        state = widened_start(trainer(placed, False) if wide else stepping)
+        stepping = trainer(placed, wide=wide)
+        state = widened_start(trainer(placed, wide=False) if wide else stepping)
         for update in range(3):
             batch = shard_batch(mesh, token_rows(VOCAB, 40, 8, seed=3 * int(seed) + update))
             if (placed, wide) not in steps:
                 steps[placed, wide] = stepping.compile(state, batch)
             state, *_ = steps[placed, wide](state, batch)
+        assert isinstance(state, TrainState)
         last[placed] = state
         # The table and its moments at its own rows, as the device run holds them, read off the host.
         held = flatten_dict(state.variables["params"])
