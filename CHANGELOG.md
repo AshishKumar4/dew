@@ -68,6 +68,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `Server.prepare` takes prompts as well as their lengths, compiles what a step admitting prompts of image
   groups, of block groups or of both runs, and compiles a `prefill_mesh`'s prefills without running any. A pool
   that grows behind the steps compiles the steps its waiting prompts need too.
+- A server over several processes that prefills on a mesh of its own copies each process's shards of its
+  weights and rows between that process's devices, at its start, at each reload and at each admission. It
+  sent every array whole to every device and every host.
 - `Server.from_task(prefill_mesh=...)` serves paged caches, reused prefixes and prompts in pieces, sampled or
   speculative, where it took only whole prompts over a dense cache: a piece is lent what its row holds on the
   decoding mesh and hands back the pages it wrote.

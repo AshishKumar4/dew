@@ -54,16 +54,18 @@ def test_a_server_prepares_its_prefills_on_a_mesh_of_their_own_running_none():
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("paged, interleaved", [(False, False), (True, False), (False, True)],
-                         ids=["dense", "paged", "interleaved"])
-def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, paged, interleaved):
+@pytest.mark.parametrize("paged, interleaved, prefill",
+                         [(False, False, False), (True, False, False), (False, True, False),
+                          (True, False, True)],
+                         ids=["dense", "paged", "interleaved", "paged, prefilled on a mesh of their own"])
+def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, paged, interleaved, prefill):
     """One server over a mesh that spans two processes, each seating and reading its own groups of rows and
     the pool stepping it together, each step's admission, captures and restores agreed: a round of requests on
     the second process alone, then one on both with the widest on the second, serves every request what one
     process serving them all draws, over a dense cache and a hybrid stack's paged one sharing prompt pages and
     the recurrent states kept at them, and over a mesh that takes the processes' devices in turn, as a slice's
-    ring may, so neither's lie together in it; and an engine, which steps one process's kinds, refuses the
-    pooled server (ledger 1423)."""
+    ring may, so neither's lie together in it, and where its prompts prefill on a second mesh over the same
+    processes; and an engine, which steps one process's kinds, refuses the pooled server (ledger 1423)."""
     from pathlib import Path
 
     from process_support import run_pools
@@ -71,8 +73,8 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     worker = Path(__file__).with_name("serving_worker.py")
     reports, [single] = run_pools(
         ("pooled_server", tmp_path / "pool", 2,
-         {"script": worker, "devices": 2, "fsdp_size": 4, "paged": paged or None,
-          "interleaved": interleaved or None}),
+         {"script": worker, "devices": 4 if prefill else 2, "fsdp_size": 4, "paged": paged or None,
+          "interleaved": interleaved or None, "prefill": prefill or None}),
         ("pooled_server", tmp_path / "single", 1,
          {"script": worker, "devices": 1, "fsdp_size": 1, "paged": paged or None}),
         timeout=300)
@@ -80,6 +82,24 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     assert [report["engine"] for report in (*reports, single)] == ["refuses it", "refuses it", "takes it"]
     # The last process's second round read its first round's prefix pages and the states kept at them.
     assert (reports[1]["shared"] > 0) == paged
+
+
+@pytest.mark.distributed
+def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_path):
+    """Arrays over a mesh of half of each of two processes' devices moved onto a mesh of the other half
+    (`serving_moves.moved`, a server's weights and rows to its prefill mesh and back): where each process
+    holds what the move places on it, the parts the same, joined or cut, on the devices or in host memory,
+    one process makes the move while the other takes no part (each such array was sent to every device and
+    every host whole); an array whose parts lie with the other process arrives with both moving it."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    first, last = run_pool("moved", tmp_path, 2, timeout=300,
+                           script=Path(__file__).with_name("serving_worker.py"), devices=4)
+    assert first == dict.fromkeys(("the same parts", "whole", "parts joined", "parts cut and joined",
+                                   "in host memory", "across processes"), True)
+    assert last == {"across processes": True}
 
 
 def long_rows(slots: int, **options):

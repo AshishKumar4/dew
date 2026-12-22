@@ -13,13 +13,24 @@ PROMPTS = ("12", "5", "1234567", "98", "321", "4444", "70", "123412341234", "123
 BUDGETS = (5, 9, 3, 2, 7, 4, 6, 12, 5, 3)
 
 
+def halves() -> tuple[list, list]:
+    """The first half of each process's devices, then the other, each process's together."""
+    import jax
+
+    held = [[device for device in jax.devices() if device.process_index == process]
+            for process in range(jax.process_count())]
+    return ([device for mine in held for device in mine[:len(mine) // 2]],
+            [device for mine in held for device in mine[len(mine) // 2:]])
+
+
 def mode_pooled_server(args) -> dict:
     """`PROMPTS` served through one server over the pool's mesh, each draw keyed by its prompt's place in
     the list, the pool stepping it together (`Server.run`), in two rounds: three requests on the last
     process alone, while the others submit nothing; then every process's share at once, the last
     process's widest and sharing a prefix with its first round's. With `paged` the model is a hybrid
     stack, whose rows keep recurrent state beside their pages, over a cache that shares prompt pages and
-    the states at them. One process serves every prompt in both rounds."""
+    the states at them; with `prefill` its prompts prefill on a mesh of the other half of each process's
+    devices. One process serves every prompt in both rounds."""
     import jax
     from model_support import initialized, serving_task
     from test_serving import hybrid_task
@@ -42,13 +53,18 @@ def mode_pooled_server(args) -> dict:
     devices = None if not args.interleaved else [device for each in zip(*(
         [device for device in jax.devices() if device.process_index == process]
         for process in range(processes)), strict=True) for device in each]
+    options = {}
+    if args.prefill:
+        devices, spare = halves()
+        options["prefill_mesh"] = MeshSpec(fsdp=args.fsdp_size).build(spare)
     if args.fsdp_size > 1:
         with boxed(decoder_axes(bound.model)):
             bound = bound.bind(place(bound.variables, MeshSpec(fsdp=args.fsdp_size).build(devices),
                                      Layout(min_shard=1, tolerance=1.0)))
-    paged = {"cache": PagedKV(page_size=4, pages=128, prefix_cache=True)} if args.paged else {}
+    if args.paged:
+        options["cache"] = PagedKV(page_size=4, pages=128, prefix_cache=True)
     server = Server.from_task(bound, slots=4 * args.fsdp_size, capacity=128, admission=2 * args.fsdp_size,
-                              **paged)
+                              **options)
     first = [8, 1, 4]
     second = [index for index in range(len(PROMPTS)) if index not in first]
     # The last process's share of the second round: its widest prompt, sharing the first round's prefix.
@@ -107,11 +123,44 @@ def mode_lone_store(args) -> dict:
     return {"shared": server.prefix_hits, "directories": len(directories)}
 
 
-MODES = {"pooled_server": mode_pooled_server, "lone_store": mode_lone_store}
+def mode_moved(args) -> dict:
+    """Arrays over one half of each process's devices moved onto a mesh of the other half
+    (`serving_moves.moved`): by the first process alone those of which each process holds what the move
+    places on it, the last taking no part; then, by both, one it does not hold. Records of each whether its
+    shards here lie as asked and hold their parts."""
+    import jax
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.inference.serving_moves import moved
+
+    source, target = (Mesh(np.asarray(devices).reshape(jax.process_count(), -1), ("process", "device"))
+                      for devices in halves())
+    values = np.arange(48, dtype=np.float32).reshape(8, 6)
+    rows = P(("process", "device"))
+    moves = {"the same parts": (rows, rows, "device"), "whole": (P(), P(), "device"),
+             "parts joined": (rows, P("process"), "device"),
+             "parts cut and joined": (P("process", "device"), rows, "device"),
+             "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device")}
+    found = {}
+    for name, (lies, asked, memory) in moves.items():
+        if jax.process_index() and name != "across processes":
+            continue
+        array = jax.make_array_from_callback(values.shape, NamedSharding(source, lies, memory_kind=memory),
+                                             lambda part: values[part])
+        placement = NamedSharding(target, asked, memory_kind=memory)
+        (arrived,) = moved([array], placement, phase=name)
+        found[name] = arrived.sharding == placement and all(
+            np.array_equal(shard.data, values[shard.index]) for shard in arrived.addressable_shards)
+    return found
+
+
+MODES = {"pooled_server": mode_pooled_server, "lone_store": mode_lone_store, "moved": mode_moved}
 
 
 if __name__ == "__main__":
     parser = worker_parser(MODES, __doc__)
     parser.add_argument("--paged", action="store_true")
     parser.add_argument("--interleaved", action="store_true")
+    parser.add_argument("--prefill", action="store_true")
     serve_mode(MODES, parser.parse_args())
