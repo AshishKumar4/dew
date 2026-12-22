@@ -85,10 +85,17 @@ write and correction, and its addresses, which bound ptxas's least spill-free ca
 warpgroups over every step's hooks."""
 
 
-def step_registers(history: int = 0) -> int:
+STATE_ONLY_SCALARS = 2
+"""The registers a state-only step's thread (`readout=False`, a fold's) holds beside a step's: ptxas's least
+spill-free cap for a one-token fold over 128-wide heads on an sm103 is two past the step's own, which
+spilled 8 bytes at it (its key loop's loads, no readout's sums and norm between them, scheduled deeper)."""
+
+
+def step_registers(history: int = 0, readout: bool = True) -> int:
     """The registers a step's thread holds (`STEP_SCALARS`), at one warpgroup or two, beside the `history`
-    entries it carries from token to token (`_Conv.moved_past`)."""
-    return UNROLLED * (1 + 3) + STEP_SCALARS + history
+    entries it carries from token to token (`_Conv.moved_past`); a state-only step's more
+    (`STATE_ONLY_SCALARS`)."""
+    return UNROLLED * (1 + 3) + STEP_SCALARS + history + (0 if readout else STATE_ONLY_SCALARS)
 
 
 def _scratch(hooks: recurrence.Hooks, shape: tuple[int, ...], halves: int, tokens: jnp.dtype | None
@@ -120,15 +127,17 @@ def _target(interpret: bool) -> targets.GpuTarget:
     return generation.interpreted_target() if interpret else generation.gpu_target()
 
 
-def _resident(halves: int, target: targets.GpuTarget, history: int = 0, shared: int = 0) -> int:
+def _resident(halves: int, target: targets.GpuTarget, history: int = 0, shared: int = 0, *,
+              readout: bool = True) -> int:
     """The step's resident programs at one or two warpgroups, with no producer: those whose threads'
-    registers a multiprocessor holds, and whose `shared` memory it does."""
-    programs = resources.thread_programs(target, halves * scan.THREADS, step_registers(history))
+    registers a multiprocessor holds (a state-only step's, without its `readout`), and whose `shared`
+    memory it does."""
+    programs = resources.thread_programs(target, halves * scan.THREADS, step_registers(history, readout))
     return min(programs, targets.shared_budget(target) // shared) if shared else programs
 
 
 def _plan(key_width: int, programs: int, target: targets.GpuTarget, history: int = 0,
-          shared: Callable[[int], int] = lambda halves: 0) -> tuple[int, int]:
+          shared: Callable[[int], int] = lambda halves: 0, *, readout: bool = True) -> tuple[int, int]:
     """The warpgroups a program's keys split between and the programs a multiprocessor holds of it, for a
     grid of `programs` on `target`. Two halves where the keys are a power of two of whole turns
     (`UNROLLED`) each and the grid of two-warpgroup programs is one wave of the device (`_resident` at two
@@ -139,9 +148,9 @@ def _plan(key_width: int, programs: int, target: targets.GpuTarget, history: int
     count of halves' bytes) are the registers and shared memory several tokens' programs hold besides."""
     whole = key_width & (key_width - 1) == 0 and key_width >= 2 * UNROLLED
     # A GPU whose multiprocessors no fact states is held one wave of its residency.
-    wave = cost.wave(target.multiprocessors, _resident(2, target, history, shared(2)))
+    wave = cost.wave(target.multiprocessors, _resident(2, target, history, shared(2), readout=readout))
     halves = 2 if whole and programs <= wave else 1
-    return halves, _resident(halves, target, history, shared(halves))
+    return halves, _resident(halves, target, history, shared(halves), readout=readout)
 
 
 def _joining(halves: int, block: "_Block", several: bool) -> tuple:
@@ -183,8 +192,9 @@ def step(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: m
     # (`launches`), which a ref frozen from the state's own type does not (a replicated initial state beside
     # a split `active` came back replicated, and a `psum` of it then refused under `jax_auto_pcast=False`).
     in_place = _cache.DONATED_STATE.value > 0 and not sharding.checked()
-    return _launched(hooks, operands, dtype=dtype, family=family, plan=_plan(key_width, programs, target),
-                     interpret=interpret, in_place=in_place, tokens=False, outputs=outputs)
+    return _launched(hooks, operands, dtype=dtype, family=family,
+                     plan=_plan(key_width, programs, target, readout=outputs), interpret=interpret,
+                     in_place=in_place, tokens=False, outputs=outputs)
 
 
 def steps(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: mosaic.Family,
@@ -199,7 +209,8 @@ def steps(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: 
     held = operands.state.dtype
     history = 0 if operands.held is None else operands.held.shape[1] * (1 + 2 * block.heads)
     plan = _plan(key_width, rows * (value_heads // block.heads) * (value_width // block.columns),
-                 _target(interpret), history, lambda halves: _shared(_scratch(hooks, shape, halves, held)))
+                 _target(interpret), history, lambda halves: _shared(_scratch(hooks, shape, halves, held)),
+                 readout=outputs)
     return _launched(hooks, operands, dtype=dtype, family=family, plan=plan, interpret=interpret,
                      in_place=False, tokens=True, last=last, outputs=outputs)
 
