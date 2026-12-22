@@ -612,6 +612,29 @@ def _mx_projection_step(retained: tuple[str, ...], generation: str = "sm100"):
         return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
 
 
+def _mx_chain_step(retained: tuple[str, ...]):
+    """An MX gated chain's step (its value and every gradient) over a B200's shapes, traced for a B200 with
+    `retained` the names its rung keeps (`recomputing`)."""
+    from dew.nn.kernels import generation as gpus, projections
+    from dew.nn.residuals import Residual, recomputing
+
+    shapes = ((384, 256), (1, 256, 512), (1, 256, 512), (1, 512, 128), (384, 128))
+
+    def chain(rows, gate, up, down):
+        return projections._chained(
+            "mxfp8", rows, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=jnp.bfloat16, gate=gate,
+            live=rows.shape[0], interpret=False, names=(Residual.GATE_PROJ, Residual.UP_PROJ), grouped=False,
+            group_blocks=jnp.asarray([3], jnp.int32))
+
+    def step(x, gate, up, down, cotangent):
+        out, pull = jax.vjp(chain, rows_of(x), gate, up, down)
+        return out, pull(cotangent)
+
+    with (recomputing((), retained=retained), gpus.assumed("sm100"),
+          jax.default_device(gpus.compile_only_gpus("sm100")[0])):
+        return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
+
+
 def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_split_and_its_matrixs_whole():
     """A rung keeping an MX projection's codes (`Residual.MX_CODES`, `RematPolicy(save=("mx_codes",))`), on a
     B200: the walk prices the rows' codes, coded transposed off the rows' lead, at a split's share of the
@@ -654,10 +677,14 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     # An H100's MX product decodes its gradient's operands off the template, holding no codes at any rung,
     # so it offers none, its route asked of shapes alone (row 19329).
     assert Residual.MX_CODES not in priced_saves(_mx_projection_step((), "sm90"), 1.0)[1]
-    # The offer holds what keeping them holds, at every split's share of the rows.
+    # The offer holds what keeping them holds, at every split's share of the rows; a gated chain's, every
+    # operand's codes its forward's plan holds, its down matrix's among them (row 19385).
+    chained, keeping_chain = (_mx_chain_step(names) for names in ((), (Residual.MX_CODES,)))
     for ratio in (1.0, 0.5):
         assert (priced_saves(plain, 1.0, ratio)[1][Residual.MX_CODES][0]
                 == named_saves(keeping_codes, 1.0, ratio)[Residual.MX_CODES][0])
+        assert (priced_saves(chained, 1.0, ratio)[1][Residual.MX_CODES][0]
+                == named_saves(keeping_chain, 1.0, ratio)[Residual.MX_CODES][0])
     held = offers[Residual.MX_CODES][0]
 
     def kept(gather, room: int, traced=plain) -> list[tuple[str, int]]:
