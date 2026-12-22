@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew.algebra import forms
@@ -172,7 +173,7 @@ def settled_vars(jaxpr: jcore.Jaxpr, initial: frozenset[jcore.Var] = frozenset()
     from jax._src import shard_map
 
     from dew.nn import derivative_kinds
-    from dew.nn.programs import is_inlined_call
+    from dew.nn.programs import is_inlined_call, scan_counts
 
     whole = jax.sharding.PartitionSpec()
     view_prims = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p, jax.lax.slice_p)
@@ -189,7 +190,7 @@ def settled_vars(jaxpr: jcore.Jaxpr, initial: frozenset[jcore.Var] = frozenset()
             return [(body, mapping)] if mapping else []
         if prim is jax.lax.scan_p:
             body = equation.params["jaxpr"].jaxpr
-            num_consts = equation.params["num_consts"]
+            num_consts, _ = scan_counts(equation)
             mapping = {id(var): atom for var, atom in zip(body.invars[:num_consts],
                                                           operands[:num_consts], strict=True)
                        if atom is not None}
@@ -238,7 +239,7 @@ def settled_vars(jaxpr: jcore.Jaxpr, initial: frozenset[jcore.Var] = frozenset()
                     and len(equation.outvars) == 1 and isinstance(src := equation.invars[0], jcore.Var)
                     and src in found):
                 out = equation.outvars[0]
-                if (isinstance(src.aval, jax.core.ShapedArray) and isinstance(out.aval, jax.core.ShapedArray)
+                if (isinstance(src.aval, ShapedArray) and isinstance(out.aval, ShapedArray)
                         and src.aval.dtype == out.aval.dtype
                         and math.prod(src.aval.shape) == math.prod(out.aval.shape)):
                     found.add(out)
@@ -259,7 +260,9 @@ def inner_settled_places(equation: jcore.JaxprEqn, body: jcore.Jaxpr,
                                                                 strict=True))
                      if isinstance(atom, jcore.Var) and atom in settled and spec == whole)
     if prim is jax.lax.scan_p:
-        num_consts = equation.params["num_consts"]
+        from dew.nn.programs import scan_counts
+
+        num_consts, _ = scan_counts(equation)
         return tuple(idx for idx, atom in enumerate(equation.invars[:num_consts])
                      if isinstance(atom, jcore.Var) and atom in settled)
     if prim is jax.lax.cond_p:

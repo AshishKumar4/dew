@@ -605,15 +605,15 @@ def _shift_tile_pullback(
     normed_c = (stream_c * sri_c[:, None]).astype(cfg.compute)
 
     if d_low_c is not None:
-        d_low_raw_c = d_low_c * (w_c[None, :, None] if grouped else w_c[..., None])
-        a_part = (jnp.einsum("td,trk->rdk", normed_c.astype(cfg.wide), d_low_raw_c,
-                             preferred_element_type=cfg.wide) if cfg.need_a else None)
-        d_normed_c = jnp.einsum("trk,rdk->td", d_low_raw_c, a_mat.astype(cfg.wide),
-                                preferred_element_type=cfg.wide)
+        d_low_raw_c = d_low_c.astype(cfg.wide) * (w_c[None, :, None] if grouped else w_c[..., None])
+        a_part = (computed_einsum("td,trk->rdk", normed_c, d_low_raw_c, dtype=cfg.compute)
+                  if cfg.need_a else None)
+        d_normed_c = jnp.asarray(
+            computed_einsum("trk,rdk->td", d_low_raw_c, a_mat, dtype=cfg.compute), cfg.wide)
         d_stream_c = mixed_sources._stream_pullback(d_normed_c, stream_c, sri_c)
         if cfg.weighed:
             low_raw_c = computed_einsum("td,rdk->trk", normed_c, a_mat, dtype=cfg.compute)
-            w_part = jnp.sum(d_low_c * low_raw_c, axis=(0, 2) if grouped else -1)
+            w_part = jnp.sum(d_low_c.astype(cfg.wide) * low_raw_c, axis=(0, 2) if grouped else -1)
         else:
             w_part = None
     else:
@@ -943,7 +943,7 @@ def _adapted_shift_pulled(
     need_low = need_sources or need_starts or need_a or weighed
     d_low = (gemm.gemm(
         d_out_narrow.astype(grad_dtype), b_flat.astype(grad_dtype), None,
-        transpose_rhs=True, out_dtype=wide, interpret_on_cpu=interpret is not None,
+        transpose_rhs=True, out_dtype=compute, interpret_on_cpu=interpret is not None,
     ).reshape(tokens, knots, rank) if need_low else None)
     state_bar = None if st_f is None else out_bar.astype(st_f.dtype)
 

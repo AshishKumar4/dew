@@ -422,9 +422,9 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
             return y.reshape(x.shape) + residual
 
     program = options.program(projected, static_argnames=("is_settled",))
-    x = jax.ShapeDtypeStruct((1, 128, 2048), jnp.bfloat16, sharding=on_gpu)
+    x = jax.ShapeDtypeStruct((8, 256, 2048), jnp.bfloat16, sharding=on_gpu)
     w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16, sharding=on_gpu)
-    res = jax.ShapeDtypeStruct((1, 128, 2048), jnp.bfloat16, sharding=on_gpu)
+    res = jax.ShapeDtypeStruct((8, 256, 2048), jnp.bfloat16, sharding=on_gpu)
 
     def settled_count(*, is_settled: bool) -> int:
         with (compiling_for("sm90", mesh), generation.chosen(grouped_matmul="mosaic"),
@@ -439,7 +439,7 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
                  if each.opcode == "custom-call"]
         count = sum(bool(attrs.get(compiling.SETTLED)) for _, attrs in calls)
         if is_settled:
-            assert count > 0, (routes, calls)
+            assert count > 0, str(calls)
         return count
 
     assert settled_count(is_settled=True) > 0

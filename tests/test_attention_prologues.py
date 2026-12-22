@@ -798,8 +798,11 @@ def test_sm103_backward_absorbs_rotary_pullback_with_zero_spills():
             angles = [[shape for shape, kind in c.signature[0]
                        if kind == "f32" and shape == (1, tokens, 1, pairs)]
                       for c in matched]
-            assert all(len(each) == 2 for each in angles), (
-                head_dim, prefix, [(c.name, c.signature) for c in matched])
+            if not all(len(each) == 2 for each in angles):
+                from dew.nn.kernels.templates import report
+                sigs = [f"{c.name}: " + ", ".join(f"{sh}:{dt}" for sh, dt in c.signature[0]) for c in matched]
+                raise AssertionError(
+                    f"d={head_dim} {prefix} sigs={sigs} uncert={report.uncertified()}")
             if prefix == "attention_dkv_fused":
                 # Sole-writer `d128` fused launch writes `bf16` dK/dV directly.
                 out_kinds = [kind for _, kind in matched[0].signature[1]]
