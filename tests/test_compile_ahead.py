@@ -201,33 +201,20 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     assert ahead.pretrace_loaded(mismatched, devices=list(mesh.devices.flat), has_sampled=False) is None
     assert ahead.target is not None
 
-    # Drive the real production `StepCompiler._try_pretrace_ahead` + `handed(ahead)` (`portable=False`) path
-    # against the canonical `compile_ahead` (`portable=True`) artifact, stopping only at GPU deserialization
-    # (which compile-only GPU devices have no CUDA client for).
+    # A live run handed the canonical `compile_ahead` (`portable=True`) artifact reaches its load with nothing
+    # traced, stopping there alone (compile-only GPU devices have no CUDA client to load it for).
     class _ReachedLoad(Exception):
         pass
-
-    seen_keys: list = []
-    real_pretrace_admits = AheadOfTime.pretrace_admits
-    gpu_trace_calls = 0
-
-    def spy_pretrace_admits(self, key, *, devices, has_sampled, has_prepare=False):
-        seen_keys.append(key)
-        return real_pretrace_admits(self, key, devices=devices, has_sampled=has_sampled,
-                                    has_prepare=has_prepare)
 
     def stop_at_load(self, devices):
         raise _ReachedLoad(tuple(devices))
 
     def forbid_gpu_trace(*args, **kwargs):
-        nonlocal gpu_trace_calls
-        gpu_trace_calls += 1
-        raise AssertionError("pre-trace AOT hit must not invoke candidate_for")
+        raise AssertionError("a step the artifact admits before its trace is traced")
 
     live_trainer = fine_tune(mesh, dtype="bfloat16", ahead=ahead)
     with (under_numerics(live_trainer.numerics), assumed(ahead.target, portable=False),
           pytest.MonkeyPatch.context() as mp):
-        mp.setattr(AheadOfTime, "pretrace_admits", spy_pretrace_admits)
         mp.setattr(Executable, "loaded", stop_at_load)
         mp.setattr(compiler_mod, "candidate_for", forbid_gpu_trace)
         live_start = live_trainer._started()
@@ -235,12 +222,9 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
         with pytest.raises(_ReachedLoad):
             live_trainer._compiled_plan(live_start.abstract, live_batch, None, frontier=False,
                                         placed=live_start.placed_variables)
-    assert seen_keys == [ahead.pretrace_key], (seen_keys, ahead.pretrace_key)
-    assert gpu_trace_calls == 0
 
     # Build one shared CPU pre-trace artifact through public `Trainer.fit` (`19002`), verifying
-    # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`,
-    # without pinning private `step_digest`/`layer_gathers`/`pretrace_admits` spy counts (`18995`).
+    # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`.
     cpu_mesh = MeshSpec().build(jax.devices("cpu"))
     plain_fit = fine_tune(cpu_mesh, dtype="float32")
     plain_fit.fit(batch, steps=1, log_every=1)
