@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from dew._devices import device_memory
 from dew.inference.serving_kernel import AdmittedSize
 from dew.telemetry.instrumentation import compiled_memory
-from dew.telemetry.room import admission, spare_bytes
+from dew.telemetry.room import admission, spare_bytes, unclaimed
 
 if TYPE_CHECKING:
     import jax
@@ -21,16 +21,16 @@ type Terms = tuple[int, int, int] | None
 None where its compile states none."""
 
 
-def times_over(devices: Sequence[Device], memory: Sequence[Mapping[str, int]], terms: Terms, ample: float
-               ) -> float:
-    """How many times over `devices`, whose allocators state `memory` (`dew._devices.device_memory`), have
-    room for what the program of `terms` places, 1 or more where it fits: `ample` at most, and where it
-    places nothing."""
+def times_over(devices: Sequence[Device], memory: Sequence[Mapping[str, int]],
+               grows: Sequence[int | None], terms: Terms, ample: float) -> float:
+    """How many times over `devices`, whose allocators state `memory` (`dew._devices.device_memory`) and whose
+    pools can still take what `grows` says (`dew.telemetry.room.unclaimed`), have room for what the program of
+    `terms` places, 1 or more where it fits: `ample` at most, and where it places nothing."""
     if terms is None:
         return ample
     _, beside, temporaries = terms
     placed = beside + temporaries
-    spare = spare_bytes(devices, memory, beside, temporaries)
+    spare = spare_bytes(devices, memory, beside, temporaries, grows=grows)
     assert spare is not None, "the devices state their memory"
     if not placed:
         return ample if spare >= 0 else 0.0
@@ -66,8 +66,10 @@ def fits_now(meshes: Sequence[Sequence[Device]], bounded: Sequence[bool],
         there = {name: held[mesh] for name, held in terms.items()}
         resident = max((held[0] for held in there.values() if held is not None), default=0)
         memory = [device_memory(device, resident) for device in devices]
+        grows = [unclaimed(device, held) for device, held in zip(devices, memory, strict=True)
+                 ] if bounded[mesh] else []
         for name, held in there.items():
-            fits[name].append(Fit(times_over(devices, memory, held, ample) if bounded[mesh] else ample,
+            fits[name].append(Fit(times_over(devices, memory, grows, held, ample) if bounded[mesh] else ample,
                                   0 if held is None else sum(held[1:])))
     return fits
 

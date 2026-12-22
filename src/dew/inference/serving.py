@@ -171,6 +171,7 @@ from dew.inference.serving_moves import (
     local_groups,
     padded,
     row_groups,
+    spread,
     without,
 )
 from dew.inference.serving_requests import own_passes, request_context
@@ -2335,11 +2336,12 @@ class Server:
         """The keys of an admission's rows on this process (`row_keys`), placed as the admission is: made in
         the server's own context but for its mesh, as each process makes its own rows', and as they are
         compiled ahead (`_compiled_for`). `keys` lie wherever their requests put them, or on the host: each
-        goes to one device first, the host waiting for none, so a key still being computed there holds no
-        call back and every mix of them is one program's."""
+        goes to one device first, so every mix of them is one program's, and the host waits for none, given
+        or made (`spread`), so a key still being computed holds no call back."""
         with self._context(), jax.set_mesh(None):
-            laid = jax.device_put(tuple(keys), self._keyed_on)
-            return self._placed([row_keys(laid, *rows, self.prng)])[0]
+            made = row_keys(jax.device_put(tuple(keys), self._keyed_on), *rows, self.prng)
+            return (spread(made, self._admitted) if self._admitted is not None and self.pooled
+                    else jax.device_put(made, self._admitted))
 
     @functools.cached_property
     def _grammar_tables(self) -> tuple[np.ndarray, np.ndarray]:
@@ -2362,14 +2364,14 @@ class Server:
         """`local`'s arrays placed as an admission's are (`_placed`), by their names."""
         return dict(zip(local, self._placed(list(local.values())), strict=True))
 
-    def _placed(self, local: list) -> list[jax.Array]:
+    def _placed(self, local: list[np.ndarray]) -> list[jax.Array]:
         """This process's rows of an admission's arrays placed as the admission is (`_admitted`): every row
         where one process holds the mesh, and on a mesh over several, the admission's global arrays made
         of each process's rows."""
         if not self.pooled:
             return jax.device_put(local, self._admitted)
         assert self._admitted is not None, "a server over several processes is on a mesh"
-        return [jax.make_array_from_process_local_data(self._admitted, np.asarray(leaf)) for leaf in local]
+        return [jax.make_array_from_process_local_data(self._admitted, leaf) for leaf in local]
 
     def _settle(self) -> None:
         """Read the previous call's draws into their rows, iteration by
