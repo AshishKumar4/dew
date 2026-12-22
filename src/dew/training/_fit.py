@@ -207,10 +207,22 @@ class FitPlan:
     declared: Mapping[str, tuple[Declared, ...]] = dataclasses.field(default_factory=dict)
     """Every score the fit declares, by split (`declarations`)."""
     observe: Observe | None = None
+    window: int = 1
+    """The batches an update adds up (`Trainer.accumulation`): what the run's planned updates and its
+    explicit step lists' committed updates count past (`AtSteps`)."""
 
     @property
     def validation(self) -> bool:
         return bool(self.suites)
+
+    @property
+    def listed_updates(self) -> tuple[int, ...]:
+        """The committed updates the run's explicit step lists name (`AtSteps`), every cadence's and suite's,
+        in order: those its loop reads its state's committed updates at (`FitRun.committed_updates`)."""
+        cadences = (self.eval_every, self.checkpoint_every, self.local_every,
+                    *(suite.every for suite in self.suites.values()))
+        return tuple(sorted({step for every in cadences if isinstance(every, AtSteps)
+                             for step in every.steps}))
 
     def finished(self, step: int, real: int, consumed: int = 0) -> bool:
         """Whether a run-length cap has been reached, after `real` tokens and `consumed` examples: its
@@ -298,7 +310,7 @@ class FitPlan:
         if every == EVAL_AT_CHECKPOINT:
             return self._before_end(self.checkpoint_every)
         if isinstance(every, AtSteps):
-            return every.before(self.steps)
+            return every.before(None if self.steps is None else self.steps // self.window)
         if isinstance(every, Counted):
             length = {"tokens": self.tokens, "examples": self.dataset.examples}[every.clock]
             return length is None or every.every < length
@@ -308,12 +320,13 @@ class FitPlan:
     def falls(every: Cadence | str | datetime.timedelta, step: int,
               counts: Mapping[str, tuple[int, int]] | None = None, *,
               checkpoint_due: bool = False) -> bool:
-        """Whether a cadence of steps (`int`), explicit step list (`AtSteps`), a counted clock (`Counted`),
-        or `eval_every='checkpoint'` falls on `step`; a duration or none never does here."""
+        """Whether a cadence of steps (`int`), an explicit step list (`AtSteps`, on the committed updates
+        `counts` holds), a counted clock (`Counted`), or `eval_every='checkpoint'` falls on `step`; a duration
+        or none never does here."""
         if every == EVAL_AT_CHECKPOINT:
             return checkpoint_due
         if isinstance(every, AtSteps):
-            return every.due(step)
+            return every.due(counts or {})
         if isinstance(every, Counted):
             return every.due(counts or {})
         return isinstance(every, int) and bool(every) and step % every == 0
@@ -557,6 +570,9 @@ class FitRun:
     (`Trainer.placed_passes`' rule): its step's, its rollout's and its checkpoints' (row 17806); none where
     the run draws no count."""
     last_local_saved: int | None = None
+    updates: int = 0
+    """The run's committed updates as it last read them off its state (`committed_updates`), the clock its
+    explicit step lists fall on."""
     places: dict[int, tuple[Any, int, int | None, int | None]] = dataclasses.field(default_factory=dict)
     """The data position, examples consumed and microbatches dispatched as each of the run's latest steps left
     them, and the rows its batch held, by its count of steps (`placed`): what a save inside an update writes
@@ -789,6 +805,16 @@ class FitRun:
         self.window, self.window_paused = None, False
         if stopped:
             self.profiled = (self.traced, self.current, str(profiler.directory), self.signature)
+
+    def committed_updates(self, listed: Sequence[int], state: TrainState, window: int) -> tuple[int, int]:
+        """The run's committed updates after its latest step and before it (`TrainState.updates`), the clock
+        an explicit step list falls on (`AtSteps`): read off the state only where a `listed` update lies
+        past the last read and the run's steps reach where an update of `window` batches commits it, so the
+        loop waits on no other step."""
+        before = self.updates
+        if any(before < step and step * window <= self.current for step in listed):
+            self.updates = int(state.updates)
+        return self.updates, before
 
     def committed_examples(self, interval: Interval, points: Sequence[int], state: TrainState,
                            window: int) -> tuple[int, int]:

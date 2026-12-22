@@ -364,8 +364,7 @@ class Trainer(Generic[Loss, Effects]):
         (`compile`), by default; under a mesh of pipeline stages `microbatches` is those the stages feed, a
         multiple of them, None one a stage (`FitPolicy`). `mesh` is a `MeshSpec` or a native
         `jax.sharding.Mesh` of any axes. `advanced` holds the rest, what a run sets where it lays its state
-        out, steps, measures or inspects otherwise than by default (`TrainerAdvanced`).
-        """
+        out, steps, measures or inspects otherwise than by default (`TrainerAdvanced`)."""
         advanced = TrainerAdvanced() if advanced is None else advanced
         if isinstance(optimizer, OptimizerSpec):
             optimizer = OptimConfig(optimizer=optimizer, lr=lr, schedule=schedule, clip=clip)
@@ -480,8 +479,7 @@ class Trainer(Generic[Loss, Effects]):
         takes them as arguments. A held checkpoint then reaches the device as an argument instead of a
         constant embedded in the executable. This is the only implementation of the state, so a subclass
         overrides it here and every path sees the override. An update of tokens is refused before a loader
-        states its batches, which size the state's window (`_update_known`).
-        """
+        states its batches, which size the state's window (`_update_known`)."""
         self._update_known()
         initializer = self.objective.initializer if initializer is None else initializer
         from dew.nn.inputs import request_key
@@ -703,8 +701,7 @@ class Trainer(Generic[Loss, Effects]):
 
         Parameter gradients follow parameters, replay records follow batches, and the layout's host-resident
         fields go in pinned host memory. Under a CPU-owned state, the frozen collection is the exception: it
-        stays where the realization reads it (`execution.resident`) for the whole run.
-        """
+        stays where the realization reads it (`execution.resident`) for the whole run."""
         with self._declared():
             return self._staging.placed(state, self._shardings)
 
@@ -776,8 +773,7 @@ class Trainer(Generic[Loss, Effects]):
 
         Raises what `fit` raises before placing the state: `LayoutRefused` for a state over a device's memory
         or a layout that replicates too much of the model, and ValueError for rules that name an axis the
-        mesh lacks.
-        """
+        mesh lacks."""
         self._horizon(None if steps is None else steps // self.accumulation)
         state = jax.eval_shape(self._staged_start, self.objective.initializer)
         if batch is None:
@@ -1407,7 +1403,8 @@ class Trainer(Generic[Loss, Effects]):
             scored_to=None if scored_to is None else os.fspath(scored_to),
             held_best=restore_best and self.checkpoints is None, restore_best=restore_best, observe=observe,
             summaries=tuple(summaries), declared=declared, branches=() if cooldowns is None
-            else cooldowns.branches(steps, tokens, self.accumulation, self._shape.examples))
+            else cooldowns.branches(steps, tokens, self.accumulation, self._shape.examples),
+            window=self.accumulation)
 
     def _horizon(self, updates: int | None) -> None:
         """Build the configured optimizer (an `OptimConfig`) for `updates` updates, as `fit` and
@@ -1455,6 +1452,8 @@ class Trainer(Generic[Loss, Effects]):
         seen = 0
         run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
+        # The committed updates an explicit step list falls past, read once at the start where one is listed.
+        run.updates = int(state.updates) if plan.listed_updates else 0
         cut, state, _ = cooling.branch_resumed(self, plan, run, interval, state, shardings, position)
         if cut:
             return self._wind_down(plan, run, interval, state, shardings, position, profiler)
@@ -2058,7 +2057,8 @@ class Trainer(Generic[Loss, Effects]):
             self.records.append(record)
         run.training = {'train/loss': loss, **{f'train/{name}': value for name, value in aux.items()}}
         run.stepped = (loss, aux, accepted)
-        counts = {"tokens": (real, before), "examples": (interval.consumed, interval.consumed_before)}
+        counts = {"tokens": (real, before), "examples": (interval.consumed, interval.consumed_before),
+                  "updates": run.committed_updates(plan.listed_updates, state, self.accumulation)}
         logged = plan.falls(plan.log_every, current, counts)
         if logged:
             self._take(plan, run, interval, state)

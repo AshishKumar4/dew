@@ -597,15 +597,16 @@ def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path)
 
 
 def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exactly(tmp_path):
-    """An explicit step list (`AtSteps`) of a run whose update adds up two batches: its evaluations fall at
-    the listed steps an update commits at and at the run's end, its periodic saves at their own cadence; a
-    run paused at its fourth step and resumed evaluates where the run straight through does and ends on its
-    weights; and a listed step no update commits at is refused (row 19371)."""
+    """An explicit step list (`AtSteps`) of a run whose update adds up two batches lists committed updates:
+    its evaluations fall at the batch each listed update commits at and at the run's end, never on a batch
+    an update has not committed (row 19388: an evaluation after the first batch read the weights before any
+    update), beside its periodic saves at their own cadence; and a run paused after its second update and
+    resumed evaluates where the run straight through does and ends on its weights (row 19371)."""
     from dew.checkpoints import Keep
     from dew.training.budget import Pause
     from dew.training.cadence import AtSteps
 
-    def run(directory: str, listed=(4, 6), **options):
+    def run(directory: str, listed=(2, 3), **options):
         tracker = RecordingTracker()
         saves = Checkpoints(str(tmp_path / directory), keep=Keep(latest=5, ranked=False))
         state = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), accumulation=2, tracker=tracker,
@@ -623,5 +624,5 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     assert int(resumed.step) == int(straight.step) == 8
     np.testing.assert_array_equal(np.asarray(resumed.variables["params"]["w"]),
                                   np.asarray(straight.variables["params"]["w"]))
-    with pytest.raises(ValueError):
-        run("refused", listed=(3, 6))
+    _, first = run("first", listed=(1,))
+    assert first == [2, 8], first

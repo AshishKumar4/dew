@@ -36,8 +36,9 @@ class Counted:
 
 @dataclasses.dataclass(frozen=True)
 class AtSteps:
-    """Explicit step-list evaluation cadence firing on each positive step in `steps` (e.g. `AtSteps((2, 4))`
-    or CLI `--trainer.eval-every steps:2,4`)."""
+    """An explicit step list (`AtSteps((2, 4))`, `--trainer.eval-every steps:2,4`): due as the run's committed
+    updates (`TrainState.updates`) reach each of its `steps`, however many batches an update adds up, never
+    on a batch an update has not committed (row 19388)."""
 
     steps: tuple[int, ...]
 
@@ -47,12 +48,15 @@ class AtSteps:
             raise ValueError(f"AtSteps requires positive step numbers, got {self.steps!r}")
         object.__setattr__(self, "steps", normalized)
 
-    def due(self, step: int) -> bool:
-        """Whether `step` is one of the scheduled evaluation steps."""
-        return step in self.steps
+    def due(self, counts: Mapping[str, tuple[int, int]]) -> bool:
+        """Whether the step that brought the run's committed updates from the second of `counts["updates"]`
+        to the first reached a listed one."""
+        now, before = counts["updates"]
+        return any(before < step <= now for step in self.steps)
 
     def before(self, limit: int | None) -> bool:
-        """Whether at least one scheduled step falls strictly before `limit`."""
+        """Whether a listed update falls before the run's last, `limit` (its planned updates; none bounds
+        them)."""
         return limit is None or self.steps[0] < limit
 
 
