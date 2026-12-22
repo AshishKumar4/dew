@@ -1110,30 +1110,36 @@ def plain_ssd(x, dt, a, b, c, skip, state):
     return y + skip[:, None] * x, final
 
 
-def test_the_decode_step_holds_every_order():
-    """One 128-channel decode step with a skip, against a single token of the recurrence."""
+@pytest.mark.parametrize("tokens", [1, 3])
+def test_the_decode_step_holds_every_order(tokens):
+    """A 128-channel decode step with a skip, and a staged call's three in one launch (`recurrence.steps`),
+    against as many tokens of the recurrence."""
     hooks = recurrence.Hooks(decay="scalar", skip=True)
 
     def draw(seed, scale):
         (query, key, value, g, beta, state), direction, cotangent = delta_rule_draw(
-            2669, seed, scale, key_heads=1, value_heads=2, width=128, length=1, per_key=False)
-        flat = jnp.concatenate([cotangent[0][:, 0].ravel(), cotangent[1].ravel()])
+            2669, seed, scale, key_heads=1, value_heads=2, width=128, length=tokens, per_key=False)
+        flat = jnp.concatenate([part.ravel() for part in cotangent])
         skip, along = _skip_draw(2669, seed, 2672)
         return (query, key, value, g, beta, state, skip), (*direction, along), flat
 
     def stepped(query, key, value, g, beta, state, skip):
-        operands = recurrence.Step(state, query[:, 0], key[:, 0], value[:, 0], log_decay=g[:, 0],
-                                   beta=beta[:, 0], skip=skip)
-        out, _, updated = recurrence.step(hooks, operands)
+        if tokens > 1:
+            out, _, states = recurrence.steps(hooks, recurrence.Step(
+                state, query, key, value, log_decay=g, beta=beta, skip=skip))
+            return out, states[-1]
+        out, _, updated = recurrence.step(hooks, recurrence.Step(
+            state, query[:, 0], key[:, 0], value[:, 0], log_decay=g[:, 0], beta=beta[:, 0], skip=skip))
         return out, updated
 
     def plain(query, key, value, g, beta, state, skip):
         rule = functools.partial(delta_rule_support.rule_math, scale=1.0)
         out, final = delta_rule_support.recurrence(query, key, value, g, beta, state, rule=rule)
-        return out[:, 0] + skip[:, None] * value[:, 0], final
+        return out + skip[:, None] * value, final
 
     oracle = flattened(plain)
-    assert_drawn_contract(flattened(stepped), draw, SCALES["normal"], "the decode step normal",
+    label = "the decode step normal" if tokens == 1 else "a staged call's decode steps normal"
+    assert_drawn_contract(flattened(stepped), draw, SCALES["normal"], label,
                           truth_fn=oracle, plain_fn=oracle, without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
 
 

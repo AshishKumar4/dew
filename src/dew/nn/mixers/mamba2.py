@@ -427,7 +427,7 @@ class Mamba2(nn.Module):
         def built(dt, valid, starts):
             return fused_token(hooks, taps, heads=(self.n_groups, self.n_groups, self.num_heads),
                                widths=(self.state_size, self.state_size, self.head_dim),
-                               per_row={'gate': dt[:, 0]},
+                               per_row={'gate': dt},
                                per_head={'log_a': self.A_log, 'bias': self.dt_bias, 'skip': self.D},
                                weight=None, valid=valid, dtype=dtype, starts=starts, conv_bias=bias)
         return built

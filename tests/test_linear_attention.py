@@ -11,6 +11,7 @@ operator (the reference's masked_fill zeroes the diagonal) and the memory read a
 the recurrent form, moved the output by 1.5e-1 and 4.7e-1, far past the reference's own error (about 1e-7).
 """
 
+import dataclasses
 import functools
 import json
 from pathlib import Path
@@ -541,6 +542,77 @@ def test_a_gated_delta_nets_decode_token_runs_the_step_at_fla_value_widths(value
         delta_decode_matrix.on_par(("sm90", "gated delta net", "step", "bfloat16"), layer)
 
 
+def staged_form(form: str, rng, rows: int, tokens: int) -> tuple:
+    """`(hooks, operands, C, (Hv, Dk, Dv))` of the named layer's decode token whole in the recurrence's step,
+    its operands those of `tokens` tokens of `rows` rows but the conv's and the state, bf16 where a layer
+    computes them and fp32 where they are its parameters."""
+    from dew.nn import kda, norms
+    from dew.nn.mixers import mamba2
+
+    def drawn(*shape, dtype=jnp.bfloat16):
+        return jnp.asarray(rng.standard_normal(shape), dtype)
+
+    own = (rows, tokens)
+    if form == "mamba2":
+        # Two 64-wide heads a program, the step its own write gate, no delta rule, a skip and a conv's bias.
+        heads, keys, width = 4, 128, 64
+        channels = 2 * keys + heads * width
+        hooks = dataclasses.replace(mamba2.FUSED, gates=kernel.Gates(write='step', limit=(0.0, float('inf'))))
+        return hooks, dict(gate=drawn(*own, heads), log_a=drawn(heads, dtype=jnp.float32),
+                           bias=drawn(heads, dtype=jnp.float32), skip=drawn(heads, dtype=jnp.float32),
+                           conv_bias=drawn(channels)), channels, (heads, keys, width)
+    heads, width = 4, 128
+    gated = dict(beta=drawn(*own, heads), z=drawn(*own, heads, width),
+                 weight=drawn(width, dtype=jnp.float32))
+    if form == "kimi delta attention":
+        hooks = dataclasses.replace(kda.FUSED, output=norms.OutputNorm(1e-5, 'sigmoid', read_in='bfloat16'))
+        gated |= dict(log_decay=-jnp.abs(drawn(*own, heads, width, dtype=jnp.float32)),
+                      beta=jax.nn.sigmoid(gated['beta']))
+        return hooks, gated, 3 * heads * width, (heads, width, width)
+    gated |= dict(gate=drawn(*own, heads), log_a=drawn(heads, dtype=jnp.float32),
+                  bias=drawn(heads, dtype=jnp.float32))
+    # Half as many key heads as value heads.
+    return (fused_layer(heads, width, jnp.bfloat16)._fused_hooks(jnp.bfloat16), gated, 2 * heads * width,
+            (heads, width, width))
+
+
+@pytest.mark.parametrize("held", [jnp.float32, jnp.bfloat16])
+@pytest.mark.parametrize("form", ["gated delta net", "kimi delta attention", "mamba2"])
+def test_a_staged_calls_tokens_are_its_decode_steps(form, held):
+    """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) in one launch
+    (`recurrence.steps`), interpreted on a CPU at each layer's fused hooks: every token's output, history and
+    state, bf16 or fp32, bit for bit the decode step's (`recurrence.step`) from the history and state the one
+    before it left, a padding token between two real ones leaving both as they were and its output zeros."""
+    rows, tokens = 2, 3
+    rng = np.random.default_rng(19341)
+    hooks, operands, channels, (heads, keys, width) = staged_form(form, rng, rows, tokens)
+    active = jnp.asarray([[True, True, True], [True, False, True]])
+    given = kernel.Step(jnp.asarray(rng.standard_normal((rows, heads, keys, width)) * 0.1, held),
+                        token=jnp.asarray(rng.standard_normal((rows, tokens, channels)), jnp.bfloat16),
+                        held=jnp.asarray(rng.standard_normal((rows, 3, channels)), held),
+                        taps=jnp.asarray(rng.standard_normal((channels, 4)), jnp.bfloat16),
+                        active=active, **operands)
+    own = [name for name in ('token', 'active', 'gate', 'log_decay', 'beta', 'z')
+           if getattr(given, name) is not None]
+    found = jax.jit(functools.partial(kernel.steps, hooks, dtype=jnp.float32))(given)
+
+    step = jax.jit(functools.partial(kernel.step, hooks, dtype=jnp.float32))
+    walked, entering = [], given
+    for token in range(tokens):
+        out, history, state = step(dataclasses.replace(
+            entering, **{name: getattr(given, name)[:, token] for name in own}))
+        walked.append((out, history, state))
+        entering = dataclasses.replace(entering, held=history, state=state)
+    outputs, histories, states = zip(*walked, strict=True)
+    expected = (jnp.stack(outputs, axis=1), jnp.stack(histories), jnp.stack(states))
+    for name, mine, theirs in zip(("output", "history", "state"), found, expected, strict=True):
+        assert mine.dtype == theirs.dtype, name
+        np.testing.assert_array_equal(np.asarray(mine.astype(jnp.float32)),
+                                      np.asarray(theirs.astype(jnp.float32)), err_msg=name)
+    np.testing.assert_array_equal(np.asarray(found[2][1, 1]), np.asarray(found[2][0, 1]))
+    assert not np.any(np.asarray(found[0][1, 1]))
+
+
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("value_heads", [4, 2])
@@ -575,20 +647,23 @@ def test_a_decode_token_over_a_tensor_mesh_runs_the_step_where_each_shards_heads
 def test_the_fused_step_compiles_within_each_gpus_resources(target):
     """The fused decode step, the recurrence template's step on Mosaic GPU, at Qwen3.5-0.8B's widths (16
     value heads over 16 key heads of 128, a conv of 4 taps over an fp32 history, a bf16 state) and at
-    Qwen3.5-9B's value heads over half as many key heads, lowered for each GPU on this CPU and compiled by
-    its compiler spill-free within its block (`kernel_compile.mosaic_failures`)."""
+    Qwen3.5-9B's value heads over half as many key heads, a token and a staged call's three
+    (`recurrence.steps`), lowered for each GPU on this CPU and compiled by its compiler spill-free within its
+    block (`kernel_compile.mosaic_failures`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    def case(key_heads, value_heads):
+    def case(key_heads, value_heads, staged):
         rows, width = 8, 128
         channels = (2 * key_heads + value_heads) * width
-        specs = (jax.ShapeDtypeStruct((rows, channels), jnp.bfloat16),
+        # A token's own operands lead with the rows, then a staged call's tokens.
+        own = (rows, *staged)
+        specs = (jax.ShapeDtypeStruct((*own, channels), jnp.bfloat16),
                  jax.ShapeDtypeStruct((rows, 3, channels), jnp.float32),
                  jax.ShapeDtypeStruct((channels, 4), jnp.bfloat16),
-                 *(jax.ShapeDtypeStruct((rows, value_heads), jnp.bfloat16),) * 2,
+                 *(jax.ShapeDtypeStruct((*own, value_heads), jnp.bfloat16),) * 2,
                  *(jax.ShapeDtypeStruct((value_heads,), jnp.float32),) * 2,
-                 jax.ShapeDtypeStruct((rows, value_heads, width), jnp.bfloat16),
+                 jax.ShapeDtypeStruct((*own, value_heads, width), jnp.bfloat16),
                  jax.ShapeDtypeStruct((width,), jnp.float32),
                  jax.ShapeDtypeStruct((rows, value_heads, width, width), jnp.bfloat16))
 
@@ -598,11 +673,12 @@ def test_the_fused_step_compiles_within_each_gpus_resources(target):
         hooks = layer._fused_hooks(jnp.bfloat16)
 
         def run(*operands):
-            return fused_step(hooks, *operands, dtype=jnp.bfloat16)
+            return fused_step(hooks, *operands, dtype=jnp.bfloat16, several=bool(staged))
         return run, specs
 
-    cases = [KernelCase(f"fused/{key}x{value}", lambda key=key, value=value: case(key, value))
-             for key, value in ((16, 16), (16, 32))]
+    cases = [KernelCase(f"fused/{key}x{value}{staged}",
+                        lambda key=key, value=value, staged=staged: case(key, value, staged))
+             for key, value in ((16, 16), (16, 32)) for staged in ((), (3,))]
     found = compile_mosaic_kernels(cases, target)
     assert found and not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
