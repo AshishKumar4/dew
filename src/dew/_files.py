@@ -832,6 +832,20 @@ class Unlocking(io.FileIO):
                 super().close()
 
 
+def reserved(file: io.RawIOBase, size: int) -> None:
+    """Make the open `file` `size` bytes long, its blocks the disk's from now on, so whoever asks what the
+    disk has free finds them taken: a file made longer alone (`truncate`) takes none until it is written.
+    OSError where the disk has not as many. macOS and Windows, which have no call for it, take them as zeros
+    written, the file's place left at its start."""
+    if sys.platform not in ("darwin", "win32"):
+        os.posix_fallocate(file.fileno(), 0, size)
+        return
+    block = bytes(min(size, 1 << 20))
+    for start in range(0, size, len(block) or 1):
+        file.write(block[:size - start])
+    file.seek(0)
+
+
 def _lock_file(path: Path) -> int:
     """The lock file at `path` opened for writing alone, no link followed: made by this call exclusively,
     with write permission alone (under the umask), so only who may write beside the release locks it; else

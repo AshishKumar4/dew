@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import math
+import os
 from dataclasses import dataclass
 from typing import Literal
 
@@ -15,8 +16,10 @@ import jax
 import jax.numpy as jnp
 from flax import linen as nn
 
+from dew._files import is_uri
 from dew.batch import Variables
 from dew.inference.pages import Pages
+from dew.inference.prefix_store import PrefixStore
 from dew.inference.serving_rows import DenseRows, PagedRows, Rows, call_writes
 from dew.inference.tasks import TextGeneration, cache_sized
 from dew.lora import adapter_names
@@ -74,8 +77,8 @@ class PagedKV:
     """A server's cache in a pool of pages every row draws from (`Server.from_task`'s `cache`), so short
     requests fit more rows than `pages * page_size / capacity`, and what the server keeps of the prompts'
     prefixes it computed: a prefix cache (`prefix_cache`), the states a row keeps beside its pages at its
-    prefixes (`prefix_states`, `prefix_state_every`) and the pages a host tier holds (`host_pages`), a
-    paged cache's alone."""
+    prefixes (`prefix_states`, `prefix_state_every`), the pages a host tier holds (`host_pages`) and those
+    kept on disk (`prefix_store`, `store_bytes`), a paged cache's alone."""
 
     page_size: int | None = None
     """The slots a page holds over the model's own layout; None, its own layout's, else `PAGE_SIZE`."""
@@ -101,6 +104,14 @@ class PagedKV:
     host_pages: int = 0
     """The prefix pages a host tier holds beside the device's, split over the groups
     (`dew.inference.pages`)."""
+    prefix_store: str | os.PathLike[str] | None = None
+    """A local directory the prefix cache keeps pages in past the host's memory and the server's life
+    (`dew.inference.prefix_store.PrefixStore`): each one a second request reads, or the device reclaims, is
+    written behind the steps, and a later request, of this server or the next over the same model and
+    weights, reads it back before it is seated. None keeps none."""
+    store_bytes: int | None = None
+    """The bytes `prefix_store` holds at most, over every server that shares it, the least recently read
+    giving way; None, what its disk holds."""
     shared: bool = False
     """Pages only where they pay (`_pages_pay`): where a server over them keeps a prefix cache, its caller's
     requests repeating prompts (a group's samples of one, a session's turns), the model's longest cache
@@ -122,6 +133,14 @@ class PagedKV:
                 raise ValueError(f"{name} must be a positive integer, got {value!r}")
         if type(self.host_pages) is not int or self.host_pages < 0:
             raise ValueError(f"host_pages must be a non-negative integer, got {self.host_pages!r}")
+        if self.store_bytes is not None:
+            if type(self.store_bytes) is not int or self.store_bytes < 1:
+                raise ValueError(f"store_bytes must be a positive integer, got {self.store_bytes!r}")
+            if self.prefix_store is None:
+                raise ValueError("store_bytes bounds the prefix_store a cache names, and this one names none")
+        if self.prefix_store is not None and is_uri(os.fspath(self.prefix_store)):
+            raise ValueError("prefix_store is a directory of a mounted disk, read as a request waits for its "
+                             f"seat; got {os.fspath(self.prefix_store)}")
 
 
 type ServedCache = DenseKV | PagedKV
@@ -214,10 +233,11 @@ def _measured(cache: ServedCache | None, base: KVCache | None, chunk: int | None
     """Whether shared pages over `base` (`PagedKV.shared`) are chosen over whole rows by the measured
     crossover (`SHARED_PAGES_FROM`): where pages are the server's own choice, not a layout's (`base`'s own
     pages, the model's or the cache's) nor a requirement the caller states, a prefix cache it names
-    (`prefix_cache`), pages it offloads (`host_pages`) or a prompt prefilled in pieces (`chunk`), which
-    whole rows prefill only in a mixed admitting step a model may refuse: each holds at any capacity as
-    before the crossover (rows 13278, 13539). One policy `_laid` and `served_layout` read."""
-    stated = isinstance(cache, PagedKV) and (cache.prefix_cache is not None or cache.host_pages > 0)
+    (`prefix_cache`), pages it offloads (`host_pages`, `prefix_store`) or a prompt prefilled in pieces
+    (`chunk`), which whole rows prefill only in a mixed admitting step a model may refuse: each holds at any
+    capacity as before the crossover (rows 13278, 13539). One policy `_laid` and `served_layout` read."""
+    stated = isinstance(cache, PagedKV) and (cache.prefix_cache is not None or cache.host_pages > 0
+                                             or cache.prefix_store is not None)
     return not stated and chunk is None and (base is None or base.page_size is None)
 
 
@@ -345,6 +365,7 @@ def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strat
     model, layout, rounded = _served_layout(task.model, layout, capacity)
     model, rows = _cache_rows(cache_sized(model, rounded), layout, slots, rounded, groups, chunk,
                               prefix_cache, kept.prefix_states, kept.prefix_state_every, kept.host_pages,
+                              kept.prefix_store, kept.store_bytes,
                               ahead=call_writes(decode_steps, plan, admitting=True),
                               lookahead=chained_depths(model, plan))
     if isinstance(rows, PagedRows):
@@ -358,7 +379,8 @@ def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strat
 
 def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, groups: int, chunk: int | None,
                 prefix_cache: bool, states: int | None, every: int | None,
-                host: int = 0, *, ahead: int = 0, lookahead: int = 0) -> tuple[nn.Module, Rows]:
+                host: int = 0, stored: str | os.PathLike[str] | None = None, most_stored: int | None = None,
+                *, ahead: int = 0, lookahead: int = 0) -> tuple[nn.Module, Rows]:
     """The model over its cache's layout, its pages pooled for `slots` rows of `capacity` slots in `groups`
     where it pages, and the rows' host side (`Server.from_task`'s arguments, `ahead` the slots past its
     prompt the call seating a row writes, `call_writes`, `lookahead` the tokens past a page its keys depend
@@ -366,9 +388,9 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
     slots, what whole rows short of the crossover hold, and grows with the pages its rows take
     (`Server._grow_pool`) to every row's whole capacity, which it never needs past; a pool of named pages
     holds those."""
-    if host and not prefix_cache:
-        raise ValueError("a host tier keeps a prefix cache's pages; serve with "
-                         "cache=PagedKV(prefix_cache=True)")
+    if (host or stored is not None) and not prefix_cache:
+        raise ValueError(f"a {'host tier' if host else 'prefix store'} keeps a prefix cache's pages; serve "
+                         "with cache=PagedKV(prefix_cache=True)")
     if host % groups:
         raise ValueError(f"host_pages ({host}) split over the {groups} groups the mesh splits rows into")
     if layout.page_size is None:
@@ -385,8 +407,11 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
         if part * groups != layout.pages or not part:
             raise ValueError(f"pages ({layout.pages}) split over the {groups} groups the mesh splits rows "
                              "into, each holding one at least")
+    # The host holds the pages waiting to be written: at most those of two calls that read them out
+    # (`serving_moves.Places.move`), one being written as the next comes.
+    store = None if stored is None else PrefixStore(stored, most_stored, room=2 * groups * width)
     pages = [Pages(part, layout.page_size, prefix_cache=prefix_cache, host=host // groups,
-                   lookahead=lookahead)
+                   lookahead=lookahead, store=store)
              for _ in range(groups)]
     # Only a model that declares its layout has a paged one; the default pages nothing. Each part lays its
     # pages and the null page every unassigned table entry names (`Pages.pool`).

@@ -1799,10 +1799,10 @@ class PoolPrograms(NamedTuple):
     (`Dense.reach`, `Dense.width`)."""
     admits: dict[AdmittedSize, set[tuple[int, int]]]
     """The admitting steps compiled of each size, by the same two."""
-    placed: dict[AdmittedSize, tuple[int, int, int] | None]
-    """The bytes each admitting step places (`dew.telemetry.room.admission`), as its compile states them;
-    None where it states none. What room its devices have for them is read as it is admitted
-    (`Server._room`)."""
+    placed: dict[AdmittedSize, tuple[tuple[int, int, int] | None, ...]]
+    """The bytes each admitting step places on each mesh it runs on (`Server._terms`), as its compiles state
+    them (`dew.telemetry.room.admission`); None where one states none. What room the devices have for them is
+    read as it is admitted (`Server._fits`)."""
     lent: OuterProgram | None
     """The program that lends its rows to a prefill on a mesh of its own (`lending_program`), where the
     server prefills on one."""
