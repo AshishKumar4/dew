@@ -288,15 +288,17 @@ def _no_change(acc):
 
 def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | jax.ShapeDtypeStruct, *,
                      out_dtype, precision: PrecisionLike = None, epilogue: Hook | None = None,
-                     group_sizes: np.ndarray | None = None) -> bool:
+                     group_sizes: np.ndarray | None = None, transpose_rhs: bool = False) -> bool:
     """Whether the launch `gemm(rows, matrix, group_sizes)` takes on the call's target accepts `epilogue`
-    (`matrix` one `[depth, width]`, or `[groups, depth, width]` with `group_sizes`, host sizes known as it
-    traces, a grouped call whose groups are whole tiles storing its outputs' forms, `row_tiles.whole_tiles`;
-    by default an epilogue of Dew's own, `_no_change`): False where XLA's program runs it or a kernel the call
-    names (`generation.chosen`) refuses the product or its hooked call (`selection.KernelRefused`: CUTLASS
-    takes no epilogue), where a layer runs its product and its own epilogue apart. Read as a probe, reporting,
-    recording and binding nothing (`generation.probing`): the rows, the matrix and the epilogue's side values
-    eval_shape's arguments, so the hook is called at its own signature alone. Credited by the GROUPED_MATMUL
+    (`matrix` one `[depth, width]`, or `[width, depth]` read transposed with `transpose_rhs`, a weight lying
+    depth-contiguous, `projections.presented`; or `[groups, depth, width]` with `group_sizes`, host sizes
+    known as it traces, a grouped call whose groups are whole tiles storing its outputs' forms,
+    `row_tiles.whole_tiles`; by default an epilogue of Dew's own, `_no_change`): False where XLA's program
+    runs it or a kernel the call names (`generation.chosen`) refuses the product or its hooked call
+    (`selection.KernelRefused`: CUTLASS takes no epilogue), where a layer runs its product and its own
+    epilogue apart. Read as a probe, reporting, recording and binding nothing (`generation.probing`): the
+    rows, the matrix and the epilogue's side values eval_shape's arguments, so the hook is called at its own
+    signature alone. Credited by the GROUPED_MATMUL
     route the call records. Decided once a key of the operands' and sides' abstract values, the sizes, the
     sides' axes, the output's dtype, the precision and the context a kernel is chosen in, where the hook's
     function is a module's own, closure-free (no captured value or user's equality held); probed afresh
@@ -307,7 +309,8 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
 
     def made() -> bool:
         def hooked(rows, matrix, hook):
-            return gemm(rows, matrix, group_sizes, epilogue=hook, out_dtype=out_dtype, precision=precision)
+            return gemm(rows, matrix, group_sizes, transpose_rhs=transpose_rhs, epilogue=hook,
+                        out_dtype=out_dtype, precision=precision)
 
         with generation.probing() as found:
             try:
@@ -328,7 +331,7 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
     # The hook's structure holds its function and its sides' axes (static), its leaves the side values.
     sides, structure = jax.tree.flatten(hook)
     key = (abstract(rows), abstract(matrix), structure, tuple(map(abstract, sides)), jnp.dtype(out_dtype),
-           str(precision), choice_context(),
+           str(precision), choice_context(), transpose_rhs,
            None if group_sizes is None else tuple(np.asarray(group_sizes).tolist()))
     return _cache.holding(_EPILOGUE_CAPABLE, key, made, DECISIONS_HELD)
 
@@ -1788,7 +1791,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           first: jax.Array | None = None, gather: jax.Array | None = None, scatter: jax.Array | None = None,
           summed_as: tuple = (), joined: jax.Array | None = None, beside: tuple = (), chained: tuple = (),
           selected: generation.Route | None = None, visible_epilogue: bool = False, rows_dtype=None,
-          stages: tuple[generation.Choice, ...] = ()):
+          stages: tuple[generation.Choice, ...] = (), derived: bool = False):
     """`gemm`'s value, on grouped operands; `rows_dtype`, the dtype `lhs`'s values arrived in before their
     widening, its fp32 product's bf16 parts counted from it (`_parts_counted`); `summed_as`, the outputs of
     the product whose accumulator it recomputes (a reverse pass's, at fp32), whose sums it repeats
@@ -1800,7 +1803,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     side by side with `rhs`, an output each (`gemm`'s); `chained`, further `(rows, matrix)` products summed
     with `lhs @ rhs`, one output (`grouped_matmul.gmm_call`'s; a multi-matrix input gradient,
     `_input_cotangents`); `selected`, the route a caller's selection of the call found (`_one_launch`'s), run
-    and reported as it is (`grouped_matmul.launched`'s)."""
+    and reported as it is (`grouped_matmul.launched`'s); `derived`, whether a reverse pass asks for it (an
+    input gradient's dispatch, `GroupedCase.derived`)."""
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import in_bf16, parts_route, product_parts
 
@@ -1827,7 +1831,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             in_bf16, lhs, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes, dtypes,
             several=False, transpose_rhs=transpose_rhs, interpret=interpret, precision=precision, dense=dense,
             paired=None, first=first, gather=gather, scatter=None, summed_as=summed_as, stages=stages)
-        forms, plan = parts_route(own, counts, whole, parts, stages=stages, epilogue=epilogue)
+        forms, plan = parts_route(own, counts, whole, parts, stages=stages, epilogue=epilogue,
+                                  derived=derived)
         if plan is not None:
             return plan.forward(lhs, rhs, group_sizes, epilogue, epilogue_arrays, epilogue_axes, dtypes,
                                 several=several, first=first, gather=gather, scatter=scatter, stages=stages,
@@ -1838,7 +1843,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # or matrices side by side, no launch takes whole its products apart, each through the launches
         # that take it (`_apart`).
         launch = grouped_matmul.launched(*call, product=product, whole=whole, selected=selected,
-                                        visible_epilogue=visible_epilogue, stages=stages)
+                                        visible_epilogue=visible_epilogue, stages=stages, derived=derived)
         if launch is grouped_matmul.APART:
             rows, read = _apart_rows(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, gather,
                                      dtypes, epilogue is not None, whole=whole, transpose_rhs=transpose_rhs,
@@ -1848,7 +1853,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                           prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                           epilogue_axes, dtypes, several=several, summed_as=summed_as or dtypes,
                           transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
-                          precision=precision, dense=dense, first=first, gather=read, scatter=scatter)
+                          precision=precision, dense=dense, first=first, gather=read, scatter=scatter,
+                          derived=derived)
         if launch is None and isinstance(prologue, Parted) and gather is not None:
             # Gathered ranges no launch reads where they lie: formed apart (`_formed_rows`, row 17035).
             formed = _formed_rows(prologue, lhs, gather, prologue_arrays, prologue_axes, group_sizes)
@@ -1856,7 +1862,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                          dtypes, several=several, transpose_rhs=transpose_rhs, precision=precision,
                          interpret_on_cpu=interpret_on_cpu, dense=dense, paired=paired, first=first,
                          scatter=scatter, summed_as=summed_as, joined=joined, beside=beside, chained=chained,
-                         selected=selected, visible_epilogue=visible_epilogue, stages=stages)
+                         selected=selected, visible_epilogue=visible_epilogue, stages=stages, derived=derived)
         if launch is None and (gather is not None or scatter is not None):
             # No launch reads the rows where they lie or writes them at their slots (mma.sync's bundle
             # gathers none, row 5213): the rows gathered first and the outputs put at their slots after, the
@@ -1887,7 +1893,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         lambda lf, ri, s, pa, ea, *, dense: _gemm(
             lf, ri, s, prologue, pa, prologue_axes, epilogue, ea, epilogue_axes, dtypes, several=several,
             transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-            dense=dense, summed_as=summed_as, selected=selected, stages=stages, rows_dtype=rows_dtype),
+            dense=dense, summed_as=summed_as, selected=selected, stages=stages, rows_dtype=rows_dtype,
+            derived=derived),
         portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
         named=selected is not None, required=bool(grouped_matmul.required(stages)))
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -2044,9 +2051,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     one over a mesh its realization runs a device's rows of), its consumers after."""
     from dew.nn.kernels.gemm_route import Consumer, _keeps_launch, _one_launch, consumed, prologue_pulled
 
+    # The reverse pass's role on every probe and launch these options reach (`GroupedCase.derived`).
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
                'transpose_rhs': not plain['transpose_rhs'], 'dense': plain['dense'], 'first': plain['first'],
-               'gather': plain['gather']}
+               'gather': plain['gather'], 'derived': True}
     reached = [(d, matrix.astype(compute)) for d, matrix in zip(d_products, matrices, strict=True)
                if d is not None]
     entrywise = _entrywise(lhs, prologue, prologue_arrays, prologue_axes, plain)
