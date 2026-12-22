@@ -2549,8 +2549,7 @@ def test_a_teacher_reading_its_own_view_distills_each_student_position_toward_it
 
     (_, metrics), _ = run(batch)
     kl, unaligned = paired_kl(objective, params, batch, places[:, :-1])
-    reported = metrics["distill/kl"]
-    np.testing.assert_allclose(float(reported.total / reported.mass), kl, rtol=1e-5)
+    np.testing.assert_allclose(float(metrics["distill/kl"]), kl, rtol=1e-5)
     assert float(metrics["distill/teacher_unaligned"]) == unaligned == 2.0
     assert float(metrics["distill/teacher_nonfinite"]) == 0.0
     own = {TEXT_KEY: jnp.asarray(tokens), TEACHER_TEXT: jnp.asarray(tokens),
@@ -2608,8 +2607,9 @@ def test_packed_teacher_views_pair_each_document_with_its_own_through_the_data_c
         batch = next(iter(windows))
     objective, params = paired_distillation(tiled=False)
     objective.admit(batch)
-    (_, metrics) = jax.jit(lambda trainable: objective.scalar_loss(
-        {**params, "params": trainable}, jax.tree.map(jnp.asarray, batch), step_at()))(params["params"])
+    metrics = jax.jit(lambda trainable: objective.scalar_loss(
+        {**params, "params": trainable}, jax.tree.map(jnp.asarray, batch), step_at())[1].metrics)(
+            params["params"])
 
     total = mass = 0.0
     for doc in docs:
@@ -2617,9 +2617,7 @@ def test_packed_teacher_views_pair_each_document_with_its_own_through_the_data_c
         kl, _ = paired_kl(objective, params, alone, np.asarray(alone[TEACHER_POSITIONS])[:, :-1])
         targets = len(doc[TEXT_KEY]) - 1
         total, mass = total + kl * targets, mass + targets
-    reported = metrics["distill/kl"]
-    np.testing.assert_allclose(float(reported.total), total, rtol=1e-5)
-    assert float(reported.mass) == mass
+    np.testing.assert_allclose(float(metrics["distill/kl"]), total / mass, rtol=1e-5)
 
 
 @pytest.mark.mesh(devices=4)
