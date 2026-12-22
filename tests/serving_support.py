@@ -70,6 +70,26 @@ def assert_same_draws(served, alone) -> None:
         np.testing.assert_array_equal(getattr(served, field), getattr(alone, field), err_msg=field)
 
 
+def submitted(server: Server, requests: Sequence[tuple], first: int = 0) -> list:
+    """The tickets of `requests`, a prompt (text or ids) and its budget each, their keys from `first` on."""
+    return [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests, first)]
+
+
+def served(server: Server, requests: Sequence[tuple], first: int = 0) -> list:
+    """`submitted`'s tickets once all have drawn."""
+    tickets = submitted(server, requests, first)
+    server.run()
+    return tickets
+
+
+def assert_drawn_alone(tickets: Sequence, lone: TextGeneration, requests: Sequence[tuple], first: int = 0
+                       ) -> None:
+    """Each of `submitted`'s tickets drew what `lone` draws of its request alone."""
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True), first):
+        assert_same_draws(ticket.result(), lone(prompt if isinstance(prompt, str) else [prompt], budget,
+                                                key=key))
+
+
 def stacked_runs(model: nn.Module, variables: Variables, rows: int, *, held: Variables | None = None
                  ) -> list[tuple[int, ...]]:
     """The runs of layers a scanned decode step over `held`, `model`'s store of `variables` as a task reads
