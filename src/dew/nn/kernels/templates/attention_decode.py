@@ -125,14 +125,14 @@ WALKS: Mapping[str, Walk] = MappingProxyType({"plain": Walk(), "scaled": Walk(sc
                                               "bounded": Walk(bounded=True)})
 
 
-def launched(query: jax.Array, value: jax.Array, scales: tuple[jax.Array, jax.Array] | None,
-             accurate: bool | None = None) -> tuple[str, ...]:
-    """Walk modes for `query`/`value`: `('scaled', 'bounded')` where a step rescues its sums past fp32's
-    range (`attention_mosaic.rescues`: the accurate form's, `accurate` the call's where it states one, and
-    fp32's) and its values have the headroom to need it, else `('plain',)`: a fast form's 16-bit step walks
-    once, deciding no scaling in-kernel, FlashAttention's way, as its forward does."""
-    if (attention_mosaic.rescues(query.dtype, accurate)
-            and algebra.headroom(query.dtype if scales is not None else value.dtype)):
+def launched(query: jnp.dtype, value: jnp.dtype, *, coded: bool, accurate: bool | None = None
+             ) -> tuple[str, ...]:
+    """Walk modes for a query and values of dtypes `query` and `value`, `coded` where the values are a
+    quantized cache's codes, read out in the query's: `('scaled', 'bounded')` where a step rescues its sums
+    past fp32's range (`attention_mosaic.rescues`: the accurate form's, `accurate` the call's where it states
+    one, and fp32's) and its values have the headroom to need it, else `('plain',)`: a fast form's 16-bit
+    step walks once, deciding no scaling in-kernel, FlashAttention's way, as its forward does."""
+    if attention_mosaic.rescues(query, accurate) and algebra.headroom(query if coded else value):
         return ("scaled", "bounded")
     return ("plain",)
 
@@ -517,7 +517,7 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                                      finished=(hooks.output, query.shape[2]) if finished else None)
     # values' bounds choose between (`WALKS`), the one fallback of a launch whose scaled walk's registers its
     # unscaled walk's config does not hold (`MosaicForward.decided`).
-    walks = launched(query, value, scales, accurate)
+    walks = launched(query.dtype, value.dtype, coded=scales is not None, accurate=accurate)
     plain = planned_walk(walk="plain", require_decides=walks != ("plain",))
     if plain is not None and plain.decides:
         return {"plain": plain}, rows, row_spans, whole

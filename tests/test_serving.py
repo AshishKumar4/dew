@@ -17,7 +17,7 @@ import pytest
 from arm_arithmetic import float64_held
 from flax import linen as nn
 from map_judge import marked_seeds
-from model_support import Digits, attending, decoder, initialized, serving_task as task
+from model_support import Digits, allocated_cache, attending, decoder, initialized, serving_task as task
 from reference_error import as_given, assert_as_exact, dew_path
 from serving_support import (
     Served,
@@ -245,6 +245,47 @@ a page of four tokens' keys (512 bytes, beside their values' bounds), so a host 
 pages."""
 
 
+def _settled_launches(compiled) -> int:
+    """The launches of `compiled` that read a matrix ahead of their waits (`compiling.SETTLED`), none of them
+    written by it first (`compiling.settled_reads`)."""
+    from dew.nn.kernels.templates import compiling
+    from dew.telemetry import hlo
+
+    compiling.settled_reads(compiled)
+    (module,) = hlo.compiled_modules(compiled)
+    return sum(bool(dict(each.frontend_attributes.map).get(compiling.SETTLED))
+               for computation in hlo.walk(module).computations for each in computation.instructions
+               if each.opcode == "custom-call")
+
+
+def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
+    """The prefill a server runs on a mesh of its own (`Server.from_task`'s `prefill_mesh`), compiled for an
+    H100 as the server compiles it (`serving_kernel.prefilling`): its projections' launches read their
+    matrices ahead of their waits, as a decode step's do, where it stated no weight settled."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.inference import serving_kernel
+    from dew.nn.kernels import generation
+    from dew.nn.sharding import FORWARD, placing, whole
+
+    model = CausalTransformer(vocab_size=128, emb_features=2048, num_layers=1, num_heads=16, num_kv_heads=4,
+                              head_dim=128, mlp_features=2048, max_seq_len=256, dtype="bfloat16")
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(model))
+    server = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=2, capacity=256,
+                              prefill_mesh=MeshSpec().build(jax.devices()[:1]))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    admission = server._admit([[] for _ in range(server.groups)], 1, 128, [])
+    variables, rows = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu),
+                                   (server.variables, admission))
+    with compiling_for("sm90", mesh), whole(), placing(FORWARD):
+        compiled, settled = serving_kernel.settled_executable(
+            serving_kernel.prefill_program().executable,
+            (server.model, variables, server.pad_id, server.rows.placement, rows, server.progress))
+    assert settled and _settled_launches(compiled) > 0
+
+
 @pytest.mark.parametrize(("target", "slots"), [("sm90", 2), ("sm103", 1), ("sm100", 1)])
 def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     """A server's decode step through the real serving compilation
@@ -260,8 +301,6 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     from dew.inference import serving_kernel
     from dew.nn.kernels import generation
     from dew.nn.kernels.options import compiler_options
-    from dew.nn.kernels.templates import compiling
-    from dew.telemetry import hlo
 
     model = CausalTransformer(vocab_size=128, emb_features=2048, num_layers=1, num_heads=16, num_kv_heads=4,
                               head_dim=128, mlp_features=2048, max_seq_len=256, dtype="bfloat16")
@@ -278,13 +317,6 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
             lambda leaf: None if leaf is None else jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
                                                                         sharding=on_gpu),
             tree, is_leaf=lambda leaf: leaf is None)
-
-    def settled_count(compiled) -> int:
-        compiling.settled_reads(compiled)
-        (module,) = hlo.compiled_modules(compiled)
-        return sum(bool(dict(each.frontend_attributes.map).get(compiling.SETTLED))
-                   for computation in hlo.walk(module).computations for each in computation.instructions
-                   if each.opcode == "custom-call")
 
     variables = placed(server.variables)
     resident, carried = placed(server._resident), placed(server._carried)
@@ -314,8 +346,83 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
         unstated = decode_program.executable(*unstated_args)
 
     assert settled is True
-    assert settled_count(compiled) > 0
-    assert settled_count(unstated) == 0
+    assert _settled_launches(compiled) > 0
+    assert _settled_launches(unstated) == 0
+
+
+@pytest.mark.parametrize("dtype, cache", [("bfloat16", DenseKV()), ("float32", DenseKV()),
+                                          ("float32", PagedKV(page_size=16, pages=4))],
+                         ids=["bf16", "fp32", "fp32, paged"])
+def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_launch(dtype, cache):
+    """A one-row server's decode step compiled for a B300: its next token's logits read every leaf the
+    server's cache holds, so no step writes one for nothing (a bf16 step wrote its values' bound, a reduction
+    and a write a layer, which a paged fp32 cache's decode alone chooses its walk by), and normed query and
+    key heads cost it no more than one launch a layer over a decoder without them."""
+    from jax.sharding import Mesh
+    from kernel_compile import compiling_for
+
+    from dew.nn.kernels import generation
+    from dew.nn.kv_cache import BOUND
+    from dew.telemetry import hlo
+
+    layers = 2
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
+
+    def compiled(qk_norm):
+        model = CausalTransformer(vocab_size=128, emb_features=256, num_layers=layers, num_heads=4,
+                                  head_dim=64, mlp_features=512, max_seq_len=64, dtype=dtype, qk_norm=qk_norm)
+        params = jax.tree.map(lambda leaf: leaf.astype(dtype), initialized(model))
+        served = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=1, capacity=64,
+                                  cache=cache).model
+
+        def logits(params, cache, ids):
+            return served.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])[0]
+
+        with compiling_for("sm103", mesh):
+            held = jax.eval_shape(lambda params: allocated_cache(served, params, 1), params)
+            arguments = (jax.eval_shape(lambda params: params, params), held,
+                         jax.ShapeDtypeStruct((1, 1), jnp.int32))
+            (module,) = hlo.compiled_modules(jax.jit(logits, keep_unused=True).lower(*arguments).compile())
+        return held, arguments, list(hlo.instructions(module))
+
+    held, arguments, step = compiled(qk_norm=True)
+    names = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(arguments)]
+    read = {operand for each in step for operand in each.operands}
+    unread = [names[each.proto.parameter_number] for each in step
+              if each.opcode == "parameter" and each.entry and each.name not in read]
+    assert not unread, unread
+    assert any(BOUND in jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(held)
+               ) == isinstance(cache, PagedKV)
+
+    def launched(step):
+        return sum(each.entry and each.opcode in ("fusion", "custom-call") for each in step)
+
+    assert launched(step) - launched(compiled(qk_norm=False)[2]) <= layers
+
+
+@pytest.mark.parametrize("boxes", [False, True], ids=["arrays", "a draw's boxes"])
+def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed(boxes):
+    """A server of weights a caller keeps on the devices, a layer at a time, holds every projection group its
+    model reads packed (`projections.packed_beside`), from its start and through a reload, beside the
+    caller's arrays, none given up: its every step read each group's members apart, a launch each, where a
+    load's store and a scanned one were packed. A draw's own tree, its leaves boxed with their axes' names,
+    is held so too. It draws what a task draws over the same weights."""
+    from dew.nn.projections import pending, projection_groups
+
+    model = measured_decoder()
+    params = jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    bound = TextGeneration(model, params if boxes else nn.unbox(params), sampling=GREEDY)
+    kept = jax.tree.leaves(bound.variables)
+    assert projection_groups(bound.model, bound.variables)
+    server = Server.from_task(bound, slots=2, capacity=64)
+    for _ in range(2):
+        assert not pending(bound.model, server.variables)
+        tickets = [server.submit(prompt, 6, key=0) for prompt in ([5, 6, 7], [9, 8])]
+        server.run()
+        for ticket, prompt in zip(tickets, ([5, 6, 7], [9, 8]), strict=True):
+            assert_same_generation(ticket.result(), bound([prompt], 6, key=0))
+        server.reload(bound.variables)
+    assert not any(leaf.is_deleted() for leaf in kept)
 
 
 def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_they_lie():

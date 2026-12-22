@@ -225,10 +225,12 @@ def dense(x, matrix, *, dtype, contiguous: bool = False):
 
 
 def plan(tokens, banks, indices, weights, initial, layer, *, activation, limit, dropped: bool, dtype,
-         precision, contiguous: bool = False):
+         precision, contiguous: bool = False, kept=None):
     """Bind the local rows and split the hidden dimension over a remaining
     tensor axis. Return the launch without running it, or None for grouped dispatch.
-    `contiguous` banks are read where they lie, each expert's depth contiguous."""
+    `contiguous` banks are read where they lie, each expert's depth contiguous.
+    `kept`, an adapter's own experts (`kept_slices.KeptSite`) and their matrices
+    `[selected, in, out]` for each of `banks`, whose routes read those in the banks' place."""
     from dew.nn.kernels.generation import Choice
 
     # A named projection owns its product and the sort feeding it.
@@ -255,24 +257,39 @@ def plan(tokens, banks, indices, weights, initial, layer, *, activation, limit, 
     if not direct(generation.gpu_target(), local_ids.size // slots, slots, banks, shards):
         return None
 
-    def local(x, matrices, ids, scales, prior, index):
-        *inputs, down = matrices
+    site, trained = (None, None) if kept is None else kept
+
+    def local(x, matrices, own, ids, scales, prior, index):
         flat = x.reshape(-1, x.shape[-1]).astype(dtype)
-        flat_ids = ids.reshape(-1, slots)
-        mid, = _contract(flat, tuple(inputs), flat_ids, index, name='expert_vectors_in', dtype=dtype,
-                         dropped=dropped, activation=activation, limit=limit, contiguous=contiguous)
-        products, = _contract(mid, (down,), flat_ids, index, name='expert_vectors_out',
-                              dtype=jnp.float32 if parts is not None else dtype, dropped=dropped,
-                              contiguous=contiguous)
+        routes, own_routes = ids.reshape(-1, slots), None
+        if site is not None:
+            routes, own_routes = site.routes(routes)
+
+        def rows(values, at, **read):
+            """Each route's product with its expert's matrices `at`: of the banks and of an adapter's own
+            experts, each skipping the other's routes, whose rows it leaves zero."""
+            out, = _contract(values, matrices[at], routes, index, dropped=dropped or own is not None,
+                             contiguous=contiguous, **read)
+            if own is None:
+                return out
+            return out + _contract(values, own[at], own_routes, None, dropped=True, **read)[0]
+
+        mid = rows(flat, slice(-1), name='expert_vectors_in', dtype=dtype, activation=activation,
+                   limit=limit)
+        products = rows(mid, slice(-1, None), name='expert_vectors_out',
+                        dtype=jnp.float32 if parts is not None else dtype)
         if parts is not None:
             products = jax.lax.psum(products, parts)
             products = rounded_to(products, dtype).astype(dtype)
-        ordered = products.reshape(*ids.shape, down.shape[-1])
+        ordered = products.reshape(*ids.shape, matrices[-1].shape[-1])
         return combined.weighted_slots(ordered, scales, prior)
 
-    prefix = (None,) if layer is not None else ()
-    specs = (*(P(*prefix, None, None, parts) for _ in banks[:-1]), P(*prefix, None, parts, None))
-    placed = (layout, specs, layout, layout, None if initial is None else layout,
+    def bank_specs(*prefix):
+        return (*(P(*prefix, None, None, parts) for _ in banks[:-1]), P(*prefix, None, parts, None))
+
+    specs = bank_specs(*(() if layer is None else (None,)))
+    placed = (layout, specs, None if trained is None else bank_specs(), layout, layout,
+              None if initial is None else layout,
               None if layer is None else P())
     launch = manual_map(local, placed, layout)
-    return functools.partial(launch, tokens, banks, indices, weights, initial, layer)
+    return functools.partial(launch, tokens, banks, trained, indices, weights, initial, layer)

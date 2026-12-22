@@ -50,6 +50,7 @@ from jax.sharding import PartitionSpec as P
 from typing_extensions import TypeIs
 
 from dew import _cache
+from dew._records import ADDED
 from dew.layout import prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
@@ -103,8 +104,9 @@ GROUPS = {"image_groups": "cached_image_groups", "block_groups": "cached_block_g
 """Each cached key's image or block group (`dew.nn.inputs.AttentionMetadata`), kept beside the key where a
 layer reads it (`Append.groups`), by the field's name."""
 DOCUMENTS = "cached_documents"
-"""Each cached key's document, numbered from 1 along its row (`Append.documents`), which every cache keeps:
-a cached call's tokens read their own document's keys alone, however many a row holds."""
+"""Each cached key's document, numbered from 1 along its row (`Append.documents`), which every cache keeps
+but one of a document a row (`KVCache.documents`): a cached call's tokens read their own document's keys
+alone, however many a row holds."""
 SCALES = frozenset({"key_scale", "value_scale"})
 """A quantized pool's scale leaves (`scale_shape`)."""
 BOUND = "value_bound"
@@ -116,9 +118,9 @@ code times its scale, in float32, before the dequantized values' cast, which a 1
 half its ulp (a factor of 1 + 2^-8 at most). The decode's rule keeps a binade for that rounding: it skips
 the scaled walk only where a row's summed bound is below 2^126, and a value 1 + 2^-8 past its bound
 still sums far below the 2^127 a row's sums must stay under (`attention_decode.attend`). 0 where nothing
-is written."""
+is written. Kept only where a decode chooses by it (`KVSpec.bounded`)."""
 PER_TOKEN_HEAD = frozenset({*SCALES, BOUND})
-"""The leaves holding one float32 a token and key head (`scale_shape`): a quantized pool's scales and every
+"""The leaves holding one float32 a token and key head (`scale_shape`): a quantized pool's scales and a
 cache's value bound."""
 INDEX_KEYS, INDEX_PLACES, INDEX_STARTS = "qsa_index_keys", "qsa_index_places", "qsa_index_starts"
 INDEX_WINDOWS, INDEX_FIRSTS = "qsa_windows", "qsa_window_firsts"
@@ -534,7 +536,9 @@ class KVCache:
     row's) in host memory, as Hugging Face's offloaded cache keeps them: each
     layer's is brought to the device for its step and written back after it
     (`dew.nn.host_memory`), so a server's cache is bounded by the
-    host's memory rather than the device's.
+    host's memory rather than the device's. `documents` keeps each slot's
+    document, so a cached call may pack several a row; without it a row is one
+    document (a server's request), which no layer's step writes or searches for.
     """
 
     quantized: KVDtype | None = None
@@ -542,6 +546,7 @@ class KVCache:
     pages: int | None = None
     groups: int = 1
     offloaded: bool = False
+    documents: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
 
     def __post_init__(self) -> None:
         if self.quantized is not None and self.quantized not in _LIMITS:
@@ -1049,6 +1054,19 @@ class KVSpec:
         """Whether the values are the keys, kept once (`keys_as_values` with keys stored as given)."""
         return self.keys_as_values and self.layout.key_rotation(self.head_dim) is None
 
+    @property
+    def bounded(self) -> bool:
+        """Whether a decode of the storage chooses its walk by its values' bound (`BOUND`): a paged or
+        quantized cache's (`KVStore.decode`), where the template has a scaled walk to choose (the accurate
+        forms' and fp32's, `attention_decode.launched`). Any other step reads none, and writes none."""
+        from dew.nn.kernels.templates import attention_decode
+
+        if self.layout.page_size is None and self.layout.quantized is None:
+            return False
+        dtype, coded = jnp.dtype(self.dtype), self.layout.quantized is not None
+        value = dtype if coded else jnp.dtype(self.layout.storage(dtype))
+        return attention_decode.launched(dtype, value, coded=coded) != ("plain",)
+
     def leaves(self) -> dict[str, Opened]:
         """The storage's leaves (`Opened`). A paged layout raises `ValueError` when `capacity` is not a
         multiple of `page_size`, or when `rows` does not split into the pool's groups; no capacity
@@ -1081,12 +1099,14 @@ class KVSpec:
             leaves[name] = Opened(stored, storage)
             if layout.quantized is not None:
                 leaves[scale] = Opened(scale_shape(shape, layout), jnp.float32, 1.0)
-        leaves[BOUND] = Opened(scale_shape(shape, layout), bound_dtype(storage))
+        if self.bounded:
+            leaves[BOUND] = Opened(scale_shape(shape, layout), bound_dtype(storage))
         # A scale's storage with one head: every key head of a token sits at its place and in its group.
         held = (*shape[:2], 1) if layout.page_size is None else (1, *shape[1:3])
         if self.places:
             leaves[PLACES] = Opened(held, jnp.int32)
-        leaves[DOCUMENTS] = Opened(held, jnp.int32)
+        if layout.documents:
+            leaves[DOCUMENTS] = Opened(held, jnp.int32)
         for name in self.groups:
             leaves[GROUPS[name]] = Opened(held, jnp.int32, -1)
         for name, leaf in self.slot_leaves:
@@ -1126,6 +1146,8 @@ class KVStore:
     head_dim: int
     dtype: jnp.dtype
     keys_as_values: bool = False
+    bounded: bool = False
+    """Whether it keeps its values' bound (`KVSpec.bounded`)."""
     opening: bool = False
     """Whether the call opened the storage, which then takes no write (`Opening`)."""
     slot_leaves: tuple[tuple[str, SlotLeaf], ...] = ()
@@ -1138,7 +1160,7 @@ class KVStore:
         held = cache_variables(module, spec.leaves())
         opening = any(isinstance(leaf, Opening) for leaf in held.values())
         return cls(module, spec.layout, spec.rows, spec.kv_heads, spec.head_dim, jnp.dtype(spec.dtype),
-                   spec.once, opening, spec.slot_leaves)
+                   spec.once, spec.bounded, opening, spec.slot_leaves)
 
     @property
     def payloads(self) -> tuple[tuple[str, str], ...]:
@@ -1204,9 +1226,10 @@ class KVStore:
             if scale is not None:
                 self._write(scale_name, functools.partial(self._scales_written, values=scale,
                                                           positions=positions))
-        # The last payload serves as the values (`payloads`): its bound beside it.
-        self._write(BOUND, functools.partial(self._scales_written, values=value_bound(*encoded[-1][1:]),
-                                             positions=positions))
+        if self.bounded:
+            # The last payload serves as the values (`payloads`): its bound beside it.
+            self._write(BOUND, functools.partial(self._scales_written, values=value_bound(*encoded[-1][1:]),
+                                                 positions=positions))
 
     def _encoded(self, key: jax.Array, value: jax.Array
                  ) -> list[tuple[tuple[str, str], jax.Array, jax.Array | None]]:
@@ -1415,18 +1438,20 @@ class KVStore:
         encoded = self._encoded(key, value)
         leaves = [(name, stored) for (name, _), stored, _ in encoded]
         scales = [(scale_name, scale) for (_, scale_name), _, scale in encoded if scale is not None]
-        # The last payload serves as the values (`payloads`): its bound laid out as a scale is.
-        scales.append((BOUND, value_bound(*encoded[-1][1:])))
+        if self.bounded:
+            # The last payload serves as the values (`payloads`): its bound laid out as a scale is.
+            scales.append((BOUND, value_bound(*encoded[-1][1:])))
         leaves += [(GROUPS[field], held[:, None].astype(jnp.int32)) for field, held in (groups or {}).items()]
-        # Each token continues its row's last document (`Append.documents`; a serving row holds one): the
-        # document of the slot before its row's first in the call, a row's documents ascending over the slots
-        # it fills in order, the row's first 1 (none before slot 0): one read a token, no pass over a row.
-        owner, none = jnp.clip(rows, 0, self.rows - 1), jnp.iinfo(jnp.int32).max
-        first = jax.ops.segment_min(jnp.where(positions >= 0, positions, none), owner,
-                                    num_segments=self.rows)[owner]
-        first = jnp.where(first == none, 0, first)
-        before = self.read_slots_at(DOCUMENTS, jnp.maximum(first - 1, 0)[:, None], owner)[:, 0]
-        leaves.append((DOCUMENTS, jnp.maximum(jnp.where(first > 0, before, 0), 1)[:, None]))
+        if self.layout.documents:
+            # Each token continues its row's last document (`Append.documents`): the document of the slot
+            # before its row's first in the call, a row's documents ascending over the slots it fills in
+            # order, the row's first 1 (none before slot 0): one read a token, no pass over a row.
+            owner, none = jnp.clip(rows, 0, self.rows - 1), jnp.iinfo(jnp.int32).max
+            first = jax.ops.segment_min(jnp.where(positions >= 0, positions, none), owner,
+                                        num_segments=self.rows)[owner]
+            first = jnp.where(first == none, 0, first)
+            before = self.read_slots_at(DOCUMENTS, jnp.maximum(first - 1, 0)[:, None], owner)[:, 0]
+            leaves.append((DOCUMENTS, jnp.maximum(jnp.where(first > 0, before, 0), 1)[:, None]))
         size = self.layout.page_size
         # A paged pool's scales `[heads, pages, page]` written as its groups are, a dense cache's head-major
         # `[rows, heads, capacity]` at each token's row and slot (`scale_shape`).
@@ -1510,17 +1535,15 @@ class KVStore:
         held = None
         if self.layout.quantized is not None:
             held = (self._get(self.payloads[0][1]), self._get(self.payloads[-1][1]))
-        # The values' bound as it lies (`BOUND`), which the decode gathers as it reads the values.
-        bounds = self._get(BOUND)
         if self.layout.page_size is None:
             keys, values = (pools[0], pools[-1]) if held is not None else self.read()
             return attention_decode.attend(query, keys, values, spans, hooks, interpret=interpret,
-                                           sources=sources, scales=held, bounds=bounds)
+                                           sources=sources, scales=held)
         table = self._absolute(self._table())[sources]
         # `[KV, P, page]` at each call row's pages: `[B, KV, keys]` (`template_quantized`'s).
         scales = None if held is None else (_rows_ordered(held[0], table), _rows_ordered(held[1], table))
         return attention_decode.attend(query, pools[0], pools[-1], spans, hooks, interpret=interpret,
-                                       table=table, scales=scales, bounds=bounds)
+                                       table=table, scales=scales)
 
     def _absolute(self, table: jax.Array) -> jax.Array:
         """A grouped pool's table `[rows, pages a row]` indexing the whole pool: each group's rows' pages
@@ -1606,7 +1629,7 @@ class KVStore:
             # template's values' bound (`BOUND`) and a quantized pool's scales.
             starts = extras[0] if given else None
             sinks = extras[len(given)] if sunk else None
-            bounds = extras[len(given) + len(sunk)] if kernel == 'template' else None
+            bounds = extras[len(given) + len(sunk)] if bounded else None
             if kernel == 'template' and dequantizes:
                 key_scale, value_scale = extras[-2:]
                 return template_quantized(query, key, value, table if paged else None, lengths, key_scale,
@@ -1632,7 +1655,7 @@ class KVStore:
         dequantizes = kernel == 'template' and self.layout.quantized is not None
         scales = (tuple(self._get(scale) for _, scale in self.payloads) * 2)[:2] if dequantizes else ()
         # The template's values' bound as it lies (`BOUND`), which its decode gathers as it reads the values.
-        bounded = (self._get(BOUND),) if kernel == 'template' else ()
+        bounded = (self._get(BOUND),) if kernel == 'template' and self.bounded else ()
         paged = self.layout.page_size is not None
         # A dense cache's rows its own, no table: its row indices stand in for one (unread).
         table = self._absolute(self._table()) if paged else jnp.zeros((query.shape[0], 0), jnp.int32)
@@ -2053,7 +2076,13 @@ class Append:
         one document a row) numbered on from the row's, its first document continuing the row's last as
         its first token continues the row's state (`Coordinates.starts`), the row's first document 1. So a
         later call reads its own document's keys alone (`dew.nn.mixers.attention`), and a call never names
-        a document before the row's last: one whose state a recurrent layer no longer holds."""
+        a document before the row's last: one whose state a recurrent layer no longer holds. A cache of a
+        document a row (`KVCache.documents`) keeps none, its every held slot's 1, and takes no packed call."""
+        if not self.store.layout.documents:
+            if segments is not None:
+                raise ValueError("a cache of one document a row (KVCache(documents=False)) takes no packed "
+                                 "call: open one that keeps its documents (documents=True)")
+            return cached_validity(self.store.module, self.store._slots()).astype(jnp.int32)
         held = self.store.read_slots(DOCUMENTS)
         first = jnp.min(jnp.where(self.positions >= 0, self.positions, held.shape[-1]), axis=-1,
                         keepdims=True)

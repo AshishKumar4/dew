@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 from typing import Any, NamedTuple
 
 import jax
@@ -906,7 +907,8 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     with `state`, the stream it departs from (that offset's own, or one its whole sources are read beside),
     the read hands on that stream plus the departure (and the adapters' term), in its dtype, rounded once:
     an adapted read whose time rows weigh each batch row's tokens alike in its second product's epilogue
-    (`_adapted_shift`), whichever form its sources take, where its launches run (`_shift_launches`). A read of
+    (`_adapted_shift`), whichever form its sources take, where its launches run (`_shift_launches`) and its
+    tokens fill a tile of them (`_under_a_tile`: a decode step's token does not). A read of
     one and no adapters is one pass over the sources where its walks run (`kernels.mixed_sources`,
     `mixed_sources.walks`: a GPU's, its sources in a dtype they compute), the offset formed where it walks it
     and the shifted stream its one write; any other (a CPU's or a TPU's, or a float64 read's at its own
@@ -920,8 +922,8 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     # The sources it reads a boolean mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent.
     valid = None if valid is None else jnp.asarray(valid) > 0
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
-    prefer_fixed_xla = adapted and fixed_scores is not None and scalar_time_prefers_xla(values, at)
-    if adapted and not prefer_fixed_xla and _shift_launches(values) and (
+    on_xla = _under_a_tile(values) or (fixed_scores is not None and scalar_time_prefers_xla(values, at))
+    if adapted and not on_xla and _shift_launches(values) and (
             _batch_rows(at, _leaf(values[0])) is not None
             or tables.bias is None
             or mixed_sources.walks(values)):
@@ -995,6 +997,19 @@ def scalar_time_prefers_xla(values, at) -> bool:
         return named == 'xla'
     return (generation.backend() == "gpu"
             and grouped_cells.adapted_shift_prefers_xla(generation.gpu_target().generation))
+
+
+def _under_a_tile(values) -> bool:
+    """Whether an adapted read's tokens are fewer than one tile of its shift's launch holds, on a GPU whose
+    grouped products no caller names Mosaic's: a decode step's one token. The launch would pad every source
+    and side to its tile's rows, a launch each, and multiply rows no token holds, where XLA forms the token's
+    departure in the reduction its adapters' product is (`_formed_departure`)."""
+    from .kernels import generation, selection
+    from .kernels.templates.mosaic_sm80 import MmaIssuer
+
+    named = selection.forced(generation.Choice.GROUPED_MATMUL)
+    return (generation.backend() == "gpu" and named in (None, "xla")
+            and math.prod(_leaf(values[0]).shape[:-1]) < MmaIssuer.rows)
 
 
 def _shift_launches(values) -> bool:

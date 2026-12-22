@@ -1569,6 +1569,31 @@ def test_an_adapted_loops_reads_shift_on_a_tpus_launch_where_its_template_is_nam
     _assert_shifts_launch(launched, tokens.size, 3 * 128, looped.emb_features, looped.dtype)
 
 
+def test_a_decode_steps_adapted_read_launches_no_tile_its_token_does_not_fill():
+    """An adapted read of one token on an H100, a decode step's, launches no template product: its departure
+    is XLA's, formed in its adapters' reduction (`attention_residuals._under_a_tile`: the shift's launch
+    padded every source and side to its tile's rows, three launches a read of a looped decode's step). A
+    read of a tile's tokens keeps the launch, as does one token's where the grouped launches are named."""
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+
+    width, knots, rank = 128, 2, 8
+    tables = ReadTables(jax.ShapeDtypeStruct((knots, width), jnp.float32),
+                        jax.ShapeDtypeStruct((knots, 3, width), jnp.float32),
+                        jax.ShapeDtypeStruct((knots, width, rank), jnp.float32),
+                        jax.ShapeDtypeStruct((knots, rank, width), jnp.float32))
+
+    def launches(tokens, **named):
+        values = tuple(jax.ShapeDtypeStruct((1, tokens, width), jnp.bfloat16) for _ in range(3))
+        with generation.assumed("sm90"), generation.chosen(**named), tuning.seen() as launched:
+            jax.eval_shape(lambda values, at, tables: anchored_departure(
+                values, (1.0, 0.5, 0.5), at, tables, norm_eps=1e-6, state=values[0]),
+                values, jax.ShapeDtypeStruct((knots,), jnp.float32), tables)
+        return [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+
+    assert not launches(1)
+    assert launches(16) and launches(1, grouped_matmul="mosaic")
+
+
 def test_an_adapted_mixtures_read_by_each_tokens_time_shifts_on_a_tpus_launch_as_one_group():
     """An adapted mixture read (no bias: `ResidualReads.anchored` False) whose time rows weigh each token its
     own (a packed refinement's `[B, S, knots]`), its stream handed in, on a v5e with the grouped launches
@@ -2229,6 +2254,30 @@ def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
     ran = program(jnp.zeros((), jnp.int32), {}, jnp.zeros((), jnp.int32), [], jnp.full(3, 2.0), None, stream,
                   None, None, None, [], *hoisted)
     np.testing.assert_array_equal(np.asarray(ran), np.full(3, 2.0))
+
+
+def test_a_bf16_loops_tied_head_takes_its_products_operands_as_its_output_table_does():
+    """A bf16 decoder over a residual-read loop, its head tied to its embeddings, given final states in
+    float32 no bf16 holds (as a looped decode step hands its head wide states): its logits
+    (`logits_from_hidden`) multiply the states by the table in the model's compute dtype, bf16 operands, as
+    its output table (`OutputTable.logits`, the chunked loss's head) and an untied head do, bit for bit (row:
+    the tied head took the states' float32, a float32 product of the whole vocabulary beside its loss's
+    bf16 one)."""
+    from test_loop import tiny
+
+    model = tiny(num_layers=4, dtype="bfloat16", tie_embeddings=True,
+                 loop=Loop(2, layers=(0, 4), step_norm=False, rule=ResidualReads(2, TimeReads(2))))
+    tokens = ids(length=8, seed=1)
+    variables = jax.jit(model.init)(jax.random.key(0), tokens)
+    states = jax.eval_shape(functools.partial(model.apply, method="hidden_states"), variables, tokens)
+    hidden = jax.random.normal(jax.random.key(1), states.shape, jnp.float32)
+    # At the default precision a bf16 run's products take (`operand_precision`), as a GPU run's do.
+    with jax.default_matmul_precision("default"):
+        logits = jax.jit(functools.partial(model.apply, method="logits_from_hidden"))(variables, hidden)
+        table = model.bind(variables).output_table()
+        assert table is not None
+        tabled = jax.jit(table.logits)(hidden)
+    np.testing.assert_array_equal(logits, tabled.astype(logits.dtype))
 
 
 def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptors():

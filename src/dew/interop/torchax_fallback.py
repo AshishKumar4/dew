@@ -787,7 +787,8 @@ def _routed_slots(x, index, weights, kernels, *, routed: int, activation: str):
     down projection's `kernels`, each `[experts, in, out]`, `activation`'s gate, its grouped products the
     run's (`implementation` 'auto', row 13140)) or identity (one past them, which the dispatch's sentinel
     holds at zero: the token itself); none routed where `kernels` is empty."""
-    from dew.nn.moe import EXPERT_AXES, expert_compute_dtype, expert_dispatch, gated_experts
+    from dew.nn.expert_parameters import EXPERT_AXES
+    from dew.nn.moe import expert_compute_dtype, expert_dispatch, gated_experts
 
     identity = index >= routed
     slots = jnp.zeros((*index.shape, x.shape[-1]), x.dtype)

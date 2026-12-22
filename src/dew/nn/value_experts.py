@@ -24,6 +24,8 @@ from dew.nn.activations import silu
 from dew.nn.residuals import Residual
 
 from .dense import noted_amax
+from .expert_low_rank import LowRankSite
+from .kept_slices import KeptSite, beside_kept, selected_axes
 from .moe import (
     ExpertLinear,
     Layered,
@@ -34,6 +36,8 @@ from .moe import (
     expert_compute_dtype,
     expert_dispatch,
     expert_projection,
+    kept_apart,
+    low_rank_added,
 )
 from .precision import at_least_fp32, float32_einsum
 
@@ -76,12 +80,23 @@ class ValueProjection:
     precision: PrecisionLike
     dtype: Dtype
     delayed: bool
+    update: LowRankSite | None = None
+    """An adapter's update of its bank (`ExpertLinear.low_rank`), its factors past the scale."""
+    kept: KeptSite | None = None
+    """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
     accepts_mxfp8: ClassVar[bool] = True
 
-    def __call__(self, tokens, sizes, _expert_ids, parameters) -> Projected:
-        kernel, *scale = parameters
+    def __call__(self, tokens, sizes, expert_ids, parameters) -> Projected:
+        if self.kept is not None:
+            plain = dataclasses.replace(self, kept=None)
+            return beside_kept(plain, plain, self.kept, 1, tokens, sizes, expert_ids, parameters)
+        held = iter(parameters)
+        kernel, scale = next(held), next(held) if self.delayed else None
         projected = expert_projection(tokens, kernel, sizes, self.dtype, self.implementation, self.precision,
-                                      tensor_scale=scale[0] if self.delayed else None)
+                                      tensor_scale=scale)
+        update = None if self.update is None else self.update.bound(held)
+        projected = low_rank_added(projected, tokens, update, sizes, self.dtype, self.implementation,
+                                   self.precision)
         # The largest magnitude among the rows it quantizes, the dispatch's to return.
         observed = (admitted_amax(tokens, sizes, self.dtype),) if self.delayed else ()
         return silu(checkpoint_name(jnp.asarray(projected), Residual.V_PROJ)), observed
@@ -119,9 +134,17 @@ class RoutedValues(nn.Module):
                                        dtype=self.dtype)
         history = self.projection.history
         scales = delayed_scales((history,))
-        project = ValueProjection(self.mixture.implementation, self.precision, compute, history is not None)
+        update = self.projection.low_rank()
+        (kernel,), (kept,) = kept_apart((kernel,), (self.projection.kept(),), (update,), self.spec.experts)
+        project = ValueProjection(self.mixture.implementation, self.precision, compute, history is not None,
+                                  None if update is None else update.site,
+                                  KeptSite.of((kept,), self.spec.experts))
         slots, observed = expert_dispatch(
-            project, x, indices, (kernel, *scales), (VALUE_EXPERT_AXES, *((),) * len(scales)),
+            project, x, indices, (kernel, *scales, *(() if update is None else update.leaves()),
+                                  *(() if kept is None else (kept.values,))),
+            (VALUE_EXPERT_AXES, *((),) * len(scales),
+             *(() if update is None else update.axes(VALUE_EXPERT_AXES)),
+             *(() if kept is None else (selected_axes(VALUE_EXPERT_AXES),))),
             num_experts=self.spec.experts, dispatch=self.mixture.dispatch,
             capacity_factor=self.mixture.capacity_factor, initializing=self.is_initializing(),
             output_dtype=compute, wire_dtype=compute)
