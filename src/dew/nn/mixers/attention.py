@@ -409,26 +409,6 @@ class _Masking(NamedTuple):
     """The slots `[B, S, K]` of its row's cache each query reads alone, in their order (a QSA call's kept
     keys, `_kept_read`)."""
 
-    def within(self, slots: int) -> _Masking:
-        """A cached call over its cache's first `slots` slots alone, where its rows' keys lie
-        (`kv_cache.reaching`): each operand of a slot's cut there, so a selection formed over those slots is
-        of the keys beside it. A reach short of the cache holds at most half of it, so its copy reads no more
-        than a walk of every slot."""
-        if self.key.shape[-3] <= slots:
-            return self
-
-        def cut(x):
-            return None if x is None else x[..., :slots]
-
-        mask = cut(self.mask)
-        documents = (self.documents._replace(key=cut(self.documents.key))
-                     if isinstance(self.documents, CrossDocuments) else self.documents)
-        # The cursor's own mask stays the call's (`_gathers_each` tells it by identity).
-        return self._replace(key=self.key[:, :slots], value=self.value[:, :slots], mask=mask,
-                             cursor=mask if self.cursor is self.mask else cut(self.cursor),
-                             documents=documents, key_places=cut(self.key_places), valid=cut(self.valid),
-                             groups=_Groups(*map(cut, self.groups)))
-
 
 ATTENTION_AXES: dict[str, LogicalAxes] = {
     "q_proj": ("embed", "heads"),
@@ -1570,8 +1550,6 @@ class CausalSelfAttention(nn.Module):
             return masking
 
         query = rotate(query, cos, sin)
-        if store is not None:
-            masking = masking.within(keys.shape[1])
         # A cache whose queries see every window reads them densely, observed or not.
         if store is not None and starts is not None and not all_visible:
             if gathers and self._gathers_each(masking, S):
@@ -1732,11 +1710,13 @@ class CausalSelfAttention(nn.Module):
         firsts = store.entries(INDEX_STARTS)
         own = jnp.take_along_axis(firsts, jnp.maximum(places, 0), axis=1)
         if masking.mask is not None:
-            # A decode step's one query: the keys its mask shows it (`_hides_keys`).
-            seen = jnp.broadcast_to(masking.mask, (B, 1, 1, capacity))[:, 0, 0]
+            # A decode step's one query: the keys its mask shows it (`_hides_keys`), within the slots its call
+            # reaches (`kv_cache.reaching`), where its raw keys lie.
+            seen = jnp.broadcast_to(masking.mask[..., :capacity], (B, 1, 1, capacity))[:, 0, 0]
         else:
             assert masking.valid is not None
-            seen = filled_slots(jnp.max(places, axis=1) + 1, capacity) & jnp.asarray(masking.valid, bool)
+            seen = (filled_slots(jnp.max(places, axis=1) + 1, capacity)
+                    & jnp.asarray(masking.valid, bool)[:, :capacity])
         # A document's id its first slot past zero, a key no query sees none's.
         key_docs = jnp.where(seen, firsts + 1, 0)
         query_docs = jnp.where(places >= 0, own + 1, 0)
@@ -1745,7 +1725,7 @@ class CausalSelfAttention(nn.Module):
         if gathers and (S == 1 or S * self._kept_keys <= capacity):
             return self._kept_alone(masking, *seen_slots(self.qsa, windows, chosen, tail, places, own,
                                                          key_docs))
-        bits = seen_bits(windows, chosen, tail, places, key_docs, query_docs)
+        bits = seen_bits(windows, chosen, tail, places, key_docs, query_docs).over(masking.key.shape[-3])
         return masking._replace(runs=bits, causal=False, window=None, mask=None, documents=None,
                                 max_segments=None, valid=None, cursor=None, starts=None, groups=_Groups(),
                                 query_places=None)
@@ -1763,6 +1743,7 @@ class CausalSelfAttention(nn.Module):
         starts = store.entries(INDEX_STARTS)
         filled = filled_slots(jnp.max(append.positions, axis=1) + 1, starts.shape[1])
         bits = piece_bits(self.qsa, query, blocks, firsts, append.positions, starts, filled, self.indexer)
+        bits = bits.over(masking.key.shape[-3])
         return masking._replace(runs=bits, causal=False, window=None, mask=None, documents=None,
                                 max_segments=None, valid=None, cursor=None, starts=None, groups=_Groups(),
                                 query_places=None)
