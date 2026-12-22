@@ -606,12 +606,14 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     from dew.training.budget import Pause
     from dew.training.cadence import AtSteps
 
-    def run(directory: str, listed=(2, 3), accumulation=2, steps=8, checkpoint_every=4, data=None, **options):
+    def run(directory: str, listed: tuple[int, ...] | AtSteps = (2, 3), accumulation=2, steps=8,
+            checkpoint_every=4, data=None, **options):
         tracker = RecordingTracker()
         saves = Checkpoints(str(tmp_path / directory), keep=Keep(latest=5, ranked=False))
         state = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), accumulation=accumulation,
                         tracker=tracker, checkpoints=saves).fit(
-            dataset(train=Training) if data is None else data, steps=steps, eval_every=AtSteps(listed),
+            dataset(train=Training) if data is None else data, steps=steps,
+            eval_every=listed if isinstance(listed, AtSteps) else AtSteps(listed),
             checkpoint_every=checkpoint_every, log_every=2, validation=two_suites(), **options)
         return state, sorted({at for at, scalars in tracker.scalars if "near/loss" in scalars})
 
@@ -626,6 +628,15 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
                                   np.asarray(straight.variables["params"]["w"]))
     _, first = run("first", listed=(1,))
     assert first == [2, 8], first
+    # A list an earlier Dew recorded (`steps:a,b`) falls on the run's steps, as it did; one written now names
+    # its clock (`updates:a,b`), read back as the run wrote it (row 19461).
+    from dew.training.cadence import parse_step_list
+
+    legacy = AtSteps((2, 3), "steps")
+    assert parse_step_list("steps:2,3") == legacy
+    assert parse_step_list(AtSteps((2, 3)).literal) == AtSteps((2, 3))
+    _, stepped = run("legacy", listed=legacy)
+    assert stepped == [2, 3, 8], stepped
     # A run on the examples clock (over a chain it bounds) whose last update its batches end inside commits
     # that update shortened, at its last batch: a step list naming it saves there, no final save beside it
     # (row 19434).

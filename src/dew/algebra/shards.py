@@ -10,11 +10,13 @@ its matrix and its rowless sides whole on every device, as a model's projection 
 from __future__ import annotations
 
 import contextlib
+import math
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew.algebra import forms
@@ -163,15 +165,221 @@ def laid_window(region: Region, shards: Shards | None, inputs: Sequence[jcore.Va
         return jax.make_jaxpr(made)(*typed).jaxpr
 
 
+_VIEW_PRIMS = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p, jax.lax.slice_p)
+_PLACEMENT_PRIMS = (jax.lax.sharding_constraint_p, jcore.primitives.reshard_p)
+_METADATA_NAMES = frozenset({"name", "optimization_barrier", "pvary"})
+
+
+def _preserves_storage(src: ShapedArray, out: ShapedArray, equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` (a same-element-count view or placement annotation) is proven to preserve `src`'s
+    device storage without emitting a collective (e.g. a weight all-gather) or a physical transpose."""
+    if equation.primitive is jax.lax.reshape_p:
+        dims = equation.params.get("dimensions")
+        if dims is not None and tuple(dims) != tuple(range(src.ndim)):
+            return False
+    if src.mat != out.mat:
+        return False
+    src_s, out_s = src.sharding, out.sharding
+    if src_s.spec.unreduced or out_s.spec.unreduced or src_s.spec.reduced != out_s.spec.reduced:
+        return False
+    mesh = src_s.mesh
+    if mesh != out_s.mesh:
+        return False
+    if mesh.empty or mesh.size <= 1:
+        return True
+    if mesh.auto_axes:
+        # On a multi-device mesh with unconstrained Auto axes, a placement constraint or view may trigger a
+        # GSPMD collective (e.g. weight all-gather) not reflected in `aval.sharding`.
+        return False
+    if equation.primitive in _PLACEMENT_PRIMS:
+        target = equation.params.get("sharding")
+        if isinstance(target, jax.sharding.NamedSharding) and target.spec != src_s.spec:
+            return False
+        return src_s == out_s
+    from dew.nn.sharding import spec_partitions
+
+    src_specs = spec_partitions(src_s.spec, src.ndim)
+    out_specs = spec_partitions(out_s.spec, out.ndim)
+    if all(p is None for p in src_specs) and all(p is None for p in out_specs):
+        return True
+    src_parts = [(ext, p) for ext, p in zip(src.shape, src_specs, strict=True) if ext != 1]
+    out_parts = [(ext, p) for ext, p in zip(out.shape, out_specs, strict=True) if ext != 1]
+    return src_parts == out_parts
+
+
+def _is_settled_alias(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` preserves the exact device storage of its single array operand without a
+    collective or copy (pure metadata moves, or proven storage-preserving views/placement annotations)."""
+    if len(equation.invars) != 1 or len(equation.outvars) != 1:
+        return False
+    prim = equation.primitive
+    is_meta = prim.name in _METADATA_NAMES
+    if not (is_meta or prim in _VIEW_PRIMS or prim in _PLACEMENT_PRIMS):
+        return False
+    src, out = equation.invars[0], equation.outvars[0]
+    if not (isinstance(src, jcore.Var) and isinstance(src.aval, ShapedArray)
+            and isinstance(out.aval, ShapedArray) and src.aval.dtype == out.aval.dtype
+            and math.prod(src.aval.shape) == math.prod(out.aval.shape)):
+        return False
+    if is_meta:
+        return (src.aval.sharding == out.aval.sharding and not src.aval.sharding.spec.unreduced
+                and not out.aval.sharding.spec.unreduced)
+    return _preserves_storage(src.aval, out.aval, equation)
+
+
+def _while_const_and_kept_carry(equation: jcore.JaxprEqn, body: jcore.Jaxpr) -> list[tuple[int, int]]:
+    """`(outer_operand_idx, body_invar_idx)` pairs for `while_p` constants and unchanged carry slots."""
+    cond_n = int(equation.params["cond_nconsts"])
+    body_n = int(equation.params["body_nconsts"])
+    cond_jaxpr = equation.params["cond_jaxpr"].jaxpr
+    body_jaxpr = equation.params["body_jaxpr"].jaxpr
+    carry_start = cond_n + body_n
+    kept = [k for k in range(len(equation.invars) - carry_start)
+            if body_jaxpr.outvars[k] is body_jaxpr.invars[body_n + k]]
+    if body is cond_jaxpr:
+        return [*((i, i) for i in range(cond_n)), *((carry_start + k, cond_n + k) for k in kept)]
+    if body is body_jaxpr:
+        return [*((cond_n + i, i) for i in range(body_n)), *((carry_start + k, body_n + k) for k in kept)]
+    return []
+
+
+def _is_whole_spec(spec: jax.sharding.PartitionSpec) -> bool:
+    """Whether `spec` keeps an array whole (no split, reduced, or unreduced mesh axes)."""
+    from dew.mesh import spec_axes
+
+    return not spec_axes(spec) and not spec.reduced and not spec.unreduced
+
+
+def _equation_bindings(equation: jcore.JaxprEqn) -> list[tuple[jcore.Jaxpr, list[tuple[int, jcore.Var]]]]:
+    """Single outer-to-inner `(outer_invar_idx, inner_var)` table per sub-body of `equation`, shared by
+    upward (`settled_vars`) and downward (`inner_settled_places`) settled-provenance walks."""
+    from jax._src import shard_map
+
+    from dew.nn.programs import is_inlined_call, scan_counts
+
+    prim = equation.primitive
+    if prim is shard_map.shard_map_p:
+        body = equation.params["jaxpr"]
+        pairs = [(i, var) for i, (var, spec) in enumerate(zip(body.invars, equation.params["in_specs"],
+                                                              strict=True))
+                 if _is_whole_spec(spec)]
+        return [(body, pairs)] if pairs else []
+    if prim is jax.lax.scan_p:
+        body = equation.params["jaxpr"].jaxpr
+        num_consts, _ = scan_counts(equation)
+        return [(body, [(i, body.invars[i]) for i in range(num_consts)])] if num_consts else []
+    if prim is jax.lax.cond_p:
+        return [(branch.jaxpr, [(i + 1, var) for i, var in enumerate(branch.jaxpr.invars)])
+                for branch in equation.params["branches"] if branch.jaxpr.invars]
+    if prim is jax.lax.while_p:
+        return [(body, [(oi, body.invars[bi]) for oi, bi in pairs])
+                for key in ("cond_jaxpr", "body_jaxpr")
+                if (body := equation.params[key].jaxpr)
+                and (pairs := _while_const_and_kept_carry(equation, body))]
+    if not is_inlined_call(prim):
+        return []
+    bodies = list(jcore.jaxprs_in_params(equation.params))
+    if len(bodies) != 1:
+        return []
+    body = bodies[0]
+    if len(equation.invars) == len(body.invars):
+        invars = body.invars
+    elif len(equation.invars) == len(body.constvars) + len(body.invars):
+        invars = [*body.constvars, *body.invars]
+    else:
+        return []
+    return [(body, list(enumerate(invars)))]
+
+
+def settled_vars(jaxpr: jcore.Jaxpr, initial: frozenset[jcore.Var] = frozenset()) -> frozenset[jcore.Var]:
+    """Outer `jcore.Var`s of `jaxpr` recorded as settled (`derivatives.marked` -> `settled`) on any marked
+    span or nested call/map/control-flow reading them directly, plus bidirectional storage-preserving
+    views/moves (row 17550)."""
+    from dew.nn import derivative_kinds
+
+    found: set[jcore.Var] = set(initial)
+
+    def collect(equation: jcore.JaxprEqn, operands: Sequence[jcore.Var | None]) -> None:
+        if equation.primitive is derivative_kinds.marked_call_p:
+            for place in equation.params.get("settled", ()):
+                if place < len(operands) and (var := operands[place]) is not None:
+                    found.add(var)
+        for body, pairs in _equation_bindings(equation):
+            mapping = {id(var): op for oi, var in pairs if (op := operands[oi]) is not None}
+            if not mapping:
+                continue
+            for inner in body.eqns:
+                if (_is_settled_alias(inner) and isinstance(src := inner.invars[0], jcore.Var)
+                        and (mapped := mapping.get(id(src))) is not None):
+                    mapping[id(inner.outvars[0])] = mapped
+                mapped_ops = [None if isinstance(atom, jcore.Literal) else mapping.get(id(atom))
+                              for atom in inner.invars]
+                if any(op is not None for op in mapped_ops):
+                    collect(inner, mapped_ops)
+
+    for equation in jaxpr.eqns:
+        collect(equation, [None if isinstance(atom, jcore.Literal) else atom for atom in equation.invars])
+    if found:
+        for equation in reversed(jaxpr.eqns):
+            if _is_settled_alias(equation) and equation.outvars[0] in found:
+                src = equation.invars[0]
+                assert isinstance(src, jcore.Var)
+                found.add(src)
+        for equation in jaxpr.eqns:
+            if _is_settled_alias(equation) and equation.invars[0] in found:
+                found.add(equation.outvars[0])
+    return frozenset(found)
+
+
+def inner_settled_places(equation: jcore.JaxprEqn, body: jcore.Jaxpr,
+                         settled: frozenset[jcore.Var]) -> tuple[int, ...]:
+    """Sorted `body.invars` positions (entered from `equation`) bound to an outer var in `settled`, derived
+    from the same outer-to-inner binding table (`_equation_bindings`) as `settled_vars`."""
+    if not settled:
+        return ()
+    invar_pos = {id(var): idx for idx, var in enumerate(body.invars)}
+    places = [invar_pos[id(var)] for bound_body, pairs in _equation_bindings(equation)
+              if bound_body is body
+              for oi, var in pairs
+              if id(var) in invar_pos and isinstance(atom := equation.invars[oi], jcore.Var)
+              and atom in settled]
+    return tuple(sorted(set(places)))
+
+
+def settled_call(call: Callable, places: tuple[int, ...]) -> Callable:
+    """Wrap `call` so fresh tracers at `places` re-enter `bodies.settled` inside a nested replay trace."""
+    if not places:
+        return call
+    from dew.nn import derivatives
+
+    def wrapped(*args):
+        with derivatives.settled_again(args, places):
+            return call(*args)
+
+    return wrapped
+
+
 def mapped(shards: Shards | None, call: Callable) -> Callable:
     """`call`, a region's over its inputs as held (`called`), run as each device's own call over its rows
     (`sharding.manual_map`: each input placed as `shards.specs` states, each output split as the rows)
-    where `shards` maps it; `call` itself elsewhere."""
+    where `shards` maps it; `call` itself elsewhere. Preserves `bodies.settled` across the map for inputs
+    held whole (`PartitionSpec()`) on every device."""
     if shards is None:
         return call
+    from dew.nn import derivatives
     from dew.nn.sharding import manual_map
 
-    return manual_map(lambda *own: tuple(call(*own)), shards.specs, shards.spec)
+    def mapped_call(*inputs):
+        places = tuple(index for index in derivatives.settled_places(inputs)
+                       if _is_whole_spec(shards.specs[index]))
+
+        def body(*own):
+            with derivatives.settled_again(own, places):
+                return tuple(call(*own))
+
+        return manual_map(body, shards.specs, shards.spec)(*inputs)
+
+    return mapped_call
 
 
 def plan_of(region: Region, shards: Shards | None) -> LaidRows | None:

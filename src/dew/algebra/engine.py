@@ -74,17 +74,6 @@ class AlgebraReport:
     reused: bool = False
 
 
-@dataclasses.dataclass(frozen=True)
-class Saturated:
-    """What a saturation did: the matches each rule set fired, its limits (nodes, iterations), the iterations
-    it ran, and whether a limit stopped it."""
-
-    fired: Mapping[str, int]
-    limits: tuple[int, int]
-    iterations: int
-    limited: bool
-
-
 def split_native_rulesets(
     admitted: Sequence[rules.Rules],
 ) -> tuple[list[str], list[tuple[str, _rime.RimeCompiledRuleset]]]:

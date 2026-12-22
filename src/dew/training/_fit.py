@@ -221,8 +221,8 @@ class FitPlan:
         in order: those its loop reads its state's committed updates at (`FitRun.committed_updates`)."""
         cadences = (self.eval_every, self.checkpoint_every, self.local_every,
                     *(suite.every for suite in self.suites.values()))
-        return tuple(sorted({step for every in cadences if isinstance(every, AtSteps)
-                             for step in every.steps}))
+        listed = (every for every in cadences if isinstance(every, AtSteps) and every.clock == "updates")
+        return tuple(sorted({step for every in listed for step in every.steps}))
 
     def finished(self, step: int, real: int, consumed: int = 0) -> bool:
         """Whether a run-length cap has been reached, after `real` tokens and `consumed` examples: its
@@ -310,7 +310,8 @@ class FitPlan:
         if every == EVAL_AT_CHECKPOINT:
             return self._before_end(self.checkpoint_every)
         if isinstance(every, AtSteps):
-            return every.before(None if self.steps is None else self.steps // self.window)
+            window = self.window if every.clock == "updates" else 1
+            return every.before(None if self.steps is None else self.steps // window)
         if isinstance(every, Counted):
             length = {"tokens": self.tokens, "examples": self.dataset.examples}[every.clock]
             return length is None or every.every < length
@@ -326,7 +327,7 @@ class FitPlan:
         if every == EVAL_AT_CHECKPOINT:
             return checkpoint_due
         if isinstance(every, AtSteps):
-            return every.due(counts or {})
+            return every.due({**(counts or {}), "steps": (step, step - 1)})
         if isinstance(every, Counted):
             return every.due(counts or {})
         return isinstance(every, int) and bool(every) and step % every == 0
@@ -340,8 +341,8 @@ class FitPlan:
                      dict[str, EvalSuite]]:
         """`fit`'s log, validation and checkpoint cadences, its `checkpoints`' local one
         (`Checkpoints.local_every`), and its suites' (`validation_suites`), each
-        written as steps, a list of steps (`AtSteps`, `steps:a,b`; a log's cadence recurs), a duration,
-        `'checkpoint'` (`eval_every`), or a share of the run such as "5%"."""
+        written as steps, a list of updates or steps (`AtSteps`, `updates:a,b`, `steps:a,b`; a log's cadence
+        recurs), a duration, `'checkpoint'` (`eval_every`), or a share of the run such as "5%"."""
         def cadence(value, name: str) -> Cadence:
             return every_step(value, steps, tokens, accumulation, name=name, examples=examples)
 

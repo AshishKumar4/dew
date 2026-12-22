@@ -100,30 +100,25 @@ class Region(NamedTuple):
         return tuple(sorted({*self.prologue, *laid, *self.places}))
 
 
-def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
+def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None,
+                  settled: frozenset[jcore.Var] = frozenset()) -> jcore.Jaxpr:
     """`jaxpr` with each attention and recurrence region a kernel of Dew's takes written as Dew's call,
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
     from dew.algebra import hooked, leaves, recognize, region_names, statistics, xla_dots
     from dew.nn.kernels import launches
 
-    # A body binding no product, no family's anchor at any depth and no hooked pullback holds no region of
-    # any, neither weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps
-    # alone, launched where Pallas Triton lowers (`leaves.leaf_maps`), never within a launch's own body
-    # (`launches.interpreting`: a leaf map's transform, a tile one leaf's, updates none, maps no shards).
+    settled = shards.settled_vars(jaxpr, settled)
     mapped = generation.triton_runs() and launches.interpreting() is None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)) and not hooked.anchored(jaxpr):
         maps = leaves.leaf_maps(Index(jaxpr), set()) if mapped else []
-        return _spliced(jaxpr, maps, _base=choice_context(_base)) if maps else jaxpr
+        return _spliced(jaxpr, maps, _base=choice_context(_base), settled=settled) if maps else jaxpr
     base = choice_context(_base)
     index = Index(jaxpr)
     eligible_products, front = eligible(index, _base=base)
     held = {place for region in front for place in region.places}
-    # A row's sum of squares (`statistics.written`) first: its launch takes the row's product with a map too.
     out = launches.interpreting() is None
     summed = statistics.written(index, held, base) if out else []
-    # A product replaying a place another launch writes in its stead (`replaced`) is refused; one replaying
-    # a prologue the program keeps for its other readers (a row widened once for several products) is not.
     replaced = set(held)
     products = []
     for found in eligible_products:
@@ -133,19 +128,16 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
             replaced.update(region.places)
             held.update(region.replayed)
             products.append(_written_product(index, region, decision))
-    # A norm taken by a product cannot also be written as a separate launch.
     norms = recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
     held.update(place for region in norms for place in region.places)
-    # A pullback's consumers in its hook (`hooked.written`): those forming from a mix XLA writes first.
     hooks = hooked.written(index, held, base, products=True) + summed if out else []
     dots = xla_dots.written(index, held) if out else []
     hooks += hooked.written(index, held, base) if out else []
-    # The entrywise maps alike over leaves of their own shapes, one launch over them all (`leaves.leaf_maps`).
     maps = leaves.leaf_maps(index, held) if mapped else []
     held.update(place for region in maps for place in region.places)
-    # Each equation of a region weighed and left as written in a scope naming why (`region_names`).
     kept = region_names.declined(index, eligible_products, held, base) if _cache.NAMED_DECISIONS.value else {}
-    return _spliced(jaxpr, [*front, *norms, *products, *dots, *hooks, *maps], kept=kept, _base=base)
+    return _spliced(jaxpr, [*front, *norms, *products, *dots, *hooks, *maps], kept=kept, _base=base,
+                    settled=settled)
 
 
 def _written_product(index: Index, region: Region, decision: RegionDecision) -> Written:
@@ -169,7 +161,8 @@ def _written_product(index: Index, region: Region, decision: RegionDecision) -> 
         index.structure(region.inputs, region.replayed, region.outputs)))
 
 
-def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
+def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None,
+                    settled: frozenset[jcore.Var] = frozenset()) -> jcore.Jaxpr:
     """`jaxpr` with each bound launch and each Algebra span a product region the pass takes reaches across
     opened in place (`_opened_where_fused`), before the pass rewrites its bodies (`program._rewritten`),
     which would leave its span declaring its statement no more; `jaxpr` itself where it holds neither a
@@ -178,10 +171,11 @@ def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | No
 
     if not recognize.binds_any(jaxpr, (*PRODUCTS, derivative_kinds.marked_call_p)):
         return jaxpr
-    return _opened_where_fused(jaxpr, choice_context(_base))
+    return _opened_where_fused(jaxpr, choice_context(_base), shards.settled_vars(jaxpr, settled))
 
 
-def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> jcore.Jaxpr:
+def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable],
+                        settled: frozenset[jcore.Var] = frozenset()) -> jcore.Jaxpr:
     """Open a bound launch or algebra span when the selected region crosses it.
     Keep refused named edges visible for the live program to resolve. An
     unrelated launch retains its derivative, checkpoints and reduction order."""
@@ -204,6 +198,7 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
     trial, owned = _canonical(*_opened(jaxpr, meanings), launches)
     if not any(product_form(equation) for equation in trial.eqns):
         return jaxpr
+    settled = shards.settled_vars(trial, settled)
     index = Index(trial)
     products, _ = eligible(index, _base=base)
     opened = set().union(*owned.values())
@@ -226,7 +221,8 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
             selection = search.selected
             if selection is None or opened.isdisjoint(selection[0].replayed):
                 continue
-            if _writes(region := _written_product(index, *selection), _held_trace(region, base)):
+            if _writes(region := _written_product(index, *selection),
+                       _held_trace(_with_settled(region, settled), base)):
                 written.append(frozenset(selection[0].replayed))
     kept = {place: meanings[place] for place, laid in owned.items()
             if _joined(trial, laid, written, launch=place in launches)}
@@ -1066,7 +1062,7 @@ class Written(NamedTuple):
     """A region's equations (their places) replaced by one nested program of `call` over its `inputs`, making
     its `outputs`, written at place `at` (`_spliced`); `key` its identity, which its written program is held
     by (`_traced`): every value `call`'s trace reads of the region, its structure and the values of the
-    constants it closes over, and which call it is."""
+    constants it closes over, and which call it is; `settled` the places among `inputs` stated settled."""
 
     places: tuple[int, ...]
     inputs: tuple[jcore.Var, ...]
@@ -1074,6 +1070,13 @@ class Written(NamedTuple):
     at: int
     call: Callable
     key: Hashable
+    settled: tuple[int, ...] = ()
+
+
+def _with_settled(region: Written, settled: frozenset[jcore.Var]) -> Written:
+    places = (() if not settled or region.settled else
+              tuple(idx for idx, var in enumerate(region.inputs) if var in settled))
+    return region._replace(settled=places) if places else region
 
 
 class Form(NamedTuple):
@@ -2422,17 +2425,17 @@ def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Tr
         mesh, shapes = jax.sharding.get_abstract_mesh(), _shapes(region.inputs, placed=placed)
 
     def traced_once() -> _Trace:
+        call = shards.settled_call(region.call, region.settled)
         with forms.meshed(region.inputs):
-            traced, record = recorded(lambda: jax.make_jaxpr(nested(region.call))(*shapes))
+            traced, record = recorded(lambda: jax.make_jaxpr(nested(call))(*shapes))
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    # A trial's held apart (`_cache.trial`: its launches certified nothing), and an Auto mesh's from others';
-    # made afresh where a block collects the calls it binds (`_cache.binding`).
     if _cache.binding():
         return traced_once()
     placement = mesh, tuple((shape.sharding, shape.manual_axis_type) for shape in shapes)
-    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value, placement, _cache.collectors_key())
+    key = (region.key, region.settled, choice_context(_base), _cache.KERNEL_TRIAL.value, placement,
+           _cache.collectors_key())
     return _cache.holding(_traces, key, traced_once, DECISIONS_HELD)
 
 
@@ -2468,11 +2471,13 @@ def _unwritten(region: Written, trace: _Trace) -> None:
 
 def _spliced(jaxpr: jcore.Jaxpr, regions: Sequence[Written], *,
              kept: Mapping[int, jcore.JaxprEqn] | None = None,
-             _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
+             _base: tuple[Hashable, Hashable] | None = None,
+             settled: frozenset[jcore.Var] = frozenset()) -> jcore.Jaxpr:
     """`jaxpr` with each of `regions`' equations replaced by one nested program of its call over its inputs
     (`_traced`), its outputs the very values the region made, written at its place; each equation it keeps
     at a place of `kept` kept as that one (`region_names.declined`'s, named anew)."""
-    traces = [(region, trace) for region in regions if (trace := _traced(region, _base=_base)) is not None]
+    placed = [_with_settled(region, settled) for region in regions]
+    traces = [(region, trace) for region in placed if (trace := _traced(region, _base=_base)) is not None]
     kept = kept or {}
     if not traces and not kept:
         # No region written: the program itself, whose identity JAX shares its lowering by.
