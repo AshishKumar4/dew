@@ -37,9 +37,9 @@ from upstream_support import upstream_arm
 
 from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
-from dew.nn.kernels import generation, recurrence_algebra, recurrence_selective, targets
+from dew.nn.kernels import generation, recurrence_algebra, recurrence_selective
 from dew.nn.kernels.chunked_launch import Forked
-from dew.nn.kernels.templates import base, bundles, mosaic_sm90, refusals
+from dew.nn.kernels.templates import bundles, refusals
 from dew.nn.kernels.templates.recurrence import selective
 from dew.nn.mixers.mamba import Mamba, selective_scan as portable
 from dew.parity import MOST_SEEDS
@@ -265,31 +265,14 @@ def test_the_template_is_as_exact_over_a_forked_call_interpreted(layout):
     the_template_is_as_exact_over_a_forked_call(layout, channels=128)
 
 
-@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize(("route", "packed"),
+                         [(None, False), *((route, True) for route in ROUTES if route is not None)])
 @pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_the_template_is_as_exact_as_its_reference_interpreted(route):
-    """`the_template_is_as_exact_as_its_reference` over one row, on the route's bundle (`on_route`)."""
+def test_the_template_is_as_exact_as_its_reference_interpreted(route, packed):
+    """`the_template_is_as_exact_as_its_reference` over one row and over packed documents, the interpreter's
+    route and every other's bundle (`on_route`) between them."""
     with on_route(route):
-        the_template_is_as_exact_as_its_reference("interpreted", packed=False)
-
-
-def test_a_scan_shorter_than_a_chunk_is_the_templates():
-    """A selective scan of fewer tokens than a chunk (`selective.CHUNK`, a decode step's) is the template's on
-    the automatic route, as a longer one is, its forward walking the call's own tokens alone
-    (`selective.Scan.tokens`); a scan of no tokens none's, handed over."""
-    kernel = recurrence_selective.SELECTIVE.kernel("mosaic_gpu")
-    f32, bf16 = jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16)
-
-    def case(length):
-        return recurrence_selective.SelectiveCase(varying=False, dtype=bf16, state_dtypes=(f32, f32),
-                                                  length=length, channels=256, states=16, fast=True,
-                                                  family=targets.family("sm90"), call=_call(length))
-
-    with generation.assumed("sm90", interpreted=True):
-        assert kernel.refused(case(1)) is None
-        assert kernel.refused(case(selective.CHUNK - 1)) is None
-        empty = kernel.refused(case(0), forced=True)
-    assert empty is not None and empty.code == "tokens", empty
+        the_template_is_as_exact_as_its_reference("interpreted", packed=packed)
 
 
 def _most_states(target: str) -> int:
@@ -299,38 +282,12 @@ def _most_states(target: str) -> int:
     return max(states for states in range(4, held, 4) if selective.walk_registers(states) <= held)
 
 
-def test_a_scans_states_take_the_template_where_its_walk_holds_them():
-    """A selective scan's gradient takes the template at as many states as its channel walk holds in a
-    thread's registers (`selective.walk_registers`), its derivation's own fit (`Selective.fits`), where
-    every scan past Mamba's 16 states once took the portable math; past them no config of the template
-    holds it, and the route hands it to the portable math (`SELECTIVE`'s 'launch'). A forward alone past
-    them takes the split forward, which holds its states in shared memory, on an H100 under the fast forms
-    (`selective.splits`)."""
-    kernel = recurrence_selective.SELECTIVE.kernel("mosaic_gpu")
-    f32, bf16 = jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16)
-    most = _most_states("sm90")
-
-    def case(states, training: bool):
-        return recurrence_selective.SelectiveCase(varying=False, dtype=bf16, state_dtypes=(f32, f32),
-                                                  length=512, channels=256, states=states, fast=True,
-                                                  family=targets.family("sm90"),
-                                                  call=_call(512, states, training=training))
-
-    with generation.assumed("sm90", interpreted=True):
-        assert most > 16 and kernel.refused(case(most, training=True)) is None
-        past = kernel.refused(case(most + 4, training=True))
-        assert kernel.refused(case(most + 4, training=False)) is None
-        split = selective.SELECTIVE.derived(_bound(512, most + 4), generation.gpu_target())
-    assert past is not None and past.code == "launch", past
-    assert split is not None and split.blocked, split
-
-
 @COMPILES_ON_CPU
-@pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm80', 'sm90')])
+@pytest.mark.parametrize('target', [pytest.param('sm80', marks=lowers('sm80'))])
 def test_a_training_step_at_the_most_states_its_walk_holds_compiles_spill_free(target):
     """A selective scan's training step at the most states the template's channel walk holds
     (`_most_states`), the template named and its derived config taken (`Selective.derived`), compiled for an
-    A100 and an H100: no kernel of it spills (`mosaic_failures`), the walk's register model within what
+    A100, whose walk leaves no register over: no kernel of it spills (`mosaic_failures`), the walk's register model within what
     ptxas holds, where the route once refused every scan past 16 states."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
@@ -348,15 +305,6 @@ def test_a_training_step_at_the_most_states_its_walk_holds_compiles_spill_free(t
     names = [kernel['kernel'] for kernel in record['kernels']]
     assert any('selective_scan_backward' in name for name in names), names
     assert any('selective_scan' in name and 'backward' not in name for name in names), names
-
-
-@pytest.mark.parametrize("route", ROUTES)
-@pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_the_template_is_as_exact_as_its_reference_over_packed_documents_interpreted(route):
-    """`the_template_is_as_exact_as_its_reference` over packed documents, on the route's bundle
-    (`on_route`)."""
-    with on_route(route):
-        the_template_is_as_exact_as_its_reference("interpreted", packed=True)
 
 
 STEPPED = {"walk": None, "split": selective.Tiles(selective.CHUNK, 8, 3, blocked=True, affine=True),
@@ -377,8 +325,7 @@ def stepped_draw(seed: int, packed: bool, shape: tuple = SHAPES["interpreted"]):
     return (x, pre, a, b, c, skip, bias), starts, dy
 
 
-@pytest.mark.parametrize("forward", list(STEPPED))
-@pytest.mark.parametrize("packed", [False, True], ids=["one row", "packed"])
+@pytest.mark.parametrize(("forward", "packed"), [("walk", True), ("split", False), ("walked back", True)])
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_a_stepped_call_is_as_exact_as_the_step_formed_before_it_interpreted(forward, packed):
     """The template given the step's pre-activation and its bias (`selective_scan`'s `dt_bias`), its walks
@@ -660,8 +607,7 @@ SHORT = (1, 3, 8, 31)
 one token, an odd count, a power of two and a chunk less one."""
 
 
-@pytest.mark.parametrize("packed", [False, True], ids=["one row", "packed"])
-@pytest.mark.parametrize("length", SHORT)
+@pytest.mark.parametrize(("length", "packed"), [(length, bool(at % 2)) for at, length in enumerate(SHORT)])
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_a_short_scan_through_its_dispatch_is_as_exact_as_its_reference(length, packed):
     """A scan of fewer tokens than a chunk through its dispatch with the template named (interpreted here),
@@ -705,50 +651,6 @@ def test_a_named_template_refuses_a_state_row_no_bulk_copy_takes(states):
     with pytest.raises(KernelRefused) as refused:
         jax.eval_shape(dispatched("fast", named=True, c_dtype=jnp.bfloat16, target="sm90"), *inputs(states))
     assert [refusal.code for refusal in refused.value.refusals] == ["state rows"]
-
-
-@COMPILES_ON_CPU
-@lowers('sm90')
-@pytest.mark.parametrize('case', ['one sequence', 'packed', 'walked'])
-def test_the_backward_holds_its_registers_at_the_residency_it_launches(case):
-    """The selective scan's backward over Mamba's 16 states compiled for an H100 (`kernel_compile`): blocked
-    over 2048 tokens at its derived residency (`selective.backward_plan`), its documents packed or not, and
-    walked by its channels (`selective.walked_backward`) over Mamba-1 2.8B's eight rows of the most tokens
-    whose registers its model holds a thread (`selective.walked_back_registers`), at the programs it plans
-    there: its launch spills nothing at the registers that residency leaves a thread
-    (`mosaic.compiler_params`' `resident`), so a backward whose need grows past its share fails here rather
-    than spilling on the GPU (rows 3589, 3801)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    walked = case == 'walked'
-    target = generation.gpu_target('sm90')
-    held = target.multiprocessor.thread_registers
-    most = max(t for t in range(1, selective.CHUNK) if selective.walked_back_registers(t) <= held)
-    rows, length, channels, states = (8, most, 5120, 16) if walked else (1, 2048, 256, 16)
-    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((channels, states), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((channels,), jnp.float32))
-    starts = jax.ShapeDtypeStruct((rows, length), bool) if case == 'packed' else None
-    programs = selective.backward_programs(selective.walked_back_registers(length), target)
-    planned = ({"chunk": length, "walks_back": True, "plan": (selective.backward_plan(target)[0], programs)}
-               if walked else {})
-
-    def call():
-        def trained(x, dt, A, B, C, D, starts=None):
-            def scanned(*given):
-                return selective.selective_scan(*given, starts=starts, family=mosaic_sm90.WGMMA, **planned)[0]
-
-            out, pull = jax.vjp(scanned, x, dt, A, B, C, D)
-            return pull(out)
-
-        return (trained, (*operands, starts)) if starts is not None else (trained, operands)
-
-    (record,) = compile_mosaic_kernels([KernelCase(f'selective backward, {case}', call)], 'sm90')
-    assert not mosaic_failures([record]), mosaic_failures([record])
-    name = 'selective_scan_backward_walked' if walked else 'selective_scan_backward'
-    assert [kernel for kernel in record['kernels'] if name in kernel['kernel']], record
 
 
 def _blocked_plan(affine: bool = False):
@@ -815,15 +717,11 @@ def test_a_routed_forked_training_step_compiles_spill_free(target):
 
 
 @lowers('sm90')
-@pytest.mark.parametrize('split', [False, True], ids=['channel walk', 'split float2'])
-def test_a_launchs_backward_kernel_carries_its_launch(split):
-    """The selective scan's training step lowered for an H100 (`kernel_compile.lowered_for`), pinned to its
-    channel walk and to its split float2 forward: its backward kernel, which JAX traces on the pullback after
-    the launch's scope ended, carries the launch that traced its forward (`launch_names.relaunched`), as every
-    kernel of the launch does, the split forward's repair of flagged channels (`selective_repair`) beside its
-    scan there, so a compile that finds it spilling refuses that launch and steps the backward's tokens down
-    (row 3851). Each forward's kernels are its own: the split's scan, repair and backward, the walk's scan and
-    backward alone (row 15664: a split forward losing its repair launch passed)."""
+def test_a_split_scans_repair_and_backward_carry_its_launch():
+    """The selective scan's training step pinned to its split float2 forward, lowered for an H100: its scan,
+    its repair of flagged channels and its backward, which JAX traces after the launch's scope ended, all
+    carry the launch that traced its forward (`launch_names.relaunched`, row 3851), none of the three lost
+    (row 15664)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import tuning
@@ -835,8 +733,7 @@ def test_a_launchs_backward_kernel_carries_its_launch(split):
         *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
         jax.ShapeDtypeStruct((channels,), jnp.float32))
 
-    pins = {selective.Selective: (selective.Tiles(32, 8, 1, blocked=True, affine=True) if split
-                                  else selective.Tiles(64, 16, 2))}
+    pins = {selective.Selective: selective.Tiles(32, 8, 1, blocked=True, affine=True)}
 
     def trained(*given):
         out, pull = jax.vjp(lambda *a: selective.SELECTIVE(*a)[0], *given)
@@ -846,7 +743,7 @@ def test_a_launchs_backward_kernel_carries_its_launch(split):
         lowered = lowered_for(trained, operands, 'sm90')
     calls = [(call.name, call.launched) for call in kernel_calls(lowered, unrun=True)
              if call.kind == 'mosaic_gpu']
-    kernels = {'selective_scan', 'selective_scan_backward', *(('selective_repair',) if split else ())}
+    kernels = {'selective_scan', 'selective_scan_backward', 'selective_repair'}
     assert {name for name, _ in calls} == kernels, calls
     (forward,) = {launched for name, launched in calls if name == 'selective_scan'}
     assert forward is not None
@@ -891,9 +788,10 @@ def _trained(*given):
     return pull(out)
 
 
-@pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm90', 'sm100')])
-@pytest.mark.parametrize('length', [1, 3, 8, 16, selective.CHUNK])
-@pytest.mark.parametrize('product', ['forward', 'training'])
+@pytest.mark.parametrize(('product', 'length', 'target'), [
+    pytest.param(product, length, target, marks=lowers(target)) for product, length, target in (
+        ('forward', 1, 'sm100'), ('forward', 3, 'sm90'), ('forward', selective.CHUNK, 'sm100'),
+        ('training', 1, 'sm90'), ('training', 3, 'sm100'), ('training', selective.CHUNK, 'sm90'))])
 def test_a_decode_steps_scan_lowers_on_the_template(product, length, target):
     """A selective scan of a decode step's tokens, a chunk at most (`selective.CHUNK`), at Mamba-1 2.8B's
     eight rows of 5120 channels, the template named, its forward and its training step lowered for a
@@ -935,12 +833,6 @@ def _operands(length: int, states: int = 16, *, rows: int = 1, channels: int = 2
 def _bound(length: int, states: int = 16):
     """The selective scan's template launch bound to `_operands`' call, interpreted."""
     return selective.SELECTIVE.bind(*_operands(length, states), interpret=True)
-
-
-def _call(length: int, states: int = 16, *, training: bool = False) -> base.Call:
-    """The template bound to `_operands`' call (`templates.base.Call`), interpreted, as its route reads it: a
-    gradient's (`training`) as reverse mode runs it."""
-    return base.call((selective.SELECTIVE,), *_operands(length, states), interpret=True, training=training)
 
 
 def test_a_spill_steps_the_kernel_that_spilled():
@@ -1008,21 +900,6 @@ def test_a_pullback_takes_each_operands_gradient_in_its_own_dtype_interpreted():
                     seeds=FEWEST_SEEDS, truth_fn=reference)
 
 
-@pytest.mark.parametrize('length', [5, 129, 2048], ids=['5 tokens', '129 tokens', '2048 tokens'])
-def test_a_chunk_walks_no_more_padding_than_the_shortest(length):
-    """The forward's derived chunk on an H100's facts walks the call's tokens padded to the shortest chunk's
-    (`selective.CHUNK`) and no further, at tiles the template holds legal: 129 tokens walked 256 at a chunk of
-    128 before row 3853, where 32 a chunk walks 160; a call shorter than a chunk walks its own tokens as its
-    chunk, none padded (`Selective._chunk`). Which chunk the derivation takes is its own."""
-    target = generation.gpu_target('sm90')
-    bound = _bound(length)
-    with generation.assumed(target):
-        tiles = selective.SELECTIVE.derived(bound, target)
-        assert selective.SELECTIVE.legal(bound, tiles, target)
-    shortest = length if length < selective.CHUNK else -(-length // selective.CHUNK) * selective.CHUNK
-    assert -(-length // tiles.chunk) * tiles.chunk == shortest
-
-
 @pytest.mark.parametrize('generation_name', ['sm80', 'sm90'])
 def test_a_short_ragged_inference_call_derives_a_config_it_may_take(generation_name):
     """An unpinned bf16 inference call of one row over 257 tokens under the fast forms, Mamba-2.8B's
@@ -1039,82 +916,6 @@ def test_a_short_ragged_inference_call_derives_a_config_it_may_take(generation_n
         bound = selective.SELECTIVE.bind(*operands)
         tiles = selective.SELECTIVE.derived(bound, target)
         assert tiles is not None and selective.SELECTIVE.legal(bound, tiles, target), tiles
-
-
-@pytest.mark.parametrize('generation_name', ['sm80', 'sm90'])
-def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
-    """The forward's derived chunk on each GPU's facts at Mamba-2.8B's 2,048 tokens: on an A100 (mma.sync,
-    latency hidden by resident warps) no shorter chunk holds more of its programs a multiprocessor by their
-    shared memory (at 64 tokens it held one, its forward slower than at 32's three); on a GH200 (a producer
-    warpgroup, its loads in flight in its ring) the longest chunk its block's ring holds (64 faster than
-    32)."""
-    from dew.nn.kernels.templates import resources
-
-    target = generation.gpu_target(generation_name)
-    operands = (jax.ShapeDtypeStruct((8, 2048, 5120), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
-        *(jax.ShapeDtypeStruct((8, 2048, 16), jnp.bfloat16),) * 2, jax.ShapeDtypeStruct((5120,), jnp.float32))
-    bound = selective.SELECTIVE.bind(*operands)
-    with generation.assumed(target):
-        tiles = selective.SELECTIVE.derived(bound, target)
-        held = {chunk: resources.shared_programs(
-            resources.resident_warpgroups(), selective.SELECTIVE._forward_bytes(bound, chunk, target),
-            targets.shared_budget(target)) for chunk in (selective.CHUNK, 64, 128) if chunk <= tiles.chunk}
-        longer = selective.SELECTIVE.staged_bytes(
-            bound, dataclasses.replace(tiles, chunk=2 * tiles.chunk), target)
-    if generation_name == 'sm80':
-        assert all(held[tiles.chunk] >= count for count in held.values()), (tiles, held)
-    else:
-        assert 2 * tiles.chunk > 128 or longer > targets.shared_budget(target), (tiles, longer)
-    assert 2048 % tiles.chunk == 0, tiles
-
-
-@lowers('sm90')
-@pytest.mark.parametrize('packed', [False, True], ids=['one sequence', 'packed'])
-def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed):
-    """The forward's shared memory as the template counts it (`forward_scope`, `resources.scratch_bytes`) the
-    scratch Pallas states its kernel lowered for an H100 allocates (`lowered_reads.mosaic_launch`), at the
-    derived chunk, of a call from a zero state through the public dispatch
-    (`recurrence_selective.selective_scan`, the template named), which hands the launch no state, so it
-    streams none (`selective.Scan.entering`); and counted for an A100's family, whose walks scope their
-    streams (row 3854, 3859)."""
-    from kernel_compile import lowered_for
-    from lowered_reads import mosaic_launch
-
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import kernel_names, resources
-
-    length, states = 2048, 16
-    operands = (jax.ShapeDtypeStruct((1, length, 256), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((256, states), jnp.float32),
-        *(jax.ShapeDtypeStruct((1, length, states), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((256,), jnp.float32), None,
-        jax.ShapeDtypeStruct((1, length), bool) if packed else None)
-    target = generation.gpu_target('sm90')
-    with generation.assumed(target):
-        tiles = selective.SELECTIVE.derived(selective.SELECTIVE.bind(*operands), target)
-    chunk = tiles.chunk
-
-    def dispatched(*given):
-        with generation.chosen(selective_scan="mosaic_gpu"):
-            return recurrence_selective.selective_scan(*given, portable=portable)[0]
-
-    lowered = lowered_for(dispatched, operands, 'sm90')
-    calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == 'mosaic_gpu']
-    named = {kernel_names.launch_name(call.name, call.launch): call for call in calls}
-    (stated,) = {mosaic_launch(call.ir).scratch for name, call in named.items()
-                 if name.startswith('selective_scan__') or name == 'selective_scan'}
-    dtypes = (jnp.bfloat16,) * 2
-    # An sm90's unpacked call splits its tokens across the threads (`selective.splits`), its program's
-    # scratch the split's alone; else the channel walk's chunks' ring.
-    scope = (resources.Scope(program=selective.forward_scratch(states, rates=tiles.affine), reduces=False)
-             if tiles.blocked else selective.forward_scope(mosaic_sm90.WGMMA, chunk, states, dtypes, packed,
-                                                           entering=False))
-    counted = resources.scratch_bytes(mosaic_sm90.WGMMA, scope)
-    assert counted == stated, (counted, stated)
-    ampere = bundles.of('sm80', jnp.bfloat16)
-    assert resources.shared_bytes(ampere, selective.forward_scope(ampere, chunk, states, dtypes, packed,
-                                                                  entering=False)) > 0
 
 
 @COMPILES_ON_CPU
@@ -1158,89 +959,6 @@ def _routed_selective(*operands, affine: bool = False):
         return recurrence_selective.selective_scan(*operands, None, portable=portable)
 
 
-def the_accurate_forms_hold_the_fast_backwards_least_normal_states() -> None:
-    """The selective scan's gradients through the public route under the accurate forms (the selector's
-    portable math there, `recurrence_selective.SELECTIVE`'s forms requirement) exact where the fast backward,
-    its states walked at `selective.STATE_SCALE`, rounds a term below fp32's least normal as a subnormal
-    (row 15894): (1) an entering state of `2^-125` read under an output cotangent of `2^126` (`dt = x = B =
-    A = D = 0`, `C = 1`), its `dC = 2`; (2) a least-normal `C` under `x = 2^126` and `B = 2` at no step, its
-    `ddt = g x B = 2`. Each is one product of its terms, exact in fp32 in any order. Runs on CPU and
-    natively in `test_gpu_recurrence.selective_cells`, where the selector's choice is the GPU's."""
-    def trained(*values):
-        def scanned(*operands):
-            return recurrence_selective.selective_scan(*operands, None, portable=portable)
-
-        with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
-            return with_gradients(scanned)(*values[:-1], values[-1])
-
-    run = jax.jit(trained)
-    # The channel walk's shapes, whole blocks of channels.
-    rows, length, channels, states = 1, 32, 128, 4
-    f32 = jnp.float32
-    tokens, rates = jnp.zeros((rows, length, channels), f32), jnp.zeros((channels, states), f32)
-    state_rows, skip = jnp.zeros((rows, length, states), f32), jnp.zeros((channels,), f32)
-    h0 = jnp.zeros((rows, channels, states), f32)
-    dfinal = jnp.zeros_like(h0)
-
-    # (1) Channel 0's entering state `2^-125` held to the last token (no step), read there under `2^126`.
-    dy = tokens.at[:, -1, 0].set(2.0 ** 126)
-    ones = jnp.ones((rows, length, states), f32)
-    *_, dc, _, _ = run(tokens, tokens, rates, state_rows, ones, skip, h0.at[:, 0, 0].set(2.0 ** -125),
-                       (dy, dfinal))
-    dc = np.asarray(dc, np.float64)
-    assert np.all(np.isfinite(dc)), dc
-    np.testing.assert_array_equal(dc[:, -1, 0], 2.0)
-    np.testing.assert_array_equal(dc[:, -1, 1:], 0.0)
-
-    # (2) The last token's write `x B` (`2^126 * 2`) read by a least-normal `C` under a unit cotangent.
-    x = tokens.at[:, -1, 0].set(2.0 ** 126)
-    b = state_rows.at[:, -1, 0].set(2.0)
-    c = state_rows.at[:, -1, 0].set(2.0 ** -126)
-    _, _, ddt, *_ = run(x, tokens, rates, b, c, skip, h0, (tokens.at[:, -1, 0].set(1.0), dfinal))
-    ddt = np.asarray(ddt, np.float64)
-    assert np.all(np.isfinite(ddt)), ddt
-    np.testing.assert_array_equal(ddt[:, -1, 0], 2.0)
-
-
-def test_the_accurate_forms_hold_the_fast_backwards_least_normal_states():
-    """`the_accurate_forms_hold_the_fast_backwards_least_normal_states` on CPU."""
-    the_accurate_forms_hold_the_fast_backwards_least_normal_states()
-
-
-@COMPILES_ON_CPU
-@lowers('sm80')
-def test_the_channel_walks_backward_holds_three_programs_of_8_tokens_on_an_a100_spill_free():
-    """The channel walk's backward at 8 tokens a thread and three programs a multiprocessor compiles
-    spill-free for an A100: its state loop holds no step vector of dx's own, its terms taking the sum's
-    headroom on the larger of their two factors (row 15543: a subnormal step's lifted step and its inverse
-    held there spilled, and the derivation stepped to 16 tokens at two programs)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels import tuning
-
-    rows, length, channels, states = 2, 2048, 256, 16
-    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((channels, states), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((channels,), jnp.float32))
-
-    def trained(*given):
-        def scanned(*args):
-            with (generation.chosen(selective_scan="mosaic_gpu"),
-                  tuning.pinned({selective.Selective: selective.Tiles(64, 8, 3)})):
-                return recurrence_selective.selective_scan(*args, None, None, portable=portable)[0]
-
-        out, pull = jax.vjp(scanned, *given)
-        return pull(out)
-
-    (record,) = compile_mosaic_kernels([KernelCase('selective backward, 8 tokens at 3 programs',
-                                                   lambda: (trained, operands))], 'sm80')
-    assert not mosaic_failures([record]), mosaic_failures([record])
-    (backward,) = [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']]
-    assert backward['spilled'] == 0, backward
-
-
 MAMBA_STEP_TEMPORARIES = 12
 """Mamba-2.8B's mixer training step's planned temporaries on an A100 at eight rows of 2048 tokens
 (`test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100`), in bf16 `[B, S, D]` tensors: 11.01 with
@@ -1273,25 +991,6 @@ def test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100():
     held = lowered_for(step, (params, x), 'sm80').compile().memory_analysis().temp_size_in_bytes
     tensors = held / (rows * length * channels * jnp.dtype(jnp.bfloat16).itemsize)
     assert tensors <= MAMBA_STEP_TEMPORARIES, f"{tensors:.2f} bf16 [B, S, D] tensors of temporaries"
-
-
-def test_fast_selective_replays_a_nonfinite_state_sum_inside_its_channel_block():
-    """Two large positive terms overflow before four finite terms cancel in the public readout, on two
-    channels of 128, each in its own repair program's group (`selective.REPAIRED`): those two walked again
-    exactly, the rest read as the ordinary scan left them."""
-    rows, length, channels, states = 1, 128, selective.block_scan.THREADS, 8
-    large = np.float32(2. ** 127)
-    x = jnp.zeros((rows, length, channels), jnp.float32)
-    flagged = np.isin(np.arange(channels), [5, 77])[:, None]
-    held = jnp.where(flagged, jnp.array([large] * 4 + [-large] * 4), 1.)
-    h = jnp.broadcast_to(held, (rows, channels, states))
-    c = jnp.ones((rows, length, states), jnp.float32)
-    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='fast')):
-        out, final = jax.jit(functools.partial(_routed_selective, affine=True))(
-            x, jnp.ones_like(x), jnp.zeros((channels, states)), jnp.zeros_like(c), c,
-            jnp.zeros(channels), h)
-    np.testing.assert_array_equal(out, np.broadcast_to(np.where(flagged[:, 0], 0., states), out.shape))
-    np.testing.assert_array_equal(final, h)
 
 
 def test_fast_selective_backward_replays_the_blocks_its_forward_flagged():

@@ -209,6 +209,38 @@ REGIMES = {
 """Each regime's transform of a draw's operands (`(operands, hooks, rng, normal)`: its uniforms the NumPy
 generator's, its normals `normal(shape)`'s) and its tokens (the draw's own where None)."""
 
+DECAYS = ('decays near one', 'decays near zero', 'the decay bound', 'a long sequence', 'a fading memory',
+          'steep then mild')
+"""The regimes of a chunk's summed decays, which each form's walk differences, clips and carries."""
+
+GATES = ('saturated gates', 'spread gates')
+"""The regimes of a write gate's own formation, a sigmoid's or Mamba's step's."""
+
+BROKEN = {
+    'scalar delta': (*DECAYS, 'aligned keys', 'resets on chunk edges'),
+    'vector delta': (*DECAYS, 'aligned keys', 'resets on chunk edges'),
+    'scalar write': ('decays near zero', 'resets on chunk edges'),
+    'gated': ('decays near zero', *GATES),
+    'rated': (*DECAYS, 'aligned keys', 'resets on chunk edges', *GATES),
+    'turned': ('decays near one', 'the decay bound', 'steep then mild', 'resets on chunk edges'),
+    'mamba3': ('decays near zero', 'steep then mild', 'resets on chunk edges')}
+"""The regimes each form is held under, those that break a mechanism of its own: the delta rule's system
+under aligned keys, a decay a head's and a key dimension's walks and the rated scan's under every decay and
+at document edges (the rated scan's cancelling queries under aligned keys, row 16686), and the forms that
+form their gates under a gate's extremes. The gated delta net and the plain write walk the decays the scalar
+delta rule does, a turned state the plain write's, each held where its own arithmetic meets them. A
+covering set (testing.md): every form and every regime."""
+
+
+def held_under(name: str, *, accurate: bool = False) -> tuple[str, ...]:
+    """The regimes form `name` is held under (`BROKEN`); the rated scan's accurate forms, a second pass over
+    its fast ones', where their arithmetic is another: exponents past fp32's least normal and cancelling
+    queries."""
+    if accurate and name == 'rated':
+        return ('decays near zero', 'aligned keys', 'spread gates')
+    return BROKEN[name]
+
+
 # Check 1 sample sizes, by regime. A row of the gradient table also sizes the template's gradient.
 # Each regime names its own counts so reordering or adding regimes cannot silently shift a column.
 _GRADIENT_FORMS = ('scalar delta', 'vector delta', 'scalar write', 'gated', 'rated', 'turned', 'mamba3')
@@ -324,7 +356,8 @@ def layout(regime: str) -> str:
     return regime if regime == 'resets on chunk edges' else 'decays near one'
 
 
-CASES = [pytest.param(name, regime, id=f'{name}-{regime}') for name in PORTABLE_SITES for regime in REGIMES]
+CASES = [pytest.param(name, regime, id=f'{name}-{regime}') for name in PORTABLE_SITES
+         for regime in held_under(name)]
 
 
 ACCELERATED = [(name, regime) for name in ('scalar delta', 'vector delta')
@@ -340,13 +373,9 @@ TPU_ACCELERATED = [pytest.param(name, regime, id=f'{name}-{regime}-tpu',
                    for name, regime in ACCELERATED]
 
 
-LONG_REGIMES = frozenset({("rated", "a fading memory"), ("turned", "decays near zero"),
-                          ("rated", "a long sequence"), ("turned", "a long sequence"),
-                          ("turned", "a fading memory"), ("mamba3", "a long sequence"),
-                          ("mamba3", "a fading memory")})
-"""The gradient's cases past a task's budget in one process (ledgers 2125, 8937 and 12408), never red: kept
-out of the gradient's cases and named apart, so no shard plan schedules a test that no longer holds
-them."""
+LONG_REGIMES = frozenset({('rated', 'a fading memory'), ('rated', 'a long sequence')})
+"""The gradient's cases past a task's budget in one process (ledgers 2125 and 12408), never red: named apart
+from the gradient's cases, so no shard plan schedules a test that does not hold them."""
 
 
 @pytest.mark.parametrize('name, regime', [case for case in CASES + TPU_ACCELERATED

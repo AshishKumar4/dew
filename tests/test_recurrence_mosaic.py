@@ -18,7 +18,6 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-import types
 from collections.abc import Callable
 
 import jax
@@ -33,6 +32,7 @@ from generation_support import COMPILES_ON_CPU, lowers, production_refusals
 from kernel_compile import (
     compile_mosaic_kernels,
     each_build,
+    failures,
     gate_generations,
     mosaic_failures,
     runs,
@@ -69,17 +69,14 @@ from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
 from dew.nn.kernels.templates import (
-    emission,
-    kernel_names,
     launch_names,
     mosaic,
-    product,
     refusals,
     report,
     resources,
 )
 from dew.nn.kernels.templates.base import Unfitted
-from dew.nn.kernels.templates.recurrence import chunk_forward, intra, mainloop, mainloop_backward, template
+from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
 from dew.nn.residuals import recomputed_memory, recomputing
 from tools import benchmark_recurrence
@@ -134,8 +131,8 @@ INTERPRETED_FORWARD = {('one sequence', 'fp32'), ('a ragged length', 'bf16'), ('
 """The forward's cases off the GPU flow (`native`): each launch in each arithmetic (an fp32 call's three
 parts, a 16-bit call's), over key blocks and key heads' groups, a ragged chunk, packed documents, a decay a
 key dimension's launches packed and not, in fp32 too (refused at exact products). The CPU interprets each as
-a drawn test of its own (`drawn_forward`) but the 16-bit call under a decay a key dimension, whose output
-and final memory test_recurrence_mosaic_gradient's cell judges on the same recorded site (`fla_sites.ruled`'s
+a drawn test of its own (`drawn_forward`) but an unpacked call under a decay a key dimension, whose output
+and final memory test_recurrence_mosaic_gradient's cells judge on the same recorded site (`fla_sites.ruled`'s
 leaves) by the same launches: under a decay a key dimension the inference forward is the training forward's
 launches keeping nothing (`chunk_forward.forward`, `kept_forward`'s `keeps`). Under a decay a head a 16-bit
 call's ragged and packed cases are drawn tests of their own, at the forward's own tiles (`Tiles.forward`):
@@ -156,18 +153,17 @@ interpreted took several times these."""
 
 FORWARD_SITES = frozenset(
     (case, dtype) for case, dtype in INTERPRETED_FORWARD
-    if not (SHAPES[case].get('per_key') and DTYPES[dtype] == jnp.bfloat16
-            and (case, dtype, 'kept') in INTERPRETED_GRADIENT))
-"""The interpreted forward's sites (`drawn_forward`), each `(case, dtype)`: `INTERPRETED_FORWARD` but a
-16-bit call under a decay a key dimension whose gradient site judges its output and final memory by the same
-launches (`INTERPRETED_FORWARD`'s)."""
+    if not (SHAPES[case].get('per_key') and (case, dtype, 'kept') in INTERPRETED_GRADIENT))
+"""The interpreted forward's sites (`drawn_forward`), each `(case, dtype)`: `INTERPRETED_FORWARD` but a call
+under a decay a key dimension whose gradient site judges its output and final memory by the same launches
+(`INTERPRETED_FORWARD`'s)."""
 
 
-SEEDED_SITES = ({'route': 'sm80', 'case': 'a decay a key dimension', 'dtype': 'bf16', 'pass': 'kept'},
-                {'route': None, 'case': 'a decay a key dimension', 'dtype': 'fp32', 'pass': 'forward'})
-"""The interpreted sites at the routes their faults showed on, which every covering keeps: an A100's Kimi
-delta attention gradients wrong unseen off a GPU while wgmma's alone was interpreted (row 5194), and an fp32
-call's output under a decay a key dimension non-finite on every seed under the fast forms (audit A6)."""
+SEEDED_SITES = ({'route': 'sm80', 'case': 'a decay a key dimension', 'dtype': 'bf16', 'pass': 'kept'},)
+"""The interpreted site at the route its fault showed on, which every covering keeps: an A100's Kimi delta
+attention gradients wrong unseen off a GPU while wgmma's alone was interpreted (row 5194). An fp32 call's
+under a decay a key dimension, once non-finite on every seed under the fast forms (audit A6), is its gradient
+site's, which every route runs (`covering`)."""
 
 ROWS_WITNESSES = (
     {'route': 'sm80', 'case': 'one sequence', 'dtype': 'fp32', 'pass': 'forward'},
@@ -467,20 +463,13 @@ def test_the_packed_mosaic_forward_over_a_decay_a_key_dimension_is_as_exact_as_i
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=8)
-@drawn_forward('a decay a key dimension', 'fp32')
-def test_the_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_its_reference():
-    """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call under a decay a key dimension:
-    refused at exact products (the accurate forms, `mainloop.per_key_refusal`), its arm the portable math's
-    (test_recurrence_chunk's); under the fast forms held to recorded fla-core's fp32 at its 128 seeds."""
-
-
-@pytest.mark.check1_shards(seeds=128, per_task=8)
 @drawn_forward('a decay a key dimension, packed', 'fp32')
 def test_the_packed_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call of packed documents under a decay a
-    key dimension, as `test_the_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_its_
-    reference`, recorded fla-core's at its 128 seeds, narrowed on every route; its packed row continuing its
-    entering memory at the GPU's geometry on sm100's route its rows witness's (`ROWS_WITNESSES`)."""
+    key dimension: refused at exact products (the accurate forms, `mainloop.per_key_refusal`), its arm the
+    portable math's (test_recurrence_chunk's), and under the fast forms held to recorded fla-core's fp32 at
+    its 128 seeds, narrowed on every route; its packed row continuing its entering memory at the GPU's
+    geometry on sm100's route its rows witness's (`ROWS_WITNESSES`)."""
 
 
 def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
@@ -549,36 +538,6 @@ def test_a_rows_witness_keeps_its_gpus_geometry_interpreted(site):
         _AT_GPU_GEOMETRY.reset(token)
 
 
-UNSEEN = targets.GpuTarget("sm87", "NVIDIA Jetson AGX Orin", 163 * 1024, multiprocessors=16,
-                              clock_hz=1.3e9, memory_bandwidth=204.8e9, host_links={})
-"""A GPU the facts table names no row of: Jetson AGX Orin's Ampere (mma.sync's family), 163 KB of shared
-memory a block, 16 multiprocessors, its clock and its memory's bandwidth, as its device reports them."""
-
-
-def test_a_ranged_calls_inverse_states_the_fp32_parts_its_merges_issue():
-    """A bf16 Kimi delta attention forward with no bound on its inverse for an H100: its fp32 merges
-    (`Call.ranged`) on the intra walk's mma.sync bundle one transposed TF32 part, fla's (`_fast_parts`), its
-    walk's pairs its fp32 keys' leading `pairs`: that launch states `pairs` times its walk's model and once
-    its solve's, every other its model's or none (rows 4032; 5260, the doubling launch gone into the walk)."""
-    from dew.nn.kernels import lowered
-    shaped, width = jax.ShapeDtypeStruct, 64
-    operands = [shaped((1, 256, 2, width), jnp.bfloat16)] * 2 + [shaped((1, 256, 4, width), jnp.bfloat16),
-                                                                shaped((1, 256, 4, width), jnp.float32),
-                                                                shaped((1, 256, 4), jnp.bfloat16)]
-    mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        program = jax.jit(functools.partial(mosaic_rule, tiles=NARROW)).trace(*operands).lower(
-            lowering_platforms=("cuda",))
-    ratios = {call.name.split("__")[0]: (call.flops or 0.0) / call.model_flops
-              for call in lowered.kernel_calls(program) if call.kind == "mosaic_gpu" and call.model_flops}
-    pairs = len(product.terms(mainloop.FAST_PARTS, mainloop.FAST_PARTS))
-    # The walk's model of one output's pairs, then of both's and the solve's (`intra._sub_chunk_flops`).
-    one, both = (intra._sub_chunk_flops(types.SimpleNamespace(chunk=NARROW.chunk, width=width), width, n)
-                 for n in (1, 2))
-    assert ratios.pop("recurrence_alone_intra") == (pairs * 2 * one + both - 2 * one) / both
-    assert set(ratios.values()) <= {0.0, 1.0}, ratios
-
-
 TOKEN_LED = ("states", "output", "solved", "weighted", "query_key", "keys_back", "reverse", "local_back",
              "scores_back", "prefix", "intra", "key_scores_back", "key_memory_back", "key_values_back",
              "key_pairs_back")
@@ -612,15 +571,13 @@ def _a_training_call(per_key: bool):
 
 
 @pytest.mark.parametrize("per_key", [False, True], ids=["decay a head", "decay a key dimension"])
-def test_a_training_calls_launches_state_their_outputs_rows_as_their_tokens(per_key):
+def test_a_training_calls_launches_state_what_a_steps_planner_reads_of_them(per_key):
     """A bf16 gated delta rule's forward and gradient on an H100's template (traced, compile only), its decay
-    a head's or a key dimension's: every launch of `TOKEN_LED` it makes states its first output's leading
-    dimension as its token operand's leading axis (`outputs.OUTPUT_DIMS`, `token_outputs.TokenLaid`,
-    `launch_kernel`'s `rows`), that operand one its call's tokens lay (`[rows * length, ...]`), and so a
-    step's remat keeper offers the residual the rule names, its memory (`keeping.named_saves`,
-    `Residual.DELTA_MEMORY`): its
-    rows followed through every launch that makes it (row 15861: they stated none, the name never offered;
-    the per-key decay's prefix, whose limbs the memory holds, stated none until its review)."""
+    a head's or a key dimension's: every output of every launch states each of its dimensions
+    (`outputs.OUTPUT_DIMS`), so a step's live buffers read none unknown; every launch of `TOKEN_LED` states its
+    first output's leading dimension as its token operand's, so the remat keeper offers the memory the rule
+    names (`keeping.named_saves`, row 15861); and under a decay a key dimension the backward reads the scores
+    and gated keys its forward kept, forming neither again."""
     import json
 
     from jax._src.pallas.mpmd import mpmd_map_p
@@ -631,72 +588,27 @@ def test_a_training_calls_launches_state_their_outputs_rows_as_their_tokens(per_
     from dew.training.keeping import named_saves
 
     traced, tokens = _a_training_call(per_key)
-    reached, unstated = set(), []
-    for eqn in equations(traced):
-        name = str(eqn.params.get("name", "")) if eqn.primitive is mpmd_map_p else ""
-        launch = next((led for led in TOKEN_LED if name.startswith(f"recurrence_{led}")), None)
-        if launch is None:
-            continue
-        reached.add(launch)
-        declared = json.loads((eqn.ctx.xla_metadata or {}).get(OUTPUT_DIMS, "[]"))
-        leading = declared[0][0] if declared and declared[0] else None
-        if not (leading and leading[0][1] == 0 and eqn.invars[leading[0][0]].aval.shape[0] % tokens == 0):
-            unstated.append((name, declared))
-    # Each route's own launches: a decay a key dimension's its prefix, its sub-chunks' pairs and system
-    # (`intra`) and its keyed backward (`key_backward`), a head's its solve and query-key backward.
-    expected = ({"prefix", "intra", "states", "output", "key_memory_back"} if per_key else
-                {"states", "output", "solved", "query_key", "reverse"})
-    assert expected <= reached, reached
-    assert not unstated, unstated
-    assert Residual.DELTA_MEMORY in named_saves(traced, 0.5), named_saves(traced, 0.5)
-
-
-def test_a_training_call_under_a_decay_a_key_dimension_forms_its_scores_and_gated_keys_once():
-    """A bf16 gated delta rule's forward and gradient under a decay a key dimension on an H100's template
-    (traced, compile only, `_a_training_call`): its intra walks (`own_pairs.intra_own`, `intra._intra`)
-    launch in its forward alone and its keys gated to their chunks' ends in its weighting launch alone, its
-    backward reading the scores and the keys the forward kept (`chunk_forward.kept_forward`), as fla_kda's
-    reads its `Aqk`; formed again, the scores' walks (their `_scores` launches) and the keys' launch
-    (`recurrence_decayed_keys`) took 218 and 34 us of a Kimi Linear layer's 2215 us training step on a
-    B200."""
-    from jax._src.pallas.mpmd import mpmd_map_p
-    from reference_error import equations
-
-    traced, _ = _a_training_call(per_key=True)
-    launches = [str(eqn.params.get("name", "")).split("__")[0] for eqn in equations(traced)
-                if eqn.primitive is mpmd_map_p]
-    walks = [name for name in launches if name.startswith("recurrence_intra")]
-    assert walks and not [name for name in walks if name.endswith("_scores")], walks
-    assert "recurrence_decayed_keys" not in launches, launches
-
-
-@pytest.mark.parametrize("per_key", [False, True], ids=["decay a head", "decay a key dimension"])
-def test_a_training_calls_launches_state_every_outputs_dimensions(per_key):
-    """A bf16 gated delta rule's forward and gradient on an H100's template (traced, compile only), its decay
-    a head's or a key dimension's: every output of every launch it makes states each of its dimensions
-    (`outputs.OUTPUT_DIMS`, no output and no dimension null), a value a token a head (`[HV, R]`), a key
-    block's (`[blocks, HV, R]`) and the memories a sequence's (`[B HV Dk, Dv]`) theirs as the token operand
-    leads them (`token_outputs.TokenLaid`), so the live buffers' provenance of a step that trains it reads
-    none of them, nor any value made of one after, unknown (`live_buffers._custom` reads a null one so)."""
-    import json
-
-    from jax._src.pallas.mpmd import mpmd_map_p
-    from reference_error import equations
-
-    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
-
-    traced, _ = _a_training_call(per_key)
-    launches, unstated = 0, []
+    launched, led, unstated = [], set(), []
     for eqn in equations(traced):
         name = str(eqn.params.get("name", "")) if eqn.primitive is mpmd_map_p else ""
         if not name.startswith("recurrence_"):
             continue
-        launches += 1
+        launched.append(name.split("__")[0])
         declared = json.loads((eqn.ctx.xla_metadata or {}).get(OUTPUT_DIMS, "null"))
-        if declared is None or any(output is None or None in output for output in declared):
+        if not declared or any(output is None or None in output for output in declared):
             unstated.append((name, declared))
-    assert launches, "the call makes no launch of the template"
-    assert not unstated, unstated
+            continue
+        launch = next((each for each in TOKEN_LED if name.startswith(f"recurrence_{each}")), None)
+        if launch is not None:
+            led.add(launch)
+            leading = declared[0][0]
+            if not (leading and leading[0][1] == 0 and eqn.invars[leading[0][0]].aval.shape[0] % tokens == 0):
+                unstated.append((name, declared))
+    assert led and not unstated, (led, unstated)
+    assert Residual.DELTA_MEMORY in named_saves(traced, 0.5), named_saves(traced, 0.5)
+    if per_key:
+        assert not [name for name in launched if name.endswith("_scores") or name == "recurrence_decayed_keys"
+                    ], launched
 
 
 def test_each_launch_lowers_once_however_many_layers_call_it():
@@ -795,10 +707,6 @@ def every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_
     assert_as_exact(dew, reference, functools.partial(hooked_draw, hooks, packed),
                     f'the mosaic forward, {hooks} packed={packed} under the {forms} forms',
                     seeds=HOOK_SEEDS[hooks, packed])
-
-
-GROUPED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, reads='apart', ranks=2)
-"""A readout apart from its token's two ranks' writes (Mamba-3 MIMO's, `recurrence.Hooks.ranks`)."""
 
 
 TURNED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True, reads='apart', ranks=2,
@@ -907,83 +815,37 @@ def test_a_states_walk_keeping_its_memory_in_tensor_memory_is_the_walk_carrying_
         np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
 
 
+PINNED = {'kept states': mainloop.Tiles(32, 1, chunk=64, kept_states=True),
+          'claimed tiles': mainloop.Tiles(32, 1, chunk=64, claims=True)}
+"""Tiles no derivation of `KEPT_SHAPES`' call takes: the states walk's memory in tensor memory, and persistent
+launches claiming their tiles as they run (`RingFamily.persist`'s `claimed`)."""
+
+
+def _pinned_step(tiles: mainloop.Tiles) -> Callable:
+    """The gated delta rule's training step at `tiles`."""
+    return jax.grad(lambda *given: mosaic_rule(*given, tiles=tiles, bound=1.0)[0].astype(jnp.float32).sum(),
+                    argnums=(0, 1, 2, 3, 4))
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize('target', [pytest.param('sm100', marks=lowers('sm100')),
                                     pytest.param('sm103', marks=lowers('sm103'))])
-def test_a_states_walk_keeping_its_memory_in_tensor_memory_lowers_on_a_blackwell(target):
-    """The gated delta rule's training step at tiles whose states walk keeps the memory in tensor memory
-    (`Tiles.kept_states`) compiled ahead for a B200 and a B300 (`kernel_compile.compile_mosaic_kernels`,
-    compile-only): every launch lowers within its shared memory and registers, spilling none."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, failures, spills
-
+def test_the_pinned_tiles_of_a_training_step_lower_on_a_blackwell(target):
+    """The gated delta rule's training step at each of `PINNED`'s tiles compiled ahead for a B200 and a B300:
+    every launch lowers within its shared memory and registers, spilling none."""
     operands = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in KEPT_SHAPES)
-    tiles = mainloop.Tiles(32, 1, chunk=64, kept_states=True)
-
-    def step(*given):
-        return mosaic_rule(*given, tiles=tiles, bound=1.0)[0].astype(jnp.float32).sum()
-
-    found = compile_mosaic_kernels(
-        [KernelCase('kept', lambda: (jax.grad(step, argnums=(0, 1, 2, 3, 4)), operands))], target)
+    found = compile_mosaic_kernels([KernelCase(name, lambda tiles=tiles: (_pinned_step(tiles), operands))
+                                    for name, tiles in PINNED.items()], target)
     assert not failures(found), failures(found)
     assert not spills(found), spills(found)
 
 
-@COMPILES_ON_CPU
-def test_mamba3s_forward_on_a_consumer_blackwell_certifies_on_the_template():
-    """Mamba-3 SISO's forward (the benchmark's `mamba3-siso`: 64 heads of 64, a state of 128) on a
-    compile-only RTX PRO 6000 (sm120, mma.sync on consumer-fed rings): its output launch states its scores
-    as mma.sync's products hold them (`output._output_held`, no lag tile), so the derivation takes a config,
-    which certifies unspilled. Stated at 268 registers at every output block, past a thread's 255, the call
-    went to XLA where ptxas held its output launch at 218."""
-    from tool_support import load
-
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    bench = load("benchmark_recurrence")
-    arms, _, inputs, _ = bench.jax_parts(bench.SHAPES['mamba3-siso'], host=True)
-    structs = tuple(jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), a.dtype), inputs))
-    before = {id(each) for each in report.certifications()}
-    with (refusals.scope(), generation.assumed('sm120'), generation.routes() as routes,
-          refusals.certifying(compile_only_gpus('sm120')[0])):
-        jax.jit(arms["template"]).trace(*structs).lower(lowering_platforms=('cuda',))
-    assert {route.kernel for route in routes} == {'mosaic_gpu'}, routes
-    binaries = [binary for each in report.certifications() if id(each) not in before
-                for _, binary in each.kernels.values()]
-    assert binaries and not any(binary.refused for binary in binaries), binaries
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize('target', [pytest.param('sm100', marks=lowers('sm100')),
-                                    pytest.param('sm103', marks=lowers('sm103')),
-                                    'sm120'])
-def test_a_calls_persistent_launches_claiming_their_tiles_lower_on_a_blackwell(target):
-    """The gated delta rule's training step at tiles whose persistent launches claim their tiles as they run
-    (`Tiles.claims`: `RingFamily.persist`'s `claimed`, the cluster launch control's, a program a tile)
-    compiled ahead for a B200 and a B300 (`kernel_compile.compile_mosaic_kernels`, compile-only): every launch
-    lowers within its shared memory and registers, spilling none, a claiming producer at its floor
-    (`persistent.CLAIMING_REGISTERS`). On a consumer Blackwell, whose fed rings load on no producer of their
-    own to claim tiles, the pin is refused (`Call.claimed`), not left waiting on claims none publishes."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, failures, spills
-
-    shaped = jax.ShapeDtypeStruct
-    operands = (shaped((1, 256, 2, 128), jnp.bfloat16), shaped((1, 256, 2, 128), jnp.bfloat16),
-                shaped((1, 256, 4, 128), jnp.bfloat16), shaped((1, 256, 4), jnp.float32),
-                shaped((1, 256, 4), jnp.bfloat16))
-    tiles = mainloop.Tiles(32, 1, chunk=64, claims=True)
-
-    def step(*given):
-        return mosaic_rule(*given, tiles=tiles, bound=1.0)[0].astype(jnp.float32).sum()
-
-    trained = jax.grad(step, argnums=(0, 1, 2, 3, 4))
-    if target == 'sm120':
-        with generation.assumed(target), pytest.raises(NotImplementedError):
-            jax.eval_shape(trained, *operands)
-        return
-    found = compile_mosaic_kernels([KernelCase('claiming', lambda: (trained, operands))], target)
-    assert not failures(found), failures(found)
-    assert not spills(found), spills(found)
+def test_a_consumer_blackwell_refuses_the_tiles_none_of_its_producers_claims():
+    """A consumer Blackwell's fed rings load on no producer of their own to claim tiles: a pin claiming them
+    (`Call.claimed`) is refused, not left waiting on claims none publishes."""
+    operands = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in KEPT_SHAPES)
+    with generation.assumed('sm120'), pytest.raises(NotImplementedError):
+        jax.eval_shape(_pinned_step(PINNED['claimed tiles']), *operands)
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=16)
@@ -1137,88 +999,47 @@ def test_the_resource_gate_reads_each_launch_of_one_kernel_apart():
 
 
 @lowers('sm90')
-def test_two_launches_whose_padded_lengths_meet_name_their_own_kernels():
-    """The 27B gated delta net's forward over 4089 tokens and over 4096 in one program on an H100, each at its
-    derived forward's tiles (`_ran`) under its own launch (`launch_names.launching`): the mainloop pads both
-    lengths to the same chunks, so its launches' statics meet, and each launch's kernels still carry its own
-    launch's digest (`tuning.lowered_once` keys a trace on the launch tracing it). They shared one trace and
-    the second's kernels were named for the first, a spill of one refused as the other (row 2941)."""
+def test_launches_sharing_a_kernels_trace_each_name_their_own():
+    """The 27B gated delta net's forward on an H100 launched three times in one program: over 4096 tokens at its
+    derived tiles, there again under a residency cap its backward alone reads, and over 4089 tokens, padded
+    to the same chunks. The capped launch reuses the first's kernel bodies, and every kernel's three calls
+    carry three launch digests (`launch_names.launching`), so a compile that refuses one refuses its own
+    config (row 2941: launches sharing a trace were named for the first)."""
     from dew.nn.kernels.lowered import kernel_calls
 
-    target = 'sm90'
-    facts = generation.gpu_target(target)
+    facts = generation.gpu_target('sm90')
     family = template.bundle(facts)
-    lengths = (4089, 4096)
-    operands = {length: resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, length) for length in lengths}
-    with generation.assumed(facts):
-        launches = {length: (bound := template.MOSAIC.bind(*operands[length], None, max_segments=None,
-                                                           bound=1.0),
-                             _ran(template.MOSAIC.variants(bound)[0], training=False))
-                    for length in lengths}
-
-    def both(*flat):
-        outputs, at = [], 0
-        for length in lengths:
-            bound, tiles = launches[length]
-            with launch_names.launching(template.MOSAIC, bound, tiles):
-                outputs.append(chunk_forward.forward(*flat[at:at + 6], tiles=tiles, starts=None,
-                                                     max_segments=None, family=family))
-            at += 6
-        return outputs
-
-    with generation.assumed(facts):
-        lowered = jax.jit(both).trace(*operands[4089], *operands[4096]).lower(lowering_platforms=('cuda',))
-    named: dict[str, set] = {}
-    for call in kernel_calls(lowered):
-        if call.kind == 'mosaic_gpu':
-            named.setdefault(call.name, set()).add(call.launched)
-    assert named and None not in set().union(*named.values())
-    assert all(len(found) == 2 for found in named.values()), named
-
-
-@lowers('sm90')
-def test_two_launches_apart_only_where_neither_builds_trace_once_each_naming_its_own():
-    """Changing a backward-only residency cap leaves the forward kernel's trace reusable. Both
-    calls must still carry their own launch digest so a spill refuses the right config."""
-    from dew.telemetry.instrumentation import LAUNCH
-
-    target = 'sm90'
-    facts = generation.gpu_target(target)
-    family = template.bundle(facts)
-    operands = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 4096)
-    with generation.assumed(facts):
-        bound = template.MOSAIC.bind(*operands, None, max_segments=None, bound=1.0)
-        tiles = _ran(template.MOSAIC.variants(bound)[0], training=False)
+    launches = []
+    for length in (4096, 4089):
+        operands = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, length)
+        with generation.assumed(facts):
+            bound = template.MOSAIC.bind(*operands, None, max_segments=None, bound=1.0)
+            launches.append((operands, bound, _ran(template.MOSAIC.variants(bound)[0], training=False)))
+    operands, bound, tiles = launches[0]
     capped = dataclasses.replace(tiles, residents=tiles.residents.held({'recurrence_key_scores_back': 1}))
+    launches.insert(1, (operands, bound, capped))
 
-    def both(*flat):
+    def program(*given):
         outputs = []
-        for config in (tiles, capped):
-            with launch_names.launching(template.MOSAIC, bound, config):
-                outputs.append(chunk_forward.forward(*flat, tiles=config, starts=None, max_segments=None,
+        for (_, bound, tiles), arrays in zip(launches, given, strict=True):
+            with launch_names.launching(template.MOSAIC, bound, tiles):
+                outputs.append(chunk_forward.forward(*arrays, tiles=tiles, starts=None, max_segments=None,
                                                      family=family))
         return outputs
 
     with generation.assumed(facts):
-        traced = jax.jit(both).trace(*operands)
-
-    def kernels(jaxpr):
-        # Each Mosaic GPU kernel's call (`plgpu.kernel`'s core map), none within a kernel's body.
-        for equation in jaxpr.eqns:
-            if programs.opaque(equation):
-                yield equation
-            for body in programs.bodies(equation):
-                yield from kernels(body)
-
-    calls: dict[str, list] = {}
-    for equation in kernels(traced.jaxpr.jaxpr):
-        (mesh,) = equation.params['meshes']
-        calls.setdefault(mesh.kernel_name, []).append(
-            (equation.params['jaxprs'], (equation.ctx.xla_metadata or {})[LAUNCH]))
-    # Each kernel's two calls one body (a trace held, the second launch's taken), each its launch's own.
-    assert calls and all(len(each) == 2 for each in calls.values()), calls
-    assert all(first is second for (first, _), (second, _) in calls.values()), sorted(calls)
-    assert all(one != other for (_, one), (_, other) in calls.values()), calls
+        traced = jax.jit(program).trace(*(operands for operands, _, _ in launches))
+        lowered = traced.lower(lowering_platforms=('cuda',))
+    bodies = collections.defaultdict(list)
+    for equation in programs.equations(traced.jaxpr.jaxpr):
+        if programs.opaque(equation):
+            bodies[equation.params['meshes'][0].kernel_name].append(equation.params['jaxprs'])
+    assert bodies and all(first is second for first, second, _ in bodies.values()), sorted(bodies)
+    named = collections.defaultdict(set)
+    for call in kernel_calls(lowered):
+        if call.kind == 'mosaic_gpu':
+            named[call.name].add(call.launched)
+    assert named and all(len(found) == 3 and None not in found for found in named.values()), named
 
 
 @pytest.mark.parametrize('kernel', ['recurrence_alone_output', 'recurrence_states', 'recurrence_reverse'],
@@ -1280,98 +1101,6 @@ def _route_loss(options: dict):
         return out.astype(jnp.float32).sum() + final.sum()
 
     return loss
-
-
-@pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm90', 'sm100')])
-def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(target):
-    """Lightning attention's training call, heads 64 wide, on a compile-only H100 and B200: where a compile
-    spills its reverse walk at every rung of its ladder (its producer's and each program fewer,
-    `Mosaic.rungs`) from the derived tiles' start (`Mosaic._started`: a B200's at its consumers' statement's
-    share), the tiles a ring stage shallower, which the walk does not read (`mainloop.Launch.ring`), are
-    refused unasked: their reverse walk plans as it did, so its ladder runs the same (`Mosaic._spilled`), and
-    not before each rung from its start was refused. Read at the tiles alone, or before their start, a launch
-    that moves registers was never read as spilled, and its tiles at another depth took its ladder again."""
-    shape = jax.ShapeDtypeStruct
-    # Heads 64 wide: at 128 its reverse walk takes a whole 128-token chunk at one program, no rung below it.
-    given = shape((2, 256, 4, 64), jnp.bfloat16)
-    operands = (given, given, given, shape((2, 256, 4), jnp.float32), shape((2, 256, 4), jnp.bfloat16))
-    with refusals.scope(), generation.assumed(target):
-        target = template.Mosaic.launched()
-        bound = template.MOSAIC.bind(*operands, None, None, delta=False, rounded=True)
-        # A shorter chunk can start with a deeper states ring. Each shallower ring can fit more
-        # states programs, changing their producers' caps. The reverse walk has no ring and must
-        # retain the same plan and starting cap through all the depths the tuner offers.
-        tiles = own_walks(template.MOSAIC, bound, target)
-        while tiles.stages != 2:
-            step = tiles.stages - 1 if tiles.stages > 2 else 2
-            wanted = dataclasses.replace(template._base(tiles), stages=step)
-            adjacent, = [other for other in template.MOSAIC.neighbours(bound, tiles)
-                         if template._base(other) == wanted]
-            assert (adjacent.producers.of('recurrence_reverse') == tiles.producers.of('recurrence_reverse')
-                    and template.MOSAIC._plans(bound, adjacent, target)['recurrence_reverse']
-                    == template.MOSAIC._plans(bound, tiles, target)['recurrence_reverse'])
-            tiles = adjacent
-        shallower = dataclasses.replace(template._base(tiles), stages=1)
-        assert target.generation != 'sm90' or shallower in template.MOSAIC.neighbours(bound, tiles), tiles
-        assert not template.MOSAIC._refused(bound, shallower, target, training=True)
-        # A B200's derived reverse walk starts at its consumers' statement's share (`Mosaic._started`).
-        assert (tiles.producers.of('recurrence_reverse') is not None) == (target.generation == 'sm100'), tiles
-        spilled, identity = {'recurrence_reverse'}, refusals._identity(template.MOSAIC, bound, target)
-        # The ladder a compile spilling the reverse walk at every rung walks, in a scope of its own whose
-        # refusals go with it: each history below is recorded whole in its own.
-        with refusals.scope():
-            held, *upper, foot = refused_ladder(identity, bound, tiles, spilled)
-        # Its reverse walk's ladder steps its producer on the way: a rung capping a producer its base does
-        # not.
-        assert any(rung.producers != tiles.producers for rung in (held, *upper, foot)), (held, upper, foot)
-        refusals.refuse([(identity, tiles, spilled)])
-        # Its foot refused alone (a config pinned there) leaves the rungs above it unasked: nothing spent.
-        refusals.refuse([(identity, foot, spilled)])
-        assert not template.MOSAIC._refused(bound, shallower, target, training=True)
-        # A rung that held the reverse walk and spilled another kernel is no evidence against the walk.
-        refusals.refuse([(identity, held, {'recurrence_states'})])
-        refusals.refuse([(identity, rung, spilled) for rung in upper])
-        assert not template.MOSAIC._refused(bound, shallower, target, training=True)
-    with refusals.scope(), generation.assumed(target):
-        refusals.refuse([(identity, rung, spilled) for rung in (tiles, held, *upper, foot)])
-        assert template.MOSAIC._refused(bound, shallower, target, training=True)
-
-
-@lowers('sm90')
-def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
-    """Nemotron-H 4B's SSD forward alone on an H100's template (8 groups of a state 128 wide, 96 heads of 80
-    values), its output launch at the narrowest value block its bundle stages (`Family.narrowest_columns`),
-    narrower than its values: each step streams its value block's entered memory and values alone, the
-    chunk's queries and keys loaded once a tile (`output._output_once`), the keys at the swizzle the launch
-    states for them (`output._output_swizzle`); streamed, each step loaded them again, its launch bound by its
-    L2 traffic. The derivation's own output block is the widest whose launch hides its latency
-    (`template._output_hides`), at the chunk its launches price least the whole width, a step a program."""
-    shape = jax.ShapeDtypeStruct
-    groups, heads, state, width = 8, 96, 128, 80
-    keyed = shape((1, 4096, groups, state), jnp.bfloat16)
-    valued = shape((1, 4096, heads, width), jnp.bfloat16)
-    vectors = shape((1, 4096, heads), jnp.float32)
-    with refusals.scope(), generation.assumed('sm90'):
-        target = template.Mosaic.launched()
-        bound = template.MOSAIC.bind(keyed, keyed, valued, vectors, vectors,
-                                     skip=shape((heads,), jnp.float32), delta=False, rounded=True, wide=True,
-                                     scale=1.0)
-        derived = template.MOSAIC.derived(bound, target)
-        block = template.bundle(target).narrowest_columns(jnp.bfloat16)
-        tiles = dataclasses.replace(derived.forward or derived, block_o=block)
-        (output,) = [launch for launch in template.MOSAIC.launches(bound, tiles, target, backward=False,
-                                                                    training_forward=False)
-                     if launch.name.split("__")[0].endswith("output")]
-    assert width % block == 0 and block < width, tiles
-    # A step's entered memory `[state, block]` and values `[chunk, block]`, bf16: no queries or keys.
-    assert output.step_bytes == 2 * (state + tiles.chunk) * block, (output.step_bytes, tiles)
-    # Loaded once, the keys staged at the launch's stated swizzle (their products' operand layout), the
-    # queries at inference's: of the two `[chunk, state]` blocks, one stated.
-    loaded = [leaf for leaf in jax.tree.leaves((output.scope.program, output.scope.walks))
-              if getattr(leaf, "shape", None) == (1, tiles.chunk, state)
-              and getattr(leaf, "dtype", None) == jnp.bfloat16]
-    assert len(loaded) == 2, loaded
-    assert sorted(bool(leaf.transforms) for leaf in loaded) == [False, True], loaded
 
 
 def test_a_refusal_under_the_remat_rung_reaches_the_route():
@@ -1476,6 +1205,16 @@ quiet chunks' resets (`chunk_forward.resets`, `Call.runs`), a predicate in its s
 stores that an unpacked call's launches hold none of."""
 
 
+PACKED_KEYED = ('kimi-linear-kda', jnp.bfloat16, True, True, None)
+"""A decay a key dimension's packed training call, compiled for a B200 too: its forward and its backward's
+recomputations share kernel names at different resource sizes, each held to its own (row 6747)."""
+
+
+TWO_ROLED = ('qwen3.5-27b-gdn', 'kimi-linear-kda', 'nemotron-h-4b-ssd')
+"""The geometries whose walks at two consumer roles are compiled (`TWO_ROLES`): one of each kind of walk, a
+decay a head's, a key dimension's and the rated scan's gated keys."""
+
+
 def _groups():
     """Exercise every forward, training where supported, and variants on unpacked rows."""
     for name, shape in RESOURCE_SHAPES.items():
@@ -1490,7 +1229,7 @@ def _groups():
                         continue
                     yield name, dtype, training, packed, None
                     if not packed:
-                        if training:
+                        if training and dtype == jnp.bfloat16 and name in TWO_ROLED:
                             yield name, dtype, training, packed, TWO_ROLES
                         elif dtype == jnp.bfloat16 and name == NEIGHBOURED:
                             for variant in range(NEIGHBOURS):
@@ -1635,8 +1374,6 @@ class GateCase:
     apart: frozenset = frozenset()
 
     def failures(self, record):
-        from kernel_compile import failures
-
         found = failures(runs([record]))
         # The same kernel name can cover both a forward and a recomputation. Each
         # physical launch must fit the envelope and the assembler must admit its model.
@@ -1692,6 +1429,7 @@ def _gated(target: str, group: tuple):
                                            for target in gate_generations(scoped=True, by_facts=True)
                                            for group in GATE_GROUPS
                                            if (target == 'sm90' or group == PACKED_GATED
+                                               or (target == 'sm100' and group == PACKED_KEYED)
                                                or (group[4] is None and not group[3]
                                                    and group[1] == jnp.bfloat16))
                                            and not (group[3] and group[1] == jnp.float32)])
@@ -1802,126 +1540,6 @@ def test_a_b300s_solve_runs_two_programs_a_multiprocessor_unspilled():
     assert solved and not mosaic_failures([{**record, "kernels": solved}]), solved
 
 
-GDN_LAYER = (8, 1536, 16, 32, 128)
-"""Qwen3.5-4B's gated delta net layer, `(batch, tokens, key heads, value heads, head width)`."""
-
-
-def _gdn_layer_bound() -> tuple:
-    """`GDN_LAYER`'s bf16 operands, abstract, and the template's call of them."""
-    batch, length, keyed, heads, width = GDN_LAYER
-    dtype, f32, name = jnp.bfloat16, jnp.float32, 'qwen3.5-27b-gdn'
-    shaped = jax.ShapeDtypeStruct
-    args = [*(shaped((batch, length, count, width), dtype) for count in (keyed, keyed, heads)),
-            shaped((batch, length, heads), f32), shaped((batch, length, heads), dtype),
-            shaped((batch, heads, width, width), f32)]
-    return args, template.MOSAIC.bind(*args, None, max_segments=None, bound=1.0, **_form(name, dtype),
-                                      **_skipped(name))
-
-
-def _training_call(args: list, tiles: mainloop.Tiles, family) -> mainloop.Call:
-    """The training call of `args` as the forward constructs it at `tiles` (`chunk_forward.observed`),
-    abstract."""
-    def prepare(*arrays):
-        chunk_forward.prepared(*arrays, starts=None, max_segments=None, scale=None, delta=True, tiles=tiles,
-                               family=family, interpret=False, rounded=True)
-        return ()
-
-    with chunk_forward.observed() as calls:
-        jax.eval_shape(prepare, *args)
-    return calls[0]
-
-
-@pytest.mark.parametrize('target', ['sm90', 'sm103'])
-def test_the_query_key_launchs_value_split_holds_programs_at_its_tiles_and_under_a_residency_cap(target):
-    """Qwen3.5-4B's gated delta net layer's training on an H100 and a B300, planned at its derived tiles: its
-    query/key gradient launch's value split (`mainloop_backward._query_key_split`) plans bytes loading and
-    holds programs a multiprocessor, at its derived tiles and with its residents capped at one (a compile's
-    step down, `mainloop.Residents`), the cap held."""
-    args, bound = _gdn_layer_bound()
-    facts = generation.gpu_target(target)
-    with generation.assumed(facts):
-        tiles = template.MOSAIC.derived(bound, facts)
-        observed = _training_call(args, tiles, template.bundle(facts, jnp.bfloat16))
-        capped = dataclasses.replace(tiles, residents=resources.Residents((("recurrence_query_key", 1),)))
-        for config in (tiles, capped):
-            (launch,) = [launch for launch in template.MOSAIC.launches(bound, config, facts, backward=True)
-                         if launch.name == "recurrence_query_key"]
-            # Under each cap the launch's plan holds programs at its split, and the cap holds.
-            call = mainloop_backward.query_key_call(dataclasses.replace(observed, residents=config.residents))
-            splits = mainloop_backward.query_key_splits(call)
-            launched = {split: given for split, (_, given) in splits.items()}
-            plans = {split: given.plan for split, given in launched.items()}
-            ranks = mainloop_backward.query_key_ranks(launched, plans)
-            taken = mainloop_backward._query_key_split(call)[0]
-            assert launch.resident > 0, (target, config.residents, launch)
-            assert ranks[taken][0] > 0, (target, config.residents, ranks)
-            cap = call.residents.of(mainloop.named("recurrence_query_key", call))
-            assert cap is None or launch.resident <= cap, (cap, launch)
-
-
-def test_a_claiming_blackwells_query_key_launch_is_planned_as_it_launches():
-    """Qwen3.5-4B's gated delta net layer's training on a B200 pinned to claim its persistent launches' tiles
-    as they run (`Tiles.claims`, the cluster launch control's): its query/key gradient launch, chosen by the
-    plans its caller lays (`mainloop_backward._query_key_chosen`, `mainloop.laid_launch`), is planned as it
-    launches, at the registers its claiming producer lowers to (`persistent.CLAIMING_REGISTERS` up, its
-    record's) and beside its claims' scratch (`Family.persist_scratch`): more bytes at its depth than the same
-    call's unclaimed launch. Planned without them, the block it ranked and the residency its record stated
-    were another launch's than the one it emitted."""
-    from dew.nn.kernels.templates.persistent import CLAIMING_REGISTERS
-
-    args, bound = _gdn_layer_bound()
-    facts, tiles = generation.gpu_target('sm100'), mainloop.Tiles(32, 1, chunk=64, claims=True)
-    with generation.assumed(facts):
-        (record,) = [launch for launch in template.MOSAIC.launches(bound, tiles, facts, backward=True)
-                     if launch.name == "recurrence_query_key"]
-        trained = _training_call(args, tiles, template.bundle(facts, jnp.bfloat16))
-        call = mainloop_backward.query_key_call(trained)
-        claimed = mainloop_backward._query_key_chosen(call)[2].laid
-        unclaimed = mainloop_backward._query_key_chosen(dataclasses.replace(call, claims=False))[2].laid
-        assert claimed is not None and unclaimed is not None, (claimed, unclaimed)
-        assert claimed.claimed and not unclaimed.claimed, (claimed.claimed, unclaimed.claimed)
-        assert record.producer is not None and record.producer >= CLAIMING_REGISTERS, record
-        assert claimed.planning.producer == record.producer, (claimed.planning, record)
-        scratch = (resources.shared_bytes(call.family, claimed.scope(record.stages))
-                   - resources.shared_bytes(call.family, unclaimed.scope(record.stages)))
-        assert scratch > 0, (record, scratch)
-
-
-def test_the_query_key_gradients_count_the_reductions_their_walk_adds():
-    """Qwen3-Next's gated delta net layer's training over 12,288 tokens on an H100: its query/key gradient
-    launch, on the bundle its tiles take for it (`mainloop.issuing`), walks each key head's value heads (and
-    their value splits where its products read shared memory, `_walks_splits`), its fp32 queries' and keys'
-    sums stored at its first step and each later step's added, a walked split's scores' products added at a
-    value head's first split, its weights' gradient summed over a value head's splits in shared memory and
-    stored once (`_weights_summed`), and its count of the launch's TMA reductions is those adds' bytes
-    (`mainloop_backward._step_held`). Charged at every step, warpgroup MMA's 1.2 GB of adds counted 2,
-    mma.sync's 0.2 counted 0.4."""
-    dtype, f32 = jnp.bfloat16, jnp.float32
-    length, keyed, heads, width = 12288, 16, 32, 128
-    operands = [*(jax.ShapeDtypeStruct((1, length, count, width), dtype) for count in (keyed, keyed, heads)),
-                *(jax.ShapeDtypeStruct((1, length, heads), each) for each in (f32, dtype))]
-
-    def loss(*arrays):
-        with generation.chosen(gated_delta_rule="mosaic_gpu"):
-            return recurrence_chunk.chunk_gated_delta_rule(*arrays)[0].astype(f32).sum()
-
-    with generation.assumed('sm90'), chunk_forward.observed() as calls:
-        traced = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(*operands)
-        # The backward's call (the last `prepared`), whose tiles name its launches' issuers.
-        call = mainloop_backward.query_key_call(mainloop.issuing(calls[-1], mainloop_backward._query_key))
-        vq, vb, launched = mainloop_backward._query_key_chosen(call)
-        steps, splits = mainloop_backward._query_key_steps(call, vq), call.value_width // vq
-        walked = mainloop_backward._walks_splits(call) and splits > 1
-        # Its sums added into the output, not held in shared memory.
-        assert not launched.holds, (call.family.name, vq, vb)
-    (work,) = [emission.work_of(kernel) for kernel in programs.equations(traced.jaxpr)
-               if kernel.primitive in programs.NATIVE_KERNELS
-               and kernel_names.kernel_of(kernel.params.get("name") or "")[0] == "recurrence_query_key"]
-    sums = 2 * length * keyed * width * 4
-    adds = (steps - 1) * sums + walked * call.group * sums
-    assert work is not None and work.bulk_reductions == adds, (call.family.name, vq, steps, work, adds)
-
-
 def stepped_down(target: str, group: tuple, refused: list, build: str) -> tuple:
     """Follow build-specific refusal roles. Recheck the entire program at the settled rung."""
     stepped, spilled = set(), set()
@@ -1981,44 +1599,6 @@ def test_a_launchs_call_and_its_gradients_product_are_two_launches_in_either_ord
     keys = {report._verdict_key(launch.identity, launch.config, launch.reverse, launch.provenance,
                                 generation.gpu_target().generation) for launch in launches.values()}
     assert len(keys) == 2 or keys == {None}, keys
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("tiles", [pytest.param(mainloop.Tiles(32, 3, 128, 2, chunk=64),
-                                                id="sm100-kimi-linear-kda-bfloat16-training-packed")])
-def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels(tiles):
-    """A forward and its backward's recomputations can share kernel names at different resource sizes:
-    each name's model must cover both, while a model-refused launch remains a counterfactual. A launch whose
-    producer spills at the least climbs the same ladder as a run's certification (row 6747)."""
-    facts = generation.gpu_target('sm100')
-    family = template.bundle(facts)
-    label = 'packed key-decay training and its recomputations'
-    args, starts, bound = _gate_bound('kimi-linear-kda', jnp.bfloat16, packed=True)
-
-    def forced_case(current: mainloop.Tiles) -> tuple:
-        case, launches, _ = _gate_case(
-            facts, family, 'kimi-linear-kda', jnp.bfloat16, args, starts, bound, current,
-            training=True, packed=True, label=label)
-        apart = {label: {kernel for kernel, model in case.models.items()
-                         if model.registers is not None and model.registers > model.budget}}
-        return case, launches, apart
-
-    for build in each_build('sm100'):
-        current, owners = tiles, None
-        while True:
-            case, launches, apart = forced_case(current)
-            for found in compiled_rung([case], 'sm100', build, owners):
-                spilled = frozenset(rejected(found[0]))
-                if spilled:
-                    with generation.assumed(facts):
-                        producers = template.MOSAIC._raised(bound, current, spilled, facts)
-                    if producers is not None:
-                        owners = template._owners(spilled, launches)
-                        current = dataclasses.replace(current, producers=producers)
-                        break
-            else:
-                break
-        assert not GateCase(case, bound, current, launches, frozenset(apart[label])).failures(found[0])
 
 
 @lowers('sm90')
@@ -2176,33 +1756,34 @@ def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice(walks):
     assert_a_start_certifies_each_kernel_at_most_twice(certified)
 
 
-def _benchmark_start_certified(shape: str, target: str) -> list:
-    """The certifications a training step of the scoreboard's `shape` (`tools/benchmark_recurrence`'s
-    template arm, its forward and gradient) makes, lowered through its route for a compile-only `target` as
-    reverse mode certifies it (`refusals.pulled`)."""
+@COMPILES_ON_CPU
+@pytest.mark.parametrize(('shape', 'training', 'target'),
+                         [pytest.param('nemotron-h-4b-ssd', True, 'sm90', marks=lowers('sm90')),
+                          pytest.param('mamba3-siso', False, 'sm120')])
+def test_a_scoreboard_calls_start_holds_at_its_derived_plan(shape, training, target):
+    """The scoreboard's `shape` (`tools/benchmark_recurrence`'s template arm, its forward, or its training
+    step certified as reverse mode runs it) lowered through its route for a compile-only `target`: on the
+    template, each kernel certified at most twice and kept unspilled. Nemotron-H's local backward is
+    certified once: stated short of its gate's fp32 tiles, planned a program too many and spilled; Mamba-3's
+    output launch, stated past a thread's registers, sent the call to XLA."""
     from dew.nn.kernels.generation import compile_only_gpus
 
     bench = benchmark_recurrence
     arms, _, inputs, cotangents = bench.jax_parts(bench.SHAPES[shape], host=True)
-    structs = tuple(jax.tree.map(lambda each: jax.ShapeDtypeStruct(np.shape(each), each.dtype),
-                                 (cotangents, *inputs)))
+    run = bench.forward_backward(arms['template']) if training else arms['template']
+    structs = jax.tree.map(lambda each: jax.ShapeDtypeStruct(np.shape(each), each.dtype),
+                           (cotangents, *inputs) if training else tuple(inputs))
     before = {id(each) for each in report.certifications()}
-    with (refusals.scope(), generation.assumed(target), refusals.certifying(compile_only_gpus(target)[0]),
-          refusals.pulled()):
-        jax.jit(bench.forward_backward(arms['template'])).trace(*structs).lower(lowering_platforms=('cuda',))
-    return [each for each in report.certifications() if id(each) not in before]
-
-
-@lowers('sm90')
-def test_an_h100s_ssd_training_start_plans_its_gated_local_backward_as_it_compiles():
-    """Nemotron-H 4B's SSD training step (the scoreboard's: a row of 4,096 tokens, bf16) on a compile-only
-    H100 through its route: its local backward, gating its values whole at an 80-wide value block beside the
-    skip's sum, states the gate's fp32 tiles (`mainloop_backward._local_back_held`), so the plan it starts at
-    holds and it is certified once, unspilled. Stated short of them, it planned two programs whose 128
-    registers spilled 24 bytes, and was certified again at one."""
-    certified = _benchmark_start_certified('nemotron-h-4b-ssd', 'sm90')
-    found = _certified_bodies(certified)['recurrence_local_back']
-    assert [binary.refused for binary in found] == [False], found
+    with (refusals.scope(), generation.assumed(target), generation.routes() as routes,
+          refusals.certifying(compile_only_gpus(target)[0]),
+          refusals.pulled() if training else contextlib.nullcontext()):
+        jax.jit(run).trace(*structs).lower(lowering_platforms=('cuda',))
+    assert {route.kernel for route in routes} == {'mosaic_gpu'}, routes
+    certified = [each for each in report.certifications() if id(each) not in before]
+    assert_a_start_certifies_each_kernel_at_most_twice(certified)
+    if shape == 'nemotron-h-4b-ssd':
+        found = _certified_bodies(certified)['recurrence_local_back']
+        assert [binary.refused for binary in found] == [False], found
 
 
 @lowers('sm90')

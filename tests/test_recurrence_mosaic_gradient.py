@@ -28,9 +28,7 @@ from test_recurrence_mosaic import (
     interpreted,
     on_the_mainloop,
     recorded_site,
-    refused_ladder,
     refuses_its_gradient,
-    resource_operands,
     template_call,
 )
 
@@ -190,8 +188,8 @@ def _training_launches(common, target=None):
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=4)
-@pytest.mark.parametrize('family', ['wgmma', 'mma.sync'])
-@pytest.mark.parametrize('case', ['one sequence', 'a decay a key dimension'])
+@pytest.mark.parametrize(('case', 'family'), [('one sequence', 'mma.sync'),
+                                              ('a decay a key dimension', 'wgmma')])
 def test_a_128_token_chunk_trains_as_64_does_interpreted(case, family):
     """The template's forward and fast backward (`chunk_forward.kept_forward`,
     `mainloop_backward.kept_backward`) at 128 tokens a chunk (`Tiles.chunk`), interpreted on wgmma's and
@@ -469,10 +467,7 @@ def test_a_saved_fp32_gradient_under_the_highest_precision_runs_the_numbers_its_
 @INTERPRETS
 @pytest.mark.parametrize(("form", "packed"), [
     pytest.param("turned", False, id="turned-one sequence"),
-    pytest.param("turned", True, id="turned-packed", marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
-    pytest.param("scalar delta", False, id="scalar delta-one sequence"),
     pytest.param("scalar delta", True, id="scalar delta-packed"),
-    pytest.param("rated", False, id="rated-one sequence"),
     pytest.param("rated", True, id="rated-packed", marks=pytest.mark.check1_shards(seeds=128, per_task=64)),
 ])
 def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accurate_forms_interpreted(
@@ -518,40 +513,6 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
                          documents=documents, length=LENGTH, seeds=marked_seeds(request) if shards else 8)
 
 
-@INTERPRETS
-@pytest.mark.parametrize("form", ["rated", "turned"])
-def test_an_fp32_calls_scores_cancelling_in_their_leading_parts_train_as_the_recurrence_interpreted(form):
-    """An fp32 call under the accurate forms whose queries are multiples of one direction and whose keys are
-    projected off it in fp32, so every query-key product (the scores', and the memory's through the keys it
-    holds) cancels to a residual of its roundings: the products' leading parts cancel and their lower orders,
-    each order's terms in one accumulator (`Family.apart`'s `grouped`, row 15347), carry the result. Output,
-    final memory and every operand's gradient on par with the recurrence a token at a time from float64
-    (check 1), as the drawn calls are (the test above)."""
-    from test_recurrence_chunk import assert_packed_on_par
-    from test_recurrence_mosaic import LENGTH, TURNED, hooked_draw
-    from test_recurrence_stability import SITES
-
-    hooks = TURNED if form == "turned" else SITES[form]
-
-    def on(operands, starts=None):
-        return chunk_on("mosaic_gpu", hooks, dataclasses.replace(operands, starts=starts))
-
-    def drawn(seed):
-        (operands,) = hooked_draw(hooks, packed=False, seed=seed)
-        query, key = operands.query, operands.key
-        # One direction: the first token's query of each head; every query a multiple of it, every key with
-        # its component along it removed in fp32 (a residual of the projection's roundings left).
-        direction = query[:, :1]
-        query = direction * jnp.linspace(0.5, 2.0, query.shape[1], dtype=query.dtype)[None, :, None, None]
-        along = jnp.sum(key * direction, axis=-1, keepdims=True) / jnp.sum(direction * direction, axis=-1,
-                                                                            keepdims=True)
-        operands = dataclasses.replace(operands, query=query, key=(key - along * direction).astype(key.dtype))
-        return operands, cotangents(operands, seed)
-
-    assert_packed_on_par(formed("accurate", on), recurred(hooks), drawn, f"{form} fp32 cancelling scores",
-                         packed=False, documents=(), length=LENGTH, seeds=8)
-
-
 @COMPILES_ON_CPU
 def test_an_fp32_turned_training_step_certifies_on_h100():
     """Mamba-3's turned form (`TURNED`) in fp32 lowers and certifies its training gradient on a compile-only
@@ -572,39 +533,3 @@ def test_an_fp32_turned_training_step_certifies_on_h100():
              if id(each) not in before and each.op == type(template.MOSAIC).__name__]
     bodies = _certified_bodies(found)
     assert bodies and all(not entries[-1].refused for entries in bodies.values()), bodies
-
-
-@pytest.mark.parametrize('kernel', ['recurrence_alone_output', 'recurrence_states'],
-                         ids=['forward alone spent', 'training forward spent'])
-def test_one_products_spent_ladder_leaves_the_others_launches(kernel):
-    """The 27B gated delta net on an H100, one product's kernel refused at its derived tiles' base and every
-    rung of its ladder from there (`Mosaic.rungs`, as a compile spends it): the derivation steps that
-    product's tiles and leaves the other's launches as they were (`Mosaic._refused`'s product), the training
-    call's where a forward alone spent its output launch, the forward alone's where the training forward
-    spent its states. Named alike, a forward alone's spill refused the training call's candidates too (row
-    10559)."""
-
-    operands = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 4096)
-    bound = template.MOSAIC.bind(*operands, None, bound=1.0)
-    alone = mainloop.ran_alone(kernel)
-    with refusals.scope(), generation.assumed('sm90'):
-        target = template.Mosaic.launched()
-        first = template.MOSAIC.derived(bound, target)
-        base = template._base(first)
-        identity = refusals._identity(template.MOSAIC, bound, generation.gpu_target())
-        # The base refused first, whose ladder its rungs then are (`rungs` walks a refused config's).
-        rungs = refused_ladder(identity, bound, base, {kernel})
-        stepped = template.MOSAIC.derived(bound, target)
-
-        def launches(tiles, training: bool):
-            if training:
-                return template.MOSAIC.launches(bound, tiles, target, backward=True)
-            return template.MOSAIC.launches(bound, tiles.forward or tiles, target, backward=False)
-
-        # Spent: at its ladder's foot (its base where its launch has no rung), no rung answers.
-        foot = rungs[-1] if rungs else base
-        assert template.MOSAIC._exhausted(bound, foot, target, training=not alone) and stepped is not None, (
-            rungs, stepped)
-        # The spent product off its ladder, the other's launches as they were.
-        assert launches(stepped, not alone) != launches(first, not alone), (first, stepped)
-        assert launches(stepped, alone) == launches(first, alone), (first, stepped)

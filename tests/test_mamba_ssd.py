@@ -8,6 +8,7 @@ gate (docs/performance.md, "The Mamba-2 SSD scan").
 """
 
 import contextlib
+import dataclasses
 import functools
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import interprets
+from generation_support import COMPILES_ON_CPU, interprets, lowers
 from map_judge import marked_seeds
 from port_support import row_names_port
 from reference_error import (
@@ -39,6 +40,8 @@ from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation, mamba_ssd, tuning
 from dew.nn.kernels.lowered import kernel_calls
+from dew.nn.kernels.templates import refusals
+from dew.nn.kernels.templates.recurrence import template
 from dew.nn.mixers.mamba2 import Mamba2, chunk_ssd
 
 pytestmark = pytest.mark.kernel
@@ -550,3 +553,44 @@ def test_the_port_keeps_the_kernel_contract_on_a_mesh(axis, split):
                           truth_fn=exact)
 
 
+@COMPILES_ON_CPU
+@lowers("sm80")
+def test_the_seeded_bf16_ssd_training_step_compiles_for_an_a100():
+    """The seeded bf16 SSD training step (`the_template_is_as_exact_as_mamba_ssm`'s) compiled for a compile-only
+    A100: its query/key launch, which spills at its derived value block, narrows that block and holds, where
+    it once refused the call (rows 14261, 14264)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    shape, chunk, dtype, documents = seeded_case("bf16")
+    arrays = mamba_ssd_draw(0, shape, dtype, documents=documents)
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), arrays)
+
+    def step(inputs):
+        with generation.chosen(ssd="mosaic_gpu"):
+            return mamba_ssd_xla(inputs, chunk, dtype)
+
+    records = compile_mosaic_kernels([KernelCase("seeded-bf16-ssd", lambda: (step, (shapes,)))], "sm80")
+    assert mosaic_failures(records) == [], records
+
+
+def test_a_nemotron_ssd_derives_its_tiles_under_an_fsdp_mesh_and_in_fp16():
+    """Nemotron-H 4B's SSD on an A100 under the fast forms: its chunks are priced by their launches under the
+    caller's FSDP mesh, its axis automatic, each traced as a device's launch runs (`launches.priced_trace`),
+    never under that mesh, whose automatic axes a launch refuses; and in fp16, whose gradient the port
+    trains, its tiles derive at its forward's price, no backward traced (row 16126)."""
+    shape = jax.ShapeDtypeStruct
+
+    def bound(dtype):
+        keys, gates = shape((1, 4096, 8, 128), dtype), shape((1, 4096, 96), jnp.float32)
+        return template.MOSAIC.bind(keys, keys, shape((1, 4096, 96, 80), dtype), gates, gates, None, None,
+                                    delta=False, rounded=True)
+
+    target = generation.gpu_target("sm80")
+    fast = dataclasses.replace(generation.numerics(), forms="fast")
+    fsdp = jax.sharding.AbstractMesh((2,), ("fsdp",), axis_types=(jax.sharding.AxisType.Auto,))
+    with refusals.scope(), generation.assumed(target), generation.run_precision(fast):
+        with jax.sharding.use_abstract_mesh(fsdp):
+            assert template.MOSAIC.derived(bound(jnp.bfloat16), target) is not None
+        half = bound(jnp.float16)
+        assert template.MOSAIC.derived(half, target) is not None and not template.MOSAIC.trains(half, target)
