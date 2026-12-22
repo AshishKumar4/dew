@@ -823,11 +823,11 @@ def _along(layout: Layout, grouped: bool = False, trained: bool = True) -> tuple
     return tuple(field.name for when in carried for field in declared if field.when == when)
 
 
-def _along_fields(element: Batch, when: tuple[str, ...] = ("always", "trained")) -> tuple[str, ...]:
+def _along_fields(element: Batch) -> tuple[str, ...]:
     """The declared fields along the questions (`QUESTION_FIELDS`, `TRAINING_FIELDS`) that `element`
-    carries and a row carries `when`, in their declared order."""
+    carries and a training row always does, in their declared order."""
     return tuple(field.name for field in (*QUESTION_FIELDS, *TRAINING_FIELDS)
-                 if field.name in element and field.when in when)
+                 if field.name in element and field.when in ("always", "trained"))
 
 
 def packing(layout: Layout, bounds: Bounds, context_window: int | None = None, grouped: bool = False,

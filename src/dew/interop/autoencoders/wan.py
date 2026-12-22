@@ -10,10 +10,10 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 
-from dew import _records
 from dew.batch import Variables
 from dew.interop.components import bind_component
-from dew.interop.config_records import NativeFields, native_fields
+from dew.interop.config_records import NativeFields
+from dew.interop.layouts import config_fields
 from dew.interop.unread import Stored
 from dew.interop.weights import indexed_path
 from dew.nn.autoencoders.wan import WanAutoencoder, WanVAE
@@ -30,13 +30,11 @@ PUBLISHED = ("AutoencoderKLWan",)
 def wan_vae_fields(config: Mapping[str, object]) -> NativeFields[WanVAE]:
     """Read an `AutoencoderKLWan` config into the fields `WanVAE` takes,
     refusing what the port does not compute."""
-    multipliers = _records.integers(config["dim_mult"], "dim_mult")
-    halvings = config["temperal_downsample"]
-    if not isinstance(halvings, (list, tuple)):
-        raise ValueError(f"temperal_downsample={halvings!r}: this field is one flag per downsampling")
-    temporal = tuple(_records.boolean(halves, "temperal_downsample") for halves in halvings)
-    if len(temporal) != len(multipliers) - 1:
-        raise ValueError(f"temperal_downsample has {len(temporal)} entries for {len(multipliers)} levels")
+    fields = _CONFIG.fields(WanVAE, config)
+    model = fields.value
+    if len(model.temporal) != len(model.multipliers) - 1:
+        raise ValueError(f"temperal_downsample has {len(model.temporal)} entries for "
+                         f"{len(model.multipliers)} levels")
     if config.get("attn_scales"):
         raise ValueError(
             "attention inside the levels (attn_scales) is not ported; the published VAEs have none"
@@ -44,13 +42,13 @@ def wan_vae_fields(config: Mapping[str, object]) -> NativeFields[WanVAE]:
     for name in ("is_residual", "patch_size"):
         if config.get(name):
             raise ValueError(f"{name} belongs to Wan 2.2's VAE, which this port does not compute")
-    return native_fields(WanVAE)(
-        base=_records.integer(config["base_dim"], "base_dim"),
-        latent=_records.integer(config["z_dim"], "z_dim"),
-        multipliers=multipliers,
-        blocks=_records.integer(config["num_res_blocks"], "num_res_blocks"),
-        temporal=temporal,
-    )
+    return fields
+
+
+_CONFIG = config_fields(
+    WanVAE, "base", "latent", "multipliers", "blocks", "temporal",
+    under={"base": "base_dim", "latent": "z_dim", "multipliers": "dim_mult", "blocks": "num_res_blocks",
+           "temporal": "temperal_downsample"})
 
 
 _LEAF_RANK = {"weight": (4, 5), "bias": (1,), "gamma": (3, 4)}

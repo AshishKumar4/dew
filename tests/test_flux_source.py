@@ -22,7 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from interop_support import extract_fixture, packed, torch_arms, unpacked
+from interop_support import extract_fixture, packed, source_transformer, torch_arms, unpacked
 from model_support import attending
 from reference_error import (
     GateFailure,
@@ -33,8 +33,6 @@ from reference_error import (
     with_gradients,
 )
 
-from dew.interop.diffusion import component_tensors, flux_fields, flux_path, read_transformer
-from dew.nn.backbones.flux import FluxTransformer
 from dew.nn.inputs import DenoisingCondition
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,13 +51,11 @@ def flux_walk(source, name: str, grid: tuple[int, int]):
     """A compiled native forward on a draw, with the fixture's weights, and the gradients of the packed
     latent, the context, the pooled embedding and every parameter under the draw's `probe`, its
     cotangent (`with_gradients`)."""
-    config = json.loads((source / name / "transformer" / "config.json").read_text())
-    model = FluxTransformer(**flux_fields(config))
-    params, layouts = read_transformer(component_tensors(source / name, "transformer"), flux_path)
+    model, params, layouts = source_transformer(source, name, "flux")
 
     @jax.jit
     def walk(inputs):
-        guidance = inputs["guidance"] if config["guidance_embeds"] else None
+        guidance = inputs["guidance"] if model.guidance_embeds else None
 
         def forward(latent, context, pooled, params):
             return packed(model.apply({"params": params}, unpacked(latent, *grid), inputs["times"],

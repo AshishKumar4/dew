@@ -13,7 +13,8 @@ import jax.numpy as jnp
 from dew import _records
 from dew.batch import Variables
 from dew.interop.components import bind_component, component_source
-from dew.interop.config_records import NativeFields, native_fields
+from dew.interop.config_records import NativeFields
+from dew.interop.layouts import ConfigField, ConfigLayout, config_fields
 from dew.interop.unread import Stored
 from dew.nn.autoencoders.rae import ENCODERS, HEAD_WIDTH, RAE, RAEAutoencoder, RepresentationEncoder
 from dew.nn.blocks import IMAGENET_MEAN, IMAGENET_STD
@@ -41,41 +42,39 @@ def rae_fields(config: Mapping[str, object]) -> NativeFields[RAE]:
     if _records.integer(config.get("num_channels", 3), "num_channels") != 3:
         raise ValueError("the RAE encoders read three-channel images")
 
-    def integer(name: str, default: int) -> int:
-        return _records.integer(config.get(name, default), name)
-
-    def per_channel(name: str, default: tuple[float, ...]) -> tuple[float, ...]:
-        value = config.get(name)
-        if value is None:
-            return default
-        if not isinstance(value, (list, tuple)) or len(value) != 3:
-            raise ValueError(f"{name}={value!r}: this field is one number per image channel")
-        return tuple(_records.number(entry, name) for entry in value)
-
-    input_size = integer("encoder_input_size", 224)
-    encoder_patch = integer("encoder_patch_size", 14)
-    patch = integer("patch_size", 16)
-    if input_size % encoder_patch:
-        raise ValueError(
-            f"encoder_input_size {input_size} is not a multiple of encoder_patch_size {encoder_patch}"
-        )
+    fields = _CONFIG.fields(RAE, config)
+    model = fields.value
+    if model.input_size % model.encoder_patch:
+        raise ValueError(f"encoder_input_size {model.input_size} is not a multiple of encoder_patch_size "
+                         f"{model.encoder_patch}")
     size = config.get("image_size")
-    if size is not None and size != patch * input_size // encoder_patch:
+    if size is not None and size != model.patch * model.input_size // model.encoder_patch:
         raise ValueError(f"image_size {size} is not patch_size times the encoder's grid")
-    return native_fields(RAE)(
-        kind=kind,
-        encoder_width=integer("encoder_hidden_size", 768),
-        encoder_layers=integer("encoder_num_hidden_layers", 12),
-        encoder_patch=encoder_patch,
-        input_size=input_size,
-        decoder_width=integer("decoder_hidden_size", 512),
-        decoder_layers=integer("decoder_num_hidden_layers", 8),
-        decoder_heads=integer("decoder_num_attention_heads", 16),
-        decoder_intermediate=integer("decoder_intermediate_size", 2048),
-        patch=patch,
-        pixel_mean=per_channel("encoder_norm_mean", IMAGENET_MEAN),
-        pixel_std=per_channel("encoder_norm_std", IMAGENET_STD),
-    )
+    return fields
+
+
+def _per_channel(key: str, field: str, default: tuple[float, ...]) -> ConfigField[RAE]:
+    """One number per image channel, `default` where the config states none or null."""
+    def parse(value: object, name: str) -> tuple[float, ...]:
+        numbers = default if value is None else _records.numbers(value, name)
+        if len(numbers) != 3:
+            raise ValueError(f"{name}={value!r}: this field is one number per image channel")
+        return numbers
+    return ConfigField(key, field, None, parse=parse)
+
+
+_CONFIG = ConfigLayout(
+    config_fields(
+        RAE, under={"kind": "encoder_type", "encoder_width": "encoder_hidden_size",
+                    "encoder_layers": "encoder_num_hidden_layers", "encoder_patch": "encoder_patch_size",
+                    "input_size": "encoder_input_size", "decoder_width": "decoder_hidden_size",
+                    "decoder_layers": "decoder_num_hidden_layers",
+                    "decoder_heads": "decoder_num_attention_heads",
+                    "decoder_intermediate": "decoder_intermediate_size", "patch": "patch_size"},
+        kind="dinov2", encoder_width=768, encoder_layers=12, encoder_patch=14, input_size=224,
+        decoder_width=512, decoder_layers=8, decoder_heads=16, decoder_intermediate=2048, patch=16),
+    _per_channel("encoder_norm_mean", "pixel_mean", IMAGENET_MEAN),
+    _per_channel("encoder_norm_std", "pixel_std", IMAGENET_STD))
 
 
 _LAYER = {

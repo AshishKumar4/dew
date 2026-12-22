@@ -6,22 +6,18 @@ from collections.abc import Mapping
 
 from dew import _records
 from dew._model_types import WRAPPERS
-from dew.interop.config_records import NativeFields
-from dew.interop.layouts import ConfigLayout, Table
+from dew.interop.layouts import ConfigLayout, Table, block_routes, config_fields, tensor_routes, unplaced
 from dew.nn.text_encoders import TOWER_ACTIVATIONS
 from dew.nn.vision.qwen35 import Qwen35Projector, Qwen35Vision
 from dew.registry import Record
 
 from .common import (
+    BLOCK_NORMS,
     ProjectorLayout,
     TowerLayout,
     _vision_section,
     activation_field,
-    block_routes,
-    integer_field,
     merger_projector,
-    tensor_routes,
-    unplaced,
 )
 from .vit import PATCH_CONVOLUTION, PATCH_SHAPES
 
@@ -33,12 +29,12 @@ _QWEN35_VISION_TENSORS = {
 
 
 # A block's maps as `clip_layer`'s decoder block names them (`block_routes`).
-_BLOCK_MAPS = {("attn", "qkv"): ("self_attn", "qkv_proj"), ("attn", "proj"): ("self_attn", "o_proj"),
-               ("mlp", "linear_fc1"): ("mlp", "up_proj"), ("mlp", "linear_fc2"): ("mlp", "down_proj")}
+_BLOCK_MAPS = {"attn.qkv": "self_attn/qkv_proj", "attn.proj": "self_attn/o_proj",
+               "mlp.linear_fc1": "mlp/up_proj", "mlp.linear_fc2": "mlp/down_proj"}
 
 
 _QWEN35_ROUTES = Table(unplaced(r"merger\..+"), *tensor_routes(_QWEN35_VISION_TENSORS),
-                       block_routes(_BLOCK_MAPS))
+                       block_routes(_BLOCK_MAPS, BLOCK_NORMS))
 """A Qwen 3.5 trunk's tensor names past `visual.`, both ways: the merger maps with the projector, and the
 rotary table is a buffer the checkpoint leaves out."""
 
@@ -79,16 +75,13 @@ def translate_qwen35_vision_config(hf_config: Mapping[str, object]) -> Record:
         raise ValueError(
             f"num_position_embeddings ({table}) is not a square, this trunk "
             "resamples a square table")
-    return {"class": "qwen3_5", "fields": _QWEN35_CONFIG.read(vision, set(), NativeFields(Qwen35Vision, {}))}
+    return {"class": "qwen3_5", "fields": _QWEN35_CONFIG.fields(Qwen35Vision, vision)}
 
 
 _QWEN35_CONFIG = ConfigLayout(
-    integer_field("depth", required=True), integer_field("hidden_size", required=True),
-    activation_field(TOWER_ACTIVATIONS, "gelu_pytorch_tanh", "hidden_act"),
-    integer_field("intermediate_size", required=True), integer_field("num_heads", required=True),
-    integer_field("in_channels", default=3), integer_field("patch_size", required=True),
-    integer_field("spatial_merge_size", default=2), integer_field("temporal_patch_size", required=True),
-    integer_field("num_position_embeddings", required=True))
+    config_fields(Qwen35Vision, "depth", "hidden_size", "intermediate_size", "num_heads", "patch_size",
+                  "temporal_patch_size", "num_position_embeddings", in_channels=3, spatial_merge_size=2),
+    activation_field(TOWER_ACTIVATIONS, "gelu_pytorch_tanh", "hidden_act"))
 """A Qwen3_5VisionConfig's fields, both ways: the trunk's geometry under the reference's names."""
 
 
