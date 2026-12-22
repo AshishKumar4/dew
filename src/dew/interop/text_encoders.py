@@ -271,5 +271,3 @@ def t5_embedding(hf_tensors: Mapping[str, Stored]) -> None:
     if len(present) == 2 and not equal(hf_tensors[present[0]], hf_tensors[present[1]]):
         raise ValueError(f"{present[0]} and {present[1]} are one tied embedding, and this "
                          f"checkpoint's two copies differ")
-
-

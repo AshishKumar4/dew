@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dew import _records
 from dew.interop.layouts import SCALE, ConfigField, ConfigLayout, Table, block_routes, modules, tensor_routes
 from dew.nn.activations import HIDDEN_ACT
-from dew.nn.vision.lfm3 import Lfm3VlProjector, Lfm3VlVision
+from dew.nn.vision.lfm3 import Lfm3VlVision
 from dew.registry import Record, towers
 
 from .common import (
@@ -109,11 +109,3 @@ LFM3_VL_PROJECTOR = ProjectorLayout("multi_modal_projector.", {
     "linear_1.weight": ("fc1", "kernel"), "linear_1.bias": ("fc1", "bias"),
     "linear_2.weight": ("fc2", "kernel"), "linear_2.bias": ("fc2", "bias"),
 })
-
-TOWERS = {Lfm3VlVision: LFM3_VL_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {Lfm3VlProjector: LFM3_VL_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

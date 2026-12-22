@@ -61,12 +61,12 @@ class TowerLayout:
     """The tower's vision_config, both ways (`dew.interop.layouts.ConfigLayout`): read into its fields
     (its reader), written from its value (`vision_config`); None for a tower whose config is read apart."""
     model_type: str | None = None
+    """The vision_config's own model_type, which a written config states."""
     unread: Callable[[Mapping[str, Stored], str], Mapping[str, Stored]] | None = None
     """`read`'s inverse where it rewrites the tensors it places (Inkling 2's patch order and class position):
     a table holding the tower's tensors among others, each under its source name, whose names past
     `prefix` (its second argument) end the tower's, given back as its source stores them, the others as
     they are. None where `read` places the tensors as stored."""
-    """The vision_config's own model_type, which a written config states."""
 
     def vision_config(self, tower: TowerBase) -> Mapping[str, object]:
         """The vision_config `tower` is written with, which `fields` reads back as it (`config`)."""

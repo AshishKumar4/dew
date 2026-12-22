@@ -420,7 +420,7 @@ as is kept while its heaviest group, setup included, does (cuts.py's `split`).""
 
 def planned(name: str, nodes: list[str], seconds: list[float], count: int) -> list[list[str]]:
     """Test file `name`'s recorded `nodes` as the plan's `count` groups, cut by their `seconds` (`cut`), as
-    cuts.py's `weighed` weighs it."""
+    cuts.py's `weighed_groups` weighs it."""
     return cut(nodes, seconds, count)
 
 
@@ -570,10 +570,10 @@ def moved_peak(held: int | None, measured: int) -> int:
     return held if held * (1 - PEAK_MOVES) <= measured <= held * (1 + PEAK_MOVES) else measured
 
 
-def heavy_files(path: Path = DURATIONS) -> set[str]:
+def heavy_files() -> set[str]:
     """The test files any of whose tests' recorded peaks (`peak`) passes `LARGE_FROM`: their tasks'
     size large, whatever group a cut gives each test."""
-    return {node.partition("::")[0] for node, held in entries(path).items()
+    return {node.partition("::")[0] for node, held in entries().items()
             if (measured := peak(held)) is not None and measured > LARGE_FROM}
 
 

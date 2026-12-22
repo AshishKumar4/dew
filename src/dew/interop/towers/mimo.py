@@ -4,8 +4,9 @@ config's fields, both ways (`dew.interop.towers.common`), for the models `dew.nn
 from collections.abc import Mapping
 
 from dew import _records
+from dew.interop.config_records import flag
 from dew.interop.layouts import SCALE, Route, Table, block_routes, config_fields, same, unplaced
-from dew.nn.vision.mimo import MiMoProjector, MiMoVision
+from dew.nn.vision.mimo import MiMoVision
 from dew.registry import Record
 
 from .common import (
@@ -35,16 +36,20 @@ def translate_mimo_vision_config(hf_config: Mapping[str, object]) -> Record:
     vision = _vision_section(hf_config)
     activation_name(vision, ("silu",), "silu")
     depth = _records.integer(vision["depth"], "depth")
+    # A config that leaves `in_channels` null states its images' under `in_chans`.
+    channels = vision.get("in_channels")
     stated = {"num_key_value_heads": vision["num_heads"], **vision,
+              "in_channels": vision.get("in_chans", 3) if channels is None else channels,
+              "use_sink": flag(vision, "use_sink", default=False),
               "vit_window_attn_types": vision.get("vit_window_attn_types") or [-1] * depth}
     return {"class": "mimo", "fields": _MIMO_CONFIG.fields(MiMoVision, stated)}
 
 
 _MIMO_CONFIG = config_fields(
-    MiMoVision, "depth", "hidden_size", "intermediate_size", "num_heads", "num_key_value_heads", "patch_size",
-    "temporal_patch_size", "vit_window_attn_types", under={"in_channels": ("in_channels", "in_chans")},
-    qk_channels=64, in_channels=3, spatial_merge_size=2, rms_norm_eps=1e-6, fullatt_block_indexes=(),
-    use_sink=False, visual_token_window_size=-1)
+    MiMoVision, "depth", "hidden_size", "intermediate_size", "num_heads", "num_key_value_heads",
+    "in_channels", "patch_size", "temporal_patch_size", "vit_window_attn_types", qk_channels=64,
+    spatial_merge_size=2, rms_norm_eps=1e-6, fullatt_block_indexes=(), use_sink=False,
+    visual_token_window_size=-1)
 """A MiMo-V2 vision_config's fields, both ways."""
 
 
@@ -60,11 +65,3 @@ MIMO_VISION = TowerLayout("visual.", _MIMO_ROUTES, shapes=PATCH_SHAPES, config=_
 MIMO_PROJECTOR = ProjectorLayout("visual.merger.", {
     "ln_q.weight": ("norm", "scale"), "mlp.0.weight": ("fc1", "kernel"), "mlp.2.weight": ("fc2", "kernel"),
 }, strip="merger.")
-
-TOWERS = {MiMoVision: MIMO_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {MiMoProjector: MIMO_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""
