@@ -1241,7 +1241,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
         raise ValueError("disk streaming is inference-only")
     fetching = not periodic and (
         streaming or banked or any(
-            fetched_with_layers(run.variables.get('params', {}), run.path) for run in runs))
+            fetched_with_layers(run.variables.get('params', {})) for run in runs))
     if not fetching or train:
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
                              kv_store=kv_store, per_layer_input=per_layer_input,
@@ -1276,7 +1276,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
         _, banks, _, reader, _, _ = stored[index]
         if reader is not None:
             return reader.fetch(0, dependency)
-        return fetched_layer(banks, stored[index][0].path) if groups[index][1] == 1 else fetched_at(banks, 0)
+        return fetched_layer(banks) if groups[index][1] == 1 else fetched_at(banks, 0)
 
     probed: list[tuple[LayerSpec, list[str]]] = []
     staged = first_of(0, x)

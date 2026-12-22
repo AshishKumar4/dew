@@ -198,7 +198,7 @@ def _formed(decoder: CausalTransformer, view: StackView, decode: bool) -> tuple[
     held = decoder.variables.get('cache', {})
     opening = (decode and 'cache' not in (*view.banked, *view.staged, *formed)
                and decoder.is_mutable_collection('cache') and not _fetched(decoder, None)
-               and not fetched_with_layers(decoder.variables.get('params', {}), decoder.path)
+               and not fetched_with_layers(decoder.variables.get('params', {}))
                and not captures_any_method(decoder)
                and not view.holds(held) and not view.formed(held))
     return (*view.banked, *formed, *(('cache',) if opening else ()))
@@ -370,7 +370,7 @@ def resident_view(decoder: CausalTransformer, span: tuple[int, int] | None = Non
     """Read a whole scan plan or the runs belonging to this span. Only resident layers can
     share a periodic body. A layer provider ends its run to publish to the next layer."""
     periodic = (scanned() and not banked and not decoder.provides and 'streaming' not in decoder.variables
-                and not fetched_with_layers(decoder.variables.get("params", {}), decoder.path))
+                and not fetched_with_layers(decoder.variables.get("params", {})))
     parts = decoder.loop_spans()
     if span is not None:
         parts = tuple((max(start, span[0]), min(stop, span[1])) for start, stop in parts

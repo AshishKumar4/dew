@@ -414,33 +414,36 @@ def test_a_held_back_update_with_an_infinite_injected_bound_on_the_host_trains_a
     assert identical(on_host.variables, on_device.variables)
 
 
-HOST_SPACE = 5
-"""XLA's memory space of an array in pinned host memory (`xla::Layout::kHostMemorySpace`)."""
-TABLES = {"engram": {}, "per-layer embedding": {"ple_conv_kernel_size": 2, "table_parts": 2}}
-"""The lookup layers whose tables a layout may keep on the host: one table whole, and one in two parts."""
+TABLES = {"engram": {}, "per-layer embedding": {"ple_conv_kernel_size": 2, "table_parts": 2},
+          "stacked engrams": {"layer_ids": (1, 2), "num_embeddings": (168, 168)}}
+"""The lookup layers whose tables a layout may keep on the host: one table whole, one in two parts, and two
+alike layers' that a scanned run stacks."""
 
 
 def looked_up_model(kind: str, dtype="float32"):
-    """A decoder of three layers whose second looks n-grams up in a table of its own, its weights, and those
-    with the table alone in host memory, as `Layout.host_parameters` names it."""
+    """A decoder of three layers whose second looks n-grams up in a table of its own (and its third, where
+    `kind` stacks two), its weights, those with the tables alone in host memory, as `Layout.host_parameters`
+    names them, and the tables' paths."""
     from flax.traverse_util import flatten_dict, path_aware_map
 
     from dew.nn.engram import Engram
     from dew.nn.hyper_connections import HyperConnections
 
-    lookup = Engram(layer_ids=(1,), num_embeddings=(168,), max_ngram_size=3, vocab_size=VOCAB, n_heads=2,
-                    head_dim=4, compressed_vocab_size=VOCAB, **TABLES[kind])
+    lookup = Engram(**{"layer_ids": (1,), "num_embeddings": (168,), "max_ngram_size": 3, "vocab_size": VOCAB,
+                       "n_heads": 2, "head_dim": 4, "compressed_vocab_size": VOCAB, **TABLES[kind]})
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=3, num_heads=2,
                          mlp_features=32, max_seq_len=32, dtype=dtype, engram=lookup,
                          hyper_connections=HyperConnections(hc_mult=2, head="weighted"))
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
-    (table,) = [path for path in flatten_dict(variables["params"])
-                if "engram" in path and path[-1] == "embedding"]
+    tables = [path for path in flatten_dict(variables["params"])
+              if "engram" in path and path[-1] == "embedding"]
+    assert len(tables) == len(lookup.layer_ids)
 
     def placed(path, leaf):
-        return leaf if path != table else jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host"))
+        return leaf if path not in tables else jax.device_put(
+            leaf, leaf.sharding.with_memory_kind("pinned_host"))
 
-    return model, variables, {**variables, "params": path_aware_map(placed, variables["params"])}, table
+    return model, variables, {**variables, "params": path_aware_map(placed, variables["params"])}, tables
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -455,10 +458,10 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     from dew.inference.serving import Server
     from dew.nn import programs
 
-    model, variables, hosted, table = looked_up_model(kind)
-    rows = variables["params"]
-    for name in table:
-        rows = rows[name]
+    from flax.traverse_util import flatten_dict
+
+    model, variables, hosted, tables = looked_up_model(kind)
+    entries = flatten_dict(variables["params"])[tables[0]].size
     greedy = Sampling(temperature=0.0)
     resident, served = (Server.from_task(TextGeneration(model, held, sampling=greedy), slots=2, capacity=32)
                         for held in (variables, hosted))
@@ -477,14 +480,16 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     for mine, theirs in zip(drawn(served), before, strict=True):
         np.testing.assert_array_equal(mine, theirs)
     on_host = [path for path, kept in kinds(served).items() if kept == "pinned_host"]
-    assert kinds(served).keys() == kinds(resident).keys() and len(on_host) == 1, on_host
+    # Two layers' tables may lie in one bank, as their other weights do.
+    assert kinds(served).keys() == kinds(resident).keys() and 1 <= len(on_host) <= len(tables), on_host
 
     tokens = jnp.asarray(prompts[0])[None]
     traced = jax.make_jaxpr(model.apply)(hosted, tokens)
     moved = [eq.outvars[0].aval for eq in programs.equations(traced.jaxpr)
              if eq.primitive.name == "device_put"]
-    crossed = [aval.shape for aval in moved if aval.memory_space is jax.memory.Space.Device]
-    assert crossed and all(np.prod(shape) < rows.size for shape in crossed), crossed
+    crossed = [aval.size for aval in moved if isinstance(aval, jax.core.ShapedArray)
+               and aval.memory_space is jax.memory.Space.Device]
+    assert crossed and max(crossed) < entries, crossed
 
     fresh = {**variables, "params": jax.tree.map(lambda leaf: jnp.roll(leaf, 1, axis=0), variables["params"])}
     for server in (resident, served):
@@ -499,13 +504,13 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
 @COMPILES_ON_CPU
 def test_a_host_tables_lookup_compiles_for_a_gpu_with_the_table_left_in_host_memory():
     """The rows of a 65536-row table in host memory (`host_memory.rows_at`), compiled by XLA for a B300: the
-    table enters the program in host memory and no array of its shape lies in the device's."""
+    table is the program's one host argument, and the device memory the whole program takes, its arguments,
+    temporaries and outputs, is a small part of the table's."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
     from dew.nn.host_memory import rows_at
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.telemetry import hlo
 
     mesh = Mesh(np.array(compile_only_gpus("sm103")), ("data",))
     on_gpu = NamedSharding(mesh, PartitionSpec())
@@ -513,11 +518,10 @@ def test_a_host_tables_lookup_compiles_for_a_gpu_with_the_table_left_in_host_mem
     ids = jax.ShapeDtypeStruct((4, 8), jnp.int32, sharding=on_gpu)
     with compiling_for("sm103", mesh):
         compiled = jax.jit(rows_at).trace(table, ids).lower().compile()
-    (module,) = hlo.compiled_modules(compiled)
-    shapes = [instruction.shape for computation in hlo.walk(module).computations
-              for instruction in computation.instructions]
-    held = [shape.layout.memory_space for shape in shapes if tuple(shape.dimensions) == table.shape]
-    assert held and set(held) == {HOST_SPACE}, held
+    held, stats = table.size * table.dtype.itemsize, compiled.memory_analysis()
+    assert stats is not None and stats.host_argument_size_in_bytes == held, stats
+    on_device = stats.argument_size_in_bytes + stats.temp_size_in_bytes + stats.output_size_in_bytes
+    assert on_device < held // 100, (stats, compiled.as_text())
 
 
 def test_a_host_table_reads_every_id_as_a_device_table_does():

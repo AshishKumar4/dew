@@ -43,7 +43,7 @@ def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
                   for spec in [model.layers[first].clone(parent=None).bind(shapes).cache_spec(rows)] * count]
     else:
         if (decoder_stages.scanned() and pipeline_stages() == 1 and "streaming" not in storage
-                and not fetched_with_layers(storage.get("params", {}), model.path)):
+                and not fetched_with_layers(storage.get("params", {}))):
             layout = decoder_stages.resident_view(model)
         else:
             layout = StackView.plain(0, model.num_layers)

@@ -45,6 +45,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
+from jax.typing import DTypeLike
 
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_places, valid_order
 from dew.mesh import LogicalAxes, inferred_like
@@ -487,9 +488,9 @@ class ShardedTable(nn.Module):
     def __call__(self, ids, dtype: Dtype | None = None):
         embed = Embedded(self.parts, self.rows // self.parts, self.features, name='embed')
         table, _ = embed.stacked()
-        dtype = table.dtype if dtype is None else dtype
-        looked = (host_rows(table, ids, dtype, embed._axes) if on_host(table)
-                  else table_rows(table.reshape(self.rows, self.features), ids, dtype))
+        read_in: DTypeLike = table.dtype if dtype is None else dtype
+        looked = (host_rows(table, ids, read_in, embed._axes) if on_host(table)
+                  else table_rows(table.reshape(self.rows, self.features), ids, read_in))
         if (held := embed.kept()) is None:
             return looked
         parts, kept = held

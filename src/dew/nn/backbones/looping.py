@@ -554,7 +554,7 @@ def _scan_reads(module) -> bool:
 
     return (scanned() and not module.is_initializing() and not module.provides
             and not module.drops_masks and not adapter_dropout()
-            and not fetched_with_layers(module.variables.get("params", {}), module.path)
+            and not fetched_with_layers(module.variables.get("params", {}))
             and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
 
 

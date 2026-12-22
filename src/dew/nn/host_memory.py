@@ -39,27 +39,32 @@ def on_host(tree) -> bool:
     return any(jax.typeof(leaf).memory_space is jax.memory.Space.Host for leaf in jax.tree.leaves(tree))
 
 
-def fetched_with_layers(params, path: Sequence[str] = ()) -> bool:
-    """Whether a stack brings any of `params`, the parameters of the module at `path`, to the device with
-    their layer: any in host memory but a table its module looks rows up in (`_looked_up`)."""
-    return any(on_host(leaf) and not _looked_up(at, leaf, path)
+LOOKUP_TABLES = (("engram", "embed", "embedding"), ("engram", "shards", "embed", "embedding"))
+"""Where a decoder layer's n-gram lookup keeps its table, below the layer (`dew.nn.engram.EngramLayer`'s,
+and the parts of `PLELayer`'s `ShardedTable`): the one leaf of a layer its module reads by its rows."""
+
+
+def fetched_with_layers(params) -> bool:
+    """Whether a stack brings any of `params` to the device with their layer: any in host memory but a table
+    its layer looks rows up in (`LOOKUP_TABLES`)."""
+    return any(on_host(leaf) and not _looked_up(at)
                for at, leaf in jax.tree_util.tree_leaves_with_path(params))
 
 
-def _looked_up(at: tuple, leaf: jax.Array, path: Sequence[str]) -> bool:
-    """Whether `leaf`, at `at` of the parameters of the module at `path`, is a table read by its rows
-    (`dew.nn.sharding.looked_up`), which stays in host memory and sends those rows alone (`rows_at`)."""
-    from .sharding import looked_up
+def _looked_up(at: tuple) -> bool:
+    """Whether the parameter at `at` is a table read by its rows (`LOOKUP_TABLES`), which stays in host memory
+    and sends those rows alone (`rows_at`)."""
+    from .sharding import parameter_path
 
-    names = (str(getattr(entry, "key", getattr(entry, "name", entry))) for entry in at)
-    return looked_up(("params", *path, *names), leaf.ndim)
+    names = parameter_path(at)
+    return any(names[-len(table):] == table for table in LOOKUP_TABLES)
 
 
-def fetched_layer(variables, path: Sequence[str] = ()):
-    """The read-only `variables` of the layer at `path` in device memory (`fetched`), but its tables read by
-    their rows, each where it lies (`_looked_up`)."""
+def fetched_layer(variables):
+    """A layer's read-only `variables` in device memory (`fetched`), but its table read by its rows, which
+    stays where it lies (`LOOKUP_TABLES`)."""
     return {collection: jax.tree_util.tree_map_with_path(
-        lambda at, leaf: leaf if on_host(leaf) and _looked_up(at, leaf, path) else fetched(leaf), tree)
+        lambda at, leaf: leaf if _looked_up(at) else fetched(leaf), tree)
         if collection == "params" else fetched(tree) for collection, tree in variables.items()}
 
 
@@ -130,8 +135,8 @@ def rows_at(table: jax.Array, ids: jax.Array) -> jax.Array:
     host, count = jax.memory.Space.Host, math.prod(table.shape[:-1])
     places = jnp.where(ids < 0, ids + count, ids)
     real = (places >= 0) & (places < count)
-    gathered = compute_on(functools.partial(taken, mode="clip"), compute_type="device_host",
-                          out_memory_spaces=host)
+    on_the_host = compute_on(compute_type="device_host", out_memory_spaces=host)
+    gathered = on_the_host(functools.partial(taken, mode="clip"))
     rows = fetched(gathered(table, jax.device_put(jnp.where(real, places, 0), host)))
     return jnp.where(real[..., None], rows, jnp.nan)
 
