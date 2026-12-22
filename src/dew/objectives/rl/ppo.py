@@ -4,7 +4,7 @@ import contextlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -220,9 +220,6 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     # critic (`_critic_scores`).
     passes_progress = True
     _model_part = "policy"
-    undelegated: ClassVar[Mapping[str, str]] = {}
-    """The capabilities its actor states that it answers by no delegation, each with its reason (row
-    17565)."""
 
     def __init__(self, model, seq_len: int, *, critic: nn.Module,
                  value_coefficient: float = .5, value_clip: float = .2,

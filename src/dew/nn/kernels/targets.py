@@ -314,10 +314,6 @@ class GpuTarget(_facts.TargetView):
         return self._rime_handle.reference_workspace()
 
     @property
-    def tensor_rates(self) -> Mapping[str, int]:
-        return self.architecture.tensor_rates
-
-    @property
     def wgmma(self) -> bool:
         return self.architecture.wgmma
 

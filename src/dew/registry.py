@@ -380,15 +380,6 @@ class Aliases[T: Callable[..., Any], Built](Mapping[str, T]):
         return next((alias for alias, held in self.paths.items() if held == path and alias in self._own),
                     path)
 
-    def alias_of(self, member: Importable) -> str:
-        """The alias of `member`, for a run's human-readable name; KeyError
-        for a class this kind has no alias for."""
-        path = import_path(member)
-        for name, held in self.paths.items():
-            if held == path:
-                return name
-        raise KeyError(f"{path} has no {self.kind} alias")
-
     def build(self, name: str, record: Mapping[str, object] = NO_RECORD, /,
               **fields: Configured) -> Built:
         """Construct the member an alias or import path names, from a record, keyword fields, or both.

@@ -580,13 +580,10 @@ class Asynchronous:
             wait(live, return_when=FIRST_COMPLETED)
 
     def rescores_for(self, actor: GRPOObjective | None, *, support: bool = False) -> bool:
-        """Asynchronous lagged draws always rescore under the trainer's current policy."""
+        """The packed rows are always rescored under the step's objective at its weights (`scored_rows`): a
+        lagged collection's calls drew from earlier weights, so their likelihoods are the behavior policy's."""
         del actor, support
         return True
-
-    rescores = True
-    """The packed rows are rescored under the step's objective at its weights (`scored_rows`): a lagged
-    collection's calls drew from earlier weights, so their likelihoods are the behavior policy's."""
 
 
 def scored_rows(objective: GRPOObjective, variables: Variables, packed: Mapping[str, np.ndarray],
@@ -1241,8 +1238,8 @@ class RolloutScheduler:
         reference = scored_rows(objective, frozen, packed, Progress(state.updates), subtree=subtree)
         calls = None if rollouts is None else SampledCalls(packed)
         ratios = None if calls is None else calls.sampled_ratios(reference)
-        shaping = (None if calls is None or not self.estimates_advantages
-                   else calls.penalties(rollouts or (), reference, objective.reward_kl, ratios=ratios))
+        shaping = (None if calls is None or ratios is None or not self.estimates_advantages
+                   else calls.penalties(rollouts or (), ratios, objective.reward_kl))
         whitening = (self._whitening(mesh, rollouts or [], shaping)
                      if self.estimates_advantages and self.estimator == "global" else None)
 
