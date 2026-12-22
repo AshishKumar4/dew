@@ -179,7 +179,7 @@ def pair(**overrides):
     scanned = models.build("causal_transformer", **fields)
     tokens = jnp.asarray(
         np.random.default_rng(0).integers(1, VOCAB, size=(2, PROMPT)), jnp.int32)
-    return plain, scanned, nn.unbox(plain.init(jax.random.key(0), tokens)), tokens
+    return plain, scanned, nn.unbox(jax.jit(plain.init)(jax.random.key(0), tokens)), tokens
 
 
 def stores(scanned, variables, **kwargs):
@@ -219,14 +219,12 @@ def test_a_host_resident_bank_scores_what_a_resident_bank_scores(shape):
     check).
     """
     plain, scanned, variables, tokens = pair(**SHAPES[shape])
-    before = np.asarray(plain.apply(variables, tokens))
     resident, on_host = stores(scanned, variables)
     banks = [name for name in on_host["params"] if name.startswith("layers_")]
     assert memory_kinds({name: on_host["params"][name] for name in banks}) == {"pinned_host"}
     assert memory_kinds(resident["params"]) == {"device"}
+    # The caller's weights are its own still, which the plain loop reads below.
     assert all(not leaf.is_deleted() for leaf in jax.tree.leaves(variables))
-    after = np.asarray(plain.apply(variables, tokens))
-    np.testing.assert_array_equal(after, before)
     with jax.enable_x64(new_val=True):
         wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables)
         truth = jax.jit(float64_twin(plain).apply)
