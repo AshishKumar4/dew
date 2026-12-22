@@ -21,16 +21,7 @@ from jax.extend.core import Primitive
 from reference_error import assert_as_exact
 
 from dew import algebra
-from dew._rime.algebra import (
-    Affine,
-    Chunk,
-    Term,
-    Token,
-    TypedJobBuilder,
-    decode_checked_dag,
-    func_id,
-    rel_id,
-)
+from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
 from dew.algebra import (
     carry,
     cost,

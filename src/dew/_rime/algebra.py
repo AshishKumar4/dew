@@ -236,35 +236,6 @@ class AlgebraNode:
         return f"({self.op} {' '.join(parts)})"
 
 
-def _term_arg(value: Term) -> Term:
-    if not isinstance(value, Term):
-        raise TypeError(f"expected Term argument, got {type(value).__name__}")
-    return value
-
-
-def _int_arg(value: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"expected int argument, got {type(value).__name__}")
-    return int(value)
-
-
-def _str_arg(value: str) -> str:
-    if not isinstance(value, str):
-        raise TypeError(f"expected str argument, got {type(value).__name__}")
-    return value
-
-
-def _axes_arg(axes: Sequence[int]) -> tuple[int, ...]:
-    if isinstance(axes, (str, bytes)) or not isinstance(axes, Sequence):
-        raise TypeError(f"expected int sequence for axes, got {type(axes).__name__}")
-    out: list[int] = []
-    for axis in axes:
-        if isinstance(axis, bool) or not isinstance(axis, int):
-            raise TypeError(f"expected int axis, got {type(axis).__name__}")
-        out.append(int(axis))
-    return tuple(out)
-
-
 class Term(AlgebraNode):
     """Native DAG representation of Dew's `Term` sort."""
 
@@ -273,74 +244,74 @@ class Term(AlgebraNode):
     @classmethod
     @_ctor("TermLeaf")
     def leaf(cls, index: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return cls, (_int_arg(index),)
+        return cls, (index,)
 
     @classmethod
     @_ctor("TermLiteral")
     def literal(cls, index: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return cls, (_int_arg(index),)
+        return cls, (index,)
 
     @classmethod
     @_ctor("TermBundle")
     def bundle(cls, roots: Iterable[Term]) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return cls, (tuple(_term_arg(r) for r in roots),)
+        return cls, (tuple(roots),)
 
     @_ctor("TermBinary")
     def binary(self, name: str, other: Term, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _str_arg(name), _term_arg(other), _int_arg(params))
+        return Term, (self, name, other, params)
 
     @_ctor("TermCompare")
     def compare(self, name: str, other: Term, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _str_arg(name), _term_arg(other), _int_arg(params))
+        return Term, (self, name, other, params)
 
     @_ctor("TermUnary")
     def unary(self, name: str, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _str_arg(name), _int_arg(params))
+        return Term, (self, name, params)
 
     @_ctor("TermSelect")
     def select(self, false_val: Term, true_val: Term) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _term_arg(false_val), _term_arg(true_val))
+        return Term, (self, false_val, true_val)
 
     @_ctor("TermClamp")
     def clamp(self, operand: Term, upper: Term) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _term_arg(operand), _term_arg(upper))
+        return Term, (self, operand, upper)
 
     @_ctor("TermConvert")
     def convert(self, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _int_arg(params))
+        return Term, (self, params)
 
     @_ctor("TermShaped")
     def shaped(self, name: str, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _str_arg(name), _int_arg(params))
+        return Term, (self, name, params)
 
     @_ctor("TermReduce")
     def reduce(self, monoid: str, axes: Sequence[int], params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _str_arg(monoid), _axes_arg(axes), _int_arg(params))
+        return Term, (self, monoid, tuple(axes), params)
 
     @_ctor("TermDot")
     def dot(self, other: Term, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _term_arg(other), _int_arg(params))
+        return Term, (self, other, params)
 
     @classmethod
     @_ctor("TermState")
     def state(cls, index: int, side: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return cls, (_int_arg(index), _int_arg(side))
+        return cls, (index, side)
 
     @_ctor("TermHeld")
     def held(self, side: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _int_arg(side))
+        return Term, (self, side)
 
     @_ctor("TermStepped")
     def stepped(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self),)
+        return Term, (self,)
 
     @_ctor("TermMerged")
     def merged(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self),)
+        return Term, (self,)
 
     @_ctor("TermFinished")
     def finished(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self),)
+        return Term, (self,)
 
 
 class Token(AlgebraNode):
