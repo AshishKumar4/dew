@@ -120,7 +120,7 @@ def _parameter_specs(parameters, parameter_axes: Sequence[LogicalAxes], manual: 
 def over_experts(axes: LogicalAxes) -> bool:
     """Whether a parameter of logical `axes` holds one entry for each expert, which an exchange's devices
     split: a bank's, its biases', an adapter's factors'; not the matrices an adapter keeps of some experts
-    (`expert_updates.Kept`), which every device reads whole."""
+    (`kept_slices.Kept`), which every device reads whole."""
     return axes[:1] == ('exp',)
 
 

@@ -579,23 +579,28 @@ def test_a_scanned_decode_reads_each_layers_trained_expert_as_its_merge_holds_it
 
 
 @pytest.mark.usefixtures("scanned_stacks")
-def test_a_scanned_decode_of_trained_experts_reads_its_banks_where_they_lie():
-    """A scanned decode step of an adapter training one expert of each layer's gate bank whole, compiled for
-    a B300: one paired launch reads the gate's and the up's stacks of every layer in place, as the base's
-    step does, and no instruction makes a layer's bank (setting the trained expert into its layer's bank
-    copied every expert of it a token, and ran the pair apart)."""
+@pytest.mark.parametrize("trained", ["gate_proj", "down_proj"])
+def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its_base_does(trained):
+    """A scanned decode step of an adapter training one expert's gate or down matrix whole in each layer,
+    compiled for a B300: the launches reading the layers' stacks where they lie are the base step's, a paired
+    launch for a training step's kernels, the routed vectors of a draw and the fused product where one is
+    named, and no instruction makes a layer's bank (setting the trained expert into its layer's bank copied
+    every expert of it a token; an update of one projection's rows ran the layer's three apart, a draw's
+    routed vectors and a named fused product refused)."""
     from kernel_compile import _device, compiling_for
     from model_support import allocated_cache
 
     from dew.interop.streaming import WeightLayout
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_launches
+    from dew.nn.moe import inference_exchanges
     from dew.telemetry import hlo
 
     layers, experts, width, hidden = 2, 4, 256, 512
     model = CausalTransformer(vocab_size=64, emb_features=width, num_layers=layers, num_heads=4,
-                              mlp_features=hidden, max_seq_len=64, dtype=jnp.bfloat16,
+                              mlp_features=hidden, max_seq_len=64, dtype=jnp.bfloat16, tie_embeddings=False,
                               mixture=Mixture(experts=experts, top_k=2))
     variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), nn.unbox(
         jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 2), jnp.int32))))
@@ -605,25 +610,113 @@ def test_a_scanned_decode_of_trained_experts_reads_its_banks_where_they_lie():
         expert_index=expert)
         for layer in range(layers) for expert in range(experts)
         for name, shape in (("gate_proj", (hidden, width)), ("down_proj", (width, hidden)))}
-    adapter = LoRA(rank=2, modules=("down_proj",), trained=("experts.3.gate_proj",)).apply(
+    layouts["lm_head"] = WeightLayout("lm_head.weight", (("params", "lm_head", "kernel"),), (64, width),
+                                      (1, 0))
+    adapter = LoRA(rank=2, modules=("lm_head",), trained=(f"experts.3.{trained}",)).apply(
         model, variables, key=0, layouts=layouts)
-
-    def step(variables, cache, ids):
-        return adapter.model.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])
-
-    held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), adapter.variables)
-    cache = jax.eval_shape(lambda tree: allocated_cache(adapter.model, tree, 1), held)
-    with compiling_for("sm103", _device("sm103")):
-        lowered = jax.jit(step).trace(held, cache, jax.ShapeDtypeStruct((1, 1), jnp.int32)).lower()
-        compiled = lowered.compile()
     # Every layer's experts one stack, read at the iteration's layer.
-    stack = ((layers * experts, width, hidden), "bf16")
-    assert any(call.signature[0].count(stack) == 2 for call, _ in kernel_launches(lowered))
-    views = {"parameter", "bitcast", "get-tuple-element"}
-    made = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
-            if each.opcode not in views
-            and sorted(size for size in each.proto.shape.dimensions if size > 1) == [experts, width, hidden]]
-    assert not made, [each.name for each in made]
+    sides = ((width, hidden), (hidden, width))
+
+    def lowered(model, variables):
+        def step(variables, cache, ids):
+            return model.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+        held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), variables)
+        cache = jax.eval_shape(lambda tree: allocated_cache(model, tree, 1), held)
+        return jax.jit(step).trace(held, cache, jax.ShapeDtypeStruct((1, 1), jnp.int32)).lower()
+
+    def reading(program):
+        """The launches of `program` that read a stack in place, each with how many it reads."""
+        read = ((call.name, sum(shape[-2:] in sides and np.prod(shape[:-2]) == layers * experts
+                                for shape, _ in call.signature[0])) for call, _ in kernel_launches(program))
+        return sorted(each for each in read if each[1])
+
+    found = []
+    for steps in (contextlib.nullcontext, inference_exchanges, lambda: generation.chosen(gated_mlp="fused")):
+        with compiling_for("sm103", _device("sm103")), steps():
+            adapted = lowered(adapter.model, adapter.variables)
+            found.append(reading(lowered(model, variables)))
+            assert found[-1] and reading(adapted) == found[-1]
+            compiled = adapted.compile()
+        views = {"parameter", "bitcast", "get-tuple-element"}
+        made = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
+                if each.opcode not in views and sorted(size for size in each.proto.shape.dimensions
+                                                       if size > 1) == [experts, width, hidden]]
+        assert not made, [each.name for each in made]
+    # Three kernels: a training step's, a draw's and the one named.
+    assert len(set(map(tuple, found))) == len(found)
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_routed_vectors_read_an_adapters_own_experts_as_a_bank_holding_them_does(stacked):
+    """A draw's routed vectors over banks beside the experts an adapter trains whole, two experts' gates, one
+    of them its up too, and no down: each route through its own expert's matrices is what banks holding those
+    matrices give, a route dropped among them, interpreted for a B300 (a kept expert sent every route of its
+    layer to the grouped products)."""
+    from dew.nn.kept_slices import Kept, KeptSite
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates.gemm import routed_vectors
+
+    experts, width, hidden, bf = 8, 32, 48, jnp.bfloat16
+    rng = np.random.default_rng(19323)
+
+    def drawn(*shape):
+        return jnp.asarray(rng.integers(-2, 3, shape), bf)
+
+    lead = (2,) if stacked else ()
+    banks = (*(drawn(*lead, experts, width, hidden) for _ in range(2)), drawn(*lead, experts, hidden, width))
+    kept = (Kept((1, 5), drawn(2, width, hidden)), Kept((5,), drawn(1, width, hidden)), None)
+    site = KeptSite.of(kept, experts)
+    layer = jnp.int32(1) if stacked else None
+    own = [bank[1] if stacked else bank for bank in banks]
+    held = tuple(bank if each is None else bank.at[jnp.asarray(each.indices)].set(each.values)
+                 for bank, each in zip(own, kept, strict=True))
+    trained = site.banks(own, [each.values for each in kept if each is not None], experts)
+    tokens, weights = drawn(1, width), jnp.asarray(rng.integers(1, 4, (1, 4)), jnp.float32)
+
+    def rows(ids, banks, layer, **own):
+        launch = routed_vectors.plan(tokens, banks, jnp.asarray([ids]), weights, None, layer,
+                                     activation="swiglu", limit=None, dropped=True, dtype=bf, precision=None,
+                                     **own)
+        assert launch is not None
+        return launch()
+
+    for ids in ([0, 1, 5, 8], [5, 2, 7, 1], [3, 4, 6, 0]):
+        with generation.assumed("sm103", interpreted=True):
+            np.testing.assert_array_equal(rows(ids, banks, layer, kept=(site, trained)),
+                                          rows(ids, held, None))
+
+
+@attending("reference")
+def test_an_adapters_slices_no_product_reads_or_two_tensors_disagree_on_are_refused(tmp_path):
+    """A leaf's slices an adapter would train alone, of a module that hands its reader none (GPT-OSS's experts
+    under a layout naming one expert's packed gate and up), refused as the model is first traced: the trained
+    slices were read by nothing. And a saved adapter whose tensors write one expert both in its whole bank and
+    alone loads where the two agree and is refused where they differ, no one of them dropped unread."""
+    source = ROOT / "tests" / "fixtures" / "hf" / "gpt-oss-tiny"
+    decoder = Pretrained.load(source, dtype="float32")
+    bank = ("params", "layers_0", "mlp", "experts", "gate_up_proj")
+    alone = lora.WeightLayout("experts.1.gate_up.weight", (bank,), _leaf(decoder.variables, bank).shape[1:],
+                              expert_index=1)
+    adapter = LoRA(rank=2, modules=("q_proj",), trained=("experts.1.gate_up",)).apply(
+        decoder.model, decoder.variables, key=0, layouts={**decoder.layouts, "experts.1.gate_up": alone})
+    with pytest.raises(ValueError):
+        jax.eval_shape(adapter.model.apply, adapter.variables, jnp.zeros((1, 2), jnp.int32))
+
+    decoder = Pretrained.load(MIXTRAL, dtype="float32")
+    layouts = _joined_inputs(decoder.layouts)
+    gates = ("params", "layers_0", "mlp", "experts", "gate_proj", "kernel")
+    layouts["layers.0.gates"] = lora.WeightLayout("layers.0.gates.weight", (gates,),
+                                                  _leaf(decoder.variables, gates).shape)
+    spec = LoRA(rank=2, modules=("w2",), trained=("layers.0.gates", "layers.0.block_sparse_moe.experts.3.wi"))
+    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=layouts)
+    adapter.save(adapter.variables, tmp_path)
+    LoRA.load(decoder.model, decoder.variables, tmp_path, layouts=layouts)
+    tensors = load_file(tmp_path / lora.PEFT_WEIGHTS)
+    ((joined, tensor),) = ((name, tensor) for name, tensor in tensors.items() if ".wi" in name)
+    save_file({**tensors, joined: tensor + 1.0}, tmp_path / lora.PEFT_WEIGHTS)
+    with pytest.raises(ValueError):
+        LoRA.load(decoder.model, decoder.variables, tmp_path, layouts=layouts)
 
 
 @attending("reference")

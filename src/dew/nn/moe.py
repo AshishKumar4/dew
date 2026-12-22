@@ -52,7 +52,7 @@ from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
-from dew.nn.expert_updates import Kept, KeptSite, LowRank, LowRankSite
+from dew.nn.expert_low_rank import LowRank, LowRankSite
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import narrower
@@ -105,6 +105,7 @@ from .expert_routes import (
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
+from .kept_slices import Kept, KeptSite, selected_axes
 from .kernels import formats, gemm, generation, projections
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, RouterCase, routed
@@ -1007,7 +1008,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
     `scatter`, `expert_projection`'s. `scales`, the gate's, up's and down's delayed-scaling NVFP4 tensor
     scales (`ExpertLinear.history`, row 12721) where a run's delayed recipe takes the experts, which runs
     them apart, and `noted`, what takes the down projection's rows (their gated product) as its recipe reads
-    them. `adapted(index, rows, out, scatter=None)` joins an adapter's updates to each projection's output
+    them. `adapted(index, rows, out, scatter=None)` adds an adapter's update to each projection's output
     (`ExpertProjection.updates`), which no pair, chain or fused product holds: those run apart."""
     compute, paired = _paired(x, gate, up, dtype)
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
@@ -1090,28 +1091,20 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
                      compute)
 
 
-def updated(out: jax.Array, x: jax.Array | Gathered | formats.MxFp8, updates: Iterable[Kept | LowRank],
-            sizes: jax.Array, dtype: Dtype, implementation: str, precision: PrecisionLike, *,
-            scatter: jax.Array | None = None, tensor_scale: jax.Array | None = None) -> jax.Array:
-    """`out`, an expert bank's product (`expert_projection`) of the rows `x`, with an adapter's `updates` of
-    it joined in turn, each output row where `scatter` places the product's: the rows routed to experts it
-    trains whole through their own matrices, as the bank's product runs them (its recipe's, at its
-    `tensor_scale`), and a low-rank update of the same rows, its factors' products no recipe's, its
-    dropout's rows whole."""
-    def project(rows, matrices: jax.Array, scatter: jax.Array | None = None, *, sizes: jax.Array = sizes,
-                recipe: bool = False, tensor_scale: jax.Array | None = None) -> jax.Array:
-        return expert_projection(rows, matrices, sizes, dtype, implementation, precision, scatter=scatter,
-                                 recipe=recipe, tensor_scale=tensor_scale)
+def low_rank_added(out: jax.Array, x: jax.Array | Gathered | formats.MxFp8, update: LowRank | None,
+                   sizes: jax.Array, dtype: Dtype, implementation: str, precision: PrecisionLike,
+                   scatter: jax.Array | None = None) -> jax.Array:
+    """`out`, an expert bank's product (`expert_projection`) of the rows `x`, with an adapter's low-rank
+    `update` of the same rows added where given, each output row where `scatter` places the product's: its
+    factors' products no recipe's, read as stored, its dropout's rows whole."""
+    if update is None:
+        return out
 
-    for update in updates:
-        if isinstance(update, Kept):
-            own = update.routed(sizes, out.shape[0])
-            projected = project(_rows_at(x, jnp.minimum(own.rows, out.shape[0] - 1)), update.matrices,
-                                sizes=own.sizes, recipe=True, tensor_scale=tensor_scale)
-            out = own.placed(out, projected, scatter)
-        else:
-            out = update.added(out, x if update.key is None else _whole_rows(x, dtype), project, scatter)
-    return out
+    def project(rows, factor: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
+        return expert_projection(rows, factor, sizes, dtype, implementation, precision, scatter=scatter,
+                                 recipe=False)
+
+    return update.added(out, x if update.key is None else _whole_rows(x, dtype), project, scatter)
 
 
 def _rows_at(x: jax.Array | Gathered | formats.MxFp8, index: jax.Array
@@ -1364,9 +1357,17 @@ class ExpertLinear(nn.Module):
             self.history = (None if isinstance(self.kernel, formats.NvFp4)
                             else amax_history(self, 'amax_history', (self.in_features, self.features)))
 
-    def updates(self) -> tuple[Kept | LowRank, ...]:
-        """An adapter's updates of this bank's products (`dew.lora`, `expert_updates`), in turn."""
-        return ()
+    def low_rank(self) -> LowRank | None:
+        """An adapter's update of this bank's products (`dew.lora`, `expert_low_rank`); None for none."""
+        return None
+
+    def stacked(self) -> tuple[jax.Array | formats.NvFp4 | Layered, LogicalAxes | None]:
+        """The bank and its logical axes (`kept_slices.StackedLeaf`)."""
+        return self.kernel, self.kernel_axes
+
+    def kept(self) -> Kept | None:
+        """The experts of this bank an adapter trains whole (`dew.lora`, `kept_slices`); None for none."""
+        return None
 
 
 type Projected = tuple[jax.Array, tuple[jax.Array, ...]]
@@ -2051,6 +2052,30 @@ def _exchange_combined[Parameters](
     return combined.reshape(*x.shape[:-1], combined.shape[-1]), observed
 
 
+def beside_kept(project: Callable[..., Projected], own_project: Callable[..., Projected], kept: KeptSite,
+                kernels: int, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
+                ids: jax.Array, parameters: tuple) -> Projected:
+    """`project`'s projection of dispatched rows, those routed to the experts an adapter trains whole
+    `own_project`'s through their own matrices (`kept_slices`), in their places before any combine
+    (`Combined`). `parameters` are `project`'s, its first `kernels` its banks, then the adapter's matrices;
+    `own_project` reads the kept experts' rows of each, a scalar (a tensor scale, a dropout's key) as it
+    is."""
+    cut, own = len(parameters) - kept.matrices, sizes.shape[0]
+    plain = parameters[:cut]
+    slots = tokens.slots if isinstance(tokens, Gathered) else None
+    landed = None if isinstance(slots, Combined) else slots
+    out, observed = project(tokens._replace(slots=landed) if isinstance(tokens, Gathered) else tokens,
+                            sizes, ids, plain)
+    rows = kept.routed(sizes, out.shape[0])
+    selected = (*kept.banks(plain[:kernels], parameters[cut:], own),
+                *(kept.selected(leaf, own) if leaf.ndim else leaf for leaf in plain[kernels:]))
+    trained, noted = own_project(_rows_at(tokens, jnp.minimum(rows.rows, out.shape[0] - 1)), rows.sizes, ids,
+                                 selected)
+    out = rows.placed(out, trained, landed)
+    return (_scattered(out, slots) if isinstance(slots, Combined) else out,
+            tuple(map(jnp.maximum, observed, noted)))
+
+
 @dataclasses.dataclass(frozen=True)
 class ExpertProjection:
     """`ExpertMLP`'s projections of its dispatched rows (`expert_dispatch`'s `project`), a record of what
@@ -2067,8 +2092,10 @@ class ExpertProjection:
     swiglu_limit: float | None
     dtype: Dtype
     delayed: tuple[bool, ...]
-    updates: tuple[tuple[KeptSite | LowRankSite, ...], ...] = ()
-    """Each projection's adapter updates (`ExpertLinear.updates`), their leaves past the scales."""
+    updates: tuple[LowRankSite | None, ...] = ()
+    """Each projection's adapter update (`ExpertLinear.low_rank`), its factors past the scales."""
+    kept: KeptSite | None = None
+    """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
     contiguous: bool = False
     """Whether its banks lie depth-contiguous (a server's), each product reading them so (`_laid`)."""
     accepts_mxfp8: ClassVar[bool] = True
@@ -2082,7 +2109,7 @@ class ExpertProjection:
                 or separate_activation(self.activation)
                 or self.activation not in ('swiglu', 'geglu', 'relu2')):
             return None
-        kernels = _one_layer(parameters)
+        kernels = _one_layer(parameters[:len(self.delayed)])
         stacked = isinstance(kernels[0], Layered)
         if any(isinstance(w, Layered) != stacked for w in kernels):
             return None
@@ -2090,20 +2117,26 @@ class ExpertProjection:
         banks = tuple(w.stack if stacked else w for w in kernels)
         if any(isinstance(w, formats.NvFp4) or _recipe_takes_experts(w) for w in banks):
             return None
+        kept = None if self.kept is None else (
+            self.kept, self.kept.banks(kernels, parameters[len(self.delayed):], self.kept.count))
         return routed_vectors.plan(tokens, banks, ids, weights, initial, layer, activation=self.activation,
                                    limit=self.swiglu_limit, dropped=dropped, precision=self.precision,
-                                   dtype=jnp.dtype(self.dtype), contiguous=self.contiguous)
+                                   dtype=jnp.dtype(self.dtype), contiguous=self.contiguous, kept=kept)
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
-                 _expert_ids: jax.Array, parameters: tuple) -> Projected:
+                 expert_ids: jax.Array, parameters: tuple) -> Projected:
+        if self.kept is not None:
+            plain = dataclasses.replace(self, kept=None)
+            return beside_kept(plain, dataclasses.replace(plain, contiguous=False), self.kept,
+                               len(self.delayed), tokens, sizes, expert_ids, parameters)
         kernels = _one_layer(parameters[:len(self.delayed)])
         held = iter(parameters[len(self.delayed):])
         # Each projection's delayed-scaling tensor scale, and the largest magnitude among the rows it
         # quantizes for each holding one, the dispatch's to return (`Projected`): the gate and up
         # projections' its rows', the down projection's its hidden rows'.
         scales = tuple(next(held) if delayed else None for delayed in self.delayed)
-        updates = (tuple(tuple(site.bound(held) for site in sites) for sites in self.updates)
-                   if self.updates else ((),) * len(self.delayed))
+        updates = (tuple(None if site is None else site.bound(held) for site in self.updates)
+                   if self.updates else (None,) * len(self.delayed))
         hidden_rows: list[jax.Array] = []
 
         def observed() -> tuple[jax.Array, ...]:
@@ -2122,8 +2155,8 @@ class ExpertProjection:
                 tensor_scale=tensor_scale, contiguous=self.contiguous))
 
         def adapted(index: int, x, out: jax.Array, scatter: jax.Array | None = None) -> jax.Array:
-            return updated(out, x, updates[index], sizes, self.dtype, self.implementation, self.precision,
-                           scatter=scatter, tensor_scale=scales[index])
+            return low_rank_added(out, x, updates[index], sizes, self.dtype, self.implementation,
+                                  self.precision, scatter)
 
         # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
         slots = tokens.slots if isinstance(tokens, Gathered) else None
@@ -2139,7 +2172,7 @@ class ExpertProjection:
             def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
                 return linear(hidden_rows[0], kernels[1], landed, down_scale)
 
-            out = (down_rows(slots) if not updates[1]
+            out = (down_rows(slots) if updates[1] is None
                    else adapted_rows(adapted, 1, hidden_rows[0], down_rows, slots))
             return checkpoint_name(out, Residual.DOWN_PROJ), observed()
         # The gate and up projections read the same rows: one paired product, their gated product its
@@ -2149,7 +2182,7 @@ class ExpertProjection:
             tokens, gate, up, down, sizes, self.dtype, self.implementation, self.precision, self.activation,
             self.swiglu_limit, slots, scales=scales if any(self.delayed) else None,
             noted=hidden_rows.append if self.delayed[-1] else None, contiguous=self.contiguous,
-            adapted=adapted if any(updates) else None), Residual.DOWN_PROJ)
+            adapted=adapted if any(update is not None for update in updates) else None), Residual.DOWN_PROJ)
         return out, observed()
 
 
@@ -2261,24 +2294,29 @@ class ExpertMLP(nn.Module):
                         if narrowed_before_dispatch(kernel, compute) else kernel
                         for name, kernel in zip(names, kernels, strict=True))
         histories = tuple(layer.history for layer in self._projections())
-        # Each projection's adapter updates (`ExpertLinear.updates`), their leaves carried after the scales.
-        updates = tuple(layer.updates() for layer in self._projections())
-        held = [update for each in updates for update in each]
+        # Each projection's adapter update (`ExpertLinear.low_rank`), its factors carried after the scales,
+        # and the experts it trains whole (`ExpertLinear.kept`), their matrices last.
+        updates = tuple(layer.low_rank() for layer in self._projections())
+        held = [update for update in updates if update is not None]
+        kept = tuple(layer.kept() for layer in self._projections())
         contiguous = all(projections.depth_contiguous(projections.kernel_path(getattr(self, name)))
                          for name in names)
         project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,
                                    compute, tuple(history is not None for history in histories),
-                                   tuple(tuple(update.site for update in each) for each in updates)
-                                   if held else (), contiguous)
+                                   tuple(None if update is None else update.site for update in updates)
+                                   if held else (), KeptSite.of(kept, self.num_experts), contiguous)
         scales = delayed_scales(histories)
         joined = (initial if initial is not None and not self.scale_inputs
                   and initial.dtype == jnp.dtype(compute) else None)
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
         axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
                   for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales),
-                *(axes for each, name in zip(updates, names, strict=True) for update in each
-                  for axes in update.axes(EXPERT_AXES[name])))
-        factors = tuple(leaf for update in held for leaf in update.leaves())
+                *(axes for update, name in zip(updates, names, strict=True) if update is not None
+                  for axes in update.axes(EXPERT_AXES[name])),
+                *(selected_axes(EXPERT_AXES[name])
+                  for own, name in zip(kept, names, strict=True) if own is not None))
+        factors = (*(leaf for update in held for leaf in update.leaves()),
+                   *(own.values for own in kept if own is not None))
         slots, observed = expert_dispatch(
             project, x, indices, (*kernels, *scales, *factors), axes, num_experts=self.num_experts,
             dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,

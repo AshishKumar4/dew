@@ -66,7 +66,7 @@ if TYPE_CHECKING:
     from dew.nn.cross_pass import CrossPass
     from dew.nn.dex import DifferentialExtension
     from dew.nn.dit import TextContext
-    from dew.nn.expert_updates import Kept, LowRank
+    from dew.nn.expert_low_rank import LowRank
     from dew.nn.flops import ConditionWork
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.inputs import DenoisingCondition
@@ -1766,16 +1766,16 @@ class TimeScaled(Protocol):
 @runtime_checkable
 class ExpertBank(Protocol):
     """A bank of one matrix an expert (`dew.nn.moe.ExpertLinear`), `[num_experts, in_features, features]`
-    over its `kernel_axes`, whose layer's dispatch joins an adapter's updates to each of its grouped products:
-    its `updates`, which an adapter over the bank answers with its factors and the experts it trains whole
-    (`dew.lora`), and none where no adapter does."""
+    over its `kernel_axes`, whose layer's dispatch adds an adapter's update to each of its grouped products:
+    its `low_rank`, which an adapter over the bank answers with its factors (`dew.lora`) and which is None
+    where none does."""
 
     num_experts: int
     in_features: int
     features: int
     kernel_axes: LogicalAxes | None
 
-    def updates(self) -> tuple[Kept | LowRank, ...]: ...
+    def low_rank(self) -> LowRank | None: ...
 
 
 @runtime_checkable
