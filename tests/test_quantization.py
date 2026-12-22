@@ -17,9 +17,9 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
+from lane_environment import without_flags
 from arm_store import ShapedAlike
 from flax import linen as nn
-from lane_environment import without_flags
 from model_support import attending, compiled_apply, float64_twin, initialized, parameter_loss
 from reference_error import as_given, assert_as_exact, dew_path, widened, with_gradients
 from token_support import token_rows
