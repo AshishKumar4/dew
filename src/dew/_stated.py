@@ -6,7 +6,7 @@ and what holds a data step's own code (`dew.data.plan.StepIdentity`), which read
 This module owns the Python reflection and policy boundary (modules, MROs, closures, bytecode reads,
 generated fields, `known`/`installed`/`_ENTRY` contexts, and `Unestablished` refusals) using an explicit
 iterative stack (no host recursion depth limit). Graph interning, SCC decomposition, acyclic Merkle DAG
-hashing, and local-ordinal cyclic topology encoding run in Rime (`dew._rime.CanonSession`) in O(V + E + B).
+hashing, and local-ordinal cyclic topology encoding run in Rime (`rime.CanonSession`) in O(V + E + B).
 """
 
 from __future__ import annotations
@@ -29,18 +29,19 @@ from typing import Literal
 import jax
 import jax.extend
 import numpy as np
+import rime as _rime
 from jax._src.named_sharding import UNSPECIFIED
 from jax.core import Tracer
 from jax.experimental.layout import Format, Layout
 from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
-from dew import _hashing, _rime, _sources
+from dew import _hashing, _sources
 from dew._canonical import Graph, Marker, canonical as legacy_canonical, whole as written_whole
 from dew._records import JSON
-from dew._rime import NODE_KINDS as _NK, facts as _rime_facts
+from dew._rime import facts as _rime_facts
 
-_RIME_VALUE_TYPES = _rime_facts.VALUE_TYPES
+_RIME_VALUE_TYPES, _NK = _rime_facts.VALUE_TYPES, _rime.NODE_KINDS
 
 
 class Unestablished(ValueError):
@@ -433,7 +434,8 @@ def _reads_synthetic(
 ) -> _Synthetic:
     named = function.__qualname__
     library = library_function(function)
-    cells, read = _sources.function_reads(function)
+    # A library function's globals its module's digest states: its cells alone are read.
+    cells, read = (_sources.closed_over(function), {}) if library else _sources.function_reads(function)
     children: list = []
     for name, cell_val in sorted(cells.items()):
         if library and type(cell_val) is object:
@@ -495,6 +497,52 @@ def _pytreedef_synthetic(tree, at: str, entry: tuple[type | None, frozenset[str]
         *((child, at, entry) for child in tree.children()),
     ]
     return _Synthetic(_NK.TREE_NODE, b"", children)
+
+
+_TOLD = frozenset({_Synthetic, _Sentinel, str, int, bool, float, type(None)})
+"""The exact types a walk's first check states (`_CanonWalker._visit_scalar_or_array`): most of its nodes."""
+
+_CONTAINERS = frozenset({tuple, list, dict, set, frozenset})
+"""Python's own containers, whose instances hold no attribute of their own, so no check for a function, a
+module or a wrapper answers for one: stated by their members at once."""
+
+_RECORDS: weakref.WeakKeyDictionary[type, list[str] | None] = weakref.WeakKeyDictionary()
+"""What `_record_fields` found of each class it was asked of."""
+
+
+def _record_fields(kind: type) -> list[str] | None:
+    """The names of the fields that state an instance of `kind`, a class a generator made
+    (`_sources.generated`), read once a class; None where a check the walk makes before a record's may answer
+    for an instance: a subclass of a type stated otherwise, a Flax module (refused where bound), what JAX
+    takes for an array by its `aval`, or a class naming another or answering for attributes it does not
+    hold."""
+    try:
+        return _RECORDS[kind]
+    except KeyError:
+        pass
+    from dew.nn.kernels.options import OuterProgram
+
+    names = _sources.field_names(kind) if _sources.generated(kind) else None
+    # Flax is loaded where a module of its exists.
+    flax_module = sys.modules.get("flax.linen.module")
+    stated_otherwise = (np.generic, np.ndarray, np.dtype, Tracer, jax.Array, OuterProgram, PjitFunction,
+                        types.ModuleType, logging.Logger, types.FunctionType, type, tuple, list, set,
+                        frozenset, Mapping, functools.partial, types.MethodType, _rime_facts.TargetHandle,
+                        _rime_facts.TargetView, *_RIME_VALUE_TYPES,
+                        *(() if flax_module is None else (flax_module.Module,)))
+    answering = ("__wrapped__", "__qualname__", "__getattr__", "__getattribute__")
+    if names is not None and (issubclass(kind, stated_otherwise) or "aval" in names or hasattr(kind, "aval")
+                              or any(name in vars(held) for held in kind.__mro__[:-1] for name in answering)):
+        names = None
+    _RECORDS[kind] = names
+    return names
+
+
+def _names_another(value) -> bool:
+    """Whether an instance of a plain record's class was itself given the name or the function of another
+    (`functools.update_wrapper`), which the walk reads before its fields."""
+    held = getattr(value, "__dict__", None)
+    return held is not None and ("__wrapped__" in held or "__qualname__" in held)
 
 
 class _CanonWalker:
@@ -563,17 +611,17 @@ class _CanonWalker:
             nid = self.session.alloc_node(_NK.KNOWN_OVERRIDE, b"")
             self._push_children(nid, [(self.known[id(cur)], cur_at, entry)], use_known=False)
             return nid
-        if (leaf := _data_leaf(cur, cur_at)) is not None:
-            return self.session.alloc_node(leaf[0], leaf[1])
+        t_cur = type(cur)
+        if t_cur is str:
+            return self.session.alloc_node(_NK.STR, cur.encode())
         if cur is None:
             return self.session.alloc_node(_NK.NULL, b"")
-        t_cur = type(cur)
         if t_cur is bool:
             return self.session.alloc_node(_NK.BOOL, b"\x01" if cur else b"\x00")
         if t_cur is int:
             return self.session.alloc_node(_NK.INT, str(cur).encode())
-        if t_cur is str:
-            return self.session.alloc_node(_NK.STR, cur.encode())
+        if (leaf := _data_leaf(cur, cur_at)) is not None:
+            return self.session.alloc_node(leaf[0], leaf[1])
         if isinstance(cur, Tracer):
             raise Unestablished(f"{cur_at}: a value of a trace in progress")
         if isinstance(cur, jax.Array):
@@ -802,17 +850,27 @@ class _CanonWalker:
             payload = f"{type(cur).__module__}.{type(cur).__qualname__}\0{cur!r}".encode()
             return self.session.alloc_node(_NK.NATIVE, payload)
         if _sources.generated_instance(cur):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.RECORD, payload=b"")
-            if inserted:
-                rchildren = [
-                    (t_cur, cur_at, entry),
-                    *(_named_field(fname.encode(), getattr(cur, fname, None),
-                                   f"{cur_at}.{fname}", entry, cur_at)
-                      for fname in _sources.field_names(t_cur)),
-                ]
-                self._push_children(nid, rchildren, use_known=use_known)
-            return nid
+            return self._visit_record(cur, _sources.field_names(t_cur), cur_at, entry, use_known=use_known)
         return None
+
+    def _visit_record(
+        self,
+        cur,
+        names: list[str],
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        *,
+        use_known: bool,
+    ) -> int:
+        """An instance of a class a generator made, by its type and its fields `names`."""
+        nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.RECORD, payload=b"")
+        if inserted:
+            self._push_children(nid, [
+                (type(cur), cur_at, entry),
+                *(_named_field(name.encode(), getattr(cur, name, None), f"{cur_at}.{name}", entry, cur_at)
+                  for name in names),
+            ], use_known=use_known)
+        return nid
 
     def _visit_library_value(
         self,
@@ -895,7 +953,16 @@ class _CanonWalker:
                 self.session.set_children(node_id, slots)
                 continue
             _, cur, cur_at, entry, use_known, target_list, slot_idx = frame
-            nid = self._visit_scalar_or_array(cur, cur_at, entry, use_known=use_known)
+            kind, nid = type(cur), None
+            # A value whose type alone settles its case is stated by it at once; any other is asked each
+            # check in turn, and one `known` states is stated so first.
+            if kind not in _TOLD and not (use_known and id(cur) in self.known):
+                if kind in _CONTAINERS:
+                    nid = self._visit_container_or_callable(cur, cur_at, entry, use_known=use_known)
+                elif (names := _record_fields(kind)) is not None and not _names_another(cur):
+                    nid = self._visit_record(cur, names, cur_at, entry, use_known=use_known)
+            if nid is None:
+                nid = self._visit_scalar_or_array(cur, cur_at, entry, use_known=use_known)
             if nid is None:
                 nid = self._visit_program_or_code(cur, cur_at, entry, use_known=use_known)
             if nid is None:
@@ -1256,7 +1323,7 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
 def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
            whole: bool = False, legacy: Literal["whole", "shared"] | None = None) -> JSON:
     """`value` as a canonical versioned identity string (`canon:v4:<blake3>`) equal in every process that
-    holds an equal value, computed in `O(V + E + B)` via Rime (`dew._rime.CanonSession`).
+    holds an equal value, computed in `O(V + E + B)` via Rime (`rime.CanonSession`).
 
     With `whole` (or `legacy="whole"`), writes the legacy expanded JSON form (`dew._canonical.whole`) for
     pre-plan-18 data position resumption; with `legacy="shared"`, writes the plan-18 shared canonical JSON
