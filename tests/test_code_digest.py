@@ -663,8 +663,8 @@ class _Table:
 
 
 def test_a_value_is_stated_as_its_class_stands_then():
-    """What states a value is read of its class at each statement: a dataclass is stated by its fields until it
-    is registered as a mapping, and by its entries from then on, though its fields stated it before."""
+    """What states a value is read of its class at each statement: a dataclass is stated by its fields until
+    it is registered as a mapping, and by its entries from then on, though its fields stated it before."""
     from dew._stated import stated
 
     def told(read: int) -> object:
