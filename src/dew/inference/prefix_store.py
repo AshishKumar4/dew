@@ -267,14 +267,14 @@ class PrefixStore:
         once the block ends, or gone where it raises. It is held locked until it is published, that under the
         store's lock, so no server's eviction ever finds it free, as it finds one a crash left (`_live`)."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.ExitStack() as publishing, replacing(path, durable=False) as temporary:
-            with Unlocking(temporary, "r+") as file:
-                locked(file)
-                self._cleared(size, file)
-                writer = io.BufferedWriter(file)
-                yield writer
-                writer.detach()
-                publishing.enter_context(self._locked())
+        with (contextlib.ExitStack() as publishing, replacing(path, durable=False) as temporary,
+              Unlocking(temporary, "r+") as file):
+            locked(file)
+            self._cleared(size, file)
+            writer = io.BufferedWriter(file)
+            yield writer
+            writer.detach()
+            publishing.enter_context(self._locked())
 
     def _locked(self) -> FileLock:
         """The lock every server that shares the store counts and evicts under."""

@@ -16,7 +16,7 @@ import jax
 import numpy as np
 from jax.typing import DTypeLike
 
-from dew.batch import VALIDITY_FIELD
+from dew.batch import VALIDITY_FIELD, Settled
 from dew.inference.engine import Timed
 from dew.inference.pages import Pages, States
 from dew.inference.prefix_store import Entry, Fetch, next_read
@@ -283,7 +283,7 @@ class Row:
         19533: a submit read them, and waited out the program)."""
         if not self.unkeyed or isinstance(self.seed, int):
             return True
-        if not self.seed.is_ready():
+        if isinstance(self.seed, Settled) and not self.seed.is_ready():
             return False
         self.salt = hashlib.blake2b(self.salt + np.asarray(self.seed).tobytes(), digest_size=16).digest()
         self.unkeyed = False
