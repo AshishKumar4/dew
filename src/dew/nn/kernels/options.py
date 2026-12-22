@@ -1834,9 +1834,9 @@ def _told_unstated(names: tuple[str, ...]) -> None:
     """Warn, once a process, that kernels traced where the context variables `names` are set are priced and
     lowered afresh in each: no price states them (`price_context`), nor were they registered as none's
     (`dew._cache.outside_pricing`, a variable of Dew's)."""
-    _log.warning("kernels traced while the context variables %s are set are priced and lowered again in every "
-                 "process, as Dew cannot tell what a kernel reads of them: it costs compile time alone, no "
-                 "result, and a trace outside the code that sets them keeps its kernels", ", ".join(names))
+    _log.warning("kernels traced while the context variables %s are set are priced and lowered again in "
+                 "every process, as Dew cannot tell what a kernel reads of them: it costs compile time alone, "
+                 "no result, and a trace outside the code that sets them keeps its kernels", ", ".join(names))
 
 
 @functools.lru_cache(maxsize=64)

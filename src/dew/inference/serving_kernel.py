@@ -868,10 +868,10 @@ def _admitted_alone(model: nn.Module, params: Variables, pad_id: int, placement:
         assert ops.commit is not None and after.rebuilt is not None, "a mixed verify names the rows it admits"
         # A row that feeds nothing keeps its caches (`DecodeOps.commit`), its scores and its last state.
         ours = after.rebuilt[:, None]
-        decoder = dataclasses.replace(
-            ops.commit(decoder, after, jnp.zeros(held.shape, jnp.int32)), rebuilt=None,
-            logits=jnp.where(ours, after.logits, decoder.logits),
-            hidden=jnp.where(ours, after.hidden, decoder.hidden))
+        logits, hidden = jax.tree.map(lambda new, old: jnp.where(ours, new, old),
+                                      (after.logits, after.hidden), (decoder.logits, decoder.hidden))
+        decoder = dataclasses.replace(ops.commit(decoder, after, jnp.zeros(held.shape, jnp.int32)),
+                                      rebuilt=None, logits=logits, hidden=hidden)
     real = jnp.any(real_slots(admission.prompts.token_fields, admission.prompts.tokens.shape), axis=1)
     return _seated(state, decoder, real, admission, placement.groups)[0]
 
