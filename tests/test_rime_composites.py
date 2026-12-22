@@ -743,61 +743,9 @@ def _check_gdn64_model_decode(supported: bool) -> None:
         np.asarray(ref_ssd_h, np.float32).reshape(-1, 16), "mamba2_ssd_state", scaled=1e-4)
 
 
-def test_rime_supplied_total_fusion_decode_and_blend_contracts():
-    """Verify supplied-total consumer contract (including pinned rms_norm='rime'), native planner
-    capability across selectors (Sinkhorn hc_mult=12, 8192-expert router, 24-ch short_conv, 12-lane
-    memory_blend), FP32 64-wide GDN model decode routing, and shared memory-blend backward parity."""
+def _check_recurrence_step_and_blend(supported: bool) -> None:
     from dew.nn import linear, pass_rules
-    from dew.nn.kernels import generation, norm_swiglu, recurrence, router, selection, short_conv
-
-    supported = composites.rime_composites_supported()
-    with generation.assumed("sm103"):
-        x_spec = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
-        w_spec = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
-        assert norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
-        assert norm_swiglu.consumes_supplied_total("pallas", x_spec, w_spec, jnp.bfloat16)
-        assert not norm_swiglu.consumes_supplied_total("rime", x_spec, w_spec, jnp.bfloat16)
-        if supported:
-            with generation.chosen(rms_norm="rime"):
-                assert not norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
-                assert norm_swiglu.rms_kernel(
-                    "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == "rime"
-            col_x = jax.ShapeDtypeStruct((8, 4, 128), jnp.bfloat16)
-            col_pre = jax.ShapeDtypeStruct((8, 4), jnp.float32)
-            assert norm_swiglu.collapsed_rms_kernel(
-                "auto", col_x, col_pre, w_spec, jnp.bfloat16, fp32_statistics=True,
-                weight_first=True) != "rime"
-            assert norm_swiglu.gated_rms_kernel(
-                "auto", x_spec, x_spec, w_spec, jnp.bfloat16, "silu",
-                form="gate first, rounded") == "rime"
-
-        sk4 = jax.ShapeDtypeStruct((8, 4, 4), jnp.float32)
-        sk12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
-        assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) != "rime"
-        if supported:
-            assert norm_swiglu.sinkhorn_kernel("auto", sk4, 4) == "rime"
-            big_router = router.RouterCase(
-                whole=True, plain=True, experts=8192, top_k=8, dtype=np.dtype(np.float32))
-            assert selection.select(router.ROUTER, big_router).kernel == "rime"
-            narrow_conv = short_conv.ConvCase(
-                placed=False, whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16),
-                out=np.dtype(jnp.bfloat16), taps=4, parts=((24, None),), rime_fits=True)
-            assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
-            lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
-            mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
-            rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
-            tot12 = jax.ShapeDtypeStruct((8, 64), jnp.bfloat16)
-            assert norm_swiglu.blend_kernel("auto", lanes12, mix12, rate12, tot12) == "rime"
-
-        state64 = jax.ShapeDtypeStruct((2, 2, 64, 64), jnp.float32)
-        if supported:
-            assert linear.decode_kernel(state64, groups=2, fuses=True) == "rime"
-            assert linear.decode_kernel(state64, groups=2, fuses=False) == "rime"
-            assert linear.decode_kernel(state64, groups=2, fuses=True, tokens=4) != "rime"
-        else:
-            assert linear.decode_kernel(state64, groups=2, fuses=True) == "xla"
-
-    _check_gdn64_model_decode(supported)
+    from dew.nn.kernels import generation, norm_swiglu, recurrence
 
     hooks = linear.STEP
     batch_size, heads, key_dim, val_dim = 2, 2, 16, 16
@@ -865,3 +813,61 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
     for idx, (got, want) in enumerate(zip(pull_r(cotangent), pull_x(cotangent), strict=True)):
         assert_rows_near(
             np.asarray(got, np.float32), np.asarray(want, np.float32), f"blend_grad_{idx}", scaled=3e-2)
+
+
+def test_rime_supplied_total_fusion_decode_and_blend_contracts():
+    """Verify supplied-total consumer contract (including pinned rms_norm='rime'), native planner
+    capability across selectors (Sinkhorn hc_mult=12, 8192-expert router, 24-ch short_conv, 12-lane
+    memory_blend), FP32 64-wide GDN model decode routing, and shared memory-blend backward parity."""
+    from dew.nn import linear
+    from dew.nn.kernels import generation, norm_swiglu, router, selection, short_conv
+
+    supported = composites.rime_composites_supported()
+    with generation.assumed("sm103"):
+        x_spec = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
+        w_spec = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
+        assert norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
+        assert norm_swiglu.consumes_supplied_total("pallas", x_spec, w_spec, jnp.bfloat16)
+        assert not norm_swiglu.consumes_supplied_total("rime", x_spec, w_spec, jnp.bfloat16)
+        if supported:
+            with generation.chosen(rms_norm="rime"):
+                assert not norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
+                assert norm_swiglu.rms_kernel(
+                    "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == "rime"
+            col_x = jax.ShapeDtypeStruct((8, 4, 128), jnp.bfloat16)
+            col_pre = jax.ShapeDtypeStruct((8, 4), jnp.float32)
+            assert norm_swiglu.collapsed_rms_kernel(
+                "auto", col_x, col_pre, w_spec, jnp.bfloat16, fp32_statistics=True,
+                weight_first=True) != "rime"
+            assert norm_swiglu.gated_rms_kernel(
+                "auto", x_spec, x_spec, w_spec, jnp.bfloat16, "silu",
+                form="gate first, rounded") == "rime"
+
+        sk4 = jax.ShapeDtypeStruct((8, 4, 4), jnp.float32)
+        sk12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
+        assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) != "rime"
+        if supported:
+            assert norm_swiglu.sinkhorn_kernel("auto", sk4, 4) == "rime"
+            big_router = router.RouterCase(
+                whole=True, plain=True, experts=8192, top_k=8, dtype=np.dtype(np.float32))
+            assert selection.select(router.ROUTER, big_router).kernel == "rime"
+            narrow_conv = short_conv.ConvCase(
+                placed=False, whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16),
+                out=np.dtype(jnp.bfloat16), taps=4, parts=((24, None),), rime_fits=True)
+            assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
+            lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
+            mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
+            rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
+            tot12 = jax.ShapeDtypeStruct((8, 64), jnp.bfloat16)
+            assert norm_swiglu.blend_kernel("auto", lanes12, mix12, rate12, tot12) == "rime"
+
+        state64 = jax.ShapeDtypeStruct((2, 2, 64, 64), jnp.float32)
+        if supported:
+            assert linear.decode_kernel(state64, groups=2, fuses=True) == "rime"
+            assert linear.decode_kernel(state64, groups=2, fuses=False) == "rime"
+            assert linear.decode_kernel(state64, groups=2, fuses=True, tokens=4) != "rime"
+        else:
+            assert linear.decode_kernel(state64, groups=2, fuses=True) == "xla"
+
+    _check_gdn64_model_decode(supported)
+    _check_recurrence_step_and_blend(supported)
