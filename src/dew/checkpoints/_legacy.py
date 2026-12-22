@@ -1,6 +1,8 @@
 """Leaves an earlier Dew wrote otherwise than the run's template holds them: a loop memory's tables under
-other names (`dew.nn.pass_rules.legacy_tables`, row 17119), and a message clock's tables with a row a knot,
-some no count of passes reaches (`dew.nn.cross_pass.legacy_clock_rows`, row 17181). A read asks the step for
+other names (`dew.nn.pass_rules.legacy_tables`, row 17119), a message clock's tables with a row a knot,
+some no count of passes reaches (`dew.nn.cross_pass.legacy_clock_rows`, row 17181), and a loop bridge's
+calibration among the parameters or a frozen split where the run holds it among its constants
+(`dew.nn.pass_rules.legacy_collections`, row 19376). A read asks the step for
 each such leaf as the step holds it (`migration`, `asked`) and hands it back as the template holds it
 (`migrated`), every tree that mirrors the parameters alike (an optimizer's moments, an average, a frozen
 collection): the one migration a resume, a frozen collection's read and a saved model's read share (rows
@@ -56,6 +58,11 @@ class Migration(NamedTuple):
     schedule's derived ones an earlier Dew held none of, `dew.optim.OneCycle.horizons`' fall): the names it
     holds, which a restore reads alone, beside the template's state, whose own horizons fill the rest, as
     every run states them (`dew.optim_schedules.with_rates`)."""
+    moved: Mapping[Path, Path] = types.MappingProxyType({})
+    """Each leaf of the template, by its path's names, the step holds in another collection, by the path the
+    step holds it at (`pass_rules.legacy_collections`: a loop bridge's calibration a Dew kept among the
+    parameters, stepped by its optimizer, or a run froze, which the run holds among its constants); its
+    optimizer's mirrors of it, which the template keeps none of, `dropped`."""
 
 
 WEIGHTS: Path = ("variables", "params")
@@ -70,7 +77,7 @@ def migration(template, stored) -> Migration:
     tree mirrors (`_mirrored`) and taken for the leaves the mirror holds: a module's queries count its rows,
     which an average of some of its leaves alone, or an optimizer's moments of them, need not hold."""
     from dew.nn.cross_pass import legacy_clock_rows
-    from dew.nn.pass_rules import legacy_tables
+    from dew.nn.pass_rules import legacy_collections, legacy_tables
 
     held, own = _leaves(stored), _leaves(template)
     sources = _mirrored(own)
@@ -114,7 +121,16 @@ def migration(template, stored) -> Migration:
     short_horizons = {path: (frozenset(stored), leaf) for path, leaf in states
                       if isinstance(leaf, RateState) and "updates" in held.get(path, ())
                       and (stored := set(held.get((*path, "horizons"), ()))) < set(leaf.horizons)}
-    return Migration(renames, rows, dropped, wrapped_schedules, short_horizons)
+    # Each leaf the step holds in another collection, read from the first place it holds it at.
+    moved: dict[Path, Path] = {}
+    for path, names in own.items():
+        for name, places in legacy_collections(path, names).items():
+            place = next((tuple(each) for each in places if name in held.get(tuple(each), {})), None)
+            if name not in held.get(path, {}) and place is not None:
+                moved[(*path, name)] = (*place, name)
+    for path, gone in _moved_mirrors(moved, held, own).items():
+        dropped[path] = dropped.get(path, frozenset()) | gone
+    return Migration(renames, rows, dropped, wrapped_schedules, short_horizons, moved)
 
 
 def _mirrored(own: Mapping[Path, object]) -> dict[Path, Path]:
@@ -136,6 +152,56 @@ def _mirrored(own: Mapping[Path, object]) -> dict[Path, Path]:
     return sources
 
 
+def _moved_mirrors(moved: Mapping[Path, Path], held: Mapping[Path, Mapping[str, object]],
+                   own: Mapping[Path, object]) -> dict[Path, frozenset[str]]:
+    """The keys of the step's mirrors of each module its moved leaves (`Migration.moved`) leave among the
+    run's weights (`WEIGHTS`; an optimizer's moments of it, an average's: each module of the step's whose
+    path ends as the module's does below them, as `_mirrored` reads a template's), which a read of the
+    template keeps none of: the moved leaves' names where the template holds the mirror, else the mirror's
+    own key at its parent where every leaf it holds moved."""
+    leaves: dict[Path, set[str]] = collections.defaultdict(set)
+    for stored in moved.values():
+        if stored[:len(WEIGHTS)] == WEIGHTS:
+            leaves[stored[:-1]].add(stored[-1])
+    gone: dict[Path, set[str]] = collections.defaultdict(set)
+    for module, names in leaves.items():
+        below = module[len(WEIGHTS):]
+        for path, keys in held.items():
+            if path == module or len(path) < len(below) or path[len(path) - len(below):] != below:
+                continue
+            if path in own:
+                gone[path] |= names & set(keys)
+            elif set(keys) <= names:
+                gone[path[:-1]].add(path[-1])
+    return {path: frozenset(keys) for path, keys in gone.items() if keys}
+
+
+def _relocated(tree, moves: Mapping[Path, Path]):
+    """`tree`, a field's nested mappings, with the leaf at each of `moves`' paths taken to the path it names
+    (`Migration.moved`, a cross-collection move), each mapping the move leaves empty left out."""
+    if not moves:
+        return tree
+
+    def thawed(node):
+        return {key: thawed(value) for key, value in node.items()} if isinstance(node, Mapping) else node
+
+    moving = thawed(tree)
+    for source, target in moves.items():
+        trail = [moving]
+        for key in source[:-1]:
+            trail.append(trail[-1][key])
+        leaf = trail[-1].pop(source[-1])
+        for parent, key, node in zip(reversed(trail[:-1]), reversed(source[:-1]), reversed(trail[1:]),
+                                     strict=True):
+            if not node:
+                del parent[key]
+        node = moving
+        for key in target[:-1]:
+            node = node.setdefault(key, {})
+        node[target[-1]] = leaf
+    return FrozenDict(moving) if isinstance(tree, FrozenDict) else moving
+
+
 def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
     """`tree` (a read's template) as the step holds it (`migration`): each leaf stacked over more rows there
     asked in the step's shape, placed as the template places it over the axes `recorded` (Orbax's metadata
@@ -155,6 +221,7 @@ def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
             getattr(leaf, "sharding", None), None if recorded is None else recorded.get(written), leaf.ndim,
             found.axis))
 
+    tree = _relocated(tree, held.moved)
     tree = _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
     if not held.wrapped_schedules and not held.short_horizons:
         return tree
@@ -214,7 +281,7 @@ def migrated(tree, held: Migration, placed=None):
     template holds and not on the step's (rows 17181, 17320), else whole along its rows (`row_free`): a
     device array put there, one in host memory taken in its devices' own, a shape or a placement's leaf
     carrying it, a host array's rows taken."""
-    named = migrated_paths(tree, held)
+    named = _relocated(migrated_paths(tree, held), {stored: own for own, stored in held.moved.items()})
     if held.short_horizons:
         from dew.optim_schedules import STEPPED_HORIZONS, RateState, _scheduled
 
@@ -342,13 +409,18 @@ def migrated_fields(fields: dict, held: Migration, placed: dict | None = None) -
 
 def holds_legacy(tree) -> bool:
     """Whether `tree` (a step's tree, or Orbax's metadata of it) holds a leaf an earlier Dew wrote otherwise:
-    one under an earlier name (`pass_rules.legacy_named`), or a clock of a row a knot
-    (`cross_pass.holds_every_knot`): the one cheap check before a reader derives its migration."""
+    one under an earlier name (`pass_rules.legacy_named`), a clock of a row a knot
+    (`cross_pass.holds_every_knot`), or a loop bridge's calibration (`pass_rules.BRIDGE_CALIBRATION`) held
+    anywhere but among its constants (`pass_rules.legacy_collections`): the one cheap check before a reader
+    derives its migration."""
     from dew.nn.cross_pass import holds_every_knot
-    from dew.nn.pass_rules import legacy_named
+    from dew.nn.pass_rules import BRIDGE_CALIBRATION, legacy_named
 
     held = _leaves(tree)
     if any(legacy_named(name) for names in held.values() for name in names):
+        return True
+    if any(path[-1:] == ("loop_bridge",) and "constants" not in path and BRIDGE_CALIBRATION & set(names)
+           for path, names in held.items()):
         return True
     return any(holds_every_knot(_unbanked(path, names)[1]) for path, names in held.items())
 
@@ -377,8 +449,9 @@ def _below(held: Migration, name: str) -> Migration:
     def below[Value](entries: Mapping[Path, Value]) -> dict[Path, Value]:
         return {path[1:]: value for path, value in entries.items() if path[:1] == (name,)}
 
+    moved = {own[1:]: stored[1:] for own, stored in held.moved.items() if own[:1] == stored[:1] == (name,)}
     return Migration(below(held.renames), below(held.rows), below(held.dropped),
-                     below(held.wrapped_schedules), below(held.short_horizons))
+                     below(held.wrapped_schedules), below(held.short_horizons), moved)
 
 
 def _rekeyed(tree, renames: Mapping[Path, Mapping[str, str]], path: Path = (), *,
