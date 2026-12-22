@@ -2148,7 +2148,7 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     Stored through `epilogue` beside `epilogue_sides` in `out_dtype` where given (`_matrix_hooked`'s), else
     in the matrix's dtype. A matrix its groups share (`shares_matrix`) its one sum over the routed rows
     (`routed_group`), never a gradient a group, a prologue reading its groups' sides formed first."""
-    from dew.nn.kernels.gemm_route import _prologue_keeps_launch
+    from dew.nn.kernels.gemm_route import _prologue_launch
 
     tables = plain['tables']
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
@@ -2158,17 +2158,19 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     sizes, shared = gradient_groups(matrix, group_sizes, plain)
     # A shared matrix's one group reads no group's side: a prologue of any its rows are formed first.
     by_group = shared and any(GROUPS in axes for axes in prologue_axes)
-    keeps = work is None and (prologue is None or (not by_group and _prologue_keeps_launch(
+    kept = None if work is not None or prologue is None or by_group else _prologue_launch(
         lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes, matrix.dtype,
-        options)))
+        options)
+    keeps = work is None and (prologue is None or kept is not None)
     # A matrix stored transposed (`[groups, width, depth]`) takes its gradient as the cotangent's product with
     # the rows, `dYᵀ X`, its operands and their tables in turn: no transpose of the stack formed (row 19471;
-    # XLA:TPU lowers none of a reference compiled as written). A launch taking the rows' prologue fused takes
-    # them as its left operand, laid as stored after; a hook reads the rows' order's sums.
-    turned = plain['transpose_rhs'] and epilogue is None and not (keeps and prologue is not None)
+    # XLA:TPU lowers none of a reference compiled as written), XLA's rows formed first where its program
+    # would take the prologue. A launch taking the rows' prologue fused takes them as its left operand, laid
+    # as stored after; a hook reads the rows' order's sums.
+    turned = plain['transpose_rhs'] and epilogue is None and kept in (None, 'xla')
     if turned:
         options = {**options, 'gather': None if options['gather'] is None else options['gather'][::-1]}
-    if keeps:
+    if keeps and not (turned and prologue is not None):
         rows = lhs.astype(compute)
         gradient = (_gemm_t(d_product, rows, sizes, None, (), (), **options) if turned else
                     _gemm_t(rows, d_product, sizes, prologue, prologue_arrays, prologue_axes, **options))

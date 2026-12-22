@@ -496,6 +496,24 @@ def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
         swapped = read_operations(twin(matrix), stack_transposed)
         assert not swapped, (matrix, swapped)
 
+    # A prologue on the rows (a gated MLP's SwiGLU) over a k-major stack its groups share: XLA forms the rows
+    # and contracts the cotangent with them in the stored order (row 19471's review).
+    def gated(gate, up):
+        return jax.nn.silu(gate) * up
+
+    def prologued(gate, up, matrix):
+        with generation.chosen(grouped_matmul="xla"):
+            return gemm.gemm(gate, matrix, jnp.asarray([5, 0, 7], jnp.int32), transpose_rhs=True,
+                             prologue=Hook(gated, (Side(up, ("rows", "depth")),)), out_dtype=jnp.bfloat16)
+
+    shaped = (jax.ShapeDtypeStruct((12, 8), jnp.bfloat16),) * 2 + (jax.ShapeDtypeStruct((1, 6, 8),
+                                                                                         jnp.bfloat16),)
+    with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
+        pulled = jax.jit(lambda *operands: jax.vjp(prologued, *operands)[1](
+            jnp.ones((12, 6), jnp.bfloat16))).trace(*shaped).lower(lowering_platforms=("tpu",))
+    swapped = read_operations(pulled, stack_transposed)
+    assert not swapped, swapped
+
     # A compute-typed call (a mixture's, `compute`), its forward mode too: its protected projection
     # (`xla_products.portable_projection`) reads the stack where it lies.
     def computed(x, matrix):
