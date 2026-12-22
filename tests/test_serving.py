@@ -1735,6 +1735,61 @@ def test_a_server_reads_its_devices_room_at_each_admission():
     assert widest() >= len(prompt)
 
 
+def test_a_prepared_server_compiles_nothing_to_learn_that_its_prompts_do_not_fit_together():
+    """Eight prompts at once on a device with room for two of them: a server prepared for them admits two a
+    step, and no step compiles, neither to serve them nor to find that four or eight do not fit; and each
+    request draws what it draws alone."""
+    from process_support import compiled_while
+
+    from dew.training.ahead import stand_in_gpus
+
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    prompts = [str(1 + at % 9) * 40 for at in range(8)]
+    roomy = Server.from_task(lone, slots=8, capacity=1024)
+    limit = sum(admission_bytes(roomy, rows, 40) for rows in (2, 4)) // 2
+    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+        server = Server.from_task(lone, slots=8, capacity=1024)
+        server.prepare([40])
+        with compiled_while(Server, "step") as compiled:
+            tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
+            server.run()
+    assert not compiled, compiled
+    assert max(call.size.rows for call in server._calls.values() if call.size is not None) == 2
+    for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
+
+
+def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
+    """A piece padded to 4096 tokens, cut to what its devices have room for, whatever share of it that is:
+    the widths it comes to are the powers of two, so a server beside a program whose memory comes and goes
+    compiles a handful of steps, and the shortest piece there is where that is longer."""
+    from dew.inference.serving_room import shorter
+
+    shares = np.linspace(0, 0.999, 1000)
+    assert {shorter(4096, 1, share) for share in shares} == {1 << power for power in range(12)}
+    assert {shorter(4096, 300, share) for share in shares} == {300, 512, 1024, 2048}
+    assert shorter(300, 300, 0.5) is None
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_prepared_server_on_a_mesh_compiles_nothing_as_it_serves():
+    """A server whose rows split over two devices, prepared for its prompts: none of its steps compiles, the
+    program that makes an admission's keys among them, which reads the mesh it is called under."""
+    from process_support import compiled_while
+
+    lone = task(Sampling(temperature=0.0), capacity=64)
+    split = lone.bind(place(lone.variables, MeshSpec().build(jax.devices()[:2]), layout=Layout(
+        max_replicated_fraction=None)))
+    server = Server.from_task(split, slots=4, capacity=64)
+    server.prepare([len(prompt) for prompt in PROMPTS[:3]])
+    with compiled_while(Server, "step") as compiled:
+        tickets = [server.submit(prompt, 5, key=key) for key, prompt in enumerate(PROMPTS[:3])]
+        server.run()
+    assert not compiled, compiled
+    for key, (ticket, prompt) in enumerate(zip(tickets, PROMPTS[:3], strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, 5, key=key))
+
+
 @pytest.mark.mesh(devices=3)
 def test_a_reload_that_cannot_place_its_weights_leaves_the_server_on_those_it_had():
     """A reload whose copy on the prefill mesh fails to place (row 19428: the decoding mesh's weights were

@@ -180,9 +180,9 @@ class DecoderWrapper(DecoderHooks):
     def keeps_triton_gemm(self) -> bool:
         return self._decoder.keeps_triton_gemm
 
-    @property
-    def works_by_slot(self) -> bool:
-        return self._decoder.works_by_slot
+    @nn.nowrap
+    def works_by_slot(self, *, drafting: bool) -> bool:
+        return self._decoder.works_by_slot(drafting=drafting)
 
     @nn.nowrap
     def projected(self, params, *, updated: bool):

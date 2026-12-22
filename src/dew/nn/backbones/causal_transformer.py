@@ -2257,11 +2257,10 @@ class CausalTransformer(LinearProducts):
     def keeps_triton_gemm(self) -> bool:
         return any(mixer.keeps_triton_gemm for mixer in self.declared_mixers)
 
-    @property
-    def works_by_slot(self) -> bool:
-        """Whether a layer's mixer does (`MixerBase.works_by_slot`), or its block drafter's stages, which
-        attend a row's whole context under a mask."""
-        return (self.block_draft is not None or self.dspark is not None
+    @nn.nowrap
+    def works_by_slot(self, *, drafting: bool) -> bool:
+        """Whether its layers' work runs over every slot they are handed (`dew.nn.protocols.WorksBySlot`)."""
+        return (drafting and (self.block_draft is not None or self.dspark is not None)
                 or any(mixer.works_by_slot for mixer in self.declared_mixers))
 
 

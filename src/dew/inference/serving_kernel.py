@@ -1727,6 +1727,19 @@ def compiled_for(program: OuterProgram, *arguments) -> Callable:
     return lambda *dynamic: program.invoked(executable, arguments, {}, *dynamic)
 
 
+def step_cost(lowered: jax.stages.Lowered) -> float:
+    """What a lowered step costs, for a ratio of two: its seconds as its devices' roofline takes them
+    (`dew.telemetry.instrumentation.roofline`), or its FLOPs where the devices state no rates."""
+    from dew.nn.kernels.generation import gpu_target
+    from dew.telemetry.instrumentation import roofline
+
+    if (seconds := roofline(lowered, gpu_target())) is not None:
+        return seconds
+    counted = lowered.cost_analysis()
+    assert counted is not None, "XLA counts a lowered step's work"
+    return float(counted["flops"])
+
+
 def state_shapes(shapes: Slots, formats: Formats) -> tuple[Slots, Slots]:
     """A state of `shapes` lying in `formats`, as shapes alone, split as a step takes it (`split_donated`):
     what a step's or a mover's executable over it compiles from, no state allocated."""

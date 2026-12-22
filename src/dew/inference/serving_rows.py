@@ -15,9 +15,12 @@ import jax
 import numpy as np
 from jax.typing import DTypeLike
 
+from dew.batch import VALIDITY_FIELD
 from dew.inference.engine import Timed
 from dew.inference.pages import Pages, States
-from dew.inference.serving_kernel import Dense, Paged, Placement, prefix_rows, row_state
+from dew.inference.serving_kernel import Admission, Dense, Paged, Placement, prefix_rows, row_state
+from dew.inference.serving_keys import KeyData
+from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs
 from dew.nn.kv_cache import POOLED, is_paged, leaf_name, row_axis
 from dew.sampling.strategies import written_slots
 
@@ -94,7 +97,7 @@ class Ticket(Timed):
 
 
 class RowField(NamedTuple):
-    """What an admission's every row holds under one name (`Server._carries`): its array's `shape` past the
+    """What an admission's every row holds under one name (`row_fields`): its array's `shape` past the
     rows, its `dtype`, and what a row that admits nothing holds of it."""
 
     shape: tuple[int, ...]
@@ -102,12 +105,42 @@ class RowField(NamedTuple):
     fill: int | np.ndarray = 0
 
 
+def row_fields(width: int, grouped: Sequence[str], *, key: KeyData, slots: int, pages: int, capacity: int,
+               passes: int, opening: np.ndarray | None,
+               context: tuple[int, int, DTypeLike] | None) -> dict[str, RowField]:
+    """What each row of an admission holds, by name: its piece padded to `width` tokens with the `grouped`
+    fields some piece carries (prompts without groups keep the causal call); its request's data, the slot
+    past its group's `slots` where it admits none; its `key`, its table of `pages`, its history of `capacity`
+    slots and its count of a looped model's `passes`, every one where its request gives none; where rows
+    draft by price what each opens at (`opening`); and its cross-attention's context (its slots, features and
+    dtype), which every piece carries, so a row going on over a former occupant's slot reads its own."""
+    return {
+        "tokens": RowField((width,)), VALIDITY_FIELD: RowField((width,), np.bool_),
+        **dict.fromkeys(grouped, RowField((width,), fill=-1)),
+        **({} if context is None else {CONTEXT: RowField(context[:2], context[2]),
+                                       CONTEXT_LENGTHS: RowField(())}),
+        **dict.fromkeys(("budgets", "cursors", "ran", "steps", "automatons"), RowField(())),
+        **dict.fromkeys(("adapters", "pending"), RowField((), fill=-1)),
+        "slots": RowField((), fill=slots), "keys": RowField(key.shape, key.dtype),
+        "tables": RowField((pages,)), "final": RowField((), np.bool_), "passes": RowField((), fill=passes),
+        "history": RowField((capacity,)), "history_valid": RowField((capacity,), np.bool_),
+        **({} if opening is None else {"acceptance": RowField(opening.shape, opening.dtype, opening)})}
+
+
+def admission_of(held: Mapping[str, jax.Array], grouped: Sequence[str]) -> Admission:
+    """The admission whose rows hold `held`, by name (`row_fields`)."""
+    fields = {name: held[name] for name in (VALIDITY_FIELD, *grouped)}
+    conditioning = {name: held[name] for name in (CONTEXT, CONTEXT_LENGTHS) if name in held}
+    rows = {name: leaf for name, leaf in held.items() if name not in ("tokens", *fields, *conditioning)}
+    return Admission(ModelInputs(held["tokens"], fields, conditioning), **rows, prefilled=None)
+
+
 class NextPiece(NamedTuple):
     """A seated row's next prompt piece as every process reads it to size a step (`Server._sized`): the tokens
     of its prompt it covers, `start` to `end`; `least`, the end of the shortest it could be instead; `most`,
-    the tokens a piece of it holds at most (0 for no bound, `Row.cut`), which it is padded to where that is
-    fewer than a bucket's; whether it ends its prompt (`final`); the group `fields` it carries; and the row's
-    `seat`."""
+    the tokens it is padded to at most where it holds no more of them than that (`Row.cut`, else the server's
+    `chunk`; 0 for no bound); whether it ends its prompt (`final`); the group `fields` it carries; and the
+    row's `seat`."""
 
     start: int
     end: int
@@ -125,39 +158,23 @@ def group_spans(groups: Mapping[str, np.ndarray]) -> list[tuple[int, int]]:
             for group in np.unique(held[held >= 0]) for members in [np.flatnonzero(held == group)]]
 
 
-def piece_end(length: int, start: int, *, most: int | None, least: int, spans: Sequence[tuple[int, int]],
-              kept: Sequence[int]) -> int:
-    """Where the piece from token `start` of a prompt of `length` tokens ends: the prompt's end, or `most`
-    tokens on where the rows prefill in pieces, `least` at the fewest, and on past those to the last member of
-    a group the cut would split (`group_spans`). A layer reads a group whole, so its tokens' keys and values
-    are computed in one piece: a group longer than `most` is one longer piece. A page boundary whose state the
-    row keeps (`kept`) ends the piece before it, so the state the call leaves is that boundary's."""
+def piece_end(length: int, start: int, *, chunk: int | None, cut: int | None = None, least: int,
+              spans: Sequence[tuple[int, int]], kept: Sequence[int]) -> int:
+    """Where the piece from token `start` of a prompt of `length` tokens ends: the prompt's end, or `chunk`
+    tokens on where the rows prefill in pieces, and `cut` where its devices have room for no more, `least` at
+    the fewest, and on past those to the last member of a group the piece would split (`group_spans`). A layer
+    reads a group whole, so its tokens' keys and values are computed in one piece: a longer group is one
+    longer piece. A page boundary whose state the row keeps (`kept`) ends the piece before it, so the state
+    the call leaves is that boundary's."""
+    most = min((bound for bound in (chunk, cut) if bound is not None), default=None)
     end = length if most is None else min(length, start + max(most, least))
-    # The cut moves past the last member of every group with members on both sides of it, until none
+    # The end moves past the last member of every group with members on both sides of it, until none
     # straddles it.
     while (last := max((last for first, last in spans if first < end <= last), default=None)) is not None:
         end = last + 1
     # A boundary whose state is kept for a later prompt ends a piece, where no group straddles it.
     return next((boundary for boundary in kept if start + least <= boundary < end
                  and not any(first < boundary <= last for first, last in spans)), end)
-
-
-def cut_piece(ends: Callable[..., int], start: int, end: int, most: int) -> int:
-    """`most`, the tokens the piece from `start` to `end` is cut to (`shorter`); those of the shortest piece
-    there is where so many end it no sooner, a group lying across the cut. `ends` is its `piece_end`."""
-    return most if end - start <= most or ends(most=most) < end else ends(most=1) - start
-
-
-def shorter(width: int, most: int, least: int, room: float, tile: int) -> int | None:
-    """The tokens the next piece of a row alone holds at most where one padded to `width`, cut to `most` (0
-    uncut), passes its devices' room, `room` of its workspace: as many as fit, the workspace taken to grow
-    with them, in whole `tile`s or short of one the least power of two, fewer than before and no fewer than
-    `least`, the shortest piece there is; None where it is that one already."""
-    before = min(width, most or width)
-    if before <= least:
-        return None
-    fits = max(1, min(int(width * room), before - 1))
-    return max(least, fits // tile * tile if fits >= tile else 1 << (fits.bit_length() - 1))
 
 
 @dataclass(eq=False)

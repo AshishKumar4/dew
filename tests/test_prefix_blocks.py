@@ -303,6 +303,35 @@ def test_a_server_prepares_the_pieces_a_prompts_block_makes():
     assert_same_draws(ticket.result(), lone(held, NEW, key=0))
 
 
+def test_a_block_goes_unpadded_where_its_devices_have_no_room_to_pad_it():
+    """A block of 200 tokens in a server that prefills 64 a piece, on a device with room for a step of 200
+    tokens and not for one padded to 256: the block runs at its own 200, and the request draws what it draws
+    alone, where it failed for want of room its padding took."""
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+    from dew.training.ahead import stand_in_gpus
+
+    decoder = blocky().clone(max_seq_len=512)
+    lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
+                          sampling=Sampling(temperature=0, pad_token_id=0))
+
+    def serving() -> Server:
+        return Server.from_task(lone, slots=2, capacity=512, chunk=64, cache=PagedKV(page_size=16, pages=64))
+
+    def needs(width: int) -> int:
+        size = AdmittedSize(1, Piece(width), (BLOCKS_FIELD,))
+        roomy._room(size)
+        return sum(roomy._over.placed[size])
+
+    roomy, held = serving(), blocked_prompt(300, 200, 3)
+    assert needs(200) < needs(256)
+    with stand_in_gpus(jax.devices()[:1], (needs(200) + needs(256)) // 2, share=1.0):
+        server = serving()
+        ticket = server.submit(held, NEW, key=0)
+        server.run()
+    assert 200 in {call.size.piece.width for call in server._calls.values() if call.size is not None}
+    assert_same_draws(ticket.result(), lone(held, NEW, key=0))
+
+
 @pytest.mark.mesh(devices=3)
 def test_a_row_that_fits_its_prefill_mesh_waits_on_no_other_rows_piece():
     """A prompt going on 64 tokens a piece over a long row, and one that begins with a block of 200, on a

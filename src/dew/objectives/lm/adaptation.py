@@ -848,10 +848,10 @@ class InContextDecoder(DecoderHooks):
         """A prefix another request cached (`dew.nn.protocols.Serving`)."""
         return "a row's level steps with each token it reads, which a prefix another request cached does not"
 
-    @property
-    def works_by_slot(self) -> bool:
+    @nn.nowrap
+    def works_by_slot(self, *, drafting: bool) -> bool:
         """Whether `model`'s layers do (`dew.nn.protocols.WorksBySlot`)."""
-        return isinstance(self.model, WorksBySlot) and self.model.works_by_slot
+        return isinstance(self.model, WorksBySlot) and self.model.works_by_slot(drafting=drafting)
 
     def init_cache(self, batch_size: int, **fields):
         """Open `model`'s decode cache for `batch_size` rows as `model` opens it (`fields` its own: an
