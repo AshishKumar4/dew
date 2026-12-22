@@ -233,7 +233,7 @@ class Unread:
             lambda array, *given, **named: getattr(array, name)(*given, **named), self, *args, **kwargs)
 
     def __iter__(self) -> Iterator[Unread]:
-        return (self[position] for position in range(len(self)))
+        return (Unread(self.shape[1:], self.dtype) for _ in range(len(self)))
 
     def reshape(self, *shape: int | tuple[int, ...], order: str = "C") -> Unread:
         return _array(lambda array: array.reshape(*shape, order=order), self)
