@@ -830,21 +830,24 @@ def _one_tap(hooks: Hooks, conv: Conv, operands: Step, given: dict, dtype):
     return out, given['held'], state
 
 
-def step(hooks: Hooks, operands: Step, *, dtype=None):
+def step(hooks: Hooks, operands: Step, *, dtype=None, kernel: str | None = None):
     """`(output [rows, Hv, Dv], history' or None, state')` of a decode token in one launch
-    (`templates.recurrence.step`), `step_reference`'s arithmetic: the output in `dtype` (the value's, or the
-    token's with a conv), the history in its dtype, the state as it is held and updated in place
-    where the caller lets it go. A row `active` marks False keeps its history and state, its output
-    zeros. A one-tap conv holds no history, so its token is a channel-wise scale: it is taken here
-    and the launch steps the queries, keys and values it makes. Bound as a launch of `step_reference`
-    (`derivatives.bind`), the launch having no derivative of its own: its every derivative the reference's,
-    however a jit, a scan or a remat staged it (row 2395), its reverse mode the binder's (its parameters read
-    once the cotangent has arrived, the rows' cotangents leaving with the parameters' gradients formed, its
-    routes' sums wide), its operands the token's rows and its parameters (`_parted`)."""
+    (`templates.recurrence.step` or `rime.recurrence_step`), `step_reference`'s arithmetic: the output in
+    `dtype` (the value's, or the token's with a conv), the history in its dtype, the state as it is held
+    and updated in place where the caller lets it go. A row `active` marks False keeps its history and
+    state, its output zeros. A one-tap conv holds no history, so its token is a channel-wise scale: it is
+    taken here and the launch steps the queries, keys and values it makes. Bound as a launch of
+    `step_reference` (`derivatives.bind`), the launch having no derivative of its own: its every derivative
+    the reference's, however a jit, a scan or a remat staged it (row 2395), its reverse mode the binder's
+    (its parameters read once the cotangent has arrived, the rows' cotangents leaving with the parameters'
+    gradients formed, its routes' sums wide), its operands the token's rows and its parameters (`_parted`)."""
     if hooks.ranks > 1:
         raise NotImplementedError(f"a decode token of {hooks.ranks} ranks: a token's step takes one op "
                                   "token, its ranks the caller's (Mamba-3's `step_mamba3`)")
-    launched = functools.partial(step_reference if _referenced(hooks) else _launched, hooks, dtype=dtype)
+    if _referenced(hooks):
+        launched = functools.partial(step_reference, hooks, dtype=dtype)
+    else:
+        launched = functools.partial(_launched, hooks, dtype=dtype, kernel=kernel)
 
     def portable(rows, parameters):
         return step_reference(hooks, _joined(rows, parameters), dtype=dtype)
@@ -937,19 +940,30 @@ def _joined(rows: Step, parameters: Step) -> Step:
 
 
 def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
-    """Whether `step` maps directly onto `rime.recurrence_step`."""
-    from dew._rime import composites
+    """Whether `step` maps directly onto `rime.recurrence_step` via the native recurrence planner."""
+    from dew._rime import rows_dispatch as _rime_rows
 
-    return (composites.rime_composites_supported()
-            and hooks.conv is None and hooks.output is None
-            and hooks.reads == 'after' and not hooks.own_weight and hooks.erase == 'tied'
-            and not hooks.value_decay and hooks.ranks == 1 and hooks.turns == 0
-            and hooks.substeps == 1 and hooks.coupled is None
-            and hooks.decay in ('none', 'scalar', 'vector')
-            and (hooks.delta or not hooks.gated_write)
-            and operands.state.dtype == jnp.float32
-            and operands.value is not None
-            and operands.value.dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
+    if (not _rime_rows.rime_ready()
+            or (sm := _rime_rows.target_sm()) is None
+            or hooks.conv is not None or hooks.output is not None
+            or hooks.reads != 'after' or hooks.own_weight or hooks.erase != 'tied'
+            or hooks.value_decay or hooks.ranks != 1 or hooks.turns != 0
+            or hooks.substeps != 1 or hooks.coupled is not None
+            or hooks.decay not in ('none', 'scalar', 'vector')
+            or (not hooks.delta and hooks.gated_write)
+            or operands.state.dtype != jnp.float32
+            or operands.value is None):
+        return False
+    step_dtype = jnp.float32 if (hooks.l2norm or hooks.scale is not None) else operands.value.dtype
+    tag = _rime_rows.io_dtype_tag(step_dtype)
+    if tag is None:
+        return False
+    batch, heads, key_dim, value_dim = operands.state.shape
+    decay_tag = ("none" if hooks.decay == "none"
+                 else "per_head" if hooks.decay == "scalar" else "per_key_dim")
+    return _rime_rows.recurrence_step_planned(
+        sm, batch, heads, key_dim, value_dim, tag,
+        decay=decay_tag, delta_rule=hooks.delta, has_skip=hooks.skip)
 
 
 def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
@@ -987,9 +1001,10 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     return out.astype(io_dtype if dtype is None else dtype), None, state_out
 
 
-def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False):
-    """`step`'s launch on its operands, or over `tokens` `steps`': `rime.recurrence_step` where
-    eligible for a single token, else the recurrence template on Mosaic GPU
+def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False,
+              kernel: str | None = None):
+    """`step`'s launch on its operands, or over `tokens` `steps`': `rime.recurrence_step` when
+    selected (or eligible on an unpinned single token), else the recurrence template on Mosaic GPU
     (`templates.recurrence.step`), interpreted off a GPU, on each shard of the rows (`manual_map`):
     a launch left to the partitioner gathers its operands to every device; a one-tap conv's token
     taken as a scale first."""
@@ -998,7 +1013,9 @@ def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False):
     given = read(hooks, operands)
     if hooks.conv is not None and given['held'].shape[1] == 0:
         return _one_tap(hooks, hooks.conv, operands, given, dtype)
-    if not tokens and _rime_step_eligible(hooks, operands):
+    use_rime = (not tokens and (kernel == 'rime'
+                                or (kernel is None and _rime_step_eligible(hooks, operands))))
+    if use_rime:
         launch = functools.partial(_rime_step_local, hooks, dtype=dtype)
     else:
         family, interpret = mainloop.issued(jnp.float32)

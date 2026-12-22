@@ -24,7 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime import composites as _rime_composites
+from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.nn.activations import silu
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.precision import at_least_fp32, broadcast_summed, l2_normed
@@ -92,20 +92,25 @@ def _laid(case: ConvCase, taps: int | None) -> bool:
     return conv.takes(case.parts, case.dtype, taps)
 
 
-RIME_CONV_SUPPORTS: tuple[Requirement[ConvCase], ...] = (
-    *SUPPORTS,
-    Requirement('rime_runtime', lambda _: _rime_composites.rime_composites_supported(),
-                "the active JAX build does not support Rime composites across vmap/checkify",
-                row=INHERENT),
-    Requirement('rime_conv', lambda case: case.rime_fits,
-                "rime.depthwise_conv1d requires unmasked, unnormalized matching-dtype convs",
-                row=INHERENT),
-)
+def _rime_conv_plan(case: ConvCase, sm: str) -> bool:
+    if not case.rime_fits or case.dtype != case.out:
+        return False
+    tag = _rime_rows.io_dtype_tag(case.dtype)
+    if tag is None or len(case.shape) != 3:
+        return False
+    batch, seq_len, channels = case.shape
+    return _rime_rows.conv1d_planned(sm, batch, seq_len, channels, case.taps, tag)
+
+
+RIME_CONV = _rime_rows.rime_kernel(
+    SUPPORTS, _rime_conv_plan,
+    "rime.depthwise_conv1d requires unmasked, unnormalized matching-dtype convs admitted natively",
+    skip=("capability", "blocks", "taps"))
 
 CONV: Op[ConvCase] = Op(
     Choice.SHORT_CONV,
-    (Kernel('rime', RIME_CONV_SUPPORTS), Kernel('mosaic_gpu', SUPPORTS), Kernel('xla', (), generic=True)),
-    lambda case: ('rime' if case.rime_fits and _rime_composites.rime_composites_supported()
+    (RIME_CONV, Kernel('mosaic_gpu', SUPPORTS), Kernel('xla', (), generic=True)),
+    lambda case: ('rime' if _rime_rows.rime_planned(case, _rime_conv_plan)
                   else 'mosaic_gpu') if generation.backend() == 'gpu' else 'xla')
 """The conv selector: `rime` or `mosaic_gpu` on a GPU where its requirements hold, else XLA's conv."""
 

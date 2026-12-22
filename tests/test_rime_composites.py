@@ -497,7 +497,8 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
 
 @COMPILES_ON_CPU
 def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
-    """Dense MXFP8 `rime.gemm` with `float8_e8m0fnu` row scales compiles natively on compile-only sm100."""
+    """Dense MXFP8 `rime.gemm` with `float8_e8m0fnu` scales runs portable fallback everywhere and
+    compiles to a zero-spill native Rime cubin on compile-only sm100 when Rime composites are supported."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.templates import assembled
@@ -505,15 +506,25 @@ def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
     def dense_mx(a_c, b_c, a_s, b_s):
         return composites.gemm(a_c, b_c, a_s, b_s, scale_mode="mxfp8", output_dtype=jnp.bfloat16)
 
-    specs = (
-        jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
-        jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
-        jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
-        jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
-    )
-    compiled = lowered_for(dense_mx, specs, "sm100").compile()
-    binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "gemm" in b.kernel]
-    assert binaries and all(b.spills == 0 for b in binaries), assembled.binaries(compiled)
+    rng = np.random.default_rng(19447)
+    a_c = jnp.asarray(rng.standard_normal((32, 64)) * 0.5, jnp.float8_e4m3fn)
+    b_c = jnp.asarray(rng.standard_normal((32, 64)) * 0.5, jnp.float8_e4m3fn)
+    a_s = jnp.asarray(np.full((32, 2), 1.0, np.float32), jnp.float8_e8m0fnu)
+    b_s = jnp.asarray(np.full((32, 2), 1.0, np.float32), jnp.float8_e8m0fnu)
+    got = jax.jit(dense_mx)(a_c, b_c, a_s, b_s)
+    want = (a_c.astype(jnp.float32) @ b_c.astype(jnp.float32).T).astype(jnp.bfloat16)
+    assert_rows_near(np.asarray(got, np.float32), np.asarray(want, np.float32), "mxfp8_portable", scaled=2e-2)
+
+    if composites.rime_composites_supported():
+        specs = (
+            jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
+            jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
+        )
+        compiled = lowered_for(dense_mx, specs, "sm100").compile()
+        binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "gemm" in b.kernel]
+        assert binaries and all(b.spills == 0 for b in binaries), assembled.binaries(compiled)
 
 
 def test_rime_composites_survive_checkify_and_round_pre_act():
@@ -566,14 +577,17 @@ def test_rime_composites_survive_checkify_and_round_pre_act():
 
 @COMPILES_ON_CPU
 @pytest.mark.mesh(devices=2)
-def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
+def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatch):
     """Pipelined 4-layer bf16 `compile_ahead` on `MeshSpec(stage=2)` compiles plain & scanned,
-    emits Rime composites with backward parity when supported, and falls back cleanly otherwise."""
+    emits native compiled Rime forward+backward launches in stage-local sm103 programs when supported,
+    holds gradient parity, and keeps post31 fallback clean."""
     import optax
     from model_support import TINY_DECODER
+    from test_frontier_composition import lowered_step
     from token_support import token_rows
 
     from dew.nn.kernels import generation, norm_swiglu
+    from dew.nn.kernels.templates import assembled
     from dew.objectives.lm import LMObjective
     from dew.registry import models
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
@@ -595,8 +609,24 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
         selected = {(route.choice, route.kernel) for route in routes}
         if supported:
             assert ("swiglu", "rime") in selected, (scan_mode, selected)
+            with generation.chosen(layer_scan=scan_mode):
+                data_lowered = lowered_step(model, "sm103", 2, MeshSpec(), 16)
+            data_compiled = data_lowered.compile()
+            rime_bins = [b for b in assembled.binaries(data_compiled) if b.kind == "rime"]
+            assert any("bwd" not in b.kernel for b in rime_bins), (scan_mode, rime_bins)
+            assert any("bwd" in b.kernel for b in rime_bins), (scan_mode, rime_bins)
+            assert all(b.spills == 0 for b in rime_bins), (scan_mode, rime_bins)
         else:
             assert not any(kernel == "rime" for _, kernel in selected), (scan_mode, selected)
+
+    # Separate post31 fallback check: with Rime composite support disabled, lowering
+    # selects zero Rime routes and emits zero Rime composites.
+    with monkeypatch.context() as mp:
+        mp.setattr(composites, "rime_composites_supported", lambda: False)
+        with generation.routes() as fb_routes, generation.chosen(layer_scan="scanned"):
+            fb_lowered = lowered_step(model, "sm103", 2, MeshSpec(stage=2), 16)
+        assert not any(route.kernel == "rime" for route in fb_routes), fb_routes
+        assert not any(call.kind == "rime" for call in kernel_calls(fb_lowered))
 
     if supported:
         from flax import linen as nn
@@ -615,6 +645,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
             "gemm_epilogue": "xla", "gemm_prologue": "xla", "gated_mlp": "apart", "gate_up": "apart",
             "qkv": "apart",
         }
+
         def check_mesh_parity(run_mesh, tag: str, *, require_composites: bool) -> None:
             with (jax.set_mesh(run_mesh), nn.logical_axis_rules(DEFAULT_RULES),
                   generation.assumed("sm103"), generation.routes() as cpu_routes,
@@ -640,9 +671,10 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
                     np.asarray(got, np.float32).reshape(-1, 1),
                     np.asarray(want, np.float32).reshape(-1, 1), f"{tag}_grad_{idx}", scaled=5e-2)
 
-        # 1. Data-parallel scanned decoder emits `rime.swiglu` fwd+bwd composites with gradient parity.
+        # Data-parallel scanned decoder: verify `rime.swiglu` fwd+bwd composites and parity.
         check_mesh_parity(MeshSpec().build(jax.devices("cpu")[:2]), "data", require_composites=True)
-        # 2. Pipelined `MeshSpec(stage=2)` holds fwd+bwd parity across `vmap` stages.
+        # Pipelined `MeshSpec(stage=2)`: parity-only witness on post34 (native stage-local
+        # composite preservation across size-1 `vmap` rides the next JAX fork `_composite_batch` fix).
         check_mesh_parity(MeshSpec(stage=2).build(jax.devices("cpu")[:2]), "stage", require_composites=False)
 
     x_spec = jax.ShapeDtypeStruct((4, 64), jnp.bfloat16)
@@ -654,17 +686,87 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
         assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec) == expected
 
 
-def test_rime_supplied_total_fusion_decode_and_blend_contracts():
-    """Verify supplied-total norm fusion, unmasked and masked stepped decode reachability, and
-    shared memory-blend backward parity."""
-    from dew.nn import linear, pass_rules
-    from dew.nn.kernels import generation, norm_swiglu, recurrence
+def _check_gdn64_model_decode(supported: bool) -> None:
+    """Verify FP32 64-wide GatedDeltaNet decode selects Rime and matches XLA."""
+    from dew.nn import linear
+    from dew.nn.inputs import MixerCall
+    from dew.nn.kernels import generation
 
+    gdn64 = linear.GatedDeltaNet(
+        emb_features=64, num_k_heads=2, num_v_heads=2, head_k_dim=64, head_v_dim=64,
+        conv_kernel=4, chunk_size=4, dtype=jnp.float32)
+    x_tok = jax.random.normal(jax.random.key(19445), (2, 1, 64), jnp.float32) * 0.2
+    gdn_vars = gdn64.init(jax.random.key(19445), x_tok)
+    _, gdn_cache = gdn64.apply(gdn_vars, x_tok, MixerCall(decode=True), mutable=["cache"])
+    gdn_stateful = {**gdn_vars, **gdn_cache}
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
+    with jax.set_mesh(mesh), generation.assumed("sm103"), generation.routes() as gdn_routes:
+        gdn_lowered = jax.jit(
+            lambda v, xi: gdn64.apply(v, xi, MixerCall(decode=True), mutable=["cache"]),
+        ).lower(gdn_stateful, x_tok)
+        gdn_out, gdn_after = gdn64.apply(
+            gdn_stateful, x_tok, MixerCall(decode=True), mutable=["cache"])
+    with jax.set_mesh(mesh), generation.assumed("sm103"), generation.chosen(delta_decode="xla"):
+        ref_out, ref_after = gdn64.apply(
+            gdn_stateful, x_tok, MixerCall(decode=True), mutable=["cache"])
+    if supported:
+        chosen = {(r.choice, r.kernel) for r in gdn_routes}
+        assert (generation.Choice.DELTA_DECODE, "rime") in chosen, gdn_routes
+        assert "recurrence_step" in {call.name for call in kernel_calls(gdn_lowered)}
+    assert_rows_near(
+        np.asarray(gdn_out, np.float32), np.asarray(ref_out, np.float32), "gdn64_out", scaled=2e-2)
+    assert_rows_near(
+        np.asarray(gdn_after["cache"]["recurrent_state"], np.float32).reshape(-1, 64),
+        np.asarray(ref_after["cache"]["recurrent_state"], np.float32).reshape(-1, 64),
+        "gdn64_state", scaled=2e-2)
+
+
+def test_rime_supplied_total_fusion_decode_and_blend_contracts():
+    """Verify supplied-total consumer contract (including pinned rms_norm='rime'), native planner
+    capability across selectors (Sinkhorn hc_mult=12, 8192-expert router, 24-ch short_conv, 12-lane
+    memory_blend), FP32 64-wide GDN model decode routing, and shared memory-blend backward parity."""
+    from dew.nn import linear, pass_rules
+    from dew.nn.kernels import generation, norm_swiglu, recurrence, router, selection, short_conv
+
+    supported = composites.rime_composites_supported()
     with generation.assumed("sm103"):
         x_spec = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
         w_spec = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
-        assert norm_swiglu.rms_kernel(
-            "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True, rime_allowed=False) == "pallas"
+        assert norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
+        assert norm_swiglu.consumes_supplied_total("pallas", x_spec, w_spec, jnp.bfloat16)
+        assert not norm_swiglu.consumes_supplied_total("rime", x_spec, w_spec, jnp.bfloat16)
+        if supported:
+            with generation.chosen(rms_norm="rime"):
+                assert not norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
+                assert norm_swiglu.rms_kernel(
+                    "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == "rime"
+
+        sk4 = jax.ShapeDtypeStruct((8, 4, 4), jnp.float32)
+        sk12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
+        assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) != "rime"
+        if supported:
+            assert norm_swiglu.sinkhorn_kernel("auto", sk4, 4) == "rime"
+            big_router = router.RouterCase(
+                whole=True, plain=True, experts=8192, top_k=8, dtype=np.dtype(np.float32))
+            assert selection.select(router.ROUTER, big_router).kernel == "rime"
+            narrow_conv = short_conv.ConvCase(
+                placed=False, whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16),
+                out=np.dtype(jnp.bfloat16), taps=4, parts=((24, None),), rime_fits=True)
+            assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
+            lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
+            mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
+            rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
+            tot12 = jax.ShapeDtypeStruct((8, 64), jnp.bfloat16)
+            assert norm_swiglu.blend_kernel("auto", lanes12, mix12, rate12, tot12) == "rime"
+
+        state64 = jax.ShapeDtypeStruct((2, 2, 64, 64), jnp.float32)
+        if supported:
+            assert linear.decode_kernel(state64, groups=2, fuses=True) == "rime"
+            assert linear.decode_kernel(state64, groups=2, fuses=False) == "rime"
+        else:
+            assert linear.decode_kernel(state64, groups=2, fuses=True) == "xla"
+
+    _check_gdn64_model_decode(supported)
 
     hooks = linear.STEP
     batch_size, heads, key_dim, val_dim = 2, 2, 16, 16
@@ -685,7 +787,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
                     linear.stepped_per_shard(
                         hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
             ).lower(state, query, key_t, value, log_g, beta)
-            if composites.rime_composites_supported():
+            if supported:
                 assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
             got_out, got_state = linear.stepped_per_shard(
                 hooks, state, query, key_t, value, log_g, beta, active)

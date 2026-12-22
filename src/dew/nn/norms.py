@@ -182,7 +182,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     output, injection = (branch.output, branch.injection) if isinstance(branch, Injected) else (branch, None)
     chosen = norm_swiglu.rms_kernel(implementation, x, scale, dtype, fp32_statistics, branch=output,
                                     inject=injection, axes=axes, epilogue=activation,
-                                    rime_allowed=total is None or branch is not None)
+                                    supplied_total=total is not None and branch is None)
 
     def portable(x, branch, *rest):
         from .hyper_connections import gated_write  # the streams' module reads this one's norms

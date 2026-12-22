@@ -497,7 +497,8 @@ class NormCase:
     fp32_statistics: bool
     activation: str | None
     written_fits: bool = True
-    rime_fits: bool = False
+    supplied_total: bool = False
+    rime_spec: tuple[str, int, int, int | None] | None = None
 
     @property
     def received(self) -> bool:
@@ -512,11 +513,8 @@ output's dtype. The kernel computes the first alone."""
 
 
 def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, fp32_statistics=True,
-              activation=None, inject=None, rime_allowed: bool = True) -> NormCase:
+              activation=None, inject=None, supplied_total: bool = False) -> NormCase:
     """Build `NormCase` for a plain, stream, injected, collapsed, or gated RMSNorm call."""
-    x_dt = jnp.dtype(x.dtype)
-    rime_fits = (rime_allowed and epilogue is None and x_dt in DTYPES and jnp.dtype(dtype) == x_dt
-                 and all(jnp.dtype(op.dtype) == x_dt for op in (scale, gate, branch) if op is not None))
     return NormCase(
         dtypes=tuple(jnp.dtype(dtype_of) for dtype_of in (x.dtype, dtype, *(
             operand.dtype for operand in (scale, gate) if operand is not None))),
@@ -531,7 +529,8 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
         # Any placement a map runs on whole rows (`_per_shard`, `_norm_whole`).
         placed=rows_placed((x, scale, branch, gate, inject), shard_spec(axes, x)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
-        fp32_statistics=fp32_statistics, activation=activation, rime_fits=rime_fits)
+        fp32_statistics=fp32_statistics, activation=activation, supplied_total=supplied_total,
+        rime_spec=_rime_rows.norm_rime_spec(x, scale, dtype, branch, gate, epilogue is not None, inject))
 
 
 def _branch_fits(x, branch, inject) -> bool:
@@ -583,9 +582,11 @@ or on par, on every generation timed (a small model's rows in bf16 and fp16 on a
 and reverse; a 4B step's in bf16 on a B200). A generation no receipt timed takes the same rule (a default
 route lands on the receipts held; only a speed claim waits on its own)."""
 
+
 FUSED_NORM = Kernel[NormCase]('pallas', NORM_SUPPORTS)
-RIME_NORM = _rime_rows.rime_kernel(NORM_SUPPORTS, lambda case: case.rime_fits,
-                                   "rime.row_norm requires matching operand dtypes and no custom epilogue")
+RIME_NORM = _rime_rows.rime_kernel(
+    NORM_SUPPORTS, _rime_rows.plan_norm_case,
+    "rime.row_norm requires matching dtypes, no epilogue/supplied total, and native planner admission")
 
 
 def _refused(reason: str) -> Callable[[str], selection.KernelRefused]:
@@ -596,10 +597,10 @@ def _refused(reason: str) -> Callable[[str], selection.KernelRefused]:
 
 NORM: Op[NormCase] = Op(
     Choice.RMS_NORM, (RIME_NORM, FUSED_NORM, Kernel('xla', (), generic=True)),
-    lambda case: (('rime' if case.rime_fits and _rime_rows.rime_ready() else 'pallas')
-                  if case.received else 'xla'))
+    lambda case: ('xla' if not case.received else FUSED_NORM.name if case.supplied_total
+                  else RIME_NORM.name if _rime_rows.rime_planned(case, _rime_rows.plan_norm_case)
+                  else FUSED_NORM.name))
 """The norm selector: `rime`, `pallas`, or `xla`."""
-
 WRITTEN_SUPPORTS: tuple[Requirement[NormCase], ...] = (
     *NORM_SUPPORTS,
     Requirement('register_budget', lambda case: case.written_fits,
@@ -607,7 +608,6 @@ WRITTEN_SUPPORTS: tuple[Requirement[NormCase], ...] = (
                 row=INHERENT),
 )
 FUSED_WRITTEN = Kernel[NormCase]('pallas', WRITTEN_SUPPORTS)
-
 WRITTEN: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_WRITTEN, Kernel('xla', (), generic=True)),
                            lambda case: 'pallas')
 """A hyper-connection's written streams' selector (`formed_statistics`): its launch wherever the fused norm's
@@ -616,11 +616,20 @@ writes them and reads them back for their squares and the next site's map, whate
 
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
-               branch=None, axes=None, epilogue=None, inject=None, rime_allowed: bool = True) -> str:
+               branch=None, axes=None, epilogue=None, inject=None, supplied_total: bool = False) -> str:
     """Resolve RMSNorm (`rime`, `pallas`, or `xla`) without changing its arithmetic."""
     case = norm_case(x, scale, dtype, axes, branch=branch, epilogue=epilogue,
-                     fp32_statistics=fp32_statistics, inject=inject, rime_allowed=rime_allowed)
+                     fp32_statistics=fp32_statistics, inject=inject, supplied_total=supplied_total)
     return _selected(NORM, case, implementation)
+
+
+def consumes_supplied_total(implementation: str, x, scale, dtype, fp32_statistics: bool = True) -> bool:
+    """Whether the norm's resolved kernel consumes a GEMM-supplied sum of squares without refusing pins."""
+    explicit = generation.kernel_named(Choice.RMS_NORM)
+    if (implementation if explicit is None else explicit) not in ('auto', FUSED_NORM.name):
+        return False
+    return (rms_kernel(implementation, x, scale, dtype, fp32_statistics, supplied_total=True)
+            == FUSED_NORM.name)
 
 
 def collapsed_rms_kernel(implementation: str, streams, pre, scale, dtype, fp32_statistics: bool, *, axes=None,
@@ -649,7 +658,8 @@ class SwigluCase:
     promotes: np.dtype
     shape_fits: bool
     placed: bool
-    rime_fits: bool = False
+    packed: bool = False
+
 
 SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
     Requirement('capability', lambda case: generation.triton_runs(),
@@ -667,13 +677,14 @@ product promoted), apart or packed, placed as the kernel reads them."""
 
 
 FUSED_SWIGLU = Kernel[SwigluCase]('pallas', SWIGLU_SUPPORTS)
-RIME_SWIGLU = _rime_rows.rime_kernel(SWIGLU_SUPPORTS, lambda case: case.rime_fits,
-                                     "rime.swiglu requires matching gate/up operand dtypes")
+RIME_SWIGLU = _rime_rows.rime_kernel(
+    SWIGLU_SUPPORTS, _rime_rows.plan_swiglu_case,
+    "rime.swiglu requires matching gate/up operand dtypes admitted by the native planner")
 
 SWIGLU: Op[SwigluCase] = Op(
     Choice.SWIGLU, (RIME_SWIGLU, FUSED_SWIGLU, Kernel('xla', (), generic=True)),
-    lambda case: ('rime' if case.rime_fits and _rime_rows.rime_ready() else 'pallas')
-    if case.promotes == jnp.dtype(jnp.bfloat16) else 'xla')
+    lambda case: (('rime' if _rime_rows.rime_planned(case, _rime_rows.plan_swiglu_case) else 'pallas')
+                  if case.promotes == jnp.dtype(jnp.bfloat16) else 'xla'))
 """The SwiGLU selector: `rime`, `pallas`, or `xla`."""
 
 
@@ -683,7 +694,7 @@ def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
     case = SwigluCase(dtypes=dts, promotes=jnp.dtype(jnp.result_type(gate, up)),
                       shape_fits=gate.shape == up.shape and bool(gate.shape) and gate.size > 0,
                       placed=rows_placed((gate, up), shard_spec(axes, gate)),
-                      rime_fits=dts[0] == dts[1] and dts[0] in DTYPES)
+                      packed=False)
     return _selected(SWIGLU, case, implementation)
 
 
@@ -697,7 +708,7 @@ def _packed_choice(implementation, gate_up, specs) -> str:
     case = SwigluCase(dtypes=(dt,), promotes=dt,
                       shape_fits=gate_up.ndim >= 2 and gate_up.shape[-2] == 2 and gate_up.size > 0,
                       placed=rows_placed((gate_up,), None if specs is None else specs[0]),
-                      rime_fits=dt in DTYPES)
+                      packed=True)
     return _selected(SWIGLU, case, implementation)
 
 
@@ -1985,30 +1996,30 @@ class SinkhornCase:
     dtypes: tuple[np.dtype, ...]
     size_fits: bool
     placed: bool
-    rime_fits: bool = False
+    square: bool = False
+    size: int = 0
+    iters: int = 0
 
 
-SINKHORN_BASE: tuple[Requirement[SinkhornCase], ...] = (
+SINKHORN_SUPPORTS: tuple[Requirement[SinkhornCase], ...] = (
     Requirement('capability', lambda case: generation.triton_runs(),
                 "the Sinkhorn kernel needs a Pallas Triton lowering", row=INHERENT),
     *_dtype_requirements('Sinkhorn', SinkhornCase),
+    Requirement('size', lambda case: case.size_fits,
+                "the Sinkhorn kernel holds nonempty square [..., H, H] matrices whose reverse fits a "
+                "thread's registers at one kept state (`sinkhorn_checkpoints`)", row=INHERENT),
     Requirement('placement', lambda case: case.placed,
                 "a mesh splits the Sinkhorn logits by automatic axes the caller does not name, or an "
                 "interpreted call's in a shard map checking varying axes", row=INHERENT),
 )
-SINKHORN_SUPPORTS: tuple[Requirement[SinkhornCase], ...] = (
-    *SINKHORN_BASE[:-1],
-    Requirement('size', lambda case: case.size_fits,
-                "the Sinkhorn kernel holds nonempty square [..., H, H] matrices whose reverse fits a "
-                "thread's registers at one kept state (`sinkhorn_checkpoints`)", row=INHERENT),
-    SINKHORN_BASE[-1],
-)
-RIME_SINKHORN = _rime_rows.rime_kernel(SINKHORN_BASE, lambda case: case.rime_fits,
-                                       "rime.sinkhorn requires nonempty square [..., H, H] with 2 <= H <= 16")
+RIME_SINKHORN = _rime_rows.rime_kernel(
+    SINKHORN_SUPPORTS, _rime_rows.plan_sinkhorn_case,
+    lambda case: f"rime.sinkhorn declined [{case.size}, {case.size}] at {case.iters} iters",
+    skip=("capability", "size"))
 SINKHORN: Op[SinkhornCase] = Op(
     Choice.SINKHORN, (RIME_SINKHORN, Kernel[SinkhornCase]('pallas', SINKHORN_SUPPORTS),
                       Kernel('xla', (), generic=True)),
-    lambda case: 'rime' if case.rime_fits and _rime_rows.rime_ready() else 'pallas')
+    lambda case: 'rime' if _rime_rows.rime_planned(case, _rime_rows.plan_sinkhorn_case) else 'pallas')
 
 
 def sinkhorn_kernel(implementation: str, logits, iters: int, *, axes=None) -> str:
@@ -2018,7 +2029,7 @@ def sinkhorn_kernel(implementation: str, logits, iters: int, *, axes=None) -> st
     case = SinkhornCase(dtypes=(jnp.dtype(logits.dtype),),
                         size_fits=square and sinkhorn_checkpoints(size, iters, WARP_MATRICES) is not None,
                         placed=rows_placed((logits,), shard_spec(axes, logits)),
-                        rime_fits=square and 2 <= size <= 16 and iters >= 1)
+                        square=square, size=size, iters=iters)
     return _selected(SINKHORN, case, implementation)
 
 
@@ -2274,7 +2285,8 @@ class BlendCase:
     shape_fits: bool
     lanes_fit: bool
     placed: bool
-    rime_fits: bool = False
+    size: int = 0
+    matching_lanes_total: bool = False
 
 
 BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
@@ -2292,12 +2304,13 @@ BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
                 "an interpreted call's in a shard map checking varying axes", row=INHERENT),
 )
 RIME_BLEND = _rime_rows.rime_kernel(
-    BLEND_SUPPORTS, lambda case: case.rime_fits,
-    "rime.mhc_stream_mix requires lanes and total to share one dtype and H <= 8")
+    BLEND_SUPPORTS, _rime_rows.plan_blend_case,
+    "rime.mhc_stream_mix requires matching lanes/total dtype admitted by the native planner",
+    skip=("capability", "lanes"))
 MEMORY_BLEND: Op[BlendCase] = Op(
     Choice.MEMORY_BLEND, (RIME_BLEND, Kernel[BlendCase]('pallas', BLEND_SUPPORTS),
                           Kernel('xla', (), generic=True)),
-    lambda case: 'rime' if case.rime_fits and _rime_rows.rime_ready() else 'pallas')
+    lambda case: 'rime' if _rime_rows.rime_planned(case, _rime_rows.plan_blend_case) else 'pallas')
 
 
 def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) -> str:
@@ -2309,7 +2322,7 @@ def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) 
                                  and rate.shape == (*rows, size) and total.shape == lanes.shape[1:]),
                      lanes_fit=size > 0 and blend_fits(size, _blend_config(size)),
                      placed=rows_placed((total, mixing, rate), shard_spec(axes, total)),
-                     rime_fits=1 <= size <= 8 and lanes_dt == total_dt and lanes_dt in DTYPES)
+                     size=size, matching_lanes_total=lanes_dt == total_dt)
     return _selected(MEMORY_BLEND, case, implementation)
 
 
