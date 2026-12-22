@@ -150,11 +150,30 @@ def cut_piece(ends: Callable[..., int], start: int, end: int, cut: int) -> int:
     return cut if end - start <= cut or ends(cut=cut) < end else ends(cut=1) - start
 
 
-def shorter(width: int, least: int, room: float) -> int | None:
-    """The tokens a row's next piece is cut and padded to where one padded to `width` passes its devices'
-    room, `room` of its workspace: the greatest power of two that fits, the workspace taken to grow with them,
-    so a room that moves from step to step comes to a handful of programs; no fewer than `least`, the shortest
-    piece there is, and None where it is that one already."""
+def shorter(size: AdmittedSize, least: int, known: Mapping[AdmittedSize, Sequence[Fit]]) -> int | None:
+    """The tokens a row's next piece is cut and padded to where one row of `size` passes the devices' room, by
+    what is `known` of rows alone: the greatest power of two that comes to fit on every mesh, so a room that
+    moves from step to step comes to a handful of programs. What a mesh places grows with the tokens by what
+    two widths say, and in proportion to them where one alone is known: a workspace that is mostly the rows
+    that draw, as on a server's own devices beside a prefill mesh, is not cut for in vain, width after width.
+    Where none comes to fit, `least`, the shortest piece there is, which a step then judges by its own
+    program; and None where it is that one already."""
+    width = size.piece.width
     if width <= least:
         return None
-    return max(least, 1 << (max(1, min(int(width * room), width - 1)).bit_length() - 1))
+    lone = sorted((held for held in known if held.rows == 1 and held[2:] == size[2:]),
+                  key=lambda held: (abs(held.piece.width - width), held))
+    first, second = lone[0], next((held for held in lone if held.piece.width != lone[0].piece.width), None)
+
+    def fits(cut: int) -> bool:
+        for mesh, held in enumerate(known[first]):
+            tokens, near = cut - first.piece.width, held.placed / first.piece.width
+            if second is not None:
+                near = (known[second][mesh].placed - held.placed) / (second.piece.width - first.piece.width)
+            if held.placed + near * tokens > held.times * held.placed:
+                return False
+        return True
+
+    passing = min((held.piece.width for held in lone if least_times(known[held]) < 1), default=width)
+    cuts = (1 << power for power in range((min(width, passing) - 1).bit_length() - 1, -1, -1))
+    return next((cut for cut in cuts if cut > least and fits(cut)), least)

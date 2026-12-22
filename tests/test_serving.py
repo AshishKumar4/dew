@@ -1804,13 +1804,49 @@ def test_a_prepared_server_compiles_nothing_to_learn_that_its_prompts_do_not_fit
 def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
     """A piece padded to 4096 tokens, cut to what its devices have room for, whatever share of it that is:
     the widths it comes to are the powers of two, so a server beside a program whose memory comes and goes
-    compiles a handful of steps, and the shortest piece there is where that is longer."""
-    from dew.inference.serving_room import shorter
+    compiles a handful of steps, and the shortest piece there is where that is longer. What two widths say of
+    each mesh, beside what a step places there whatever the piece's, sends it to the width that fits, or at
+    once to the shortest where none comes to."""
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+    from dew.inference.serving_room import Fit, shorter
 
-    shares = np.arange(4096) / 4096
-    assert {shorter(4096, 1, share) for share in shares} == {1 << power for power in range(12)}
-    assert {shorter(4096, 300, share) for share in shares} == {300, 512, 1024, 2048}
-    assert shorter(300, 300, 0.5) is None
+    def one(width: int) -> AdmittedSize:
+        return AdmittedSize(1, Piece(width))
+
+    whole = one(4096)
+    known = [{whole: [Fit(share / 4096, 4096)]} for share in range(4096)]
+    assert {shorter(whole, 1, held) for held in known} == {1 << power for power in range(12)}
+    assert {shorter(whole, 300, held) for held in known} == {300, 512, 1024, 2048}
+    assert shorter(one(300), 300, {one(300): [Fit(0.5, 300)]}) is None
+    # A mesh of its own with room to spare; the server's places 800 bytes whatever the piece, and 50 a 1024.
+    for room, cut in ((850, 1024), (820, 256), (799, 1)):
+        halves = {one(width): [Fit(9.0, width), Fit(room / placed, placed)]
+                  for width, placed in ((4096, 1000), (2048, 900))}
+        assert shorter(one(2048), 1, halves) == cut, room
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_prompt_no_cut_makes_room_for_beside_a_prefill_mesh_fails_after_few_steps_compiled():
+    """A prompt whose rows no device of the server's own has room for however short its piece, beside a prefill
+    mesh that has: the request fails for want of room once the piece was judged whole, cut and at its
+    shortest, not at each half between."""
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+    from dew.training.ahead import stand_in_gpus
+
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+
+    def serving() -> Server:
+        return Server.from_task(lone, slots=2, capacity=1024,
+                                prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+
+    shortest = sum(serving()._terms(AdmittedSize(1, Piece(1, 1)))[1])
+    with stand_in_gpus(jax.devices()[:1], shortest - 1, share=1.0):
+        server = serving()
+        ticket = server.submit("7" * 500, 4, key=0)
+        server.run()
+        with pytest.raises(MemoryError):
+            ticket.result()
+    assert len({size.piece.width for size in server._over.placed}) <= 3
 
 
 def test_a_step_takes_the_rows_its_devices_come_to_have_room_for():

@@ -179,9 +179,7 @@ from dew.inference.serving_room import (
     Terms,
     agreed_fits,
     cut_piece,
-    expected_times,
     fits_now,
-    least_times,
     next_size,
     placed_after,
     shorter,
@@ -895,10 +893,10 @@ class Server:
             while True:
                 piece = self._piece([(begin, end, pad)])
                 size = AdmittedSize(1, piece, fields, row.passes is not None, alone and end < length)
-                fits, room = self._fitting([size]) if fitted else (size, 1.0)
+                fits, known = self._fitting([size]) if fitted else (size, {})
                 if fits is not None:
                     return end, piece
-                if (cut := shorter(piece.width, ends(cut=1) - begin, room)) is None:
+                if (cut := shorter(size, ends(cut=1) - begin, known)) is None:
                     return end, piece
                 pad = cut_piece(ends, begin, end, cut)
                 end = ends(cut=pad)
@@ -1744,7 +1742,7 @@ class Server:
     def _sized(self, said: Sequence[Mapping]) -> tuple[AdmittedSize, tuple[int, ...]] | None:
         """The size of this step's admission of the pieces every process said wait (`_seated`), and the groups
         whose rows it takes: as many of each group's as the devices have room for the step's workspace beside
-        what lies there (`_holds`), the oldest first, the rest a later step's; where one a group is already
+        what lies there (`_fitting`), the oldest first, the rest a later step's; where one a group is already
         too many, the group's alone whose row was seated first. Where that one row's own piece passes the
         room, its piece is cut to what fits, for this step alone (`Row.cut`), or where there is none shorter
         its request fails (`_cut`), and None: the rows are to be seated again. The next step reads its own
@@ -1767,37 +1765,33 @@ class Server:
             return sized(0, groups), groups
         candidates = [sized(rows, groups) for rows in admission_counts(
             max(map(len, waiting.values())), self.admission // self.groups)]
-        size, times = self._fitting(candidates)
+        size, known = self._fitting(candidates)
         first = min(groups, key=lambda group: (waiting[group][0].seat, group))
         if size is None and len(groups) > 1:
             groups, candidates = (first,), [sized(1, (first,))]
-            size, times = self._fitting(candidates)
+            size, known = self._fitting(candidates)
         if size is None:
             piece = waiting[first][0]
-            self._cut(first, piece, shorter(candidates[-1].piece.width, piece.least - piece.start, times))
+            self._cut(first, piece, shorter(candidates[-1], piece.least - piece.start, known))
             return None
         return size, groups
 
-    def _fitting(self, candidates: Sequence[AdmittedSize]) -> tuple[AdmittedSize | None, float]:
+    def _fitting(self, candidates: Sequence[AdmittedSize]
+                 ) -> tuple[AdmittedSize | None, Mapping[AdmittedSize, Sequence[Fit]]]:
         """The most rows of `candidates`, one step's admission at each count it could take, the most first,
-        that the devices have room for now, compiling those worth it (`next_size`), and how many times over
-        they have it; None and that of one row where they have none. Every row where some process's devices
-        state no memory."""
+        that the devices have room for now, compiling those worth it (`next_size`), None where they have
+        none for one row; and what is known of the sizes like them (`_fits`), nothing where some process's
+        devices state no memory, which takes every row."""
         alike, whole = {size[2:] for size in candidates}, (self.capacity, self._block)
         while True:
             over = self._over
             known = self._fits({size for size in (*over.placed, *(
                 size for size, held in over.admits.items() if whole in held)) if size[2:] in alike})
             if known is None:
-                return candidates[0], 1.0
+                return candidates[0], {}
             size = next_size(candidates, known)
-            if size is None:
-                lone = candidates[-1]
-                times = least_times(known[lone]) if lone in known else expected_times(lone, known)
-                assert times is not None, "one row is too much where a smaller piece already is"
-                return None, times
-            if size in known:
-                return size, least_times(known[size])
+            if size is None or size in known:
+                return size, known
             self._terms(size)
 
     def _fits(self, sizes: Collection[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
