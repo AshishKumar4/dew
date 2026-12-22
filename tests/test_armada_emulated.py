@@ -447,7 +447,15 @@ def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str)
                 "3.12", [emu_f], "", tmp_path / "red-unit2.json", 60.0, "off", 5.0, "common", {},
                 held_class="emulated-h100",
             )
-    assert revoked_red == [f"3.12:{emu_f}"] * 3
+        # Nor under trainci's outbox, whose request no verdict then carries: the task begins the epoch.
+        mp.setenv("DEW_REQUIRED_OUTBOX_STORE", "https://cache.invalid")
+        mp.setenv("DEW_OUTBOX_EPOCHS", "1")
+        with pytest.raises(OSError):
+            ci.tested(
+                "3.12", [emu_f], "", tmp_path / "red-unit3.json", 60.0, "off", 5.0, "common", {},
+                held_class="emulated-h100",
+            )
+    assert revoked_red == [f"3.12:{emu_f}"] * 4
 
 
 def _assert_emulated_preflight_expiry(

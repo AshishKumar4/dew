@@ -2073,7 +2073,7 @@ def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_
     epochs = {key: body for key, body in stored.items() if "-epochs/" in key}
     outbox_out = tmp_path / ".verdict/outbox.json"
     monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
-    monkeypatch.setenv("DEW_OUTBOX_REVOCATION", "1")
+    monkeypatch.setenv("DEW_OUTBOX_EPOCHS", "1")
     assert entry_task(ci, monkeypatch, draw, outbox_out, artifacts=tmp_path / ".verdict/outbox") == 1
     outbox_row = row_of(outbox_out)
     site_row, shared = ci.row("3.12", *SITE_ROW), ci.shared("3.12")
