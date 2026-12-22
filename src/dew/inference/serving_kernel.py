@@ -1492,12 +1492,15 @@ def _pages_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int:
 
 
 def _gathered(tree: Variables, places: jax.Array, axis_of: Callable[[tuple], int | None]) -> Variables:
-    """Each leaf of `tree` at `places` along its axis `axis_of` names, `[len(places), ...]`, the leaf's
+    """Each leaf of `tree` at `places` along its axis `axis_of` names, `[*places.shape, ...]`, the leaf's
     every other axis after them, so the host keeps each place alike, an offloaded pool's a page at a time
     (`pages_read`); None for a leaf it names none of."""
     def read(path, leaf):
         axis = None if leaf is None else axis_of(path)
-        return None if axis is None else pages_read(leaf, places, axis)
+        if axis is None:
+            return None
+        held = pages_read(leaf, places.reshape(-1), axis)
+        return held.reshape(*places.shape, *held.shape[1:])
 
     return jax.tree_util.tree_map_with_path(read, tree, is_leaf=lambda x: x is None)
 
@@ -1523,7 +1526,7 @@ def _pooled_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int | None:
 
 
 def _read_pages(resident: Slots, carried: Slots, pages: jax.Array) -> Variables:
-    """The pool's `pages`, each leaf's `[len(pages), ...]`, a page's every other axis after it, its heads
+    """The pool's `pages`, each leaf's `[*pages.shape, ...]`, a page's every other axis after it, its heads
     and under a bank its run's layers (`_pages_axis`); None off the pool (`_gathered`)."""
     return _gathered(joined(resident, carried).decoder.cache, pages, _pooled_axis)
 
@@ -1543,9 +1546,9 @@ def _written_pages(resident: Slots, carried: Slots, pages: jax.Array, held: Vari
 
 def page_programs(formats: Formats, rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The programs that move a paged pool's pages between the resident state, kept in `formats`, and the
-    host (`dew.inference.pages.Transfers`): reading pages out, and writing pages in, the pages handed in a
-    row per group placed as the server's admitted rows are (`rows`), the resident matrices donated. JAX
-    writes no slice into an array in host memory, so the host keeps the pages it reads."""
+    host (`dew.inference.pages.Transfers`): reading pages out, and writing pages in, each a row of pages per
+    group placed as the server's admitted rows are (`rows`), the resident matrices donated. JAX writes no
+    slice into an array in host memory, so the host keeps the pages it reads."""
     resident, carried = split_donated(formats)
     return _host_moves(_read_pages, _written_pages, (resident, carried), (resident, carried), rows)
 
@@ -1614,9 +1617,10 @@ def grown_program(formats: Formats) -> OuterProgram:
 def _host_moves(read: Callable, write: Callable, placed: tuple[Placements, ...], out: Placements,
                 rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The pair of programs that move a device store's places, placed as `placed` (its arguments before the
-    places), to the host and back (`read`, `write`): the write's places handed in a row per group placed as
-    `rows`, its store donated and returned placed as `out`."""
-    return (outer_program(read, in_shardings=(*placed, None)),
+    places), to the host and back (`read`, `write`): each `[groups, count, ...]` with a row per group placed
+    as `rows`, so a process reads and writes its own groups' on its own devices, the write's store donated and
+    returned placed as `out`."""
+    return (outer_program(read, in_shardings=(*placed, None), out_shardings=rows),
             outer_program(write, donate_argnums=(0,), in_shardings=(*placed, None, rows), out_shardings=out))
 
 
@@ -1634,8 +1638,8 @@ def state_programs(formats: Formats, states: Variables) -> tuple[OuterProgram, O
 
 
 def _read_entries(states: Variables, entries: jax.Array) -> Variables:
-    """A row state store's `entries` (`state_programs`' store), each leaf's `[len(entries), ...]`, its run's
-    layers after (`row_axis`, `_gathered`); None off the store."""
+    """A row state store's `entries` (`state_programs`' store), each leaf's `[*entries.shape, ...]`, its
+    run's layers after (`row_axis`, `_gathered`); None off the store."""
     return _gathered(states, entries, row_axis)
 
 
@@ -1653,8 +1657,8 @@ def _written_entries(states: Variables, entries: jax.Array, held: Variables) -> 
 def entry_programs(states: Variables, rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The programs that move a row state store's entries, placed as `states` is, between the device and
     the host (`dew.inference.pages.States`' spills and uploads): reading entries out, and writing entries
-    in, the entries handed in a row per group placed as the server's admitted rows are (`rows`), the store
-    donated (`_host_moves`)."""
+    in, each a row of entries per group placed as the server's admitted rows are (`rows`), the store donated
+    (`_host_moves`)."""
     placed = jax.tree.map(lambda leaf: leaf.sharding, states)
     return _host_moves(_read_entries, _written_entries, (placed,), placed, rows)
 

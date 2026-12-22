@@ -30,8 +30,10 @@ def mode_pooled_server(args) -> dict:
     process's widest and sharing a prefix with its first round's. With `paged` the model is a hybrid
     stack, whose rows keep recurrent state beside their pages, over a cache that shares prompt pages and
     the states at them; with `prefill` its prompts prefill on a mesh of the other half of each process's
-    devices. One process serves every prompt in both rounds."""
+    devices; with `store` its prefixes go to a store beside --out as well, and a second server over that
+    store serves the same rounds `again`. One process serves every prompt in both rounds."""
     import jax
+    from jax.experimental.multihost_utils import sync_global_devices
     from model_support import initialized, serving_task
     from test_serving import hybrid_task
 
@@ -39,6 +41,7 @@ def mode_pooled_server(args) -> dict:
     from dew.inference.loading import place
     from dew.inference.serving import Server
     from dew.inference.serving_caches import PagedKV
+    from dew.inference.serving_rows import PagedRows
     from dew.interop.decoder_parts import decoder_axes
     from dew.nn.sharding import boxed
     from dew.training import Layout, MeshSpec
@@ -62,9 +65,14 @@ def mode_pooled_server(args) -> dict:
             bound = bound.bind(place(bound.variables, MeshSpec(fsdp=args.fsdp_size).build(devices),
                                      Layout(min_shard=1, tolerance=1.0)))
     if args.paged:
-        options["cache"] = PagedKV(page_size=4, pages=128, prefix_cache=True)
-    server = Server.from_task(bound, slots=4 * args.fsdp_size, capacity=128, admission=2 * args.fsdp_size,
-                              **options)
+        options["cache"] = PagedKV(page_size=4, pages=128, prefix_cache=True,
+                                   prefix_store=args.out.parent / "prefixes" if args.store else None)
+
+    def opened() -> Server:
+        return Server.from_task(bound, slots=4 * args.fsdp_size, capacity=128, admission=2 * args.fsdp_size,
+                                **options)
+
+    server = opened()
     first = [8, 1, 4]
     second = [index for index in range(len(PROMPTS)) if index not in first]
     # The last process's share of the second round: its widest prompt, sharing the first round's prefix.
@@ -76,20 +84,31 @@ def mode_pooled_server(args) -> dict:
         rounds = [first, last]
     else:
         rounds = [[], rest[rank::processes - 1]]
-    drawn = []
-    for mine in rounds:
-        tickets = [(index, server.submit(PROMPTS[index], BUDGETS[index], key=index)) for index in mine]
-        server.run()
-        drawn += [(index, ticket.result().host()) for index, ticket in tickets]
+
+    def served(server: Server) -> dict:
+        drawn = []
+        for mine in rounds:
+            tickets = [(index, server.submit(PROMPTS[index], BUDGETS[index], key=index)) for index in mine]
+            server.run()
+            drawn += [(index, ticket.result().host()) for index, ticket in tickets]
+        return {str(index): {"tokens": generation.tokens[0].tolist(), "length": int(generation.lengths[0])}
+                for index, generation in drawn}
+
+    found = {"drawn": served(server), "shared": server.prefix_hits}
+    if args.store:
+        assert isinstance(server.rows, PagedRows)
+        store = server.rows.pages[0].store
+        assert store is not None
+        store.flush()
+        sync_global_devices("every process's prefixes written")
+        second = opened()
+        found |= {"again": served(second), "shared_again": second.prefix_hits}
     try:
         Engine(server)
         engine = "takes it"
     except ValueError:
         engine = "refuses it"
-    return {"engine": engine, "shared": server.prefix_hits,
-            "drawn": {str(index): {"tokens": generation.tokens[0].tolist(),
-                                   "length": int(generation.lengths[0])}
-                      for index, generation in drawn}}
+    return {"engine": engine, **found}
 
 
 def mode_lone_store(args) -> dict:
@@ -163,4 +182,5 @@ if __name__ == "__main__":
     parser.add_argument("--paged", action="store_true")
     parser.add_argument("--interleaved", action="store_true")
     parser.add_argument("--prefill", action="store_true")
+    parser.add_argument("--store", action="store_true")
     serve_mode(MODES, parser.parse_args())

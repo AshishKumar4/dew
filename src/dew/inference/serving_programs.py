@@ -409,7 +409,7 @@ class Programs:
             held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
                 (self.groups, *leaf.shape), leaf.dtype, sharding=self._admitted),
                 page_shapes(resident, carried, share))
-            calls["read_pages"] = (resident, carried, places(self.groups * share))
+            calls["read_pages"] = (resident, carried, places(self.groups, share))
             calls["written_pages"] = (resident, carried, places(self.groups, share), held)
         grown = places(self.slots * self.rows.needed(self.sizes.written), placed=self._admitted)
         calls["written_tables"] = (resident, carried, grown, grown, grown)

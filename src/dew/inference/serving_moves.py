@@ -3,10 +3,13 @@ reads, a step's draws read back on the host, weights and rows moved onto another
 movers take, and the copies its prefix cache's pages and row states make off the device and back (`Places`;
 `dew.inference.serving.Server`)."""
 
+from __future__ import annotations
+
 import functools
 import math
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -21,6 +24,9 @@ from dew.mesh import batch_axes
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import default_placement
 from dew.nn.scatter import DROPPED
+
+if TYPE_CHECKING:
+    from jaxlib._jax import Device
 
 
 def keyed_on(admitted: NamedSharding | None) -> Sharding:
@@ -51,7 +57,8 @@ def local_groups(rows: NamedSharding | None, slots: int, groups: int) -> tuple[i
 
 def held_here(leaf: jax.Array) -> np.ndarray:
     """`leaf` on the host, the parts this process's devices hold filled in where its mesh spans several
-    processes: a step's draws are read by the process whose rows drew them."""
+    processes: a step's draws, and the pages and row states it copies off the devices, are read by the
+    process whose rows they are."""
     if leaf.is_fully_addressable:
         return np.asarray(jax.device_get(leaf))
     held = np.zeros(leaf.shape, leaf.dtype)
@@ -125,7 +132,7 @@ type Region = tuple[tuple[int, int], ...]
 """A part of an array: where it begins and ends along each axis."""
 
 
-def _regions(sharding: Sharding, shape: tuple[int, ...]) -> dict[jax.Device, Region]:
+def _regions(sharding: Sharding, shape: tuple[int, ...]) -> dict[Device, Region]:
     """The part of an array of `shape` each device of `sharding` holds."""
     return {device: tuple(along.indices(size)[:2] for along, size in zip(index, shape, strict=True))
             for device, index in sharding.devices_indices_map(shape).items()}
@@ -232,25 +239,31 @@ class Places:
              write: Callable[[np.ndarray, Variables], None], shapes: Variables,
              placed: Callable[[list[np.ndarray]], list[jax.Array]]) -> None:
         """Make the copies every process said (`owed`), of a store of `per` places a group: each place `out`
-        read off the device (`read`, brought `home`) into its host slots and the prefix store, then each one
-        `back` written (`write`) from its host slot or what the store read, a fixed number a call, so one
-        program of each serves every step. `shapes` are a call's `share` places' as they are read, `placed`
-        lays this process's rows of them over the server's."""
+        read off the device (`read`, this process's groups' brought `home`) into its host slots and the prefix
+        store, then each one `back` written (`write`) from its host slot or what the store read, a row of
+        `share` places a group each call, so one program of each serves every step. `shapes` are those
+        `share` places' as they are read, `placed` lays this process's rows of them over the server's."""
         slots: dict[tuple[int, int], list[int]] = defaultdict(list)
         digests: dict[tuple[int, int], bytes] = {}
         for group, moves in self._owed.items():
             for place, slot in moves.spills:
                 slots[group, place].append(slot)
             digests.update(((group, place), digest) for place, digest in moves.stores)
-        width = self.groups * self.share
-        for start in range(0, len(out), width):
-            batch = out[start:start + width]
-            indices = np.zeros(width, np.int32)
-            indices[:len(batch)] = [group * per + place for group, place in batch]
+        def calls(moves: Sequence[tuple[int, int]]) -> Iterator[tuple[np.ndarray, list[list[int]]]]:
+            """Each call's places as the store counts them, `[groups, share]`, and each group's own."""
+            by_group = [[place for owner, place in moves if owner == group] for group in range(self.groups)]
+            for start in range(0, max(map(len, by_group)), self.share):
+                taken = [places[start:start + self.share] for places in by_group]
+                indices = np.full((self.groups, self.share), DROPPED, np.int32)
+                for group, places in enumerate(taken):
+                    indices[group, :len(places)] = [group * per + place for place in places]
+                yield indices, taken
+
+        for indices, taken in calls(out):
             leaves = home(read(indices))
-            for index, (group, place) in enumerate(batch):
-                if group in self.local:
-                    held = [np.asarray(leaf)[index].copy() for leaf in leaves]
+            for group in self.local:
+                for index, place in enumerate(taken[group]):
+                    held = [np.asarray(leaf)[group, index].copy() for leaf in leaves]
                     for slot in slots.get((group, place), ()):
                         self._slots[group, slot] = held
                     if self.store is not None and (group, place) in digests:
@@ -262,16 +275,12 @@ class Places:
                 leaves = source.leaves if isinstance(source, Entry) else self._slots[group, source]
                 assert leaves is not None, "a prompt is seated over what the store read whole"
                 sources[group, place] = leaves
-        by_group = [[place for owner, place in back if owner == group] for group in range(self.groups)]
-        for start in range(0, max(map(len, by_group)), self.share):
-            indices = np.full((self.groups, self.share), DROPPED, np.int32)
+        for indices, taken in calls(back):
             rows = [np.zeros((len(self.local), *leaf.shape), leaf.dtype) for leaf in jax.tree.leaves(shapes)]
-            for group, places in enumerate(by_group):
-                for index, place in enumerate(places[start:start + self.share]):
-                    indices[group, index] = group * per + place
-                    if group in self.local:
-                        for row, leaf in zip(rows, sources[group, place], strict=True):
-                            row[self.local.index(group), index] = leaf
+            for mine, group in enumerate(self.local):
+                for index, place in enumerate(taken[group]):
+                    for row, leaf in zip(rows, sources[group, place], strict=True):
+                        row[mine, index] = leaf
             write(indices, jax.tree.unflatten(jax.tree.structure(shapes), placed(rows)))
         self._owed = {}
 

@@ -85,6 +85,28 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
 
 
 @pytest.mark.distributed
+def test_a_pools_prefixes_go_to_its_store_and_come_back(tmp_path):
+    """A server over two processes that keeps its prompts' prefixes in a store, each process reading its own
+    groups' pages and row states off its own devices (each was sent to every host whole): a second server
+    over the pool and the store reads them back on both processes, and either draws what one process serving
+    every request draws."""
+    from pathlib import Path
+
+    from process_support import run_pools
+
+    worker = Path(__file__).with_name("serving_worker.py")
+    reports, [single] = run_pools(
+        ("pooled_server", tmp_path / "pool", 2,
+         {"script": worker, "devices": 2, "fsdp_size": 4, "paged": True, "store": True}),
+        ("pooled_server", tmp_path / "single", 1,
+         {"script": worker, "devices": 1, "fsdp_size": 1, "paged": True}),
+        timeout=300)
+    for drawn in ("drawn", "again"):
+        assert {**reports[0][drawn], **reports[1][drawn]} == single["drawn"], drawn
+    assert all(report["shared_again"] > report["shared"] for report in reports)
+
+
+@pytest.mark.distributed
 def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_path):
     """Arrays over a mesh of half of each of two processes' devices moved onto a mesh of the other half
     (`serving_moves.moved`, a server's weights and rows to its prefill mesh and back): where each process

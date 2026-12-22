@@ -102,7 +102,7 @@ from jax.typing import ArrayLike
 from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
-from dew.collective import collective_host, pinned_get
+from dew.collective import pinned_get
 from dew.inference.engine import Members, Waiting, checked, normalized, reloaded, settled
 from dew.inference.prefix_store import Kind, Opening, next_read, store_identity
 from dew.inference.serving_apart import PrefillMesh
@@ -1086,9 +1086,8 @@ class Server:
                 self._states = self.programs.movers[writing](self._states, places, held)
 
         def home(leaves: Variables) -> Sequence[np.ndarray]:
-            # A pool's places come home with every process agreeing; a server of one process's alone.
-            return (jax.tree.leaves(collective_host(leaves, phase=f"the prefix cache's {kind}s"))
-                    if self.pooled else pinned_get(jax.tree.leaves(leaves)))
+            held = jax.tree.leaves(leaves)
+            return [held_here(leaf) for leaf in held] if self.pooled else pinned_get(held)
 
         if kind == "page":
             shapes = page_shapes(self._resident, self._carried, rows.width)
