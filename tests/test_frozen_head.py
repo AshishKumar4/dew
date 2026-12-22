@@ -28,12 +28,14 @@ HEADS = {
     "untied": (TIED.clone(tie_embeddings=False), "lm_head"),
 }
 """Each model and the name its frozen leaves' paths hold."""
-BATCH = {TEXT_KEY: jax.random.randint(jax.random.key(5), (2, 9), 1, 64, jnp.int32)}
+# A row a device, as a run's batch splits.
+BATCH = {TEXT_KEY: jax.random.randint(jax.random.key(5), (jax.device_count(), 9), 1, 64, jnp.int32)}
 TILE = (4, 16)
 
 
 def drawn(model: CausalTransformer):
-    return nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 8), jnp.int32)))
+    """`model`'s variables drawn over the test's batch."""
+    return nn.unbox(model.init(jax.random.key(0), BATCH[TEXT_KEY]))
 
 
 def split(model: CausalTransformer, frozen: str):
