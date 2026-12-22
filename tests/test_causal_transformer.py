@@ -483,7 +483,8 @@ def test_a_tied_heads_wide_states_multiply_the_table_as_it_is_stored():
     ids = jnp.zeros((1, 2), jnp.int32)
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
     table = np.asarray(variables["params"]["embed_tokens"]["embedding"])
-    states = jnp.eye(table.shape[1], dtype=model.apply(variables, ids, method="hidden_states").dtype)[None]
+    hidden = jax.eval_shape(functools.partial(model.apply, method="hidden_states"), variables, ids)
+    states = jnp.eye(table.shape[1], dtype=hidden.dtype)[None]
     assert model.tie_embeddings and states.dtype == table.dtype == jnp.float32
     assert np.any(table.astype(jnp.bfloat16).astype(np.float32) != table)
     np.testing.assert_array_equal(model.apply(variables, states, method="logits_from_hidden")[0], table.T)

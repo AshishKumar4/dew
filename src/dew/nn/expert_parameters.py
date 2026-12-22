@@ -47,6 +47,16 @@ EXPERT_AXES: Mapping[str, LogicalAxes] = {
 """The stacked expert kernels' axes, in the order `ExpertMLP` projects through them."""
 
 
+VALUE_EXPERT_AXES: LogicalAxes = ('exp', 'embed', 'kv')
+"""Routed value experts' stacked kernel's axes (`value_experts.RoutedValues`' `v_proj`): an expert, the
+hidden width, and the key/value heads' width."""
+
+
+BANK_AXES: Mapping[str, LogicalAxes] = {**EXPERT_AXES, 'v_proj': VALUE_EXPERT_AXES}
+"""Every expert bank's axes by its projection's name under its layer's `experts`: a routed MLP's
+(`EXPERT_AXES`) and routed values' (`VALUE_EXPERT_AXES`)."""
+
+
 BANKED_EXPERTS = 'banked_experts'
 """The collection a run over a bank in device memory hands its experts' kernels in: each `ExpertLinear`'s
 kernel the bank's whole `[layers, experts, in, out]` and the layer read (`experts_apart`, `at_iteration`),
@@ -54,12 +64,14 @@ read where it lies (`Layered`)."""
 
 
 def expert_kernel(path: tuple[str, ...]) -> bool:
-    """Whether a run's parameter at `path` is an `ExpertMLP`'s expert kernel (`EXPERT_AXES`)."""
-    return len(path) >= 3 and path[-1] == 'kernel' and path[-2] in EXPERT_AXES and path[-3] == 'experts'
+    """Whether a run's parameter at `path` is an expert bank's kernel (`BANK_AXES`): an `ExpertMLP`'s or a
+    layer's routed values' (`value_experts.RoutedValues`), each `[experts, in, out]`, which an adapter
+    adapts an expert at a time and a banked run reads in place (`experts_apart`)."""
+    return len(path) >= 3 and path[-1] == 'kernel' and path[-2] in BANK_AXES and path[-3] == 'experts'
 
 
 def holds_experts(params: Mapping) -> bool:
-    """Whether a banked run's `params` hold an `ExpertMLP`'s expert kernels (`experts_apart`)."""
+    """Whether a banked run's `params` hold an expert bank's kernels (`experts_apart`)."""
     return any(map(expert_kernel, leaves_by_path(params)))
 
 

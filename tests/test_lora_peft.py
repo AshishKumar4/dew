@@ -536,7 +536,15 @@ def test_an_adapter_training_one_shard_of_a_table_moves_that_shards_rows_alone(t
     """An adapter that trains one shard of an n-gram table its source writes in equal row shards
     (`engram.ShardedTable`, `...ngram_embedding.shard_2`): lookups of that shard's rows read the adapter's,
     so a gradient step moves them alone, and the model computes what its merge computes (the shard's trained
-    leaf was read by nothing: it never moved)."""
+    leaf was read by nothing: it never moved). The shard's leaf is a lookup's table as the table is: AdamW
+    steps it and a gathered region reads its rows where they lie (row 19352: declared a batch of matrices,
+    Muon stepped it). Over a bfloat16 table, the shards' float32 master sums each row's lookups at its own
+    width: its gradient is the one over the same table stored in float32, bit for bit, at tokens reading
+    each of their rows some sixty times (row 19353: the master was cast to the table's bfloat16 before the
+    lookup, whose gradient summed in bfloat16)."""
+    from dew.nn.sharding import boxed, boxed_axes, looked_up
+    from dew.optim import muon_partition
+
     source = ROOT / "tests" / "fixtures" / "hf" / "qwen4-exp-tiny"
     decoder = Pretrained.load(source, dtype="float32")
     tokens = np.asarray(np.load(source / "input_ids.npy"))
@@ -560,6 +568,32 @@ def test_an_adapter_training_one_shard_of_a_table_moves_that_shards_rows_alone(t
                                   jax.jit(decoder.model.apply)(adapter.merge(stepped), tokens))
     adapter.save(stepped, tmp_path)
     np.testing.assert_array_equal(load_file(tmp_path / lora.PEFT_WEIGHTS)[lora.PEFT_PREFIX + name], after[2])
+
+    kept = (*layout.paths[0][:-1], lora.KEPT_EXPERTS)
+    with boxed(boxed_axes(jax.eval_shape(adapter.model.init, jax.random.key(0), tokens))):
+        placed = [reason for path, reason in muon_partition(variables["params"]).items()
+                  if lora.KEPT_EXPERTS in path]
+        assert looked_up(kept, 3)
+    assert placed and all(reason.startswith("adamw") for reason in placed), placed
+
+    low = Pretrained.load(source, dtype="bfloat16", param_dtype="bfloat16")
+    every = LoRA(rank=2, modules=("value_proj",), trained=tuple(f"shard_{part}" for part in range(4))).apply(
+        low.model, low.variables, key=0, layouts=low.layouts)
+    repeated = np.full((2, 64), 5, np.int32)
+    masters = jax.tree.map(lambda leaf: leaf.astype(jnp.float32), every.variables["params"])
+
+    def gradient(frozen):
+        def loss(params):
+            logits = every.model.apply({**every.variables, FROZEN: frozen, "params": params}, repeated)
+            return jnp.sum(jnp.square(logits.astype(jnp.float32)))
+        return _leaf(jax.jit(jax.grad(loss))(masters), kept[1:])
+
+    table = layout.paths[0][1:]
+    wide = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: leaf.astype(jnp.float32) if tuple(key.key for key in path) == table else leaf,
+        every.variables[FROZEN])
+    assert _leaf(every.variables[FROZEN], table).dtype == jnp.bfloat16
+    np.testing.assert_array_equal(gradient(every.variables[FROZEN]), gradient(wide))
 
 
 def _kept_moved(params):
@@ -725,7 +759,7 @@ def test_a_scanned_mxfp8_draw_reads_a_trained_expert_beside_its_banks_and_draws_
     np.testing.assert_array_equal(adapted, merged)
 
 
-def test_a_dispatchs_rows_part_by_group_each_projected_once(monkeypatch):
+def test_a_dispatchs_rows_part_by_group_each_projected_once():
     """A dispatch's rows, sorted by group as their sizes count them, part into the runs of some groups and of
     the others (`expert_routes.Groups.parted`): each run's rows first, group by group as its own sizes count
     them, each row of one run alone, and every row landed by its run's order where it stood, at groups of no
@@ -734,7 +768,7 @@ def test_a_dispatchs_rows_part_by_group_each_projected_once(monkeypatch):
     own matrices, where the banks projected those rows too, for nothing."""
     from dew.nn import value_experts
     from dew.nn.expert_routes import Groups
-    from dew.nn.kept_slices import Kept, KeptSite
+    from dew.nn.kept_slices import Kept, KeptSite, beside_kept
     from dew.nn.moe import inference_exchanges
 
     rng = np.random.default_rng(19343)
@@ -753,20 +787,33 @@ def test_a_dispatchs_rows_part_by_group_each_projected_once(monkeypatch):
                 seen += list(taken)
             assert sorted(seen) == list(range(int(sizes.sum()))), (ids, sizes)
 
-    asked, product = [], value_experts.expert_projection
+    @dataclasses.dataclass(frozen=True)
+    class Counted:
+        """A projection of a draw's runs (`kept_slices.KeepsExperts`) counting the rows each run asks for."""
 
-    def counted(x, kernel, sizes, *args, **options):
-        asked.append(int(sizes.sum()))
-        return product(x, kernel, sizes, *args, **options)
+        asked: list
+        delayed: tuple = (False,)
+        updates: tuple = ()
+        kept: KeptSite | None = None
 
-    monkeypatch.setattr(value_experts, "expert_projection", counted)
+        def plain(self):
+            return self
+
+        def alone(self, updates):
+            return self
+
+        def __call__(self, tokens, sizes, ids, parameters):
+            self.asked.append(int(sizes.sum()))
+            return jnp.zeros((ids.shape[0], 6)), ()
+
     tokens, bank, own = (jnp.asarray(rng.integers(-3, 4, shape), jnp.float32)
                          for shape in ((9, 5), (4, 5, 6), (2, 5, 6)))
     sizes, ids = jnp.asarray([3, 2, 0, 4], jnp.int32), jnp.asarray([0] * 3 + [1] * 2 + [3] * 4, jnp.int32)
+    site, asked = KeptSite.of((Kept((0, 3), own),), 4), []
     plain = value_experts.ValueProjection('auto', None, jnp.float32, (False,))
-    kept = dataclasses.replace(plain, kept=KeptSite.of((Kept((0, 3), own),), 4))
     with inference_exchanges():
-        found, _ = kept(tokens, sizes, ids, (bank, own))
+        beside_kept(Counted(asked), site, tokens, sizes, ids, (bank, own))
+        found, _ = dataclasses.replace(plain, kept=site)(tokens, sizes, ids, (bank, own))
     assert sum(asked) == tokens.shape[0], asked
     np.testing.assert_array_equal(
         found, plain(tokens, sizes, ids, (bank.at[jnp.asarray([0, 3])].set(own),))[0])
@@ -1037,3 +1084,51 @@ def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_expe
             decoder.model, decoder.variables, key=0, layouts=decoder.layouts).model
             for module in ("w2", "experts.3.w2"))))
     assert 0 < every - base == 4 * (one - base)
+
+
+@attending("reference")
+def test_a_sources_value_experts_adapt_as_one_bank_and_save_as_each_experts_own(tmp_path):
+    """An adapter over K2 Horizon's routed value experts, which its checkpoint writes an expert apart
+    (`self_attn.v_experts.3.weight`) and Dew holds as one bank (`value_experts.RoutedValues`' `v_proj`): its
+    factors one pair a bank, added in the values' dispatch, so it moves the logits; merged, each expert's
+    matrix is its own plus its own update; saved under each expert's own PEFT names and loaded, it computes
+    what it computed; and its factors' work counts each token's chosen experts (row 19354: no value bank was
+    an expert bank, so an adapter refused it and the bank's update ran for none)."""
+    from dew.nn.flops import projection_flops
+
+    source = ROOT / "tests" / "fixtures" / "hf" / "k2-horizon-mova-tiny"
+    decoder = Pretrained.load(source, dtype="float32")
+    tokens = np.asarray(np.load(source / "input_ids.npy"))[:, :8]
+    names = tuple(f"v_experts.{expert}" for expert in range(4))
+    adapter = LoRA(rank=2, modules=names, alpha=4.0).apply(decoder.model, decoder.variables, key=0,
+                                                         layouts=decoder.layouts)
+    assert adapter.targets and all(path[-2:] == ("experts", "v_proj") for path in adapter.targets)
+    params = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: (np.random.default_rng(len(path)).normal(0.0, 0.2, leaf.shape).astype(leaf.dtype)
+                            if path[-1].key == "lora_B" else leaf), adapter.variables["params"])
+    variables = {**adapter.variables, "params": params}
+    adapted = adapter.model.apply(variables, tokens)
+    assert not np.array_equal(adapted, decoder.model.apply(decoder.variables, tokens))
+
+    merged, whole = adapter.merge(variables), thaw(variables)
+    for path, target in adapter.targets.items():
+        kernel, a, b = (np.asarray(_leaf(whole, (*path, key)), np.float64) for key in ("kernel", *lora.FACTORS))
+        scale = adapter.scale(target)
+        assert_fp32_reduction_bound(_leaf(merged, (*path, "kernel")),
+                                    kernel + scale * np.einsum("eir,ero->eio", a, b),
+                                    np.abs(kernel) + abs(scale) * np.einsum("eir,ero->eio", abs(a), abs(b)),
+                                    terms=a.shape[-1] + 2)
+
+    adapter.save(variables, tmp_path)
+    written = load_file(tmp_path / lora.PEFT_WEIGHTS)
+    layers = sorted({int(path[1].removeprefix("layers_")) for path in adapter.targets})
+    assert written.keys() == {f"{lora.PEFT_PREFIX}model.layers.{layer}.self_attn.{name}.{factor}.weight"
+                              for layer in layers for name in names for factor in lora.FACTORS}
+    loaded = LoRA.load(decoder.model, decoder.variables, tmp_path, layouts=decoder.layouts)
+    np.testing.assert_array_equal(loaded.model.apply(loaded.variables, tokens), adapted)
+
+    lengths = np.asarray([8, 8])
+    chosen = lengths * decoder.model.value_experts.top_k
+    expected = sum(projection_flops(chosen, sum(_leaf(whole, (*path, "kernel")).shape[1:]), 2)
+                   for path in adapter.targets)
+    assert adapter.model.model_flops(lengths) - decoder.model.model_flops(lengths) == expected

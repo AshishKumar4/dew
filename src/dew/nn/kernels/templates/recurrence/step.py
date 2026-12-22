@@ -212,7 +212,8 @@ def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, fami
     state = given['state']
     rows, value_heads, key_width, value_width = state.shape
     # The rows an operand of a token's own leads with, then the tokens where the launch takes several.
-    lead = (rows, given['token' if hooks.conv is not None else 'value'].shape[1]) if tokens else (rows,)
+    count = given['token' if hooks.conv is not None else 'value'].shape[1] if tokens else None
+    lead = (rows,) if count is None else (rows, count)
     # A row's entry a head, `[rows, Hv]`, as the token's step takes its write gate and scalar decay (a key
     # dimension's gates and decay a row's vector a head, `[rows, Hv, Dk]`, as they come).
     for name in ('beta',) + (('gate', 'log_decay') if hooks.decay == 'scalar' else ()):
@@ -244,7 +245,7 @@ def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, fami
         _program(hooks, inputs, active_ref, (state_out, moved[0] if moved else None, out_ref),
                  (vectors.at[half], exchanged.at[half], _Halves(halves, half, partials, joined), shared),
                  block=block, group=value_heads // key_heads, key_heads=key_heads,
-                 count=lead[1] if tokens else None, interpret=interpret)
+                 count=count, interpret=interpret)
 
     # What each token leaves, a leading axis of the tokens where the launch takes several.
     left = lead[1:]
@@ -447,20 +448,21 @@ def _program(hooks, inputs, active_ref, outputs, scratch, *, block: _Block, grou
         token = dataclasses.replace(row, index=index)
         memory = _Memory(token, state_ref, state_out, shared)
         active = active_ref[token.at] != 0
-        windows = None
+        convolving = None
         if conv is not None:
             windows = conv.windows(token, history)
             history = conv.moved_past(windows, history, active)
-            halves.first(lambda: conv.write(token, history))
+            halves.first(functools.partial(conv.write, token, history))
+            convolving = functools.partial(conv.convolved, windows)
 
         @pl.when(active)
         def _():
-            if windows is None:
+            if convolving is None:
                 keyed = [(_keyed(inputs['query'], token, p), _keyed(inputs['key'], token, p))
                          for p in range(block.heads)]
                 value = token.tile(inputs['value'])
             else:
-                convolved = conv.convolved(windows)
+                convolved = convolving()
                 keyed = [convolved[1 + 2 * p:3 + 2 * p] for p in range(block.heads)]
                 # The block's heads' values, a thread a channel as the block lays them (`_Block.layout`).
                 value = convolved[0].reshape(block.heads, block.columns)

@@ -23,8 +23,7 @@ from dew.mesh import LogicalAxes
 from .backbones.layer_names import Deferred, StoredRow, deferred
 from .expert_low_rank import bank_axes
 from .expert_parameters import Layered
-from .kept_slices import StackedLeaf, selected_axes, with_slices
-from .kernels import formats
+from .kept_slices import StackedLeaf, with_slices
 from .sharding import LOW_RANK_FACTORS, declared
 
 KEPT_EXPERTS = "trained_experts"
@@ -62,16 +61,15 @@ def declared_factors(module: nn.Module, axes: LogicalAxes, shapes: Sequence[tupl
 def declared_slices(module: nn.Module, leaf: StackedLeaf, slices: tuple[int, ...], variants: int) -> None:
     """Declare the `slices` of the frozen leaf `module` holds (`leaf`, the same module) that train whole
     beside it (`KEPT_EXPERTS`), or over a set's `variants` of a bank the groups of them: a leaf of their
-    own, drawn as the frozen one's own rows, which its reader takes in their places (`StackedLeaf.kept`)."""
-    stacked, axes = leaf.stacked()
+    own over the leaf's `slice_axes`, drawn as the frozen one's own rows, which its reader takes in their
+    places (`StackedLeaf.kept`)."""
+    stacked = leaf.stacked()
 
     def drawn(_key, *_):
-        stack = stacked.stack if isinstance(stacked, Layered) else stacked
-        assert not isinstance(stack, formats.NvFp4), "an adapter keeps no slice of a packed bank"
-        whole = stack[stacked.layer] if isinstance(stacked, Layered) else stack
+        whole = stacked.stack[stacked.layer] if isinstance(stacked, Layered) else stacked
         return whole[np.asarray(slices) // variants]
 
-    module.param(KEPT_EXPERTS, declared(drawn, selected_axes(axes) if axes else None))
+    module.param(KEPT_EXPERTS, declared(drawn, leaf.slice_axes()))
 
 
 def expert_matrix(stored, row: int, bank) -> Deferred:
@@ -91,7 +89,7 @@ def with_experts(kernel, kept, experts: tuple[int, ...]) -> jax.Array | Deferred
         return with_slices(jnp.asarray(kernel), experts, kept)
 
     def built() -> jax.Array:
-        return with_slices(jnp.asarray(np.asarray(kernel)), experts, np.asarray(kept))
+        return with_slices(jnp.asarray(np.asarray(kernel)), experts, jnp.asarray(np.asarray(kept)))
 
     return Deferred(kernel.shape, kernel.dtype, built)
 

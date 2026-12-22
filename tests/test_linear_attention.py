@@ -558,19 +558,19 @@ def staged_form(form: str, rng, rows: int, tokens: int) -> tuple:
         heads, keys, width = 4, 128, 64
         channels = 2 * keys + heads * width
         hooks = dataclasses.replace(mamba2.FUSED, gates=kernel.Gates(write='step', limit=(0.0, float('inf'))))
-        return hooks, dict(gate=drawn(*own, heads), log_a=drawn(heads, dtype=jnp.float32),
-                           bias=drawn(heads, dtype=jnp.float32), skip=drawn(heads, dtype=jnp.float32),
-                           conv_bias=drawn(channels)), channels, (heads, keys, width)
+        return hooks, {'gate': drawn(*own, heads), 'log_a': drawn(heads, dtype=jnp.float32),
+                       'bias': drawn(heads, dtype=jnp.float32), 'skip': drawn(heads, dtype=jnp.float32),
+                       'conv_bias': drawn(channels)}, channels, (heads, keys, width)
     heads, width = 4, 128
-    gated = dict(beta=drawn(*own, heads), z=drawn(*own, heads, width),
-                 weight=drawn(width, dtype=jnp.float32))
+    gated = {'beta': drawn(*own, heads), 'z': drawn(*own, heads, width),
+             'weight': drawn(width, dtype=jnp.float32)}
     if form == "kimi delta attention":
         hooks = dataclasses.replace(kda.FUSED, output=norms.OutputNorm(1e-5, 'sigmoid', read_in='bfloat16'))
-        gated |= dict(log_decay=-jnp.abs(drawn(*own, heads, width, dtype=jnp.float32)),
-                      beta=jax.nn.sigmoid(gated['beta']))
+        gated |= {'log_decay': -jnp.abs(drawn(*own, heads, width, dtype=jnp.float32)),
+                  'beta': jax.nn.sigmoid(gated['beta'])}
         return hooks, gated, 3 * heads * width, (heads, width, width)
-    gated |= dict(gate=drawn(*own, heads), log_a=drawn(heads, dtype=jnp.float32),
-                  bias=drawn(heads, dtype=jnp.float32))
+    gated |= {'gate': drawn(*own, heads), 'log_a': drawn(heads, dtype=jnp.float32),
+              'bias': drawn(heads, dtype=jnp.float32)}
     # Half as many key heads as value heads.
     return (fused_layer(heads, width, jnp.bfloat16)._fused_hooks(jnp.bfloat16), gated, 2 * heads * width,
             (heads, width, width))

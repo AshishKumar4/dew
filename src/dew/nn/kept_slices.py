@@ -34,8 +34,10 @@ from .kernels.combined import Combined
 
 class Kept(NamedTuple):
     """A stacked leaf's slices an adapter trains whole: their `indices`, in order, and their `values`
-    `[selected, ...]` in the leaf's dtype; an adapter set's of an expert bank, the groups of its dispatch
-    each adapter trains (`expert_routes.Variants`)."""
+    `[selected, ...]` as the adapter stores them (a trainer's master), each reader rounding them to the
+    leaf's dtype where it reads them, as a merge holds them (`with_slices`; `moe.kept_apart`, a table's rows
+    once gathered), so their gradient sums at the master's width; an adapter set's of an expert bank, the
+    groups of its dispatch each adapter trains (`expert_routes.Variants`)."""
 
     indices: tuple[int, ...]
     values: jax.Array
@@ -43,19 +45,18 @@ class Kept(NamedTuple):
 
 @runtime_checkable
 class StackedLeaf(Protocol):
-    """A module holding one leaf a source writes a slice of its leading axis at a time (`stacked`, with its
-    logical axes: an expert bank's experts, a table's shards), whose reader takes the slices an adapter
-    trains whole from `kept`: None where none does."""
+    """A module holding one leaf a source writes a slice of its leading axis at a time (`stacked`: an expert
+    bank's experts, a table's shards), whose reader takes the slices an adapter trains whole from `kept`:
+    None where none does. The slices' own leaf is declared over `slice_axes`, as its reader reads them: an
+    expert bank's a batch of matrices no mesh axis splits (`groups`), which its dispatch reads each device
+    whole; a table's the table's own (`vocab` rows), which an optimizer steps and a gathered region reads
+    as a lookup's table (`dew.optim`, `sharding.looked_up`). None where the leaf declares no axes."""
 
-    def stacked(self) -> tuple[jax.Array | formats.NvFp4 | Layered, LogicalAxes | None]: ...
+    def stacked(self) -> jax.Array | formats.NvFp4 | Layered: ...
+
+    def slice_axes(self) -> LogicalAxes | None: ...
 
     def kept(self) -> Kept | None: ...
-
-
-def selected_axes(leaf: LogicalAxes) -> LogicalAxes:
-    """The logical axes of the slices an adapter keeps of a leaf declared `leaf`: each slice the leaf's own,
-    the slices a batch no mesh axis splits, so a device holding a share of the leaf's reads its own's."""
-    return ('groups', *leaf[1:])
 
 
 def with_slices(stack: jax.Array, rows, values: jax.Array) -> jax.Array:
@@ -152,9 +153,14 @@ class KeepsExperts(Protocol):
     its rows read it: which of its banks hold a delayed-scaling history, each bank's update, and the
     projection of a dispatch of some groups alone (`alone`), its updates `updates`."""
 
-    delayed: tuple[bool, ...]
-    updates: tuple[LowRankSite | None, ...]
-    kept: KeptSite | None
+    @property
+    def delayed(self) -> tuple[bool, ...]: ...
+
+    @property
+    def updates(self) -> tuple[LowRankSite | None, ...]: ...
+
+    @property
+    def kept(self) -> KeptSite | None: ...
 
     def __call__(self, tokens, sizes: jax.Array, expert_ids: jax.Array, parameters: tuple
                  ) -> tuple[jax.Array, tuple[jax.Array, ...]]: ...
@@ -200,4 +206,4 @@ def beside_kept(project: KeepsExperts, kept: KeptSite, tokens: jax.Array | Gathe
             tuple(map(jnp.maximum, observed, noted)))
 
 
-__all__ = ["Kept", "KeepsExperts", "KeptSite", "StackedLeaf", "beside_kept", "selected_axes", "with_slices"]
+__all__ = ["Kept", "KeepsExperts", "KeptSite", "StackedLeaf", "beside_kept", "with_slices"]
