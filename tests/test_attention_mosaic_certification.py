@@ -59,7 +59,9 @@ JUDGED_AND_TREE = """
 import contextlib, dataclasses, json, tempfile, jax, jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from dew.nn.kernels import generation, tuning, verdict_store
-from dew.nn.kernels.templates import attention as a, attention_mosaic as am, refusals, report
+from dew.nn.kernels.templates import assembled, attention as a, attention_mosaic as am, refusals, report
+
+REFUSED = assembled.BlockNeed("SHARED_MEMORY_BYTES", 1)
 
 class Judged:
     def __init__(self, *, refusing):
@@ -70,7 +72,7 @@ class Judged:
     def __call__(self, kernels):
         for name, (module, binary) in list(kernels.items()):
             if self.refusing:
-                kernels[name] = (module, dataclasses.replace(binary, blocked=1))
+                kernels[name] = (module, dataclasses.replace(binary, blocked=REFUSED))
         return kernels
 
 compiles = []
@@ -92,7 +94,7 @@ with generation.assumed("sm90"), refusals.certifying(device):
             with (tempfile.TemporaryDirectory() as kept, verdict_store.verdicts_kept_in(kept),
                   refusals.scope(), report.judging(build, judge)):
                 refused = report.certified(op, ba, config)
-            verdicts.append([binary.blocked for binary in refused])
+            verdicts.append([binary.blocked.asked for binary in refused])
             counts.append(len(compiles) - before)
 
     # Distinct launches can lower to the same kernel. Synchronize the two cache
@@ -151,7 +153,7 @@ with generation.assumed("sm90"), refusals.certifying(device):
     with tempfile.TemporaryDirectory() as kept, verdict_store.verdicts_kept_in(kept), refusals.scope():
         report.certified(op, ba, config)
         accepted = verdict_store.stored_verdict(target, tree)
-    refusal = {name: (m, dataclasses.replace(b, blocked=1)) for name, (m, b) in accepted.items()}
+    refusal = {name: (m, dataclasses.replace(b, blocked=REFUSED)) for name, (m, b) in accepted.items()}
     def alone(lowered, compiled):
         storing(target, tree, refusal)
         return compiled(lowered)

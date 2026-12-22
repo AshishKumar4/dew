@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
     from dew.nn.kernels import targets
     from dew.nn.kernels.lowered import KernelCall
-    from dew.nn.kernels.templates.assembled import Binary
+    from dew.nn.kernels.templates.assembled import Binary, BlockNeed
     from dew.nn.kernels.templates.launch_names import _Pending
     from dew.nn.kernels.templates.report import _AsideLaunch
     from dew.nn.kernels.templates.resources import RegisterModel
@@ -205,16 +205,17 @@ class Exhausted(ValueError):
 class Miss:
     """A kernel its compile refused (`Binary.refused`: spilling, or its warpgroup MMAs serialized), or a
     program whose block XLA refused (`compiled`): its kernel's name, its launch's op and config (None where
-    no launch of this process traced it), its registers and per-thread spill bytes (`Binary.spills`) or the
-    shared bytes it asked (`shared`), and whether its launch's config was refused and its program lowered
-    again (`stepped`)."""
+    no launch of this process traced it), its registers and per-thread spill bytes (`Binary.spills`) or what
+    its block asked past the GPU's (`blocked`), and whether its launch's config was refused and its program
+    lowered again (`stepped`)."""
     kernel: str
     op: str | None
     config: Hashable | None
     registers: int | None
     spilled: int | None
     stepped: bool
-    shared: int | None = None
+    blocked: BlockNeed | None = None
+    """What its block asked past the GPU's (`Binary.blocked`)."""
     serialized: tuple[str, ...] = ()
     """The codes of ptxas's notes of its warpgroup MMAs serialized (`SERIALIZED`), a reason it was refused
     beside a spill (`spilled`)."""
@@ -224,8 +225,8 @@ class Miss:
     @property
     def reason(self) -> str:
         """Why its kernel was refused, as a log and a plan state it."""
-        if self.shared is not None:
-            return f"its block asks {self.shared} shared bytes"
+        if self.blocked is not None:
+            return f"its block asks {self.blocked}"
         reasons = ([f"spills {self.spilled} bytes"] if self.spilled else []) + (
             [f"serializes its warpgroup MMAs ({', '.join(self.serialized)})"] if self.serialized else [])
         return " and ".join(reasons) or "is refused"

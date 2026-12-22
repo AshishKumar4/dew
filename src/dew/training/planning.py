@@ -37,7 +37,7 @@ from dew.distributed.placement import Layout, MeshSpec, device_bytes, explicit_a
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options
-from dew.nn.kernels.templates import compiling, refusals
+from dew.nn.kernels.templates import assembled, compiling, refusals
 from dew.nn.protocols import COPIES_SCOPE, Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
@@ -619,12 +619,13 @@ def refusal_record(identity: str, config: Hashable, names: frozenset[str]) -> di
     return {"launch": identity, "config": repr(config), "kernels": kernels}
 
 
-
 def spill_record(miss: refusals.Miss) -> dict[str, JSON]:
     """A kernel a compile refused, or a launch whose program's block XLA refused (`refusals.Miss`): every
-    field the miss holds, read from its declaration so a field it gains is saved with the plan too, its
-    launch's config by its text."""
-    record = {field.name: getattr(miss, field.name) for field in dataclasses.fields(miss)}
+    field the miss holds, read from its declaration so a field it gains is saved with the plan too (a typed
+    one, its block's need, `assembled.BlockNeed`, by its fields), its launch's config by its text."""
+    record = {field.name: dataclasses.asdict(value) if isinstance(value, assembled.BlockNeed) else value
+              for field in dataclasses.fields(miss) if field.name != "config"
+              for value in (getattr(miss, field.name),)}
     return {**record, "config": None if miss.config is None else repr(miss.config)}
 
 
