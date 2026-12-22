@@ -559,9 +559,9 @@ def legacy_collections(path: Sequence[str], names: Mapping[str, tuple[int, ...]]
     it), then a frozen split's (`dew.batch.FROZEN`, a run that froze it), in that order and in `path`'s
     address space; none for any other module or leaf. A restore reads each from the first the step holds
     (`dew.checkpoints._legacy.Migration`), its optimizer's mirrors of it left out (row 19376)."""
-    *outer, module = path
-    if module != 'loop_bridge' or 'constants' not in outer:
+    if tuple(path[-1:]) != ('loop_bridge',) or 'constants' not in path[:-1]:
         return {}
+    *outer, module = path
     at = outer.index('constants')
     held = tuple((*outer[:at], collection, *outer[at + 1:], module) for collection in ('params', FROZEN))
     return {name: held for name in names if name in BRIDGE_CALIBRATION}
