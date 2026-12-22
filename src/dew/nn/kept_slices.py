@@ -159,7 +159,7 @@ class KeptSite:
             if isinstance(bank, Layered):
                 bank = jax.tree.map(lambda stack: stack[bank.layer], bank.stack)
             mine = [index for index, group in enumerate(trained) if group % self.variants == variant]
-            if not mine:
+            if values is None or not mine:
                 return bank
             # An exchange's device sets the rows of the experts it owns: another's, before or past them, drop.
             local, here = Groups(tuple(trained[index] for index in mine), self.count).local(own)

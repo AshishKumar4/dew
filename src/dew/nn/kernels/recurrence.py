@@ -903,10 +903,8 @@ def _in_turn(stepped, operands: Step, *, last: bool = False):
         return (state, held), ((out,) if last else (out, held, state))
 
     (state, held), stacked = jax.lax.scan(one, (operands.state, operands.held), own)
-    if last:
-        return jnp.moveaxis(stacked[0], 0, 1), held, state
-    out, histories, states = stacked
-    return jnp.moveaxis(out, 0, 1), histories, states
+    out = jnp.moveaxis(stacked[0], 0, 1)
+    return (out, held, state) if last else (out, *stacked[1:])
 
 
 def _held_whole(hooks: Hooks, operands: Step) -> bool:

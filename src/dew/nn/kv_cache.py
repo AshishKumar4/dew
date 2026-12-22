@@ -345,14 +345,18 @@ class FoldsSteps(Protocol):
     after each token: those a row keeps after its first accepted tokens are folded from the leaves before
     the call (`dew.nn.linear.FusedSteps`: one launch, its state written once)."""
 
-    names: tuple[str, ...]
+    @property
+    def names(self) -> tuple[str, ...]: ...
 
     def folded(self, held: Mapping[str, jax.Array], kept: jax.Array) -> dict[str, jax.Array]: ...
 
 
-def kept_steps(held: nn.Variable, record: FoldsSteps) -> None:
+def kept_steps(held: nn.Variable | Opening, record: FoldsSteps) -> None:
     """Keep `record` in the `STAGED` collection of the module holding `held` (`STEPS`), the leaves it names
-    written after the call's last token alone (`kept`'s `folded`)."""
+    written after the call's last token alone (`kept`'s `folded`); a call that opened the cache keeps none,
+    as it writes none (`Opening`)."""
+    if isinstance(held, Opening):
+        return
     if not held.scope.is_mutable_collection(STAGED):
         raise ValueError(f"a staged call keeps its tokens' steps in the {STAGED!r} collection, which this "
                          f"call holds immutable: apply it with {STAGED!r} mutable")

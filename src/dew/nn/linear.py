@@ -1170,7 +1170,7 @@ class FusedToken:
     call's tokens, the history and the state before them, and a staged call's record of what each of its
     tokens steps (`FusedSteps`), which a commit folds a row's accepted tokens from (row 19341)."""
 
-    hooks: recurrence.Hooks = dataclasses.field(metadata=dict(static=True))
+    hooks: recurrence.Hooks = dataclasses.field(metadata={"static": True})
     taps: jax.Array
     per_row: dict
     per_head: dict
@@ -1178,10 +1178,10 @@ class FusedToken:
     valid: jax.Array | None
     starts: jax.Array | None
     conv_bias: jax.Array | None
-    heads: tuple[int, int, int] = dataclasses.field(metadata=dict(static=True))
-    widths: tuple[int, int, int] = dataclasses.field(metadata=dict(static=True))
-    dtype: jnp.dtype | None = dataclasses.field(metadata=dict(static=True))
-    several: bool = dataclasses.field(metadata=dict(static=True))
+    heads: tuple[int, int, int] = dataclasses.field(metadata={"static": True})
+    widths: tuple[int, int, int] = dataclasses.field(metadata={"static": True})
+    dtype: jnp.dtype | None = dataclasses.field(metadata={"static": True})
+    several: bool = dataclasses.field(metadata={"static": True})
 
     def __call__(self, mixed, history, held, *, last: bool = False, kept: jax.Array | None = None):
         """`(output [B, S, ...], history, state)` of the tokens of `mixed` from `history` and `held`: the
@@ -1259,7 +1259,7 @@ class FusedSteps:
 
     token: FusedToken
     mixed: jax.Array
-    names: tuple[str, str] = dataclasses.field(metadata=dict(static=True))
+    names: tuple[str, str] = dataclasses.field(metadata={"static": True})
 
     def folded(self, held: Mapping[str, jax.Array], kept: jax.Array) -> dict[str, jax.Array]:
         """The history and the state each row holds after its first `kept` `[rows]` tokens, from those it
