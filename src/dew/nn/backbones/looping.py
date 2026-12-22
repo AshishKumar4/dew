@@ -775,10 +775,11 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
     return _placed_passes(model, query, anchor, inputs, None, (tau, segments), held, train=train)
 
 
-def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
+def refuse_unexiting_reads(loop: Loop, owner: str) -> ResidualReads:
     """Refuse a loop `owner` does not run: its stack loops by residual reads alone (`ResidualReads`), exits
     at its last pass alone, reads its layers where they lie (no exits, exit gate or gathering) and reads its
-    sources once a layer, which their attention reads as it is (no sublayers or differential attention)."""
+    sources once a layer, which their attention reads as it is (no sublayers or differential attention).
+    Its residual reads otherwise, classified once for the stack's setup (`pass_rules.read_modules`)."""
     reads = residual_reads(loop)
     if reads is None:
         raise ValueError(f"{owner} loops its layers by residual reads (Loop(rule=ResidualReads(...)))")
@@ -788,6 +789,7 @@ def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
     if reads.sublayers or reads.differential_attention:
         raise ValueError(f"{owner}'s blocks read their loop's sources once a layer, which their attention "
                          "reads as it is: no sublayers or differential_attention")
+    return reads
 
 
 def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, **inputs):
@@ -1476,7 +1478,7 @@ class _Passes:
         reads = residual_reads(loop)
         if reads is not None and module.is_initializing():
             # Every read drawn whatever count of passes a model is first drawn at (`draw_reads`).
-            draw_reads(module, x)
+            draw_reads(module, reads, x)
         before = _draws(module)
         x, bank, self.left = first_pass(module, module.norm(x + self.injected) if loop.reinject else x,
                                         store=self.prelude, **self.inputs)

@@ -670,8 +670,8 @@ class Loop:
             raise ValueError(f"a θ's starting value is an implicit loop's (implicit), within float32's "
                              f"range, θ's storage, got theta_init={self.theta_init} with "
                              f"implicit={self.implicit}")
-        if residual_reads(self) is not None:
-            self._check_residual_reads()
+        if (reads := residual_reads(self)) is not None:
+            self._check_residual_reads(reads)
         elif self.rule is not None and not self.implicit:
             raise ValueError(f"a later pass's rule ({type(self.rule).__name__}) replaces an implicit loop's "
                              "θ-method: it takes implicit")
@@ -712,13 +712,11 @@ class Loop:
                              f"exits={named}")
         object.__setattr__(self, "exits", named or False)
 
-    def _check_residual_reads(self) -> None:
+    def _check_residual_reads(self, rule: ResidualReads) -> None:
         """Refuse what a residual-read loop (`ResidualReads`) does not run with: another way of moving the
         state, several blocks, a shared cache or an exit threshold (which skip an evaluation's cache),
         more passes than its reads by pass hold, a sampler its reads by pass have no times for, and exits
         where its evaluations are steps of an integration."""
-        rule = residual_reads(self)
-        assert rule is not None
         if (self.step_norm or self.reinject or self.implicit or self.euler or self.messages is not None
                 or self.blocks is not None or self.theta_passes is not None):
             raise ValueError("a residual-read loop starts every later evaluation from the block's input and "
