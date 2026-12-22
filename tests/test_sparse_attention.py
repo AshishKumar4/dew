@@ -287,8 +287,8 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
 
 @pytest.mark.parametrize("kernel", ["xla", "mosaic"])
 def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_its_runs(kernel):
-    """Each route off a GPU, the Mosaic GPU one by its interpreted form: JAX's histogram and tie count, not the
-    launch's own, which the attention kernels' GPU flow runs (tests/test_gpu_attention_kernels.py)."""
+    """Each route off a GPU, the Mosaic GPU one by its interpreted form: JAX's histogram and tie count, not
+    the launch's own, which the attention kernels' GPU flow runs (tests/test_gpu_attention_kernels.py)."""
     a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel, interpreted=kernel == "mosaic")
 
 
