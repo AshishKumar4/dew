@@ -14,7 +14,8 @@ from model_support import Digits, assert_forwards_alike, attending, compiled_app
 from reference_error import as_given, assert_as_exact
 
 from dew.inference import RunProcessor, TextGeneration
-from dew.inference.serving import PagedKV, Server
+from dew.inference.serving import Server
+from dew.inference.serving_caches import PagedKV
 from dew.sampling import Sampling, Speculative
 
 ADAPTER_SET_SEEDS, ADAPTED_LAYERS_SEEDS = 256, 8

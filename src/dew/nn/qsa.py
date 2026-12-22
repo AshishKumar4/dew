@@ -51,8 +51,8 @@ from .derivatives import straight_through
 from .documents import document_windows
 from .flops import real_lengths
 from .joined import members_apart
-from .kv_cache import PagedEntries
 from .norms import RMSNorm
+from .paged_entries import PagedEntries
 from .precision import float32_dot_general
 from .protocols import ProjectionGroup
 from .residuals import SELECTION

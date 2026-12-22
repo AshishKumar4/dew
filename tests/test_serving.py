@@ -32,7 +32,8 @@ from sharded import assert_sharded
 from dew.inference import RunProcessor, TextGeneration
 from dew.inference.banks import HeldBanks
 from dew.inference.loading import place
-from dew.inference.serving import DenseKV, PagedKV, Server
+from dew.inference.serving import Server
+from dew.inference.serving_caches import DenseKV, PagedKV
 from dew.interop.decoder_parts import decoder_axes
 from dew.mesh import BATCH_AXES
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -1391,16 +1392,23 @@ def test_speculative_rows_take_the_pages_of_their_kept_draws_and_their_calls_in_
         assert_same_draws(ticket.result(), lone(prompt, 96, key=index))
 
 
+def paged_rows(server: Server):
+    """The host side of `server`'s rows, which lie in pages."""
+    from dew.inference.serving import PagedRows
+
+    assert isinstance(server.rows, PagedRows)
+    return server.rows
+
+
 def long_rows(slots: int, **options):
     """A greedy task over rows of twice the measured crossover's capacity (`SHARED_PAGES_FROM`), a server of
     `slots` of them whose caller names no cache, one prompt admitted a step, and a request a slot: a prompt a
     little short of the crossover, whose draws reach past every slot's first pages."""
-    from dew.inference.serving import SHARED_PAGES_FROM, PagedRows
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
 
     capacity = 2 * SHARED_PAGES_FROM
     lone = task(Sampling(temperature=0.0), capacity=capacity)
     server = Server.from_task(lone, slots=slots, capacity=capacity, decode_steps=4, admission=1, **options)
-    assert isinstance(server.rows, PagedRows)
     return lone, server, [(str(key + 1) * (SHARED_PAGES_FROM - 8), 24) for key in range(slots)]
 
 
@@ -1414,15 +1422,16 @@ def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_
     alone, which keeps no keys to page, holds its rows whole."""
     from process_support import compiled_while
 
-    from dew.inference.serving import SHARED_PAGES_FROM, served_layout
+    from dew.inference.serving_caches import SHARED_PAGES_FROM, served_layout
 
     lone, server, requests = long_rows(2)
-    begun = server.rows.pages[0].count
+    (pool,) = paged_rows(server).pages
+    begun = pool.count
     server.prepare([len(prompt) for prompt, _ in requests])
     with compiled_while(Server, "step") as compiled:
         tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
         server.run()
-    assert begun < server.rows.pages[0].count and not server.preempted
+    assert begun < pool.count and not server.preempted
     assert not compiled, compiled
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
@@ -1438,10 +1447,11 @@ def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_wai
     pool, with no row to run beside it, waits for the size that holds it and draws so too."""
     import threading
 
-    from dew.inference.serving import SHARED_PAGES_FROM
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
 
     lone, server, requests = long_rows(2)
-    begun = server.rows.pages[0].count
+    (pool,) = paged_rows(server).pages
+    begun = pool.count
     tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
     # Both rows seated, one a step: the pool is held whole.
     server.step()
@@ -1459,7 +1469,7 @@ def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_wai
         server.run()
     finally:
         jax.monitoring.unregister_event_duration_listener(heard)
-    assert begun < server.rows.pages[0].count and not server.preempted
+    assert begun < pool.count and not server.preempted
     assert not [name for name in compiled if "step" in str(name) or "grown" in str(name)], compiled
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
@@ -1476,7 +1486,8 @@ def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_
     one page and a budget of one finishes, its slot held until its state at the page's end is kept; the step
     after keeps it and seats the request queued behind, which draws in that step's call (row 17726: the call
     ran first with no row, the request seated a step later)."""
-    from dew.inference.serving import PagedKV, Server
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import PagedKV
 
     server = Server.from_task(hybrid_task(), slots=1, capacity=64,
                               cache=PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=4))
@@ -1808,7 +1819,8 @@ def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
     rows prefill a piece only in the mixed admitting step, which row groups refuse, so the crossover is no
     choice there (row 13539); each row draws what the task alone draws. A pool of named pages its groups
     cannot split whole (five over two) is refused by name, no page of it lost to the split."""
-    from dew.inference.serving import SHARED_PAGES_FROM, PagedRows
+    from dew.inference.serving import PagedRows
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
 
     sampling = Sampling(temperature=0, eos_token_ids=EOS)
     lone = banked_task(sampling)

@@ -525,7 +525,7 @@ def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
     keeps another's keys, thousands wide, which the tables name past each row's own, so a score that reads
     one is far off."""
     from dew.nn.kernels.indexer_scores import indexer_scores
-    from dew.nn.kv_cache import PagedEntries
+    from dew.nn.paged_entries import PagedEntries
 
     per, size, columns, live, scale = 4, 6, 134, np.array([70, 150], np.int32), 48 ** -0.5
     closing = np.arange(columns * size // per, dtype=np.int32) * per + per - 1
@@ -568,7 +568,7 @@ def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
 
     import kernel_compile
 
-    from dew.nn.kv_cache import PagedEntries
+    from dew.nn.paged_entries import PagedEntries
     from dew.nn.sparse_selection import summed_agreements
 
     def scored(query, keys, live=None):
@@ -630,7 +630,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
     from kernel_compile import Expected, lowered_for
 
     from dew.nn.kernels.lowered import TRITON_TARGET, kernel_calls, read_operations, triton_kernels, typed
-    from dew.nn.kv_cache import PagedEntries
+    from dew.nn.paged_entries import PagedEntries
     from dew.nn.mla import SELECTIONS
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
     from dew.nn.sparse_selection import summed_agreements

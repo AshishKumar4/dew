@@ -28,7 +28,7 @@ from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import decode_attention, generation, router
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.kv_cache import PagedEntries
+from dew.nn.paged_entries import PagedEntries
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
@@ -102,8 +102,7 @@ def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, li
     the launch, which has no rule for them."""
     from dew.nn.kernels.indexer_scores import indexer_scores
 
-    paged = isinstance(keys, PagedEntries)
-    stored = keys.pool if paged else keys
+    stored = keys.pool if isinstance(keys, PagedEntries) else keys
     narrow = all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, stored))
     if select(INDEXER_SCORES, LaunchCase(narrow=narrow)).kernel != 'triton':
         return None
@@ -113,9 +112,10 @@ def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, li
         return indexer_scores(query, keys, scale, live=live)
 
     if not automatic_axes():
-        return local(query, keys.ungrouped() if paged else keys, live)
+        return local(query, keys.ungrouped() if isinstance(keys, PagedEntries) else keys, live)
     batch, queries = rows_on_mesh(query)
-    held, placed = _pool_on_shards(keys, batch) if paged else (keys, P(batch, None, None))
+    held, placed = (_pool_on_shards(keys, batch) if isinstance(keys, PagedEntries)
+                    else (keys, P(batch, None, None)))
     return manual_map(local, (P(batch, queries, None, None), placed, None if live is None else P(batch)),
                       P(batch, queries, None))(query, held, live)
 

@@ -86,7 +86,6 @@ from dew.nn.kv_cache import (
     CacheSpec,
     KVSpec,
     KVStore,
-    PagedEntries,
     SlotLeaf,
     cached_validity,
     compute_dtype,
@@ -103,6 +102,7 @@ from dew.nn.local_attention import local_attention
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm, RmsRead
+from dew.nn.paged_entries import PagedEntries
 from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rms_statistics, rounded_to, scaled
 from dew.nn.protocols import ProjectionGroup
 from dew.nn.qsa import (

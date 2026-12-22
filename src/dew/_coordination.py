@@ -305,8 +305,13 @@ def agreement_patience(seconds: float) -> None:
 
 _agreements: collections.defaultdict[str | None, Iterator[int]] = collections.defaultdict(itertools.count)
 """The rounds each stream of agreements has met at (`_round`), the pool's own (None) and each named one."""
-_stream = threading.local()
-"""The stream this thread agrees in (`agreeing_apart`), as its `name`."""
+class _Stream(threading.local):
+    """The stream a thread agrees in (`agreeing_apart`), None the pool's own."""
+
+    name: str | None = None
+
+
+_stream = _Stream()
 
 
 @contextlib.contextmanager
@@ -316,7 +321,7 @@ def agreeing_apart(stream: str) -> Iterator[None]:
     steps) agrees while that thread does, whichever of them meets first on each rank. Every rank runs the same
     agreements of a stream in the same order, one thread at a time, as it does the pool's. A failure is the
     process's, heard on any stream (`publish_failure`)."""
-    held, _stream.name = getattr(_stream, "name", None), stream
+    held, _stream.name = _stream.name, stream
     try:
         yield
     finally:
@@ -452,7 +457,7 @@ def _round(word: str, phase: str) -> list[str]:
     stream (`agreeing_apart`), its number and its place in the service the
     stream's own.
     """
-    client, stream = _client(), getattr(_stream, "name", None)
+    client, stream = _client(), _stream.name
     place = f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
     directory, patience = f"dew/agreement/{place}", int(_patience_seconds * 1000)
     client.key_value_set(f"{directory}/{jax.process_index()}", word)

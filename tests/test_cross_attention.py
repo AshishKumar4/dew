@@ -30,7 +30,7 @@ from dew.batch import FROZEN, thaw
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import Loader
 from dew.inference import RunProcessor, TextGeneration
-from dew.inference.serving import PagedKV
+from dew.inference.serving_caches import PagedKV
 from dew.interop.pretrained import Pretrained
 from dew.layout import coordinates
 from dew.lora import LoRA

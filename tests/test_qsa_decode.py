@@ -18,7 +18,7 @@ from serving_support import Served, assert_served_as_exact, assert_served_throug
 from test_causal_transformer import decoded_against_full, drawn, float64, tiny as decoder
 
 from dew.inference import TextGeneration
-from dew.inference.serving import DenseKV, PagedKV
+from dew.inference.serving_caches import DenseKV, PagedKV
 from dew.layout import Forks, coordinates
 from dew.nn import programs
 from dew.nn.kv_cache import KVCache, write_cache

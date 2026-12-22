@@ -13,7 +13,7 @@ from jax.experimental.pallas import triton
 
 from dew.nn.kernels import launches
 from dew.nn.kernels.templates import outputs
-from dew.nn.kv_cache import PagedEntries
+from dew.nn.paged_entries import PagedEntries
 
 QUERIES = 64
 """The most queries a program scores: a call of fewer scores as many as the least power of two at or past its
@@ -35,8 +35,10 @@ def indexer_scores(query, keys: jax.Array | PagedEntries, scale: float, *, live:
     operands as they are, no padded copy."""
     rows, length, heads, width = query.shape
     paged = keys if isinstance(keys, PagedEntries) else None
-    held_keys, count = ((keys,), outputs.axis(keys, 1)) if paged is None else (
-        (paged.pool, paged.table), outputs.axis(paged.table, 1).sized(paged.count))
+    if isinstance(keys, PagedEntries):
+        held_keys, count = (keys.pool, keys.table), outputs.axis(keys.table, 1).sized(keys.count)
+    else:
+        held_keys, count = (keys,), outputs.axis(keys, 1)
     total = count.size
     reach = max(16, pl.next_power_of_2(width))
     tile = max(16, min(QUERIES, pl.next_power_of_2(length)))

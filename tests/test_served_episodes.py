@@ -14,7 +14,7 @@ from reference_error import as_given, assert_as_exact
 from test_serving import hybrid_model
 from upstream_support import digest
 
-from dew.inference.serving import PagedKV
+from dew.inference.serving_caches import PagedKV
 from dew.inference.tasks import TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import generation

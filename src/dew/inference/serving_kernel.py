@@ -57,7 +57,6 @@ from dew.nn.kv_cache import (
     as_words,
     continued_rows,
     from_words,
-    grouped,
     is_paged,
     leaf_name,
     pages_read,
@@ -67,6 +66,7 @@ from dew.nn.kv_cache import (
     with_rounding_keys,
 )
 from dew.nn.moe import inference_exchanges
+from dew.nn.paged_entries import grouped
 from dew.nn.progress import END, Progress, progressed
 from dew.nn.protocols import Serving
 from dew.nn.scatter import DROPPED
