@@ -9,6 +9,7 @@ left, a queue longer than the slots, and a request too large for the cache.
 import contextlib
 import dataclasses
 import functools
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -21,6 +22,7 @@ from model_support import Digits, allocated_cache, attending, decoder, initializ
 from reference_error import as_given, assert_as_exact, dew_path
 from serving_support import (
     Served,
+    admission_bytes,
     assert_same_draws,
     assert_same_generation,
     assert_served_as_exact,
@@ -32,8 +34,7 @@ from sharded import assert_sharded
 from dew.inference import RunProcessor, TextGeneration
 from dew.inference.banks import HeldBanks
 from dew.inference.loading import place
-from dew.inference.serving import Server
-from dew.inference.serving_caches import DenseKV, PagedKV
+from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.interop.decoder_parts import decoder_axes
 from dew.mesh import BATCH_AXES
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -121,16 +122,22 @@ def test_a_server_decoding_on_one_device_prefills_its_split_rows_through_each_de
 def test_a_servers_programs_are_kept_by_their_admissions_trees():
     """A server keeps a prefill's and a step's programs by their admission as the program reads it: two
     admissions whose leaves are shaped alike, one carrying a prompt's image groups and the other its block
-    groups, or alike but in a leaf's dtype, are two programs' (row 19396: kept by the leaves' shapes alone,
+    groups, or alike but in a leaf's dtype, each run their own (row 19396: kept by the leaves' shapes alone,
     the second ran the first's executable, which takes the first's tree)."""
-    from dew.inference.serving_kernel import _admitted_signature
+    from dew.inference.serving_kernel import Dispatched
+    from dew.nn.kernels.options import program
 
-    tokens = jnp.zeros((2, 4), jnp.int32)
-    images, blocks = ({"tokens": tokens, name: jnp.full((2, 4), -1, jnp.int32)}
-                      for name in ("image_groups", "block_groups"))
-    assert _admitted_signature(images) != _admitted_signature(blocks)
-    assert _admitted_signature(images) != _admitted_signature({**images, "tokens": tokens.astype(jnp.int16)})
-    assert _admitted_signature(images) == _admitted_signature({**images, "tokens": tokens + 1})
+    def weighed(weight, admission, settled=False):
+        del settled
+        scale = 2 if "image_groups" in admission else 3
+        return weight * scale + sum(jnp.sum(leaf) for leaf in jax.tree.leaves(admission))
+
+    dispatched = Dispatched(program(weighed, static_argnums=(2,)), varying=(1,))
+    tokens, weight = jnp.ones((2, 4), jnp.int32), jnp.float32(10)
+    for name, scale in (("image_groups", 2), ("block_groups", 3)):
+        for held in (tokens, tokens.astype(jnp.int16), tokens + 1):
+            admission = {"tokens": held, name: jnp.zeros((2, 4), jnp.int32)}
+            assert float(dispatched(weight, admission)) == 10 * scale + int(jnp.sum(held))
 
 PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8, "gated_streams": 8, "qkvz": 8}
 """Each case's declared draws of the packed layout against the plain one (check 1), sized by `seeds_for` on
@@ -340,7 +347,7 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
 
 def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
     """The prefill a server runs on a mesh of its own (`Server.from_task`'s `prefill_mesh`), compiled for an
-    H100 as the server compiles it (`serving_kernel.prefilling`) at a single-CTA prefill bucket (64 tokens,
+    H100 as the server compiles it (`serving_apart.PrefillMesh`) at a single-CTA prefill bucket (64 tokens,
     where `sm90` derives `cluster=1` so `mosaic_gpu._plain` admits settled reads): its projections' launches
     read their matrices ahead of their waits through the algebra rewrite (`compiling.SETTLED`), while
     compiling the same program unstated emits zero settled launches (row 17550)."""
@@ -358,11 +365,14 @@ def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
                               prefill_mesh=MeshSpec().build(jax.devices()[:1]))
     mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
     on_gpu = NamedSharding(mesh, PartitionSpec())
-    admission = server._admit([[] for _ in range(server.groups)], 1, 64, [])
-    variables, rows = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu),
-                                   (server.variables, admission))
-    arguments = (server.model, variables, server.pad_id, server.rows.placement, rows, server.progress)
-    program = serving_kernel.prefill_program()
+    assert server._apart is not None
+    model, variables, pad_id, placement, slots, admission, progress, _ = server._apart._arguments(
+        server.model, server.pad_id, server.rows.placement, serving_kernel.Piece(64, 64),
+        server._blank(1, 64, ()), server.progress, None, shapes=True)
+    variables, admission = jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu), (variables, admission))
+    arguments = (model, variables, pad_id, placement, slots, admission, progress, None)
+    program = serving_kernel.apart_program()
     with compiling_for("sm90", mesh), whole(), placing(FORWARD):
         compiled, settled = serving_kernel.settled_executable(program.executable, arguments)
         unstated_args = (*arguments, False)
@@ -454,9 +464,10 @@ def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed(b
 def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_they_lie():
     """A one-row server lays its dense kernels and expert banks depth-contiguous (`parameter_formats`), and
     its mixed step multiplies a prompt's rows by the same weights. Each product reads its matrix as it lies:
-    the decode row reduces a laid kernel along the contiguous depth (XLA) while a row-major kernel beside it
-    keeps its vector, a prompt's rows take the launches a row-major weight's would, and no kernel or bank
-    is transposed for either (sm103, compile-only)."""
+    the decode row reads a laid kernel on Rime's GEMV where the runtime lowers Rime's composites, elsewhere
+    reducing it along the contiguous depth (XLA), and a prompt's rows take the launches a row-major weight's
+    would. A row-major kernel beside it keeps its vector, and no kernel or bank is transposed for either
+    (sm103, compile-only)."""
     import re
 
     from flax import linen as nn
@@ -465,10 +476,12 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
     from kernel_compile import compiling_for
 
     from dew import _cache
+    from dew._rime import composites
     from dew.nn import moe
     from dew.nn.dense import Dense
     from dew.nn.kernels import generation
 
+    native = composites.rime_composites_supported()
     mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
     on_gpu = NamedSharding(mesh, PartitionSpec())
     width, hidden, experts, slots = 1024, 256, 16, 4
@@ -516,7 +529,9 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
         return written, chosen
 
     decoded, decoded_routes = compiled(1, laid=True)
-    assert not decoded and {("grouped_matmul", "xla"), ("grouped_matmul", "vector")} <= set(decoded_routes)
+    # The laid kernels' decode rows where they lie (Rime's GEMV, else XLA's), the unlaid one's on the vector.
+    laid_decode = ("grouped_matmul", "rime" if native else "xla")
+    assert not decoded and {laid_decode, ("grouped_matmul", "vector")} <= set(decoded_routes)
     prompt, prompt_routes = compiled(256, laid=True)
     assert not prompt, prompt
     assert prompt_routes == compiled(256, laid=False)[1]
@@ -526,11 +541,13 @@ def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
     """A one-row server's storage order never overrides a named route: where a product of several
     projections at once is named (a fused MLP, side-by-side projections, joined gates), the server keeps
     their kernels as that product reads them, and a named fused MLP's prompt rows run fused; unnamed, the
-    same kernels lie depth-contiguous (`parameter_formats`; sm103, compile-only)."""
+    same kernels lie depth-contiguous (`parameter_formats`; sm103, compile-only), as they do for a server
+    pinned to Rime's GEMMs."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
     from dew import _cache
+    from dew._rime import composites
     from dew.inference import serving_kernel
     from dew.nn import moe
     from dew.nn.kernels import generation
@@ -557,6 +574,18 @@ def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
     for choice in ("gate_up", "qkv", "delta_gates"):
         assert not served(**{choice: "joined"})[0], choice
     assert served(gated_mlp="fused") == (frozenset(), {"fused"})
+    # A server pinned to Rime's GEMMs lays its kernels as they read them (`grouped_matmul.READS_LAID`), and
+    # where the runtime lowers them its products read those kernels where they lie.
+    with compiling_for("sm103", mesh), generation.chosen(grouped_matmul="rime"):
+        pinned = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 1))
+        # Row 19503: a pinned server of several slots lays them so too, its prompt rows read as a decode
+        # row's, where an unnamed one of several slots keeps them as they are.
+        slotted = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 4))
+    with compiling_for("sm103", mesh):
+        unnamed = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 4))
+    assert pinned == slotted == {("params", name, "kernel") for name in shapes} and not unnamed
+    if composites.rime_composites_supported():
+        assert served(grouped_matmul="rime")[0] == pinned
 
 
 def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:
@@ -887,6 +916,36 @@ def test_a_server_that_prefills_on_a_mesh_of_its_own_scores_its_draws_as_a_full_
                            seeds=(PREFILL_MESH_SEEDS,) * 2)
 
 
+@pytest.mark.mesh(devices=3)
+def test_a_server_prepares_its_prefills_on_a_mesh_of_their_own_running_none():
+    """A server that prefills on a mesh of its own, prepared for a prompt (`Server.prepare`), compiles that
+    prefill and the step that takes its rows and runs neither (row 19422: it ran a prefill of empty rows and
+    moved them to know their shapes); the prompt served then compiles no step and draws what it draws
+    alone."""
+    from process_support import compiled_while
+
+    class Watched(Server):
+        """A server that keeps the prefills it runs, by their sizes."""
+
+        prefilled: ClassVar[list] = []
+
+        def _prefilled_apart(self, admission, size):
+            self.prefilled.append(size)
+            return super()._prefilled_apart(admission, size)
+
+    lone = task(capacity=64)
+    server = Watched.from_task(lone, slots=2, capacity=64, admission=1,
+                               prefill_mesh=MeshSpec(fsdp=2).build(jax.devices()[1:3]))
+    server.prepare([len(PROMPTS[0])])
+    assert not Watched.prefilled
+    with compiled_while(Server, "step") as compiled:
+        ticket = server.submit(PROMPTS[0], 8, key=0)
+        server.run()
+    assert len(Watched.prefilled) == 1
+    assert not [name for name in compiled if "step" in name or "prefill" in name], compiled
+    assert_same_draws(ticket.result(), lone(PROMPTS[0], 8, key=0))
+
+
 @pytest.mark.parametrize("temperature, decode_steps, keys, drafter",
                          [(0.0, 1, None, "depth"), (1.0, 4, None, "depth"), (1.0, 4, "rbg", "depth"),
                           (0.0, 1, None, "loop")],
@@ -901,9 +960,7 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     RBG the default, as an engine's thread serves it (3943; row 17578: rows a loop's passes drafted for,
     seated beside drafted ones, held no pending token's leaf); and over a pool of pages of four, each row
     taking its pages as its blocks reach them and the pool's rows outgrowing it, a block's rejected keys left
-    past its row's cursor in its own pages (`kv_cache.committed`), every request draws the same. Speculation
-    over chunked rows or a prefix cache is refused by name, and so is a reload with a row running, whose next
-    block would open on the old weights' logits."""
+    past its row's cursor in its own pages (`staged_steps.committed`), every request draws the same."""
     from dew.nn.backbones.decoder_stack import Loop
 
     if drafter == "depth":
@@ -931,13 +988,6 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     paged, tickets = served_by(paged)
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), lone)
-    for options in ({"cache": PagedKV(page_size=16, pages=12, prefix_cache=True)}, {"chunk": 3}):
-        with pytest.raises(ValueError):
-            Server.from_task(bound, slots=2, capacity=128, **options)
-    server.submit(PROMPTS[0], 50, key=0)
-    server.step()
-    with pytest.raises(ValueError):
-        server.reload(params)
 
 
 @pytest.mark.distributed
@@ -1006,6 +1056,8 @@ def test_a_server_on_a_mesh_draws_what_each_request_draws_alone(mesh, options):
             server, tickets = served_alongside(placed, slots=8, admission=8, **options)
         assert_sharded(placed.variables["params"], server.mesh)
         assert server.groups == jax.device_count() // (mesh.tensor * mesh.sequence)
+        # Prompts prefill in the rows' own forward over several groups of rows as over one (row 19415).
+        assert server.mixed_refusal is None, server.mixed_refusal
         assert server.prefix_hits == shared_page(options)
         if "cache" in options:
             pool = next(leaf for leaf in jax.tree.leaves(server.cache) if leaf.ndim == 4)
@@ -1559,34 +1611,28 @@ def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles():
 def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_waits_for_it():
     """A server prepared for nothing compiles its pool's next size on a thread of its own once its rows hold
     half the pool, and the steps after take it as it is ready: the stepping thread compiles nothing more, the
-    pool grown and every request drawing what it draws alone. A request whose prompt alone outgrows the first
-    pool, with no row to run beside it, waits for the size that holds it and draws so too."""
-    import threading
+    pool grown and every request drawing what it draws alone, one that waited for a slot with a prompt of a
+    length no step had admitted among them (row 19418). A request whose prompt alone outgrows the first pool,
+    with no row to run beside it, waits for the size that holds it and draws so too."""
+    from process_support import compiled_on_this_thread
 
     from dew.inference.serving_caches import SHARED_PAGES_FROM
 
     lone, server, requests = long_rows(2)
+    requests.append(("3" * 300, 8))
     (pool,) = paged_rows(server).pages
     begun = pool.count
     tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
     # Both rows seated, one a step: the pool is held whole.
     server.step()
     server.step()
-    (behind,) = [thread for thread in threading.enumerate() if thread.name == "serving-pool-ahead"]
-    behind.join()
-    stepping, compiled = threading.get_ident(), []
-
-    def heard(event: str, seconds: float, **named) -> None:
-        if event == "/jax/core/compile/backend_compile_duration" and threading.get_ident() == stepping:
-            compiled.append(named.get("fun_name"))
-
-    jax.monitoring.register_event_duration_secs_listener(heard)
-    try:
+    assert server._ahead is not None
+    _, _, compiled_ahead = server._ahead
+    compiled_ahead.result()
+    with compiled_on_this_thread() as compiled:
         server.run()
-    finally:
-        jax.monitoring.unregister_event_duration_listener(heard)
     assert begun < pool.count and not server.preempted
-    assert not [name for name in compiled if "step" in str(name) or "grown" in str(name)], compiled
+    assert not [name for name in compiled if "step" in name or "grown" in name], compiled
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
 
@@ -1595,6 +1641,390 @@ def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_wai
     ticket = server.submit(prompt, 4, key=0)
     server.run()
     assert_same_draws(ticket.result(), lone(prompt, 4, key=0))
+
+
+def test_a_row_reaching_further_waits_on_no_decoding_step_to_compile():
+    """A server that prepared nothing, whose row draws past the slots its first decoding steps read: each step
+    runs one already compiled, that of every slot until the shorter one its rows need has compiled behind it
+    (`Server._decode_ahead`), and the row draws what it draws alone."""
+    class Watched(Server):
+        """A server that keeps the decoding steps it would have waited on."""
+
+        waited: ClassVar[list[tuple[int, int]]] = []
+
+        def _read_to(self, said, *, counted):
+            held = super()._read_to(said, counted=counted)
+            if held not in {*self._over.decodes, (self.capacity, 1)}:
+                self.waited.append(held)
+            return held
+
+    lone, server, requests = long_rows(1, kind=Watched)
+    prompt, budget = requests[0]
+    for key, text in enumerate((prompt, prompt[:100])):
+        ticket = server.submit(text, budget, key=key)
+        server.run()
+        assert_same_draws(ticket.result(), lone(text, budget, key=key))
+        if server._behind is not None:
+            server._behind[1].result()
+    assert not Watched.waited
+    reaches = {call.placement.reach for call in server._calls.values() if call.admission is None}
+    assert None in reaches and len(reaches) > 1
+
+
+def test_a_prompt_cancelled_before_its_prefill_leaves_none_reading_the_pages_it_was_to_write():
+    """Three prompts seated together on a device with room to prefill one a step, the last two sharing their
+    first two pages, which the third names as the second is to write them in the same step: the second
+    cancelled once it is put off, the third writes those pages itself and draws what it draws alone."""
+    from concurrent.futures import CancelledError
+
+    from dew.training.ahead import stand_in_gpus
+
+    lone, shared = task(Sampling(), capacity=1024), "1234567" * 20
+    requests = [("9" * 130, 4), (shared + "1", 6), (shared + "2", 12)]
+
+    def seating() -> Server:
+        return Server.from_task(lone, slots=4, capacity=1024,
+                                cache=PagedKV(page_size=64, pages=64, prefix_cache=True))
+
+    roomy = seating()
+    limit = sum(admission_bytes(roomy, rows, 141) for rows in (1, 2)) // 2
+    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+        server = seating()
+        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+        server.step()
+        assert server.occupancy == 3 and server.rows.chunk is None
+        server.cancel(tickets[1])
+        server.run()
+    with pytest.raises(CancelledError):
+        tickets[1].result()
+    for key in (0, 2):
+        assert_same_draws(tickets[key].result(), lone(*requests[key], key=key))
+
+
+@pytest.mark.parametrize("cache", [DenseKV(), PagedKV(page_size=64)], ids=["dense", "paged"])
+def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_long_for_them(cache):
+    """On a device that states less memory than one long prompt's step takes, a server prefills that prompt in
+    the pieces it has room for and as many short ones together as fit, launching no admission past its room,
+    and every request draws what it draws alone; with no memory stated the same server takes each whole."""
+    from dew.training.ahead import stand_in_gpus
+
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    requests = [("1234567" * 80, 6), *((str(digit) * 40, 9) for digit in range(1, 5))]
+
+    def served() -> Server:
+        server = Server.from_task(lone, slots=8, capacity=1024, cache=cache)
+        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+        server.run()
+        for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+            assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+        return server
+
+    whole = served()
+    assert whole.rows.chunk is None
+    limit = sum(admission_bytes(whole, 1, width) for width in (560, 64)) // 2
+    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+        tight = served()
+    sizes = {call.size for call in tight._calls.values() if call.size is not None}
+    assert max(size.piece.width for size in sizes) < 560
+    assert all(sum(tight._over.placed[size]) <= limit for size in sizes)
+    assert max(size.rows for size in sizes) > 1
+
+
+@pytest.mark.parametrize("cache", [None, PagedKV(page_size=16, pages=64)], ids=["dense", "paged"])
+def test_a_server_cuts_its_pieces_below_a_tile_where_its_devices_have_room_for_no_more(cache):
+    """On a device with room for less than one row's step at 64 tokens, the least width a prompt is padded to,
+    a server prefills its prompts in shorter pieces, down to a token (row 19425: it stopped at 64 and launched
+    the step it knew to pass its room), and each request draws what it draws alone."""
+    from dew.training.ahead import stand_in_gpus
+
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    requests = [("1234567" * 20, 6), ("89" * 20, 9)]
+    whole = Server.from_task(lone, slots=2, capacity=1024, cache=cache)
+    with stand_in_gpus(jax.devices()[:1], admission_bytes(whole, 1, 64) - 1, share=1.0):
+        server = Server.from_task(lone, slots=2, capacity=1024, cache=cache)
+        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+        server.run()
+    assert max(call.size.piece.width for call in server._calls.values() if call.size is not None) < 64
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+
+
+def test_a_server_reads_its_devices_room_at_each_admission():
+    """Four prompts a server admitted together, the memory its device had then taken by another since: the
+    next four go in fewer at a time (row 19435: the room was read once a size, and the step that passed it
+    launched), and one too long for what is left in pieces, every request drawing what it draws alone; and
+    once it is given back, four together and the long one whole again."""
+    from dew.training.ahead import stand_in_gpus
+
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    server = Server.from_task(lone, slots=4, capacity=1024)
+
+    def together() -> int:
+        """The most prompts one step admitted of four that wait."""
+        server._calls.clear()
+        prompts = [str(digit) * 40 for digit in range(1, 5)]
+        tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
+        server.run()
+        for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
+            assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
+        return max(call.size.rows for call in server._calls.values() if call.size is not None)
+
+    assert together() == 4
+    limit = sum(admission_bytes(server, rows, 40) for rows in (1, 4)) // 2
+    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+        assert together() < 4
+    assert together() == 4
+
+    prompt = "1234567" * 80
+
+    def widest() -> int:
+        """The widest piece one long prompt went in."""
+        server._calls.clear()
+        ticket = server.submit(prompt, 4, key=0)
+        server.run()
+        assert_same_draws(ticket.result(), lone(prompt, 4, key=0))
+        return max(call.size.piece.width for call in server._calls.values() if call.size is not None)
+
+    limit = sum(admission_bytes(server, 1, width) for width in (64, len(prompt))) // 2
+    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+        assert widest() < len(prompt)
+    assert widest() >= len(prompt)
+
+
+@pytest.mark.parametrize("slots, fits, more", [(8, 2, 4), (6, 2, 4), (24, 16, 24)])
+def test_a_prepared_server_compiles_nothing_to_learn_that_its_prompts_do_not_fit_together(slots, fits, more):
+    """A prompt a slot, all at once, on a device with room to admit `fits` of them a step and not `more`, the
+    next count of rows an admission takes, where the slots are a power of two or not: a server prepared for
+    them admits as many as fit, no step compiles, neither to serve them nor to find what does not fit, and
+    each request draws what it draws alone."""
+    from process_support import compiled_while
+
+    from dew.training.ahead import stand_in_gpus
+
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    prompts = [str(1 + at % 9) * 40 for at in range(slots)]
+    roomy = Server.from_task(lone, slots=slots, capacity=1024)
+    limit = sum(admission_bytes(roomy, rows, 40) for rows in (fits, more)) // 2
+    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+        server = Server.from_task(lone, slots=slots, capacity=1024)
+        server.prepare([40])
+        with compiled_while(Server, "step") as compiled:
+            tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
+            server.run()
+    assert not compiled, compiled
+    assert max(call.size.rows for call in server._calls.values() if call.size is not None) == fits
+    for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
+
+
+def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
+    """A piece padded to 4096 tokens, cut to what its devices have room for, whatever share of it that is:
+    the widths it comes to are the powers of two, so a server beside a program whose memory comes and goes
+    compiles a handful of steps, and the shortest piece there is where that is longer."""
+    from dew.inference.serving_room import shorter
+
+    shares = np.arange(4096) / 4096
+    assert {shorter(4096, 1, share) for share in shares} == {1 << power for power in range(12)}
+    assert {shorter(4096, 300, share) for share in shares} == {300, 512, 1024, 2048}
+    assert shorter(300, 300, 0.5) is None
+
+
+def test_a_step_takes_the_rows_its_devices_come_to_have_room_for():
+    """Which admission a step runs or compiles next (`serving_room.next_size`), of eight rows down to one:
+    the first row says what one takes, and the second what a row adds, compiled though twice the first would
+    not fit, so a step whose workspace is mostly the rows that draw takes as many as fit; none that is not to
+    fit is compiled; and one already compiled that fits runs with no smaller one compiled to judge it by."""
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+    from dew.inference.serving_room import Fit, expected_times, next_size
+
+    eight, four, two, one = candidates = [AdmittedSize(rows, Piece(64)) for rows in (8, 4, 2, 1)]
+
+    def settled(needs: dict[AdmittedSize, int], room: int, *compiled: AdmittedSize):
+        """The size that runs in `room` of steps that take `needs`, and those compiled to settle it."""
+        known = dict.fromkeys(compiled)
+        while (size := next_size(candidates, {held: Fit(room / needs[held], needs[held]) for held in known})
+               ) is not None and size not in known:
+            known[size] = None
+        return size, [held for held in known if held not in compiled]
+
+    beside = {one: 100, two: 104, four: 112, eight: 128}
+    assert settled(beside, 150) == (eight, [one, two, eight])
+    assert settled(beside, 120) == (four, [one, two, four])
+    assert settled(beside, 101) == (one, [one, two])
+    assert settled(beside, 99) == (None, [one])
+    assert settled(beside, 150, eight) == (eight, [])
+    assert settled(beside, 120, one, eight) == (four, [four])
+    # Two that say as much of a third, which place different bytes: every process reads the same, whatever
+    # order it lists them in.
+    wide = AdmittedSize(4, Piece(256))
+    tied = [(AdmittedSize(1, Piece(128)), Fit(3.0, 100)), (two, Fit(5.0, 60))]
+    assert expected_times(wide, dict(tied)) == expected_times(wide, dict(reversed(tied)))
+    alike = {one: 100, two: 200, four: 400, eight: 800}
+    assert settled(alike, 1000) == (eight, [one, eight])
+    assert settled(alike, 250, one, two) == (two, [])
+
+
+def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
+    """Two prompts a step on devices that state their memory, over a pool that grows as they serve: the
+    larger pool's programs are compiled behind the steps with the sizes the smaller one judged, so prompts
+    that come together after it grew, and one alone, compile no step where they are served."""
+    from process_support import compiled_on_this_thread
+
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
+    from dew.training.ahead import stand_in_gpus
+
+    capacity = 2 * SHARED_PAGES_FROM
+    lone = task(Sampling(temperature=0.0), capacity=capacity)
+    short = "3" * 40
+    with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
+        server = Server.from_task(lone, slots=2, capacity=capacity, decode_steps=4)
+        (pool,) = paged_rows(server).pages
+        opened = pool.count
+        for key in range(2):
+            server.submit(str(key + 1) * 40, 4, key=key)
+        server.run()
+        for key in range(2):
+            server.submit(str(key + 1) * (SHARED_PAGES_FROM - 8), 24, key=key)
+        # Both rows seated, which hold the pool whole: its next size compiles behind the steps.
+        while server._ahead is None:
+            server.step()
+        _, _, compiled_ahead = server._ahead
+        compiled_ahead.result()
+        server.run()
+        assert pool.count > opened
+        with compiled_on_this_thread() as compiled:
+            tickets = []
+            for keys in ((0, 1), (2,)):
+                tickets += [server.submit(short, 4, key=key) for key in keys]
+                server.run()
+    assert not [name for name in compiled if "step" in name], compiled
+    for key, ticket in enumerate(tickets):
+        assert_same_draws(ticket.result(), lone(short, 4, key=key))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_prefill_mesh_counts_the_rows_it_is_lent_as_placed_there():
+    """A piece that goes on, on a prefill mesh, over what its row holds: those slots reach the mesh once the
+    step is admitted, so they count with what the step places and not with what the mesh holds already,
+    though its copy of the weights has some the prefill never reads, more of them than the slots take."""
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    unread = {"params": {**lone.variables["params"], "unread": jnp.zeros((1 << 22,), jnp.float32)}}
+    server = Server.from_task(lone.bind(unread), slots=2, capacity=1024, chunk=64,
+                              prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+    fresh, going_on = (server._terms(AdmittedSize(1, piece)) for piece in (
+        Piece(64, 64), Piece(64, 1024, continues=True)))
+    held = jax.tree_util.tree_leaves_with_path(allocated_cache(lone.model, lone.variables, 1))
+    lent = sum(leaf.nbytes for path, leaf in held if leaf_name(path) in ("cached_key", "cached_value"))
+    assert 0 < lent < 1 << 24
+    assert going_on[1] - fresh[1] >= lent
+
+
+def test_a_cut_that_falls_in_a_block_ends_the_piece_before_it():
+    """A piece cut to 64 tokens where a block of 200 begins at the 30th: it ends where the block begins and
+    keeps the cut as the most it is padded to; from the block on, no shorter piece holds it than its 200; and
+    a server's own `chunk` reads on past the block, as its pieces are planned."""
+    from dew.inference.serving_room import cut_piece
+    from dew.inference.serving_rows import piece_end
+
+    ends = functools.partial(piece_end, 300, chunk=None, least=1, spans=[(30, 229)], kept=())
+    whole, block = functools.partial(ends, 0), functools.partial(ends, 30)
+    assert (cut_piece(whole, 0, whole(), 64), whole(cut=64)) == (64, 30)
+    assert (cut_piece(block, 30, block(cut=64), 64), block(cut=200)) == (200, 230)
+    assert piece_end(300, 0, chunk=64, least=1, spans=[(30, 229)], kept=()) == 230
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("meshed", [False, True], ids=["one device", "two devices"])
+def test_a_prepared_server_compiles_nothing_wherever_its_requests_keys_lie(meshed):
+    """A server prepared for its prompts, on one device or its rows split over two, whose requests come with
+    keys on either device and with a seed, admitted together: none of its steps compiles, the program that
+    makes an admission's keys among them, and each request draws by its own."""
+    from process_support import compiled_while
+
+    lone = task(Sampling(temperature=0.0), capacity=64)
+    served = lone
+    if meshed:
+        with boxed(decoder_axes(lone.model)):
+            served = lone.bind(place(lone.variables, MeshSpec().build(jax.devices()[:2]),
+                                     Layout(min_shard=1, tolerance=1.0)))
+    server = Server.from_task(served, slots=4, capacity=64)
+    server.prepare([len(prompt) for prompt in PROMPTS[:3]])
+    keys = [*(jax.device_put(jax.random.key(at), jax.devices()[at]) for at in range(2)), 2]
+    with compiled_while(Server, "step") as compiled:
+        tickets = [server.submit(prompt, 5, key=key) for key, prompt in zip(keys, PROMPTS[:3], strict=True)]
+        server.run()
+    assert not compiled, compiled
+    for key, (ticket, prompt) in enumerate(zip(tickets, PROMPTS[:3], strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, 5, key=key))
+
+
+@pytest.mark.mesh(devices=3)
+def test_a_reload_that_cannot_place_its_weights_leaves_the_server_on_those_it_had():
+    """A reload whose copy on the prefill mesh fails to place (row 19428: the decoding mesh's weights were
+    replaced before it) leaves both meshes on the weights they had: a row it found running, and requests
+    after it admitted together as none was before, whose step is compiled and handed the weights then, draw
+    what those weights draw; and the next reload serves the new ones."""
+    from dew.inference.serving_apart import PrefillMesh
+
+    class Full(PrefillMesh):
+        """A prefill mesh with room for the weights it opens with alone."""
+
+        opened = False
+
+        def copied(self, variables):
+            if self.opened:
+                raise MemoryError("no room for a second copy")
+            self.opened = True
+            return super().copied(variables)
+
+    lone = task(Sampling(temperature=0.0), capacity=64)
+    # Weights of zero draw token 0 whatever they read, where a tied decoder's drawn ones repeat its last.
+    new = lone.bind(jax.tree.map(jnp.zeros_like, lone.variables))
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[1:3])
+    server = Server.from_task(lone, slots=4, capacity=64, prefill_mesh=mesh)
+    running = server.submit(PROMPTS[0], 12, key=0)
+    for _ in range(4):
+        server.step()
+    held, full = server._apart, Full(mesh, None, server.variables)
+    assert held is not None
+    server._apart = full
+    with pytest.raises(MemoryError):
+        server.reload(new.variables)
+    server._apart = held
+    after = [server.submit(prompt, 6, key=key) for key, prompt in enumerate(PROMPTS[1:3], 1)]
+    server.run()
+    assert_same_draws(running.result(), lone(PROMPTS[0], 12, key=0))
+    for key, (ticket, prompt) in enumerate(zip(after, PROMPTS[1:3], strict=True), 1):
+        assert_same_draws(ticket.result(), lone(prompt, 6, key=key))
+    server.reload(new.variables)
+    fresh = server.submit(PROMPTS[1], 6, key=1)
+    server.run()
+    assert_same_draws(fresh.result(), new(PROMPTS[1], 6, key=1))
+    assert not np.array_equal(fresh.result().host().tokens, after[0].result().host().tokens)
+
+
+def test_a_server_prepared_as_a_larger_pool_compiles_takes_that_pool():
+    """`Server.prepare` as the pool's next size compiles behind the steps waits for that compile and takes it
+    (row 19433: it compiled the same programs beside it, on some processes of a pool and not on others), and a
+    prompt that grows the pool to it then draws what it draws alone, compiling no step."""
+    from process_support import compiled_while
+
+    lone, server, requests = long_rows(2)
+    (pool,) = paged_rows(server).pages
+    part = 2 * pool.count
+    server._compile_ahead(part)
+    assert server._ahead is not None
+    _, _, ahead = server._ahead
+    server.prepare([len(prompt) for prompt, _ in requests])
+    assert server._ahead is None and server._ready[part] is ahead.result()
+    with compiled_while(Server, "step") as compiled:
+        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+        server.run()
+    assert not compiled, compiled
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
 
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
@@ -1989,10 +2419,10 @@ def _check_pooled_spill_retry_agreement() -> None:
 @pytest.mark.mesh(devices=4)
 def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
     """A server sharing prompts' pages (`PagedKV(shared=True)`) whose prompts prefill in pieces (`chunk`)
-    over a mesh's two row groups keeps its pages below the measured crossover (`SHARED_PAGES_FROM`): whole
-    rows prefill a piece only in the mixed admitting step, which row groups refuse, so the crossover is no
-    choice there (row 13539); each row draws what the task alone draws. A pool of named pages its groups
-    cannot split whole (five over two) is refused by name, no page of it lost to the split."""
+    over a mesh's two row groups keeps its pages below the measured crossover (`SHARED_PAGES_FROM`), which is
+    no choice for prompts in pieces (row 13539); each row draws what the task alone draws. A pool of named
+    pages its groups cannot split whole (five over two) is refused by name, no page of it lost to the
+    split."""
     from dew.inference.serving import PagedRows
     from dew.inference.serving_caches import SHARED_PAGES_FROM
 

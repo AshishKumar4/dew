@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from generation_support import COMPILES_ON_CPU, INTERPRETS, here, on_the_host
 from reference_error import assert_as_exact
 from test_attention_template import CASES, ROWS, RUN_CASES, arguments, geometry as core_geometry, hooks_for
@@ -245,6 +246,7 @@ def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.Ke
         heads=heads)
     draw_operands = _drawn(shape, dtype, width=width, keys=keys_count, value_width=value_width)
 
+    @ShapedAlike
     def draw(seed):
         query, *rest = draw_operands(seed)
         if query_scale != 1.0:

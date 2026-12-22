@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from flax import linen as nn
 from model_support import (
     TINY_DECODER,
@@ -372,7 +373,7 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
         with chosen(**FUSED_MIXES):
             return held(*drawn)
 
-    assert_as_exact(fused, dew_path(jax.jit(_stepped(looped))), draw,
+    assert_as_exact(fused, dew_path(jax.jit(_stepped(looped))), ShapedAlike(draw),
                     "a streamed memory loop's fused launches", seeds=8,
                     truth_fn=jax.jit(_stepped(looped.clone(dtype=jnp.float64))))
 

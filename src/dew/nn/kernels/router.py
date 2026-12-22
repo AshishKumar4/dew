@@ -24,7 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from dew._rime import composites as _rime_composites
+from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.nn import categorical
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -100,17 +100,20 @@ SUPPORTS: tuple[Requirement[RouterCase], ...] = (
 """What the kernel needs of a router: a GPU it compiles for, whole rows, the softmax router's arithmetic,
 float32 logits, and the experts and choices it holds."""
 
-RIME_SUPPORTS: tuple[Requirement[RouterCase], ...] = (
-    *SUPPORTS,
-    Requirement('rime_runtime', lambda _: _rime_composites.rime_composites_supported(),
-                "the active JAX build does not support Rime composites across vmap/checkify",
-                row=INHERENT),
-)
+
+def _rime_router_plan(case: RouterCase, sm: str) -> bool:
+    return case.experts > 0 and 0 < case.top_k <= case.experts and _rime_rows.router_planned(sm, case.top_k)
+
+
+RIME_ROUTER = _rime_rows.rime_kernel(
+    SUPPORTS, _rime_router_plan,
+    lambda case: f"rime.router native planner declined {case.experts} experts with top-{case.top_k}",
+    skip=("capability", "experts"))
 
 ROUTER: Op[RouterCase] = Op(
     Choice.ROUTER,
-    (Kernel('rime', RIME_SUPPORTS), Kernel('fused', SUPPORTS), Kernel('xla', (), generic=True)),
-    lambda case: ('rime' if _rime_composites.rime_composites_supported() else 'fused')
+    (RIME_ROUTER, Kernel('fused', SUPPORTS), Kernel('xla', (), generic=True)),
+    lambda case: ('rime' if _rime_rows.rime_planned(case, _rime_router_plan) else 'fused')
     if generation.backend() == 'gpu' else 'xla')
 """The router selector: `rime` or `fused` on a GPU where its requirements hold, else XLA's router."""
 

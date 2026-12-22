@@ -462,7 +462,7 @@ def preallocate_gpu_pool() -> None:
     host activation offloading (`HOST_PREALLOCATE`, `HOST_LIMIT_MB`; row 19027).
 
     A pool that grows takes a step's temporaries only in a new region from the part of its limit it has
-    not taken (`dew.training.memory.placeable`), so the regions it holds decide what fits: on an H100 SXM,
+    not taken (`dew.telemetry.room.placeable`), so the regions it holds decide what fits: on an H100 SXM,
     Qwen3.5-0.8B at 8 x 3072 found less left to grow than its temporaries, and recomputed under 'minimal';
     with 95% preallocated it ran without, and faster a step. JAX's default 75% holds less than that
     step's peak.

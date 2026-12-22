@@ -407,19 +407,31 @@ def fused_layer(heads, width, dtype) -> GatedDeltaNet:
                          head_v_dim=width, dtype=dtype)
 
 
+@functools.cache
+def fused_prefill(heads, width, dtype):
+    """`fused_layer`, and its weights from a key and its cache after a prefill of hidden states by one
+    program, which every seed of a check's draws runs."""
+    layer, step = fused_layer(heads, width, dtype), MixerCall(decode=True)
+
+    @jax.jit
+    def prefilled(key, hidden):
+        variables = nn.unbox(layer.init(key, hidden[:, :1]))
+        variables = {**variables, "params": {**variables["params"], "A_log": jnp.linspace(-1.0, 1.0, heads),
+                                             "dt_bias": jnp.linspace(0.5, 1.5, heads)}}
+        allocated = layer.apply(variables, hidden[:, :1], step, mutable=["cache"])[1]
+        return variables, layer.apply({**variables, **allocated}, hidden, step, mutable=["cache"])[1]["cache"]
+
+    return layer, prefilled
+
+
 def fused_case(heads, width, rows, dtype, held, seed: int = 0):
     """`fused_layer` and its cache after a 5-token prefill of `rows` rows in `dtype` with its recurrent
     state `held`, and the next token: the layer's own conv, gates, update and gated norm unfused, and the
     decode token's inputs as the fused step takes them (`fused_step`); the hidden states and the weights
     `seed`'s."""
-    layer = fused_layer(heads, width, dtype)
+    layer, prefilled = fused_prefill(heads, width, dtype)
     hidden = jax.random.normal(jax.random.key(7 + 2 * seed), (rows, 6, 64), jnp.float32).astype(dtype)
-    variables = nn.unbox(layer.init(jax.random.key(8 + 2 * seed), hidden[:, :1]))
-    variables = {**variables, "params": {**variables["params"], "A_log": jnp.linspace(-1.0, 1.0, heads),
-                                         "dt_bias": jnp.linspace(0.5, 1.5, heads)}}
-    step = MixerCall(decode=True)
-    allocated = layer.apply(variables, hidden[:, :1], step, mutable=["cache"])[1]
-    cache = layer.apply({**variables, **allocated}, hidden[:, :5], step, mutable=["cache"])[1]["cache"]
+    variables, cache = prefilled(jax.random.key(8 + 2 * seed), hidden[:, :5])
     cache = {**cache, "recurrent_state": cache["recurrent_state"].astype(held)}
     return layer, variables, cache, hidden[:, 5:6]
 

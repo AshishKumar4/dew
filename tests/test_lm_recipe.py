@@ -220,6 +220,7 @@ def test_a_pretrained_run_trains_a_lora_that_saves_from_the_run_alone(tmp_path):
     from the run's own record, so its `adapter.save` writes the files the
     in-process adapter writes, byte for byte."""
     from dew.batch import FROZEN
+    from dew.decision import PretrainedDecision
     from dew.interop import Pretrained
     from dew.lora import LoRA
 
@@ -245,6 +246,8 @@ def test_a_pretrained_run_trains_a_lora_that_saves_from_the_run_alone(tmp_path):
     run = Pretrained.from_run(str(tmp_path / "runs" / "lora"))
     assert run.adapter is not None
     run.adapter.save(run.variables, tmp_path / "from-run")
+    with pytest.raises(TypeError):
+        PretrainedDecision.from_run(str(tmp_path / "runs" / "lora"))
     for name in ("adapter_config.json", "adapter_model.safetensors"):
         assert (tmp_path / "from-run" / name).read_bytes() == (tmp_path / "in-process" / name).read_bytes()
 

@@ -244,10 +244,9 @@ def dew_points(args):
         server = Server.from_task(task, slots=slots, capacity=capacity, admission=args.admission or None,
                                   decode_steps=args.decode_steps, cache=cache)
         print(f"slots {slots}: built in {time.perf_counter() - began:.2f}s", flush=True)
+        # Every admission its devices have room for, and every decoding step, compiled before it is timed.
+        server.prepare([args.prompt])
         dew_run(server, warm, args.output)
-        # Each power-of-two admission width is its own program (`admission_share`).
-        for rows in sorted({min(server.admission, 1 << bit) for bit in range(server.admission.bit_length())}):
-            dew_run(server, warm[:rows], args.output)
         print(f"slots {slots}: warm in {time.perf_counter() - began:.2f}s", flush=True)
         # The server's step programs, whichever it runs (`dew.inference.serving_kernel._stepped`).
         compiles = Compiles("_stepped").__enter__()

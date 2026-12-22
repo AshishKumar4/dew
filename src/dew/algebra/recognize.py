@@ -816,11 +816,12 @@ def _norm_candidates(index: fusion.Index, row: jcore.Var, output: jcore.Var, wei
         operands = (*(stream if stream is not None else (row,)), *([weight] if weight is not None else []))
         outputs = (row, output) if stream is not None else (output,)
 
-        def taken(stream=stream) -> bool:
+        def taken(stream=stream, offset=offset, after_cast=after_cast, first=first) -> bool:
             return norm_swiglu.rms_kernel(
                 "auto", typed(row), None if weight is None else typed(weight), dtype,
                 fp32_statistics=True,
-                branch=None if stream is None else typed(stream[1])) in ("rime", "pallas")
+                branch=None if stream is None else typed(stream[1]),
+                weight_offset=offset, after_cast=after_cast, weight_first=first) in ("rime", "pallas")
 
         yield Candidate(operands, outputs, normed, functools.partial(normed, implementation='xla'), taken)
 
@@ -1151,18 +1152,19 @@ def _band(mask: np.ndarray) -> int | None:
     pattern, or every key at or before its query (plain causality)."""
     queries, keys = mask.shape[-2:]
     # One plane for every leading index, or no band (`terms.compact`: the mask the same along each leading
-    # axis), so the band's distances read one plane, never a batch's and heads' copies (a 2048-token causal
-    # mask over a step's heads, 0.73 s a call, row 6799).
-    if terms.compact(mask).shape[:-2] != (1,) * (mask.ndim - 2):
+    # axis), so the band is read off one plane, never a batch's and heads' copies (a 2048-token causal
+    # mask over a step's heads, 0.73 s a call, row 6799). A band is short of its keys, so of two at least.
+    if keys < 2 or terms.compact(mask).shape[:-2] != (1,) * (mask.ndim - 2):
         return None
     plane = mask[(0,) * (mask.ndim - 2)]
-    distance = np.arange(queries)[:, None] - np.arange(keys)[None, :]
-    # The one width a band of these entries can have, one past the farthest key any query keeps, held to
-    # the plane once (each width from 1 compared with it cost a square mask its keys' count again).
-    width = int(np.max(np.where(plane, distance, 0), initial=0)) + 1
-    if not 1 <= width < keys:
+    # The one width a band of these entries can have, one past the farthest key any query keeps, its first,
+    # held to the plane once (each width from 1 compared with it cost a square mask its keys' count again).
+    farthest = np.where(plane.any(axis=1), np.arange(queries) - plane.argmax(axis=1), 0)
+    width = int(np.max(farthest, initial=0)) + 1
+    if width >= keys:
         return None
-    return width if np.array_equal((distance >= 0) & (distance < width), plane) else None
+    band = np.tri(queries, keys, dtype=bool) & ~np.tri(queries, keys, -width, dtype=bool)
+    return width if np.array_equal(band, plane) else None
 
 
 KEPT = frozenset({"xla", "reference"})

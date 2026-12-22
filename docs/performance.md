@@ -2582,7 +2582,7 @@ until its queue grew without bound at rates where vLLM kept a TTFT p50 under
 40 ms.
 
 Each admitting step is now padded only to the smallest power of two that
-holds its prompts (`dew.inference.serving.admission_share`), and each width
+holds its prompts (`dew.inference.serving_rows.admission_share`), and each width
 is its own compiled program. The closed-loop runs are unchanged, because an
 admission that fills its width is the same program, and the 32-, 64- and
 128-slot generations are bitwise the same.

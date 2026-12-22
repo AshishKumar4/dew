@@ -1696,7 +1696,7 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
-             | (sharding.STORING if launch else set()))
+             | ((sharding.STORING | _cache.OUTSIDE_LAUNCH) if launch else set()))
     # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).
     variables = sorted(((variable, held) for variable, value in contextvars.copy_context().items()
                         if variable not in apart and not isinstance(value, decimal.Context)
@@ -1826,10 +1826,11 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
 @functools.cache
 def _told_unstated(names: tuple[str, ...]) -> None:
     """Warn, once a process, that kernels traced where the context variables `names` are set are priced and
-    lowered afresh in each: no price states them (`price_context`), nor were they registered as none's."""
-    _log.warning("kernels traced under the context variables %s are priced and lowered again in every "
-                 "process: one no kernel reads is registered so (`dew._cache.outside_pricing`)",
-                 ", ".join(names))
+    lowered afresh in each: no price states them (`price_context`), nor were they registered as none's
+    (`dew._cache.outside_pricing`, a variable of Dew's)."""
+    _log.warning("kernels traced while the context variables %s are set are priced and lowered again in "
+                 "every process, as Dew cannot tell what a kernel reads of them: it costs compile time, no "
+                 "result, and a trace outside the code that sets them keeps its kernels", ", ".join(names))
 
 
 @functools.lru_cache(maxsize=64)

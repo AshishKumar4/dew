@@ -207,56 +207,66 @@ def test_a_cut_residual_read_window_keeps_one_history_of_endpoints():
     assert _histories(program, (4, 2, *tokens.shape, recomputed.emb_features)) == 1
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_gathered_window_steps_as_one_that_keeps_its_residuals():
-    """A gathered window over two devices' FSDP whose recomputed passes keep one history of their endpoints:
-    every pass exiting through the coda, its gradients are those of the window keeping its residuals, the
-    coda's leaves, which lie on the caller's mesh, among them; a bf16 run of it trains, its experts balanced
-    and its packed rows' counts of passes drawn; and it steps under a `shard_map` whose Manual axis it
-    checks, its skips' zeros, its routers' scores and its reverse's sums varying as they must."""
+def _gathering(model, **objective):
+    """A trainer of `model`'s gathered loop over two devices' FSDP, its rows' counts of passes drawn."""
     import optax
-    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.objectives.lm import LMObjective
+    from dew.training import Layout, MeshSpec, SampledPasses, Trainer, TrainerAdvanced
+
+    mesh = MeshSpec(fsdp=2)
+    trainer = Trainer(LMObjective(model, 12, **objective), optax.adam(1e-3), split=1, key=jax.random.key(0),
+                      mesh=mesh, checkpoints=None, tracker=None, advanced=TrainerAdvanced(
+                          layout=Layout(min_shard=1, tolerance=1.0), sampled_passes=SampledPasses(
+                              law="discrete", cap=6, choices=(2, 4, 6), weights=(0.2, 0.5, 0.3))))
+    trainer.device_mesh = mesh.build(jax.devices()[:2])
+    return trainer
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_gathered_window_trains_on_one_history_of_endpoints():
+    """A bf16 run over two devices' FSDP whose gathered window's passes are recomputed, its experts balanced,
+    its rows two packed documents each and their counts of passes drawn: its step stacks one history of its
+    passes' endpoints, and its loss is finite."""
     from test_loop import VOCAB
 
     from dew.distributed.batches import shard_batch
     from dew.layout import coordinates
-    from dew.nn.backbones.layer_names import group_layers
-    from dew.nn.sharding import placing
-    from dew.objectives.lm import LMObjective
     from dew.objectives.routing import ExpertBalance
-    from dew.training import Layout, MeshSpec, SampledPasses, Trainer, TrainerAdvanced
 
-    layout, spec = Layout(min_shard=1, tolerance=1.0), MeshSpec(fsdp=2)
-    mesh = spec.build(jax.devices()[:2])
-
-    def trainer(model, **objective) -> Trainer:
-        made = Trainer(LMObjective(model, 12, **objective), optax.adam(1e-3), split=1, key=jax.random.key(0),
-                       mesh=spec, checkpoints=None, tracker=None, advanced=TrainerAdvanced(
-                           layout=layout, sampled_passes=SampledPasses(
-                               law="discrete", cap=6, choices=(2, 4, 6), weights=(0.2, 0.5, 0.3))))
-        made.device_mesh = mesh
-        return made
-
-    # Its segments two documents of six tokens and a padding token.
     segments = jnp.asarray([[1] * 6 + [2] * 6 + [0]] * 4, jnp.int32)
     positions = jnp.asarray([[*range(6), *range(6), 0]] * 4, jnp.int32)
     text = jnp.asarray(np.random.default_rng(7).integers(1, VOCAB, (4, 13)), jnp.int32)
-    batch = shard_batch(mesh, {"text": text, "text_coordinates": coordinates(
+    run = _gathering(_window(remat=True, gathered=True, dtype="bfloat16"),
+                     balance=ExpertBalance(aux_loss_alpha=0.001))
+    batch = shard_batch(run.device_mesh, {"text": text, "text_coordinates": coordinates(
         segments=segments, positions=positions, valid=segments > 0, max_segments=2)})
-    run = trainer(_window(remat=True, gathered=True, dtype="bfloat16"),
-                  balance=ExpertBalance(aux_loss_alpha=0.001))
     with generation.chosen(layer_scan="scanned"):
         state = run.place()[0]
         _, loss, *_ = run.compile(state, batch)(state, batch)
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
     assert _histories(run._compiled.planned.candidate.traced, (4, 2, 4, 12, 32)) == 1
 
+
+@pytest.mark.mesh(devices=2)
+def test_a_gathered_windows_gradients_are_those_of_one_that_keeps_its_residuals():
+    """Over two devices' FSDP, every pass exiting through the coda, a gathered window whose passes are
+    recomputed has the gradients of one that keeps its residuals, the coda's among them, whose leaves lie on
+    the caller's mesh."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from test_loop import VOCAB
+
+    from dew.nn.backbones.layer_names import group_layers
+    from dew.nn.sharding import placing
+    from dew.training import Layout
+
     exiting = {remat: _window(remat=remat, gathered=True, exits=True, mixture=None)
                for remat in (True, False)}
-    variables = trainer(exiting[True], pass_weights="mean").place()[0].variables
-    rows = NamedSharding(mesh, PartitionSpec("fsdp"))
-    tokens = jax.device_put(text[:, :12], rows)
-    cotangent = jax.device_put(jax.random.normal(jax.random.key(42), (4, 12, VOCAB)) * 0.1, rows)
+    trainer = _gathering(exiting[True], pass_weights="mean")
+    mesh, variables = trainer.device_mesh, trainer.place()[0].variables
+    rows, rng = NamedSharding(mesh, PartitionSpec("fsdp")), np.random.default_rng(42)
+    tokens = jax.device_put(jnp.asarray(rng.integers(1, VOCAB, (4, 12)), jnp.int32), rows)
+    cotangent = jax.device_put(jnp.asarray(0.1 * rng.normal(size=(4, 12, VOCAB)), jnp.float32), rows)
 
     def gradients(model):
         def loss(params):
@@ -265,7 +275,8 @@ def test_a_gathered_window_steps_as_one_that_keeps_its_residuals():
             return jnp.sum(logits * cotangent) + 0.1 * sum(
                 jnp.sum(jnp.square(state)) for state in sown["exits"]["states"])
 
-        with jax.set_mesh(mesh), placing(layout), generation.chosen(layer_scan="scanned"):
+        with (jax.set_mesh(mesh), placing(Layout(min_shard=1, tolerance=1.0)),
+              generation.chosen(layer_scan="scanned")):
             return jax.jit(jax.grad(loss))(variables["params"])
 
     ours, theirs = (gradients(exiting[remat]) for remat in (True, False))
@@ -275,6 +286,12 @@ def test_a_gathered_window_steps_as_one_that_keeps_its_residuals():
         mine, held = (np.atleast_2d(np.asarray(leaf, np.float64)) for leaf in (mine, held))
         assert_rows_near(mine.reshape(-1, mine.shape[-1]), held.reshape(-1, held.shape[-1]),
                          "a gathered window's gradients", scaled=1e-4)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_cut_residual_read_window_steps_under_a_checked_manual_map():
+    """A cut window of experts steps inside a `shard_map` whose Manual axis it checks: its skipped passes'
+    zeros, its routers' scores and its reverse's sums vary as they must, its loss and gradients finite."""
     window = _window(remat=True)
     assert np.isfinite(np.asarray(_manual_step(window, _drawn(window, (4, 12))(0), passes=2))).all()
 

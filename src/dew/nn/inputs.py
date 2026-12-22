@@ -840,12 +840,14 @@ PLAIN_CALL = MixerCall()
 
 @struct.dataclass
 class Admitted:
-    """A serving step's cached call over every token it runs, in one row.
+    """A serving step's cached call over every token it runs, in one row for each of the `groups` groups the
+    cache's rows split into (a mesh's row groups, one without).
 
-    The call's `[1, rows * fed + A * W]` tokens are `fed` per cache row, in row
-    order (one, or a speculative block's), then the prompt pieces of the `A`
-    rows admitted this step, `W` tokens each, row `slots[a]` continuing from
-    slot `cursors[a]`. A slot past the cache's rows is padding. Attention writes every valid token's
+    A group's tokens are `fed` per cache row of its own, in row
+    order (one, or a speculative block's), then the prompt pieces of its share of the `A`
+    rows admitted this step, `W` tokens each, its row `slots[a]` continuing from
+    slot `cursors[a]`; the pieces come group by group, as the rows do, and `slots` counts within the group. A
+    slot past the group's rows is padding. Attention writes every valid token's
     keys into its row and reads that row's cache (`CausalSelfAttention`);
     every other layer works token by token, so the step's projections read
     their weights once for the decoding rows and the prompts together.
@@ -863,6 +865,7 @@ class Admitted:
     continuing: bool = struct.field(pytree_node=False, default=True)
     keys: jax.Array | None = None
     fed: int = struct.field(pytree_node=False, default=1)
+    groups: int = struct.field(pytree_node=False, default=1)
 
 
 MIXING = (*(field.name for field in dataclasses.fields(AttentionMetadata) if field.metadata.get(MIXES)),

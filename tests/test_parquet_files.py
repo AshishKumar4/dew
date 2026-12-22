@@ -275,3 +275,34 @@ def test_a_parquet_store_reads_each_footer_once_however_many_reads_count_its_row
     counts = [GROUPS * ROWS] * FILES
     assert [shard.rows for shard in first.shards] == [shard.rows for shard in again.shards] == counts
     assert len(Opening.opened) == opened and len(set(Opening.opened)) == FILES
+
+
+@pytest.mark.parametrize("read", ["streamed", "indexed"])
+def test_a_parquet_records_lists_of_numbers_are_handed_on_as_arrays_of_them(read):
+    """A Parquet record's list of numbers (a document's token ids) is handed on as one NumPy array of them in
+    its column's dtype (row 16800: each row was Arrow's Python list, a token at a time, which a loading
+    worker sent a number at a time and the pack turned back into an array), read by the stream and by
+    index alike; a list that holds a null, an absent list, a list of strings and a single value stay as
+    Arrow spells them in Python."""
+    from dew.data.compile import iterate
+
+    root = Store(f"memory://parquet-files-arrays-{read}")
+    table = pa.table({"tokens": pa.array([[3, 1, 4], [], [1, 5, 9, 2]], pa.list_(pa.int32())),
+                      "scores": pa.array([[0.5], [1.5, 2.5], [3.5]], pa.list_(pa.float32())),
+                      "gaps": pa.array([[1, None], [2], None], pa.list_(pa.int64())),
+                      "tags": pa.array([["a"], ["b", "c"], []], pa.list_(pa.string())),
+                      "id": pa.array([7, 8, 9], pa.int64())})
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink, row_group_size=2)
+    root.child("part-00.parquet").write(sink.getvalue().to_pybytes())
+    rows = sorted(iterate(Pipeline(Files(root.url, format="parquet")), read=read), key=lambda row: row["id"])
+    arrays = [("tokens", 0), ("tokens", 1), ("tokens", 2), ("scores", 0), ("scores", 1), ("scores", 2),
+              ("gaps", 1)]
+    for at, (row, expected) in enumerate(zip(rows, table.to_pylist(), strict=True)):
+        for name, value in expected.items():
+            if (name, at) in arrays:
+                assert isinstance(row[name], np.ndarray), (name, at, row[name])
+                assert row[name].dtype == table.schema.field(name).type.value_type.to_pandas_dtype()
+                assert row[name].tolist() == value
+            else:
+                assert type(row[name]) is type(value) and row[name] == value, (name, at, row[name])

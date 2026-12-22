@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from dew.interop.layouts import Unwritable
     from dew.interop.pretrained import Pretrained
     from dew.interop.releases import ReleasePlan
+    from dew.interop.saved_sources import SavedSource
     from dew.nn.autoencoders import AutoEncoder
     from dew.nn.backbones.decoder_stack import DecoderBank
     from dew.nn.categorical import TokenGate
@@ -913,13 +914,10 @@ class ReleasedTask(SavedTask, Protocol):
         ...
 
     @classmethod
-    def source_of(cls, run: SavedRun, *, mesh: MeshSpec | Mesh | None, layout: Layout | None,
-                  dtype: DTypeLike | None, param_dtype: DTypeLike | None, on_host: bool) -> Pretrained:
-        """`run`, a step its native release holds (`dew.inference.models.ReleasedRun`), as the source a
-        run that names it starts from (`dew.interop.pretrained.Pretrained.load`): its task's bundle,
-        its weights placed on `mesh` under `layout`, or read into host arrays with `on_host`, computing in
-        `dtype` and stored in `param_dtype` where given; refused where its task has no bundle a run
-        starts from."""
+    def source(cls, run: SavedRun, dtype: DTypeLike | None) -> SavedSource[Pretrained]:
+        """The bundle a run that names `run`'s native release (`dew.inference.models.ReleasedRun`) starts
+        from, its model computing in `dtype` where given, which reads it (`Pretrained.from_saved`); refused
+        where its task has none."""
         ...
 
 

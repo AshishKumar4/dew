@@ -9,7 +9,7 @@ import json
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 import jax
 import jax.numpy as jnp
@@ -39,6 +39,14 @@ from .layout import Layout, SegmentLayout, Specials
 from .model import DecisionModel
 from .release import released_decision
 from .task import Decide
+
+if TYPE_CHECKING:
+    from jax.sharding import Mesh
+    from jax.typing import DTypeLike
+
+    from dew.distributed.placement import Layout as Placement, MeshSpec
+    from dew.inference.tasks import SavedRun
+    from dew.interop.pretrained import RecordedBundle
 
 
 def _draw(head: nn.Module, backbone: Pretrained, key: jax.Array, variables: Variables) -> Variables:
@@ -143,6 +151,18 @@ class PretrainedDecision(Pretrained):
 
     def pipeline(self) -> Decide:
         return Decide.of(self.packed())
+
+    @classmethod
+    def from_recorded(cls, run: "SavedRun", laid: "RecordedBundle | None", *, ema: bool | None,
+                      mesh: "MeshSpec | Mesh | None", layout: "Placement | None", dtype: "DTypeLike | None",
+                      param_dtype: "DTypeLike | None", on_host: bool) -> Self:
+        """The bundle of the task a decision run's step holds (its own `from_saved`, `of`): its head, layout,
+        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`). The
+        task builds its own model (`laid` None)."""
+        task = run.objective.saved_task
+        assert task is not None and issubclass(task, Decide), "a decision run's (`Decide.source`)"
+        return cls.of(run.formed(task.from_saved(
+            run, ema=ema, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype, on_host=on_host)))
 
     @classmethod
     def of(cls, task: Decide) -> Self:

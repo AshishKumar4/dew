@@ -204,3 +204,38 @@ def test_a_runs_loop_read_gathered_or_where_it_lies_resumes_a_run_that_read_it_o
         run(Loop(2, layers=(0, 1), gathered=gathered)).check_resume(saved)
     with pytest.raises(ValueError):
         run(Loop(3, layers=(0, 1))).check_resume(saved)
+
+
+def test_a_saved_runs_step_list_names_its_clock_and_an_earlier_clockless_list_reads_only_where_unambiguous(
+        tmp_path):
+    """A run's step list held as its clocked record (`AtSteps`): the command line's `steps:2,4` and
+    `updates:2,4` each saved with its clock and loaded as written; a list an earlier Dew saved without its
+    clock (a `steps:` literal, or an `AtSteps` record holding none) loads on the clock both name where one
+    batch makes an update, and is refused where an update adds up more (row 19499: it loaded as committed
+    updates whatever its run counted)."""
+    import itertools
+    import json
+
+    from dew.training.cadence import AtSteps
+
+    for given, clock in (("steps:2,4", "steps"), ("updates:2,4", "updates")):
+        run = RunConfig.cli(["--trainer.eval-every", given])
+        assert run.trainer.eval_every == AtSteps((2, 4), clock)
+        run.save(str(tmp_path / clock))
+        assert RunConfig.load(str(tmp_path / clock)).trainer.eval_every == AtSteps((2, 4), clock)
+    saved = json.loads((tmp_path / "updates" / "run.json").read_text())
+    clockless = {"class": "dew.training.cadence:AtSteps", "fields": {"steps": [2, 4]}}
+    earlier_records = itertools.product(("steps:2,4", clockless), (None, 2))
+    for index, (earlier, accumulation) in enumerate(earlier_records):
+        trainer = saved["fields"]["trainer"]
+        inner = trainer.get("fields", trainer)
+        held = {**inner, "eval_every": earlier, "accumulation": accumulation}
+        stated = {**trainer, "fields": held} if "fields" in trainer else held
+        record = {**saved, "fields": {**saved["fields"], "trainer": stated}}
+        (tmp_path / str(index)).mkdir()
+        (tmp_path / str(index) / "run.json").write_text(json.dumps(record))
+        if accumulation is None:
+            assert RunConfig.load(str(tmp_path / str(index))).trainer.eval_every == AtSteps((2, 4))
+        else:
+            with pytest.raises(ValueError):
+                RunConfig.load(str(tmp_path / str(index)))

@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import kernel_matrix
 import pytest
 from arm_arithmetic import ahead_on_the_host, drawn_on_the_host
+from arm_store import ShapedAlike
 from contract_support import normal_draw, normal_drawn
 from gpu_flow import cells_of, in_parts, parted, run_cells
 from reference_error import assert_as_exact, with_gradients
@@ -43,6 +44,7 @@ def test_a_model_width_gated_mlp_holds_native_check_1(target, form, keep):
         return {"params": {"gate_proj": {"kernel": gate}, "up_proj": {"kernel": up},
                            "down_proj": {"kernel": down}}}
 
+    @ShapedAlike
     def draw(seed):
         gate, up = normal_draw([1958, seed], (width, hidden), (width, hidden), scale=width ** -0.5,
                                dtype=jnp.bfloat16)

@@ -526,9 +526,10 @@ def test_a_launchs_held_trace_is_taken_alike_inside_a_program_and_outside_any(fi
 
 def test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside_it():
     """A launch's held trace (`tuning.lowered_once`) is one whether its call is traced in a decoder's scanned
-    run (`sharding.scanned_run`, which places its layers' parameters) or outside it: no launch's trace reads
-    where parameters are stored (`sharding.STORING`, which `options.launch_context` leaves out). A frontier
-    step's launches were each traced outside its scanned run and again in it."""
+    run (`sharding.scanned_run`), across serving cache reach/staged/held contexts (`kv_cache.reaching`,
+    `kv_cache.staged`, `kv_cache.holding`), or outside any of them (`_cache.OUTSIDE_LAUNCH`)."""
+    from dew.nn import kv_cache
+
     traced = []
 
     @tuning.lowered_once(("scale",))
@@ -537,8 +538,16 @@ def test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside
         return x * scale
 
     x = jax.ShapeDtypeStruct((4,), jnp.float32)
-    for scanned in (False, True):
-        with sharding.scanned_run(("layers",), 0, 1) if scanned else contextlib.nullcontext():
+    contexts = (
+        contextlib.nullcontext(),
+        sharding.scanned_run(("layers",), 0, 1),
+        kv_cache.reaching(64),
+        kv_cache.reaching(128),
+        kv_cache.staged(stages=True),
+        kv_cache.holding(jnp.zeros((2,), jnp.bool_)),
+    )
+    for ctx in contexts:
+        with ctx:
             jitted = jax.jit(lambda x: launch(x, scale=2.0))
             assert jnp.array_equal(jitted.trace(x).lower().compile()(jnp.arange(4.0)), 2 * jnp.arange(4.0))
     assert traced == [2.0]

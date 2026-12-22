@@ -591,7 +591,7 @@ def test_a_decoder_of_no_compute_dtype_over_bfloat16_weights_decodes(stack, kind
     tokens = jnp.asarray(np.random.default_rng(6215).integers(0, VOCAB, (2, 8)), jnp.int32)
     variables = jax.tree.map(
         lambda leaf: leaf.astype(jnp.bfloat16) if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf,
-        model.init(jax.random.key(0), tokens))
+        jax.jit(model.init)(jax.random.key(0), tokens))
     logits = decode_logits(model, variables, tokens[:, :5], tokens[:, 5:])
     assert logits.shape == (2, 4, VOCAB) and bool(jnp.all(jnp.isfinite(logits)))
 

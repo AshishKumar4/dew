@@ -1965,6 +1965,19 @@ def literal_key(atom: jcore.Literal) -> Hashable:
     return dtype, array.shape, held.shape, np.ascontiguousarray(held).tobytes()
 
 
+def repeats(value: np.ndarray, axis: int) -> bool:
+    """Whether every entry of `value` along `axis` holds the same bits, by which -0.0 and 0.0 are two values.
+    Its first two entries tell most values that do not repeat; the rest are read whole, as bytes, which NumPy
+    compares many at once."""
+    along = (slice(None),) * axis
+    for part in (value[(*along, slice(2))], value):
+        held = np.ascontiguousarray(part)
+        bits = held.view(np.uint8).reshape(*held.shape, held.itemsize)
+        if not np.array_equal(bits[(*along, slice(1, None))], bits[(*along, slice(None, -1))]):
+            return False
+    return True
+
+
 def compact(value: np.ndarray) -> np.ndarray:
     """`value` with each axis along which every entry holds the same bits one element long: the values it
     holds, each once, in its rank, which with its shape is the value (a broadcast of it). One form whatever
@@ -1980,10 +1993,8 @@ def compact(value: np.ndarray) -> np.ndarray:
         if stride == 0 and size > 1:
             value = first(value, axis)
     for axis, size in enumerate(value.shape):
-        if size > 1:
-            bits = np.ascontiguousarray(value).view(f"V{value.dtype.itemsize}")
-            if bool(np.all(bits == first(bits, axis))):
-                value = first(value, axis)
+        if size > 1 and repeats(value, axis):
+            value = first(value, axis)
     return value
 
 

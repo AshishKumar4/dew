@@ -375,7 +375,7 @@ def test_a_grouped_call_of_a_bank_neither_a_matrix_a_group_nor_shared_is_refused
 def test_a_shared_matrixs_kernel_gradient_keeps_a_prologue_of_rows_on_its_launch(stored):
     """A grouped call of three groups sharing one matrix (`shares_matrix`) whose rows a prologue forms from
     sides of rows and depths alone (a SwiGLU of the gate's and up's products, a gated MLP's down projection),
-    its gradient one column tile on an H100 (`_prologue_keeps_launch`'s fused geometry): the kernel gradient
+    its gradient one column tile on an H100 (`_prologue_launch`'s fused geometry): the kernel gradient
     one launch over the routed group taking the prologue, the rows formed in it rather than in XLA first,
     the matrix stored either way (row 19471's review: stored transposed, its rows were formed first); a
     group's side (none here) alone would ask them formed (row 17847)."""

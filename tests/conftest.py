@@ -2,6 +2,7 @@ import dataclasses
 import gc
 import hashlib
 import http.server
+import importlib
 import json
 import logging
 import os
@@ -10,32 +11,21 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from datetime import timedelta
 from pathlib import Path
 
 import lane_environment
 import apart_records
 import check1_wire
+import rare_collection
 import tier_wire
 
 # The lane's environment, before JAX reads it.
 os.environ.update(lane_environment.configured(os.environ))
-import hypothesis
 import jax
 import pytest
 from tool_support import load
 
 from dew._cache import default_compilation_cache_dir, enable_compilation_cache
-
-# The suite's Hypothesis profile (docs/design/testing.md): the same examples on every run, so a red
-# reproduces anywhere; no example database; 50 generated examples, each under a soft 2 s deadline. A test
-# whose examples compile sizes its own deadline and count from its measured runtime, within a test's 120 s
-# with room for generation and shrinking. What Hypothesis stores besides (its constants and character
-# caches) goes under the system temp directory, not the checkout.
-os.environ.setdefault("HYPOTHESIS_STORAGE_DIRECTORY", os.path.join(tempfile.gettempdir(), "hypothesis"))
-hypothesis.settings.register_profile("dew", derandomize=True, database=None, deadline=timedelta(seconds=2),
-                                     max_examples=50, print_blob=True)
-hypothesis.settings.load_profile("dew")
 
 # Ordinary suites share JAX's per-key cache. A cold yardstick starts each interpreter with a fresh
 # directory but can hit what the same process just compiled. Do not export its private directory.
@@ -71,13 +61,18 @@ def _marks_named(config) -> bool:
     return any(arg.startswith("-m") and not arg.startswith("--") for arg in given)
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     """A run that names no marks selects as CI does (tools/armada/invocation.py's `SELECTION`): the
     network-marked tests, which reach the Hub and a GPU node's memory and run on the network lane (`ci.py
     gpu-lane --network`), set aside, counted as deselected. So a plain `pytest tests/test_x.py`, or an armada
     map of it, grades what CI grades, never a real checkpoint's download on a container's disk (gpt-oss-20b's
-    filled one, 2026-10-31). A run that names its marks, an empty expression included, chooses."""
+    filled one, 2026-10-31). A run that names its marks, an empty expression included, chooses. One that
+    gives Hypothesis an option has the suite's profile (`drawn_examples`) before Hypothesis's plugin, next,
+    applies the option over it."""
     global _accounting
+    if any(given for name, given in vars(config.option).items() if name.startswith("hypothesis_")):
+        importlib.import_module("drawn_examples")
     if (artifacts := os.environ.get("ARMADA_ARTIFACTS")) and not config.option.collectonly:
         from compile_accounting import CompileAccounting
 
@@ -94,9 +89,12 @@ def pytest_runtestloop(session):
     `without_deterministic_ops` or the apply_xla_flags tests, would otherwise hand its flags to the whole
     run whenever it happens to run first: the cuda lane then loses --xla_gpu_deterministic_ops and its
     bitwise checks see two compilations of one forward disagree. Here, not at import, so a process that only
-    collects (CI's planner, a job's prepare) opens no backend and starts none of its threads."""
+    collects (CI's planner, a job's prepare) opens no backend and starts none of its threads. What the
+    collection imported is then frozen: it lives as long as the run, so no collection of a test's walks it."""
     if not session.config.option.collectonly:
         jax.jit(lambda x: x + 1)(0).block_until_ready()
+        gc.collect()
+        gc.freeze()
 
 
 def pytest_runtest_logreport(report):
@@ -481,6 +479,21 @@ def release() -> None:
         contracts.released()
     jax.clear_caches()
     gc.collect()
+
+
+@pytest.fixture(scope="module")
+def interpreters_collector():
+    """The collector as the interpreter starts it, nothing frozen, for a file's tests of when a run's
+    collections fall, which under the suite's own (`rare_collection`) would fall in none of its steps
+    whatever Dew does. The suite's holds again for the files after it: what this one compiled is released,
+    and the rest frozen."""
+    suites = gc.get_threshold()
+    gc.unfreeze()
+    gc.set_threshold(*rare_collection.INTERPRETERS)
+    yield
+    gc.set_threshold(*suites)
+    release()
+    gc.freeze()
 
 
 @pytest.fixture(autouse=True, scope="module")

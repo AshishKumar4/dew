@@ -2082,10 +2082,10 @@ def declared_axes(path, ndim: int) -> LogicalAxes | None:
     return (*(None,) * stacked, *axes[len(axes) - (ndim - stacked):])
 
 
-# Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and name.
-_STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_pricing(
+# Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and launch.
+_STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_launch(
     contextvars.ContextVar("stored_at", default=()))
-_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.outside_pricing(
+_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.outside_launch(
     contextvars.ContextVar("scanned_runs", default=()))
 STORING = frozenset({_STORED_AT, _SCANNED_RUNS})
 """Where a module's parameters are stored (`stored_at`, `scanned_run`): an outer trace's state, which no

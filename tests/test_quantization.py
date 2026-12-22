@@ -18,6 +18,7 @@ import numpy as np
 import optax
 import pytest
 from lane_environment import without_flags
+from arm_store import ShapedAlike
 from flax import linen as nn
 from model_support import attending, compiled_apply, float64_twin, initialized, parameter_loss
 from reference_error import as_given, assert_as_exact, dew_path, widened, with_gradients
@@ -584,6 +585,7 @@ def a_quantized_convolution_trains_and_serves_on_this_gpu_as_qwix_computes_it_on
         module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8, bwd_qtype=jnp.int8)]))
     cpu = jax.devices("cpu")[0]
 
+    @ShapedAlike
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 3)
         x = jax.random.normal(keys[0], shape)

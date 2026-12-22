@@ -168,6 +168,7 @@ def admitted_shares(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> li
     refused)."""
     from dew._coordination import agreed, agreed_values
     from dew.nn.kernels.options import compiled_passes
+    from dew.telemetry.room import workspace_share
     from dew.training.memory import step_fits_admitted
 
     walks = [_Walk() for _ in attempts]
@@ -184,10 +185,9 @@ def admitted_shares(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> li
 
     def share(piece: jax.stages.Compiled, held: int, built: int) -> float | None:
         fits, headroom, terms = step_fits_admitted(piece, mesh, held, built)
-        moving = None if terms is None else terms[1] + terms[2]
-        if fits or headroom is None or not moving or moving <= 0:
+        if fits or headroom is None:
             return 1.0 if fits else None
-        return max(0.0, (moving + headroom) / moving)
+        return workspace_share(headroom, terms)
 
     def least(shares: Sequence[float | None]) -> float | None:
         known = [share for share in shares if share is not None]

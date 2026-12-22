@@ -210,6 +210,12 @@ class MixerBase:
     """Whether a step with this mixer keeps XLA's Triton GEMM fusions where
     the GPU turns them off (`GpuTarget.triton_gemm_fusions`)."""
 
+    works_by_slot = False
+    """Whether its cached call's work runs over every slot of the cache it is handed: an indexer's score of
+    each key, the expansion of each latent, a mask over them all. A dense cache's step at a shorter reach
+    (`dew.nn.kv_cache.reaching`) then computes less; one whose kernels read each row to its count computes as
+    much at any."""
+
     residuals: ClassVar[tuple[str, ...] | None] = None
     """The names (`dew.nn.residuals.RESIDUALS`) the mixer this kind
     builds marks for a remat policy to keep, or every name where None: a

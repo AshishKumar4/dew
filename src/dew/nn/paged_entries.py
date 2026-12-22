@@ -1,17 +1,91 @@
 """A paged cache's pool read through its rows' page tables: the pool and its tables in their groups
-(`grouped`, `whole_pool_table`), its pages laid as rows (`gather_pages`), and a slot leaf's entries where they
-lie (`PagedEntries`), which a kernel reads without gathering them."""
+(`grouped`, `whole_pool_table`), its pages laid as rows (`gather_pages`), a slot leaf's entries where they
+lie (`PagedEntries`), which a kernel reads without gathering them, whether each device of a mesh reads its own
+group's part (`shards_are_groups`), and some of a cache's rows, each within its group (`GroupedRows`)."""
 
 from __future__ import annotations
+
+import functools
+import math
+from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 from flax import struct
 
+from dew.mesh import mesh_axes
+from dew.nn.scatter import DROPPED
+
 
 def grouped(array: jax.Array, axis: int, groups: int) -> jax.Array:
     """`array` with `axis` split in two, `[groups, size // groups]`, the group outer."""
     return array.reshape(*array.shape[:axis], groups, array.shape[axis] // groups, *array.shape[axis + 1:])
+
+
+class GroupedRows(NamedTuple):
+    """Some of a cache's rows, in the order a call takes them (`KVStore`'s `rows`): `within` `[R]` each one's
+    row in its own group, a group's together, of the `groups` equal groups the cache's rows split into. Each
+    is read and written within its group's part, so the group is a batch dimension GSPMD splits wherever the
+    rows split; an index over every row gathers the cache onto each device."""
+
+    within: jax.Array
+    groups: int = 1
+
+    def apart(self, fn: Callable[..., jax.Array], held: jax.Array, *each: jax.Array, axis: int = 0
+              ) -> jax.Array:
+        """`fn(part, within, *each)` over each group's part of `held`, its rows on `axis`, and its share of
+        these rows and of `each` (their leading axis these rows'), the groups' results joined."""
+        if self.groups == 1:
+            return fn(held, self.within, *each)
+        out = jax.vmap(fn, in_axes=(axis, *(0,) * (1 + len(each))), out_axes=axis)(
+            grouped(held, axis, self.groups), *(grouped(x, 0, self.groups) for x in (self.within, *each)))
+        return out.reshape(*out.shape[:axis], -1, *out.shape[axis + 2:])
+
+    def of(self, held: jax.Array) -> jax.Array:
+        """`held` `[rows, ...]` at these rows, `[R, ...]`; one past its group's reads zeros."""
+        return self.apart(functools.partial(jnp.take, axis=0, mode="fill", fill_value=0), held)
+
+    def at(self, held: jax.Array, entries: jax.Array) -> jax.Array:
+        """`held` `[rows, entries, ...]` at these rows' `entries` `[R, K]` alone, `[R, K, ...]`."""
+        return self.apart(lambda part, within, entries: part[within[:, None], entries], held, entries)
+
+
+def shards_are_groups(groups: int, rows) -> bool:
+    """Whether the shards of rows a mesh lays on `rows`, a spec's entry, are a pool's `groups`: a kernel run
+    a shard then takes its own group's part of the pool, which its rows' tables name pages of. Else each
+    shard takes the pool whole, the tables indexing all of it (`whole_pool_table`)."""
+    mesh = jax.sharding.get_abstract_mesh()
+    return 1 < groups == math.prod(mesh.shape[axis] for axis in mesh_axes(rows))
+
+
+def paged_places(table: jax.Array, rows: jax.Array | GroupedRows, positions: jax.Array, size: int, *,
+                 per: int = 1) -> tuple[jax.Array, jax.Array]:
+    """Each token's page and its offset in the page of a paged pool of pages `size` slots long, at its row
+    `rows` and slot `positions` (alike): the page its row's `table` names, `table[row, slot // size]`, in
+    its group's part (`in_groups`), `DROPPED` for a slot at -1, past the row's pages, or a row past the
+    table's (its group's), whose write drops; `slot % size`, or for an entry of a run of `per` slots, the
+    run's last slot its `positions`, `slot % size // per`. Where every write of a token to a pool goes
+    (`KVStore._paged`)."""
+    named = rows if isinstance(rows, GroupedRows) else GroupedRows(rows)
+    safe = jnp.maximum(positions, 0)
+    inside = ((positions >= 0) & (named.within < table.shape[0] // named.groups)
+              & (safe // size < table.shape[1]))
+    column = jnp.where(inside, safe // size, 0)
+    pages = named._replace(within=jnp.where(inside, named.within, 0)).apart(
+        lambda part, within, column: part[within, column], table, column)
+    return jnp.where(inside, pages, DROPPED), safe % size // per
+
+
+def in_groups(fn: Callable[..., jax.Array], pools: tuple[jax.Array, ...], tokens: tuple[jax.Array, ...],
+              groups: int, axis: int) -> jax.Array:
+    """`fn(*parts, *held)` over each of `groups` parts of `pools` (alike, their pages on `axis`), each with
+    the tokens its group holds (`tokens`, split evenly along their first axis, `grouped`), the first pool's
+    parts it writes joined: a grouped pool's tables index their group's part (`paged_places`), which a mesh
+    sharding the pages by row group holds where its rows are."""
+    return jax.vmap(fn, in_axes=(axis,) * len(pools) + (0,) * len(tokens), out_axes=axis)(
+        *(grouped(pool, axis, groups) for pool in pools),
+        *(grouped(held, 0, groups) for held in tokens)).reshape(pools[0].shape)
 
 
 def entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.Array]:
@@ -37,6 +111,17 @@ def gather_pages(pool: jax.Array, table: jax.Array, groups: int) -> jax.Array:
         grouped(pool, 1, groups), grouped(table, 0, groups))
     return jnp.moveaxis(rows.reshape(pool.shape[0], table.shape[0],
                                      table.shape[1] * pool.shape[2], *pool.shape[3:]), 0, 2)
+
+
+def window_slice(offset: jax.Array | int, count: int, total: int, rows: int,
+                 live: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Slice geometry `(entries, in_bounds, safe)` over `[offset, offset + count)` bounded by `total` and
+    optional per-row `live` `[rows]`: `entries` `[1, count]`, `in_bounds` and `safe` `[rows, count]`."""
+    entries = (jnp.asarray(offset, jnp.int32) + jnp.arange(count, dtype=jnp.int32))[None, :]
+    in_bounds = jnp.broadcast_to(entries < total, (rows, count))
+    if live is not None:
+        in_bounds = in_bounds & (entries < live[:, None])
+    return entries, in_bounds, jnp.where(in_bounds, entries, 0)
 
 
 class PagedEntries(struct.PyTreeNode):
@@ -68,6 +153,33 @@ class PagedEntries(struct.PyTreeNode):
         page, offset = self.places(entries)
         held = self.ungrouped()
         return held.pool[jnp.take_along_axis(held.table, page, axis=1), offset]
+
+    def _slice_entries(self, offset: jax.Array | int, count: int,
+                       live: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Gather `[offset, offset + count)` bounded by `self.count` and optional `live` `[rows]`."""
+        entries, in_bounds, safe = window_slice(offset, count, self.count, self.table.shape[0], live)
+        return entries, in_bounds, self.at(safe)
+
+    def slice_at(self, offset: jax.Array | int, count: int, live: jax.Array | None = None) -> jax.Array:
+        """Chunk `[offset, offset + count)` of each row's entries (`[rows, count, *shape]`), zeroing entries
+        past `self.count` (and past `live[row]` when given) without gathering full table width."""
+        rows = self.table.shape[0]
+        if self.count == 0 or count == 0:
+            return jnp.zeros((rows, count, *self.pool.shape[2:]), self.pool.dtype)
+        _, in_bounds, taken = self._slice_entries(offset, count, live)
+        mask = in_bounds.reshape(rows, count, *((1,) * (taken.ndim - 2)))
+        return jnp.where(mask, taken, jnp.zeros((), taken.dtype))
+
+    def slice_owned(self, offset: jax.Array | int, count: int, live: jax.Array) -> jax.Array:
+        """Chunk `[offset, offset + count)` of paged `INDEX_FIRSTS` (`[rows, count]`), masking out-of-range
+        entries past `min(self.count, live[row])` and recycled-page entries failing ownership
+        (`first // per != global_entry`) to `-1` without gathering full table width."""
+        rows = self.table.shape[0]
+        if self.count == 0 or count == 0:
+            return jnp.full((rows, count), -1, self.pool.dtype)
+        entries, in_bounds, taken = self._slice_entries(offset, count, live)
+        own = in_bounds & (taken // self.per == entries)
+        return jnp.where(own, taken, jnp.asarray(-1, taken.dtype))
 
     def gathered(self) -> jax.Array:
         """Every entry of each row in order, `[rows, count, *shape]`."""
