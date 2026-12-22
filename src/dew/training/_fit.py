@@ -806,13 +806,15 @@ class FitRun:
         if stopped:
             self.profiled = (self.traced, self.current, str(profiler.directory), self.signature)
 
-    def committed_updates(self, listed: Sequence[int], state: TrainState, window: int) -> tuple[int, int]:
+    def committed_updates(self, listed: Sequence[int], state: TrainState, window: int, *,
+                          last: bool) -> tuple[int, int]:
         """The run's committed updates after its latest step and before it (`TrainState.updates`), the clock
         an explicit step list falls on (`AtSteps`): read off the state only where a `listed` update lies
-        past the last read and the run's steps reach where an update of `window` batches commits it, so the
+        past the last read and the run's steps reach where an update of `window` batches commits it, or the
+        step is the run's `last`, where a window its batches end inside commits shortened (row 19434), so the
         loop waits on no other step."""
         before = self.updates
-        if any(before < step and step * window <= self.current for step in listed):
+        if any(before < step and (last or step * window <= self.current) for step in listed):
             self.updates = int(state.updates)
         return self.updates, before
 

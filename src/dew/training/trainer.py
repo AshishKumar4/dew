@@ -2044,10 +2044,10 @@ class Trainer(Generic[Loss, Effects]):
         """The cadenced work after one step of `fit`: a schedule's stages its commit reached ended, the next
         opened where the run goes on, before anything reads ahead (`_scheduled`), the log, the validation,
         the checkpoints, the preemption notice. Returns whether the notice stops the run, and its place."""
-        current, checkpoints = run.current, self.checkpoints
-        before = run.clock.read
+        current, checkpoints, before = run.current, self.checkpoints, run.clock.read
         real = plan.committed(interval, run.clock, state)
-        position = self._scheduled(plan, run, not plan.finished(current, real, interval.consumed)) or position
+        finished = plan.finished(current, real, interval.consumed)
+        position = self._scheduled(plan, run, not finished) or position
         retimed(self, plan, run, position)
         record, aux = taken_record(aux)
         aux = {name: value for name, value in aux.items() if name not in (TRAINING_FLOPS, TOKENS)}
@@ -2058,7 +2058,8 @@ class Trainer(Generic[Loss, Effects]):
         run.training = {'train/loss': loss, **{f'train/{name}': value for name, value in aux.items()}}
         run.stepped = (loss, aux, accepted)
         counts = {"tokens": (real, before), "examples": (interval.consumed, interval.consumed_before),
-                  "updates": run.committed_updates(plan.listed_updates, state, self.accumulation)}
+                  "updates": run.committed_updates(plan.listed_updates, state, self.accumulation,
+                                                   last=finished or run.ran_out)}
         logged = plan.falls(plan.log_every, current, counts)
         if logged:
             self._take(plan, run, interval, state)
@@ -2078,8 +2079,7 @@ class Trainer(Generic[Loss, Effects]):
         evaluation_due = bool(due) or plan.falls(plan.eval_every, current, counts,
                                                  checkpoint_due=run.checkpoint_due)
         pausing = plan.paused(current, real, interval.consumed)
-        ending = plan.finished(current, real, interval.consumed) or (
-            (evaluation_due or pausing) and run.ends_here(interval))
+        ending = finished or ((evaluation_due or pausing) and run.ends_here(interval))
         paused = not ending and pausing
         saving = not ending and (paused or run.checkpoint_due)
         scoring = plan.scoring(due, evaluation_due, saved=paused or run.checkpoint_due, paused=paused)

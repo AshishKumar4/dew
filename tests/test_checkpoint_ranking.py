@@ -606,13 +606,13 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     from dew.training.budget import Pause
     from dew.training.cadence import AtSteps
 
-    def run(directory: str, listed=(2, 3), **options):
+    def run(directory: str, listed=(2, 3), accumulation=2, steps=8, checkpoint_every=4, **options):
         tracker = RecordingTracker()
         saves = Checkpoints(str(tmp_path / directory), keep=Keep(latest=5, ranked=False))
-        state = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), accumulation=2, tracker=tracker,
-                        checkpoints=saves).fit(dataset(train=Training), steps=8, eval_every=AtSteps(listed),
-                                               checkpoint_every=4, log_every=2, validation=two_suites(),
-                                               **options)
+        state = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), accumulation=accumulation,
+                        tracker=tracker, checkpoints=saves).fit(
+            dataset(train=Training), steps=steps, eval_every=AtSteps(listed),
+            checkpoint_every=checkpoint_every, log_every=2, validation=two_suites(), **options)
         return state, sorted({at for at, scalars in tracker.scalars if "near/loss" in scalars})
 
     straight, evaluated = run("straight")
@@ -626,3 +626,8 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
                                   np.asarray(straight.variables["params"]["w"]))
     _, first = run("first", listed=(1,))
     assert first == [2, 8], first
+    # A run's last update, shortened where its batches end inside its window, commits at its last batch: a
+    # step list naming it saves there, no final save beside it (row 19434).
+    run("short", listed=(2,), accumulation=4, steps=5, checkpoint_every=AtSteps((2,)),
+        checkpoint_final=False)
+    assert [record.step for record in Checkpoints(str(tmp_path / "short")).kept()] == [5]
