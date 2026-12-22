@@ -12,7 +12,7 @@ from flax import linen as nn
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.lm import LMObjective
 from dew.telemetry.compiles import Compiles
-from dew.training import Trainer
+from dew.training import MeshSpec, Trainer
 
 
 def test_a_state_built_outside_a_trace_is_one_program_its_frozen_tree_the_held_arrays():
@@ -147,7 +147,8 @@ def test_a_run_from_layers_held_as_one_array_trains_each_in_buffers_of_its_own()
 
     def stepped(params):
         objective = LMObjective(model, seq_len=8, ema_decay=None, variables={"params": params})
-        trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0))
+        trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0),
+                          mesh=MeshSpec().build(jax.devices()[:1]))
         return trainer.fit(batch, steps=1, log_every=100).variables["params"]
 
     before = jax.tree.map(np.asarray, drawn["layers_0"])

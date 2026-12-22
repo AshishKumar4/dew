@@ -37,7 +37,7 @@ SHARING = {
     "a run's rows whole": (lambda path: "norm" not in path[-2], MODEL),
     # Every layer frozen and shared, the student holding each a bank of its own: the teacher holds nothing
     # of the run its scan fetches them in.
-    "a run's rows, each its own bank": (lambda path: not path[0].startswith("layers_"),
+    "a run's rows, each its own bank": (lambda path: not any(name.startswith("layers_") for name in path),
                                         MODEL.clone(bank_layers=1)),
 }
 """What each case trains of the student, and the student's model."""
