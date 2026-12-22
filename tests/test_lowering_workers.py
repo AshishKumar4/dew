@@ -26,14 +26,17 @@ def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True,
                      within=lambda sizes: contextlib.nullcontext()) -> collections.Counter:
     """The lowering workers' and the lowerings' events told as a block certifies a grouped up and down
     projection's gradient over `rows` rows beside its trace on a compile-only sm90 (`portable` and
-    `assumed`, `_told`'s), its products traced in the context `within` makes of its traced group sizes."""
+    `assumed`, `_told`'s), its launches traced in the context `within` makes of its traced group sizes."""
     def loss(lhs, up, down, sizes):
+        hidden = gemm.gemm(lhs, up, sizes, out_dtype=jnp.bfloat16)
+        return gemm.gemm(hidden, down, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
+
+    def gradient(lhs, up, down, sizes):
         with within(sizes):
-            hidden = gemm.gemm(lhs, up, sizes, out_dtype=jnp.bfloat16)
-            return gemm.gemm(hidden, down, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
+            return jax.grad(loss, argnums=(0, 1, 2))(lhs, up, down, sizes)
 
     with generation.chosen(grouped_matmul="mosaic"):
-        return _told(jax.grad(loss, argnums=(0, 1, 2)), (
+        return _told(gradient, (
             ((rows, 2048), jnp.bfloat16), ((8, 2048, 1024), jnp.bfloat16), ((8, 1024, 2048), jnp.bfloat16),
             ((8,), jnp.int32)), portable=portable, assumed=assumed)
 
