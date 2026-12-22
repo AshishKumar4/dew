@@ -19,7 +19,7 @@ import optax
 import pytest
 from arm_arithmetic import float64_held
 from model_support import attending, float64_twin
-from reference_error import assert_as_exact, widened
+from reference_error import assert_as_exact, dew_path, widened
 from scenario_contract import kept_until
 
 from dew.checkpoints import Checkpoints
@@ -113,7 +113,8 @@ def test_masked_training_resume_publish_and_run_pipeline(masked_source, tmp_path
         return (np.asarray([(np.arange(8) + seed) % model.vocab_size], np.int32),)
 
     label = 'converted masked decoder logits'
-    assert_as_exact(actual_logits, expected_logits, drawn, label, truth_fn=truth, seeds=CONVERTED_SEEDS)
+    assert_as_exact(actual_logits, dew_path(expected_logits), drawn, label, truth_fn=truth,
+                    seeds=CONVERTED_SEEDS)
 
     source.save(tmp_path / "published", variables=resumed.variables)
     reloaded = Pretrained.load(tmp_path / "published", dtype="bfloat16")
@@ -174,7 +175,8 @@ def test_a_masked_task_packs_its_projections_as_a_decoder_does(masked_source, tm
         """The unpacked model in float64, its weights widened exactly."""
         return source.model.clone(dtype=jnp.float64).apply(widened(source.variables), tokens)
 
-    assert_as_exact(jax.jit(lambda tokens: task.model.apply(task.variables, tokens)), jax.jit(apart),
+    assert_as_exact(jax.jit(lambda tokens: task.model.apply(task.variables, tokens)),
+                    dew_path(jax.jit(apart)),
                     masked_draw(source.model), "packed masked logits", seeds=PACKED_SEEDS,
                     truth_fn=exact)
     held_apart = replace(task, variables=source.variables)

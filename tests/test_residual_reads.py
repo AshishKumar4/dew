@@ -2028,7 +2028,8 @@ def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
         return _results(functools.partial(model.apply, train=True, rngs={"dropout": jax.random.key(17115)}))
 
     draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x115)
-    assert_as_exact(run(recomputed), run(kept), draw, "a recomputed residual-read loop's dropout masks",
+    assert_as_exact(run(recomputed), dew_path(run(kept)), draw,
+                    "a recomputed residual-read loop's dropout masks",
                     seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
 
 
@@ -2112,7 +2113,8 @@ def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_und
     def draw(seed):
         # The coefficient drawn beside the variables, widened with them for the truth.
         return (*plain(seed), np.float32(1.25 + seed / 64))
-    assert_as_exact(run(recomputed), run(kept), draw, "a recomputed loop's reverse, its forward intercepted",
+    assert_as_exact(run(recomputed), dew_path(run(kept)), draw,
+                    "a recomputed loop's reverse, its forward intercepted",
                     seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
 
 

@@ -36,6 +36,7 @@ from reference_error import (
     as_given,
     assert_as_exact,
     assert_fp32_reduction_bound,
+    dew_path,
     indexed_recording,
     recording,
     widened,
@@ -418,7 +419,8 @@ def test_adapters_over_a_loaded_tasks_store_hold_its_base_once(stack_scan, tmp_p
             with jax.enable_x64(new_val=True):
                 return jax.device_get(run(wide, widened(factored(twin, name)))(jnp.asarray(ids)))
 
-        assert_as_exact(run(adapter, factored(adapter, name)), run(twin, factored(twin, name)), draw,
+        assert_as_exact(run(adapter, factored(adapter, name)), dew_path(run(twin, factored(twin, name))),
+                        draw,
                         f"an adapter over a loaded task's store ({name})", seeds=ADAPTER_STORE_SEEDS,
                         truth_fn=truth)
 
@@ -440,7 +442,8 @@ def test_adapters_over_a_loaded_tasks_store_hold_its_base_once(stack_scan, tmp_p
             return jax.device_get(wide_set.model.apply(widened(wide_set.variables), jnp.asarray(ids),
                                                        adapters=rows))
 
-    assert_as_exact(served(held), served(twin_set), draw, "an adapter set over a loaded task's store",
+    assert_as_exact(served(held), dew_path(served(twin_set)), draw,
+                    "an adapter set over a loaded task's store",
                     seeds=ADAPTER_STORE_SEEDS, truth_fn=set_truth)
 
 
@@ -617,7 +620,7 @@ def test_an_adapter_over_two_packed_groups_at_one_path_adapts_a_member_of_each()
         with jax.enable_x64(new_val=True):
             return jax.device_get(run(twin, widened(factored(twin)))(jnp.asarray(x, jnp.float64)))
 
-    assert_as_exact(run(adapter, factored(adapter)), run(twin, factored(twin)), draw,
+    assert_as_exact(run(adapter, factored(adapter)), dew_path(run(twin, factored(twin))), draw,
                     "an adapter over two packed groups at one path", seeds=TWO_GROUPS_SEEDS, truth_fn=truth)
 
 

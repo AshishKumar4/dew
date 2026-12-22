@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from model_support import attending
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, dew_path
 
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.nn.backbones.decoder_stack import Loop
@@ -89,7 +89,8 @@ def test_streams_over_a_range_spanning_the_stack_compute_the_whole_stacks(name):
     context, its targets' streams."""
     loaded = _loaded(name)
     whole = loaded.model
-    assert_as_exact(_read(_spanning(whole)), _read(whole), _drawn(loaded), f"{name} over a spanning range",
+    assert_as_exact(_read(_spanning(whole)), dew_path(_read(whole)), _drawn(loaded),
+                    f"{name} over a spanning range",
                     seeds=SEEDS[name], truth_fn=_read(whole.clone(dtype=jnp.float64)))
 
 
@@ -111,7 +112,8 @@ def test_a_range_its_last_layer_leaves_collapses_as_the_stacks_head_does(name):
     def logits(model, held=lambda variables: variables):
         return jax.jit(lambda variables, ids: model.apply(held(variables), ids))
 
-    assert_as_exact(logits(looped, moved), logits(whole), _drawn(loaded), f"{name} left by its last layer",
+    assert_as_exact(logits(looped, moved), dew_path(logits(whole)), _drawn(loaded),
+                    f"{name} left by its last layer",
                     seeds=SEEDS[f"{name} left by its last layer"],
                     truth_fn=logits(whole.clone(dtype=jnp.float64)))
 
@@ -477,7 +479,7 @@ def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(re
 
     narrowed = read_dtypes(capture=False)
     assert narrowed == read_dtypes(capture=True) == {"float32" if residual_in_fp32 else "bfloat16"}, narrowed
-    assert_as_exact(logits(model, capture=False), logits(model, capture=True), _drawn(loaded),
+    assert_as_exact(logits(model, capture=False), dew_path(logits(model, capture=True)), _drawn(loaded),
                     "a gated site's narrowed read", seeds=8,
                     truth_fn=logits(loaded.model.clone(dtype=jnp.float64), capture=False))
 

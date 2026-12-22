@@ -21,7 +21,7 @@ import pytest
 from affine_run import Replaying
 from flax import linen as nn
 from model_support import TINY_DECODER, stacked
-from reference_error import as_given, assert_as_exact, dew_programs, widened
+from reference_error import as_given, assert_as_exact, dew_path, dew_programs, widened
 from token_support import token_rows
 
 from dew.batch import FROZEN, merge
@@ -582,7 +582,7 @@ def test_a_one_stage_scan_reads_a_frozen_base_where_it_lies():
 
     wide = adapter.model.clone(dtype=jnp.float64)
     assert_as_exact(gradient(adapter.model, factors, frozen, staged=True),
-                    gradient(adapter.model, factors, frozen, staged=False), draw,
+                    dew_path(gradient(adapter.model, factors, frozen, staged=False)), draw,
                     "a frozen base read where it lies", seeds=ROWS_SEEDS,
                     truth_fn=gradient(wide, widened(factors), widened(frozen), staged=False))
     assert rows_temporaries < stacked_temporaries, (rows_temporaries, stacked_temporaries)
