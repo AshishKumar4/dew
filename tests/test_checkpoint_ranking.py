@@ -603,10 +603,9 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     update), beside its periodic saves at their own cadence; and a run paused after its second update and
     resumed evaluates where the run straight through does and ends on its weights (row 19371)."""
     from dew.checkpoints import Keep
+    from dew.telemetry.records import FitStarted
     from dew.training.budget import Pause
     from dew.training.cadence import AtSteps
-
-    from dew.telemetry.records import FitStarted
 
     started: dict[str, object] = {}
 
