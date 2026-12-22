@@ -75,6 +75,15 @@ def written(server: Server) -> PrefixStore:
     return store
 
 
+def filled(task: TextGeneration, path: Path):
+    """`SECOND`'s generation by a server that stored the prefix it shares with `FIRST` under `path`."""
+    server = opened(task, path)
+    drawn(server, FIRST)
+    (second,) = drawn(server, SECOND)
+    written(server)
+    return second
+
+
 @attending("reference")
 @pytest.mark.parametrize("kind", ["attention", "parallel", "drafting"])
 def test_a_server_reads_the_prefixes_an_earlier_one_stored(kind, tmp_path):
@@ -162,10 +171,7 @@ def test_a_harmed_entry_is_computed_again(harm, tmp_path):
     """A stored page another server evicted, a crash cut short or a disk changed a bit of is a miss: a request
     reads the pages before it, computes it and those after it again, and draws what it draws alone."""
     task = served("attention")
-    earlier = opened(task, tmp_path)
-    drawn(earlier, FIRST)
-    drawn(earlier, SECOND)
-    written(earlier)
+    filled(task, tmp_path)
     later = opened(task, tmp_path)
     third = paged_rows(later).pages[0].names(np.asarray(SECOND, np.int32), 3)[-1]
     (path,) = tmp_path.glob(f"*/page-{third.hex()}")
@@ -207,10 +213,7 @@ def test_a_burst_after_a_restart_reads_its_shared_prefix_from_the_store(tmp_path
     """More requests at once than the store reads ahead for one by one, all sharing one stored prefix, on a
     server just opened: its pages are read once for them all, and none computes the prefix again."""
     task = served("attention")
-    earlier = opened(task, tmp_path)
-    drawn(earlier, FIRST)
-    drawn(earlier, SECOND)
-    written(earlier)
+    filled(task, tmp_path)
     later = opened(task, tmp_path, pages=80, slots=8)
     prompts = [[*SHARED, 1 + at, 2 + at] for at in range(8)]
     for key, (own, prompt) in enumerate(zip(drawn(later, *prompts), prompts, strict=True)):
@@ -500,10 +503,7 @@ def test_a_server_that_waits_for_its_store_holds_up_no_other_on_its_engine(tmp_p
     from dew.inference import Engine
 
     task = served("attention")
-    earlier = opened(task, tmp_path)
-    drawn(earlier, FIRST)
-    (expected,) = drawn(earlier, SECOND)
-    written(earlier)
+    expected = filled(task, tmp_path)
     waiting = opened(task, tmp_path)
     other = Server.from_task(task, slots=1, capacity=64)
     engine = Engine(waiting, other)
@@ -524,10 +524,7 @@ def test_a_request_withdrawn_while_its_prefix_is_read_ends_its_servers_run(tmp_p
     """A server run for one request, whose prefix its store reads from a pipe nobody writes: the request
     cancelled, the run ends with the read still held."""
     task = served("attention")
-    earlier = opened(task, tmp_path)
-    drawn(earlier, FIRST)
-    drawn(earlier, SECOND)
-    written(earlier)
+    filled(task, tmp_path)
     server = opened(task, tmp_path)
     with unread(tmp_path):
         ticket = server.submit(SECOND, BUDGET, key=0)

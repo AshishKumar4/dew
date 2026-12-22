@@ -168,7 +168,7 @@ def mode_moved(args) -> dict:
              "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device"),
              "laid by columns": (rows, rows, "device")}
 
-    def axes(array: jax.Array) -> tuple[int, ...] | None:
+    def axes(array) -> tuple[int, ...] | None:
         """The order `array`'s axes lie in, None where its device states none."""
         layout = array.format.layout
         return layout.major_to_minor if isinstance(layout, Layout) else None
