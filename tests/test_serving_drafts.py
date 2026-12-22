@@ -109,7 +109,8 @@ def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before
         server.step()
     server.reload(new.variables)
     before = [list(ticket.tokens) for ticket in tickets]
-    assert before[0] and before[1] and not before[2]
+    # Over shared pages the second prompt waits for the first one's, and the third takes its slot.
+    assert before[0] and sum(map(bool, before)) == 2
     server.run()
     for ticket, held, (prompt, budget) in zip(tickets, before, requests, strict=True):
         drawn = np.asarray(ticket.result().tokens)[0, len(prompt):].tolist()
