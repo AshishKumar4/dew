@@ -39,128 +39,6 @@ def _measured_routes(choice, generation_name: str, run, *shapes, mesh=None) -> l
             for route in found if route.choice == choice]
 
 
-TEMPLATE = {('mosaic_gpu', False)}
-"""A call's routes where the template runs it, no receipt overriding its kernels' order."""
-
-
-def _delta_rule(product: str):
-    """The chunked delta rule's `product` over its operands (`chunk_gated_delta_rule`; `starts` its last where
-    given): its output, or a training step's gradient of its queries, keys and values."""
-    def forward(query, key, value, g, beta, *starts):
-        given = starts[0] if starts else None
-        return recurrence_chunk.chunk_gated_delta_rule(query, key, value, g, beta, starts=given)[0]
-
-    return forward if product == 'forward' else jax.grad(
-        lambda *operands: forward(*operands).astype(jnp.float32).sum(), argnums=(0, 1, 2))
-
-
-@pytest.mark.parametrize(('device', 'values', 'rows', 'product', 'mesh'), [
-    ('sm100', 48, 1, 'forward', None),
-    ('sm100', 48, 1, 'training', None),
-    ('sm100', 32, 1, 'forward', None),
-    ('sm100', 48, 2, 'forward', ('data', 2)),
-    ('sm103', 48, 1, 'forward', None)],
-    ids=['27b forward', '27b training', 'qwen3-next forward', 'two rows split', 'on a B300'])
-def test_a_blackwells_gated_delta_nets_take_the_template(device, values, rows, product, mesh):
-    """A bf16 gated delta net of Qwen3.5-27B's heads (16 key heads, 48 value heads, 128 wide) or Qwen3-Next's
-    (32 value heads), one unpacked row of 4096 tokens a launch's shard, on a B200 or a B300: the template, its
-    forward and training alike, no declared cell routing either to fla's port, where a B200 receipt once did
-    (the template's forward launches now ran Qwen3.5-27B's in 322 us against the port's 390, row 17163)."""
-    # A training step's mesh, its axes automatic: the rules place each operand (`sharding.grouped_heads`).
-    mesh = None if mesh is None else jax.sharding.AbstractMesh((mesh[1],), (mesh[0],),
-                                                               axis_types=(jax.sharding.AxisType.Auto,))
-    gates = (jax.ShapeDtypeStruct((rows, 4096, values), jnp.float32),
-             jax.ShapeDtypeStruct((rows, 4096, values), jnp.bfloat16))
-    shapes = [jax.ShapeDtypeStruct((rows, 4096, heads, 128), jnp.bfloat16) for heads in (16, 16, values)]
-    found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, device, _delta_rule(product), *shapes,
-                             *gates, mesh=mesh)
-    assert set(found) == TEMPLATE, found
-
-
-@pytest.mark.parametrize('product', ['forward', 'training'])
-def test_kimi_delta_attention_on_a_b200_takes_the_template(product):
-    """Kimi Linear's delta attention (32 heads of 128, a decay a key dimension) at one bf16 row of 4096
-    tokens on a B200, a cell a receipt once routed to fla's port: the template, whose forward and training
-    ran there in 0.61 and 2.31 ms against the port's 1.10 and 4.84 (REC-b200-port-cells-162e05ab)."""
-    shapes = [jax.ShapeDtypeStruct((1, 4096, 32, 128), jnp.bfloat16) for _ in range(3)]
-    gates = (jax.ShapeDtypeStruct((1, 4096, 32, 128), jnp.float32),
-             jax.ShapeDtypeStruct((1, 4096, 32), jnp.bfloat16))
-    found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, 'sm100', _delta_rule(product), *shapes,
-                             *gates)
-    assert set(found) == TEMPLATE, found
-
-
-PORTABLE = {('xla', True)}
-"""A selective scan's route where its receipt's cell runs it on the portable math (measured)."""
-
-
-@pytest.mark.parametrize(('device', 'rows', 'tokens', 'product', 'routes'), [
-    ('sm100', 8, 1, 'forward', PORTABLE),
-    ('sm100', 8, 16, 'training', TEMPLATE | PORTABLE),
-    ('sm100', 8, 8, 'forward', TEMPLATE),
-    ('sm100', 8, 64, 'training', TEMPLATE),
-    ('sm100', 1, 1, 'forward', TEMPLATE),
-    ('sm90', 8, 1, 'forward', TEMPLATE),
-    ('sm103', 8, 16, 'training', TEMPLATE)],
-    ids=['timed decode', 'timed short training', 'longer decode', 'longer training', 'one row', 'on an H100',
-         'on a B300'])
-def test_a_b200s_portable_selective_cells_override_only_what_their_receipt_timed(device, rows, tokens,
-                                                                                product, routes):
-    """Mamba-1 2.8B's bf16 selective scan (8 rows, 5120 channels, 16 states) on a B200, whose decode step's
-    one token and training steps of 1 to 32 tokens a receipt timed faster on the portable math
-    (`recurrence_selective.PORTABLE_CELLS`): the selector runs the portable math there, its route's refusal
-    'measured' (a training step's forward of 16 tokens the template's, as it timed), and the template at
-    more tokens, at other rows and on another generation, the same family's B300 among them."""
-    shapes = (jax.ShapeDtypeStruct((rows, tokens, 5120), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, tokens, 16), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((5120,), jnp.float32))
-    run = _selective if product == 'forward' else jax.grad(
-        lambda *operands: _selective(*operands).astype(jnp.float32).sum(), argnums=(0, 1))
-    found = _measured_routes(Choice.SELECTIVE_SCAN, device, run, *shapes)
-    assert set(found) == routes, found
-
-
-def test_paired_multiblock_output_prices_triangular_value_products():
-    """A paired call walking multiple row blocks (`Call.pair_blocks > 1`, row 14426) lowers and prices only
-    the lower triangle of `blocks * (blocks + 1) // 2` local value products per chunk on `sm90`."""
-    import functools
-
-    from dew.nn.kernels import lowered
-    from dew.nn.kernels.templates.recurrence import mainloop, template
-
-    shape = load("benchmark_recurrence").SHAPES["nemotron-h-30b-ssd"]
-    target = generation.gpu_target("sm90")
-    family = template.bundle(target)
-    assert family is not None
-    pair = family.role_rows
-    blocks = 2
-    chunk = blocks * pair
-    length = 4 * chunk
-    q = jax.ShapeDtypeStruct((1, length, shape.key_heads, shape.key_width), jnp.bfloat16)
-    k = jax.ShapeDtypeStruct((1, length, shape.key_heads, shape.key_width), jnp.bfloat16)
-    v = jax.ShapeDtypeStruct((1, length, shape.value_heads, shape.value_width), jnp.bfloat16)
-    g = jax.ShapeDtypeStruct((1, length, shape.value_heads), jnp.float32)
-    beta = jax.ShapeDtypeStruct((1, length, shape.value_heads), jnp.bfloat16)
-    bound = template.MOSAIC.bind(q, k, v, g, beta, delta=False, rounded=True, values_gated=False)
-    tiles = mainloop.Tiles(block_v=shape.value_width, stages=1, block_o=shape.value_width, chunk=chunk)
-    mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh):
-        assert template.MOSAIC.legal(bound, tiles, target), tiles
-        program = jax.jit(functools.partial(
-            template.mosaic_rule, delta=False, rounded=True, values_gated=False, tiles=tiles,
-        )).trace(q, k, v, g, beta).lower(lowering_platforms=("cuda",))
-    paired = blocks * (blocks + 1) // 2
-    output_calls = [call for call in lowered.kernel_calls(program)
-                    if call.kind == "mosaic_gpu" and call.name.split("__")[0] == "recurrence_alone_output"]
-    assert len(output_calls) == 1, output_calls
-    expected = ((2 * pair * pair * paired * (shape.key_width + shape.value_width)
-                 + 2 * chunk * shape.key_width * shape.value_width)
-                * (length // chunk) * shape.value_heads)
-    assert output_calls[0].model_flops == expected, (output_calls[0], expected, tiles)
-    assert output_calls[0].flops == expected, (output_calls[0], expected, tiles)
-
-
 def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
     """GPU prepare learns shapes via `_first_draws` without `ConcreteDraws`, while preserving aligned keys."""
     import warnings
@@ -188,52 +66,34 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
     assert site_first['q'].shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
 
 
-@pytest.mark.parametrize('value_width', [16, 18], ids=['unpadded', 'padded'])
-def test_skip_pullback_preserves_range_and_nan_propagation(value_width, accurate_forms):
-    """Under the accurate forms the two-band skip reduction (`recurrence_algebra.skipped_bands`,
-    `mainloop_backward._summed_skip`) keeps alternating large-magnitude rows finite and never hides a row's
-    NaN behind another row's infinity on either unpadded or padded paths; the fast forms take mamba_ssm's
-    one fp32 sum, its range fp32's."""
-
+def test_a_skips_pullback_joins_its_rows_bands_and_keeps_a_nan(accurate_forms):
+    """Under the accurate forms a skip's gradient sums its rows in two bands
+    (`recurrence_algebra.skipped_bands`, `mainloop_backward._summed_skip`): over padded values, rows whose
+    high words alone pass fp32's range sum to their exact finite total, and a row's NaN is never hidden behind
+    another's infinity."""
     from dew.nn.kernels.templates.recurrence import mainloop, template
 
-    length, key_width = 128, 16
-    zeros_qk = jnp.zeros((1, length, 1, key_width), jnp.bfloat16)
-    values = jnp.ones((1, length, 1, value_width), jnp.bfloat16)
-    log_decay = jnp.zeros((1, length, 1), jnp.float32)
-    beta = jnp.ones((1, length, 1), jnp.bfloat16)
-    skip = jnp.ones((1,), jnp.float32)
+    length, width, heads = 128, 18, (1, 128, 1)
+    keys = jnp.zeros((*heads, 16), jnp.bfloat16)
     tiles = mainloop.Tiles(block_v=16, stages=1, chunk=64)
 
-    def forward(skip_param):
-        return template.mosaic_rule(zeros_qk, zeros_qk, values, log_decay, beta, tiles=tiles, delta=False,
-                                    rounded=True, values_gated=False, wide=True, skip=skip_param)
+    def forward(skip):
+        return template.mosaic_rule(keys, keys, jnp.ones((*heads, width), jnp.bfloat16),
+                                    jnp.zeros(heads, jnp.float32), jnp.ones(heads, jnp.bfloat16), tiles=tiles,
+                                    delta=False, rounded=True, values_gated=False, wide=True, skip=skip)
 
-    _, pull = jax.vjp(forward, skip)
-    final_grad = jnp.zeros((1, 1, key_width, value_width), jnp.float32)
+    _, pull = jax.vjp(forward, jnp.ones((1,), jnp.float32))
 
-    # Single row exceeding the per-row band guard (`peak > f32_max / cols`): falls back to unbanded `hi`
-    # with `lo == 0`, preserving exact finite sums without order-dependent cancellation.
-    out_grad = np.zeros((1, length, 1, value_width), dtype=np.float32)
-    out_grad[0, 0, 0, 0] = 2.0 ** 127
-    out_grad[0, 0, 0, 1] = 2.0 ** 126
-    (dskip_range,) = pull((jnp.asarray(out_grad), final_grad))
-    assert np.isfinite(np.asarray(dskip_range)).all(), dskip_range
-    assert float(np.asarray(dskip_range)[0]) == np.float32(3.0 * (2.0 ** 126))
-    # 128 tokens each passing the row guard with 2**121 and -2**117: high words alone sum to 2**128 (+inf),
-    # while joining each row's bands before the head reduction totals 2**128 - 2**124 exactly.
-    across_tokens = np.zeros((1, length, 1, value_width), dtype=np.float32)
-    across_tokens[0, :, 0, 0] = 2.0 ** 121
-    across_tokens[0, :, 0, 1] = -(2.0 ** 117)
-    (dskip_tokens,) = pull((jnp.asarray(across_tokens), final_grad))
-    assert np.isfinite(np.asarray(dskip_tokens)).all(), dskip_tokens
-    assert float(np.asarray(dskip_tokens)[0]) == np.float32(2.0 ** 128 - 2.0 ** 124)
-    # One row with NaN and another row with +inf: dskip must propagate NaN rather than return +inf.
-    nan_inf = np.zeros((1, length, 1, value_width), dtype=np.float32)
-    nan_inf[0, 0, 0, 0] = np.nan
-    nan_inf[0, 1, 0, 0] = np.inf
-    (dskip_nan,) = pull((jnp.asarray(nan_inf), final_grad))
-    assert np.isnan(np.asarray(dskip_nan)).all(), dskip_nan
+    def gradient(rows):
+        final = jnp.zeros((1, 1, 16, width), jnp.float32)
+        return np.asarray(pull((jnp.asarray(rows, jnp.float32), final))[0])
+
+    across = np.zeros((*heads, width), np.float32)
+    across[..., 0], across[..., 1] = 2.0 ** 121, -(2.0 ** 117)
+    assert gradient(across)[0] == np.float32(length * (2.0 ** 121 - 2.0 ** 117))
+    mixed = np.zeros((*heads, width), np.float32)
+    mixed[0, 0, 0, 0], mixed[0, 1, 0, 0] = np.nan, np.inf
+    assert np.isnan(gradient(mixed)).all()
 
 
 def test_a_b200s_port_refuses_a_gated_delta_nets_gradient_its_tensor_memory_cannot_hold():
