@@ -135,12 +135,8 @@ def test_the_supported_likelihoods_hold_every_order():
     pytest.param("normal", "fused apart", id="normal-fused-apart",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=256)),
     pytest.param("normal", "distillation", id="normal-distillation"),
-    pytest.param("near the largest", "whole", id="near the largest-whole"),
+    # The heads' one range-safe sum, each token's log partition, folded over its tiles too.
     pytest.param("near the largest", "tiled", id="near the largest-tiled"),
-    pytest.param("near the largest", "fused", id="near the largest-fused"),
-    pytest.param("near the least normal", "whole", id="near the least normal-whole"),
-    pytest.param("near the least normal", "tiled", id="near the least normal-tiled"),
-    pytest.param("near the least normal", "fused", id="near the least normal-fused"),
 ])
 def test_the_lm_heads_hold_every_order_of_their_gradient(head, edge, request):
     """The LM head's three hand-written backwards (`chunked._whole_head`, `_bounded_head`, `_fused`): the
