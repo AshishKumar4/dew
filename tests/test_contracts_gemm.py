@@ -939,9 +939,10 @@ def test_a_portable_grouped_projection_holds_every_order():
 
 
 def test_a_transposed_ragged_dot_holds_every_order():
-    """`xla_products.xla_ragged_dot` over matrices held `[groups, width, depth]` (its custom derivative, a
-    bilinear map whose transposes form each operand's cotangent as it is stored): every order finite wherever
-    float64 is a normal float32 and the masked grouped product over the matrices swapped is."""
+    """`xla_products.xla_ragged_dot` over matrices held `[groups, width, depth]`, summed as an accelerator
+    sums it (`precision.FP32_SUMS`; its custom derivative, a bilinear map whose transposes form each operand's
+    cotangent as it is stored): every order finite wherever float64 is a normal float32 and the masked
+    grouped product over the matrices swapped is."""
     from dew.nn.kernels import xla_products
 
     primals = normal_draw(19496, (8, 16), (3, 4, 16))
@@ -949,7 +950,8 @@ def test_a_transposed_ragged_dot_holds_every_order():
     (cotangent,) = normal_draw(19498, (8, 4))
 
     def product(rows, matrices):
-        return xla_products.xla_ragged_dot(rows, matrices, jnp.asarray(GROUPS), transposed=True)
+        with jax.default_matmul_precision(precision.FP32_SUMS):
+            return xla_products.xla_ragged_dot(rows, matrices, jnp.asarray(GROUPS), transposed=True)
 
     def swapped(rows, matrices):
         return masked_grouped_product(rows, jnp.swapaxes(matrices, 1, 2))

@@ -203,47 +203,48 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
     nor a dropped row's gradient carries them. Its sums are `precision.accumulated`'s (XLA's own on a CPU,
     row 5448).
     """
-    if transposed:
-        return _transposed_ragged_dot(tokens, kernel, group_sizes, precision, preferred_element_type)
-    return _grouped_rows(tokens, kernel, group_sizes, precision, preferred_element_type)
-
-
-def _grouped_rows(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, precision: PrecisionLike,
-                  preferred_element_type: Dtype | None, *, transposed: bool = False) -> jax.Array:
-    """`xla_ragged_dot`'s product as it runs (`ragged_product`), its rows past the groups zeroed going in and
-    coming out."""
     tokens, kernel, precision = as_multiplied(tokens, kernel, precision)
-    grouped = _in_groups(tokens.shape[0], group_sizes)
+    # bincount widens under x64; TPU ragged-dot only lowers int32 counts.
+    # Keep the wider domain for CPU calls whose row count actually needs it.
+    index_dtype = jnp.int32 if tokens.shape[0] <= np.iinfo(np.int32).max else jnp.int64
+    if group_sizes.dtype == jnp.int64:
+        group_sizes = group_sizes.astype(index_dtype)
+    grouped = jnp.arange(tokens.shape[0], dtype=index_dtype)[:, None] < jnp.sum(
+        group_sizes, dtype=index_dtype
+    )
     product = ragged_product(tokens, kernel, group_sizes, precision=precision, transposed=transposed)
-    out = accumulated(product, jnp.where(grouped, tokens, 0), kernel, group_sizes,
-                      preferred_element_type=preferred_element_type)
+    # A transposed read's product as every platform but a CPU summing wide runs it, its transposes its own
+    # (`_transposed_ragged_dot`); a CPU's wide sum differentiates the product's float64 sum as before.
+    narrow = functools.partial(_transposed_read, precision=precision) if transposed else None
+    out = ragged(product, jnp.where(grouped, tokens, 0), kernel, group_sizes,
+                 preferred_element_type=preferred_element_type, summed_wide=True, narrow=narrow)
     return jnp.where(grouped, out, 0)
 
 
-def _in_groups(rows: int, group_sizes: jax.Array) -> jax.Array:
-    """Which of `rows` rows the groups hold, `[rows, 1]`: the first `sum(group_sizes)`."""
-    # bincount widens under x64; TPU ragged-dot only lowers int32 counts.
-    # Keep the wider domain for CPU calls whose row count actually needs it.
-    index_dtype = jnp.int32 if rows <= np.iinfo(np.int32).max else jnp.int64
-    return jnp.arange(rows, dtype=index_dtype)[:, None] < jnp.sum(group_sizes, dtype=index_dtype)
+def _transposed_read(tokens: jax.Array, matrices: jax.Array, group_sizes: jax.Array, *,
+                     precision: PrecisionLike, preferred_element_type: Dtype | None) -> jax.Array:
+    """`xla_ragged_dot`'s narrow product of a transposed read (`precision.ragged`'s `narrow`)."""
+    return _transposed_ragged_dot(tokens, matrices, group_sizes, precision, preferred_element_type)
 
 
 def _transposed_value(tokens: jax.Array, matrices: jax.Array, group_sizes: jax.Array,
                       precision: PrecisionLike, preferred_element_type: Dtype | None) -> jax.Array:
-    """`xla_ragged_dot`'s product over matrices held `[groups, width, depth]`, contracted where they lie."""
-    return _grouped_rows(tokens, matrices, group_sizes, precision, preferred_element_type, transposed=True)
+    """Each group's rows times its matrix held `[width, depth]`, contracted where it lies
+    (`ragged_product`)."""
+    product = ragged_product(tokens, matrices, group_sizes, precision=precision, transposed=True)
+    return product(tokens, matrices, group_sizes, preferred_element_type=preferred_element_type)
 
 
 def _transposed_meaning(tokens: jax.Array, matrices: jax.Array, group_sizes: jax.Array,
                         precision: PrecisionLike, preferred_element_type: Dtype | None) -> jax.Array:
     """What `_transposed_value` is, a bilinear map of the rows and the matrices (`generation.bilinear_map`)
     whose transposes each form their operand's cotangent as it is stored: the rows' each group's cotangent
-    rows times its `[width, depth]` matrix, contracted along the width it holds first (`_grouped_rows`); the
-    matrices' each group's cotangent rows contracted with its rows into `[groups, width, depth]`
-    (`_contracted_rows`), placed as the matrices are. JAX's own transpose of the ragged dot formed the
-    matrices' `[groups, depth, width]` and swapped it after: a standalone transpose of a stack, which XLA:TPU
-    compiling a reference as written lowers none of (row 19496). Each sum the work dtype's and rounded once to
-    its operand's dtype; every order a contraction of two of the three."""
+    rows times its `[width, depth]` matrix, contracted along the width it holds first; the matrices' each
+    group's cotangent rows contracted with its rows into `[groups, width, depth]` (`contracted_rows`), placed
+    as the matrices are. JAX's own transpose of the ragged dot formed the matrices' `[groups, depth, width]`
+    and swapped it after: a standalone transpose of a stack, which XLA:TPU compiling a reference as written
+    lowers none of (row 19496). Each sum the work dtype's, as the platform sums it, and rounded once to its
+    operand's dtype; every order a contraction of two of the three."""
     rows_dtype, matrices_dtype = tokens.dtype, matrices.dtype
     placed = ragged_placement(((matrices, 0), (matrices, 1), (matrices, 2)), group_sizes)
 
@@ -251,11 +252,15 @@ def _transposed_meaning(tokens: jax.Array, matrices: jax.Array, group_sizes: jax
         return _transposed_value(rows, stack, sizes, precision, preferred_element_type)
 
     def rows_pulled(sizes, stack, cotangent):
-        work = at_least_fp32(jnp.promote_types(cotangent.dtype, stack.dtype))
-        return _grouped_rows(cotangent, stack, sizes, precision, work).astype(rows_dtype)
+        cotangent, stack, multiplied = as_multiplied(cotangent, stack, precision)
+        pulled = ragged_product(cotangent, stack, sizes, precision=multiplied)
+        return ragged(pulled, cotangent, stack, sizes,
+                      preferred_element_type=at_least_fp32(cotangent.dtype)).astype(rows_dtype)
 
     def stack_pulled(sizes, rows, cotangent):
-        return _contracted_rows(cotangent, rows, sizes, precision, placed).astype(matrices_dtype)
+        work = at_least_fp32(jnp.promote_types(cotangent.dtype, rows.dtype))
+        return contracted_rows(cotangent, rows, sizes, precision=precision, placed=placed,
+                               preferred_element_type=work, summed_wide=False).astype(matrices_dtype)
 
     return generation.bilinear_map(product, rows_pulled, stack_pulled, group_sizes, tokens, matrices)
 
@@ -266,17 +271,19 @@ _transposed_ragged_dot = bind(
     Realization(_transposed_value, kind=KernelGlue()))
 
 
-def _contracted_rows(left: jax.Array, right: jax.Array, group_sizes: jax.Array, precision: PrecisionLike,
-                     placed: jax.sharding.NamedSharding | None) -> jax.Array:
+def contracted_rows(left: jax.Array, right: jax.Array, group_sizes: jax.Array, *, precision: PrecisionLike,
+                    placed: jax.sharding.NamedSharding | None, preferred_element_type: Dtype | None,
+                    summed_wide: bool = True) -> jax.Array:
     """Each group's rows of `left` `[rows, m]` and `right` `[rows, n]` contracted into its `[m, n]`, `[groups,
-    m, n]` (`CONTRACTED_ROWS`) placed at `placed`, summed in the work dtype, the rows past the groups zero in
-    both."""
-    grouped = _in_groups(left.shape[0], group_sizes)
-    left, right, multiplied = as_multiplied(jnp.where(grouped, left, 0), jnp.where(grouped, right, 0),
-                                            precision)
+    m, n]` (`CONTRACTED_ROWS`, XLA's ragged dot's own weight gradient form) placed at `placed`: its operands
+    and precision as every product of XLA's ragged dot takes them (`as_multiplied`: XLA's TPU kernel refuses
+    16-bit operands at HIGHEST, row 7064), summed as `precision.ragged` sums it (`summed_wide` a CPU's wide
+    sum where its arithmetic takes one)."""
+    left, right, multiplied = as_multiplied(left, right, precision)
     product = functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS,
                                 precision=multiplied, out_sharding=placed)
-    return accumulated(product, left, right, group_sizes, preferred_element_type=at_least_fp32(left.dtype))
+    return ragged(product, left, right, group_sizes, preferred_element_type=preferred_element_type,
+                  summed_wide=summed_wide)
 
 
 CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(

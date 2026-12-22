@@ -4,6 +4,7 @@ outputs and gradients XLA's (`grouped_matmul='xla'`), on small integers every ro
 import contextlib
 import dataclasses
 import functools
+import itertools
 import zlib
 from collections.abc import Callable
 
@@ -205,41 +206,81 @@ PLACEMENTS = {"split": "a two-device explicit mesh, the bank split by its width"
 
 
 
+def test_a_reference_ragged_dot_reaches_a_tpu_with_int32_counts_under_x64():
+    """XLA's ragged dot over a bincount's int64 group sizes (x64's) and rows int32 counts, its read of a
+    matrix stack held either way, lowered for a TPU, whose ragged dot lowers int32 counts alone: its value,
+    its reverse derivative and its reverse derivative of its forward one count in int32, a transposed read's
+    own transposes too (row 19496's review)."""
+    from gemm_matrix import _mesh
+    from jax.extend.mlir import ir
+
+    from dew.nn.kernels.lowered import read_operations
+
+    def counts(operation) -> str | None:
+        # A ragged dot's group sizes' element type.
+        if "ragged_dot" not in operation.name:
+            return None
+        return str(ir.RankedTensorType(operation.operands[2].type).element_type)
+
+    def stepped(transposed: bool):
+        def product(x, matrix, sizes):
+            return xla_products.xla_ragged_dot(x, matrix, sizes, transposed=transposed)
+
+        def forward(x, matrix, sizes):
+            tangent = jax.jvp(lambda x, matrix: product(x, matrix, sizes), (x, matrix), (x, matrix))[1]
+            return jnp.sum(tangent ** 2)
+
+        def step(x, matrix, sizes):
+            pulled = jax.grad(lambda x, matrix: jnp.sum(product(x, matrix, sizes)), (0, 1))(x, matrix)
+            return product(x, matrix, sizes), pulled, jax.grad(forward, (0, 1))(x, matrix, sizes)
+
+        return step
+
+    for transposed in (False, True):
+        with jax.enable_x64(True), generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
+            given = (jax.ShapeDtypeStruct((12, 8), jnp.float32),
+                     jax.ShapeDtypeStruct((3, 6, 8) if transposed else (3, 8, 6), jnp.float32),
+                     jax.ShapeDtypeStruct((3,), jnp.int64))
+            lowered = jax.jit(stepped(transposed)).trace(*given).lower(lowering_platforms=("tpu",))
+        found = read_operations(lowered, counts)
+        assert found and set(found) == {"i32"}, (transposed, found)
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_lies():
     """A grouped GEMM over a `[groups, width, depth]` stack an Explicit axis splits along its width, its
     reference route's reverse derivative of its forward one (`xla_products.xla_ragged_dot`'s transposed read,
-    alone or in its protected projection, `portable_projection`): the stack's gradient, which its transpose
-    forms in the stack's own order (row 19496), placed as the stack is, a depth of 3 its axis does not divide,
-    each bit the whole stack's read gives (each device's width its own sum over the rows); the read alone's,
-    each bit of both gradients the swapped stack's read gives. The protected projection's rounds apart from
-    the swapped read's on a CPU summing wide: the swapped read's forward derivative is one float64 sum of both
-    directions' products (`precision.accumulated`), the transposed read's two, each its bilinear map's
-    (`generation.bilinear_map`)."""
+    alone or in its protected projection, `portable_projection`), its products summed as an accelerator sums
+    them (`precision.FP32_SUMS`: the read's own transposes, which form the stack's gradient in its own order,
+    row 19496) or as a CPU summing wide does (the float64 sum's): the stack's gradient placed as the stack is,
+    a depth of 3 its axis does not divide, and both gradients each bit the swapped stack's read gives."""
     mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
     sizes = jnp.asarray([5, 0, 7], jnp.int32)
     rng = np.random.default_rng(19496)
     rows, stack = (jnp.asarray(rng.normal(size=shape), jnp.float32) for shape in ((12, 3), (3, 6, 3)))
-    by_width = PartitionSpec(None, "tensor", None)
 
-    def second(x, matrix, compute, *, transposed: bool = True):
+    def second(matrix, compute, *, transposed: bool):
         def product(x, matrix):
             with generation.chosen(grouped_matmul="xla"):
                 return gemm.gemm(x, matrix, sizes, transpose_rhs=transposed, out_dtype=jnp.float32,
                                  compute=compute)
 
         return jax.jit(jax.grad(lambda x, matrix: jnp.sum(jax.jvp(product, (x, matrix), (x, matrix))[1] ** 2),
-                                argnums=(0, 1)))(x, matrix)
+                                argnums=(0, 1)))(rows, matrix)
 
-    for compute in (None, jnp.bfloat16):
-        with jax.set_mesh(mesh):
-            split = second(rows, jax.device_put(stack, NamedSharding(mesh, by_width)), compute)
-            assert jax.typeof(split[1]).sharding.spec == by_width, (compute, jax.typeof(split[1]))
-        np.testing.assert_array_equal(split[1], second(rows, stack, compute)[1])
-    d_rows, d_stack = second(rows, stack, None)
-    d_swapped_rows, d_swapped = second(rows, jnp.swapaxes(stack, 1, 2), None, transposed=False)
-    np.testing.assert_array_equal(d_rows, d_swapped_rows)
-    np.testing.assert_array_equal(d_stack, jnp.swapaxes(d_swapped, 1, 2))
+    def placed(matrix, *spec):
+        return jax.device_put(matrix, NamedSharding(mesh, PartitionSpec(*spec)))
+
+    for summed, compute in itertools.product((precision.FP32_SUMS, None), (None, jnp.bfloat16)):
+        stated = contextlib.nullcontext() if summed is None else jax.default_matmul_precision(summed)
+        with jax.set_mesh(mesh), stated:
+            split = placed(stack, None, "tensor", None)
+            d_rows, d_stack = second(split, compute, transposed=True)
+            by_width = placed(jnp.swapaxes(stack, 1, 2), None, None, "tensor")
+            swapped = second(by_width, compute, transposed=False)
+        assert jax.typeof(d_stack).sharding.is_equivalent_to(split.sharding, 3), jax.typeof(d_stack)
+        np.testing.assert_array_equal(d_rows, swapped[0], err_msg=f"{summed} {compute}")
+        np.testing.assert_array_equal(d_stack, jnp.swapaxes(swapped[1], 1, 2), err_msg=f"{summed} {compute}")
 
 
 def _placed(placement: str, operands: tuple) -> tuple[tuple, object, set]:
