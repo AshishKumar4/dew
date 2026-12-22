@@ -207,9 +207,9 @@ def _split_gathered_forward(held: _HeldSplit, table: jax.Array, ids: jax.Array
 def _split_scattered(held: _HeldSplit, ids: jax.Array, operands: tuple, cotangent: jax.Array,
                      live: tuple[int, ...]) -> tuple:
     """The cotangents of a split host table and its `ids` at `live` (`_split_gathered`'s): each device's ids
-    and its rows' cotangents gathered over the axes the ids split and the table's rows do not, so every
-    device holding a copy of a shard adds every token's cotangent into it, and added into the rows of its
-    own shard on the host (`host_added`), the map's output placed as the table is; the ids' float0's zero.
+    and its rows' cotangents gathered over the axes the ids split, so every device holding a shard, or a copy
+    of one, adds every token's cotangent into it, added into the rows of its own shard on the host
+    (`host_added`), the map's output placed as the table is; the ids' float0's zero.
     JAX's transpose of the map would type the table's cotangent in device memory (row 19525)."""
     table, _ = operands
     untouched = jax.custom_derivatives.zero_from_primal(ids)
