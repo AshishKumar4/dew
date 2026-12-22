@@ -305,13 +305,13 @@ def _documents(view: Batch) -> Coordinates | None:
     return laid if isinstance(laid, Coordinates) and laid.segments is not None else None
 
 
-class _Pairs(NamedTuple):
+class _Pairs[A](NamedTuple):
     """Where each of the student's predicting positions `[B, S]` reads the teacher's view (`TEACHER_TEXT`):
     the teacher position (`at`, its document's first teacher position past its own place, 0 where it reads
     none) and whether it reads one (`aligned`)."""
 
-    at: jax.Array | np.ndarray
-    aligned: jax.Array | np.ndarray
+    at: A
+    aligned: A
 
 
 def _pairs(batch: Batch, view: Batch, *, xp=jnp) -> _Pairs:
@@ -343,7 +343,7 @@ def _refuse_misaligned(batch: Batch, view: Batch) -> None:
     if np.shape(batch[TEACHER_POSITIONS]) != text.shape:
         raise ValueError(f"teacher positions place each of the student's {text.shape} tokens, got "
                          f"{np.shape(batch[TEACHER_POSITIONS])}")
-    at, aligned = _pairs(batch, view, xp=np)
+    at, aligned = (np.asarray(each) for each in _pairs(batch, view, xp=np))
     student, teacher = _documents(batch), _documents(view)
     targets = aligned
     if student is not None:
@@ -560,10 +560,11 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         """Delegate post-`DeviceStep` shape admission to the student objective, and refuse a teacher view
         whose positions (`TEACHER_POSITIONS`) do not place each of the student's tokens."""
         self.student.admit_shapes(batch)
-        if TEACHER_TEXT in batch and np.shape(batch.get(TEACHER_POSITIONS)) != np.shape(batch[TEXT_KEY]):
+        places = batch.get(TEACHER_POSITIONS)
+        if TEACHER_TEXT in batch and (places is None or np.shape(places) != np.shape(batch[TEXT_KEY])):
             raise ValueError(f"a teacher's view (`{TEACHER_TEXT}`) places each of the student's "
                              f"{np.shape(batch[TEXT_KEY])} tokens in it (`{TEACHER_POSITIONS}`), got "
-                             f"{np.shape(batch.get(TEACHER_POSITIONS))}")
+                             f"{None if places is None else np.shape(places)}")
 
     def admit_device(self, batch: Batch) -> jax.Array | None:
         """Delegate post-`DeviceStep` value admission to the student objective."""
@@ -952,7 +953,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         view = teacher_view(batch)
         taught = ({name: value for name, value in batch.items() if name != LOOP_PASSES} if view is None
                   else view)
-        pairs = None if view is None else _pairs(batch, view)
+        pairs = None if view is None else _Pairs(*(jnp.asarray(each) for each in _pairs(batch, view)))
         layers = tuple(teacher_layer for teacher_layer, _ in self.features)
         student_step, teacher_step = self._student_step(step), replace(step, ema=None, training=False)
         student_layers = tuple(student_layer for _, student_layer in self.features)

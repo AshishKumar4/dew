@@ -1,0 +1,235 @@
+"""A distillation whose batch carries the teacher's own view of its rows (`dew.batch.TEACHER_TEXT`): each
+student position paired with a teacher position (`TEACHER_POSITIONS`), the teacher's predictions read there,
+through the data chain that forms the views (`dew.data.steps.text.Prefixed`, `Pack.along`), on a mesh, in
+the run's FLOPs and across a resumed read (row 19340)."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from flax import linen as nn
+from reference_error import assert_rows_near
+
+from dew.batch import TEXT_KEY
+from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.objectives import DistillationObjective
+from dew.objectives.base import Step
+from dew.objectives.lm import LMObjective
+
+
+def first_step() -> Step:
+    """A training step's arguments at its first step, its key fixed."""
+    return Step(step=jnp.zeros((), jnp.int32), key=jax.random.key(1), ema=None)
+
+
+def paired_distillation(tiled: bool) -> tuple[DistillationObjective, dict]:
+    """A float32 distillation whose teacher reads up to 16 tokens, its student 8 (`TEACHER_TEXT`'s witnesses
+    below), its student's head tiled where `tiled`, and its drawn parameters."""
+    def model(width):
+        return CausalTransformer(vocab_size=64, emb_features=width, num_layers=2, num_heads=2,
+                                 mlp_features=2 * width, max_seq_len=32, dtype=jnp.float32)
+
+    objective = DistillationObjective(LMObjective(model(32), 8, ema_decay=None),
+                                      LMObjective(model(48), 16, ema_decay=None))
+    if tiled:
+        assert objective.tile_head((4, 64)) is not None
+    return objective, nn.unbox(objective.init(jax.random.key(0)))
+
+
+def prefixed_batch(tokens: np.ndarray, contexts: np.ndarray) -> dict:
+    """`tokens`' rows each after its row of `contexts`, the teacher's view (`Prefixed`), batched."""
+    from dew.data.steps.text import Prefixed
+
+    rows = [Prefixed(context=tuple(int(token) for token in context)).map({TEXT_KEY: row})
+            for row, context in zip(tokens, contexts, strict=True)]
+    return {name: jnp.asarray(np.stack([row[name] for row in rows])) for name in rows[0]}
+
+
+def paired_kl(objective, params, batch, at: np.ndarray) -> tuple[float, float]:
+    """The KL a paired distillation reports, from each model's own prediction: the student's over its tokens,
+    the teacher's over its view, read at `at` (each student position's paired teacher position, -1 none),
+    over the student's targets, and the student targets' weight no teacher position is paired with."""
+    from dew.batch import TEACHER_TEXT
+    from dew.nn import categorical
+
+    _, _, student = objective.student.predict(objective.student_variables(params),
+                                              {TEXT_KEY: batch[TEXT_KEY]}, first_step(), train=True,
+                                              logits=True)
+    _, _, teacher = objective.teacher.predict(objective._teacher_variables(params),
+                                              {TEXT_KEY: batch[TEACHER_TEXT]}, first_step(), train=False,
+                                              logits=True)
+    aligned = at >= 0
+    paired = np.take_along_axis(np.asarray(teacher.logits), np.maximum(at, 0)[..., None], axis=1)
+    kl = np.asarray(categorical.kl_divergence(student.logits, jnp.asarray(paired)))
+    weights = np.asarray(student.weights)
+    return float(np.sum(kl * weights * aligned) / np.sum(weights)), float(np.sum(weights * ~aligned))
+
+
+@pytest.mark.parametrize("tiled", [False, True], ids=["whole", "tiled"])
+def test_a_teacher_reading_its_own_view_distills_each_student_position_toward_its_paired_one(tiled):
+    """A distillation whose batch carries the teacher's own view of its rows (`TEACHER_TEXT`), a context only
+    the teacher reads before the student's tokens (`Prefixed`): the KL it reports is the student's predictions
+    against the teacher's at each position's paired one, past the context, over the student's targets, whole
+    or a slice of positions at a time; a position paired with none (-1) is taught nothing and counted apart
+    (`distill/teacher_unaligned`), its gradient the student's own loss's alone; and a view that is the
+    student's own tokens, each paired with itself, distills exactly as reading them does."""
+    from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT
+
+    objective, params = paired_distillation(tiled)
+    rng = np.random.default_rng(19340)
+    tokens = rng.integers(1, 64, (4, 9)).astype(np.int32)
+    batch = prefixed_batch(tokens, rng.integers(1, 64, (4, 4)).astype(np.int32))
+    places = np.asarray(batch[TEACHER_POSITIONS]).copy()
+    places[1, 2], places[3, 5] = -1, -1
+    batch = {**batch, TEACHER_POSITIONS: jnp.asarray(places)}
+
+    def run(batch):
+        def loss(trainable):
+            total, aux = objective.scalar_loss({**params, "params": trainable}, batch, first_step())
+            return total, aux.metrics
+        return jax.jit(jax.value_and_grad(loss, has_aux=True))(params["params"])
+
+    (_, metrics), _ = run(batch)
+    kl, unaligned = paired_kl(objective, params, batch, places[:, :-1])
+    assert_rows_near([[float(metrics["distill/kl"])]], [[kl]], "paired kl", scaled=1e-5)
+    assert float(metrics["distill/teacher_unaligned"]) == unaligned == 2.0
+    assert float(metrics["distill/teacher_nonfinite"]) == 0.0
+    own = {TEXT_KEY: jnp.asarray(tokens), TEACHER_TEXT: jnp.asarray(tokens),
+           TEACHER_POSITIONS: jnp.broadcast_to(jnp.arange(9, dtype=jnp.int32), (4, 9))}
+    (alone, _), learned = run({TEXT_KEY: jnp.asarray(tokens)})
+    (viewed, _), taught = run(own)
+    np.testing.assert_array_equal(np.asarray(viewed), np.asarray(alone))
+    jax.tree.map(np.testing.assert_array_equal, taught, learned)
+
+
+def test_a_teacher_view_whose_paired_position_predicts_another_token_is_refused_on_the_host():
+    """The host's admission of a batch carrying the teacher's view (`DistillationObjective.admit`) refuses a
+    position whose paired teacher position's next token is not the student's target, naming the row and
+    position; a position paired with none, or whose target is padding of no document, is not read."""
+    from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT
+
+    objective, _ = paired_distillation(tiled=False)
+    rng = np.random.default_rng(193400)
+    batch = {name: np.asarray(value)
+             for name, value in prefixed_batch(rng.integers(1, 64, (2, 9)).astype(np.int32),
+                                               rng.integers(1, 64, (2, 3)).astype(np.int32)).items()}
+    objective.admit(batch)
+    wrong = batch[TEACHER_TEXT].copy()
+    wrong[1, 3 + 6] = (wrong[1, 3 + 6] % 63) + 1
+    with pytest.raises(ValueError):
+        objective.admit({**batch, TEACHER_TEXT: wrong})
+    unread = batch[TEACHER_POSITIONS].copy()
+    unread[1, 5] = -1
+    objective.admit({**batch, TEACHER_TEXT: wrong, TEACHER_POSITIONS: unread})
+
+
+def test_packed_teacher_views_pair_each_document_with_its_own_through_the_data_chain():
+    """Documents each with a context only the teacher reads (`Prefixed`'s `context_field`), packed two to a
+    window, the teacher's views along an axis of their own (`Pack.along`) and each token's place in its own
+    document's view beside the student's tokens: the host admits every window (each paired position predicts
+    the student's target), and the KL the distillation reports is each document's own, read alone, summed
+    over the windows' targets (its views' documents found at their first slots, `Coordinates.firsts`)."""
+    import contextlib
+
+    from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT
+    from dew.data.compile import compile
+    from dew.data.dataset import DataPartition, Loading
+    from dew.data.sources.memory import Memory
+    from dew.data.steps.text import Prefixed
+
+    rng = np.random.default_rng(1934)
+    docs = [{TEXT_KEY: rng.integers(1, 64, size).astype(np.int32),
+             "hint": rng.integers(1, 64, hint).astype(np.int32)}
+            for size, hint in ((4, 2), (4, 3), (5, 2), (3, 4))]
+    chain = (Memory(docs).map(Prefixed(context_field="hint"))
+             .pack(9, fields=(TEXT_KEY, TEACHER_POSITIONS), along=((TEACHER_TEXT, 16),)).repeat(1).batch(2))
+    loader = compile(chain, read="streamed", steps=1,
+                     loading=Loading(workers=0, threads=1, read_buffer=0, worker_buffer=1))
+    with contextlib.closing(loader.train(DataPartition())) as windows:
+        batch = next(iter(windows))
+    objective, params = paired_distillation(tiled=False)
+    objective.admit(batch)
+    metrics = jax.jit(lambda trainable: objective.scalar_loss(
+        {**params, "params": trainable}, jax.tree.map(jnp.asarray, batch), first_step())[1].metrics)(
+            params["params"])
+
+    total = mass = 0.0
+    for doc in docs:
+        alone = prefixed_batch(doc[TEXT_KEY][None], doc["hint"][None])
+        kl, _ = paired_kl(objective, params, alone, np.asarray(alone[TEACHER_POSITIONS])[:, :-1])
+        targets = len(doc[TEXT_KEY]) - 1
+        total, mass = total + kl * targets, mass + targets
+    assert_rows_near([[float(metrics["distill/kl"])]], [[total / mass]], "packed paired kl", scaled=1e-5)
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_paired_teacher_view_distills_alike_on_an_explicit_mesh_splitting_its_sequences():
+    """A tiled distillation reading the teacher's own view, its rows split over fsdp and their positions over
+    a sequence axis, every axis Explicit: the teacher's states read at the student's paired positions are laid
+    as the student's tokens lie (`dew.nn.scatter.gather_positions`), and its loss and gradient are one
+    device's."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    objective, params = paired_distillation(tiled=True)
+    rng = np.random.default_rng(19341)
+    batch = prefixed_batch(rng.integers(1, 64, (4, 9)).astype(np.int32), rng.integers(1, 64, (4, 4)).astype(
+        np.int32))
+
+    def learned(params, batch):
+        return jax.jit(jax.value_and_grad(lambda trainable: objective.scalar_loss(
+            {**params, "params": trainable}, batch, first_step())[0]))(params["params"])
+
+    alone = learned(params, batch)
+    mesh = jax.make_mesh((2, 2), ("fsdp", "sequence"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    with jax.set_mesh(mesh):
+        placed = learned(jax.device_put(params, NamedSharding(mesh, P())),
+                         jax.device_put(batch, NamedSharding(mesh, P("fsdp"))))
+    def near(one, other) -> None:
+        assert_rows_near(np.reshape(one, (1, -1)), np.reshape(other, (1, -1)), "meshed paired distillation",
+                         scaled=2e-5)
+
+    jax.tree.map(near, placed, alone)
+
+
+def test_a_distillations_teacher_flops_count_its_own_views_tokens():
+    """A distillation's FLOPs count its teacher's forward over the teacher's own view where the batch carries
+    one (`TEACHER_TEXT`), a context before the student's tokens adding to it, its student's over its own."""
+    from dew.batch import TEACHER_TEXT
+
+    objective, _ = paired_distillation(tiled=False)
+    rng = np.random.default_rng(19342)
+    tokens = rng.integers(1, 64, (2, 9)).astype(np.int32)
+    batch = {name: np.asarray(value) for name, value in prefixed_batch(
+        tokens, rng.integers(1, 64, (2, 4)).astype(np.int32)).items()}
+    student = objective.student.training_flops(None, {TEXT_KEY: tokens})
+    teacher = objective.teacher.model_flops(None, {TEXT_KEY: batch[TEACHER_TEXT]})
+    counted = student + teacher + 3 * objective._projected_flops(batch)
+    assert_rows_near([[objective.training_flops(None, batch)]], [[counted]], "paired flops", scaled=1e-9)
+    assert teacher > objective.teacher.model_flops(None, {TEXT_KEY: tokens})
+
+
+def test_a_read_resumed_under_another_teacher_view_is_refused():
+    """A read of rows with the teacher's view (`Prefixed`) saved its position under that view's context; a
+    read under another context refuses it (`PlanChanged`), its rows not the rows the saved one would have
+    read on."""
+    import contextlib
+
+    from dew.data.compile import compile
+    from dew.data.dataset import DataPartition, Loading
+    from dew.data.plan import PlanChanged
+    from dew.data.sources.memory import Memory
+    from dew.data.steps.text import Prefixed
+
+    docs = [{TEXT_KEY: np.arange(index, index + 9, dtype=np.int32)} for index in range(1, 9)]
+
+    def read(context: tuple[int, ...]):
+        loader = compile(Memory(docs).map(Prefixed(context=context)).repeat(1).batch(2), read="streamed",
+                         steps=2, loading=Loading(workers=0, threads=1, read_buffer=0, worker_buffer=1))
+        return loader.train(DataPartition())
+
+    with contextlib.closing(read((1, 2))) as first:
+        next(iter(first))
+        saved = first.get_state()
+    with contextlib.closing(read((3,))) as other, pytest.raises(PlanChanged):
+        other.set_state(saved)
