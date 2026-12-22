@@ -112,6 +112,11 @@ class _Packed:
         """The dtype its decode yields (`decoded`), which it is multiplied as: bfloat16."""
         return jnp.dtype(jnp.bfloat16)
 
+    @property
+    def placement_leaf(self) -> jax.Array | np.ndarray:
+        """Primary array leaf whose placement governs checkpoint digest sharding."""
+        return placement_leaf(self)
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
@@ -703,6 +708,19 @@ def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
     return (values * jnp.where(invalid, jnp.asarray(jnp.nan, wide), powers)).astype(dtype)
 
 
+def decode_mx_tile(codes: jax.Array, scales_u8: jax.Array, compute_dt: jnp.dtype) -> jax.Array:
+    """Decode `[..., M, K]` OCP E4M3 codes and `[..., M, K // depth]` E8M0 scale bytes into `compute_dt`
+    through the canonical MXFP8 `BlockFormat` and `_mxfp8_scale_arithmetic` (handling exponent `-127`
+    without subnormal flush and OCP `0xFF` NaN scale)."""
+    depth = formats_of.MXFP8.depth
+    exponents, invalid = e8m0_exponents(scales_u8)
+    prefix, k_dim = codes.shape[:-1], codes.shape[-1]
+    groups = k_dim // depth
+    decoded = _mxfp8_scale_arithmetic(
+        compute_dt, codes.reshape(*prefix, groups, depth), exponents[..., None], invalid[..., None])
+    return decoded.reshape(*prefix, k_dim)
+
+
 def _mxfp8_decoded(dtype, codes, exponents, invalid):
     """The codes at their blocks' scales (`_mxfp8_scale_arithmetic`), each NaN OCP MX's: a NaN code's its
     stored sign, the NaN scale's positive; an integer `dtype`'s values the fp32 ones converted."""
@@ -1229,7 +1247,80 @@ def window_bits(byte: jax.Array, offset: jax.Array, base: jax.Array, escape_word
     return jnp.where(offset > 0, coded, jnp.where(mantissa > 0, escaped, signed))
 
 
-PACKED_FORMATS = (NvFp4, TernaryWeights, Bf16Window)
+MXFP8_BANK_FORM = hashlib.sha256(b"dew:mxfp8-bank:v1:e4m3fn:e8m0fnu:k-major:32").digest()[:8]
+"""The 8-byte form digest of a prepacked serving `MxFp8Bank`."""
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class MxFp8Bank(_Packed):
+    """Prepacked OCP MXFP8 expert weight bank (`[..., depth, width]` stored K-major as `codes`
+    `[..., width, depth]` float8_e4m3fn and untiled `scales` `[..., width, depth // 32]` float8_e8m0fnu):
+    1.03125 bytes/param, quantized once before serving (`dew.quantization.mxfp8_experts`) and consumed
+    directly by `mxfp8_grouped` without per-step weight quantization or 128-row block padding."""
+
+    codes: jax.Array | np.ndarray
+    scales: jax.Array | np.ndarray
+    form: bytes = _form_field(MXFP8_BANK_FORM)
+    FORM_OF: ClassVar[bytes] = MXFP8_BANK_FORM
+    FACTORY: ClassVar[str] = "MxFp8Bank.of"
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        *leading, width, depth = self.codes.shape
+        return (*leading, depth, width)
+
+    def checked(self) -> "MxFp8Bank":
+        super().checked()
+        if jnp.dtype(self.codes.dtype) != jnp.dtype(jnp.float8_e4m3fn):
+            raise ValueError(f"an MxFp8Bank codes dtype must be float8_e4m3fn, got {self.codes.dtype}")
+        if jnp.dtype(self.scales.dtype) != jnp.dtype(jnp.float8_e8m0fnu):
+            raise ValueError(f"an MxFp8Bank scales dtype must be float8_e8m0fnu, got {self.scales.dtype}")
+        *leading, width, depth = jnp.shape(self.codes)
+        if depth % formats_of.MXFP8.depth != 0:
+            raise ValueError(
+                f"an MxFp8Bank depth must be a multiple of {formats_of.MXFP8.depth}, got {depth}",
+            )
+        expected_scales = (*leading, width, depth // formats_of.MXFP8.depth)
+        if tuple(jnp.shape(self.scales)) != expected_scales:
+            raise ValueError(
+                f"an MxFp8Bank scales shape must be {expected_scales}, got {jnp.shape(self.scales)}",
+            )
+        return self
+
+    @classmethod
+    def of(cls, weights: jax.Array | np.ndarray) -> "MxFp8Bank":
+        """Quantize `[..., depth, width]` floating weights once into K-major OCP MXFP8 `codes` + `scales`."""
+        depth = weights.shape[-2]
+        if depth % formats_of.MXFP8.depth != 0:
+            raise ValueError(
+                f"MxFp8Bank.of requires depth divisible by {formats_of.MXFP8.depth}, got {depth}",
+            )
+        host = isinstance(weights, np.ndarray)
+        mx = MxFp8.quantized(jnp.asarray(weights), transpose=True, tiled=False)
+        if host:
+            return cls(np.asarray(mx.codes), np.asarray(mx.scales))
+        return cls(mx.codes, mx.scales)
+
+    def decoded(self, dtype=jnp.bfloat16) -> jax.Array:
+        """Decode K-major codes and scales back to `[..., depth, width]` in `dtype`."""
+        return MxFp8(jnp.asarray(self.codes), jnp.asarray(self.scales)).decoded(dtype).swapaxes(-1, -2)
+
+    def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
+        *leading, depth, width = axes
+        return {"codes": (*leading, width, depth), "scales": (*leading, width, depth)}
+
+    def layer(self, index: jax.Array, groups: int | None = None) -> "MxFp8Bank":
+        return MxFp8Bank(
+            jax.lax.dynamic_index_in_dim(jnp.asarray(self.codes), index, keepdims=False)[:groups],
+            jax.lax.dynamic_index_in_dim(jnp.asarray(self.scales), index, keepdims=False)[:groups],
+            form=self.form,
+        )
+
+
+WORD_PACKED_FORMATS = (NvFp4, TernaryWeights, Bf16Window)
+"""Word-packed matrix formats handled by `Dense._packed` and `gemm._packed_gemm`."""
+PACKED_FORMATS = (*WORD_PACKED_FORMATS, MxFp8Bank)
 """The packed matrices a variables tree holds in its `QUANTIZATION` collection, a layer's served as its
 codes (`dense.packed_matrix`), each stating its encoder's `form`, which its products check (`checked`), and
 a checkpoint holding it as its record (`stored`), the digest beside its words that a restore checks
@@ -1268,6 +1359,19 @@ RECORDS = {cls: _Record.of(cls) for cls in PACKED_FORMATS}
 RECORD_TYPES = tuple(record.type for record in RECORDS.values())
 """Every packed matrix's checkpoint record type (`RECORDS`), a node of a tree a checkpoint holds."""
 
+_FIRST_LEAF: dict[type, str] = {
+    **{cls: record.leaves[0] for cls, record in RECORDS.items()},
+    **{record.type: record.leaves[0] for record in RECORDS.values()},
+}
+
+
+def placement_leaf(node) -> jax.Array | np.ndarray:
+    """Primary array leaf of a packed matrix (`PACKED_FORMATS`) or its checkpoint record."""
+    first = _FIRST_LEAF.get(type(node))
+    if first is None:
+        raise TypeError(f"expected packed matrix or checkpoint record, got {type(node).__name__}")
+    return getattr(node, first)
+
 
 def record_of(matrix, form):
     """Packed `matrix`'s record (`RECORDS`) holding `form` as its digest leaf (an array, or a restore's asked
@@ -1293,10 +1397,10 @@ def digest_placement(words) -> jax.sharding.Sharding | None:
 
 def stored(matrix):
     """The record a checkpoint holds of packed `matrix` (`record_of`): its form's bytes its digest leaf, a
-    uint8 array placed beside its words (`digest_placement`; a checkpoint's local tier writes device arrays
-    alone)."""
+    uint8 array placed beside its primary leaf (`digest_placement`; a checkpoint's local tier writes device
+    arrays alone)."""
     digest = np.frombuffer(matrix.form, np.uint8).copy()
-    placed = digest_placement(matrix.words)
+    placed = digest_placement(placement_leaf(matrix))
     if isinstance(placed, jax.sharding.NamedSharding):
         digest = jax.make_array_from_callback(digest.shape, placed, lambda index: digest[index],
                                               dtype=np.uint8)

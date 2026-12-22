@@ -20,6 +20,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew import quantization
 from dew.nn.activations import silu
 from dew.nn.residuals import Residual
 
@@ -111,7 +112,8 @@ class ValueProjection:
         def product(landed: jax.Array | None) -> jax.Array:
             return jnp.asarray(expert_projection(tokens, kernel, expert_sizes(sizes, self.variants),
                                                  self.dtype, self.implementation, self.precision,
-                                                 scatter=landed, tensor_scale=scale))
+                                                 scatter=landed, tensor_scale=scale,
+                                                 weight_axes=VALUE_EXPERT_AXES))
 
         # Rows naming where they land (a part's of the dispatch's, `beside_kept`) come back there.
         projected = adapted_rows(adapted, 0, tokens, product,
@@ -158,7 +160,8 @@ class RoutedValues(nn.Module):
                                   (history is not None,), reads.sites, reads.site, reads.each)
         slots, observed = expert_dispatch(
             project, x, indices, (*reads.kernels, *scales, *reads.leaves()),
-            (VALUE_EXPERT_AXES, *((),) * len(scales), *reads.axes((VALUE_EXPERT_AXES,))),
+            (*quantization.expert_leaf_axes(reads.kernels[0], VALUE_EXPERT_AXES), *((),) * len(scales),
+             *reads.axes((VALUE_EXPERT_AXES,))),
             num_experts=self.spec.experts, dispatch=self.mixture.dispatch,
             capacity_factor=self.mixture.capacity_factor, initializing=self.is_initializing(),
             output_dtype=compute, wire_dtype=compute, variants=reads.variants)

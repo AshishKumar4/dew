@@ -106,7 +106,7 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
              return_residuals: bool = False):
         from jax.experimental.pallas import triton as plgpu
 
-        from dew.nn.kv_formats import decode_mx_tile
+        from dew.nn.kernels.formats import decode_mx_tile
 
         rows, kv_heads, held, width = query.shape
         count, page_size = key_pages.shape[1:3]

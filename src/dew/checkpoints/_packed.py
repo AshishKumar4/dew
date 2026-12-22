@@ -66,7 +66,7 @@ def _stored_template(tree, stored):
     mesh or in a memory of its own) is refused by its placement (`Checkpoints._check_placement`), which
     names the persistent step to resume from, never read wrong; persistent steps old and new, every local
     step written since and a single process's local steps restore."""
-    from dew.nn.kernels.formats import digest_placement, record_of
+    from dew.nn.kernels.formats import digest_placement, placement_leaf, record_of
 
     held = {_names(path): leaf for path, leaf in jax.tree_util.tree_flatten_with_path(
         dict(stored) if isinstance(stored, Mapping) else stored)[0]}
@@ -75,12 +75,13 @@ def _stored_template(tree, stored):
     def asked(path, node):
         if not _held_apart(node):
             return node
-        if _packed(node) and not isinstance(node.words, jax.ShapeDtypeStruct) and _names(path) not in within:
+        leaf = placement_leaf(node)
+        if _packed(node) and not isinstance(leaf, jax.ShapeDtypeStruct) and _names(path) not in within:
             return node
         found = held.get((*_names(path), "form"))
         own = (len(node.form),) if _packed(node) else tuple(np.shape(node.form))
         form = jax.ShapeDtypeStruct(own if found is None else tuple(found.shape), np.uint8,
-                                    sharding=digest_placement(node.words))
+                                    sharding=digest_placement(leaf))
         return record_of(node, form) if _packed(node) else dataclasses.replace(node, form=form)
 
     return jax.tree_util.tree_map_with_path(asked, tree, is_leaf=_held_apart)

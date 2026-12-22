@@ -58,7 +58,16 @@ from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
 from dew.nn.kernels import combined, formats, generation, selection, targets, xla_products
-from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, MxFp8, NvFp4, NvFp4Block, TernaryWeights
+from dew.nn.kernels.formats import (
+    PACKED_FORMATS,
+    WORD_PACKED_FORMATS,
+    Bf16Window,
+    MxFp8,
+    MxFp8Bank,
+    NvFp4,
+    NvFp4Block,
+    TernaryWeights,
+)
 from dew.nn.kernels.gemm_xla import (
     Transposed,
     XlaConfig,
@@ -154,7 +163,7 @@ def _formed_alone(epilogue, out_dtypes, beside) -> bool:
     return out_dtypes is None and not beside and stated_forms(epilogue) is not None
 
 
-def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
+def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | MxFp8Bank,
          group_sizes: jax.Array | np.ndarray | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
          out_dtypes: tuple | None = None, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
@@ -186,7 +195,12 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     lhs, prologue, applied, refused = _packed_call(rhs, lhs, prologue, (applied, applied_name), group_sizes, (
         transpose_rhs, paired, prologue_meaning, out_dtypes, beside, selected, summed_as, gather))
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
-    if isinstance(rhs, PACKED_FORMATS):
+    rhs, layer, mx_out = _mxfp8_served(
+        lhs, rhs, group_sizes, refused, compute=compute, precision=precision, epilogue=epilogue,
+        out_dtype=out_dtype, layer=layer, gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu)
+    if mx_out is not None:
+        return mx_out
+    if isinstance(rhs, WORD_PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
                             layer=layer, gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu)
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
@@ -646,12 +660,32 @@ def _packed_takes(refused: tuple) -> bool:
                for given in refused)
 
 
+def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, epilogue: Hook,
+                  out_dtype, layer, gather, scatter, interpret_on_cpu: bool) -> tuple:
+    """Route `MxFp8Bank` through the single shared `mxfp8_grouped.project_or_decode` adapter: returns
+    `(rhs, layer, out)` directly when packed grouped execution ran, `(decoded, None, None)` when decoded for
+    ordinary `gemm`, or `(rhs, layer, None)` unchanged for any other matrix."""
+    if not isinstance(rhs, MxFp8Bank):
+        return rhs, layer, None
+    from dew.nn.kernels import mxfp8_grouped
+
+    compute_dt = jnp.dtype(lhs.dtype if compute is None else compute)
+    scatter_idx = None if isinstance(scatter, combined.Combined) else scatter
+    direct = (group_sizes is not None and epilogue.fn is None and _packed_takes(refused)
+              and not isinstance(scatter, combined.Combined))
+    projected, ran = mxfp8_grouped.project_or_decode(
+        lhs, rhs, group_sizes if direct else None, compute=compute_dt, precision=precision,
+        layer=layer, gather=gather, scatter=scatter_idx if direct else None, out_dtype=out_dtype,
+        interpret=interpret_on_cpu)
+    return (rhs, layer, projected) if ran else (projected, None, None)
+
+
 def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, refused: tuple, *,
                  epilogue: Hook, out_dtype, layer, gather, scatter, interpret_on_cpu: bool) -> jax.Array:
-    """`gemm` of a packed weight matrix (`NvFp4`, `TernaryWeights`: its fp32 sums times its scale, frozen;
-    `Bf16Window`: its decoded weights' fp32 sums), its epilogue on them in XLA before the one rounding, its
-    rows scattered as any, one output; none of `refused` (a transposed matrix, a prologue, its side operands,
-    a pair, a prologue's JVP, several outputs) given."""
+    """`gemm` of a word-packed weight matrix (`NvFp4`, `TernaryWeights`: its fp32 sums times its scale,
+    frozen; `Bf16Window`: decoded fp32 sums), its epilogue on them in XLA before the one rounding, its rows
+    scattered as any, one output; none of `refused` (a transposed matrix, a prologue, its side operands, a
+    pair, a prologue's JVP, several outputs) given."""
     if not _packed_takes(refused):
         raise ValueError("a packed matrix's product takes no prologue, pair, transposed matrix or several "
                          "outputs")
@@ -662,11 +696,13 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
         # A window reaches here only where it takes the call, gather and layer none (`_window_served`).
         summed = window_product(lhs, matrix, group_sizes, out_dtype=jnp.float32,
                                 interpret_on_cpu=interpret_on_cpu)
-    else:
+    elif isinstance(matrix, TernaryWeights):
         if gather is not None or layer is not None:
             raise ValueError(f"{type(matrix).__name__} product in gemm does not take gather or layer")
         summed = ternary_weight_product(lhs, matrix, group_sizes, quantize_activations=False,
                                         out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
+    else:
+        raise TypeError(f"unsupported packed format in _packed_gemm: {type(matrix).__name__}")
     if epilogue.fn is not None:
         arrays, axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
         sizes = jnp.asarray([summed.shape[0]], jnp.int32) if group_sizes is None else group_sizes

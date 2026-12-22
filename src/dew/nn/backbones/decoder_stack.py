@@ -122,9 +122,15 @@ def _apart(held: dict) -> tuple[dict, dict]:
     for path, leaf in flatten_dict(held).items():
         (host if on_host(leaf) else device)[path] = leaf
     hosted, in_place = unflatten_dict(host), unflatten_dict(device)
+    from dew.nn.dense import QUANTIZATION
+
     params = in_place.get('params')
-    if params is not None and holds_experts(params):
-        in_place = {**in_place, **experts_apart({'params': params})}
+    quant = in_place.get(QUANTIZATION)
+    if (params is not None or quant is not None) and holds_experts(params or {}, quant):
+        source = {'params': params or {}}
+        if quant is not None:
+            source[QUANTIZATION] = quant
+        in_place = {**in_place, **experts_apart(source)}
     return hosted, in_place
 
 
@@ -1086,9 +1092,11 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     # narrow copies never follow a scan's constants. A fetched run's kernels lie in host memory, of which
     # each iteration fetches its layer's alone (`fetched`): handed whole, every iteration would copy every
     # layer's to the device.
+    from dew.nn.dense import QUANTIZATION
+
     experts = (decode and not train and not quantized and not fetching
                and not run.is_mutable_collection('params')
-               and holds_experts(run.variables.get('params', {})))
+               and holds_experts(run.variables.get('params', {}), run.variables.get(QUANTIZATION)))
     whole = tuple(name for name, held in ((LAYER_ROWS, rows), (BANKED_EXPERTS, experts)) if held)
     # A decode carries the run's cache whole, each layer reading and writing its keys and values where the
     # bank holds them, a step's tokens at their slots alone (a paged pool's at their layer, page and offset;
@@ -1154,8 +1162,10 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
                        split_rngs={True: True}, length=repeats, metadata_params={nn.PARTITION_NAME: None},
                        check_constancy_invariants=not decode and run.is_initializing())
     if experts:
-        # The expert kernels moved out of the scanned params into the collection it broadcasts.
-        scanning = nn.map_variables(scanning, ('params', BANKED_EXPERTS), init=False, mutable=False,
+        # The expert kernels moved out of scanned params / QUANTIZATION into the broadcast collection.
+        moved_cols = (('params', QUANTIZATION, BANKED_EXPERTS)
+                      if QUANTIZATION in run.variables else ('params', BANKED_EXPERTS))
+        scanning = nn.map_variables(scanning, moved_cols, init=False, mutable=False,
                                     trans_in_fn=experts_apart)
     return scanning(run, x, (jnp.arange(repeats), read_rows))[0]
 
