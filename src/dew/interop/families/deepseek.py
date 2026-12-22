@@ -40,7 +40,6 @@ from dew.interop.decoder_parts import (
     DEEPSEEK_ROUTES,
     DEFAULT_MAX_SEQ_LEN,
     MOE_NAMES,
-    NO_AUDIO,
     PLAIN_SPELLING,
     SERIALIZED_ENCODER_FIELDS,
     SERIALIZED_TEXT_FIELDS,
@@ -65,6 +64,7 @@ from dew.interop.decoder_parts import (
     refuse_export,
     spelled,
     translated,
+    wrapper_record,
     yarn_record,
 )
 from dew.interop.layouts import (
@@ -510,13 +510,10 @@ def _kimi_k25_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrappe
     width = record_int(text, 'emb_features')
     image = hf_config.get('image_token_id', hf_config.get('media_placeholder_token_id', 163605))
     video = hf_config.get('video_token_id')
-    return {'model_type': 'kimi_k25', 'text_model_type': text_type, 'text': text,
-            'tower': translate_moonvit_config(hf_config),
-            'projector': translate_moonvit_projector_config(hf_config, width),
-            'image_token_id': record_int({'image_token_id': image}, 'image_token_id'),
-            'tokens_per_image': None,
-            'video_token_id': None if video is None else record_int(hf_config, 'video_token_id'),
-            'extra_placeholder_ids': (), **NO_AUDIO}
+    return wrapper_record('kimi_k25', text, translate_moonvit_config(hf_config),
+                          translate_moonvit_projector_config(hf_config, width),
+                          record_int({'image_token_id': image}, 'image_token_id'), text_type=text_type,
+                          video=None if video is None else record_int(hf_config, 'video_token_id'))
 
 
 # DeepSeek V4's three attention kinds, each with the compressor it runs
