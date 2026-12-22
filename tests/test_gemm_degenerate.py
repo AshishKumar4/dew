@@ -461,3 +461,38 @@ def test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host():
     computed = [var for var in launch.invars if not isinstance(var, jcore.Literal) and var not in given]
     assert not computed, computed
 
+
+
+def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
+    """XLA's ragged dot reading each group's `[width, depth]` matrix (`xla_ragged_dot(transposed=True)`)
+    contracts the depth where it lies: the product of the matrices swapped first, bit for bit, and a grouped
+    GEMM's training step on its reference route lowered for a TPU forms no transpose of a matrix stack, which
+    XLA:TPU, compiling a reference as written (its simplifier off), lowers none of (row 12127: the input
+    gradient's matrices swapped first raised UNIMPLEMENTED HLO transpose on a v5e)."""
+    from gemm_matrix import AXES, REFERENCE, _call, _mesh, _spec
+    from jax.extend.mlir import ir
+    from reference_error import with_gradients
+
+    from dew.nn.kernels.lowered import read_operations
+
+    rng = np.random.default_rng(12127)
+    rows, matrices = (jnp.asarray(rng.normal(size=shape), jnp.float32) for shape in ((12, 8), (3, 6, 8)))
+    sizes = jnp.asarray([5, 0, 7], jnp.int32)
+    np.testing.assert_array_equal(xla_products.xla_ragged_dot(rows, matrices, sizes, transposed=True),
+                                  xla_products.xla_ragged_dot(rows, jnp.swapaxes(matrices, 1, 2), sizes))
+
+    case = dict(zip(AXES["gemm"], ("v5e", "mosaic", "grouped", "n-major", "row-scale", "bfloat16"),
+                    strict=True))
+    with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
+        lowered = jax.jit(with_gradients(_call(case, REFERENCE))).trace(*_spec(case)).lower(
+            lowering_platforms=("tpu",))
+
+    def stack_transposed(operation) -> str | None:
+        # A transpose of a stack of matrices, its operand's type where it is one.
+        if operation.name != "stablehlo.transpose":
+            return None
+        operand = ir.RankedTensorType(operation.operands[0].type)
+        return str(operand) if operand.rank == 3 else None
+
+    swapped = read_operations(lowered, stack_transposed)
+    assert not swapped, swapped

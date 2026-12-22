@@ -1701,9 +1701,8 @@ def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, 
             lhs_val = dataclasses.replace(lhs, codes=lhs_codes, scales=lhs_scales).decoded(decoded)
             mat_val = dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales).decoded(decoded)
             values = lhs_val if not gather_arg else lhs_val[gather_arg[0]]
-            summed = xla_products.xla_ragged_dot(values, jnp.swapaxes(mat_val, 1, 2), sizes,
-                                                 precision=jax.lax.Precision.DEFAULT,
-                                                 preferred_element_type=jnp.float32)
+            summed = xla_products.xla_ragged_dot(values, mat_val, sizes, precision=jax.lax.Precision.DEFAULT,
+                                                 preferred_element_type=jnp.float32, transposed=True)
             return _finished(summed, side_args, finish, dtypes, hooks.out_forms)
 
         def mosaic(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest, interpret):

@@ -184,9 +184,12 @@ def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
 
 
 def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, *,
-                   precision: PrecisionLike = None,
-                   preferred_element_type: Dtype | None = None) -> jax.Array:
-    """`jax.lax.ragged_dot` as every backend runs it alike.
+                   precision: PrecisionLike = None, preferred_element_type: Dtype | None = None,
+                   transposed: bool = False) -> jax.Array:
+    """`jax.lax.ragged_dot` as every backend runs it alike: each group's rows times its `[depth, width]`
+    matrix, or its `[width, depth]` one where `transposed`, contracted where it lies (`xla_dot`'s), no
+    transpose of it formed: XLA:TPU, compiling a reference as written (its simplifier off), lowers no
+    standalone transpose of a matrix stack (row 12127).
 
     A 16-bit product is exact at any precision, and XLA's TPU ragged-dot
     kernel refuses 16-bit operands at HIGHEST ("Bad lhs type"), so two of
@@ -207,7 +210,7 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
     grouped = jnp.arange(tokens.shape[0], dtype=index_dtype)[:, None] < jnp.sum(
         group_sizes, dtype=index_dtype
     )
-    product = ragged_product(tokens, kernel, group_sizes, precision=precision)
+    product = ragged_product(tokens, kernel, group_sizes, precision=precision, transposed=transposed)
     out = accumulated(product, jnp.where(grouped, tokens, 0), kernel, group_sizes,
                       preferred_element_type=preferred_element_type)
     return jnp.where(grouped, out, 0)
@@ -217,16 +220,22 @@ _GROUPED_ROWS = jax.lax.RaggedDotDimensionNumbers(
     dot_dimension_numbers=(((1,), (1,)), ((), ())), lhs_ragged_dimensions=(0,), rhs_group_dimensions=(0,))
 """`jax.lax.ragged_dot`'s own: each group's rows of `[rows, depth]` times its `[depth, width]` matrix."""
 
+_GROUPED_ROWS_TRANSPOSED = jax.lax.RaggedDotDimensionNumbers(
+    dot_dimension_numbers=(((1,), (2,)), ((), ())), lhs_ragged_dimensions=(0,), rhs_group_dimensions=(0,))
+"""Each group's rows of `[rows, depth]` times its `[width, depth]` matrix, contracted along the depth it
+holds last."""
+
 
 def ragged_product(values: jax.Array, matrices: jax.Array, group_sizes: jax.Array, *,
-                   precision: PrecisionLike = None) -> Callable[..., jax.Array]:
+                   precision: PrecisionLike = None, transposed: bool = False) -> Callable[..., jax.Array]:
     """`jax.lax.ragged_dot_general` bound for `values` times `matrices` (`product(values, matrices,
     group_sizes, preferred_element_type=...)`): its grouped rows, `precision`, and its output placed where an
     Explicit mesh axis places its operands (`ragged_placement`): JAX infers no placement for a ragged dot
     there (row 12401). A partial of the primitive itself, which `precision.accumulated` reads as a ragged
     dot, its group sizes counted, not multiplied (row 12460)."""
-    placed = ragged_placement(((values, 0), (matrices, -1)), group_sizes)
-    return functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=_GROUPED_ROWS,
+    placed = ragged_placement(((values, 0), (matrices, 1 if transposed else -1)), group_sizes)
+    numbers = _GROUPED_ROWS_TRANSPOSED if transposed else _GROUPED_ROWS
+    return functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=numbers,
                              precision=precision, out_sharding=placed)
 
 

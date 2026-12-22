@@ -114,7 +114,10 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         rhs = layer_of(rhs)
         paired = None if paired is None else layer_of(paired)
     given = (rhs, *(() if paired is None else (paired,)), *beside, *(matrix for _, matrix in chained))
-    matrices = tuple(jnp.swapaxes(each, 1, 2) if transpose_rhs else each for each in given)
+    # A transposed read's matrices as given, `[groups, width, depth]`, each ragged dot contracting the depth
+    # where it lies (`xla_ragged_dot`'s `transposed`); the portable projection's swapped first.
+    matrices = tuple(jnp.swapaxes(each, 1, 2) if transpose_rhs and compute is not None else each
+                     for each in given)
     rows = ((lhs, *(each for each, _ in chained)) if chained else (lhs,) * len(matrices) if joined is None
             else (lhs, joined))
     epilogue = mosaic_gpu.joined_sum if joined is not None else epilogue
@@ -147,7 +150,8 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
                                                  precision=precision, preferred_element_type=target))
             else:
                 accs.append(xla_products.xla_ragged_dot(product, each.astype(lhs.dtype), group_sizes,
-                                                        precision=precision, preferred_element_type=wide))
+                                                        precision=precision, preferred_element_type=wide,
+                                                        transposed=transpose_rhs))
         accs = tuple(accs)
     accs = (functools.reduce(jnp.add, accs),) if chained else accs
     outs = accs if epilogue is None else as_tuple(epilogue(*accs, *epilogue_arrays))
