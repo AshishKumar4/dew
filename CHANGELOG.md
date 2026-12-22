@@ -25,6 +25,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   alone, its gradient still summed and reduce-scattered in fp32: the master gathered beside it, which no
   forward read, was a collective XLA kept (a 12-layer block's attention and feed-forward masters, whole in
   fp32, every step).
+- An adapter over projections or expert banks a load serves packed (`packed_weights`: NVFP4, ternary or
+  bfloat16-window codes) binds its factors to each packed matrix's shape, adds its update beside the packed
+  product, trains, saves and loads as over dense weights, the codes left as they are; merging it into them
+  is refused by name.
 - `LoRA.trained` (`--lora.trained`, PEFT's `modules_to_save`) trains modules of the base whole beside
   the factors (a head, a looped decoder's `loop_bridge`): they train, merge, record, save under their own
   names with `modules_to_save` in the config, and load back. An adapter adapts an expert bank
@@ -37,8 +41,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   expert banks too: an adapter adapts them, saves each expert's factors under its own PEFT names, and counts
   their work at each token's chosen experts. Shards of an n-gram table an adapter trains whole
   (`--lora.trained shard_2`) step under AdamW, as the table would, and sum their gradient at their master's
-  width over a bfloat16 table. An adapter over a bank served packed (`packed_weights`) is refused by name,
-  whether it adapts the bank or trains some of its experts whole.
+  width over a bfloat16 table. Training some of a bank's experts whole where a load serves the bank packed
+  (`packed_weights`) is refused by name: no step trains its codes.
 - `AdapterSet` serves adapters over expert banks: each routed token takes its own row's adapter's factors of
   its expert, and the experts that adapter trains whole.
 - A speculative block's verify steps a recurrent layer (a gated delta net, Kimi delta attention, Mamba-2)
