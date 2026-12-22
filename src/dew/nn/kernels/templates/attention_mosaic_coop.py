@@ -2,6 +2,7 @@
 and exchange weights/cotangents through shared memory."""
 
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -51,14 +52,30 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
 )
 
 
-def coop_products(family: mosaic.Family, config: BackwardTiles, width: int) -> tuple | None:
+class CoopGeometry(NamedTuple):
+    """A shared-keys program's (`_coop_launch`) channel plan (`coop_geometry`): each consumer's `columns`
+    share of the head, whose dK and dV it adds whole, and the `dq_chunk` strip of that share each of its dQ
+    adds takes whole (`dq_strip_width`)."""
+
+    columns: int
+    dq_chunk: int
+
+
+def coop_geometry(family: mosaic.Family, consumers: int, width: int, dtype) -> CoopGeometry:
+    """The one channel plan of a shared-keys program that its launch's adds, scratch and staging
+    (`_coop_launch`, `coop_products`, `coop_staging`) and its rotary admission (`coop_dq_spans`,
+    `attention_mosaic_scores.backward_rotary_ownership`) read."""
+    columns = width // consumers
+    return CoopGeometry(columns, dq_strip_width(family, columns, dtype))
+
+
+def coop_products(family: mosaic.Family, config: BackwardTiles, columns: int) -> tuple | None:
     """Product scratch tuple for `_coop_launch` on consumer-issued scoped-product families (`tcgen05.chunks`),
     else None: each consumer holds two concurrent `(block_q, block_k / consumers)` score tiles (`S`, `dP`) in
-    `together`, persistent `(block_k, width / consumers)` `dK`/`dV` accumulators in `sums`, and one fresh
-    `(block_q, width / consumers)` `dQ` accumulator in `tmem`."""
+    `together`, persistent `(block_k, columns)` `dK`/`dV` accumulators in `sums`, and one fresh
+    `(block_q, columns)` `dQ` accumulator in `tmem`, `columns` a consumer's share (`coop_geometry`)."""
     if not scopes_products(family) or family.places_on_role:
         return None
-    columns = width // config.consumers
     keys = config.block_k // config.consumers
     return (config.consumers, (columns,), (), (), (columns, columns), (keys, keys))
 
@@ -68,7 +85,7 @@ def coop_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtype
                  ) -> tuple[int, int, tuple[list, dict]]:
     """Budget shared keys once, then fit query statistics in the remaining ring storage."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
-    columns = width // consumers
+    columns = coop_geometry(family, consumers, width, dtype).columns
     chunk = stores.staged_columns(columns, (jnp.float32,))
     # A dedicated producer can hold douts one deep and spend the saved tile on overlapping dQ adds.
     buffers = 1
@@ -110,11 +127,11 @@ def coop_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtype
 def _share_scores(walk: _Backward, share: int | jax.Array, resident: tuple, rows_of, coords_of, whole,
                   index, slots, *, masked: bool | None, whole_operands: bool = False) -> tuple:
     """Consumer `share`'s scores of query tile `index` over its share of the resident keys and values
-    (`_tile_scores`, `[bq, bk / consumers]`, `whole_operands` as it takes them), and the shares it reads
-    and writes: its keys' `pl.ds` of the block, its columns' of the head, and the tile's first query."""
+    (`_tile_scores`, `[bq, bk / consumers]`, `whole_operands` as it takes them), and the shares it reads:
+    its keys' `pl.ds` of the block and the tile's first query."""
     k_smem, v_smem = resident
-    tiles, consumers = walk.program.tiles, walk.consumers
-    keys, columns = tiles.block_k // consumers, k_smem.shape[-1] // consumers
+    tiles = walk.program.tiles
+    keys = tiles.block_k // walk.consumers
     q_first = index * tiles.block_q
     own = pl.ds(share * keys, keys)
     coords = functools.partial(coords_of, q_first, read=walk.places_read(masked=masked))
@@ -122,17 +139,20 @@ def _share_scores(walk: _Backward, share: int | jax.Array, resident: tuple, rows
                           (k_smem.at[own], v_smem.at[own]),
                           rows_of(slots, q_first), coords, whole(index), (tiles.block_q, keys),
                           masked=masked, whole_operands=whole_operands)
-    return scores, own, pl.ds(share * columns, columns), q_first
+    return scores, own, q_first
 
 
 def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchanged, rows_of, coords_of,
-               whole, add_dq, exchange: mosaic.Exchange, refill_names: tuple[str, ...], index, slots, carry,
-               accumulators, *, overlap_douts: bool = False, masked: bool | None = None):
-    """Shared-keys consumer step for query tile `index` (exchanging weights/cotangents across warpgroups)."""
+               whole, add_dq, exchange: mosaic.Exchange, refill_names: tuple[str, ...], columns: int,
+               dq_chunk: int, index, slots, carry, accumulators, *, overlap_douts: bool = False,
+               masked: bool | None = None):
+    """Shared-keys consumer step for query tile `index` (exchanging weights/cotangents across warpgroups),
+    adding dQ over its share's `columns` in `dq_chunk` strips (`coop_geometry`)."""
     k_smem = resident[0]
     family = walk.program.family
-    (narrowed, part), own, mine, q_first = _share_scores(walk, share, resident, rows_of, coords_of, whole,
-                                                         index, slots, masked=masked)
+    mine = pl.ds(share * columns, columns)
+    (narrowed, part), own, q_first = _share_scores(walk, share, resident, rows_of, coords_of, whole,
+                                                   index, slots, masked=masked)
     q_slot, do_slot = slots["queries"], slots["douts"]
     weights_ref, cotangents_ref = exchanged.at[0], exchanged.at[1]
     exchange.claim()
@@ -140,9 +160,8 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
         family.staged(narrowed, weights_ref.at[:, own])
         family.staged(part, cotangents_ref.at[:, own])
     exchange.publish()
-    dq_chunk = dq_strip_width(family, mine.size, q_slot.dtype)
     accumulators = staged_products(walk, accumulators, (weights_ref, cotangents_ref), (q_slot, do_slot),
-                                   (cotangents_ref, k_smem, mine.size, dq_chunk), add_dq, q_first, slots,
+                                   (cotangents_ref, k_smem, columns, dq_chunk), add_dq, q_first, slots,
                                    refill_names, looped=False, whole=mine, overlap_douts=overlap_douts)
     if family.products_overlap:
         family.settled(0)
@@ -150,13 +169,16 @@ def _coop_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchang
 
 
 def _sixteen_step(walk: _Backward, share: int | jax.Array, resident: tuple, exchanged, exponents, rows_of,
-                  coords_of, whole, add_dq, exchange: mosaic.Exchange, refill_names: tuple[str, ...], index,
-                  slots, carry, accumulators, *, overlap_douts: bool = False, masked: bool | None = None):
-    """Shared-keys fp16 consumer step exchanging per-share running exponents and two-part operands."""
+                  coords_of, whole, add_dq, exchange: mosaic.Exchange, refill_names: tuple[str, ...],
+                  columns: int, dq_chunk: int, index, slots, carry, accumulators, *,
+                  overlap_douts: bool = False, masked: bool | None = None):
+    """Shared-keys fp16 consumer step exchanging per-share running exponents and two-part operands, adding
+    dQ over its share's `columns` in `dq_chunk` strips (`coop_geometry`)."""
     k_smem = resident[0]
     family, tiles, consumers = walk.program.family, walk.program.tiles, walk.consumers
-    operands, own, mine, q_first = _share_scores(walk, share, resident, rows_of, coords_of, whole, index,
-                                                 slots, masked=masked, whole_operands=True)
+    mine = pl.ds(share * columns, columns)
+    operands, own, q_first = _share_scores(walk, share, resident, rows_of, coords_of, whole, index,
+                                           slots, masked=masked, whole_operands=True)
     q_slot, do_slot = slots["queries"], slots["douts"]
     exchange.claim()
     with family.staged_together():
@@ -183,9 +205,8 @@ def _sixteen_step(walk: _Backward, share: int | jax.Array, resident: tuple, exch
             family.settled(0)
         for name in released:
             slots.release(name)
-    dq_chunk = dq_strip_width(family, mine.size, q_slot.dtype)
     add_dq_strips(
-        k_smem, mine.size, dq_chunk,
+        k_smem, columns, dq_chunk,
         lambda rhs, cols: _parts_dq(walk, (exchanged.at[2], exchanged.at[3]), rhs,
                                     (tiles.block_q, cols), joined[1]),
         add_dq, q_first, whole=mine)
@@ -212,9 +233,8 @@ def _load_shared_kv(family: mosaic.Family, k_ref, v_ref, k_smem, v_smem, loads, 
 
 def coop_dq_spans(family: mosaic.Family, consumers: int, width: int, dtype) -> tuple[tuple[int, int], ...]:
     """Logical `(first_col, count)` channel strips each consumer adds whole in `_coop_launch`."""
-    cols = width // consumers
-    tile_w = min(cols, dq_strip_width(family, cols, dtype))
-    return tuple((col, tile_w) for col in range(0, width, tile_w))
+    dq_chunk = coop_geometry(family, consumers, width, dtype).dq_chunk
+    return tuple((col, dq_chunk) for col in range(0, width, dq_chunk))
 
 
 def _coop_add_rotated(family: mosaic.Family, consumers: int, index, tile: jax.Array, ref, smem, *,
@@ -283,7 +303,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
     program, consumers = walk.program, walk.consumers
     family = program.family
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
-    columns = width // consumers
+    columns, dq_chunk = coop_geometry(family, consumers, width, query.dtype)
     q_steps = queries // block_q
     leaves, treedef = jax.tree.flatten((spans, query_rotary, key_rotary))
     # dK's and dV's zeros one ref of both, the program's views and the host's read of one grouping.
@@ -331,10 +351,10 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
             if exponents:
                 step = functools.partial(_sixteen_step, walk, index, (k_smem, v_smem), exchanged,
                                          exponents[0], rows_of, coords_of, whole, add_dq, exchange,
-                                         release_names, overlap_douts=overlap_douts)
+                                         release_names, columns, dq_chunk, overlap_douts=overlap_douts)
             else:
                 step = functools.partial(_coop_step, walk, index, (k_smem, v_smem), exchanged, rows_of,
-                                         coords_of, whole, add_dq, exchange, release_names,
+                                         coords_of, whole, add_dq, exchange, release_names, columns, dq_chunk,
                                          overlap_douts=overlap_douts)
 
             segments = functools.partial(program.segmented, step, run)
@@ -361,7 +381,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
 
     stages = min(program.tiles.stages, q_steps)
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
-    products = coop_products(family, program.tiles, width)
+    products = coop_products(family, program.tiles, columns)
     tmem = family.product_columns(products) if products is not None else 0
     stats_streamed, out_buffers, (scoped, rings) = coop_staging(
         family, program.tiles, width, query.dtype, stages, reduced=reduced, products=products)

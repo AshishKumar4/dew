@@ -628,9 +628,10 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
                         for b in assembled.binaries(vag_exe)]
         want_vag = {"dew_gmm", "dew_tgmm"}
         if sparse:
-            want_vag |= {"mixed_anchored_shift", "mixed_anchored_shift_reverse",
+            want_vag |= {"mixed_anchored_shift", "mixed_anchored_tile_betas",
                          "mixed_anchored_bgrad", "mixed_anchored_swgrad"}
         assert want_vag <= vag_calls, (vag_calls, list(vag_routes))
+        assert "mixed_anchored_shift_reverse" not in vag_calls, vag_calls
         assert not any(name.startswith("mixed_anchored_adapted") for name in vag_calls), vag_calls
         # Qualify adapter dB launch at default precision: both matrix operands (`signature[0][1:3]`, after
         # stacked group tables) stay BF16 on tensor cores rather than promoting to FP32 / XLA (row 18028).
@@ -775,9 +776,10 @@ def _check_width576_sparse_fallback_avoided(training_step, forward, specs, n: in
 
 
 def _check_sparse_reverse_single_pass(rows: int) -> None:
-    """Row 18799: 6-source, width-2560, 64-knot sparse packed `ResidualReads` reverse emits its tile outputs
-    during the single reduction walk (one `TableMix.fold` in forward and one in reverse, never two in
-    reverse), compiles unspilled on `sm103` with BF16 `dew_tgmm` dB, and matches float64 gradients."""
+    """Rows 18799, 19479: 6-source, width-2560, 64-knot sparse packed `ResidualReads` reverse folds its knots
+    once, in the shared source pullback's tile betas (`mixed_anchored_tile_betas`: one `TableMix.fold` in
+    forward and one in reverse, never two in reverse, no `mixed_anchored_shift_reverse` walk), compiles
+    unspilled on `sm103` with BF16 `dew_tgmm` dB, and matches float64 gradients."""
     from dew.nn import attention_residuals
     from dew.nn.kernels.templates import rows as row_templates
 
@@ -807,24 +809,26 @@ def _check_sparse_reverse_single_pass(rows: int) -> None:
         return jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8), has_aux=True)(
             leaves, at, queries, starts, bias, identities, keys, adapter_a, adapter_b)
 
-    rev_fold_calls = 0
-    in_rev_walk = False
+    # Each reverse knot walk's folds, counted as its tile betas trace (one walk a traced tile body).
+    reverse_folds: list[int] = []
+    in_reverse = False
     real_fold = row_templates.TableMix.fold
     real_row_walk = row_templates.row_walk
 
     def counting_row_walk(*args, **kwargs):
-        nonlocal in_rev_walk
-        is_rev = kwargs.get("name") == "mixed_anchored_shift_reverse"
-        prev, in_rev_walk = in_rev_walk, in_rev_walk or is_rev
+        nonlocal in_reverse
+        if kwargs.get("name") != "mixed_anchored_tile_betas":
+            return real_row_walk(*args, **kwargs)
+        reverse_folds.append(0)
+        prev, in_reverse = in_reverse, True
         try:
             return real_row_walk(*args, **kwargs)
         finally:
-            in_rev_walk = prev
+            in_reverse = prev
 
     def counting_fold(self, initial, body):
-        nonlocal rev_fold_calls
-        if in_rev_walk:
-            rev_fold_calls += 1
+        if in_reverse:
+            reverse_folds[-1] += 1
         return real_fold(self, initial, body)
 
     with (jax.default_matmul_precision("default"), generation.assumed("sm103"), refusals.scope(),
@@ -832,8 +836,7 @@ def _check_sparse_reverse_single_pass(rows: int) -> None:
         mp.setattr(row_templates, "row_walk", counting_row_walk)
         mp.setattr(row_templates.TableMix, "fold", counting_fold)
         jax.make_jaxpr(sparse_step)(*specs_6)
-    assert rev_fold_calls == 1, (
-        f"expected 1 single-pass reverse TableMix.fold in mixed_anchored_shift_reverse, got {rev_fold_calls}")
+    assert reverse_folds and all(folds == 1 for folds in reverse_folds), reverse_folds
     with jax.default_matmul_precision("default"), generation.assumed("sm103"), refusals.scope():
         low = lowered_for(sparse_step, specs_6, "sm103")
         raw = kernel_calls(low, unrun=True)
@@ -841,25 +844,13 @@ def _check_sparse_reverse_single_pass(rows: int) -> None:
         assert not refusals.misses()
         bins = [(b.kernel.split("__")[0], b.registers, b.spills, b.frame) for b in assembled.binaries(exe)]
     names = {call.name.split("__")[0] for call in raw}
-    assert {"mixed_anchored_shift", "mixed_anchored_shift_reverse", "dew_gmm", "dew_tgmm"} <= names, names
+    assert {"mixed_anchored_shift", "mixed_anchored_tile_betas", "dew_gmm", "dew_tgmm"} <= names, names
+    assert "mixed_anchored_shift_reverse" not in names, names
     assert any(call.name.split("__")[0] == "dew_tgmm"
                and any(op[0][-1] == width for op in call.signature[1])
                and call.signature[0][1][1] == "bf16" and call.signature[0][2][1] == "bf16"
                for call in raw), raw
     assert bins and not any(spills or frame for _, _, spills, frame in bins), bins
-    # Row 18799: fused single-pass sparse reverse budgets simultaneous reduction sums + emitted outputs
-    # (`_row_walk_vectors(..., fused_outputs=True)`) and skips unused SMEM staging.
-    from dew.nn.kernels import adapted_read
-
-    _, rev_walk = adapted_read._sparse_walk_specs(
-        7, 6, (jnp.bfloat16,) * 7, jnp.bfloat16, extra_state=False)
-    with generation.assumed("sm103"):
-        disjoint_v = row_templates._row_walk_vectors(rev_walk, fused_outputs=False)
-        fused_v = row_templates._row_walk_vectors(rev_walk, fused_outputs=True)
-        fused_plan = row_templates._row_plan(width, rev_walk, kept=6, mosaic=True, fused_outputs=True)
-    assert fused_v > disjoint_v and fused_plan is not None and fused_plan.vectors == fused_v, (
-        fused_v, disjoint_v, fused_plan)
-    assert fused_plan.staged == 0, fused_plan
     _check_sparse_reverse_parity(n)
 
 
@@ -1008,7 +999,7 @@ def test_a_packed_anchored_departure_on_an_explicit_sequence_mesh_and_adapted_wa
 def _check_bf16_partial_and_sparse_wide_parity() -> None:
     """Verify BF16 `Partial(state, anchor)` offset parity in `_packed_shift` (rounded to BF16 before widening,
     matching `mixed_sources._taken`/`_whole`) and wide FP32 adapter intermediate parity in
-    `_sparse_anchored_shift` for both `state=None` (FP32 output) and `state=bf16` (row 17943)."""
+    `_sparse_anchored_forward` for both `state=None` (FP32 output) and `state=bf16` (row 17943)."""
     from dew.nn import attention_residuals
     from dew.nn.kernels import adapted_read
     from dew.nn.pass_rules import PassReads, TimeReads, knot_weights

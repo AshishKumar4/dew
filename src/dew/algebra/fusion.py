@@ -706,19 +706,14 @@ def _variable(atom: jcore.Var | jcore.Literal | None) -> TypeGuard[jcore.Var]:
 
 def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None
              ) -> tuple[tuple[Region, ...], list[Written]]:
-    """The products `fused_program` weighs, and the attention/recurrence calls that claim the others.
-    Layer planning uses the same claims for its report rather than recognizing those calls twice."""
-    front = _front(index, choice_context(_base))
-    return tuple(_outside(index, {place for region in front for place in region.places})), front
-
-
-def _front(index: Index, base: tuple[Hashable, Hashable]) -> list[Written]:
-    """The attention and recurrence regions `recognize` writes as Dew's calls in `index`'s body, weighed
-    before its product regions (`fused_program`)."""
+    """The products `fused_program` weighs, and the attention/recurrence calls that claim the others: the
+    regions `recognize` writes as Dew's calls, weighed before the products. Layer planning uses the same
+    claims for its report rather than recognizing those calls twice."""
     from dew.algebra import recognize
 
-    families = (*recognize.ATTENTION, *recognize.RECURRENCES)
-    return recognize.recognized(index.jaxpr, index, families, _base=base)
+    front = recognize.recognized(index.jaxpr, index, (*recognize.ATTENTION, *recognize.RECURRENCES),
+                                 _base=choice_context(_base))
+    return tuple(_outside(index, {place for region in front for place in region.places})), front
 
 
 def _outside(index: Index, held: set[int]) -> Iterator[Region]:

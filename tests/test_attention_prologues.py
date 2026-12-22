@@ -921,7 +921,6 @@ def test_backward_rotary_pullback_fused_interpreted_matches_float64():
     trailing+after, `d256` `tcgen05.keys.pair64` partial 48-pair on `sm103`, `d256` `sm80` shared-key
     leading half-width RoPE, `query_only`, and `angles_live` fallback) asserts absorption and matches eager
     float64 reference (check 1)."""
-    from dew.nn.kernels.templates.attention_route import rotary_pullback
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rotary_freqs
 
@@ -933,11 +932,6 @@ def test_backward_rotary_pullback_fused_interpreted_matches_float64():
     cos_24, sin_24 = rotary_freqs(jnp.arange(tokens), width, 10_000.0, rot_dim=48,
                                   partial_rotary_type="default", dtype=jnp.float32)
     norm_bf16 = RowNorm(epsilon=EPSILON, dtype="bfloat16", scale_offset=False, scale_after_cast=True)
-
-    sample_hk = _rotary_hooks(jnp.ones((1, width)), jnp.ones((1, width)), cos_part, sin_part,
-                              with_norm=False, span="leading", scale=None, after=None,
-                              norm=norm_bf16, dim=width, tok=tokens)
-    assert rotary_pullback(sample_hk.query, angles_live=True) is None
 
     cases = (
         ("sm103_fused_full", "sm103", cos_full, sin_full, False, "leading", None, None),
@@ -956,6 +950,16 @@ def test_backward_rotary_pullback_fused_interpreted_matches_float64():
                              scale=None, after=None, norm=norm_bf16, dim=width, tok=tokens)
         out["query_only"] = _run_interpreted_mosaic_rotary(
             q, k, v, qw, kw, dout, spans, hk_q, chip="sm103", query_only=True)
+        # Differentiated angles (`angles_live`) take the routed path, whose dQ, dK, dCos and dSin are held to
+        # the reference alongside the fused constant-angle launches above.
+        with _device(interpret=True, target=generation.gpu_target("sm103")):
+            def attended_loss(q_, k_, cos_, sin_):
+                hk = _rotary_hooks(qw, kw, cos_, sin_, with_norm=False, span="leading", scale=None,
+                                   after=None, norm=norm_bf16, dim=width, tok=tokens)
+                return jnp.sum(attention_route.attend(q_, k_, v, spans, hk).astype(jnp.float32)
+                               * dout.astype(jnp.float32))
+
+            out["angles_live"] = jax.grad(attended_loss, argnums=(0, 1, 2, 3))(q, k, cos_part, sin_part)
         return out
 
     def truth(q, k, v, qw, kw, dout):
@@ -972,7 +976,9 @@ def test_backward_rotary_pullback_fused_interpreted_matches_float64():
                                after=None, norm=ref_norm, dim=width, tok=tokens)
             return jnp.sum(template.reference(q_, k_, v, spans, hk).astype(wide) * dout.astype(wide))
 
-        out["query_only"] = jax.grad(ref_loss, argnums=0)(q, k, cos_part.astype(wide), sin_part.astype(wide))
+        cos_w, sin_w = cos_part.astype(wide), sin_part.astype(wide)
+        out["query_only"] = jax.grad(ref_loss, argnums=0)(q, k, cos_w, sin_w)
+        out["angles_live"] = jax.grad(ref_loss, argnums=(0, 1, 2, 3))(q, k, cos_w, sin_w)
         return out
 
     assert_as_exact(jax.jit(ours), jax.jit(truth), drawing(jnp.bfloat16, width, tokens),
@@ -1035,6 +1041,40 @@ def _check_rotary_compile_case(chip: str, heads: int, kv_heads: int, head_dim: i
     return None
 
 
+def _routed_backward_angle_tables(*, live: bool, tokens: int, width: int, heads: int) -> list[int]:
+    """Lower the routed `attention_route.attend` training backward of a full-RoPE call for compile-only
+    `sm103` (its Mosaic mainloop chosen), its angles differentiated (`live`) or constant, and return each
+    Mosaic backward launch's count of f32 `(1, tokens, 1, pairs)` angle operands."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.rope import rotary_freqs, rotation_prologue
+
+    spans = template.spans(tokens, tokens, ROWS, causal=True)
+    cos, _ = rotary_freqs(jnp.arange(tokens), width, 10_000.0, dtype=jnp.float32)
+    pairs = cos.shape[-1]
+
+    def step(q, k, v, cos_, sin_):
+        def loss(q_, k_, cos_l, sin_l):
+            hk = template.Hooks(query=rotation_prologue(cos_l, sin_l, width, tokens),
+                                key=rotation_prologue(cos_l, sin_l, width, tokens))
+            return jnp.sum(attention_route.attend(q_, k_, v, spans, hk).astype(jnp.float32) ** 2)
+
+        with generation.chosen(attention="template", attention_mainloop="mosaic"):
+            if live:
+                return jax.grad(loss, argnums=(0, 1, 2, 3))(q, k, cos_, sin_)
+            return jax.grad(lambda q_, k_: loss(q_, k_, cos_, sin_), argnums=(0, 1))(q, k)
+
+    operand = jax.ShapeDtypeStruct((ROWS, tokens, heads, width), jnp.bfloat16)
+    angles = jax.ShapeDtypeStruct(cos.shape, jnp.float32)
+    calls = kernel_calls(lowered_for(step, (operand, operand, operand, angles, angles), "sm103"), unrun=True)
+    backward = [call for call in calls
+                if call.name.split("__")[0].startswith(("attention_dq", "attention_dkv"))]
+    assert backward, (live, [call.name for call in calls])
+    return [sum(kind == "f32" and shape == (1, tokens, 1, pairs) for shape, kind in call.signature[0])
+            for call in backward]
+
+
 @COMPILES_ON_CPU
 def test_sm103_backward_absorbs_rotary_pullback_with_zero_spills():
     """Rows 18906, 19480: on compile-only B300 (`sm103`), full/partial `d128` (`attention_dkv_fused`, direct
@@ -1071,3 +1111,8 @@ def test_sm103_backward_absorbs_rotary_pullback_with_zero_spills():
         if found is not None:
             spilled.append(found)
     assert not spilled, "\n".join(f"{case} -> {bins}" for case, bins in spilled)
+    # Differentiated angles keep the routed Mosaic backward's stores free of the inverse rotation (their dCos
+    # and dSin pulled back in XLA): its launches read 4 fewer angle tables than the constant-angle call's.
+    constant, live = (_routed_backward_angle_tables(live=flag, tokens=tokens, width=128, heads=8)
+                      for flag in (False, True))
+    assert sum(constant) - sum(live) == 4, (constant, live)

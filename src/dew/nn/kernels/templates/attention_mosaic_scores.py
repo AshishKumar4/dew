@@ -433,7 +433,7 @@ def backward_rotary_ownership(op, ba, config: BackwardTiles, target,
                               q_spec: RotarySpec | None, k_spec: RotarySpec | None) -> tuple[bool, bool]:
     """Whether `config`'s backward stores legally own `dQ` (`q_spec`) and `dK` (`k_spec`) inverse-RoPE +
     scale pullbacks without cross-share splitting, sharing each schedule's store channel spans directly."""
-    from dew.nn.kernels.templates.attention_mosaic_coop import coop_dq_spans
+    from dew.nn.kernels.templates.attention_mosaic_coop import coop_dq_spans, coop_geometry
     from dew.nn.kernels.templates.attention_mosaic_dkv import dq_channel_spans
     from dew.nn.kernels.templates.attention_mosaic_fused import fused_dq_spans
     from dew.nn.kernels.templates.attention_mosaic_program import _width, bounding_keys, bundle_of
@@ -472,8 +472,8 @@ def backward_rotary_ownership(op, ba, config: BackwardTiles, target,
     if not op.query_only and k_spec is not None:
         if config.queries_first:
             if config.shared_keys:
-                cols = width // config.consumers
-                owns_k = all(owns_rotary(k_spec, family, (i * cols, cols)) for i in range(config.consumers))
+                columns = coop_geometry(family, config.consumers, width, dtype).columns
+                owns_k = all(owns_rotary(k_spec, family, (col, columns)) for col in range(0, width, columns))
             else:
                 owns_k = owns_rotary(k_spec, family, (0, width))
         else:

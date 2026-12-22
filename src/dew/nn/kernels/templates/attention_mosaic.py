@@ -57,7 +57,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.attention_launch import AttentionLaunch
 from dew.nn.kernels.templates.attention_mosaic_backward import MIN_FUSED_PRESCALE, launch_gradients
-from dew.nn.kernels.templates.attention_mosaic_coop import coop_products, coop_staging
+from dew.nn.kernels.templates.attention_mosaic_coop import coop_geometry, coop_products, coop_staging
 from dew.nn.kernels.templates.attention_mosaic_derivation import (
     WARPGROUP_WARPS,
     ForwardLaunchWork,
@@ -1837,7 +1837,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         if dq_scoped or dkv_scoped:
             q_head = ba.arguments["query"].shape[-1]
             width = _width(q_head, dq_family, dtype)
-            products = coop_products(dq_family, config, width)
+            products = coop_products(dq_family, config,
+                                     coop_geometry(dq_family, config.consumers, width, dtype).columns)
             if (not (dq_scoped and dkv_scoped and config.shared_keys and queries_first
                      and not self.query_only and config.columns == 1 and dtype == jnp.dtype(jnp.bfloat16)
                      and config.block_q == dq_family.rows and config.block_k == dq_family.rows)
@@ -2090,7 +2091,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         dtype = ba.arguments["query"].dtype
         family = bundle_of(config, dtype, target=target)
         width = _width(ba.arguments["query"].shape[-1], family, dtype)
-        return family.product_columns(coop_products(family, config, width))
+        columns = coop_geometry(family, config.consumers, width, dtype).columns
+        return family.product_columns(coop_products(family, config, columns))
 
     def _launch_models(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
                        ) -> tuple[tuple[BackwardTiles, int, resources.RegisterModel], ...]:
@@ -2245,7 +2247,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 reduced = reducing(family, config.consumers, self.score_reduces,
                                    scaled=staged_parts(dtype) > 1)
                 if config.shared_keys:
-                    products = coop_products(family, config, width)
+                    products = coop_products(family, config,
+                                             coop_geometry(family, config.consumers, width, dtype).columns)
                     streamed, _, allocs = coop_staging(family, config, width, dtype, q_stages,
                                                        reduced=reduced, products=products, target=target)
                 else:
