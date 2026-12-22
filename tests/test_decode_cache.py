@@ -175,8 +175,8 @@ def test_a_decode_steps_head_norms_take_the_norm_kernel_its_run_names():
             calls = kernel_calls(lowered_for(step, (params, cache, token), "sm90", None), unrun=True)
         return [call.name.split("__l")[0] for call in calls].count("rms_norm_forward")
 
-    # A layer's query norm and key norm, two launches more a layer than the blocks' own norms.
-    assert norms(qk_norm=True) - norms(qk_norm=False) == 2 * TINY_DECODER["num_layers"]
+    # The query's norm and the key's, two launches more than the blocks' own norms in the layers' one body.
+    assert norms(qk_norm=True) - norms(qk_norm=False) == 2
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("explicit", [False, True], ids=["auto", "explicit data beside auto tensor"])

@@ -826,12 +826,17 @@ class CausalSelfAttention(nn.Module):
 
         q_weight, k_weight = (norm.weight(self.ctx.head_dim) for norm in (self.q_norm, self.k_norm))
         read, kept_rows = self.q_norm.rows(query.dtype, q_weight), self.k_norm.rows(key.dtype, k_weight)
-        # The joined reduction is the norms' portable arithmetic: where the norm's selector takes another
-        # kernel for either side (`dew.kernels.use(rms_norm=...)`, row 19397), each norm runs its own call.
+        # The joined reduction is a decoding token's norm route, but where a run or a norm names the norm's
+        # kernel (`dew.kernels.use(rms_norm=...)`, a norm's `implementation`) and it takes either side: each
+        # norm then runs its own call (row 19397: the named kernel was passed over).
+        def taken(rows, heads, weight, axes) -> bool:
+            return rms_kernel(rows.implementation, heads, weight, heads.dtype, True, axes=axes) != 'xla'
+
+        named = (generation.kernel_named(generation.Choice.RMS_NORM) not in (None, 'xla')
+                 or any(rows.implementation not in ('auto', 'xla') for rows in (read, kept_rows) if rows))
         if (read is None or kept_rows is None or read.epsilon != kept_rows.epsilon
-                or any(rms_kernel(rows.implementation, heads, weight, heads.dtype, True, axes=axes) != 'xla'
-                       for rows, heads, weight, axes in ((read, query, q_weight, HEADS),
-                                                         (kept_rows, key, k_weight, KV_HEADS)))):
+                or (named and (taken(read, query, q_weight, HEADS)
+                               or taken(kept_rows, key, k_weight, KV_HEADS)))):
             return self.q_norm(query, axes=HEADS), self.k_norm(key, axes=KV_HEADS)
         if _splits_heads(query, HEADS) or _splits_heads(key, KV_HEADS):
             of_query, of_key = (rms_statistics(heads, read.epsilon)[1] for heads in (query, key))
