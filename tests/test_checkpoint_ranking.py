@@ -606,12 +606,12 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     from dew.training.budget import Pause
     from dew.training.cadence import AtSteps
 
-    def run(directory: str, listed=(2, 3), accumulation=2, steps=8, checkpoint_every=4, **options):
+    def run(directory: str, listed=(2, 3), accumulation=2, steps=8, checkpoint_every=4, data=None, **options):
         tracker = RecordingTracker()
         saves = Checkpoints(str(tmp_path / directory), keep=Keep(latest=5, ranked=False))
         state = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), accumulation=accumulation,
                         tracker=tracker, checkpoints=saves).fit(
-            dataset(train=Training), steps=steps, eval_every=AtSteps(listed),
+            dataset(train=Training) if data is None else data, steps=steps, eval_every=AtSteps(listed),
             checkpoint_every=checkpoint_every, log_every=2, validation=two_suites(), **options)
         return state, sorted({at for at, scalars in tracker.scalars if "near/loss" in scalars})
 
@@ -626,8 +626,15 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
                                   np.asarray(straight.variables["params"]["w"]))
     _, first = run("first", listed=(1,))
     assert first == [2, 8], first
-    # A run on the examples clock whose last update its batches end inside commits that update shortened, at
-    # its last batch: a step list naming it saves there, no final save beside it (row 19434).
-    run("short", listed=(2,), accumulation=4, steps=None, examples=5 * BATCH, checkpoint_every=AtSteps((2,)),
-        checkpoint_final=False)
+    # A run on the examples clock (over a chain it bounds) whose last update its batches end inside commits
+    # that update shortened, at its last batch: a step list naming it saves there, no final save beside it
+    # (row 19434).
+    from dew.data import Memory
+    from dew.data.pipeline import Pipeline
+
+    count = 5 * BATCH
+    columns = {"x": np.zeros((count, 3), np.float32), "y": np.zeros((count, 2), np.float32),
+               "index": np.arange(count), "validation": np.zeros(count, bool)}
+    run("short", listed=(2,), accumulation=4, steps=None, examples=count, checkpoint_every=AtSteps((2,)),
+        checkpoint_final=False, data=Pipeline(Memory(columns)).read("streamed").batch(BATCH))
     assert [record.step for record in Checkpoints(str(tmp_path / "short")).kept()] == [5]
