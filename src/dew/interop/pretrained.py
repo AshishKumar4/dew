@@ -1792,7 +1792,7 @@ def _gguf_file(source: sources.SourceReference, root: Path, name: str
     held = source.held_file(root, name)
     if held is not None:
         file = gguf.read(held)
-        return file, file.tensors
+        return file.header, file.tensors
     with source.streamed(root, name) as stream:
         return gguf.described(stream), lambda: gguf.read(source.file(root, name)).tensors()
 

@@ -88,20 +88,31 @@ def test_a_hub_gguf_files_header_alone_refuses_what_it_cannot_serve(tmp_path):
 
 
 def test_a_gguf_headers_shapes_are_its_tensors(tmp_path):
-    """Every tensor of a file in each storage llama.cpp writes, floats and blocks, is stated by its header in
-    the shape and dtype it loads in."""
+    """Every tensor is stated by its file's header in the shape and dtype it loads in: in each storage
+    llama.cpp writes, floats and blocks, and through what a load undoes of its converter's, Llama's row order,
+    Gemma's norm offset and an MoE's stacked experts. A header read off a stream leaves no file of its own
+    mapped, which Windows and NFS would not let it delete."""
     import gguf
-    from test_gguf import hf_tensors, write_gguf
+    from test_gguf import hf_tensors, stacked_experts, write_gguf
 
-    from dew.interop.gguf import read
+    from dew.interop.gguf import described, read
 
     rng = np.random.default_rng(0)
-    for form in ("F32", "F16", "BF16", "Q8_0", "Q4_K"):
-        path = tmp_path / f"{form}.gguf"
-        write_gguf(path, "llama", gguf.GGMLQuantizationType[form], hf_tensors("llama", rng), rng)
-        shapes, tensors = ({name: (held.shape, held.dtype) for name, held in tree.items()}
-                           for tree in (read(path).shapes(), read(path).tensors()))
-        assert shapes == tensors
+    cases = [*(("llama", form, False) for form in ("F32", "F16", "BF16", "Q8_0", "Q4_K")),
+             ("gemma2", "Q8_0", False), ("llama", "Q8_0", True), ("qwen2moe", "Q8_0", True)]
+    for number, (architecture, form, moe) in enumerate(cases):
+        path = tmp_path / f"{number}.gguf"
+        tensors = {name: value for name, value in hf_tensors(architecture, rng).items()
+                   if not (moe and ".mlp." in name)}
+        write_gguf(path, architecture, gguf.GGMLQuantizationType[form], tensors, rng,
+                   experts=stacked_experts(rng, shared=architecture == "qwen2moe") if moe else None)
+        with path.open("rb") as stream:
+            header = described(stream)
+        if sys.platform == "linux":
+            assert "header.gguf" not in Path("/proc/self/maps").read_text()
+        shapes, loaded = ({name: (held.shape, held.dtype) for name, held in tree.items()}
+                          for tree in (header.shapes(), read(path).tensors()))
+        assert shapes == loaded and (".experts.1." in "".join(shapes)) == moe
 
 
 LOADED = """

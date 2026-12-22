@@ -106,6 +106,19 @@ def write_byte_vocabulary(writer) -> None:
     writer.add_bos_token_id(0)
     writer.add_eos_token_id(1)
 
+def stacked_experts(rng: np.random.Generator, *, shared: bool) -> dict[str, np.ndarray]:
+    """Two experts' projections a layer, as llama.cpp stacks them under its own names; where a family has a
+    `shared` expert (Qwen2-MoE), its gate's one row flat, as older converters stored it."""
+    drawn = {}
+    for layer in range(LAYERS):
+        for name in ("gate", "up", "down"):
+            stacked = rng.normal(size=(2, FFN, HIDDEN)).astype(np.float32)
+            drawn[f"blk.{layer}.ffn_{name}_exps.weight"] = stacked
+        if shared:
+            drawn[f"blk.{layer}.ffn_gate_inp_shexp.weight"] = rng.normal(size=HIDDEN).astype(np.float32)
+    return drawn
+
+
 def write_gguf(
     path,
     architecture: str,
@@ -115,9 +128,11 @@ def write_gguf(
     *,
     extra: tuple[str, ...] = (),
     scaling: float | None = None,
+    experts: dict[str, np.ndarray] | None = None,
 ) -> None:
     """Write `tensors` as llama.cpp would: metadata, a byte-level BPE vocabulary, and
-    every matrix in `qtype` (norms and biases stay F32, as llama.cpp keeps them)."""
+    every matrix in `qtype` (norms and biases stay F32, as llama.cpp keeps them), and an MoE
+    file's `experts` (`stacked_experts`)."""
     writer = gguf.GGUFWriter(str(path), architecture)
     writer.add_block_count(LAYERS)
     writer.add_context_length(128)
@@ -131,6 +146,11 @@ def write_gguf(
     if scaling is not None:
         writer.add_rope_scaling_type(gguf.RopeScalingType.LINEAR)
         writer.add_rope_scaling_factor(scaling)
+    if experts:
+        writer.add_expert_count(2)
+        for name, value in experts.items():
+            stored = value if value.ndim == 1 else gguf.quants.quantize(value, qtype)
+            writer.add_tensor(name, stored, raw_dtype=None if value.ndim == 1 else qtype)
     if architecture == "llama":
         writer.add_rope_dimension_count(HIDDEN // HEADS)
     if architecture == "qwen3":
