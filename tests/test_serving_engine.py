@@ -474,14 +474,18 @@ def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
     assert reloaded(owned, served, borrowed=True, formats=placed)["kernel"] is kernel
 
 
-def test_a_reload_of_a_trainers_wider_weights_forms_no_cast_copy_of_them_first():
-    """A bf16 server handed a trainer's fp32 weights, no run of layers stacked: as it starts to write them
-    where it serves them, no bf16 copy of a leaf lies beside the served one (row 19308: every leaf was cast
-    first, a second copy of the weights), and it draws then what a server built on those weights draws."""
+def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first():
+    """A bf16 server handed a trainer's fp32 weights, no run of layers stacked and its projection groups held
+    packed: as it starts to write them where it serves them, no array lives that did not before the reload
+    (row 19308: every leaf was cast first, and every group packed, a second copy of the weights and more), and
+    it draws then what a server built on those weights draws."""
+    import gc
+
     from model_support import decoder, initialized
     from serving_support import assert_same_draws
 
     from dew.inference import Server, TextGeneration
+    from dew.nn.projections import projection_groups
     from dew.sampling import Sampling
 
     model = decoder()
@@ -491,29 +495,49 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_cast_copy_of_them_first()
         return Server.from_task(TextGeneration(model, rounded, sampling=Sampling(temperature=0.0)), slots=1,
                                 capacity=model.max_seq_len)
 
-    trained, changed = initialized(model), initialized(model, key=1)
-    embedding = changed["params"]["embed_tokens"]["embedding"]
+    def live() -> int:
+        """The bytes of every array that lives."""
+        gc.collect()
+        return sum(leaf.nbytes for leaf in jax.live_arrays())
 
-    def copies() -> int:
-        """The bf16 arrays of the embedding's shape that live."""
-        return sum(leaf.shape == embedding.shape and leaf.dtype == jnp.bfloat16 for leaf in jax.live_arrays())
-
-    server = served(trained)
+    changed = initialized(model, key=1)
+    assert projection_groups(model, changed)
+    server = served(initialized(model))
     agreed, writing = server.programs.agreed, []
 
     def watched(phase, operation, said):
-        writing.append(copies())
+        writing.append(live())
         return agreed(phase, operation, said)
 
     server.programs.agreed = watched
-    before = copies()
+    before = live()
     server.reload(changed)
-    assert before > 0 and writing[0] == before
-    prompt = [1, 2, 3]
-    drawn, built = (each.submit(prompt, 4, key=7) for each in (server, other := served(changed)))
+    assert writing[0] == before
+    built = served(changed)
+    drawn, alone = (each.submit([1, 2, 3], 4, key=7) for each in (server, built))
     server.run()
-    other.run()
-    assert_same_draws(drawn.result(), built.result())
+    built.run()
+    assert_same_draws(drawn.result(), alone.result())
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("lie", [(0, 0), (1, 1), (0, None)],
+                         ids=["here", "on another device", "one on the host"])
+def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
+    """A packed leaf handed as its members (`engine.Members`), on the server's device, on another or one of
+    them on the host: joined on their last axis and rounded once, on the served leaf's device, the members
+    left as they were."""
+    from dew.inference.engine import Members, reloaded
+
+    devices = jax.devices()
+    whole = np.arange(40, dtype=np.float32).reshape(4, 10) / 3
+    members = [part if at is None else jax.device_put(part, devices[at])
+               for part, at in zip((whole[:, :4], whole[:, 4:]), lie, strict=True)]
+    served = {"kernel": jax.device_put(jnp.zeros((4, 10), jnp.bfloat16), devices[0])}
+    kernel = reloaded({"kernel": Members(members)}, served)["kernel"]
+    assert kernel.dtype == jnp.bfloat16 and kernel.devices() == {devices[0]}
+    np.testing.assert_array_equal(kernel, jnp.asarray(whole).astype(jnp.bfloat16))
+    np.testing.assert_array_equal(np.concatenate(members, axis=-1), whole)
 
 
 @pytest.mark.mesh(devices=2)

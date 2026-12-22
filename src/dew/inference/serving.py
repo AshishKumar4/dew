@@ -103,7 +103,7 @@ from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
-from dew.inference.engine import Waiting, checked, normalized, reloaded, settled
+from dew.inference.engine import Members, Waiting, checked, normalized, reloaded, settled
 from dew.inference.prefix_store import Kind, Opening, next_read, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
@@ -714,12 +714,12 @@ class Server:
                 # Nothing stacks its rows: each leaf is cast as it is written (`reloaded`), no copy of the
                 # weights formed first.
                 incoming = checked(stored_layers(self.model, variables), self._layered_shapes)
-        # Packed where its members are, a group holding a host member on the host
-        # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
-        # row 10822), straight into the layout the step reads it in (`parameter_formats`); a prefill mesh's
-        # copy placed from it on its own. Both lie before either is served, on every process, so a reload that
-        # fails leaves the server on the weights, the rows and the cache it had (row 19428).
-        packed = pack_projections(incoming, self._weight_groups)
+        # A packed group's members are joined and cast in the one write that places it (`Members`, row 19308),
+        # and each leaf is placed once, on the served placement (`reloaded`, row 10822), straight into the
+        # layout the step reads it in (`parameter_formats`); a prefill mesh's copy placed from it on its own.
+        # Both lie before either is served, on every process, so a reload that fails leaves the server on the
+        # weights, the rows and the cache it had (row 19428).
+        packed = pack_projections(incoming, self._weight_groups, Members)
 
         def placed() -> tuple[Variables, Variables | None]:
             held = reloaded(packed, self.variables, borrowed=borrowed, formats=self.programs.weight_formats)

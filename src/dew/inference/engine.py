@@ -20,7 +20,7 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from typing import Protocol
 
@@ -103,18 +103,36 @@ def normalized(variables: Variables, served: Variables, *, place: bool = False) 
                             for new, old in zip(incoming, jax.tree.leaves(served), strict=True)])
 
 
+class Members:
+    """A packed leaf as its members (`dew.nn.projections.pack_projections`), one beside another on its last
+    axis, for the one write that joins them where the leaf is served (`reloaded`)."""
+
+    def __init__(self, leaves: Sequence[jax.Array | np.ndarray]) -> None:
+        self.leaves = tuple(leaves)
+
+
 def _placed(new, old, borrowed: bool, form: Format | None = None):
     """Cast and take ownership in one write, on `form` where the kind reads the leaf in a physical layout of
     its own: a cast written straight into its placement and layout (`_cast_into`) where the leaf lies on its
     devices (or on none it is committed to), else cast where it lies, moved across the device sets in the
     served dtype and laid out there; a leaf of the served dtype copied there or, borrowed and laid out so
-    already, left where it is. A CPU placement may alias its host buffer."""
+    already, left where it is. A packed leaf's `Members` are joined in that write where every one lies so,
+    else in the served dtype where they lie, on the host where one does. A CPU placement may alias its host
+    buffer."""
     placement = form if form is not None else (
         old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None)
+    target = placement.sharding if isinstance(placement, Format) else placement
+    if isinstance(new, Members):
+        if not all(isinstance(leaf, jax.Array) for leaf in new.leaves):
+            joined = np.concatenate([np.asarray(leaf, old.dtype) for leaf in new.leaves], axis=-1)
+        elif any(_apart(leaf, target) for leaf in new.leaves):
+            joined = _cast_into(jnp.dtype(old.dtype), None)(*new.leaves)
+        else:
+            return _cast_into(jnp.dtype(old.dtype), placement)(*new.leaves)
+        return _placed(joined, old, True, form)
     if not isinstance(new, jax.Array):
         return jax.device_put(np.array(new, dtype=old.dtype, copy=None if borrowed else True), placement)
-    target = placement.sharding if isinstance(placement, Format) else placement
-    if target is not None and new.committed and new.sharding.device_set != target.device_set:
+    if _apart(new, target):
         # Across device sets: the transfer moves the leaf in the served dtype, cast where it lies, and its
         # layout is taken on its devices.
         moved = jax.device_put(new if new.dtype == old.dtype else new.astype(old.dtype), target)
@@ -124,18 +142,25 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
     return _cast_into(jnp.dtype(old.dtype), placement)(new)
 
 
+def _apart(leaf: jax.Array, target: jax.sharding.Sharding | None) -> bool:
+    """Whether `leaf` is committed to other devices than `target`'s."""
+    return target is not None and leaf.committed and leaf.sharding.device_set != target.device_set
+
+
 @functools.cache
 def _cast_into(dtype: np.dtype, placement: Format | jax.sharding.Sharding | None) -> Callable:
-    """A leaf cast to `dtype` in one program whose output lies on `placement` (its layout where a `Format`):
-    the cast's values written once, where the served leaf lies, compiled through Dew's compile point."""
+    """A leaf, or its members joined on their last axis, cast to `dtype` in one program whose output lies on
+    `placement` (its layout where a `Format`): the values written once, where the served leaf lies, compiled
+    through Dew's compile point."""
     from dew.nn.kernels import options
 
     return options.program(functools.partial(_cast, dtype=dtype), out_shardings=placement)
 
 
-def _cast(leaf: jax.Array, *, dtype: np.dtype) -> jax.Array:
-    """`leaf` in `dtype` (`_cast_into`'s program)."""
-    return leaf.astype(dtype)
+def _cast(*leaves: jax.Array, dtype: np.dtype) -> jax.Array:
+    """`leaves` in `dtype`, side by side on their last axis (`_cast_into`'s program)."""
+    first, *others = (leaf.astype(dtype) for leaf in leaves)
+    return jnp.concatenate([first, *others], axis=-1) if others else first
 
 
 def laid_formats(variables: Variables, formats: Variables | None) -> Variables | None:
