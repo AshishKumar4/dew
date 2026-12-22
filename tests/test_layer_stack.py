@@ -20,7 +20,7 @@ import pytest
 import selection_margins
 from arm_arithmetic import float64_held, unrewritten
 from flax import linen as nn
-from model_support import attending, flat_tree, stepped_decode, steps_from, unrolled
+from model_support import attending, compiled_init, flat_tree, stepped_decode, steps_from, unrolled
 from reference_error import (
     FEWEST_SEEDS,
     GateFailure,
@@ -464,7 +464,7 @@ def test_a_one_stage_state_holds_a_scanned_stack_as_its_scan_reads_it():
     reading parameters directly in the scan."""
     model = hybrid(3)
     ids = jax.random.randint(jax.random.key(1), (2, 10), 0, VOCAB)
-    params = nn.unbox(model.init(jax.random.key(0), ids))["params"]
+    params = nn.unbox(compiled_init(model, jax.random.key(0), ids))["params"]
     (site,) = model.stage_sites({"params": params}, 1)
     assert (site.view.groups, site.view.periods) == (((0, 12),), (4,))
     staged = site.view.stage_form("params", dict(params), stacked_rows)
@@ -677,7 +677,7 @@ def test_a_pipelines_boxed_parameters_train_as_its_unboxed_ones(explicit):
 
     mesh = MeshSpec(stage=2, explicit=explicit).build(jax.devices()[:2])
     with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), pipeline_microbatches(2):
-        boxed = model.init(jax.random.key(0), ids)
+        boxed = compiled_init(model, jax.random.key(0), ids)
         program = jax.make_jaxpr(step)(boxed).jaxpr
         boxed_step, plain_step = jax.jit(step)(boxed), jax.jit(step)(nn.unbox(boxed))
     # Two microbatches through two stages: three iterations.
@@ -700,7 +700,7 @@ def test_a_pipeline_trains_an_exchange_dispatch():
     dispatch inside their own manual axes. Its loss and gradients are on par with the unpipelined step's
     against the plain layout's float64 twin (check 1)."""
     model = tiny(mixture={"experts": 4, "top_k": 2, "dispatch": "exchange"})
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
+    variables = nn.unbox(compiled_init(model, jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
     objective = LMObjective(model, SEQ_LEN)
     assert_as_exact(stepped(objective, variables, MeshSpec(expert=2, stage=2), microbatches=4),
                     dew_path(stepped(objective, variables, MeshSpec(expert=2, fsdp=2))),
@@ -715,7 +715,7 @@ def test_a_scanned_pipeline_has_the_loss_and_gradient_of_the_plain_loop():
     """Stages of two like layers scan inside the pipeline; the loss and the
     gradients are on par with the plain loop's against its float64 twin (check 1)."""
     model = tiny()
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
+    variables = nn.unbox(compiled_init(model, jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
     objective = LMObjective(model, SEQ_LEN)
     assert_as_exact(stepped(objective, variables, MeshSpec(fsdp=2, stage=2), microbatches=2),
                     dew_path(unrolled(stepped(objective, variables, MeshSpec(fsdp=4)))),
@@ -731,7 +731,7 @@ def test_a_pipeline_under_a_bf16_policy_trains_the_loss_of_the_plain_loop():
     a bf16 policy pipelines as it scans: its loss and gradients on par with the plain loop's against its
     float64 twin (check 1), every gradient finite."""
     model = bf16()
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
+    variables = nn.unbox(compiled_init(model, jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
     objective = LMObjective(model, SEQ_LEN)
     piped = stepped(objective, variables, MeshSpec(fsdp=2, stage=2), microbatches=4)
     draw = token_rows_draw(PIPELINED_ROWS, SEQ_LEN + 1, 0xBF1)
@@ -756,7 +756,7 @@ def test_a_pipeline_whose_rows_no_axis_splits_computes_the_whole_stacks_step(spe
     rows on four GPUs; eight devices put the rest on data and never showed
     it)."""
     model = tiny(max_seq_len=16)
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
+    variables = nn.unbox(compiled_init(model, jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
     objective, four = LMObjective(model, 16), jax.devices()[:4]
     assert_as_exact(stepped(objective, variables, spec, microbatches=4, devices=four),
                     dew_path(stepped(objective, variables, MeshSpec(), devices=four)),
@@ -787,7 +787,7 @@ def test_a_pipeline_of_delta_nets_split_over_the_sequence_leaves_the_stage_axis_
     from dew.mesh import DEFAULT_RULES
 
     model = tiny(max_seq_len=16, **FUSED_DELTA_STACK)
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
+    variables = nn.unbox(compiled_init(model, jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
     four, objective = jax.devices()[:4], LMObjective(model, 16)
     draw = token_rows_draw(BATCH, 17, 0x5EA)
     piped = stepped(objective, variables, MeshSpec(stage=2, sequence=2), microbatches=4, devices=four)
@@ -841,7 +841,7 @@ def test_a_host_resident_key_sharing_stack_keeps_layer_states_through_cached_dec
     the providers' writes carried out of the lifted scope that fetches them."""
     model = SHAPES["gemma4"]()
     tokens = jnp.asarray([[1, 2, 3, 4, 5, 6]], jnp.int32)
-    variables = nn.unbox(model.init(jax.random.key(0), tokens))
+    variables = nn.unbox(compiled_init(model, jax.random.key(0), tokens))
     assert any(count > 1 for _, count in model.bind(variables).groups)
     host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
     on_host = {**variables, "params": {
@@ -967,7 +967,7 @@ def test_a_scanned_stack_under_a_scoped_capture_of_a_method_keeps_its_non_array_
     model = models.build("causal_transformer", vocab_size=64, emb_features=16, num_heads=2, num_kv_heads=2,
                          mlp_features=32, max_seq_len=16, num_layers=4)
     ids = jnp.zeros((2, 8), jnp.int32)
-    variables = model.init(jax.random.key(0), ids)
+    variables = compiled_init(model, jax.random.key(0), ids)
 
     def scoped(module, method):
         return method == "_activation" and bool(module.path) and module.path[0].startswith("layers_")

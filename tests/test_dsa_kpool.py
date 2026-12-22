@@ -28,6 +28,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from flax import linen as nn
+from model_support import compiled_init
 from reference_error import assert_as_exact, dew_path, widened
 from selection_margins import indexer_margins
 from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
@@ -172,7 +173,7 @@ def test_decode_cache_preserves_the_expanded_projection_storage_dtype():
     with jax.enable_x64(new_val=True):
         hidden, _ = inputs()
         block = module()
-        variables = nn.unbox(block.init(jax.random.key(91), jnp.asarray(hidden)))
+        variables = nn.unbox(compiled_init(block, jax.random.key(91), jnp.asarray(hidden)))
         projection = variables["params"]["kv_b_proj"]
         projection["kernel"] = projection["kernel"].astype(jnp.float64)
         _, state = block.apply(variables, jnp.asarray(hidden[:, :1]), MixerCall(decode=True),
@@ -249,7 +250,7 @@ def test_a_parallel_prediction_mixer_hands_its_kpool_branch_the_chains_phases():
     parallel = ParallelMixers(branches=(("kpool", kpool, 1.0, 0.5, True),
                                         ("mamba", mamba, 0.75, 1.25, False)))
     hidden, _ = inputs()
-    mamba_params = parallel.init(jax.random.key(3), jnp.asarray(hidden)[:, :4])["params"]["mamba"]
+    mamba_params = compiled_init(parallel, jax.random.key(3), jnp.asarray(hidden)[:, :4])["params"]["mamba"]
     variables = {"params": {"kpool": translated(reference_block())["params"], "mamba": mamba_params}}
     calls = [(slice(0, 5), "extend"), (slice(5, 6), "draft"), (slice(6, 7), "draft")]
 

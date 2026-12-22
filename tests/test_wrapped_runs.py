@@ -12,7 +12,7 @@ import numpy as np
 import optax
 import pytest
 from affine_run import Replaying
-from model_support import attending
+from model_support import attending, compiled_init
 
 import dew
 from dew.config import TrainerConfig
@@ -80,7 +80,7 @@ def test_a_run_reloads_its_lora_and_quantization_in_the_order_it_trained_them(tm
     other logits."""
     pytest.importorskip("qwix")
     base = decoder()
-    variables = base.init(jax.random.key(0), IDS)
+    variables = compiled_init(base, jax.random.key(0), IDS)
     lora = LoRA(rank=2, modules=("q_proj",))
     if order.startswith("lora"):
         adapter = lora.apply(base, variables, key=jax.random.key(1))

@@ -9,7 +9,7 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
-from model_support import attending, decoder
+from model_support import attending, compiled_init, decoder
 from serving_support import assert_same_draws
 
 from dew.data.dataset import Loader
@@ -154,7 +154,7 @@ def test_a_task_moves_onto_a_mesh_with_the_variables_it_holds():
 
     model = decoder()
     task = TextGeneration(
-        model, model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)), sampling=SAMPLING
+        model, compiled_init(model, jax.random.key(0), jnp.ones((1, 2), jnp.int32)), sampling=SAMPLING
     )
     placed = task.bind(place(task.variables, MeshSpec(), Layout(min_shard=1)))
     assert {len(leaf.sharding.device_set) for leaf in jax.tree.leaves(placed.variables)} == {
@@ -181,7 +181,7 @@ def test_a_task_on_a_stage_or_sequence_mesh_generates_its_stack_and_sequences_wh
     from dew.training import Layout, MeshSpec
 
     model = decoder().clone(num_layers=2)
-    variables = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    variables = compiled_init(model, jax.random.key(0), jnp.ones((1, 2), jnp.int32))
     task = TextGeneration(model, variables, sampling=SAMPLING)
     placed = task.bind(place(task.variables, MeshSpec(**{axis: 2}), Layout()))
     rows = [[1, 2, 3, 4], [5, 6, 7, 8]]

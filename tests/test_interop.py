@@ -18,7 +18,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import attending
+from model_support import attending, compiled_init
 
 from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.dit import TextContext
@@ -33,8 +33,7 @@ def params(rng):
         patch_size=4, emb_features=32, num_layers=1, num_heads=2, mlp_ratio=1
     )
     x = jax.random.normal(rng, (1, 8, 8, 3))
-    return nn.unbox(model.init(
-        rng,
+    return nn.unbox(compiled_init(model, rng,
         x,
         jnp.ones((1,)),
         TextContext(jnp.ones((1, 77, 768)), jnp.ones((1, 77), bool)),

@@ -28,7 +28,7 @@ import numpy as np
 import pytest
 from autoencoder_walks import dc_ae_call, trained
 from interop_support import assert_walk_truths_as_recorded, channels_last, extract_fixture, fixture_arrays
-from model_support import attending
+from model_support import attending, compiled_init
 from safetensors.numpy import load_file, save_file
 
 from dew.interop.autoencoders.dc_ae import load_dc_ae
@@ -183,7 +183,7 @@ def test_a_level_without_blocks_resamples_nothing_and_the_factor_counts_it():
                  encoder_layers=(1, 0, 1), decoder_layers=(1, 0, 1), encoder_scales=((),) * 3,
                  decoder_scales=((),) * 3, decoder_norms=("rms_norm",) * 3, decoder_activations=("silu",) * 3)
     image = jnp.zeros((1, 16, 16, 3))
-    variables = model.init(jax.random.key(0), image)
+    variables = compiled_init(model, jax.random.key(0), image)
     latent = model.apply(variables, image, method=DCAE.encode)
     assert model.downscale_factor == 2
     assert latent.shape[1:3] == (16 // model.downscale_factor,) * 2

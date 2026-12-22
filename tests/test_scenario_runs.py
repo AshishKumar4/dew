@@ -20,7 +20,7 @@ import pytest
 import scenario_called
 from flax import linen as nn
 from interop_support import extract_fixture
-from model_support import serving_truth
+from model_support import compiled_init, serving_truth
 from placement_parity import layouts_agree
 from process_support import Primed
 from run_kinds import blockwise, cli_settings, lm, saved_record, scalars, settled
@@ -491,7 +491,7 @@ def serving_task(cell: Mapping) -> tuple[TextGeneration, nn.Module]:
 
     speculative = cell["serving"] == "speculative"
     model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=int(speculative))
-    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    variables = nn.unbox(compiled_init(model, jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     canonical = model.clone(dtype=numerics_of(cell["precision"]).dtypes.compute)
     drafting = Speculative(block=3) if speculative else None
     task = TextGeneration(canonical, variables, sampling=Sampling(temperature=0, strategy=drafting))

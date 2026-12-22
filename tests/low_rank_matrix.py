@@ -22,6 +22,7 @@ import jax.numpy as jnp
 from arm_arithmetic import drawn_on_the_host
 from flax import linen as nn
 from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
+from model_support import compiled_init
 from reference_error import assert_as_exact, with_gradients
 
 from dew.lora import LoRA
@@ -59,7 +60,7 @@ def _adapted(case: dict[str, str], dtype=None):
     draw zeroes it, which would leave A's gradient zero)."""
     dtype = jnp.dtype(case["dtype"] if dtype is None else dtype)
     model = Projection(OUT, case["bias"] == "bias", dtype)
-    variables = model.init(jax.random.key(0), jnp.zeros((ROWS, FEATURES), dtype))
+    variables = compiled_init(model, jax.random.key(0), jnp.zeros((ROWS, FEATURES), dtype))
     if case["bias"] == "bias":
         variables = jax.tree.map(lambda leaf: leaf + 0.1 * jax.random.normal(jax.random.key(5), leaf.shape,
                                                                              leaf.dtype), variables)

@@ -21,13 +21,7 @@ import pytest
 from arm_arithmetic import ahead_on_the_host
 from flax import linen as nn
 from model_support import (
-    TINY_DECODER,
-    as_stepped,
-    attending,
-    decode_logits,
-    decode_steps,
-    decode_with,
-    model_draw,
+    TINY_DECODER, as_stepped, attending, compiled_init, decode_logits, decode_steps, decode_with, model_draw,
 )
 from reference_error import as_given, assert_as_exact, without_ynn
 
@@ -258,7 +252,7 @@ def test_a_hybrid_stack_decodes_as_it_scores_in_parallel(rng):
     of the test (ledger 3774)."""
     model = hybrid()
     ids = tokens(rng)
-    params = nn.unbox(model.init(rng, ids))
+    params = nn.unbox(compiled_init(model, rng, ids))
     full = jax.jit(model.apply)(params, ids)
     made, step = decode_steps(model)
     cache = made(params, ids.shape[0])
@@ -281,7 +275,7 @@ def decodes_as_it_scores(model, rng) -> None:
     """`model` drawn at `rng` decodes twelve tokens after a prefill of four choosing what its forward scores
     over them at once."""
     ids = tokens(rng)
-    params = nn.unbox(model.init(rng, ids))
+    params = nn.unbox(compiled_init(model, rng, ids))
     full = jax.jit(model.apply)(params, ids)
     decoded = decode_logits(model, params, ids[:, :4], ids[:, 4:])
     assert jnp.array_equal(full[:, 3:].argmax(-1), decoded.argmax(-1))
@@ -324,7 +318,7 @@ def test_a_residual_multiplier_scales_gpt_oss_experts_as_every_sublayer(rng):
     model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, mlp="swigluoai", residual_multiplier=0.0,
                               mixture=Mixture(experts=4, top_k=2))
     ids = tokens(rng)
-    params = nn.unbox(model.init(rng, ids))
+    params = nn.unbox(compiled_init(model, rng, ids))
     moved = jax.tree_util.tree_map_with_path(
         lambda path, leaf: leaf + 1 if "layers_" in jax.tree_util.keystr(path) else leaf, params)
     apply = jax.jit(model.apply)
@@ -373,7 +367,7 @@ def test_a_layer_forcing_a_kernel_that_does_not_take_its_call_raises_naming_what
     does, rather than running another kernel: here an fp32 model, packed or not. 'auto' runs both."""
     model = tiny()
     ids, segment_ids, positions = packed_pair(rng)
-    params = nn.unbox(model.init(rng, ids))
+    params = nn.unbox(compiled_init(model, rng, ids))
 
     with pytest.raises(KernelRefused) as plain, chosen(attention='cudnn'):
         model.apply(params, ids)

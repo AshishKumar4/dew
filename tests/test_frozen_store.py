@@ -11,7 +11,7 @@ import optax
 import orbax.checkpoint as ocp
 import pytest
 from etils import epath
-from model_support import attending
+from model_support import attending, compiled_init
 
 from dew.batch import FROZEN
 from dew.checkpoints import FROZEN_STORE, Checkpoints
@@ -39,7 +39,7 @@ def adapted_run(directory, steps: int, *, keep: int = 3) -> tuple[Trainer, Check
     """A LoRA run of `steps` steps, each checkpointed, and the state it ends with."""
     base = model()
     adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(
-        base, base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32)), key=1)
+        base, compiled_init(base, jax.random.key(0), jnp.zeros((1, 8), jnp.int32)), key=1)
     objective = LMObjective(adapter.model, seq_len=8, ema_decay=None, variables=adapter.variables)
     rows = [{"text": (np.arange(9, dtype=np.int32) + index) % 16} for index in range(16)]
     checkpoints = Checkpoints(str(directory), keep=keep)

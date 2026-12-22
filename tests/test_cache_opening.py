@@ -7,6 +7,7 @@ import jax.extend
 import jax.numpy as jnp
 import pytest
 from flax import linen as nn
+from model_support import compiled_init
 from test_mixers import COMPRESSED, KIND_FIELDS, tiny
 
 from dew.nn.backbones.causal_transformer import LayerKind
@@ -82,7 +83,7 @@ def test_a_stage_local_stores_cache_opens_as_its_scan_reads_it_as_its_decode_ope
     layout = (layer if case != "hybrid" else
               {"layer_types": ("full_attention", "linear") * 2, "kinds": {"linear": LayerKind(**layer)}})
     scanned = tiny(num_layers=4, max_seq_len=16, **layout)
-    params = nn.unbox(scanned.init(jax.random.key(0), jnp.ones((1, PROMPT), jnp.int32)))["params"]
+    params = nn.unbox(compiled_init(scanned, jax.random.key(0), jnp.ones((1, PROMPT), jnp.int32)))["params"]
     (site,) = scanned.stage_sites({"params": params}, 1)
     staged = {"params": site.view.stage_form("params", dict(params), stacked_rows)}
     held = staged["params"]

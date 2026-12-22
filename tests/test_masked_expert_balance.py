@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from flax import linen as nn
+from model_support import compiled_init
 from moe_support import BALANCED_VOCAB, balanced_decoder, favour_expert_zero, uniform_gates
 
 from dew.diffusion.discrete import MDLM
@@ -32,7 +33,7 @@ def routed(max_seq_len=SEQ):
 
 
 def initial(length=SEQ):
-    return nn.unbox(routed().init(jax.random.key(0), jnp.zeros((1, length), jnp.int32)))
+    return nn.unbox(compiled_init(routed(), jax.random.key(0), jnp.zeros((1, length), jnp.int32)))
 
 
 def objective(variables, length=SEQ):

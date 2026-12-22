@@ -20,7 +20,7 @@ import optax
 import pytest
 from affine_run import Replaying
 from flax import linen as nn
-from model_support import TINY_DECODER, stacked
+from model_support import TINY_DECODER, compiled_init, stacked
 from reference_error import as_given, assert_as_exact, dew_path, dew_programs, widened
 from token_support import token_rows
 
@@ -281,7 +281,7 @@ def lora(seed: int = 0, model=None, fp8_base=None):
     and factors drawn by `seed`, the factors apart from zero so its forward and every factor's gradient read
     them; its base packed in FP8 where `fp8_base` makes its record from the base's variables."""
     model = decoder() if model is None else model
-    variables = model.init(jax.random.key(seed), jnp.zeros((1, SEQ), jnp.int32))
+    variables = compiled_init(model, jax.random.key(seed), jnp.zeros((1, SEQ), jnp.int32))
     packed = {} if fp8_base is None else {"fp8_base": fp8_base(variables)}
     adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(model, variables, key=seed + 1, **packed)
     rng = np.random.default_rng(seed + 1)
@@ -486,7 +486,7 @@ def test_a_stage_local_lora_fit_merges_and_saves_as_every_layer_whole(tmp_path):
     state with every layer whole does (ledger 3476): the readers by layer name read a stage-local store as
     its stored layers, where they raised KeyError on its stacked runs."""
     model = decoder()
-    base = model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
+    base = compiled_init(model, jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
     adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(model, base, key=1)
     run = trainer(adapter.model, LORA_OPTIMIZER, STAGED, 8, variables=adapter.variables)
     trained = run.fit(stream(), steps=1, log_every=1)
@@ -510,7 +510,7 @@ def test_a_one_stage_scan_holds_layers_adapted_otherwise_as_runs_of_their_own():
     one-stage state holds them so, as its forward reads them, where it planned one run of four the forward
     never read; a state stacked so, handed to a run that does not scan, is read back onto its layers."""
     model = decoder()
-    base = model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
+    base = compiled_init(model, jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
     adapter = LoRA(rank=2, modules=("q_proj",), alpha=4.0).apply(model, base, key=1)
     targets = {path: (dataclasses.replace(target, alpha=8.0) if any(f"layers_{index}" in path
                                                                      for index in (2, 3)) else target)
@@ -550,7 +550,7 @@ def test_a_one_stage_scan_reads_a_frozen_base_where_it_lies():
     once whatever else holds it (row 4751): its step holds fewer temporaries than the step whose state
     stacks the base too, a copy of it made each time it runs, and updates on par with it (check 1)."""
     model = decoder()
-    base = model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
+    base = compiled_init(model, jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
     adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(model, base, key=1)
     batch = shard_batch(MeshSpec(fsdp=2).build(jax.devices()), token_rows(VOCAB, BATCH, SEQ + 1))
     arms = []

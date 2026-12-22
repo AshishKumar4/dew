@@ -9,6 +9,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import pytest
+from model_support import compiled_init
 from process_support import device_flags
 
 from dew.interop.pretrained import PretrainedDecoder
@@ -25,7 +26,7 @@ def checkpoint(directory: Path) -> Path:
     """A random decoder of `WIDTH`, saved in its Hugging Face layout by Dew's exporter."""
     model = CausalTransformer(vocab_size=VOCABULARY, emb_features=WIDTH, num_layers=2, num_heads=4,
                               head_dim=WIDTH // 4, mlp_features=MLP, max_seq_len=64, dtype="float32")
-    variables = model.init(jax.random.key(0), jnp.zeros((1, PROMPT), jnp.int32))
+    variables = compiled_init(model, jax.random.key(0), jnp.zeros((1, PROMPT), jnp.int32))
     PretrainedDecoder.from_model(model, variables).save(directory)
     return directory
 

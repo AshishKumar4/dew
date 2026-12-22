@@ -11,7 +11,7 @@ import optax
 import pytest
 from flax import linen as nn
 from map_judge import marked_seeds
-from model_support import TINY_DECODER, scanning, stacked_as, under_kernels, unrolled
+from model_support import TINY_DECODER, compiled_init, scanning, stacked_as, under_kernels, unrolled
 from reference_error import assert_as_exact, dew_path, widened
 from token_support import token_rows
 
@@ -79,7 +79,7 @@ def test_a_run_updating_in_its_backward_moves_as_the_whole_steps_update_would(ba
     plain, wide = scanned, scanned.clone(dtype=jnp.float64)
     ids = jnp.zeros((2, SEQ), jnp.int32)
     # Stored a layer at a time, as both stacks read them: the scan stacks its run as it reads it.
-    layered = nn.unbox(scanned.init(jax.random.key(0), ids))["params"]
+    layered = nn.unbox(compiled_init(scanned, jax.random.key(0), ids))["params"]
     layers = [f"layers_{index}" for index in range(3)]
     solver = optax.adamw(1e-2, weight_decay=0.1)
 

@@ -16,7 +16,7 @@ import optax
 from affine_run import dataset
 from arm_arithmetic import summed_as_run, widened
 from flax import linen as nn
-from model_support import float64_twin
+from model_support import compiled_init, float64_twin
 from reference_error import as_given, assert_as_exact
 
 from dew.batch import FROZEN
@@ -41,8 +41,8 @@ def policy(softcap=None, temperature=0.7, adapted=False):
                               final_logit_softcap=softcap, tie_embeddings=False)
     variables = None
     if adapted:
-        adapter = LoRA(rank=2, modules=("lm_head",)).apply(model, model.init(jax.random.key(0), jnp.zeros(
-            (1, 4), jnp.int32)), key=1)
+        base = compiled_init(model, jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
+        adapter = LoRA(rank=2, modules=("lm_head",)).apply(model, base, key=1)
         model, variables = adapter.model, adapter.variables
     obj = LMObjective(model, PROMPT + NEW - 1, variables=variables)
     params = nn.unbox(obj.init(jax.random.key(0)))

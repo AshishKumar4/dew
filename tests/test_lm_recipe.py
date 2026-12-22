@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import attending
+from model_support import attending, compiled_init
 from token_support import write_token_corpus
 
 from dew import registry
@@ -86,7 +86,7 @@ def export_tiny_decoder(directory, *, tokenizer="byte", vocab_size=256):
     model = models.build("causal_transformer", vocab_size=vocab_size, emb_features=16,
                          num_layers=1, num_heads=2, num_kv_heads=1, mlp_features=32,
                          max_seq_len=SEQ, tie_embeddings=False)
-    variables = model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32))
+    variables = compiled_init(model, jax.random.key(0), jnp.ones((1, 4), jnp.int32))
     PretrainedDecoder.from_model(model, variables, tokenizer=tokenizer).save(str(directory))
     return directory
 
@@ -326,7 +326,7 @@ def test_a_scratch_run_trains_a_lora_that_saves_from_the_run_alone(tmp_path):
     assert recorded.lora == config.lora
     model = recorded.model.build()
     key = jax.random.key(recorded.trainer.key)
-    base = model.init(key, jnp.zeros((1, SEQ), jnp.int32))
+    base = compiled_init(model, key, jnp.zeros((1, SEQ), jnp.int32))
     for before, after in zip(jax.tree.leaves(base["params"]), jax.tree.leaves(state.variables[FROZEN]),
                              strict=True):
         np.testing.assert_array_equal(np.asarray(before), np.asarray(after))
