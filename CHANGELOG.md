@@ -24,9 +24,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   request is admitted, seated and grown by its write footprint, its prompt and every draw but its last, so a
   prompt that fills a pool's pages with a budget of one fits them; each part of a pool lays one null page
   beside the pages `PagedKV` names, which every table entry past a row's pages names.
-- A served step that reads fewer slots than its cache holds runs with a sparse latent attention (DeepSeek
-  V3.2's, GLM-5.3-Flash's) over pages, and with speculative blocks of a QSA layer over a dense cache, each of
-  which had no trace: a layer's selection is formed over the slots its keys are read at.
+- A served step that reads fewer slots than its cache holds runs with DeepSeek V3.2's sparse latent attention
+  over pages, which had no trace, and scores GLM-5.3-Flash's pools over those slots alone: a latent layer's
+  selection is formed over the slots its keys are read at.
 - Kernels traced in a served step, a decision model's or a watched training step, or a wrapped Torch model keep
   the prices, verdicts and lowerings other processes stored, and go to lowering workers: a setting those steps
   make for their own layers left every kernel in them priced and lowered again in each process. A setting
