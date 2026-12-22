@@ -61,22 +61,26 @@ class LowRank:
         a, b = (factor_axes(kernel or (), factor, 3, batch=1) or () for factor in LOW_RANK_FACTORS)
         return (a, b) if self.key is None else (a, b, ())
 
-    def added(self, out: jax.Array, x, product: Product, scatter: jax.Array | None = None) -> jax.Array:
+    def added(self, out: jax.Array, x, product: Product, scatter: jax.Array | None = None,
+              places: jax.Array | None = None) -> jax.Array:
         """`out`, the bank's product of the rows `x`, with the update of the same rows added, each output row
         where `scatter` places the product's (a permutation of its rows: a combine into their tokens sums
-        the updated rows after, `moe.adapted_rows`)."""
-        rows = x if self.key is None else self._dropped(x, self.key)
+        the updated rows after, `moe.adapted_rows`). `places`, each row's among the dispatch's, where `x`
+        holds some of them alone (`kept_slices.Arm`)."""
+        rows = x if self.key is None else self._dropped(x, self.key, places)
         delta = product(product(rows, self.a), self.b, scatter)
         return out + (jnp.asarray(self.site.scale, delta.dtype) * delta).astype(out.dtype)
 
-    def _dropped(self, rows: jax.Array, key: jax.Array) -> jax.Array:
+    def _dropped(self, rows: jax.Array, key: jax.Array, places: jax.Array | None) -> jax.Array:
         """`rows` (whole, `[rows, in]`) dropped at the site's rate, as `dropout.Dropout` drops a layer's
         input, the mask drawn from `key` folded by the device's place over the manual axes it runs in (the
-        dispatch's map), so each device's local product draws its own rows' mask."""
+        dispatch's map), so each device's local product draws its own rows' mask, a row's the one its place
+        among them draws (`places`)."""
         keep = 1.0 - self.site.rate
         manual = tuple(jax.sharding.get_abstract_mesh().manual_axes)
         local = jax.random.fold_in(key, jax.lax.axis_index(manual)) if manual else key
-        return lax.select(kept(local, keep, rows.shape), rows / jnp.asarray(keep, rows.dtype),
+        mask = kept(local, keep, rows.shape)
+        return lax.select(mask if places is None else mask[places], rows / jnp.asarray(keep, rows.dtype),
                           jnp.zeros_like(rows))
 
 

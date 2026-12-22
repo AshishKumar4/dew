@@ -578,6 +578,81 @@ def test_a_scanned_decode_reads_each_layers_trained_expert_as_its_merge_holds_it
     np.testing.assert_array_equal(adapted, merged)
 
 
+def _mixture(layers: int, experts: int, width: int, hidden: int):
+    """A bfloat16 decoder of `layers` mixtures of `experts`, its variables, and the layouts of a source that
+    writes each expert's gate, up and down matrices apart, beside its head's."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+
+    model = CausalTransformer(vocab_size=64, emb_features=width, num_layers=layers, num_heads=4,
+                              mlp_features=hidden, max_seq_len=64, dtype=jnp.bfloat16, tie_embeddings=False,
+                              mixture=Mixture(experts=experts, top_k=2))
+    drawn = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 2), jnp.int32)))
+    variables = {**drawn, "params": jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), drawn["params"])}
+    layouts = {f"layers.{layer}.experts.{expert}.{name}": lora.WeightLayout(
+        f"layers.{layer}.experts.{expert}.{name}.weight",
+        (("params", f"layers_{layer}", "mlp", "experts", name, "kernel"),), shape, (1, 0),
+        expert_index=expert)
+        for layer in range(layers) for expert in range(experts)
+        for name, shape in (("gate_proj", (hidden, width)), ("up_proj", (hidden, width)),
+                            ("down_proj", (width, hidden)))}
+    layouts["lm_head"] = lora.WeightLayout("lm_head.weight", (("params", "lm_head", "kernel"),), (64, width),
+                                           (1, 0))
+    return model, variables, layouts
+
+
+@attending("reference")
+@pytest.mark.parametrize("case", ["dropout", "delayed nvfp4"])
+def test_a_trained_expert_drops_and_records_as_a_bank_holding_it_does(case):
+    """An adapter training one expert's gate whole beside every expert's low-rank down update, against the
+    adapter of the update alone over a bank holding that expert. Under dropout, the logits are the same bits:
+    each routed row drops the units its place among the dispatch's rows draws, whichever run of its layer
+    holds it (a kept expert's rows, counted anew, dropped what earlier experts' rows did). Under delayed
+    NVFP4, so are the largest magnitudes each projection records, the frozen expert's own gate far larger
+    than any other's: the hidden rows it gives, which the trained expert's replace, are none of the
+    down projection's (they set its next steps' scale)."""
+    from dew.nn.dense import NVFP4_AMAX
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+
+    delayed = case == "delayed nvfp4"
+    recipe = LowPrecision(recipe="nvfp4", tensor_scaling="delayed") if delayed else None
+    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=recipe)
+    gate = ("layers_0", "mlp", "experts", "gate_proj")
+    rng = np.random.default_rng(3)
+    tokens = jnp.asarray(rng.integers(0, 64, (2, 16)), jnp.int32)
+    with generation.run_precision(numerics):
+        model, drawn, layouts = _mixture(1, 4, 128, 128)
+        variables = {name: tree for name, tree in drawn.items() if name != NVFP4_AMAX}
+        frozen = _leaf(variables, ("params", *gate, "kernel"))
+        own = jnp.asarray(frozen[3])
+
+        def holding(row):
+            kernel = jnp.asarray(frozen).at[3].set(row)
+            return {**variables, "params": merge(variables["params"], _nested((*gate, "kernel"), kernel))}
+
+        spec = LoRA(rank=2, modules=("down_proj",), dropout=0.0 if delayed else 0.5)
+        plain = spec.apply(model, holding(own), key=0, layouts=layouts)
+        kept = dataclasses.replace(spec, trained=("experts.3.gate_proj",)).apply(
+            model, holding(32 * own), key=0, layouts=layouts)
+        factors = jax.tree.map(lambda leaf: leaf + rng.normal(0.0, 0.1, leaf.shape).astype(leaf.dtype),
+                               plain.variables["params"])
+        trained = merge(factors, _nested((*gate, lora.KEPT_EXPERTS), own[None]))
+
+        def run(adapter, params):
+            return adapter.model.apply({**adapter.variables, "params": params}, tokens, mutable=[NVFP4_AMAX],
+                                       rngs={"dropout": jax.random.key(1)})
+
+        (logits, recorded), (held, banked) = run(kept, trained), run(plain, factors)
+    np.testing.assert_array_equal(logits, held)
+    assert bool(jax.tree.leaves(recorded)) == delayed
+    jax.tree.map(np.testing.assert_array_equal, recorded, banked)
+
+
+def _nested(path, leaf) -> dict:
+    return functools.reduce(lambda tree, key: {key: tree}, reversed(path), leaf)
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.parametrize("trained", ["gate_proj", "down_proj"])
 def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its_base_does(trained):
@@ -590,28 +665,13 @@ def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its
     from kernel_compile import _device, compiling_for
     from model_support import allocated_cache
 
-    from dew.interop.streaming import WeightLayout
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.backbones.decoder_block import Mixture
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.moe import inference_exchanges
     from dew.telemetry import hlo
 
     layers, experts, width, hidden = 2, 4, 256, 512
-    model = CausalTransformer(vocab_size=64, emb_features=width, num_layers=layers, num_heads=4,
-                              mlp_features=hidden, max_seq_len=64, dtype=jnp.bfloat16, tie_embeddings=False,
-                              mixture=Mixture(experts=experts, top_k=2))
-    variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), nn.unbox(
-        jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 2), jnp.int32))))
-    layouts = {f"layers.{layer}.experts.{expert}.{name}": WeightLayout(
-        f"layers.{layer}.experts.{expert}.{name}.weight",
-        (("params", f"layers_{layer}", "mlp", "experts", name, "kernel"),), shape, (1, 0),
-        expert_index=expert)
-        for layer in range(layers) for expert in range(experts)
-        for name, shape in (("gate_proj", (hidden, width)), ("down_proj", (width, hidden)))}
-    layouts["lm_head"] = WeightLayout("lm_head.weight", (("params", "lm_head", "kernel"),), (64, width),
-                                      (1, 0))
+    model, variables, layouts = _mixture(layers, experts, width, hidden)
     adapter = LoRA(rank=2, modules=("lm_head",), trained=(f"experts.3.{trained}",)).apply(
         model, variables, key=0, layouts=layouts)
     # Every layer's experts one stack, read at the iteration's layer.
@@ -691,8 +751,9 @@ def test_routed_vectors_read_an_adapters_own_experts_as_a_bank_holding_them_does
 def test_an_adapters_slices_no_product_reads_or_two_tensors_disagree_on_are_refused(tmp_path):
     """A leaf's slices an adapter would train alone, of a module that hands its reader none (GPT-OSS's experts
     under a layout naming one expert's packed gate and up), refused as the model is first traced: the trained
-    slices were read by nothing. And a saved adapter whose tensors write one expert both in its whole bank and
-    alone loads where the two agree and is refused where they differ, no one of them dropped unread."""
+    slices were read by nothing. And a saved adapter whose tensors write one expert twice, in its whole bank
+    or alone beside a packed pair, loads where the two agree and is refused where they differ, no one of
+    them dropped unread."""
     source = ROOT / "tests" / "fixtures" / "hf" / "gpt-oss-tiny"
     decoder = Pretrained.load(source, dtype="float32")
     bank = ("params", "layers_0", "mlp", "experts", "gate_up_proj")
@@ -704,19 +765,19 @@ def test_an_adapters_slices_no_product_reads_or_two_tensors_disagree_on_are_refu
         jax.eval_shape(adapter.model.apply, adapter.variables, jnp.zeros((1, 2), jnp.int32))
 
     decoder = Pretrained.load(MIXTRAL, dtype="float32")
-    layouts = _joined_inputs(decoder.layouts)
     gates = ("params", "layers_0", "mlp", "experts", "gate_proj", "kernel")
-    layouts["layers.0.gates"] = lora.WeightLayout("layers.0.gates.weight", (gates,),
-                                                  _leaf(decoder.variables, gates).shape)
-    spec = LoRA(rank=2, modules=("w2",), trained=("layers.0.gates", "layers.0.block_sparse_moe.experts.3.wi"))
-    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=layouts)
-    adapter.save(adapter.variables, tmp_path)
-    LoRA.load(decoder.model, decoder.variables, tmp_path, layouts=layouts)
-    tensors = load_file(tmp_path / lora.PEFT_WEIGHTS)
-    ((joined, tensor),) = ((name, tensor) for name, tensor in tensors.items() if ".wi" in name)
-    save_file({**tensors, joined: tensor + 1.0}, tmp_path / lora.PEFT_WEIGHTS)
-    with pytest.raises(ValueError):
+    layouts = {**decoder.layouts, **_joined_inputs(decoder.layouts), "layers.0.gates": lora.WeightLayout(
+        "layers.0.gates.weight", (gates,), _leaf(decoder.variables, gates).shape)}
+    for other in ("layers.0.gates", "layers.0.block_sparse_moe.experts.3.w1"):
+        spec = LoRA(rank=2, modules=("w2",), trained=(other, "layers.0.block_sparse_moe.experts.3.wi"))
+        adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=layouts)
+        adapter.save(adapter.variables, tmp_path)
         LoRA.load(decoder.model, decoder.variables, tmp_path, layouts=layouts)
+        tensors = load_file(tmp_path / lora.PEFT_WEIGHTS)
+        ((joined, tensor),) = ((name, tensor) for name, tensor in tensors.items() if ".wi" in name)
+        save_file({**tensors, joined: tensor + 1.0}, tmp_path / lora.PEFT_WEIGHTS)
+        with pytest.raises(ValueError):
+            LoRA.load(decoder.model, decoder.variables, tmp_path, layouts=layouts)
 
 
 @attending("reference")

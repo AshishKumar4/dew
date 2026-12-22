@@ -11,7 +11,7 @@ its paired launch, its fused product, a draw's routed vectors."""
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
@@ -22,7 +22,9 @@ from jax import lax
 from dew.mesh import EXPERT_AXIS, LogicalAxes
 
 from .expert_parameters import Layered
+from .expert_routes import Gathered, _rows_at, _scattered
 from .kernels import formats
+from .kernels.combined import Combined
 
 
 class Kept(NamedTuple):
@@ -142,4 +144,42 @@ class KeptSite:
         return jnp.where(own < len(self.experts), self.count, ids), own
 
 
-__all__ = ["Kept", "KeptRows", "KeptSite", "StackedLeaf", "selected_axes"]
+class Arm(NamedTuple):
+    """One of the two runs a layer with kept experts makes of a dispatch's rows (`beside_kept`): each of its
+    rows' place among the dispatch's own where they are not all of them in order (`places`), by which a row
+    is dropped the same units whichever run holds it, and whether the layer keeps its result (`survives`),
+    the rows a recipe's statistics count."""
+
+    places: jax.Array | None
+    survives: jax.Array
+
+
+def beside_kept(project: Callable, own_project: Callable, kept: KeptSite, kernels: int,
+                tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array, ids: jax.Array,
+                parameters: tuple) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """`project`'s projection of dispatched rows (`moe.Projected`), those routed to the experts an adapter
+    trains whole `own_project`'s through their own matrices, in their places before any combine
+    (`Combined`), each run told its rows (`Arm`). `parameters` are `project`'s, its first `kernels` its
+    banks, then the adapter's matrices; `own_project` reads the kept experts' rows of each, a scalar (a
+    tensor scale, a dropout's key) as it is."""
+    cut, own = len(parameters) - kept.matrices, sizes.shape[0]
+    plain = parameters[:cut]
+    slots = tokens.slots if isinstance(tokens, Gathered) else None
+    landed = None if isinstance(slots, Combined) else slots
+    count = (tokens.rows if isinstance(tokens, Gathered) else
+             tokens.codes if isinstance(tokens, formats.MxFp8) else tokens).shape[0]
+    rows = kept.routed(sizes, count)
+    replaced = jnp.zeros((count,), bool).at[rows.rows].set(True, mode='drop')
+    out, observed = project(tokens._replace(slots=landed) if isinstance(tokens, Gathered) else tokens,
+                            sizes, ids, plain, Arm(None, ~replaced))
+    selected = (*kept.banks(plain[:kernels], parameters[cut:], own),
+                *(kept.selected(leaf, own) if leaf.ndim else leaf for leaf in plain[kernels:]))
+    places = jnp.minimum(rows.rows, count - 1)
+    trained, noted = own_project(_rows_at(tokens, places), rows.sizes, ids, selected,
+                                 Arm(places, rows.rows < count))
+    out = rows.placed(out, trained, landed)
+    return (_scattered(out, slots) if isinstance(slots, Combined) else out,
+            tuple(map(jnp.maximum, observed, noted)))
+
+
+__all__ = ["Arm", "Kept", "KeptRows", "KeptSite", "StackedLeaf", "beside_kept", "selected_axes"]

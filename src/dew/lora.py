@@ -2254,12 +2254,14 @@ def _restored(shapes: Variables, trained: Mapping[str, WeightLayout],
               tensors: Mapping[str, np.ndarray]) -> dict:
     """The leaves `tensors`, each a tensor trained whole by its binding in `trained`, restore: each leaf of
     its binding (`WeightLayout.restored`) in its leaf's dtype, an expert's tensor its row of its bank's
-    trained experts (`KEPT_EXPERTS`, `_Bound.slices`), the frozen bank read by none of it; one of a bank
-    another tensor writes whole refused where the two differ, whose value no one bank holds."""
+    trained experts (`KEPT_EXPERTS`, `_Bound.slices`), the frozen bank read by none of it. What two tensors
+    write of one leaf (a bank and an expert of it, an expert's packed pair and one of the two) agrees or is
+    refused: no one leaf holds both."""
     slices = _Bound({}, trained=trained).slices
     shaped = traverse_util.flatten_dict(dict(shapes))
     restored: dict = {}
-    overlapping: list[tuple[str, Path, int, np.ndarray]] = []
+    # Each tensor's value of each leaf's row (None, the leaf whole), by the first to write it.
+    written: dict[tuple[Path, int | None], tuple[str, np.ndarray]] = {}
     for name, layout in trained.items():
         # Each leaf's type (`jax.typeof`): its shape and dtype, a shape tree's or a store's alike.
         leaves = [jax.typeof(shaped[path]) for path in layout.paths]
@@ -2267,22 +2269,28 @@ def _restored(shapes: Variables, trained: Mapping[str, WeightLayout],
         values = layout.restored(tensors[name], [tuple(leaf.shape)[expert is not None:] for leaf in leaves])
         for path, leaf, value in zip(layout.paths, leaves, values, strict=True):
             value = np.asarray(value, leaf.dtype)
+            _agreeing(name, value, *written.setdefault((path, expert), (name, value)), path)
             if expert is None:
                 restored[path] = value
             elif (experts := slices.get(path)) is not None:
                 rows = restored.setdefault((*path[:-1], KEPT_EXPERTS),
                                            np.empty((len(experts), *value.shape), leaf.dtype))
                 rows[experts.index(expert)] = value
-            else:
-                overlapping.append((name, path, expert, value))
-    for name, path, expert, value in overlapping:
-        if not np.array_equal(restored[path][expert], value):
-            raise ValueError(f"the adapter's {name} differs from expert {expert} of {'/'.join(path[1:])}, "
-                             "which another of its tensors writes whole")
+    for (path, expert), (name, value) in written.items():
+        if expert is not None and (whole := written.get((path, None))) is not None:
+            _agreeing(name, value, whole[0], whole[1][expert], path)
     tree: dict = {}
     for path, value in restored.items():
         _insert(tree, path, value)
     return tree
+
+
+def _agreeing(name: str, value: np.ndarray, first: str, held: np.ndarray, path: Path) -> None:
+    """Refuse an adapter's tensor `name` whose `value` of the leaf at `path` is not what its tensor `first`
+    writes there (`held`)."""
+    if value is not held and not np.array_equal(value, held):
+        raise ValueError(f"the adapter's {name} and {first} write {'/'.join(path[1:])} differently, and no "
+                         "one leaf holds both")
 
 
 def _diffusers_configs(tensors: Mapping[str, np.ndarray], metadata: str | None,

@@ -25,14 +25,13 @@ from dew.nn.residuals import Residual
 
 from .dense import noted_amax
 from .expert_low_rank import LowRankSite
-from .kept_slices import KeptSite, selected_axes
+from .kept_slices import Arm, KeptSite, beside_kept, selected_axes
 from .moe import (
     ExpertLinear,
     Layered,
     Projected,
     Router,
     admitted_amax,
-    beside_kept,
     delayed_scales,
     expert_compute_dtype,
     expert_dispatch,
@@ -86,7 +85,7 @@ class ValueProjection:
     """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
     accepts_mxfp8: ClassVar[bool] = True
 
-    def __call__(self, tokens, sizes, expert_ids, parameters) -> Projected:
+    def __call__(self, tokens, sizes, expert_ids, parameters, arm: Arm | None = None) -> Projected:
         if self.kept is not None:
             plain = dataclasses.replace(self, kept=None)
             return beside_kept(plain, plain, self.kept, 1, tokens, sizes, expert_ids, parameters)
@@ -96,9 +95,9 @@ class ValueProjection:
                                       tensor_scale=scale)
         update = None if self.update is None else self.update.bound(held)
         projected = low_rank_added(projected, tokens, update, sizes, self.dtype, self.implementation,
-                                   self.precision)
+                                   self.precision, arm=arm)
         # The largest magnitude among the rows it quantizes, the dispatch's to return.
-        observed = (admitted_amax(tokens, sizes, self.dtype),) if self.delayed else ()
+        observed = (admitted_amax(tokens, sizes, self.dtype, arm),) if self.delayed else ()
         return silu(checkpoint_name(jnp.asarray(projected), Residual.V_PROJ)), observed
 
 
