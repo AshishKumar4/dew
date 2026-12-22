@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from model_support import TINY_DECODER, allocated_cache, attending, decode_steps
 
 from dew.layout import coordinates
@@ -36,9 +37,12 @@ SELECTING = {
                {"index_share_for_mtp_iteration": True}),
     "qsa": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 16,
                               "indexer_compress_ratio": 2}, {}),
+    "qsa-watched": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 32,
+                                      "indexer_compress_ratio": 2}, {}),
 }
 """Each mixer that selects among its cached keys by an indexer's own: its fields, and its decoder's. The
-k-pool keeps more pools than 32 slots hold, and six of QSA's queries more keys than a cache of 96."""
+k-pool keeps more pools than 32 slots hold, and six of QSA's queries more keys than a cache of 96; the
+watched one's budget holds every window of 32 slots, not of 96."""
 
 
 @attending("reference")
@@ -51,7 +55,10 @@ def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_
     server's step's reach): its greedy draws are those of the same calls reading every slot, each selection
     formed over the slots its keys are read at, whichever of the two the cache's layout cuts. A latent
     layer's formed over every slot its pages could hold had no trace, nor had a k-pool's narrower than the
-    selection its cache keeps."""
+    selection its cache keeps, nor a QSA layer's written out as a mask over a dense cache's every slot, as one
+    is where an interceptor watches the model (an adapter's, `dew.lora`)."""
+    import contextlib
+
     from jax.experimental import checkify
 
     from dew.nn.inputs import ModelInputs
@@ -93,7 +100,9 @@ def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_
         return jnp.where(row.valid, row.tokens, -1)
 
     def drawn_at(slots: int | None) -> np.ndarray:
-        with reaching(slots):
+        watched = (nn.intercept_methods(lambda call, args, kwargs, _: call(*args, **kwargs))
+                   if kind == "qsa-watched" else contextlib.nullcontext())
+        with reaching(slots), watched:
             error, tokens = jax.jit(checkify.checkify(lambda prompts: walked(prompts),
                                                       errors=checkify.user_checks))(prompts)
         error.throw()
