@@ -460,8 +460,16 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
                       if e.opcode == "custom-call"]
             oeqs = [(e.primitive.name, [isinstance(v, jcore.Var) and v in s1 for v in e.invars])
                     for e in opened.eqns]
+            from dew.nn.kernels import grouped_matmul
+            with compiling_for("sm90", mesh):
+                a_s = jax.ShapeDtypeStruct((128, 2048), jnp.bfloat16)
+                b_s = jax.ShapeDtypeStruct((1, 2048, 2048), jnp.bfloat16)
+                sz = jax.ShapeDtypeStruct((1,), jnp.int32)
+                call = grouped_matmul.gmm_call(a_s, b_s, sz, (), (), out_dtype="bfloat16", dense=True)
+                op = next(o for o in call[0] if o.__class__.__name__ == "MosaicGmm")
+                cfg = op.derived(op.bind(*call[1], **call[2]), generation.gpu_target())
             raise AssertionError(
-                f"calls={calls} bare={bcalls} s0={len(s0)} s1={len(s1)} oeqs={oeqs}")
+                f"calls={calls} bare={bcalls} cfg={cfg} s0={len(s0)} s1={len(s1)} oeqs={oeqs}")
         return count
 
     assert settled_count(is_settled=True) > 0
