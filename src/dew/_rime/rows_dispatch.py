@@ -14,6 +14,7 @@ import rime as _rime
 from jax.typing import DTypeLike
 
 from dew._rime import composites
+from dew._rime.composites.common import _IO_DTYPE_TAGS
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT
 from dew.nn.kernels.selection import Kernel, Requirement
@@ -154,14 +155,7 @@ def target_sm() -> str | None:
 
 def io_dtype_tag(dtype: DTypeLike) -> str | None:
     """Map a Dew floating dtype to the native Rime planner IO tag, or None when unsupported."""
-    dt = jnp.dtype(dtype)
-    if dt == jnp.bfloat16:
-        return "bf16"
-    if dt == jnp.float16:
-        return "f16"
-    if dt == jnp.float32:
-        return "f32"
-    return None
+    return _IO_DTYPE_TAGS.get(jnp.dtype(dtype))
 
 
 def _accepts[**P, R](fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> bool:

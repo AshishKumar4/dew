@@ -509,10 +509,14 @@ def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
     rng = np.random.default_rng(19447)
     a_c = jnp.asarray(rng.standard_normal((32, 64)) * 0.5, jnp.float8_e4m3fn)
     b_c = jnp.asarray(rng.standard_normal((32, 64)) * 0.5, jnp.float8_e4m3fn)
-    a_s = jnp.asarray(np.full((32, 2), 1.0, np.float32), jnp.float8_e8m0fnu)
-    b_s = jnp.asarray(np.full((32, 2), 1.0, np.float32), jnp.float8_e8m0fnu)
+    a_s_f32 = (2.0 ** rng.integers(-3, 4, size=(32, 2))).astype(np.float32)
+    b_s_f32 = (2.0 ** rng.integers(-3, 4, size=(32, 2))).astype(np.float32)
+    a_s = jnp.asarray(a_s_f32, jnp.float8_e8m0fnu)
+    b_s = jnp.asarray(b_s_f32, jnp.float8_e8m0fnu)
     got = jax.jit(dense_mx)(a_c, b_c, a_s, b_s)
-    want = (a_c.astype(jnp.float32) @ b_c.astype(jnp.float32).T).astype(jnp.bfloat16)
+    a_dec = (a_c.astype(jnp.float32).reshape(32, 2, 32) * jnp.asarray(a_s_f32)[:, :, None]).reshape(32, 64)
+    b_dec = (b_c.astype(jnp.float32).reshape(32, 2, 32) * jnp.asarray(b_s_f32)[:, :, None]).reshape(32, 64)
+    want = (a_dec @ b_dec.T).astype(jnp.bfloat16)
     assert_rows_near(np.asarray(got, np.float32), np.asarray(want, np.float32), "mxfp8_portable", scaled=2e-2)
 
     if composites.rime_composites_supported():
@@ -743,7 +747,7 @@ def _check_gdn64_model_decode(supported: bool) -> None:
         np.asarray(ref_ssd_h, np.float32).reshape(-1, 16), "mamba2_ssd_state", scaled=1e-4)
 
 
-def _check_recurrence_step_and_blend(supported: bool) -> None:
+def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
     from dew.nn import linear, pass_rules
     from dew.nn.kernels import generation, norm_swiglu, recurrence
 
@@ -764,12 +768,12 @@ def _check_recurrence_step_and_blend(supported: bool) -> None:
             for active in (None, mask):
                 lowered = jax.jit(
                     lambda state_in, query_in, key_in, val_in, decay_in, write_in, act=active: (
-                        linear.stepped_per_shard(
+                        linear.decode_step(
                             hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
                 ).lower(state, query, key_t, value, log_g, beta)
                 if supported:
                     assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
-                got_out, got_state = linear.stepped_per_shard(
+                got_out, got_state = linear.decode_step(
                     hooks, state, query, key_t, value, log_g, beta, active)
                 ref_out, _, ref_state = recurrence.step_reference(
                     hooks,
@@ -786,6 +790,27 @@ def _check_recurrence_step_and_blend(supported: bool) -> None:
                     np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
                     np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
 
+            # Post31 / non-Rime fallback: narrow 16x16 GDN decode routes cleanly to step_reference
+            # through `decode_step` instead of attempting Mosaic with 2 heads.
+            with monkeypatch.context() as mp:
+                mp.setattr(composites, "rime_composites_supported", lambda: False)
+                fb_lowered = jax.jit(
+                    lambda state_in, query_in, key_in, val_in, decay_in, write_in: linear.decode_step(
+                        hooks, state_in, query_in, key_in, val_in, decay_in, write_in, None),
+                ).lower(state, query, key_t, value, log_g, beta)
+                assert not any(call.kind == "rime" for call in kernel_calls(fb_lowered))
+                fb_out, fb_state = linear.decode_step(
+                    hooks, state, query, key_t, value, log_g, beta, None)
+                ref0_out, _, ref0_state = recurrence.step_reference(
+                    hooks, recurrence.Step(
+                        state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta))
+                assert_rows_near(
+                    np.asarray(fb_out, np.float32), np.asarray(ref0_out, np.float32),
+                    "post31_decode_out", scaled=2e-2)
+                assert_rows_near(
+                    np.asarray(fb_state, np.float32), np.asarray(ref0_state, np.float32),
+                    "post31_decode_state", scaled=2e-2)
+
             f_shape = (batch_size, 1, heads, 128)
             fold_q = jax.random.normal(jax.random.fold_in(prng, 11), f_shape, jnp.bfloat16) * 0.2
             fold_k = jax.random.normal(jax.random.fold_in(prng, 12), f_shape, jnp.bfloat16) * 0.2
@@ -798,7 +823,12 @@ def _check_recurrence_step_and_blend(supported: bool) -> None:
             lowered_fold = jax.jit(
                 lambda op: recurrence.steps(hooks, op, last=True, outputs=False)
             ).trace(state_only).lower(lowering_platforms=("cuda",))
-            assert "recurrence_step" not in {call.name for call in kernel_calls(lowered_fold)}
+            fold_calls = kernel_calls(lowered_fold)
+            fold_names = {call.name for call in fold_calls}
+            assert "recurrence_steps_state" in fold_names, fold_calls
+            assert "recurrence_step" not in fold_names, fold_calls
+            fold_out_leaves = jax.tree.leaves(lowered_fold.out_info)
+            assert len(fold_out_leaves) == 1 and fold_out_leaves[0].shape == fold_h.shape, fold_out_leaves
 
         fold_out, _, fold_state = recurrence.steps(hooks, state_only, last=True, outputs=False)
         assert fold_out is None
@@ -828,12 +858,14 @@ def _check_recurrence_step_and_blend(supported: bool) -> None:
             np.asarray(got, np.float32), np.asarray(want, np.float32), f"blend_grad_{idx}", scaled=3e-2)
 
 
-def test_rime_supplied_total_fusion_decode_and_blend_contracts():
-    """Verify supplied-total consumer contract (including pinned rms_norm='rime'), native planner
-    capability across selectors (Sinkhorn hc_mult=12, 8192-expert router, 24-ch short_conv, 12-lane
-    memory_blend), FP32 64-wide GDN model decode routing, and shared memory-blend backward parity."""
+def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
+    """Verify supplied-total consumer contract (including pinned rms_norm='rime' through
+    squared_product), native planner capability across selectors (Sinkhorn hc_mult=12, 8192-expert
+    router, 24-ch short_conv, 12-lane memory_blend, sm90/sm103 routed sums), FP32 64-wide GDN model
+    decode routing, post31 decode fallback, and shared memory-blend backward parity."""
     from dew.nn import linear
-    from dew.nn.kernels import generation, norm_swiglu, router, selection, short_conv
+    from dew.nn.kernels import generation, norm_swiglu, projections, routed, router, selection, short_conv
+    from dew.nn.norms import RMSNorm, Squared
 
     supported = composites.rime_composites_supported()
     with generation.assumed("sm103"):
@@ -842,7 +874,25 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
         assert norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
         assert norm_swiglu.consumes_supplied_total("pallas", x_spec, w_spec, jnp.bfloat16)
         assert not norm_swiglu.consumes_supplied_total("rime", x_spec, w_spec, jnp.bfloat16)
+        sand_rows = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
+        sand_w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16)
+        sand_norm = RMSNorm(implementation="auto")
+        sand_req = sand_norm.apply(
+            {"params": {"scale": jnp.ones((2048,), jnp.float32)}}, sand_rows, method=sand_norm.square_read)
+        assert sand_req is not None
+        with jax.default_matmul_precision("tensorfloat32"), generation.chosen(gemm_epilogue="fused"):
+            fused_res = jax.eval_shape(
+                lambda x_in, m_in: projections.squared_product(x_in, m_in, None, sand_req, precision=None),
+                sand_rows, sand_w)
+            assert isinstance(fused_res, Squared)
         if supported:
+            with (jax.default_matmul_precision("tensorfloat32"),
+                  generation.chosen(gemm_epilogue="fused", rms_norm="rime")):
+                rime_res = jax.eval_shape(
+                    lambda x_in, m_in: projections.squared_product(
+                        x_in, m_in, None, sand_req, precision=None),
+                    sand_rows, sand_w)
+                assert rime_res is None
             with generation.chosen(rms_norm="rime"):
                 assert not norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
                 assert norm_swiglu.rms_kernel(
@@ -873,6 +923,11 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
             rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
             tot12 = jax.ShapeDtypeStruct((8, 64), jnp.bfloat16)
             assert norm_swiglu.blend_kernel("auto", lanes12, mix12, rate12, tot12) == "rime"
+            bf16_rows = jax.ShapeDtypeStruct((2048, 96), jnp.bfloat16)
+            bf16_tbl = jax.ShapeDtypeStruct((256, 8), jnp.int32)
+            assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
+            with generation.assumed("sm90"):
+                assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
 
         state64 = jax.ShapeDtypeStruct((2, 2, 64, 64), jnp.float32)
         if supported:
@@ -883,4 +938,44 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
             assert linear.decode_kernel(state64, groups=2, fuses=True) == "xla"
 
     _check_gdn64_model_decode(supported)
-    _check_recurrence_step_and_blend(supported)
+    _check_recurrence_step_and_blend(supported, monkeypatch)
+
+
+@COMPILES_ON_CPU
+def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
+    """Two-device compile-only CUDA witness for `delta_decode_matrix.per_shard('delta_decode', 'rime')`:
+    verifies shard-local rows (`SHARDED_ROWS // 2`), zero cross-device collectives, and zero-spill native
+    `rime.recurrence_step` cubins."""
+    if not composites.rime_composites_supported():
+        pytest.skip("rime composites require post34+ runtime")
+
+    import delta_decode_matrix
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+    from sharded import collective_axes
+
+    from dew.nn.kernels.templates import assembled
+
+    shard = delta_decode_matrix.per_shard("delta_decode", "rime")["gated delta net-data"]
+    args = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), shard.draw(0))
+    placed = Expected(
+        (("data", 2),),
+        (None, PartitionSpec("data"), PartitionSpec("data")),
+        frozenset(),
+    )
+    lowered = lowered_for(shard.call, args, shard.target, placed)
+    rime_steps = [
+        call for call in kernel_calls(lowered)
+        if call.kind == "rime" and call.name == "recurrence_step"
+    ]
+    assert len(rime_steps) == delta_decode_matrix.DECODED, kernel_calls(lowered)
+    expected_rows = delta_decode_matrix.SHARDED_ROWS // 2
+    for call in rime_steps:
+        in_types, out_types = call.signature
+        assert in_types and out_types, call
+        assert all(op.shape[0] == expected_rows for op in in_types if len(op.shape) >= 2), in_types
+        assert all(res.shape[0] == expected_rows for res in out_types if len(res.shape) >= 2), out_types
+    compiled = lowered.compile()
+    assert collective_axes(compiled) == frozenset(), collective_axes(compiled)
+    bins = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "rec_step" in b.kernel]
+    assert bins and all(b.spills == 0 for b in bins), assembled.binaries(compiled)

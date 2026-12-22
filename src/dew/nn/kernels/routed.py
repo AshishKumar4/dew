@@ -72,27 +72,40 @@ def _preferred(case: RoutedCase) -> str:
     """The B200's unweighted pull matched the fused XLA reduction. Compare the
     scheduled waves including repeated table reads against a single pass. The
     weighted combine's reverse has a separate dot and conversion and stays on XLA."""
-    from .templates import rows
+    from .templates import resources, rows
 
     if case.pull is None or not case.placed or not case.whole:
         return 'xla'
     target = generation.gpu_target()
-    if 'tcgen05' not in target.architecture.issuers or not target.multiprocessors:
+    if not target.multiprocessors:
         return 'xla'
     values, table, out = case.pull
     tokens, count = table.shape
     width = values.shape[1]
-    direct, tile, live, grid = rows.gather_plan(target, width, tokens, count)
-    if not direct or not tokens:
+    if not tokens:
         return 'xla'
-    slots = target.multiprocessors * rows.residency(target, grid, tile, live)
     column_bytes = count * values.dtype.itemsize + out.itemsize
     indices = count * table.dtype.itemsize
+    streamed = tokens * (width * column_bytes + indices)
+    if _rime_rows.rime_planned(case, _rime_routed_plan):
+        # Native `rime.gather_row` launches one 256-thread CTA per token on sm80+ across any
+        # column width, independent of Mosaic's `tcgen05` and 128-column tile restrictions.
+        max_resident = max(1, resources.thread_programs(target, 256, 40))
+        resident = max(1, min(max_resident, math.ceil(tokens / target.multiprocessors)))
+        slots = target.multiprocessors * resident
+        scheduled = -(-tokens // slots) * slots * (width * column_bytes + indices)
+        if scheduled <= generation.PARITY * streamed:
+            return 'rime'
+    if 'tcgen05' not in target.architecture.issuers:
+        return 'xla'
+    direct, tile, live, grid = rows.gather_plan(target, width, tokens, count)
+    if not direct:
+        return 'xla'
+    slots = target.multiprocessors * rows.residency(target, grid, tile, live)
     programs = math.prod(grid)
     scheduled = -(-programs // slots) * slots * (tile * column_bytes + indices)
-    streamed = tokens * (width * column_bytes + indices)
     if scheduled <= generation.PARITY * streamed:
-        return 'rime' if _rime_rows.rime_planned(case, _rime_routed_plan) else 'pallas'
+        return 'pallas'
     return 'xla'
 
 
