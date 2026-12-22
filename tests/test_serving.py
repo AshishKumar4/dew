@@ -976,12 +976,12 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
                          ids=["dense", "paged", "interleaved"])
 def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, paged, interleaved):
     """One server over a mesh that spans two processes, each seating and reading its own groups of rows and
-    the pool stepping it together, each step's admission, captures and restores agreed: a round of
-    requests on the second process alone, then one on both with the widest on the second, serves every
-    request what one process serving them all draws, over a dense cache and a hybrid stack's paged one
-    sharing prompt pages and the recurrent states kept at them, and over a mesh that takes the processes'
-    devices in turn, as a slice's ring may, so neither's lie together in it; and an engine, which steps one process's
-    kinds, refuses the pooled server (ledger 1423)."""
+    the pool stepping it together, each step's admission, captures and restores agreed: a round of requests on
+    the second process alone, then one on both with the widest on the second, serves every request what one
+    process serving them all draws, over a dense cache and a hybrid stack's paged one sharing prompt pages and
+    the recurrent states kept at them, and over a mesh that takes the processes' devices in turn, as a slice's
+    ring may, so neither's lie together in it; and an engine, which steps one process's kinds, refuses the
+    pooled server (ledger 1423)."""
     from pathlib import Path
 
     from process_support import run_pools

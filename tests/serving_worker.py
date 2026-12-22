@@ -38,10 +38,10 @@ def mode_pooled_server(args) -> dict:
     else:
         bound = serving_task()
         bound = bound.bind(initialized(bound.model, key=3))
-    # Each process's devices together in the mesh, or in turn with the others'.
-    devices = sorted(jax.devices(), key=lambda device: (
-        (device.id % jax.local_device_count(), device.process_index) if args.interleaved
-        else (device.process_index, device.id)))
+    # Every device in the mesh as they come, or each process's in turn with the others'.
+    devices = None if not args.interleaved else [device for each in zip(*(
+        [device for device in jax.devices() if device.process_index == process]
+        for process in range(processes)), strict=True) for device in each]
     if args.fsdp_size > 1:
         with boxed(decoder_axes(bound.model)):
             bound = bound.bind(place(bound.variables, MeshSpec(fsdp=args.fsdp_size).build(devices),
