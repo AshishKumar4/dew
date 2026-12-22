@@ -642,7 +642,7 @@ def test_an_auto_loop_unsearched_keeps_its_passes_whole_and_recomputed_replays_i
         variables = nn.unbox(jax.eval_shape(lambda: looped.init(jax.random.key(0), tokens)))
 
         def step(variables):
-            return jax.grad(lambda v: jnp.sum(looped.apply(v, tokens).astype(jnp.float32)))(variables)
+            return jax.grad(lambda v: jnp.sum(_call(looped, v, (tokens,)).astype(jnp.float32)))(variables)
 
         text = jax.jit(step).lower(variables).compile().as_text()
         return text.count(" dot(") + text.count("custom-call(")
