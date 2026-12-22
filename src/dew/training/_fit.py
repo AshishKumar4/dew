@@ -437,6 +437,15 @@ class FitPlan:
             suite.every is None for suite in (self.suites.values() if read is None
                                               else (self.suites[name] for name in read)))]
 
+    def ranked(self, scores: Mapping[str, float]) -> tuple[bool, ...]:
+        """Whether each `best` policy ranks the step whose evaluation scored `scores`: where it scored every
+        suite the policy reads (`_read`), each suite's scores named by it (`Evaluation.scores`), so no policy
+        ranks a step on part of what it weighs, a recovery save another policy scored among them, and a
+        score in code reads every suite's (row 19330)."""
+        scored = {name.partition("/")[0] for name in scores}
+        return tuple(all(suite in scored for suite in (self.suites if read is None else read))
+                     for read in map(self._read, self.best))
+
     def _read(self, selection: Best | Plateau) -> tuple[str, ...] | None:
         """The suites a policy reads: every suite (None) for a score in code (`Best.score`), which names
         none; a summary's, the suites among the splits it weighs (`Summary.weights`); its split where that

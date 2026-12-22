@@ -435,6 +435,20 @@ def _check_mixed_cadence_unranked_and_timed_drift(tmp_path) -> None:
     evaluated = {split: sorted({at for at, sc in mixed_tracker.scalars if f"{split}/loss" in sc})
                  for split in mixed_suites}
     assert evaluated == {"near": [2, 4, 5], "far": [3, 5]}, evaluated
+    # A save the training loss's ranking scores evaluates no suite, and a ranking in code over the suite
+    # ranks only the steps whose evaluation scored it, never one reading its loss as missing.
+    coded_tracker, read = RecordingTracker(), []
+
+    def bucketed(scores) -> float:
+        read.append(int(scores["near/loss"] * 100))
+        return float(read[-1])
+
+    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=coded_tracker,
+            checkpoints=Checkpoints(str(tmp_path / "coded"), keep=Keep(latest=1))).fit(
+        dataset(train=Training), steps=5, checkpoint_every=2, eval_every=3, log_every=1,
+        validation={"near": two_suites()["near"]}, best=(Best("train/loss"), Best(bucketed, mode="min")))
+    coded_evals = sorted({at for at, sc in coded_tracker.scalars if "near/loss" in sc})
+    assert coded_evals == [3, 5] and read, (coded_evals, read)
 
     # Row 19146: `Keep(ranked=False)` filters implicit and legacy untagged ranks consistently across
     # retention, `_candidates`, and `best`.

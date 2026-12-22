@@ -3,7 +3,9 @@ policy saves, offloads or recomputes by (`dew.nn.backbones.decoder_block.RematPo
 once, here, and named by its member where it is marked."""
 
 import contextlib
+import contextvars
 import enum
+from collections.abc import Callable
 
 from jax.ad_checkpoint import checkpoint_name
 
@@ -143,6 +145,35 @@ names, so a block reads it without importing a recurrence's kernels."""
 RETAINED = _cache.RETAINED
 """Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
 
+_OFFERED: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar("dew_offered_residuals",
+                                                                           default=None)
+"""The names the producers of a trace `offered` watches would make where its rung kept them (`retains`)."""
+
+
+def retains(name: str) -> bool:
+    """Whether the rung traced here keeps `name` (`RETAINED`), asked by a producer that makes the value it
+    names only where kept (an MX projection's codes, a gated feed-forward's product), once it would make
+    it there: one it does not keep is offered to the trace `offered` watches, what a planner prices keeping
+    (`dew.training.keeping.unmade`, row 19329)."""
+    if name in RETAINED.value:
+        return True
+    if (watched := _OFFERED.get()) is not None:
+        watched.add(name)
+    return False
+
+
+def offered[T](trace: Callable[[], T]) -> tuple[T, frozenset[str]]:
+    """`trace()`'s result and the names its producers would make where its rung kept them (`retains`):
+    none where it traced nothing anew (JAX's trace cache), as a trace's other notes (`head_products`)."""
+    watched: set[str] = set()
+    token = _OFFERED.set(watched)
+    try:
+        traced = trace()
+    finally:
+        _OFFERED.reset(token)
+    return traced, frozenset(watched)
+
+
 OFFLOADED = _cache.OFFLOADED
 """Names a checkpoint rung explicitly offloads to pinned host memory."""
 
@@ -177,7 +208,7 @@ def chain_names(*, grouped: bool = False) -> tuple[str, ...]:
     chain then keeps as a residual its backward reads (an MXFP8 chain's gated launch forms it).
     A grouped chain keeps one packed value where both names share a destination (`_one_destination`): a
     policy separating the gate's and the up's alone splits it."""
-    kept = (Residual.GATED_PRODUCT,) if Residual.GATED_PRODUCT in RETAINED.value else ()
+    kept = (Residual.GATED_PRODUCT,) if retains(Residual.GATED_PRODUCT) else ()
     gate, up = Residual.GATE_PROJ, Residual.UP_PROJ
     return (gate, gate if grouped and _one_destination(gate, up) else up, *kept)
 

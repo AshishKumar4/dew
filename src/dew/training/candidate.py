@@ -94,6 +94,9 @@ class Candidate:
     """Total argument bytes including the placed batch, by device."""
     traced: jcore.Jaxpr | None = None
     """Trace supplying named residuals for the forecast."""
+    offered: frozenset[str] = frozenset()
+    """The names its trace's producers make only where kept and would have made at a rung keeping them
+    (`dew.nn.residuals.offered`): what a walk may price keeping beside its saves (`keeping.unmade`)."""
     share: float = 1.0
     """The share of a microbatch's rows a device holds, its batch's leading leaf as placed."""
     queued: int = 0

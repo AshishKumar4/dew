@@ -531,21 +531,14 @@ def unkept(modules: Sequence[nn.Module]) -> tuple[nn.Module, ...]:
     return tuple(base(module) for module in modules)
 
 
-def unmade(named: Mapping[str, tuple[int, int]], kept: frozenset[str]) -> tuple[str, ...]:
-    """Each name the step whose named values are `named` (`named_saves`) can make only where its rung keeps
-    it (`dew.nn.residuals.RETAINED`), holds none of, and keeps none of by its save lists (`kept`), which a
-    planner prices off the step traced keeping it (row 19320): a gated feed-forward's product
-    (`Residual.GATED_PRODUCT`: `dew.nn.gated_mlp.named_gated_product`, `dew.nn.residuals.chain_names`), where
-    the step names a gate projection's output, and an MX projection's codes (`Residual.MX_CODES`:
-    `dew.nn.kernels.projections._codes_held`), under a run coding its projections in MXFP8. No other name: a
-    step makes every other name it can at every rung, so one absent from its trace is one its layers make
-    none of, which no trace keeping it would price (row 19329)."""
-    from dew.nn.kernels.generation import numerics
-
-    recipe = numerics().low_precision
-    makes = {Residual.GATED_PRODUCT: Residual.GATE_PROJ in named,
-             Residual.MX_CODES: recipe is not None and recipe.recipe == "mxfp8"}
-    return tuple(name for name, made in makes.items() if made and name not in named and name not in kept)
+def unmade(named: Mapping[str, tuple[int, int]], kept: frozenset[str], offered: frozenset[str]
+           ) -> tuple[str, ...]:
+    """Each name a step's producers offered as they traced it (`dew.nn.residuals.offered`: one they make only
+    where its rung keeps it, an MX projection's codes or a gated feed-forward's product, and would have made
+    there) that its named values (`named_saves`, `named`) hold none of and its save lists keep none of
+    (`kept`), which a planner prices off the step traced keeping it (row 19320); a name no producer of the
+    step offered is one no trace keeping it would make, so none is asked (row 19329)."""
+    return tuple(sorted(name for name in offered if name not in named and name not in kept))
 
 
 def chosen(offered: Sequence[tuple[str, int, int]], room: int) -> list[tuple[str, int]]:

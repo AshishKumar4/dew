@@ -2219,7 +2219,8 @@ class Trainer(Generic[Loss, Effects]):
         the step's save holds the whole state and the data position, as a pause's must."""
         checkpoints, current = self.checkpoints, run.current
         ranked = checkpoints is None or checkpoints.keep.ranked
-        ranking = rankings(plan.best, scores, validation=next(iter(plan.suites)) if plan.validation else None,
+        ranking = rankings(plan.best, scores, plan.ranked(scores),
+                           validation=next(iter(plan.suites)) if plan.validation else None,
                            declared=plan.declared, objective=self.objective, implicit=ranked)
         if plan.held_best and evaluation_due:
             run.best.offer(ranking, dataclasses.replace(state, compute=None))

@@ -114,13 +114,14 @@ def _declared_shown(metric: Declared | TrainingScalar) -> Shown | None:
     return getattr(metric, "shown", None)
 
 
-def rankings(best: Sequence[Best], scores: Mapping[str, float], *, validation: str | None,
-             declared: Mapping[str, Sequence[Declared]], objective,
+def rankings(best: Sequence[Best], scores: Mapping[str, float], ranks: Sequence[bool], *,
+             validation: str | None, declared: Mapping[str, Sequence[Declared]], objective,
              implicit: bool = True) -> tuple[Ranking, ...]:
-    """How an evaluation's `scores` rank its state: by each `best` policy, a threshold it misses
-    ranking nothing (a NaN), or without one (when `implicit`) by the `validation` split's loss, else the
-    training loss, its best step kept as its model alone (`weights_only`). Set `Keep(ranked=False)` to opt
-    out of implicit ranking and ranked retention (row 18907)."""
+    """How an evaluation's `scores` rank its state: by each `best` policy that ranks it (`ranks`, each
+    policy's: `FitPlan.ranked`), a policy that does not, or a threshold it misses, ranking nothing (a NaN)
+    in its own place, its tracker's, or without one (when `implicit`) by the `validation` split's loss, else
+    the training loss, its best step kept as its model alone (`weights_only`). Set `Keep(ranked=False)` to
+    opt out of implicit ranking and ranked retention (row 18907)."""
     from dew.checkpoints import Ranking
     from dew.training.evaluation import MetricScores
 
@@ -131,20 +132,21 @@ def rankings(best: Sequence[Best], scores: Mapping[str, float], *, validation: s
             return ()
         name = f"{validation}/loss" if validation is not None else "train/loss"
         return (Ranking(name, scores[name], weights_only=True, implicit=True),) if name in scores else ()
-    ranks = []
-    for index, selection in enumerate(best):
-        if selection.score is None:
-            name = f'{selection.split}/{selection.metric}'
+    ranked = []
+    for index, (selection, reads) in enumerate(zip(best, ranks, strict=True)):
+        name = f'{selection.split}/{selection.metric}' if selection.score is None else f'aggregate:{index}'
+        if not reads:
+            value = float('nan')
+        elif selection.score is None:
             value = scores.get(name, float('nan'))
         else:
-            name = f'aggregate:{index}'
             value = float(selection.score(MetricScores(declared, scores, objective)))
         mode = selection.mode or 'min'
         threshold = selection.threshold
         if threshold is not None and (value >= threshold if mode == 'min' else value <= threshold):
             value = float('nan')
-        ranks.append(Ranking(name, value, mode, selection.top, selection.weights_only))
-    return tuple(ranks)
+        ranked.append(Ranking(name, value, mode, selection.top, selection.weights_only))
+    return tuple(ranked)
 
 
 @dataclasses.dataclass

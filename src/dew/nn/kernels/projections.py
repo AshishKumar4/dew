@@ -46,7 +46,7 @@ from dew.nn.kernels.templates.gemm import as_given, as_groups, launched_whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_BLOCKS, SCALE_DEPTH, declared
 from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand
-from dew.nn.residuals import GATHERED_WEIGHTS, RETAINED, Residual, keeps_gathered
+from dew.nn.residuals import GATHERED_WEIGHTS, Residual, keeps_gathered, retains
 from dew.nn.sharding import (
     auto_part,
     automatic_axes,
@@ -813,8 +813,9 @@ def _hidden_named(names) -> bool:
 def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
                    live, names, rounded, grouped):
     del live
-    # Its reverse reads its first matrices joined where its first projections run as one product.
-    held = ("joined" if grouped else "apart") if recipe == "mxfp8" and _codes_held(x) else None
+    # Its reverse reads its first matrices joined where its first projections run as one product, the codes
+    # its forward holds for it where the rung keeps them (`_held_rows`).
+    held = ("joined" if grouped else "apart") if recipe == "mxfp8" and not isinstance(x, MxFp8) else None
     out, products, hidden, codes = _CHAINS[recipe].value(
         x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
         **_chain_options(rounded, grouped, names, held=held))
@@ -1086,13 +1087,14 @@ def _mx_forward(x, w, group_blocks, out_dtype, interpret, rounded=None):
 
 def _held_codes(x, w, group_blocks, out_dtype, interpret, rounded):
     """An MX projection's codes its backward reads, coded by its forward where the rung traced keeps them
-    (`_codes_held`): its rows in both orientations and its matrix in both, one launch each reading it once
+    (`retains`): its rows in both orientations and its matrix in both, one launch each reading it once
     (`MxFp8.quantized_both`), the forward's product reading one of each and the backward's the other
     (`kept`: the rows' transposed, the matrix's along its width), each laid as its product's plan reads it.
-    None where no rung keeps them, the rows come coded, or the kernel gradient decodes its operands off the
-    template (`_transposed_rows_tiled`)."""
+    None where the rows come coded or the kernel gradient decodes its operands off the template
+    (`_transposed_rows_tiled`), and where no rung keeps them, which is offered them (row 19329)."""
     bank = as_groups(w)
-    if not _codes_held(x) or not _transposed_rows_tiled(x, (bank,), group_blocks, out_dtype, interpret):
+    if (isinstance(x, MxFp8) or not _transposed_rows_tiled(x, (bank,), group_blocks, out_dtype, interpret)
+            or not retains(Residual.MX_CODES)):
         return None
     forward = _mx_planned(x, (bank,), group_blocks, transpose=True, out_dtype=out_dtype, interpret=interpret,
                           decoded=_mx_decoded(x.dtype, w.dtype))
@@ -1102,21 +1104,17 @@ def _held_codes(x, w, group_blocks, out_dtype, interpret, rounded):
     return forward, rows, depth_blocked, (columns, width_blocked)
 
 
-def _codes_held(x) -> bool:
-    """Whether an MX product of rows `x` holds the codes its backward reads: the rung traced keeps them
-    (`Residual.MX_CODES` retained, as a memory plan with the room for them asks) and the rows come plain."""
-    return not isinstance(x, MxFp8) and Residual.MX_CODES in RETAINED.value
-
-
 def _held_rows(x, matrices: tuple, group_blocks, out_dtype, interpret, held: "_Holds") -> jax.Array | None:
     """`x`, the plain rows of an MXFP8 chain with first `matrices`, where the chain holds the codes its
     backward reads (`_ChainCodes`): its first projections' kernel gradient reads its rows' codes on the
-    template (`_transposed_rows_tiled`: their joined one's, or each one's apart, as `held` says). None for
-    rows that come coded, or a gradient off the template."""
+    template (`_transposed_rows_tiled`: their joined one's, or each one's apart, as `held` says) and the rung
+    traced keeps them (`retains`, which a rung keeping none is offered them, row 19329). None for rows that
+    come coded, a gradient off the template, or a rung keeping no codes."""
     if isinstance(x, MxFp8):
         return None
     read = matrices if held == "joined" else matrices[-1:]
-    return x if _transposed_rows_tiled(x, read, group_blocks, out_dtype, interpret) else None
+    tiled = _transposed_rows_tiled(x, read, group_blocks, out_dtype, interpret)
+    return x if tiled and retains(Residual.MX_CODES) else None
 
 
 def _transposed_rows_tiled(x, matrices: tuple, group_blocks, out_dtype, interpret) -> bool:
@@ -1150,7 +1148,7 @@ def _both_coded(matrices: tuple, rows: int, group_blocks, out_dtype, in_dtype, i
 
 
 class _ChainCodes(NamedTuple):
-    """An MXFP8 chain's codes its backward reads, held by its forward (`_codes_held`): its rows' transposed
+    """An MXFP8 chain's codes its backward reads, held by its forward (`_held_rows`): its rows' transposed
     (`rows`, its first projections' kernel gradients'), its first matrices' along their width (`ins`, each
     its own) and its down matrix's (`down`), each laid as its product's plan reads it."""
     rows: MxFp8

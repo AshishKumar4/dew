@@ -629,18 +629,18 @@ def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_spl
 
 def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_keeps_them():
     """An MX projection's step at a rung keeping nothing codes none of its operands for its backward in its
-    forward (`projections._held_codes`), so its trace marks no codes and offered none to a planner keeping
-    beside a place's saves; the planner prices them off the step keeping them (`FitSearch.kept`, row 19320):
-    the bytes that step marks them by. Over a pool each process has its own room, and a lowering agrees over
-    the pool: every process lowers the step keeping the names one asks, or a peer without room, which offers
-    none, leaves it waiting."""
+    forward (`projections._held_codes`), so its trace marks no codes; its producer offers them as it traces
+    (`residuals.offered`, a step keeping them offering none), and a planner keeping beside a place's saves
+    prices them off the step keeping them (`FitSearch.kept`, rows 19320, 19329): the bytes that step marks
+    them by, asking nothing where no producer offered. Over a pool each process has its own room, and a
+    lowering agrees over the pool: every process lowers the step keeping the names one asks, or a peer
+    without room, which offers none, leaves it waiting. The lowering it prices off is held for the walk's
+    compile where that keeps what it priced, and let go where it does not."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
 
-    from dew.nn.kernels.generation import run_precision
-    from dew.nn.numerics import MXFP8, Numerics
-    from dew.nn.residuals import Residual
+    from dew.nn.residuals import Residual, offered
     from dew.training.keeping import named_saves
     from dew.training.ladder import Rung
     from dew.training.planning import FitSearch
@@ -648,24 +648,31 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     model = CausalTransformer(vocab_size=8, emb_features=8, num_layers=1, num_heads=1, mlp_features=8,
                               max_seq_len=4, remat=REMAT_POLICIES["full"])
     place = Rung((model,), None, fused=False, xla_defaults=False, narrow=False)
-    plain, keeping_codes = (_mx_projection_step(names) for names in ((), (Residual.MX_CODES,)))
+    (plain, offers), (keeping_codes, kept_offers) = (offered(lambda names=names: _mx_projection_step(names))
+                                                     for names in ((), (Residual.MX_CODES,)))
     assert Residual.MX_CODES not in named_saves(plain, 1.0)
+    assert offers == {Residual.MX_CODES} and kept_offers == frozenset(), (offers, kept_offers)
     held, _ = named_saves(keeping_codes, 1.0)[Residual.MX_CODES]
     assert held > 0
 
-    def kept(gather, room: int, lowered: list, numerics=MXFP8) -> list[tuple[str, int]]:
+    def kept(gather, room: int, lowered: list, offering=offers, priced=None) -> list[tuple[str, int]]:
         def traced_keeping(at, names, split):
             lowered.append((at, tuple(names), split))
-            return named_saves(keeping_codes, 1.0)
-        search = SimpleNamespace(gather=gather, traced_keeping=traced_keeping)
-        with run_precision(numerics):
-            return FitSearch.kept(search, place, SimpleNamespace(traced=plain, share=1.0), room, 1.0, 1)
+            search.priced[split, tuple(names)] = keeping_codes
+            return named_saves(keeping_codes, 1.0), (split, tuple(names))
+        search = SimpleNamespace(gather=gather, traced_keeping=traced_keeping,
+                                 priced={} if priced is None else priced)
+        candidate = SimpleNamespace(traced=plain, share=1.0, offered=offering)
+        return FitSearch.kept(search, place, candidate, room, 1.0, 1)
 
-    assert (Residual.MX_CODES, held) in kept(lambda value: [value], 1 << 40, [])
-    # A run coding no projection in MXFP8, whose step names no gate projection (row 19329): nothing it could
-    # keep is absent from its trace, so no step is lowered to price one.
+    held_for: dict = {}
+    assert kept(lambda value: [value], 1 << 40, [], priced=held_for) == [(Residual.MX_CODES, held)]
+    assert list(held_for) == [(1, (Residual.MX_CODES,))]
+    # Priced and not kept, its room short of them: its lowering is let go.
+    assert kept(lambda value: [value], 1, [], priced=held_for) == [] and held_for == {}
+    # A step no producer offered a name of (row 19329): no step is lowered to price one.
     unasked: list = []
-    assert kept(lambda value: [value], 1 << 40, unasked, numerics=Numerics()) == [] and unasked == []
+    assert kept(lambda value: [value], 1 << 40, unasked, offering=frozenset()) == [] and unasked == []
 
     meeting, said, rooms, lowered = threading.Barrier(2), [None, None], (1 << 40, 0), ([], [])
 
@@ -692,7 +699,8 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
         lowering=lambda split: lowerings.append(split) or SimpleNamespace(traced=keeping_codes, share=1.0))
     priced = named_saves(keeping_codes, 1.0)
     for _ in range(2):
-        assert FitSearch.traced_keeping(search, place, [Residual.MX_CODES], 2) == priced
+        prices, key = FitSearch.traced_keeping(search, place, [Residual.MX_CODES], 2)
+        assert prices == priced and list(search.priced) == [key], (prices, search.priced)
     (split, rung), = search.priced
     assert lowerings == [2] and split == 2 and "mx_codes" in rung and at.rung is place, search.priced
 

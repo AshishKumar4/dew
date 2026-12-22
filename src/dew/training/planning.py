@@ -1790,20 +1790,27 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         unmade: tuple[str, ...] = ()
         if candidate is not None and candidate.traced is not None and room > 0:
             named = keeping.named_saves(candidate.traced, candidate.share, ratio)
-            unmade = keeping.unmade(named, kept)
+            unmade = keeping.unmade(named, kept, candidate.offered)
         asked = sorted({name for each in self.gather(list(unmade)) for name in each})
-        made = self.traced_keeping(place, asked, split) if asked else {}
+        made, priced = self.traced_keeping(place, asked, split) if asked else ({}, None)
         offered = {**{name: made[name] for name in unmade if name in made}, **named}
         taken = keeping.chosen([(name, held, work) for name, (held, work) in offered.items()
                                 if name not in kept], room)
         common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
-        return sorted((name, held) for name, held in taken if name in common)
+        chosen = sorted((name, held) for name, held in taken if name in common)
+        if priced is not None and [name for name, _ in chosen] != asked:
+            # The walk compiles another place than the one priced: its lowering is held no longer, its prices
+            # read (row 19329).
+            self.priced.pop(priced, None)
+        return chosen
 
-    def traced_keeping(self, place: Rung, names: Sequence[str], split: int) -> dict[str, tuple[int, int]]:
+    def traced_keeping(self, place: Rung, names: Sequence[str], split: int
+                       ) -> tuple[dict[str, tuple[int, int]], tuple[int, str]]:
         """The names `place`'s step keeping `names` beside its saves (`keeping.saving`) marks values by, as
         `kept` prices them (`keeping.named_saves`), off that step lowered at `split` (`lowering`), nothing
-        compiled: the lowering the walk's compile there reads where it keeps them all (`fits_here`'s, by its
-        split and rung), lowered once (row 19329); the rung installed before installed again."""
+        compiled, and the split and rung it is held under (`priced`): the lowering the walk's compile there
+        takes where it keeps them all (`fits_here`), lowered once (row 19329); the rung installed before
+        installed again."""
         now = self.rung_now()
         self.at(dataclasses.replace(place, modules=keeping.saving(place.modules, names)))
         try:
@@ -1814,7 +1821,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     traced = self.priced[key] = self.lowering(split)
         finally:
             self.at(now)
-        return {} if traced.traced is None else keeping.named_saves(traced.traced, traced.share)
+        return ({} if traced.traced is None else keeping.named_saves(traced.traced, traced.share)), key
 
     def kept_walked(self, candidates: Sequence[int], first: int, place: Rung,
                     after: Callable[[int], int | None], coarsest: int = 0) -> int | None:

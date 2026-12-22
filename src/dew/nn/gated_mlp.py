@@ -46,7 +46,7 @@ from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, hook_lowers
 from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
 from dew.nn.kernels.templates.product import declared
 from dew.nn.norms import RmsRead
-from dew.nn.residuals import RECOMPUTED, RETAINED, Residual
+from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, retains
 from dew.nn.sharding import on_shards
 
 RECIPE_DOWN_ROW = 'ledger 17087'
@@ -371,7 +371,7 @@ def _paired_form(rows, down, *, dense: bool, unclamped_swiglu: bool, biased: boo
             return 'plain'
     # Even a decoder with no local remat installs an empty recompute list. Only an explicit save
     # distinguishes its hidden operand from a caller's checkpoint retaining just gate and up.
-    if dense and not biased and kept_gated_product(explicit=True) is not None and not _recomputes_gate_up():
+    if dense and not biased and not _recomputes_gate_up() and kept_gated_product(explicit=True) is not None:
         return 'retained'
     return 'rounded'
 
@@ -1172,16 +1172,18 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
 
 
 def kept_gated_product(*, explicit: bool = False) -> Residual | None:
-    """The formed residual in a retaining rung, optionally requiring a policy's explicit request."""
+    """The formed residual in a retaining rung, optionally requiring a policy's explicit request, which a
+    rung that requests none is offered (`retains`)."""
     recomputed = RECOMPUTED.value
     name = Residual.GATED_PRODUCT
-    if recomputed is None or name in recomputed or (explicit and name not in RETAINED.value):
+    if recomputed is None or name in recomputed or (explicit and not retains(name)):
         return None
     return name
 
 
 def named_gated_product(hidden: jax.Array) -> jax.Array:
-    """The rounded hidden rows at the down-input seam, named only for a retaining rung."""
-    if Residual.GATED_PRODUCT in RETAINED.value:
+    """The rounded hidden rows at the down-input seam, named only for a retaining rung, which a rung keeping
+    none is offered (`retains`)."""
+    if retains(Residual.GATED_PRODUCT):
         return checkpoint_name(hidden, Residual.GATED_PRODUCT)
     return hidden

@@ -52,7 +52,7 @@ from dew.nn.kernels.options import (
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.programs import calls_the_host
 from dew.nn.protocols import GATHERED_COPY
-from dew.nn.residuals import keeping_gathered
+from dew.nn.residuals import keeping_gathered, offered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over, stacked_axes, stored_at
 from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
@@ -661,15 +661,19 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     step_args = ((*apart(prepared), given, prep_micro_aval, part, prep_admitted_aval)
                  if prepares_apart else (*apart(prepared), given, part))
     # What its updates' joined stacks a plan's release would part hold by count, each trace's summed over
-    # its Muon transforms (`newton_schulz.joined_held`), and the product its head took (`head_products`),
-    # each trace's; a trace JAX's cache answered notes neither.
+    # its Muon transforms (`newton_schulz.joined_held`), the product its head took (`head_products`), and the
+    # names its producers make only where kept (`residuals.offered`), each trace's; a trace JAX's cache
+    # answered notes none of them.
     joined: list[int] = []
     products: list[jax.lax.PrecisionLike | None] = []
+    offers: list[frozenset[str]] = []
 
     def noted[T](trace: Callable[[], T]) -> T:
-        (traced, count), product = head_products(lambda: newton_schulz.joined_held(trace))
+        ((traced, count), product), names = offered(
+            lambda: head_products(lambda: newton_schulz.joined_held(trace)))
         joined.append(count)
         products.append(product)
+        offers.append(names)
         return traced
 
     # The step's own traced program, the last traced: where a derivative rule's forward makes the
@@ -708,7 +712,8 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
                           queued=queued, prepared_live=prepared_live, prepared_arg=prepared_arg, once=once,
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
-                          traced=programs[-1] if programs else None, share=_rows_share(given),
+                          traced=programs[-1] if programs else None,
+                          offered=offers[-1] if offers else frozenset(), share=_rows_share(given),
                           prepare_signature=((prep_micro_aval, prep_admitted_aval)
                                              if prepares_apart else None))
     return candidate, traced
