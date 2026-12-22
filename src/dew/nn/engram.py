@@ -494,7 +494,7 @@ class ShardedTable(nn.Module):
         # A table held as its rows' codes (`formats.CodedRows`) is read decoded, in float32.
         stored: DTypeLike = jnp.float32 if isinstance(table, CodedRows) else table.dtype
         read_in: DTypeLike = stored if dtype is None else dtype
-        looked = (host_rows(table, ids, read_in, embed.slice_axes()) if on_host(table)
+        looked = (host_rows(table, ids, read_in, table_axes(self.parts)) if on_host(table)
                   else rows_at(table, ids).astype(read_in) if isinstance(table, CodedRows)
                   else table_rows(table.reshape(self.rows, self.features), ids, read_in))
         if (held := embed.kept()) is None:
@@ -507,6 +507,12 @@ class ShardedTable(nn.Module):
         return jnp.where(jnp.any(own, axis=-1, keepdims=True), trained, looked)
 
 
+def table_axes(parts: int) -> LogicalAxes:
+    """The logical axes of a table of `parts` shards `[parts, rows, features]`: its shards partition one
+    vocabulary (`vocab` on them) where several, a lone shard's rows the vocabulary's."""
+    return ('vocab', None, 'embed') if parts > 1 else (None, 'vocab', 'embed')
+
+
 class Embedded(nn.Module):
     """The `[parts, rows, features]` leaf `embedding` of a `ShardedTable`, drawn as `nn.Embed` draws."""
 
@@ -516,8 +522,8 @@ class Embedded(nn.Module):
 
     @property
     def _axes(self) -> LogicalAxes:
-        """Shards partition one vocabulary, not a batch of projection matrices."""
-        return ('vocab', None, 'embed') if self.parts > 1 else (None, 'vocab', 'embed')
+        """Shards partition one vocabulary, not a batch of projection matrices (`table_axes`)."""
+        return table_axes(self.parts)
 
     def setup(self):
         # A frozen table its run holds as its rows' codes (`dew.quantization.coded_tables`) is read as it is
@@ -530,11 +536,13 @@ class Embedded(nn.Module):
         """The table's shards (`kept_slices.StackedLeaf`)."""
         return self.embedding
 
-    def slice_axes(self) -> LogicalAxes:
-        """The axes of the shards an adapter trains whole (`kept_slices.StackedLeaf`): the table's own, a
-        vocabulary's rows an optimizer steps as a lookup's (AdamW) and a gathered region reads where they
-        lie, laid as the table's so a lookup reads them as one table of their rows."""
-        return self._axes
+    def slice_axes(self, count: int) -> LogicalAxes:
+        """The axes of the `count` shards an adapter trains whole (`kept_slices.StackedLeaf`): a table's of
+        them (`table_axes`), a vocabulary's rows an optimizer steps as a lookup's (AdamW) and a gathered
+        region reads where they lie, on the shards where several and on one shard's rows where one (a lone
+        shard's `vocab` on its leading axis of one split nothing, and replicated it and its moments: row
+        19398)."""
+        return table_axes(count)
 
     def kept(self) -> Kept | None:
         """The shards an adapter trains whole (`dew.lora`, `kept_slices`); None for none."""

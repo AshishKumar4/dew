@@ -25,20 +25,26 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 from typing import NamedTuple
 
 from tool_support import load
 
-records = load("records", "tools/armada")
-
 SCHEMA = 2
 """The form of a kept evidence's body: a change to it takes the next, so no reader reads another's."""
-PREFIX = f"{records.CACHE_PREFIX}/compile-evidence/"
-"""Where the test cache keeps compile evidence, beside rows' records."""
+PREFIX = "compile-evidence/"
+"""Where the test cache keeps compile evidence, under its own prefix (`records`), beside rows' records."""
 BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 """A kept cubin's form, strict base64 (its length a multiple of four besides), which decodes without fail."""
 WRITE_TOKEN, READ_TOKEN = "DEW_XLA_CACHE_TOKEN", "DEW_XLA_CACHE_READ_TOKEN"
 """The test cache's tokens: a run that may write keeps what it makes; one that may only read reads."""
+
+
+@functools.cache
+def records() -> ModuleType:
+    """tools/armada/records.py, loaded by the first record read or written, so a test that compiles nothing
+    does not depend on it."""
+    return load("records", "tools/armada")
 
 
 # Each record is left for the node's agent where one publishes this task's (`records.left`). Within a task an
@@ -50,12 +56,14 @@ class Publications:
         self.lock = threading.Lock()
 
     def put(self, key: str, token: str, body: bytes) -> None:
+        store = records()
+        whole = f"{store.CACHE_PREFIX}/{key}"
         try:
             # A non-fleet tool has no agent/outbox. One bounded request, never a cross-kernel circuit.
-            if not records.left(key, body) and not records.written(key, token, body, tries=1,
-                                                                   until=time.monotonic() + 1):
+            if not store.left(whole, body) and not store.written(whole, token, body, tries=1,
+                                                                 until=time.monotonic() + 1):
                 raise OSError("optional store unavailable")
-        except (OSError, ValueError, records.Unread) as error:
+        except (OSError, ValueError, store.Unread) as error:
             with self.lock:
                 self.skipped += 1
             print(f"optional compile evidence not queued: {error}", file=sys.stderr)
@@ -109,8 +117,9 @@ def _token(writing: bool) -> str | None:
 def read(key: str) -> object:
     """Optional raw compiler or assembler record. A cache outage cannot decide a verdict."""
     if (token := _token(writing=False)) is not None:
-        with contextlib.suppress(OSError, ValueError, records.Unread):
-            return records.recorded(key, token)
+        store = records()
+        with contextlib.suppress(OSError, ValueError, store.Unread):
+            return store.recorded(f"{store.CACHE_PREFIX}/{key}", token)
     return None
 
 

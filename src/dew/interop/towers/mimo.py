@@ -4,8 +4,20 @@ config's fields, both ways (`dew.interop.towers.common`), for the models `dew.nn
 from collections.abc import Mapping
 
 from dew import _records
-from dew.interop.layouts import SCALE, Route, Table, block_routes, config_fields, same, unplaced
-from dew.nn.vision.mimo import MiMoProjector, MiMoVision
+from dew.interop.config_records import NativeFields, flag
+from dew.interop.layouts import (
+    SCALE,
+    ConfigLayout,
+    ConfigPart,
+    Route,
+    Table,
+    block_routes,
+    checked,
+    config_fields,
+    same,
+    unplaced,
+)
+from dew.nn.vision.mimo import MiMoVision
 from dew.registry import Record
 
 from .common import (
@@ -29,23 +41,44 @@ _MIMO_ROUTES = Table(
 """A MiMo ViT's tensor names past `visual.`, both ways; the merger maps with the projector."""
 
 
-def translate_mimo_vision_config(hf_config: Mapping[str, object]) -> Record:
-    """A MiMo-V2 vision_config into a MiMoVision value's fields. The trunk computes SwiGLU, as the
-    release's silu names it, and no other activation."""
-    vision = _vision_section(hf_config)
-    activation_name(vision, ("silu",), "silu")
+def _resolved(vision: Mapping[str, object], used: set[str], record: NativeFields[MiMoVision]
+              ) -> NativeFields[MiMoVision]:
+    """Read the fields a config may leave out, each as what stands for it: the key heads as the heads, and, a
+    null alike, the image channels as `in_chans`, no sinks, and no windowed block."""
+    used.update((*_RESOLVED, "in_chans"))
+    channels = vision.get("in_channels")
+    record["num_key_value_heads"] = _records.integer(
+        vision.get("num_key_value_heads", vision["num_heads"]), "num_key_value_heads")
+    record["in_channels"] = _records.integer(
+        vision.get("in_chans", 3) if channels is None else channels, "in_channels")
+    record["use_sink"] = flag(vision, "use_sink", default=False)
     depth = _records.integer(vision["depth"], "depth")
-    stated = {"num_key_value_heads": vision["num_heads"], **vision,
-              "vit_window_attn_types": vision.get("vit_window_attn_types") or [-1] * depth}
-    return {"class": "mimo", "fields": _MIMO_CONFIG.fields(MiMoVision, stated)}
+    record["vit_window_attn_types"] = _records.integers(
+        vision.get("vit_window_attn_types") or [-1] * depth, "vit_window_attn_types")
+    return record
 
 
-_MIMO_CONFIG = config_fields(
-    MiMoVision, "depth", "hidden_size", "intermediate_size", "num_heads", "num_key_value_heads", "patch_size",
-    "temporal_patch_size", "vit_window_attn_types", under={"in_channels": ("in_channels", "in_chans")},
-    qk_channels=64, in_channels=3, spatial_merge_size=2, rms_norm_eps=1e-6, fullatt_block_indexes=(),
-    use_sink=False, visual_token_window_size=-1)
+_RESOLVED = ("num_key_value_heads", "in_channels", "use_sink", "vit_window_attn_types")
+"""The fields `_resolved` reads, each written under its own name."""
+
+
+def _swiglu(vision: Mapping[str, object], record: NativeFields[MiMoVision]) -> None:
+    """Refuse another activation than the release's silu, which names the trunk's SwiGLU."""
+    activation_name(vision, ("silu",), "silu")
+
+
+_MIMO_CONFIG = ConfigLayout(
+    checked(_swiglu),
+    config_fields(MiMoVision, "depth", "hidden_size", "intermediate_size", "num_heads", "patch_size",
+                  "temporal_patch_size", qk_channels=64, spatial_merge_size=2, rms_norm_eps=1e-6,
+                  fullatt_block_indexes=(), visual_token_window_size=-1),
+    ConfigPart(_resolved, lambda tower: {name: getattr(tower, name) for name in _RESOLVED}, keys=_RESOLVED))
 """A MiMo-V2 vision_config's fields, both ways."""
+
+
+def translate_mimo_vision_config(hf_config: Mapping[str, object]) -> Record:
+    """A MiMo-V2 vision_config into a MiMoVision value's fields."""
+    return {"class": "mimo", "fields": _MIMO_CONFIG.fields(MiMoVision, _vision_section(hf_config))}
 
 
 def translate_mimo_projector_config(hf_config: Mapping[str, object], text_width: int) -> Record:
@@ -60,11 +93,3 @@ MIMO_VISION = TowerLayout("visual.", _MIMO_ROUTES, shapes=PATCH_SHAPES, config=_
 MIMO_PROJECTOR = ProjectorLayout("visual.merger.", {
     "ln_q.weight": ("norm", "scale"), "mlp.0.weight": ("fc1", "kernel"), "mlp.2.weight": ("fc2", "kernel"),
 }, strip="merger.")
-
-TOWERS = {MiMoVision: MIMO_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {MiMoProjector: MIMO_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

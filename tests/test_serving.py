@@ -117,6 +117,21 @@ def test_a_server_decoding_on_one_device_prefills_its_split_rows_through_each_de
         assert_same_draws(ticket.result(), lone)
 
 
+
+def test_a_servers_programs_are_kept_by_their_admissions_trees():
+    """A server keeps a prefill's and a step's programs by their admission as the program reads it: two
+    admissions whose leaves are shaped alike, one carrying a prompt's image groups and the other its block
+    groups, or alike but in a leaf's dtype, are two programs' (row 19396: kept by the leaves' shapes alone,
+    the second ran the first's executable, which takes the first's tree)."""
+    from dew.inference.serving_kernel import _admitted_signature
+
+    tokens = jnp.zeros((2, 4), jnp.int32)
+    images, blocks = ({"tokens": tokens, name: jnp.full((2, 4), -1, jnp.int32)}
+                      for name in ("image_groups", "block_groups"))
+    assert _admitted_signature(images) != _admitted_signature(blocks)
+    assert _admitted_signature(images) != _admitted_signature({**images, "tokens": tokens.astype(jnp.int16)})
+    assert _admitted_signature(images) == _admitted_signature({**images, "tokens": tokens + 1})
+
 PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8, "gated_streams": 8, "qkvz": 8}
 """Each case's declared draws of the packed layout against the plain one (check 1), sized by `seeds_for` on
 an EPYC 7713 (x86-64-v3, the level that needs most) and a 9684X, the decoder's heads 16 wide."""
@@ -318,6 +333,40 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
         unstated_args = (*arguments, False)
         unstated = decode_program.executable(*unstated_args)
 
+    assert settled is True
+    assert _settled_launches(compiled) > 0
+    assert _settled_launches(unstated) == 0
+
+
+def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
+    """The prefill a server runs on a mesh of its own (`Server.from_task`'s `prefill_mesh`), compiled for an
+    H100 as the server compiles it (`serving_kernel.prefilling`) at a single-CTA prefill bucket (64 tokens,
+    where `sm90` derives `cluster=1` so `mosaic_gpu._plain` admits settled reads): its projections' launches
+    read their matrices ahead of their waits through the algebra rewrite (`compiling.SETTLED`), while
+    compiling the same program unstated emits zero settled launches (row 17550)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.inference import serving_kernel
+    from dew.nn.kernels import generation
+    from dew.nn.sharding import FORWARD, placing, whole
+
+    model = CausalTransformer(vocab_size=128, emb_features=2048, num_layers=1, num_heads=16, num_kv_heads=4,
+                              head_dim=128, mlp_features=2048, max_seq_len=256, dtype="bfloat16")
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(model))
+    server = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=2, capacity=256,
+                              prefill_mesh=MeshSpec().build(jax.devices()[:1]))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    admission = server._admit([[] for _ in range(server.groups)], 1, 64, [])
+    variables, rows = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu),
+                                   (server.variables, admission))
+    arguments = (server.model, variables, server.pad_id, server.rows.placement, rows, server.progress)
+    program = serving_kernel.prefill_program()
+    with compiling_for("sm90", mesh), whole(), placing(FORWARD):
+        compiled, settled = serving_kernel.settled_executable(program.executable, arguments)
+        unstated_args = (*arguments, False)
+        unstated = program.executable(*unstated_args)
     assert settled is True
     assert _settled_launches(compiled) > 0
     assert _settled_launches(unstated) == 0

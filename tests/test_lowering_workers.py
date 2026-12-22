@@ -22,16 +22,21 @@ from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates import launch_names, lowering_workers
 
 
-def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True) -> collections.Counter:
+def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True,
+                     within=lambda sizes: contextlib.nullcontext()) -> collections.Counter:
     """The lowering workers' and the lowerings' events told as a block certifies a grouped up and down
     projection's gradient over `rows` rows beside its trace on a compile-only sm90 (`portable` and
-    `assumed`, `_told`'s)."""
+    `assumed`, `_told`'s), its launches traced in the context `within` makes of its traced group sizes."""
     def loss(lhs, up, down, sizes):
         hidden = gemm.gemm(lhs, up, sizes, out_dtype=jnp.bfloat16)
         return gemm.gemm(hidden, down, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
 
+    def gradient(lhs, up, down, sizes):
+        with within(sizes):
+            return jax.grad(loss, argnums=(0, 1, 2))(lhs, up, down, sizes)
+
     with generation.chosen(grouped_matmul="mosaic"):
-        return _told(jax.grad(loss, argnums=(0, 1, 2)), (
+        return _told(gradient, (
             ((rows, 2048), jnp.bfloat16), ((8, 2048, 1024), jnp.bfloat16), ((8, 1024, 2048), jnp.bfloat16),
             ((8,), jnp.int32)), portable=portable, assumed=assumed)
 
@@ -208,6 +213,112 @@ def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu():
     sent was lowered again."""
     told = _told_by_fresh_workers(1024, assumed=False)
     assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
+
+
+@contextlib.contextmanager
+def _served_step(sizes):
+    """What a served step's layers trace under: the slots its rows reach, a staged verify, rows it holds, by
+    a traced operand, a looped call's streams, and the part of the model it runs."""
+    from flax import linen as nn
+
+    from dew.nn import inspection, kv_cache, scoped
+
+    with (kv_cache.reaching(64), kv_cache.staged(), kv_cache.holding(sizes > 0),
+          scoped.fanned_streams(nn.Dense(1, parent=None), 2), inspection.component("backbone")):
+        yield
+
+
+@COMPILES_ON_CPU
+def test_a_served_steps_kernels_are_read_from_the_processes_that_lowered_them():
+    """A grouped up and down projection's gradient traced as a served step traces its layers
+    (`_served_step`), certified beside its trace, its launches past its first few shipped to lowering workers
+    just started: the parent reads each kernel they lowered, under one key in both processes, none told
+    unshared. The settings a served step makes of its cache's reads and writes were registered as none a
+    price leaves out, so no kernel traced in one had a key, and every process lowered each again."""
+    told = _told_by_fresh_workers(1536, within=_served_step)
+    assert told["workers/lowered"] + told["workers/read"], told
+    assert not (told["workers/unkeyed"] or told["lowerings/unshared"]), told
+
+
+SETTINGS = ("every slot read", "slots reached", "staged verify", "held rows", "fanned streams",
+            "part of a model", "watched positions", "live rows", "discovered probes", "loss scale",
+            "moving weights", "example groups", "admitted batch", "host rate")
+"""What a served or a training step states for its own layers (`_stating`)."""
+
+
+def _stating(setting: str):
+    """The context a step makes to state `setting` (`SETTINGS`)."""
+    from flax import linen as nn
+
+    from dew import quantization
+    from dew.nn import inspection, kv_cache, scoped
+    from dew.training import compiler, memory, transaction
+
+    rows = jnp.zeros(2, bool)
+    return dict(zip(SETTINGS, (
+        lambda: kv_cache.reaching(None), lambda: kv_cache.reaching(40), kv_cache.staged,
+        lambda: kv_cache.holding(rows), lambda: scoped.fanned_streams(nn.Dense(1, parent=None), 2),
+        lambda: inspection.component("backbone"), lambda: inspection.watched_positions(rows),
+        lambda: inspection.counted(rows), inspection.discovering,
+        lambda: inspection.unscaled(jnp.float32(2)), quantization.moving_weights,
+        lambda: transaction.example_groups(2, 0), compiler.host_admitted,
+        lambda: memory.host_memory_stated(1e10)), strict=True))[setting]()
+
+
+@pytest.mark.parametrize("setting", SETTINGS)
+def test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers(setting):
+    """The contexts a kernel is priced and named in (`options.price_context`, `kernel_context`) within each
+    setting a step's own layers read and no kernel does: those outside it, so a price, a verdict or a
+    lowering another process kept is read. One such setting unregistered left every kernel traced in it
+    without a context, priced and lowered afresh."""
+    from dew.nn.kernels import options
+
+    outside = options.price_context(), options.kernel_context()
+    with _stating(setting):
+        inside = options.price_context(), options.kernel_context()
+    assert None not in outside and inside == outside
+
+
+def test_a_solvers_model_call_keeps_its_portable_context_within_marked_arithmetic():
+    """A model a solver's step calls within arithmetic marked to round alone (`precision.rounding_alone`),
+    the mark lifted for it (`rounding_as_compiled`): its kernels priced and named in the contexts they have
+    outside it, the mark's setting at its default as one never set and its operations' attributes none; and
+    within a block marking its operations with others, in one that states them."""
+    from jax.experimental.xla_metadata import set_xla_metadata
+
+    from dew.nn import precision
+    from dew.nn.kernels import options
+
+    outside = options.price_context(), options.kernel_context()
+    with precision.rounding_alone(), precision.rounding_as_compiled():
+        assert (options.price_context(), options.kernel_context()) == outside
+    with set_xla_metadata(stage="solver"):
+        marked = options.price_context()
+    assert None not in (*outside, marked) and marked != outside[0]
+
+
+@pytest.mark.parametrize("block", [None, 3], ids=["sampled", "speculative"])
+def test_every_projection_a_served_step_traces_is_priced_in_a_portable_context(block):
+    """A paged server's admitting and decoding steps, sampled and drawing speculative blocks: every projection
+    their programs trace reads a portable price context (`options.price_context`), none left without one by
+    what a step states of its cache's reads (the slots its rows reach, `kv_cache.reaching`) and writes (a
+    staged verify), so its kernels' prices and lowerings are kept and read across processes."""
+    from model_support import decoder, initialized
+    from serving_support import projections_priced
+
+    from dew.inference import PagedKV, Server, TextGeneration
+    from dew.sampling import Sampling, Speculative
+
+    model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=2)
+    lone = TextGeneration(model, initialized(model, jnp.ones((1, 4), jnp.int32)),
+                          sampling=Sampling(
+                              temperature=0.0, strategy=None if block is None else Speculative(block=block)))
+    with projections_priced() as priced:
+        server = Server.from_task(lone, slots=2, capacity=64, cache=PagedKV(page_size=4, pages=40))
+        tickets = [server.submit(prompt, 9, key=key) for key, prompt in enumerate([(1, 2, 3, 4, 5), (6, 7)])]
+        server.run()
+    assert all(ticket.result() is not None for ticket in tickets)
+    assert priced and None not in priced, len(priced)
 
 
 class _Attached:

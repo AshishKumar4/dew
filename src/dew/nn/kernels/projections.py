@@ -11,7 +11,7 @@ import enum
 import functools
 import itertools
 import math
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from typing import Literal, NamedTuple
 
 import jax
@@ -27,7 +27,7 @@ from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, with_gradients_formed
 from dew.nn.kernels import generation, selection
-from dew.nn.kernels.formats import Laid, MxFp8, NvFp4Block, _row_scales, live_rows, scales_in_tiles
+from dew.nn.kernels.formats import Laid, MxFp8, NvFp4Block, _row_scales, scales_in_tiles
 from dew.nn.kernels.gemm import (
     BLOCKWISE_MX,
     MXFP8,
@@ -224,30 +224,6 @@ def _recipe_map(rows: jax.Array) -> jax.sharding.PartitionSpec | None:
     return split if any(split) or (automatic_axes() and not _row_axes()) else None
 
 
-def _mapped_tensor_scale(rows: jax.Array, tensor_scale: jax.Array | None,
-                         group_sizes: jax.Array | None = None) -> jax.Array | None:
-    """The tensor scale a recipe's map quantizes each device's `rows` under (`_recipe_map`): the one given (a
-    delayed-scaling recipe's), else, under an NVFP4 recipe's current scaling, the whole rows' own by the
-    quantization's rule (`bits.nvfp4_own_scale`), taken before the map splits them as the unmapped product
-    takes it, so a sequence axis's shards quantize one sequence's tokens alike (row 19361); none for any other
-    recipe. Experts' rows past every group (`group_sizes`' sum) are no group's, read as the zero rows the
-    unmapped product lays in their place. Block scales stay each device's own."""
-    from dew.nn.numerics import recipe_role
-
-    held = recipe_role()
-    if tensor_scale is not None or held is None or not RECIPES[held[0].recipe].tensor_scaled:
-        return tensor_scale
-    live = None if group_sizes is None else jnp.sum(group_sizes).astype(jnp.int32)
-    values = live_rows(rows, live).astype(at_least_fp32(rows.dtype))
-    return jax.lax.stop_gradient(bits.nvfp4_own_scale(values))
-
-
-def _scaled(scale: jax.Array | None, *, delayed: bool) -> dict[str, jax.Array | None]:
-    """A map's share's tensor scale as its product takes it (`_mapped_tensor_scale`'s): a delayed recipe's
-    `tensor_scale`, else the whole rows' current one (`whole_scale`)."""
-    return {"tensor_scale": scale} if delayed else {"whole_scale": scale}
-
-
 def _row_count(rows: jax.Array | MxFp8) -> int:
     return rows.codes.shape[0] if isinstance(rows, MxFp8) else rows.shape[0]
 
@@ -283,10 +259,38 @@ def _mx_rows_operand(x: jax.Array | MxFp8, *, tiled: bool) -> MxFp8:
     return x
 
 
+_SPLIT: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("rows_split", default=())
+
+
+@contextlib.contextmanager
+def rows_split_over(axes: Collection[str]) -> Iterator[None]:
+    """The recipe products called within: a map's body splitting their rows over the manual `axes` (an expert
+    dispatch's tokens, `dew.nn.moe._dispatched`), each share's current NVFP4 scales the whole tensors'
+    (`_recipe_projection`'s `split`), as one device quantizes them (row 19404). A stage axis splits stages,
+    not rows: none of `axes`."""
+    token = _SPLIT.set(tuple(sorted(axes)))
+    try:
+        yield
+    finally:
+        _SPLIT.reset(token)
+
+
+def _row_domain(spec: jax.sharding.PartitionSpec) -> tuple[str, ...]:
+    """The axes splitting a recipe map's rows at `spec`: an enclosing map's stated ones and its own."""
+    return tuple(sorted({*stated_row_axes(), *spec_axes(spec)}))
+
+
+def stated_row_axes() -> tuple[str, ...]:
+    """The manual axes an enclosing map states split its recipe products' rows (`rows_split_over`), their
+    current scales' peaks taken over them: none outside one or inside an expert exchange's rounds. A
+    collective choosing among products for each member spans them, so every member reaches the same ones."""
+    return _SPLIT.get()
+
+
 def recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
                       out_dtype, bias: jax.Array | None = None, tensor_scale: jax.Array | None = None,
-                      weight_scale: jax.Array | None = None, rounded_to: DTypeLike | None = None,
-                      whole_scale: jax.Array | None = None) -> jax.Array | None:
+                      weight_scale: jax.Array | None = None, rounded_to: DTypeLike | None = None
+                      ) -> jax.Array | None:
     """`rows @ matrix` in the run's low-precision recipe (`dew.nn.numerics.recipe_role`), where the
     projection's role takes it: a dense projection's (`matrix` `[in, out]`, every row its one group's) or
     experts' (`[groups, in, out]`, `group_sizes` counting each group's leading rows, any past their sum
@@ -297,13 +301,23 @@ def recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: j
     router's, a head's) or its widths hold no whole blocks of the recipe's, each such projection's route
     reported with the reason. `tensor_scale`, the rows' NVFP4 tensor scale under the run's delayed scaling
     (`LowPrecision.tensor_scaling`, `delayed_tensor_scale` of the run's amax history), which it requires and
-    no other recipe takes (row 12721); `whole_scale`, under its current scaling, the whole rows' a map gives
-    each device's share in place of the share's own (`_mapped_tensor_scale`). `weight_scale`, the matrix's
-    NVFP4 tensor scale in place of its own, where it is columns of a matrix the recipe scales whole
-    (`kept_columns`); no other recipe takes one. `rounded_to`, the dtype the matrix's values are taken in (a
-    wider master's compute values, `precision.rounded_operand`'s, its gradient the master's dtype): rounded as
-    MXFP8's quantization reads them, no copy of them made; every other recipe's quantization reads them
-    rounded first."""
+    no other recipe takes (row 12721). `weight_scale`, the matrix's NVFP4 tensor scale in place of its own,
+    where it is columns of a matrix the recipe scales whole (`kept_columns`); no other recipe takes one.
+    `rounded_to`, the dtype the matrix's values are taken in (a wider master's compute values,
+    `precision.rounded_operand`'s, its gradient the master's dtype): rounded as MXFP8's quantization reads
+    them, no copy of them made; every other recipe's quantization reads them rounded first."""
+    return _recipe_projection(rows, matrix, group_sizes, out_dtype=out_dtype, bias=bias,
+                              tensor_scale=tensor_scale, weight_scale=weight_scale, rounded_to=rounded_to,
+                              split=stated_row_axes())
+
+
+def _recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
+                       out_dtype, bias: jax.Array | None = None, tensor_scale: jax.Array | None = None,
+                       weight_scale: jax.Array | None = None, rounded_to: DTypeLike | None = None,
+                       split: tuple[str, ...] = ()) -> jax.Array | None:
+    """`recipe_projection`'s body, each device's share of rows a recipe's map splits over the manual `split`
+    axes (`_projected_apart`, `recipe_general`'s): a current-scaled NVFP4 recipe's tensor scales of the
+    shares the whole tensors' (`bits.nvfp4_own_scale`'s peak over every share), forward and reverse."""
     from dew.nn.numerics import recipe_role
 
     held, refusal = recipe_role(), recipe_refusal(*matrix.shape[-2:])
@@ -317,8 +331,6 @@ def recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: j
         raise ValueError("a delayed-scaling NVFP4 recipe's projection takes its rows' tensor scale, and only "
                          "it does (`LowPrecision.tensor_scaling`)")
     taken = RECIPES[recipe.recipe]
-    # A map's share quantized under its whole rows' current scale (`_mapped_tensor_scale`).
-    tensor_scale = tensor_scale if whole_scale is None else whole_scale
     # Quantization and its zero padding see complete values, including a projection's
     # input formed from partial sums on an Explicit mesh. Decide the recipe first.
     rows, matrix, bias, tensor_scale, weight_scale = reductions_dropped(
@@ -341,7 +353,7 @@ def recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: j
     # A biased product's sums stay fp32 through the bias, as the template's epilogue adds it (moe's
     # `_biased`): one rounding of the whole.
     summed_dtype = out_dtype if bias is None else jnp.float32
-    scaled: dict[str, jax.Array | tuple[int, ...]] = {
+    scaled: dict[str, jax.Array | tuple[int, ...] | tuple[str, ...]] = {
         name: jnp.asarray(scale, jnp.float32)
         for name, scale in (("tensor_scale", tensor_scale), ("weight_scale", weight_scale))
         if scale is not None}
@@ -351,6 +363,9 @@ def recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: j
             raise ValueError(f"a product of projections {list(spans)} wide side by side is "
                              f"{matrix.shape[-1]} wide, whose columns no projection's tensor scale states")
         scaled["spans"] = spans
+    if taken.tensor_scaled and split:
+        # Each share's current scales the whole tensors' (`bits.nvfp4_own_scale` over `split`).
+        scaled["split"] = split
     if group_sizes is None and groups == 1:
         # A dense projection's rows its one group's, laid in whole blocks as `recipe_chain` lays them, one
         # block at least (an empty call's): the product at its own rows, its padding dropped.
@@ -489,22 +504,26 @@ def recipe_chain(rows: jax.Array | MxFp8, up: jax.Array, down: jax.Array, activa
         # Each device's rows its own chain, the matrices whole, each local quantization rounding them as it
         # reads them (`rounded`), as the chain apart does.
         plain_rows = rows.decoded(out_dtype) if isinstance(rows, MxFp8) else rows
+        domain = _row_domain(spec)
         if grouped:
             # Over its share of each group (`local_sizes`), as `_projected_apart` maps a projection's.
             axes = mesh_axes(spec[0])
 
             def grouped_each(rows, up, down, gate, group_sizes):
                 sizes = local_sizes(group_sizes, rows.shape[0], axes)
-                return _grouped_chain(chained, rows, up, down, gate, activation, sizes, out_dtype=out_dtype,
-                                      names=names, rounded=rounded)
+                with rows_split_over(domain):
+                    return _grouped_chain(chained, rows, up, down, gate, activation, sizes,
+                                          out_dtype=out_dtype, names=names, rounded=rounded)
 
             return on_shards(grouped_each, spec, (plain_rows, up, down, gate, group_sizes),
                              whole=(1, 2, 3, 4))
 
         def each(rows, up, down, gate, *scales):
-            out = recipe_chain(rows, up, down, activation, out_dtype=out_dtype, gate=gate,
-                               tensor_scales=None if tensor_scales is None else scales, names=names,
-                               rounded_to=rounded)
+            # Its cotangent's scale the whole cotangent's (`rows_split_over`), as its projections apart take.
+            with rows_split_over(domain):
+                out = recipe_chain(rows, up, down, activation, out_dtype=out_dtype, gate=gate,
+                                   tensor_scales=None if tensor_scales is None else scales, names=names,
+                                   rounded_to=rounded)
             assert out is not None, "the recipe takes the chain on every device as on the whole"
             return out
 
@@ -548,19 +567,17 @@ def _projected_apart(rows, matrix, group_sizes, *, out_dtype, bias, spec, tensor
     quantized under it; and the matrix's `weight_scale` (`kept_columns`) whole as the matrix is; its values
     `rounded_to` as each device's quantization reads them, no rounded copy of it made."""
 
-    names = mesh_axes(spec[0])
-    delayed = tensor_scale is not None
-    scale = _mapped_tensor_scale(rows, tensor_scale, group_sizes)
+    names, split = mesh_axes(spec[0]), _row_domain(spec)
 
-    def projected(rows, matrix, group_sizes, bias, scale, weight_scale):
+    def projected(rows, matrix, group_sizes, bias, tensor_scale, weight_scale):
         sizes = None if group_sizes is None else local_sizes(group_sizes, rows.shape[0], names)
-        out = recipe_projection(rows, matrix, sizes, out_dtype=out_dtype, bias=bias,
-                                weight_scale=weight_scale, rounded_to=rounded_to,
-                                **_scaled(scale, delayed=delayed))
+        out = _recipe_projection(rows, matrix, sizes, out_dtype=out_dtype, bias=bias,
+                                 tensor_scale=tensor_scale, weight_scale=weight_scale, rounded_to=rounded_to,
+                                 split=split)
         assert out is not None, "the recipe takes the projection on every device as on the whole"
         return out
 
-    return on_shards(projected, spec, (rows, matrix, group_sizes, bias, scale, weight_scale),
+    return on_shards(projected, spec, (rows, matrix, group_sizes, bias, tensor_scale, weight_scale),
                      whole=(1, 2, 3, 4, 5))
 
 
@@ -826,8 +843,8 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
 
 
 def _chain(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret, live,
-           names, rounded, grouped):
-    del live, names  # a padded row's forward is its own row's, which the caller drops; no residuals
+           names, rounded, grouped, split):
+    del live, names, split  # a padded row's forward is its own row's, which the caller drops; no residuals
     return _CHAINS[recipe].value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype,
                                  interpret, **_chain_options(rounded, grouped, None)).out
 
@@ -855,20 +872,23 @@ def _hidden_named(names) -> bool:
 
 
 def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
-                   live, names, rounded, grouped):
-    del live
+                   live, names, rounded, grouped, split):
+    del live, split
     # Its reverse reads its first matrices joined where its first projections run as one product, its rows'
     # codes held where its chain value's gradient reads them on the template (`_held_rows`), offered them
     # where its rung keeps none (`_offered_codes`).
-    held = ("joined" if grouped else "apart") if recipe == "mxfp8" and _codes_held(x) else None
-    if recipe == "mxfp8" and held is None:
-        def tiled() -> bool:
-            matrices = tuple(map(as_groups, w_ins))
-            return _transposed_rows_tiled(x, matrices if grouped else matrices[-1:], group_blocks, out_dtype,
-                                          interpret)
+    holds: _Holds = "joined" if grouped else "apart"
+    held = holds if recipe == "mxfp8" and _codes_held(x) else None
+    if recipe == "mxfp8" and held is None and not isinstance(x, MxFp8):
+        def retained() -> tuple | None:
+            options = _chain_options(rounded, grouped, names, held=holds)
+            codes = _CHAINS[recipe].value(x, w_ins, w_down, group_blocks, tensor_scales, activation,
+                                          out_dtype, interpret, **options)[3]
+            # A chain whose kernel gradient reads its rows off the template holds none (`_held_rows`).
+            return None if codes is None else (codes.rows, *codes.ins, codes.down)
 
-        x, offered = _offered_codes(x, tiled, *w_ins)
-        w_ins = type(w_ins)(offered)
+        x, *offered = _offered_codes(retained, x, *w_ins, w_down)
+        w_ins, w_down = type(w_ins)(offered[:-1]), offered[-1]
     out, products, hidden, codes = _CHAINS[recipe].value(
         x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
         **_chain_options(rounded, grouped, names, held=held))
@@ -890,14 +910,16 @@ def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activa
     return out, (x, w_ins, w_down, group_blocks, products, hidden, codes)
 
 
-def _chain_backward(recipe, activation, out_dtype, interpret, live, names, rounded, grouped, residuals,
+def _chain_backward(recipe, activation, out_dtype, interpret, live, names, rounded, grouped, split, residuals,
                     cotangent):
     del names
     # No gradient through the group blocks or the tensor scales (constants of the step, the run's histories').
     # A grouped chain's first projections one product, as an expert layer's apart join them
     # (`recipe_joined`): their reverse mode that one's (`_Chain.joined`).
     chained, rounding = _CHAINS[recipe], ({} if rounded is None else {"rounded": rounded})
-    backward = functools.partial(chained.backward, **rounding)
+    # A map's share's cotangent scaled as the whole cotangent is (`split`), as its projections apart are.
+    backward = functools.partial(chained.backward, **rounding,
+                                 **({"split": split} if RECIPES[recipe].tensor_scaled else {}))
     joined = (functools.partial(chained.joined, **rounding) if grouped and chained.joined is not None
               else None)
     pulled = _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, cotangent,
@@ -1040,7 +1062,8 @@ def _chained(recipe: str, x, w_up, w_down, activation, *, out_dtype, gate, live:
         return _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, scales, activation,
                                    jnp.dtype(out_dtype), interpret, rounded=rounded, grouped=grouped).out
     return _recipe_chain(recipe, x, w_ins, w_down, group_blocks, scales, activation, jnp.dtype(out_dtype),
-                         interpret, live, None if names is None else tuple(names), rounded, grouped)
+                         interpret, live, None if names is None else tuple(names), rounded, grouped,
+                         stated_row_axes())
 
 
 @whole_first
@@ -1129,9 +1152,12 @@ def _mx_decoded(*dtypes) -> jnp.dtype:
 def _mx_forward(x, w, group_blocks, out_dtype, interpret, rounded=None):
     held = _held_codes(x, w, group_blocks, out_dtype, interpret, rounded)
     if held is None:
-        tiled = functools.partial(_transposed_rows_tiled, x, (as_groups(w),), group_blocks, out_dtype,
-                                  interpret)
-        x, (w,) = _offered_codes(x, tiled, w)
+        if not isinstance(x, MxFp8):
+            def retained() -> tuple | None:
+                kept = _held_codes(x, w, group_blocks, out_dtype, interpret, rounded)
+                return None if kept is None else kept[3]
+
+            x, w = _offered_codes(retained, x, w)
         return _mx_value(x, w, group_blocks, out_dtype, interpret, rounded), (x, w, group_blocks)
     forward, rows, banks, kept = held
     value = _mx_quantized_product(rows, (as_groups(w),), group_blocks, transpose=True, rounded=rounded,
@@ -1166,31 +1192,24 @@ def _codes_held(x) -> bool:
     return not isinstance(x, MxFp8) and Residual.MX_CODES in RETAINED.value
 
 
-def _offered_codes(x, tiled: Callable[[], bool], *matrices):
-    """`x`, an MX product's rows, and its `matrices`, each offered the codes the product's backward would read
-    where its rung kept them (`residuals.offer`): a byte an entry and one a block of `MX_BLOCKS.depth`, the
-    rows' along their depth, each plain matrix's along its width; where its kernel gradient would read them
-    on the template (`tiled`), read off shapes alone (`_abstractly`, no operation of the step traced), and
-    rows that come coded offer none (rows 19329, 19356)."""
-    if isinstance(x, MxFp8) or not _abstractly(tiled):
-        return x, matrices
+def _offered_codes(retained: Callable[[], tuple | None], *operands) -> tuple:
+    """`operands`, an MX product's rows and matrices, each offered the codes its backward reads of it where
+    its rung kept them (`residuals.offer`), as its forward's own retention plan holds them (`retained`: the
+    codes it holds of each operand, in order, or none, traced abstractly under a rung keeping them,
+    `jax.eval_shape`, so no operation of it joins the step traced around it): each operand's codes' bytes,
+    an operand coded already or one the plan holds none of offered none (rows 19356, 19385)."""
+    with RETAINED(new_value=(*RETAINED.value, Residual.MX_CODES)):
+        held = jax.eval_shape(retained)
+    if held is None:
+        return operands
 
-    def coded(value):
-        # A matrix that comes coded holds its codes already.
-        if not isinstance(value, jax.Array):
-            return value
-        width = value.shape[-1]
-        return offer(Residual.MX_CODES, value, width + width // MX_BLOCKS.depth, jnp.uint8)
+    def offered(operand, codes):
+        if codes is None or not isinstance(operand, jax.Array):
+            return operand
+        return offer(Residual.MX_CODES, operand, sum(math.prod(leaf.shape) * jnp.dtype(leaf.dtype).itemsize
+                                                     for leaf in jax.tree.leaves(codes)))
 
-    return coded(x), tuple(map(coded, matrices))
-
-
-def _abstractly(query: Callable[[], bool]) -> bool:
-    """`query()`, a route's choice read off its operands' shapes, asked in a trace of its own
-    (`jax.eval_shape`), so no operation it traces of them joins the step traced around it."""
-    answer: list[bool] = []
-    jax.eval_shape(lambda: answer.append(query()))
-    return answer[0]
+    return tuple(map(offered, operands, held))
 
 
 def _held_rows(x, matrices: tuple, group_blocks, out_dtype, interpret, held: "_Holds") -> jax.Array | None:
@@ -1555,7 +1574,7 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
 def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
                      tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None,
                      spans: tuple[int, ...] | None = None, interpret_on_cpu: bool = False,
-                     sliced: bool = False) -> jax.Array:
+                     sliced: bool = False, split: tuple[str, ...] = ()) -> jax.Array:
     """Each group's rows of `x` (`[rows, depth]`) times its matrix of `w` (`[groups, depth, width]`, or one
     group's `[depth, width]`, `as_groups`) in the NVFP4 recipe (row 2513: E2M1 every tensor, an E4M3 scale
     every 16 of each product's contraction under a tensor scale): `x` and `w` quantized along the depth, their
@@ -1571,12 +1590,16 @@ def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
     matrix at its own tensor scale and its cotangent at its own, the forward one product of them all, each
     span's columns scaled by its own after the sums, and its gradients each span's own (`_nvfp4_columns`).
     With `sliced`, each operand contributes both its quantization and its quantized residual. The forward
-    and both gradients include the two first-order corrections in the same product (`_CROSS_TERMS`)."""
+    and both gradients include the two first-order corrections in the same product (`_CROSS_TERMS`). `split`,
+    the manual axes a map splits `x`'s rows over (`_recipe_projection`'s): each share's own current scales,
+    the rows' and the cotangent's, the whole tensors' (`bits.nvfp4_own_scale`), its weight gradient reading
+    them alike."""
     if spans is not None and weight_scale is not None:
         raise ValueError("a matrix's columns joined as several projections' (`spans`) take each one's own "
                          "tensor scale, not one of a whole matrix (`kept_columns`)")
     return _nvfp4_projection(x, w, group_blocks, tensor_scale, weight_scale, spans,
-                             _CROSS_TERMS if sliced else _UNSLICED, jnp.dtype(out_dtype), interpret_on_cpu)
+                             _CROSS_TERMS if sliced else _UNSLICED, tuple(split), jnp.dtype(out_dtype),
+                             interpret_on_cpu)
 
 
 def _nvfp4_value(*args):
@@ -1641,19 +1664,29 @@ def _nvfp4_plan(x, matrix, groups, out_dtype, interpret, order, *, transpose=Tru
                        dtypes=(out_dtype,), weight_factors=weight_factors)
 
 
-def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, spans, order, out_dtype, interpret):
+def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, spans, order, split, out_dtype, interpret):
     """The NVFP4 projection's value and its residuals: the operands and the tensor scales its quantization
     took (`x`'s own where no delayed scale was given, `w`'s own where no whole matrix's was, each span's own
     where `w` joins several, `_nvfp4_columns`), which its backward quantizes the same tensors at again, each
-    scale one reduction of its tensor a step, not one a quantization (row 14083)."""
+    scale one reduction of its tensor a step, not one a quantization (row 14083); a map's share's own the
+    whole rows' (`split`, `_whole_scale`), which its weight gradient reads (rows 19361, 19403)."""
     bank = as_groups(w)
     factors = None if spans is None else _column_scales(bank.shape[-1])
     plan = _nvfp4_plan(x, bank, group_blocks, out_dtype, interpret, order, weight_factors=factors)
-    rows = NvFp4Block.quantized(x, tensor_scale, slices=order[0], tiled=plan.tiled)
+    rows = NvFp4Block.quantized(x, _whole_scale(x, tensor_scale, split), slices=order[0], tiled=plan.tiled)
     x_scale = rows.scale if tensor_scale is None else None
     matrices, scales, sides = _nvfp4_columns(bank, weight_scale, spans, order[1], plan.tiled)
     (value,) = plan(rows, matrices, *sides)
     return value, (x, w, group_blocks, (x_scale, scales))
+
+
+def _whole_scale(values: jax.Array, given: jax.Array | None, split: tuple[str, ...]) -> jax.Array | None:
+    """The tensor scale an NVFP4 quantization of `values` takes: the one `given` (a delayed recipe's), else,
+    where a map splits the tensor's rows over the manual `split` axes, the whole tensor's own
+    (`bits.nvfp4_own_scale` over every share); None, the share's own, elsewhere."""
+    if given is not None or not split:
+        return given
+    return jax.lax.stop_gradient(bits.nvfp4_own_scale(values.astype(at_least_fp32(values.dtype)), split))
 
 
 def _span_edges(spans: Sequence[int]) -> list[tuple[int, int]]:
@@ -1683,7 +1716,7 @@ def _nvfp4_columns(matrices, scales, spans, right, tiled, *, live=None):
     return NvFp4Block(codes, factors, jnp.float32(1), tiled), scales, (columns,)
 
 
-def _nvfp4_backward(spans, order, out_dtype, interpret, residuals, cotangent):
+def _nvfp4_backward(spans, order, split, out_dtype, interpret, residuals, cotangent):
     """Quantize each cotangent at its own scale. Input gradients round
     independently, then sum in reverse projection order. Weight gradients
     contract the common rows once, with the same scale per span of columns."""
@@ -1693,7 +1726,7 @@ def _nvfp4_backward(spans, order, out_dtype, interpret, residuals, cotangent):
     def input_gradient(matrix, scale, dy):
         bank = as_groups(matrix)
         dx = _nvfp4_plan(dy, bank, group_blocks, x.dtype, interpret, order, transpose=False)
-        pulled = NvFp4Block.quantized(dy, slices=order[0], tiled=dx.tiled)
+        pulled = NvFp4Block.quantized(dy, _whole_scale(dy, None, split), slices=order[0], tiled=dx.tiled)
         weights = NvFp4Block.quantized(bank, scale, slices=order[1], tiled=dx.tiled)
         (gradient,) = dx(pulled, weights)
         return gradient, pulled.scale
@@ -1717,7 +1750,7 @@ def _nvfp4_backward(spans, order, out_dtype, interpret, residuals, cotangent):
 # them.
 _nvfp4_projection = bind(
     Statement("test_a_recipe_projection_holds_every_reverse_order",
-              law=Reverse(_nvfp4_forward, _nvfp4_backward), nondiff_argnums=(5, 6, 7, 8)),
+              law=Reverse(_nvfp4_forward, _nvfp4_backward), nondiff_argnums=(5, 6, 7, 8, 9)),
     Realization(_nvfp4_value, kind=Surrogate()))
 
 
@@ -1728,6 +1761,11 @@ def _rows_hook(recipe: str, activation, out_dtype, gated: tuple) -> Hook:
 
     return Hook(quantized.QuantizedRows(activation, out_dtype, recipe),
                 tuple(Side(gate, ('rows', 'columns')) for gate in gated))
+
+
+def _nvfp4_chain_backward(out_dtype, interpret, residuals, cotangent, *, split: tuple[str, ...] = ()):
+    """An NVFP4 chain's projections' reverse (`_nvfp4_backward`), each share's cotangent scaled as one."""
+    return _nvfp4_backward(None, _UNSLICED, split, out_dtype, interpret, residuals, cotangent)
 
 
 class _Chain(NamedTuple):
@@ -1744,7 +1782,7 @@ class _Chain(NamedTuple):
 _CHAINS = {"blockwise_fp8": _Chain(_chain_value, _projection_backward, _blockwise_backward),
            "mxfp8": _Chain(functools.partial(_scaled_chain_value, "mxfp8"), _mx_backward, _mx_gradients),
            "nvfp4": _Chain(functools.partial(_scaled_chain_value, "nvfp4"),
-                            functools.partial(_nvfp4_backward, None, _UNSLICED))}
+                            _nvfp4_chain_backward)}
 """The recipe chains (`recipe_chain`, `_chained`) by their recipe's name (`RECIPES`'): an MLP's projections
 whose down projection's rows its up projection's epilogue quantizes, each block's scale its own columns'
 (blockwise FP8's 128, MXFP8's 32, NVFP4's 16), whole in every tile an epilogue reads out. Current-scaled
@@ -1754,7 +1792,7 @@ NVFP4 takes none: an activation's tensor scale its own, known only once it is fo
 # (`Surrogate`), its tensor scales constants of the step.
 _recipe_chain = bind(
     Statement("test_a_recipe_chain_holds_every_reverse_order", law=Reverse(_chain_forward, _chain_backward),
-              nondiff_argnums=(0, 6, 7, 8, 9, 10, 11, 12)),
+              nondiff_argnums=(0, 6, 7, 8, 9, 10, 11, 12, 13)),
     Realization(_chain, kind=Surrogate()))
 
 
@@ -2299,8 +2337,8 @@ def declined_recipe(depth: int, width: int) -> None:
 
 
 def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype, *,
-                   tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None,
-                   whole_scale: jax.Array | None = None) -> jax.Array | None:
+                   tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None
+                   ) -> jax.Array | None:
     """A layer's product (`jax.lax.dot_general`'s `dimension_numbers`) in the run's low-precision recipe
     (`recipe_projection`), as matrices (`grouped_rows`): a dense projection's free rows against its kernel's
     contracted axes, a batched one's (a grouped output projection's, DeepSeek V4's `o_a_proj`) each batch
@@ -2309,8 +2347,7 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
     out as matrices: an operand an explicit mesh axis splits takes no reshape that does not state where its
     rows lie. `tensor_scale`, the rows' tensor scale under the run's delayed scaling, an operand of the
     product as `recipe_projection` takes it (a traced value: a scale held in no trace's key would serve a
-    later scale's call the first one's program). `weight_scale`, `recipe_projection`'s (`kept_columns`);
-    `whole_scale`, its own (a map's share's, `_mapped_tensor_scale`)."""
+    later scale's call the first one's program). `weight_scale`, `recipe_projection`'s (`kept_columns`)."""
     from dew.nn.numerics import recipe_role
 
     # An empty product is its layer's plain dot, whatever the recipe: no quantizer takes zero work, and no
@@ -2326,25 +2363,30 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
             and recipe_refusal(*extents(lhs.shape, rhs.shape, dimension_numbers)) is None
             and (spec := _recipe_map(lhs)) is not None):
         # A layer's tokens placed as they lie (a sequence axis's beside the rows'), each device's laid out as
-        # matrices and multiplied in its own map, the matrix and the scales whole (`_recipe_map`).
-        delayed = tensor_scale is not None
+        # matrices and multiplied in its own map, the matrix and the scales whole (`_recipe_map`), a current
+        # scale the whole tokens' (`_recipe_projection`'s `split`).
+        split = _row_domain(spec)
 
-        def local(lhs, rhs, scale, weight_scale):
-            out = recipe_general(lhs, rhs, dimension_numbers, out_dtype, weight_scale=weight_scale,
-                                 **_scaled(scale, delayed=delayed))
+        def local(lhs, rhs, tensor_scale, weight_scale):
+            out = _recipe_general(lhs, rhs, dimension_numbers, out_dtype, tensor_scale, weight_scale, split)
             assert out is not None, "the recipe takes the product on every device as on the whole"
             return out
 
-        return on_shards(local, spec, (lhs, rhs, _mapped_tensor_scale(lhs, tensor_scale), weight_scale),
-                         whole=(1, 2, 3))
+        return on_shards(local, spec, (lhs, rhs, tensor_scale, weight_scale), whole=(1, 2, 3))
+    return _recipe_general(lhs, rhs, dimension_numbers, out_dtype, tensor_scale, weight_scale,
+                           stated_row_axes())
+
+
+def _recipe_general(lhs, rhs, dimension_numbers, out_dtype, tensor_scale, weight_scale, split
+                    ) -> jax.Array | None:
+    """`recipe_general`'s product laid out as matrices (`grouped_rows`), each device's share's where its map
+    splits the rows over `split` (`_recipe_projection`'s)."""
     rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
     batched = bool(dimension_numbers[1][0])
     sizes = jnp.full((matrices.shape[0],), count, jnp.int32) if batched else None
-    out = recipe_projection(rows, matrices, sizes, out_dtype=out_dtype, tensor_scale=tensor_scale,
-                            weight_scale=weight_scale, whole_scale=whole_scale)
+    out = _recipe_projection(rows, matrices, sizes, out_dtype=out_dtype, tensor_scale=tensor_scale,
+                             weight_scale=weight_scale, split=split)
     return None if out is None else out.reshape(shape)
-
-
 def grouped_rows(lhs: jax.Array, rhs: jax.Array, dimension_numbers
                  ) -> tuple[jax.Array, jax.Array, int, tuple]:
     """A layer's product (`jax.lax.dot_general`'s `dimension_numbers`) laid out as a grouped GEMM's operands:

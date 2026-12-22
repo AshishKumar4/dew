@@ -520,38 +520,20 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
 
 def _batched_fixed_scores(tables, fixed: tuple, weights, *, eps: float, scaled: bool) -> jax.Array | None:
     """Precompute `q_l · RMSNorm(v_f) (/ sqrt(D))` across all `L` sites of a spanned pass for every fixed
-    source `v_f` once (1x HBM read per fixed source instead of `L`x inside the scan) when portable XLA
-    departure runs under global per-pass 1D `weights`."""
-    from ..attention_residuals import scalar_time_prefers_xla
-    from ..precision import EXACT_FLOAT32, rms_statistics
+    source `v_f` once (`attention_residuals.batched_fixed_scores`, row 18901)."""
+    from ..attention_residuals import batched_fixed_scores
 
-    if not fixed or tables.adapter_a is None or tables.adapter_b is None:
-        return None
-    wide = at_least_fp32(fixed[0].dtype)
-    at_w = jnp.asarray(weights, wide)
-    if not scalar_time_prefers_xla(fixed, at_w):
-        return None
-    q_all = jnp.einsum('r,lrd->ld', at_w, tables.queries.astype(wide),
-                       precision=EXACT_FLOAT32, preferred_element_type=wide)
-    factor = jnp.asarray(q_all.shape[-1] ** -0.5, wide) if scaled else None
-    per_source = []
-    for source in fixed:
-        wide_src = source.astype(wide)
-        inv = rms_statistics(wide_src, eps)[1][..., 0]
-        dots = jnp.einsum('...d,ld->l...', wide_src, q_all,
-                          precision=EXACT_FLOAT32, preferred_element_type=wide)
-        scored = dots * inv[None, ...]
-        if factor is not None:
-            scored = scored * factor
-        per_source.append(scored)
-    return jnp.stack(per_source, axis=-1)
+    return batched_fixed_scores(tables, fixed, weights, eps=eps, scaled=scaled)
 
 
 def _scan_reads(module) -> bool:
-    """Only resident banks with no stochastic layer or intercepted read can scan the same body."""
+    """Only resident banks with no stochastic layer or intercepted read can scan the same body. A decoder
+    whose layers publish keys, values or selections (`provides`) scans its pass's sub-blocks too: a
+    provider runs alone, and a scanned run's layers read what the layers before it left
+    (`decoder_stack._run_store`)."""
     from .decoder_stages import scanned
 
-    return (scanned() and not module.is_initializing() and not module.provides
+    return (scanned() and not module.is_initializing()
             and not module.drops_masks and not adapter_dropout()
             and not weights_on_host(module.variables)
             and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))

@@ -170,6 +170,43 @@ def test_a_gpt2_release_holding_its_legacy_buffers_loads_without_its_weights(tmp
         lambda leaf: (leaf.shape, leaf.dtype), loaded.variables)
 
 
+def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weight(tmp_path):
+    """An option a source cannot serve, or another kind of source than the one asked for, is refused off the
+    metadata (row 19457: a pipeline's weights were downloaded and placed first): each source here holds its
+    metadata alone, so a load that goes on to its weights finds none, as one with nothing to refuse does."""
+    import shutil
+
+    from dew.interop import Pretrained, PretrainedDecoder, pretrained
+    from dew.nn.dex import DifferentialExtension
+
+    pipeline = tmp_path / "pipeline"
+    pipeline.mkdir()
+    (pipeline / "model_index.json").write_text(json.dumps({"_class_name": "FluxPipeline"}))
+    decoder, denoiser = tmp_path / "decoder", tmp_path / "denoiser"
+    for directory, fixture in ((decoder, "gpt2-tiny"), (denoiser, "diffusion-gemma-workflow")):
+        directory.mkdir()
+        shutil.copy(Path(__file__).resolve().parent / "fixtures/hf" / fixture / "config.json", directory)
+    for source in (pipeline, decoder, denoiser):
+        with pytest.raises(FileNotFoundError):
+            Pretrained.load(source)
+    dex = DifferentialExtension(((0, (0,)),))
+    for kind, source, options, refusal in (
+            (Pretrained, pipeline, {"packed_weights": True}, ValueError),
+            (Pretrained, pipeline, {"modeling_overrides": {"attention": {"full_attention": "causal"}}},
+             ValueError),
+            (Pretrained, pipeline, {"dex": dex}, TypeError),
+            (Pretrained, pipeline, {"max_seq_len": 32}, ValueError),
+            (PretrainedDecoder, pipeline, {}, TypeError),
+            (Pretrained, decoder, {"packed_weights": True}, ValueError),
+            (Pretrained, decoder, {"text_only": True, "fallback": "torchax"}, ValueError),
+            (pretrained.PretrainedPipeline, decoder, {}, TypeError),
+            (pretrained.PretrainedMaskedDecoder, decoder, {}, TypeError),
+            (Pretrained, denoiser, {"dex": dex}, TypeError),
+            (PretrainedDecoder, denoiser, {}, TypeError)):
+        with pytest.raises(refusal):
+            kind.load(source, **options)
+
+
 def test_a_probe_whose_source_builds_no_model_is_unavailable():
     """A type whose shrunken config builds no causal LM (CWM asking for an attention backend this host
     does not install) is `ProbeUnavailable`, wherever the probe first builds it, its depth's cut

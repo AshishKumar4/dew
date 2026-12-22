@@ -544,7 +544,7 @@ def test_a_residual_read_training_pass_leaves_a_layers_lookup_table_in_host_memo
     assert identical(mine, theirs)
 
 
-def three_steps(objective, layout: Layout):
+def fit_three_steps(objective, layout: Layout):
     """`objective` trained three steps of SGD on a row a device of fixed tokens, placed by `layout`."""
     rows = jax.device_count()
     tokens = (np.arange(8 * rows).reshape(rows, 8) % VOCAB).astype(np.int32)
@@ -573,8 +573,8 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
             else adapter.variables)
     objective = LMObjective(adapter.model, 7, variables=held, ema_decay=None)
     table = (QUANTIZATION if coded else FROZEN, *tables[0])
-    resident = three_steps(objective, DEVICE)
-    hosted = three_steps(objective, dataclasses.replace(DEVICE, host_parameters=("/".join(table),)))
+    resident = fit_three_steps(objective, DEVICE)
+    hosted = fit_three_steps(objective, dataclasses.replace(DEVICE, host_parameters=("/".join(table),)))
     assert identical(hosted.variables["params"], resident.variables["params"])
     kinds = {tuple(jax.tree_util.keystr((key,), simple=True) for key in path): leaf.sharding.memory_kind
              for path, leaf in jax.tree_util.tree_leaves_with_path(hosted.variables)}
@@ -597,8 +597,8 @@ def test_a_distillations_shared_frozen_table_kept_on_the_host_is_one_copy_both_m
     objective = DistillationObjective(LMObjective(model, 7, variables=student, ema_decay=None),
                                       LMObjective(model, 7, variables=variables, ema_decay=None),
                                       shared_frozen=(path,))
-    resident = three_steps(objective, DEVICE)
-    hosted = three_steps(objective, dataclasses.replace(DEVICE, host_parameters=("/".join((FROZEN, *path)),)))
+    resident = fit_three_steps(objective, DEVICE)
+    hosted = fit_three_steps(objective, dataclasses.replace(DEVICE, host_parameters=("/".join((FROZEN, *path)),)))
     assert identical(objective.student_variables(hosted.variables)["params"],
                      objective.student_variables(resident.variables)["params"])
     pinned = [jax.tree_util.keystr(at) for at, leaf in jax.tree_util.tree_leaves_with_path(hosted.variables)
@@ -668,9 +668,9 @@ def test_a_host_table_split_over_a_mesh_reads_the_rows_the_whole_table_holds():
 
 def test_a_coded_table_reads_every_id_as_its_decoded_rows_on_the_host_the_device_and_a_mesh():
     """A table held as its rows' codes (`quantization.coded_tables`, `formats.CodedRows`), read by `rows_at`
-    on the host and on the device, and by `blocks.host_rows` split over a mesh's tensor axis: each id's row its
-    codes times its row's scale (the table decoded whole, read there), a negative id counted from its end and
-    one past either end NaN through its scale, as a float table's (row 19339)."""
+    on the host and on the device, and by `blocks.host_rows` split over a mesh's tensor axis: each id's row
+    its codes times its row's scale (the table decoded whole, read there), a negative id counted from its end
+    and one past either end NaN through its scale, as a float table's (row 19339)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.mesh import DEFAULT_RULES

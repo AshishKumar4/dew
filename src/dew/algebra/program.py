@@ -1121,26 +1121,34 @@ def _entering(equation: jcore.JaxprEqn, entry: str) -> Iterator[None]:
 
 
 def _within(jaxpr: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, kernels: bool, *,
-            _scope: _Scope | None = None) -> jcore.Jaxpr:
+            _scope: _Scope | None = None, _settled: frozenset[jcore.Var] = frozenset()) -> jcore.Jaxpr:
     """`jaxpr`, its constants kept, with each body (`_holds_regions`) of its equations rewritten, the equation
     itself kept: `jaxpr` itself, and each equation itself, where no body changes. A program's identity is what
     JAX shares its lowering by: every call site of one jitted function holds one body, lowered once (one
     function of the module, its kernels compiled once), so a pass that rebuilt an unchanged body at each call
     site lowered and compiled every layer's apart (a Qwen3.5-4B training step's compile 52 to 487 seconds on
     an H100, nothing rewritten)."""
+    from dew.algebra import shards
+
     changed = False
     equations = []
     # A region's body rewritten in place (a manual mesh's in its own scope, `_entered`), an opened Algebra
     # span's own bodies rewritten, its math left to the region it opens into (`_opened`).
-    def region(body: jcore.Jaxpr, _number: int, cleaned: bool, mapping: jcore.JaxprEqn | None) -> jcore.Jaxpr:
-        scope = _scope if mapping is None else _mapped_scope(_scope, mapping, accurate, saturation, kernels)
-        return _closed(body, accurate, saturation, kernels, _cleaned=cleaned, _scope=scope)
+    def region(equation: jcore.JaxprEqn, body: jcore.Jaxpr, _number: int, cleaned: bool,
+               mapping: jcore.JaxprEqn | None) -> jcore.Jaxpr:
+        scope = (_scope if mapping is None
+                 else _mapped_scope(_scope, mapping, accurate, saturation, kernels))
+        inner_settled = shards.inner_settled_places(equation, body, _settled) if kernels else ()
+        return _closed(body, accurate, saturation, kernels, _cleaned=cleaned, _scope=scope,
+                       _settled=inner_settled)
 
-    def opened(body: jcore.Jaxpr, _number: int) -> jcore.Jaxpr:
-        return _within(body, accurate, saturation, kernels, _scope=_scope)
+    def opened(equation: jcore.JaxprEqn, body: jcore.Jaxpr, _number: int) -> jcore.Jaxpr:
+        inner_places = shards.inner_settled_places(equation, body, _settled) if kernels else ()
+        inner_vars = frozenset(body.invars[i] for i in inner_places if i < len(body.invars))
+        return _within(body, accurate, saturation, kernels, _scope=_scope, _settled=inner_vars)
 
     for equation in jaxpr.eqns:
-        params = _entered(equation, region, opened)
+        params = _entered(equation, functools.partial(region, equation), functools.partial(opened, equation))
         if any(params[name] is not value for name, value in equation.params.items()):
             equation = with_bodies_of(equation, params)
             changed = True
@@ -1214,7 +1222,8 @@ def opening(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
 
 
 def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, kernels: bool,
-               *, _cleaned: bool = False, _scope: _Scope | None = None) -> jcore.Jaxpr:
+               *, _cleaned: bool = False, _scope: _Scope | None = None,
+               _settled: tuple[int, ...] = ()) -> jcore.Jaxpr:
     """`closed`'s bodies rewritten in place (`_within`), then its own math (`_windowed`) with each Algebra
     span's body opened into it (`_opened`), so a window reaches across the span's boundary, where the run's
     numerics admit a rewrite of it (`_saturating`), then, with `kernels`, its products fused with their
@@ -1226,14 +1235,18 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
     an enclosing `_read` (`_cleaned`) skip redundant recursive DCE passes."""
     read = closed if _cleaned else _read(closed)
     base = None if _scope is None else _scope.fusion_base
+    settled = frozenset()
     if kernels:
-        from dew.algebra import gated_read
+        from dew.algebra import gated_read, shards
 
+        outer_settled = frozenset(read.invars[i] for i in _settled if i < len(read.invars))
+        settled = shards.settled_vars(read, outer_settled)
         read = gated_read.rewritten(read, _base=base)
-    # A bound launch, an Algebra span or a laid call a product's region reaches across opened first
-    # (`fusion.opened_launches`): its bodies, rewritten within, would hold its statement no more.
-    made = _within(fusion.opened_launches(read, _base=base) if kernels else read, accurate, saturation,
-                   kernels, _scope=_scope)
+        # A bound launch, an Algebra span or a laid call a product's region reaches across opened first
+        # (`fusion.opened_launches`): its bodies, rewritten within, would hold its statement no more.
+        read = fusion.opened_launches(read, _base=base, settled=settled)
+        settled = shards.settled_vars(read, settled)
+    made = _within(read, accurate, saturation, kernels, _scope=_scope, _settled=settled)
     if _saturating(accurate):
         spans: list[_Span] = []
         opened = _opened(made, spans)
@@ -1241,7 +1254,7 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
         windowed = _windowed(opened, accurate, saturation, spliced,
                              _deriving_key=None if _scope is None else _scope.deriving)
         made = made if windowed is opened else _reclosed(windowed, spans, spliced)
-    made = fusion.fused_program(made, _base=base) if kernels else made
+    made = fusion.fused_program(made, _base=base, settled=settled) if kernels else made
     return closed if made is read else made
 
 
@@ -1544,7 +1557,8 @@ def _rewritable(closed: jcore.Jaxpr) -> bool:
 
 
 def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, kernels: bool,
-            *, _cleaned: bool = False, _scope: _Scope | None = None) -> jcore.Jaxpr:
+            *, _cleaned: bool = False, _scope: _Scope | None = None,
+            _settled: tuple[int, ...] = ()) -> jcore.Jaxpr:
     """A body's program rewritten, over the same inputs, weak types included, and the same outputs, the same
     object for every call site and retrace of one body (`_REWRITTEN`), the body itself where nothing
     changes: one the pass rewrites (`_rewritable`, which `_entered` reads before it calls here)."""
@@ -1559,7 +1573,7 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
     # would keep alive.
     # The collections around it too (`_cache.collectors_key`): a rewrite made where none collected replays no
     # weighing's facts.
-    key = (scope.deriving, kernels, scope.kernels_key, _cleaned, _cache.collectors_key())
+    key = (scope.deriving, kernels, scope.kernels_key, _cleaned, _settled, _cache.collectors_key())
     fresh = False
 
     def rewrite() -> _Body:
@@ -1567,7 +1581,8 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
         fresh = True
         with records.recording(records.Recorded()) as regions, records.sources_derived() as derived:
             made, record = fusion.recorded(
-                lambda: _rewritten(closed, accurate, saturation, kernels, _cleaned=_cleaned, _scope=scope))
+                lambda: _rewritten(closed, accurate, saturation, kernels, _cleaned=_cleaned, _scope=scope,
+                                   _settled=_settled))
         if made is closed:
             return _Body(None, record, tuple(regions.rewritten))
         return _Body(made, record, tuple(regions.rewritten), terms.provenance_key(closed),
@@ -1584,7 +1599,7 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
 
         def kept_or_rewritten() -> _Body:
             nonlocal name
-            name = _as_written_name(closed, scope, _cleaned)
+            name = _as_written_name(closed, scope, _cleaned, _settled)
             return _AS_WRITTEN if name is not None and stored.as_written(name) else rewrite()
 
         hit = _cache.holding(_STRUCTURAL_CLOSED, struct_key, kept_or_rewritten, STRUCTURAL_HELD)
@@ -1622,10 +1637,11 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
     return closed if body.made is None else body.made
 
 
-def _as_written_name(closed: jcore.Jaxpr, scope: _Scope, cleaned: bool) -> str | None:
+def _as_written_name(closed: jcore.Jaxpr, scope: _Scope, cleaned: bool,
+                     settled: tuple[int, ...] = ()) -> str | None:
     """A constant-free body's structural digest is portable only when each primitive's name is unique: a
     body's constants are no part of it (`terms.jaxpr_digest`), so a body holding one is named none."""
-    if closed.consts or not stored.named_primitives(closed) or scope.store_key is None:
+    if closed.consts or settled or not stored.named_primitives(closed) or scope.store_key is None:
         return None
     digest, opaques = terms.jaxpr_digest(closed, in_process=False)
     if opaques:

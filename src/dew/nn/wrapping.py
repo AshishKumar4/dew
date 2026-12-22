@@ -285,13 +285,13 @@ class HeadedModel:
 
     def output_table(self, variables: Variables) -> OutputTable | None:
         """The backbone's head as one matrix (`AffineHead`), or None where no matrix alone is it."""
-        return head_table(self.backbone, thaw(part(variables, "backbone")))
+        return head_table(self.backbone, part(variables, "backbone"))
 
     def label_logits(self, variables: Variables, answers: jax.Array,
                      ids: tuple[tuple[int, ...], ...]) -> jax.Array:
         """The backbone's own logits `[B, N, K, V]` at each label's `ids` of each answer state of
         `answers` `[B, N, features]` (`dew.nn.protocols.label_logits`)."""
-        return label_logits(self.backbone, thaw(part(variables, "backbone")), answers, ids)
+        return label_logits(self.backbone, part(variables, "backbone"), answers, ids)
 
     @staticmethod
     def head_size(backbone: nn.Module) -> tuple[int, Dtype | None]:

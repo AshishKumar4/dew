@@ -260,6 +260,7 @@ class DecisionSource(SourceKind):
             tokenizer_folder, strict_specials, named = decision_format("joint").tokenizer_folder, False, None
         else:
             return None
-        return CompositeSource(backbone, head, PretrainedDecision.from_components, tokenizer_folder,
+        return CompositeSource(backbone, head,
+                               PretrainedDecision, PretrainedDecision.from_components, tokenizer_folder,
                                {"layout": layout, "calibration": calibration, "assumed": assumed,
                                 "strict_specials": strict_specials, "named_encoder": named})

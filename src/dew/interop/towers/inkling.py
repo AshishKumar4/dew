@@ -23,7 +23,7 @@ from dew.interop.layouts import (
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.unread import Stored, held
 from dew.interop.weights import placed
-from dew.nn.vision.inkling import InklingProjector, InklingVision
+from dew.nn.vision.inkling import InklingVision
 from dew.registry import Record, towers
 
 from .common import ProjectorLayout, TowerLayout, _vision_section, attention_maps, axial_rope_part
@@ -189,9 +189,3 @@ INKLING_PROJECTOR = ProjectorLayout("visual.proj_", {
     "out.weight": ("fc2", "kernel"), "out.bias": ("fc2", "bias")})
 """The merger's two maps (`visual.proj_in`, `visual.proj_out`), apart from the trunk under
 `visual.backbone.`, which a bundle routes after its projector's prefix (`hf_decoders.wrapper_route`)."""
-
-TOWERS = {InklingVision: INKLING_VISION}
-"""Where Inkling 2's tower tensors sit in its release (`dew.interop.towers.tower_layout`)."""
-
-PROJECTORS = {InklingProjector: INKLING_PROJECTOR}
-"""Where Inkling 2's projector tensors sit in its release (`dew.interop.towers.projector_layout`)."""

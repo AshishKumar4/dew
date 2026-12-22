@@ -77,6 +77,8 @@ class CompositeSource:
 
     backbone: NativeComponent | None
     head: HeadComponent
+    kind: type[Pretrained]
+    """The class of the bundle over its backbone, which `bundle` builds; a readout alone is a `Pretrained`."""
     bundle: Callable[..., Pretrained]
     tokenizer_folder: str
     fields: Mapping[str, object] = field(default_factory=dict)

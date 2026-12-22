@@ -23,7 +23,7 @@ from dew.interop.layouts import (
     one_of,
     same,
 )
-from dew.nn.vision.gemma4 import Gemma4Projector, Gemma4Vision
+from dew.nn.vision.gemma4 import Gemma4Vision
 from dew.registry import Record
 
 from .common import HF_DEPTHS, ProjectorLayout, TowerLayout, _vision_section, activation_field, rope_part
@@ -144,13 +144,3 @@ GEMMA4_VISION = TowerLayout("vision_tower.", _GEMMA4_ROUTES, config=_GEMMA4_CONF
 
 
 GEMMA4_PROJECTOR = ProjectorLayout("embed_vision.", GEMMA4_PROJECTOR_TENSORS, complete=True)
-
-
-
-TOWERS = {Gemma4Vision: GEMMA4_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {Gemma4Projector: GEMMA4_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

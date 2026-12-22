@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from model_support import TINY_DECODER, allocated_cache, attending, decode_steps
 
 from dew.layout import coordinates
@@ -25,6 +26,92 @@ COUNTED_LOOPS = {
 }
 """Each looped decoder a count of passes given per call runs: its layers, its loop, and the counts it draws
 at, its loop's every pass first, a tuple a prompt's own."""
+
+
+LATENT = {"q_lora_rank": 8, "kv_lora_rank": 8, "qk_nope_head_dim": 8, "v_head_dim": 8, "index_n_heads": 2,
+          "index_head_dim": 8}
+SELECTING = {
+    "latent": ("mla", {**LATENT, "qk_rope_head_dim": 4, "index_topk": 5}, {}),
+    "k-pool": ("kpool_sparse_attention", {**LATENT, "index_topk": 56, "index_kpool": 4,
+                                          "index_kpool_always_select_tail": True},
+               {"index_share_for_mtp_iteration": True}),
+    "qsa": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 16,
+                              "indexer_compress_ratio": 2}, {}),
+    "qsa-watched": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 32,
+                                      "indexer_compress_ratio": 2}, {}),
+    "qsa-alibi": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 16,
+                                    "indexer_compress_ratio": 2, "alibi": True},
+                  {"num_nextn_predict_layers": 0}),
+}
+"""Each mixer that selects among its cached keys by an indexer's own: its fields, and its decoder's. The
+k-pool keeps more pools than 32 slots hold, and six of QSA's queries more keys than a cache of 96; the
+watched one's budget holds every window of 32 slots, not of 96; a biased one writes its selection out."""
+
+
+@attending("reference")
+@pytest.mark.parametrize("kind, page_size, block", [
+    *((kind, page_size, block) for kind in SELECTING if kind != "qsa-alibi" for page_size in (None, 4)
+      for block in (None, 6)), ("qsa-alibi", None, None)])
+def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot(kind, page_size, block):
+    """A decoder whose layers select among their cached keys by an indexer's, over a cache of 96 slots, its
+    prefill, its steps and its blocks of six candidates reading its rows' first 32 (`kv_cache.reaching`, a
+    server's step's reach): its greedy draws are those of the same calls reading every slot, each selection
+    formed over the slots its keys are read at, whichever of the two the cache's layout cuts. A latent
+    layer's formed over every slot its pages could hold had no trace, nor had a k-pool's narrower than the
+    selection its cache keeps, nor a QSA layer's written out as a mask over a dense cache's every slot, as one
+    is where an interceptor watches the model (an adapter's, `dew.lora`)."""
+    import contextlib
+
+    from jax.experimental import checkify
+
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.kv_cache import reaching
+    from dew.registry import mixers
+    from dew.sampling import Sampling, Speculative, decoding
+    from dew.sampling.decoding import StepState
+    from dew.sampling.strategies import block_step
+    from dew.sampling.text import decode_ops, drafting_depths, prefill_state
+
+    name, fields, overrides = SELECTING[kind]
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "max_seq_len": 96}, dtype="float32",
+                              mixer=mixers.build(name, **fields), kv_cache=KVCache(page_size=page_size),
+                              **{"num_nextn_predict_layers": 1, **overrides})
+    params = model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32))
+    policy = Sampling(temperature=0.0, strategy=None if block is None else Speculative(block=block))
+    transforms, finishing, plan = policy.components()
+    ops = decode_ops(model, params, 0, drafting_depths(model, plan))
+    rows, width, budget = 4, 16, 8
+    prompts = 1 + (7 * jnp.arange(rows * width).reshape(rows, width)) % (PACKED_VOCAB - 1)
+
+    def walked(prompts):
+        state, real = prefill_state(model, params, ModelInputs(prompts), ops)
+        if block is None:
+            def step(state, _):
+                token = jnp.argmax(state.logits, axis=-1).astype(prompts.dtype)
+                return ops.advance(state, token, real), token
+
+            return jnp.moveaxis(jax.lax.scan(step, state, None, length=budget)[1], 0, 1)
+        row = StepState(tokens=jnp.pad(prompts, ((0, 0), (0, budget))),
+                        valid=jnp.pad(jnp.ones(prompts.shape, bool), ((0, 0), (0, budget))),
+                        step=jnp.zeros(rows, jnp.int32), active=real,
+                        keys=jax.random.split(jax.random.key(0), rows), prompt_width=width,
+                        budget=jnp.full(rows, budget, jnp.int32))
+        for _ in range(3):
+            drawn = block_step(state, row, jnp.zeros(rows, bool), plan, ops, decoding.chain(transforms),
+                               decoding.finish(finishing), budget)
+            state, row = drawn.state, drawn.step
+        return jnp.where(row.valid, row.tokens, -1)
+
+    def drawn_at(slots: int | None) -> np.ndarray:
+        watched = (nn.intercept_methods(lambda call, args, kwargs, _: call(*args, **kwargs))
+                   if kind == "qsa-watched" else contextlib.nullcontext())
+        with reaching(slots), watched:
+            error, tokens = jax.jit(checkify.checkify(lambda prompts: walked(prompts),
+                                                      errors=checkify.user_checks))(prompts)
+        error.throw()
+        return np.asarray(tokens)
+
+    np.testing.assert_array_equal(drawn_at(32), drawn_at(None))
 
 
 def packed_decoder(kind: str) -> CausalTransformer:
@@ -149,6 +236,34 @@ def test_a_decode_step_norms_its_heads_as_its_norm_modules_do():
         np.testing.assert_array_equal(own, watched)
         cache = stepped["cache"]
 
+
+
+def test_a_decode_steps_head_norms_take_the_norm_kernel_its_run_names():
+    """A decode step's query and key head norms (`qk_norm`) under a run naming the norm's kernel
+    (`rms_norm="pallas"`), lowered for an H100: each takes a launch of that kernel, as the norm modules'
+    calls do (row 19397: the step's joined reduction of the heads ran XLA's arithmetic whatever the run
+    named)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    token = jax.ShapeDtypeStruct((2, 1), jnp.int32)
+
+    def norms(qk_norm: bool) -> int:
+        decoder = packed_decoder("full").clone(qk_norm=qk_norm)
+        params = jax.eval_shape(decoder.init, jax.random.key(0), jnp.zeros((2, 1), jnp.int32))
+        cache = jax.eval_shape(lambda params: allocated_cache(decoder, params, 2), params)
+
+        def step(params, cache, token):
+            return decoder.apply({**params, "cache": cache}, token, decode=True, mutable=["cache"])
+
+        with generation.chosen(rms_norm="pallas"):
+            calls = kernel_calls(lowered_for(step, (params, cache, token), "sm90", None), unrun=True)
+        return [call.name.split("__l")[0] for call in calls].count("rms_norm_forward")
+
+    # The query's norm and the key's, two launches more than the blocks' own norms in the layers' one body.
+    assert norms(qk_norm=True) - norms(qk_norm=False) == 2
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("explicit", [False, True], ids=["auto", "explicit data beside auto tensor"])

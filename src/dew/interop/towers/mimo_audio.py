@@ -124,7 +124,3 @@ def tokenizer_mel(tokenizer: MiMoAudioTokenizer) -> LogMel:
     (MiMo-Audio-Tokenizer's `mel_spectrogram`)."""
     return LogMel(tokenizer.sampling_rate, tokenizer.nfft, tokenizer.hop_length, tokenizer.window_size,
                   tokenizer.n_mels, tokenizer.fmin, tokenizer.fmax)
-
-
-TOWERS = {MiMoAudio: MIMO_AUDIO}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""

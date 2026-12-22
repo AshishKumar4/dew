@@ -9,7 +9,7 @@ from dew.interop.config_records import NativeFields
 from dew.interop.layouts import ConfigLayout, ConfigPart, Table, block_routes, config_fields, tensor_routes
 from dew.nn.activations import HIDDEN_ACT
 from dew.nn.text_encoders import TOWER_ACTIVATIONS
-from dew.nn.vision.muse_glimmer import MuseGlimmerProjector, MuseGlimmerVision, default_layer_types
+from dew.nn.vision.muse_glimmer import MuseGlimmerVision, default_layer_types
 from dew.registry import Record
 
 from .common import (
@@ -104,11 +104,3 @@ MUSE_GLIMMER_PROJECTOR = ProjectorLayout(("vision_adapter.", "vision_projection.
     "fc1.weight": ("adapter", "fc1", "kernel"), "fc2.weight": ("adapter", "fc2", "kernel"),
     "weight": ("projection", "kernel"),
 })
-
-TOWERS = {MuseGlimmerVision: MUSE_GLIMMER_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {MuseGlimmerProjector: MUSE_GLIMMER_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

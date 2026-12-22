@@ -201,4 +201,3 @@ def load_dinov2(name_or_dir: str | Path, compute=jnp.float32, *, revision: str |
         prefix=("representation",), params=params, param_dtype=param_dtype,
         inputs=(jax.ShapeDtypeStruct((1, module.input_size, module.input_size, 3), jnp.float32),))
     return bound, tree, layouts
-

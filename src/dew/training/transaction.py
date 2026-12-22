@@ -30,6 +30,7 @@ from flax.training import dynamic_scale as dynamic_scale_lib
 from jax.typing import DTypeLike
 from typing_extensions import TypeVar
 
+from dew._cache import outside_pricing
 from dew.averaging import ema_update
 from dew.batch import EXAMPLE_ROWS, FROZEN, Batch, Variables, dicts, leaves_by_path, merge, under_roots
 from dew.data.dataset import rows_of
@@ -950,8 +951,8 @@ class PendingAttempt(Generic[Loss]):
     commit rolls into the delayed-scaling NVFP4 projections' histories; None in a run that keeps none."""
 
 
-_GROUPS: contextvars.ContextVar[tuple[int, int | jax.Array] | None] = contextvars.ContextVar(
-    "example_groups", default=None)
+_GROUPS: contextvars.ContextVar[tuple[int, int | jax.Array] | None] = outside_pricing(
+    contextvars.ContextVar("example_groups", default=None))
 
 
 @contextlib.contextmanager

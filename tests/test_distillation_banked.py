@@ -227,6 +227,53 @@ def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
                                                                   sharding=whole)).compile()
 
 
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("adapted", [False, True], ids=["bare", "an adapter's queries"])
+def test_a_hosted_looped_stacks_later_passes_stage_their_next_layer(adapted):
+    """A loop passing messages over a stack whose layers lie in host banks, run for inference, bare or
+    adapted at its queries (`LoRA`, its second factors drawn): each later pass, reading the bank of block
+    summaries the pass before left (`prior_bank`), stages its next layer while it computes one, as its first
+    pass does, its scan a layer fewer than its run's (row 19389: a later pass fetched each layer as it ran
+    it, nothing staged), each layer called at its run's own scope, where an adapter meets its targets (a
+    layer bound as a model of its own left the adapter's update out), and it scores as its resident banks
+    do (check 1, the truth its unrolled float64 twin)."""
+    from model_support import float64_twin
+    from test_host_placement import HOST_SCAN_SEEDS, VOCAB, pair, stores
+
+    from dew.lora import LoRA
+
+    loop = Loop(2, step_norm=False, messages=CrossPass(block_size=4, rank=4))
+    plain, scanned, variables, tokens = pair(num_layers=4, loop=loop)
+    if adapted:
+        spec, rng = LoRA(rank=2, modules=("q_proj",)), np.random.default_rng(3)
+        adapter, base = spec.apply(scanned, variables, key=1), variables
+        variables = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: (leaf + rng.normal(0.0, 0.1, leaf.shape).astype(leaf.dtype)
+                                if "lora_B" in jax.tree_util.keystr(path) else leaf), adapter.variables)
+        scanned, plain = adapter.model, spec.apply(plain, base, key=1).model
+    resident, on_host = stores(scanned, variables)
+    traced = jax.make_jaxpr(scanned.apply)(on_host, tokens)
+    lengths = [equation.params["length"] for equation in programs.equations(traced.jaxpr)
+               if equation.primitive.name == "scan"]
+    assert 3 in lengths and 4 not in lengths, lengths
+
+    with jax.enable_x64(new_val=True):
+        wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables)
+        truth = jax.jit(float64_twin(plain).apply)
+
+    def draw(seed):
+        return (np.random.default_rng(seed).integers(1, VOCAB, size=tokens.shape).astype(np.int32),)
+
+    def wide_logits(drawn_tokens):
+        with jax.enable_x64(new_val=True):
+            return truth(wide, jnp.asarray(drawn_tokens))
+
+    assert_as_exact(lambda drawn_tokens: scanned.apply(on_host, jnp.asarray(drawn_tokens)),
+                    lambda drawn_tokens: scanned.apply(resident, jnp.asarray(drawn_tokens)), draw,
+                    "a hosted loop's later passes staging their next layer", seeds=HOST_SCAN_SEEDS,
+                    truth_fn=wide_logits)
+
 @pytest.mark.parametrize("sharing", ["a run's row", "a run's rows whole"])
 def test_a_hosted_looped_teacher_sharing_its_students_rows_steps_as_one_sharing_none(sharing):
     """A run whose CPU owns its variables over scanned stacks, its teacher a loop passing messages (each later

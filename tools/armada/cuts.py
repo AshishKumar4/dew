@@ -536,16 +536,6 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
     return _with_orphan(groups, whole_risk)
 
 
-def weighed(session, tests: list[float], seconds: float, target: float,
-            measured: tuple[float, int] | None, *, measured_tests: float | None = None,
-            samples: Mapping[int, ShardSample] | None = None) -> list[float]:
-    """The additive group weights of `weighed_groups`."""
-    return [group.weight for group in weighed_groups(
-        session, tests, seconds, target, measured,
-        measured_tests=measured_tests, samples=samples,
-    )]
-
-
 def complete_rows(held_: list[dict], *, require_tests: bool = False) -> list[dict] | None:
     """One canonical complete-cut classifier (shared by `complete`, warm `verdicts.folded`, and cold
     `fold.entries`, row 19078): returns `held_` in group order iff every row is green (and carries

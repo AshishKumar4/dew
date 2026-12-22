@@ -85,10 +85,17 @@ write and correction, and its addresses, which bound ptxas's least spill-free ca
 warpgroups over every step's hooks."""
 
 
-def step_registers(history: int = 0) -> int:
+STATE_ONLY_SCALARS = 2
+"""The registers a state-only step's thread (`readout=False`, a fold's) holds beside a step's: ptxas's least
+spill-free cap for a one-token fold over 128-wide heads on an sm103 is two past the step's own, which
+spilled 8 bytes at it (its key loop's loads, no readout's sums and norm between them, scheduled deeper)."""
+
+
+def step_registers(history: int = 0, readout: bool = True) -> int:
     """The registers a step's thread holds (`STEP_SCALARS`), at one warpgroup or two, beside the `history`
-    entries it carries from token to token (`_Conv.moved_past`)."""
-    return UNROLLED * (1 + 3) + STEP_SCALARS + history
+    entries it carries from token to token (`_Conv.moved_past`); a state-only step's more
+    (`STATE_ONLY_SCALARS`)."""
+    return UNROLLED * (1 + 3) + STEP_SCALARS + history + (0 if readout else STATE_ONLY_SCALARS)
 
 
 def _scratch(hooks: recurrence.Hooks, shape: tuple[int, ...], halves: int, tokens: jnp.dtype | None
@@ -120,15 +127,17 @@ def _target(interpret: bool) -> targets.GpuTarget:
     return generation.interpreted_target() if interpret else generation.gpu_target()
 
 
-def _resident(halves: int, target: targets.GpuTarget, history: int = 0, shared: int = 0) -> int:
+def _resident(halves: int, target: targets.GpuTarget, history: int = 0, shared: int = 0, *,
+              readout: bool = True) -> int:
     """The step's resident programs at one or two warpgroups, with no producer: those whose threads'
-    registers a multiprocessor holds, and whose `shared` memory it does."""
-    programs = resources.thread_programs(target, halves * scan.THREADS, step_registers(history))
+    registers a multiprocessor holds (a state-only step's, without its `readout`), and whose `shared`
+    memory it does."""
+    programs = resources.thread_programs(target, halves * scan.THREADS, step_registers(history, readout))
     return min(programs, targets.shared_budget(target) // shared) if shared else programs
 
 
 def _plan(key_width: int, programs: int, target: targets.GpuTarget, history: int = 0,
-          shared: Callable[[int], int] = lambda halves: 0) -> tuple[int, int]:
+          shared: Callable[[int], int] = lambda halves: 0, *, readout: bool = True) -> tuple[int, int]:
     """The warpgroups a program's keys split between and the programs a multiprocessor holds of it, for a
     grid of `programs` on `target`. Two halves where the keys are a power of two of whole turns
     (`UNROLLED`) each and the grid of two-warpgroup programs is one wave of the device (`_resident` at two
@@ -139,9 +148,9 @@ def _plan(key_width: int, programs: int, target: targets.GpuTarget, history: int
     count of halves' bytes) are the registers and shared memory several tokens' programs hold besides."""
     whole = key_width & (key_width - 1) == 0 and key_width >= 2 * UNROLLED
     # A GPU whose multiprocessors no fact states is held one wave of its residency.
-    wave = cost.wave(target.multiprocessors, _resident(2, target, history, shared(2)))
+    wave = cost.wave(target.multiprocessors, _resident(2, target, history, shared(2), readout=readout))
     halves = 2 if whole and programs <= wave else 1
-    return halves, _resident(halves, target, history, shared(halves))
+    return halves, _resident(halves, target, history, shared(halves), readout=readout)
 
 
 def _joining(halves: int, block: "_Block", several: bool) -> tuple:
@@ -168,7 +177,7 @@ def donated_state():
 
 
 def step(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: mosaic.Family,
-         interpret: bool = False):
+         interpret: bool = False, outputs: bool = True):
     """`recurrence.step`'s launch on Mosaic GPU: `(output [rows, Hv, Dv], the moved history or None,
     state')`, the state as it is held, an idle row's (`Step.active`) as it came and its output zeros, its
     program's warpgroups and residency planned for its grid on the target (`_plan`); the state updated in
@@ -183,28 +192,34 @@ def step(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: m
     # (`launches`), which a ref frozen from the state's own type does not (a replicated initial state beside
     # a split `active` came back replicated, and a `psum` of it then refused under `jax_auto_pcast=False`).
     in_place = _cache.DONATED_STATE.value > 0 and not sharding.checked()
-    return _launched(hooks, operands, dtype=dtype, family=family, plan=_plan(key_width, programs, target),
-                     interpret=interpret, in_place=in_place, tokens=False)
+    return _launched(hooks, operands, dtype=dtype, family=family,
+                     plan=_plan(key_width, programs, target, readout=outputs), interpret=interpret,
+                     in_place=in_place, tokens=False, outputs=outputs)
 
 
 def steps(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: mosaic.Family,
-          interpret: bool = False):
+          interpret: bool = False, last: bool = False, outputs: bool = True):
     """`recurrence.steps`' launch on Mosaic GPU, over a state its shared memory holds a block of (`holds`):
     `(output [rows, S, Hv, Dv], the history after each token or None, the state after each token)`, each
-    token `step`'s over the history and state the one before it left."""
+    token `step`'s over the history and state the one before it left; with `last`, the history and the
+    state after the last token alone, an idle token's leaving them as they were, written once; without
+    `outputs` (a fold of a row's accepted tokens, `last`), no output, its tokens' norms and stores none."""
     rows, value_heads, key_width, value_width = shape = operands.state.shape
     block = _block(value_width)
     held = operands.state.dtype
     history = 0 if operands.held is None else operands.held.shape[1] * (1 + 2 * block.heads)
     plan = _plan(key_width, rows * (value_heads // block.heads) * (value_width // block.columns),
-                 _target(interpret), history, lambda halves: _shared(_scratch(hooks, shape, halves, held)))
+                 _target(interpret), history, lambda halves: _shared(_scratch(hooks, shape, halves, held)),
+                 readout=outputs)
     return _launched(hooks, operands, dtype=dtype, family=family, plan=plan, interpret=interpret,
-                     in_place=False, tokens=True)
+                     in_place=False, tokens=True, last=last, outputs=outputs)
 
 
-@tuning.lowered_once(("hooks", "dtype", "family", "plan", "interpret", "in_place", "tokens"))
+@tuning.lowered_once(("hooks", "dtype", "family", "plan", "interpret", "in_place", "tokens", "last",
+                      "outputs"))
 def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, family: mosaic.Family,
-              plan: tuple[int, int], interpret: bool, in_place: bool, tokens: bool):
+              plan: tuple[int, int], interpret: bool, in_place: bool, tokens: bool, last: bool = False,
+              outputs: bool = True):
     """`step`'s launch at `plan`, its warpgroups and residency (`_plan`), its state an operand it reads and
     writes where `in_place`, else an output of its own; or, over `tokens`, `steps`'. Lowered once a
     configuration (`tuning.lowered_once`), as a model's layers' identical steps share it."""
@@ -237,35 +252,39 @@ def _launched(hooks: recurrence.Hooks, operands: recurrence.Step, *, dtype, fami
         rest = list(refs[len(names):])
         # In place, the state's ref the launch reads; else its own output.
         state_out = inputs['state'] if in_place else rest.pop(0)
-        moved, (out_ref, vectors, exchanged) = rest[:moving], rest[moving:moving + 3]
-        joining = rest[moving + 3:]
+        moved, rest = rest[:moving], rest[moving:]
+        out_ref = rest.pop(0) if outputs else None
+        (vectors, exchanged), joining = rest[:2], rest[2:]
         shared = joining.pop() if tokens else None
         partials, joined = joining if joining else (None, None)
         half = lax.axis_index("wg") if halves > 1 else 0
         _program(hooks, inputs, active_ref, (state_out, moved[0] if moved else None, out_ref),
                  (vectors.at[half], exchanged.at[half], _Halves(halves, half, partials, joined), shared),
                  block=block, group=value_heads // key_heads, key_heads=key_heads,
-                 count=count, interpret=interpret)
+                 count=count, last=last, interpret=interpret)
 
-    # What each token leaves, a leading axis of the tokens where the launch takes several.
-    left = lead[1:]
+    # What each token leaves, a leading axis of the tokens where the launch takes several and keeps each's.
+    left = () if last else lead[1:]
     history = ((jax.ShapeDtypeStruct((*left, *given['held'].shape), given['held'].dtype),)
                if hooks.conv is not None else ())
     out_type = (*(() if in_place else (jax.ShapeDtypeStruct((*left, *state.shape), state.dtype),)), *history,
-                jax.ShapeDtypeStruct((*lead, value_heads, value_width), out_dtype))
+                *((jax.ShapeDtypeStruct((*lead, value_heads, value_width), out_dtype),) if outputs else ()))
     launched = mosaic.kernel(entry, out_type=out_type,
                              grid=(rows, value_heads // block.heads, value_width // block.columns),
                              grid_names=("rows", "heads", "columns"), warpgroups=halves,
                              compiled=mosaic.compiler_params(resident=resident),
                              interpret=interpret, family=family.name,
-                             name="recurrence_steps" if tokens else "recurrence_step",
+                             # A state-only launch (a fold's) is a program of its own, named so.
+                             name=f"recurrence_step{'s' if tokens else ''}{'' if outputs else '_state'}",
                              scratch=_scratch(hooks, state.shape, halves, state.dtype if tokens else None))
     if not in_place:
-        state_out, *moved, out = launched(active, *given.values())
-        return out, moved[0] if moved else None, state_out
-    given['state'] = jax.new_ref(state)
-    *moved, out = launched(active, *given.values())
-    return out, moved[0] if moved else None, jax.freeze(given['state'])
+        state_out, *moved = launched(active, *given.values())
+    else:
+        given['state'] = jax.new_ref(state)
+        moved = list(launched(active, *given.values()))
+        state_out = jax.freeze(given['state'])
+    out = moved.pop() if outputs else None
+    return out, moved[0] if moved else None, state_out
 
 
 JOINS = 3
@@ -338,6 +357,9 @@ class _Token:
     columns: pl.Slice
     block: _Block
     index: jax.Array | int | None = None
+    final: int | None = None
+    """The last token's index where a launch keeps what the last alone leaves (`steps`' `last`), None where
+    it keeps each's."""
 
     @property
     def at(self) -> tuple:
@@ -346,8 +368,17 @@ class _Token:
 
     @property
     def left(self) -> tuple:
-        """The leading index of the history and the state it leaves: itself among several, then its row."""
-        return (self.row,) if self.index is None else (self.index, self.row)
+        """The leading index of the history and the state it leaves: itself among several, then its row;
+        its row alone where the launch keeps the last token's (`final`)."""
+        return (self.row,) if self.index is None or self.final is not None else (self.index, self.row)
+
+    def leaving(self, store) -> None:
+        """`store()`, the history or state it leaves written out, by every token, or by the last alone where
+        the launch keeps its alone (`final`): each before it leaves what it held to the next."""
+        if self.final is None:
+            store()
+        else:
+            pl.when(self.index == self.final)(store)
 
     @property
     def head(self):
@@ -423,21 +454,22 @@ class _Memory:
         kept = value.astype(self.dtype)
         if self.shared is not None:
             scan.owned_store(self._held(k), kept)
-        scan.owned_store(self._block(self.leaving, self.token.left, k), kept)
+        self.token.leaving(lambda: scan.owned_store(self._block(self.leaving, self.token.left, k), kept))
 
 
 def _program(hooks, inputs, active_ref, outputs, scratch, *, block: _Block, group: int, key_heads: int,
-             count: int | None, interpret: bool):
+             count: int | None, interpret: bool, last: bool = False):
     """A program's tokens in turn, `count` of them (`steps`) or the one (`step`, None): each's queries, keys
     and values (the conv's, `_Conv`, where the prologue takes one), each head's key vectors staged, its block
-    of the state stepped, its output and state stored, and the conv's history moved; an idle token's state
-    and history kept and its output zeros."""
+    of the state stepped, its output (where an `out_ref` takes one) and state stored, and the conv's history
+    moved; an idle token's state and history kept and its output zeros."""
     vectors, exchanged, halves, shared = scratch
     state_out, moved, out_ref = outputs
     first = lax.axis_index("heads") * block.heads
     heads = tuple(first + index for index in range(block.heads))
     row = _Token(lax.axis_index("rows"), first, heads, tuple(head // group for head in heads),
-                 pl.ds(lax.axis_index("columns") * block.columns, block.columns), block)
+                 pl.ds(lax.axis_index("columns") * block.columns, block.columns), block,
+                 final=count - 1 if last and count is not None else None)
     state_ref = inputs['state']
     key_width = state_ref.shape[2]
     start, span = halves.keys(key_width)
@@ -467,12 +499,14 @@ def _program(hooks, inputs, active_ref, outputs, scratch, *, block: _Block, grou
                 # The block's heads' values, a thread a channel as the block lays them (`_Block.layout`).
                 value = convolved[0].reshape(block.heads, block.columns)
             writes = [_staged(hooks, inputs, token, p, keyed[p][0], keyed[p][1], vectors, exchanged,
-                              interpret=interpret) for p in range(block.heads)]
+                              interpret=interpret, readout=out_ref is not None) for p in range(block.heads)]
             mosaic.synced(interpret)
-            out = _stepped(hooks, memory, value, vectors, token.per_head(writes), halves, interpret=interpret)
-            out = _epilogue(hooks, inputs, token, out, value, exchanged, dtype=out_ref.dtype,
-                            interpret=interpret)
-            halves.first(lambda: _put(out_ref, token, out))
+            out = _stepped(hooks, memory, value, vectors, token.per_head(writes), halves, interpret=interpret,
+                           readout=out_ref is not None)
+            if out_ref is not None:
+                out = _epilogue(hooks, inputs, token, out, value, exchanged, dtype=out_ref.dtype,
+                                interpret=interpret)
+                halves.first(lambda: _put(out_ref, token, out))
             if count is not None:
                 halves.met(interpret)
 
@@ -482,7 +516,9 @@ def _program(hooks, inputs, active_ref, outputs, scratch, *, block: _Block, grou
                 # An idle token's state as it came, where the next is an output of its own.
                 _walked_keys(span, lambda k: memory.tile(start + k),
                              lambda k, tile: memory.stored(start + k, tile))
-            halves.first(lambda: _put(out_ref, token, jnp.zeros((block.heads, block.columns), jnp.float32)))
+            if out_ref is not None:
+                halves.first(lambda: _put(out_ref, token,
+                                          jnp.zeros((block.heads, block.columns), jnp.float32)))
         return history
 
     history = None if conv is None else conv.held()
@@ -590,9 +626,11 @@ class _Conv:
         the head is its key head's first."""
         def store(piece, history):
             # Each thread's channels its own, as `_load` read them (`scan.owned_store`).
-            for j, row in enumerate(history):
-                scan.owned_store(self.moved.at[(*token.left, j, pl.ds(*piece))],
-                                 row.astype(self.moved.dtype))
+            def written():
+                for j, row in enumerate(history):
+                    scan.owned_store(self.moved.at[(*token.left, j, pl.ds(*piece))],
+                                     row.astype(self.moved.dtype))
+            token.leaving(written)
 
         pieces = self.pieces
         store(pieces[0], rows[0])
@@ -603,23 +641,27 @@ class _Conv:
                 store(pieces[2 + 2 * p], rows[2 + 2 * p])
 
 
-def _staged(hooks, inputs, token: _Token, index: int, query, key, vectors, exchanged, *, interpret: bool):
+def _staged(hooks, inputs, token: _Token, index: int, query, key, vectors, exchanged, *, interpret: bool,
+            readout: bool = True):
     """The block's `index`-th head's key vectors in `vectors[index]`, fp32: its queries normed and scaled,
     its keys normed (rows 0 and 1), its decay a key dimension (row 2) and the readout's weight of its own
     write where the hooks read one (row 3, `Hooks.own_weight`), as `recurrence.step_reference`'s prologue
-    and gates form them; its write gate returned, a scalar."""
+    and gates form them; its write gate returned, a scalar. Without a `readout` (a state-only step), the
+    query's and the readout weight's none."""
     key_width = vectors.shape[2]
     layout = scan.blocked(key_width)
     if hooks.l2norm:
-        query, key = (x * scan.inverse_norm(x, L2NORM_EPS, exchanged, interpret=interpret)
-                      for x in (query, key))
+        normed = [x * scan.inverse_norm(x, L2NORM_EPS, exchanged, interpret=interpret)
+                  for x in ((query, key) if readout else (key,))]
+        query, key = normed if readout else (query, normed[0])
         query = query * (key_width ** -0.5 if hooks.scale is None else hooks.scale)
     elif hooks.scale is not None:
         query = query * hooks.scale
     decay, write = _gates(hooks, inputs, token.at, token.heads[index], layout)
     own = ((plgpu.load(inputs['own'].at[token.heads[index]], layout=layout, optimized=False)
-            .astype(jnp.float32),) if hooks.own_weight else ())
-    for row, value in enumerate((query, key, jnp.broadcast_to(decay, (key_width,)), *own)):
+            .astype(jnp.float32),) if hooks.own_weight and readout else ())
+    rows = ((0, query),) if readout else ()
+    for row, value in (*rows, (1, key), (2, jnp.broadcast_to(decay, (key_width,))), *((3, x) for x in own)):
         plgpu.store(vectors.at[index, row], value, optimized=False)
     return write
 
@@ -664,7 +706,8 @@ def _gates(hooks, inputs, at, head, layout):
     return jnp.exp(scalar('log_decay')), write
 
 
-def _stepped(hooks, memory: _Memory, value, vectors, write, halves: _Halves, *, interpret: bool):
+def _stepped(hooks, memory: _Memory, value, vectors, write, halves: _Halves, *, interpret: bool,
+             readout: bool = True):
     """`recurrence.update` over the block's column of the state, read from `memory` and written there as it
     is held (`recurrence._held`), the output `(g q)^T S + q^T ((beta k) c^T)`: under the
     delta rule its sums over the keys before the update (the decayed query's and key's reads of the state)
@@ -673,7 +716,9 @@ def _stepped(hooks, memory: _Memory, value, vectors, write, halves: _Halves, *, 
     key dimension's vectors are read from `vectors` as each head's
     scalars (`_key_entry`) and each sum over the keys a pairwise tree (`_summed_keys`), the program's
     warpgroups each walking a share of the keys, their sums joined (`_Halves`), not every key's entry held
-    at once, which spills a wide column."""
+    at once, which spills a wide column. Without a `readout` (a state-only step, a fold's), the update alone:
+    under the delta rule the key's read of the state, which corrects the value it writes, and no query's
+    read or its join; None returned."""
     token = memory.token
     start, span = halves.keys(memory.entering.shape[2])
     layout = token.block.layout
@@ -700,7 +745,7 @@ def _stepped(hooks, memory: _Memory, value, vectors, write, halves: _Halves, *, 
 
     corrected = value
 
-    def updated(k, tile):
+    def stored(k, tile):
         written = (entry(1, k) * write) * corrected
         entry_k = tile * entry(2, k) + written
         # Held as `recurrence._held` holds it: bf16 rounded stochastically, salted by its key and value, the
@@ -709,6 +754,17 @@ def _stepped(hooks, memory: _Memory, value, vectors, write, halves: _Halves, *, 
         kept = (recurrence.salted_bf16(entry_k, keyed_k, value) if memory.dtype == jnp.bfloat16
                 else entry_k)
         memory.stored(start + k, kept)
+        return written
+
+    if not readout:
+        if hooks.delta:
+            (keyed,) = _summed_keys(span, row, lambda k, tile: ((entry(1, k) * entry(2, k)) * tile,), value)
+            corrected = value - halves.joined_sums(keyed, 1, layout, interpret)
+        _walked_keys(span, row, stored)
+        return None
+
+    def updated(k, tile):
+        written = stored(k, tile)
         if hooks.delta:
             return (read_write(k, written) if reads_write else jnp.zeros_like(written),)
         # Two terms summed apart where the query reads the write, else the one.

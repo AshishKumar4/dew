@@ -1,5 +1,6 @@
 """Query/key prologue and output-hook witnesses (`Hooks.query`, `Hooks.key`, `Hooks.output`, mixers)."""
 
+import contextlib
 import dataclasses
 
 import jax
@@ -7,13 +8,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from generation_support import INTERPRETS
+from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact, dew_path, with_gradients
 from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.inspection import QK
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention as template,
     attention_mosaic,
@@ -680,3 +681,207 @@ def test_prologue_routing_wide_norm_and_dead_value_pruning():
                 {tuple(str(v.aval) for v in eq.invars) for eq in equations(traced.jaxpr) if opaque(eq)})
 
     assert routed(layer256.apply) == routed(lambda p, inp: layer256.apply(p, inp, mutable=[QK])[0])
+
+
+@INTERPRETS
+def test_backward_rotary_pullback_fused_interpreted_matches_float64():
+    """Row 18906: inverse-RoPE + scale pullback fused directly into attention backward stores (`dQ` and `dK`,
+    including direct `bf16` dK/dV on placed `sm103`, full/partial/trailing RoPE, with and without `qk_norm`,
+    `query_only`, and `angles_live` fallback) matches eager float64 reference (check 1)."""
+    from dew.nn.norms import RowNorm
+    from dew.nn.rope import rotary_freqs, rotation_prologue
+
+    tokens, width = 64, 128
+    spans = template.spans(tokens, tokens, ROWS, causal=True)
+    cos_full, sin_full = rotary_freqs(jnp.arange(tokens), width, 10_000.0, dtype=jnp.float32)
+    cos_part, sin_part = rotary_freqs(jnp.arange(tokens), width, 10_000.0, rot_dim=64,
+                                      partial_rotary_type="default", dtype=jnp.float32)
+    cos_24, sin_24 = rotary_freqs(jnp.arange(tokens), width, 10_000.0, rot_dim=48,
+                                  partial_rotary_type="default", dtype=jnp.float32)
+    norm_bf16 = RowNorm(epsilon=EPSILON, dtype="bfloat16", scale_offset=False, scale_after_cast=True)
+
+    def make_hooks(qw, kw, cos, sin, *, with_norm: bool, span: str, scale: float | None,
+                   after: float | None, norm):
+        return template.Hooks(
+            query=rotation_prologue(cos, sin, width, tokens, norm=norm if with_norm else None,
+                                    weight=qw[0] if with_norm else None, span=span, scale=scale, after=after),
+            key=rotation_prologue(cos, sin, width, tokens, norm=norm if with_norm else None,
+                                  weight=kw[0] if with_norm else None, span=span, scale=None, after=None))
+
+    cases = (
+        ("sm103_fused_full", "sm103", cos_full, sin_full, False, "leading", None, None),
+        ("sm103_norm_partial", "sm103", cos_part, sin_part, True, "leading", 0.75, None),
+        ("sm103_partial_24", "sm103", cos_24, sin_24, False, "leading", None, None),
+        ("sm90_trailing_after", "sm90", cos_part, sin_part, False, "trailing", None, 1.25),
+    )
+
+    def ours(q, k, v, qw, kw, dout):
+        out = {}
+        for name, chip, cos, sin, with_norm, span, scale, after in cases:
+            with _device(interpret=True, target=generation.gpu_target(chip)):
+                def fwd(q, k, v, qw, kw, with_norm=with_norm, cos=cos, sin=sin, span=span,
+                        scale=scale, after=after):
+                    hk = make_hooks(qw, kw, cos, sin, with_norm=with_norm, span=span, scale=scale,
+                                    after=after, norm=norm_bf16)
+                    return attention_route.attend(q, k, v, spans, hk)
+                out[name] = with_gradients(fwd)(q, k, v, qw, kw, dout)
+        # Query-only pullback and differentiated-angles (`angles_live=True`) fallback on sm103.
+        with _device(interpret=True, target=generation.gpu_target("sm103")):
+            def attended_loss(q, k, cos, sin):
+                hk = make_hooks(qw, kw, cos, sin, with_norm=False, span="leading", scale=None, after=None,
+                                norm=norm_bf16)
+                return jnp.sum(attention_route.attend(q, k, v, spans, hk).astype(jnp.float32)
+                               * dout.astype(jnp.float32))
+
+            out["query_only"] = jax.grad(attended_loss, argnums=0)(q, k, cos_part, sin_part)
+            out["angles_live"] = jax.grad(attended_loss, argnums=(0, 1, 2, 3))(q, k, cos_part, sin_part)
+        return out
+
+    def truth(q, k, v, qw, kw, dout):
+        wide = jnp.promote_types(q.dtype, jnp.float32)
+        ref_norm = RowNorm(epsilon=EPSILON, dtype=jnp.dtype(q.dtype).name, scale_offset=False,
+                           scale_after_cast=True)
+        out = {}
+        for name, _, cos, sin, with_norm, span, scale, after in cases:
+            def ref_fwd(q, k, v, qw, kw, with_norm=with_norm, cos=cos, sin=sin, span=span, scale=scale,
+                        after=after):
+                hk = make_hooks(qw, kw, cos.astype(wide), sin.astype(wide),
+                                with_norm=with_norm, span=span, scale=scale, after=after, norm=ref_norm)
+                return template.reference(q, k, v, spans, hk)
+            out[name] = with_gradients(ref_fwd)(q, k, v, qw, kw, dout)
+
+        def ref_loss(q, k, cos, sin):
+            hk = make_hooks(qw, kw, cos, sin, with_norm=False, span="leading", scale=None, after=None,
+                            norm=ref_norm)
+            return jnp.sum(template.reference(q, k, v, spans, hk).astype(wide) * dout.astype(wide))
+
+        cos_w, sin_w = cos_part.astype(wide), sin_part.astype(wide)
+        out["query_only"] = jax.grad(ref_loss, argnums=0)(q, k, cos_w, sin_w)
+        out["angles_live"] = jax.grad(ref_loss, argnums=(0, 1, 2, 3))(q, k, cos_w, sin_w)
+        return out
+
+    assert_as_exact(jax.jit(ours), jax.jit(truth), drawing(jnp.bfloat16, width, tokens),
+                    "fused backward rotary pullback interpreted", seeds=SEEDS)
+
+    # Also verify non-scoped shared-key `sm80` `mma.sync` d256 with leading half-width RoPE (64 pairs)
+    # where `consumer(index)` receives a traced warpgroup index (`mosaic.per_role` epilogue dispatch).
+    width_256 = 256
+    cos_256, sin_256 = rotary_freqs(jnp.arange(tokens), width_256, 10_000.0, rot_dim=128,
+                                    partial_rotary_type="default", dtype=jnp.float32)
+    sm80_shared = attention_mosaic.BackwardTiles(
+        64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync")
+
+    def ours_sm80_shared(q, k, v, qw, kw, dout):
+        with (_device(interpret=True, target=generation.gpu_target("sm80")),
+              tuning.pinned({attention_mosaic.MosaicBackward: sm80_shared})):
+            def fwd(q, k, v, _qw, _kw):
+                hk = template.Hooks(
+                    query=rotation_prologue(cos_256, sin_256, width_256, tokens, span="leading"),
+                    key=rotation_prologue(cos_256, sin_256, width_256, tokens, span="leading"))
+                return attention_route.attend(q, k, v, spans, hk)
+            return with_gradients(fwd)(q, k, v, qw, kw, dout)
+
+    def truth_sm80_shared(q, k, v, qw, kw, dout):
+        wide = jnp.promote_types(q.dtype, jnp.float32)
+
+        def ref_fwd(q, k, v, _qw, _kw):
+            hk = template.Hooks(
+                query=rotation_prologue(cos_256.astype(wide), sin_256.astype(wide), width_256, tokens,
+                                        span="leading"),
+                key=rotation_prologue(cos_256.astype(wide), sin_256.astype(wide), width_256, tokens,
+                                      span="leading"))
+            return template.reference(q, k, v, spans, hk)
+        return with_gradients(ref_fwd)(q, k, v, qw, kw, dout)
+
+    assert_as_exact(jax.jit(ours_sm80_shared), jax.jit(truth_sm80_shared),
+                    drawing(jnp.bfloat16, width_256, tokens),
+                    "sm80 shared-key d256 leading half-width rotary pullback", seeds=SEEDS)
+
+
+@COMPILES_ON_CPU
+def test_sm103_backward_absorbs_rotary_pullback_with_zero_spills():
+    """Row 18906: on a compile-only B300 (`sm103`), full-RoPE `d128` (`attention_dkv_fused`, direct `bf16`
+    dK/dV), non-power-of-two partial-RoPE `0.375` (`24` pairs) `d128` (`attention_dkv_fused`), and
+    partial-RoPE `0.25`/`0.375` (`32`/`48` pairs) `d256` (split `attention_dq` + `tcgen05.keys.pair64`
+    `attention_dkv`, both `fp32` GQA and direct `bf16` MHA SMEM stages) absorb inverse RoPE into the
+    attention backward launches with zero spills and zero frame; on `sm80`, pinned `mma.sync` `d256`
+    shared-key leading half-width RoPE lowers and compiles cleanly."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled
+
+    tokens = 256
+    pair64 = attention_mosaic.BackwardTiles(
+        128, 32, 2, 1, family="tcgen05.queries", dkv_family="tcgen05.keys.pair64",
+        dkv_consumers=2, dkv_blocks=(64, 64))
+    configs = (
+        (128, 8, None, 64, ("attention_dkv_fused",), None),
+        (128, 8, 0.375, 24, ("attention_dkv_fused",), None),
+        (256, 2, 0.25, 32, ("attention_dq", "attention_dkv"), None),
+        (256, 2, 0.375, 48, ("attention_dq", "attention_dkv"), pair64),
+        (256, 8, 0.375, 48, ("attention_dq", "attention_dkv"), pair64),
+    )
+    for head_dim, kv_heads, partial, pairs, expected, pinned_bwd in configs:
+        layer = CausalSelfAttention(MixerContext(
+            emb_features=256, num_heads=8, num_kv_heads=kv_heads, head_dim=head_dim, max_seq_len=tokens,
+            dtype=jnp.bfloat16, qk_norm=False, partial_rotary_factor=partial,
+            partial_rotary_type="default"))
+        x = jax.ShapeDtypeStruct((1, tokens, 256), jnp.bfloat16)
+        params = jax.eval_shape(
+            lambda layer=layer, x=x: nn.unbox(layer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype))))
+
+        def loss(p, inp, layer=layer, pinned_bwd=pinned_bwd):
+            pin_ctx = (tuning.pinned({attention_mosaic.MosaicBackward: pinned_bwd})
+                       if pinned_bwd is not None else contextlib.nullcontext())
+            with generation.chosen(attention="template", attention_mainloop="mosaic"), pin_ctx:
+                out = layer.apply(p, inp)
+                assert isinstance(out, jax.Array)
+                return jnp.sum(out.astype(jnp.float32) ** 2)
+
+        lowered = lowered_for(jax.value_and_grad(loss), (params, x), "sm103")
+        calls = kernel_calls(lowered, unrun=True)
+        for prefix in expected:
+            matched = [c for c in calls if c.name.split("__")[0].startswith(prefix)]
+            assert matched, (head_dim, prefix, [c.name for c in calls])
+            angles = [[shape for shape, kind in c.signature[0]
+                       if kind == "f32" and shape == (1, tokens, 1, pairs)]
+                      for c in matched]
+            assert all(len(each) == 2 for each in angles), (
+                head_dim, prefix, [(c.name, c.signature) for c in matched])
+            if prefix == "attention_dkv_fused":
+                # Sole-writer `d128` fused launch writes `bf16` dK/dV directly.
+                out_kinds = [kind for _, kind in matched[0].signature[1]]
+                assert out_kinds.count("bf16") >= 2, (prefix, matched[0].signature)
+        compiled = lowered.compile()
+        attn_bins = [b for b in assembled.binaries(compiled) if b.kernel.startswith("attention_")]
+        assert attn_bins and not any(b.spills or b.frame for b in attn_bins), [
+            (b.kernel, b.registers, b.spills, b.frame) for b in attn_bins]
+
+    # Compile-only `sm80` `mma.sync` `d256` shared-key leading half-width RoPE (64 pairs) traces cleanly.
+    sm80_shared = attention_mosaic.BackwardTiles(
+        64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync")
+    layer_sm80 = CausalSelfAttention(MixerContext(
+        emb_features=256, num_heads=4, num_kv_heads=2, head_dim=256, max_seq_len=tokens,
+        dtype=jnp.bfloat16, qk_norm=False, partial_rotary_factor=0.5, partial_rotary_type="default"))
+    x_sm80 = jax.ShapeDtypeStruct((1, tokens, 256), jnp.bfloat16)
+    p_sm80 = jax.eval_shape(
+        lambda: nn.unbox(layer_sm80.init(jax.random.key(0), jnp.zeros(x_sm80.shape, x_sm80.dtype))))
+
+    def loss_sm80(p, inp):
+        with (generation.chosen(attention="template", attention_mainloop="mosaic"),
+              tuning.pinned({attention_mosaic.MosaicBackward: sm80_shared})):
+            out = layer_sm80.apply(p, inp)
+            assert isinstance(out, jax.Array)
+            return jnp.sum(out.astype(jnp.float32) ** 2)
+
+    lowered_sm80 = lowered_for(jax.value_and_grad(loss_sm80), (p_sm80, x_sm80), "sm80")
+    sm80_calls = [c for c in kernel_calls(lowered_sm80, unrun=True)
+                  if c.name.split("__")[0].startswith("attention_dkv_shared")]
+    assert sm80_calls, [c.name for c in kernel_calls(lowered_sm80, unrun=True)]
+    assert any(sum(shape == (1, tokens, 1, 64) and kind == "f32" for shape, kind in c.signature[0]) == 2
+               for c in sm80_calls), [(c.name, c.signature) for c in sm80_calls]
+    sm80_compiled = lowered_sm80.compile()
+    sm80_bins = [b for b in assembled.binaries(sm80_compiled) if b.kernel.startswith("attention_dkv_shared")]
+    assert sm80_bins and not any(b.spills or b.frame for b in sm80_bins), [
+        (b.kernel, b.registers, b.spills, b.frame) for b in sm80_bins]

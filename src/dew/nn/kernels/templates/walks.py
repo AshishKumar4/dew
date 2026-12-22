@@ -23,6 +23,8 @@ class Kept:
     scale: Callable[[jax.Array, int], jax.Array] | None = None
     layout: Any = None
     """The layout each block takes as stored, which its scale's sides read in."""
+    staged: Callable[..., None] | None = None
+    """Optional in-place transform on the staged SMEM tile after writing `acc` and before TMA store."""
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -31,6 +33,10 @@ class Kept:
     def scaled(self, scale: Callable[[jax.Array, int], jax.Array]) -> "Kept":
         """The sums each block of columns taken by `scale` (of the block and its first column), as stored."""
         return dataclasses.replace(self, scale=scale)
+
+    def with_staged(self, staged: Callable[..., None]) -> "Kept":
+        """The sums transformed in place in their staged SMEM tile before TMA store."""
+        return dataclasses.replace(self, staged=staged)
 
 
 @dataclasses.dataclass(frozen=True)

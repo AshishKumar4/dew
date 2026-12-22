@@ -12,6 +12,7 @@ import pytest
 from flax import linen as nn
 from model_support import Digits, assert_forwards_alike, attending, compiled_apply, decoder
 from reference_error import as_given, assert_as_exact
+from serving_support import projections_priced
 
 from dew.inference import RunProcessor, TextGeneration
 from dew.inference.serving import Server
@@ -173,7 +174,6 @@ def test_an_adapter_set_whose_adapters_adapt_different_layers_runs_each_rows_own
 
     from dew.interop.pretrained import Pretrained
     from dew.lora import AdapterSet
-    from dew.nn.kernels import options
 
     decoder = Pretrained.load(Path(__file__).resolve().parent / "fixtures" / "hf" / "llama-tiny",
                               dtype="float32")
@@ -209,14 +209,7 @@ def test_an_adapter_set_whose_adapters_adapt_different_layers_runs_each_rows_own
 
     assert_as_exact(served, alone("float32"), draw, "adapter set over different layers",
                     seeds=ADAPTED_LAYERS_SEEDS, truth_fn=alone("float64"))
-    priced = []
-
-    def watched(call, args, kwargs, context):
-        if isinstance(context.module, nn.Dense) and context.method_name == "__call__":
-            priced.append(options.price_context())
-        return call(*args, **kwargs)
-
-    with nn.intercept_methods(watched):
+    with projections_priced() as priced:
         jax.jit(lambda tokens: adapters.model.apply(adapters.variables, tokens,
                                                     adapters=jnp.asarray([0, 1], jnp.int32)))(*draw(0))
     assert priced and None not in priced, len(priced)
@@ -296,6 +289,44 @@ def test_an_adapter_set_over_expert_banks_runs_each_rows_own_factors_and_experts
         np.testing.assert_array_equal(ticket.result().host().tokens, TextGeneration(
             model, variables, sampling=greedy)([prompt], 6, key=0).host().tokens)
 
+
+
+@attending("reference")
+def test_an_adapter_sets_rows_take_their_own_banks_tensor_scales():
+    """An adapter set over a Mixtral source's expert banks under NVFP4 scaled a tensor at a time
+    (`tensor_scaling="current"`), one adapter training expert 3's gate whole far larger than the bank's
+    other experts and one training expert 0's smaller: rows each adapter runs compute, bit for bit, what that
+    adapter alone computes of them, and the base's rows the base's, each under its own bank's scale (row
+    19395: the bank's run and the kept experts' each took a scale of its own, every adapter's rows alike)."""
+    from pathlib import Path
+
+    from dew.interop.pretrained import Pretrained
+    from dew.lora import KEPT_EXPERTS, AdapterSet, LoRA
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+
+    recipe = LowPrecision(recipe="nvfp4", roles=("experts",), tensor_scaling="current")
+    tokens = jax.random.randint(jax.random.key(0), (3, 6), 1, 30)
+    with generation.run_precision(Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=recipe)):
+        decoder = Pretrained.load(Path(__file__).resolve().parent / "fixtures" / "hf" / "mixtral-tiny",
+                                  dtype="float32")
+
+        def drawn(expert: int, scale: float):
+            adapter = LoRA(rank=2, modules=("w2",), trained=(f"experts.{expert}.w1",)).apply(
+                decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
+            params = jax.tree_util.tree_map_with_path(
+                lambda path, leaf: leaf * scale if path[-1].key == KEPT_EXPERTS else leaf,
+                adapter.variables["params"])
+            return dataclasses.replace(adapter, variables={**adapter.variables, "params": params})
+
+        each = (drawn(3, 32.0), drawn(0, 0.5))
+        adapters = AdapterSet.of(dict(zip(("large", "small"), each, strict=True)))
+        served = jax.jit(lambda ids, rows: adapters.model.apply(adapters.variables, ids, adapters=rows))
+        alone = [*((adapter.model, adapter.variables) for adapter in each),
+                 (decoder.model, decoder.variables)]
+        for index, (model, variables) in zip((0, 1, -1), alone, strict=True):
+            np.testing.assert_array_equal(served(tokens, jnp.full((3,), index, jnp.int32)),
+                                          jax.jit(model.apply)(variables, tokens), f"adapter {index}")
 
 BASE_ROW_SEEDS = 8
 """An adapter set's base row against the base model's: one function in two programs, whose errors from

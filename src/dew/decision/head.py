@@ -784,4 +784,3 @@ def _refuse_other_labels(rows: Sequence[Encoded], labels: tuple[tuple[int, ...],
                 raise ValueError(f"question {laid.name!r} stands under {len(laid.label_ids)} labels other "
                                  f"than the readout's first, of {len(labels)}; lay the rows out under the "
                                  "readout's labels")
-

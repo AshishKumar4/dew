@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, Self, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -81,56 +81,6 @@ def _path_segment(key) -> str:
     return str(key)
 
 
-def _node_at(tree, node_path: TreePath):
-    """Subtree at string key path `node_path` across mappings, sequences, dataclasses, and NamedTuples."""
-    cur = tree
-    for seg in node_path:
-        if cur is None:
-            return None
-        if isinstance(cur, Mapping):
-            cur = cur.get(seg)
-        elif isinstance(cur, list) or type(cur) is tuple:
-            if not seg.isdigit():
-                return None
-            pos = int(seg)
-            cur = cur[pos] if 0 <= pos < len(cur) else None
-        else:
-            cur = getattr(cur, seg)
-    return cur
-
-
-@runtime_checkable
-class _NamedTupleLike(Protocol):
-    def _replace(self, **kwargs) -> Self: ...
-
-
-def _with_averages_at(tree, node_path: TreePath, averages):
-    """Replace or insert `averages` at `node_path` inside `tree` (supports partial restore mappings)."""
-    if not node_path:
-        if isinstance(tree, Mapping):
-            return {**tree, "averages": averages}
-        if dataclasses.is_dataclass(tree) and not isinstance(tree, type):
-            return dataclasses.replace(tree, averages=averages)
-        if isinstance(tree, tuple) and type(tree) is not tuple and isinstance(tree, _NamedTupleLike):
-            return tree._replace(averages=averages)
-        return {"averages": averages}
-    head, tail = node_path[0], node_path[1:]
-    if isinstance(tree, Mapping):
-        child = tree.get(head)
-        return {**tree, head: _with_averages_at({} if child is None else child, tail, averages)}
-    if (isinstance(tree, list) or type(tree) is tuple) and head.isdigit():
-        pos = int(head)
-        entries = list(tree)
-        if 0 <= pos < len(entries):
-            entries[pos] = _with_averages_at(entries[pos], tail, averages)
-            return type(tree)(entries)
-    if dataclasses.is_dataclass(tree) and not isinstance(tree, type):
-        return dataclasses.replace(tree, **{head: _with_averages_at(getattr(tree, head), tail, averages)})
-    if isinstance(tree, tuple) and type(tree) is not tuple and isinstance(tree, _NamedTupleLike):
-        return tree._replace(**{head: _with_averages_at(getattr(tree, head), tail, averages)})
-    return tree
-
-
 def _profile_location(custom: Mapping[str, object] | None
                       ) -> tuple[TreePath | None, TreePath | None]:
     """Shared `(at, node)` location of a step's post-hoc EMA profiles from its custom metadata."""
@@ -149,29 +99,28 @@ def _profile_location(custom: Mapping[str, object] | None
     return at_path, node_path
 
 
-def _resolve_profile_node(opt_state, node: TreePath | None = None, *, allow_partial: bool = True):
-    """Resolve the `PowerProfilesState` (or retained partial `averages` mapping) inside `opt_state`,
-    preferring the recorded `node` path before falling back to tree discovery."""
+def _located_profiles(opt_state, node: TreePath | None, *, allow_partial: bool = True
+                  ) -> tuple[TreePath | None, object]:
+    """Where `opt_state` holds the post-hoc EMA profiles and what it holds there (`PowerProfilesState`, or a
+    retained partial `averages` mapping): the recorded `node` path where it holds them there, else none
+    and the node tree discovery finds; resolved once for a read, a strip and a reinsert of their averages
+    (`_replace_profile_averages`)."""
     if opt_state is None:
-        return None
+        return None, None
     if node is not None:
-        located = _node_at(opt_state, node)
+        located = _at(opt_state, node)
         if located is not None and (
                 _is_profiles(located, allow_partial=allow_partial)
                 or (allow_partial and isinstance(located, Mapping) and "averages" in located)):
-            return located
-    return _power_profiles(opt_state, allow_partial=allow_partial)
+            return node, located
+    return None, _power_profiles(opt_state, allow_partial=allow_partial)
 
 
-def _replace_profile_averages(opt_state, averages, node: TreePath | None = None, *,
-                              allow_partial: bool = True):
-    """Replace `averages` at the resolved profile node (`node` when present, else tree discovery)."""
-    if node is not None:
-        located = _node_at(opt_state, node)
-        if located is not None and (
-                _is_profiles(located, allow_partial=allow_partial)
-                or (allow_partial and isinstance(located, Mapping) and "averages" in located)):
-            return _with_averages_at(opt_state, node, averages)
+def _replace_profile_averages(opt_state, averages, at: TreePath | None, *, allow_partial: bool = True):
+    """`opt_state` with its profiles' `averages` replaced where `_located_profiles` resolved them (`at`), else
+    where tree discovery finds them."""
+    if at is not None:
+        return _with(opt_state, (*at, "averages"), averages)
     return _with_averages(opt_state, averages, allow_partial=allow_partial)
 
 
@@ -433,25 +382,56 @@ type TreePath = tuple[str, ...]
 ('inner', 'variables'); a step's metadata names it by its fields joined with '/' (`_named`)."""
 
 
+@runtime_checkable
+class _NamedTupleLike(Protocol):
+    """A NamedTuple, an optimizer's state among them, replaced field by field (`_with`)."""
+
+    def _replace(self, **kwargs) -> Self: ...
+
+
 def _at(tree, path: TreePath):
     """The subtree of a step's state tree at `path`, whether its nested state is a dataclass (`Replicas`,
-    a template's) or the mapping a host restore and Orbax's metadata give; None where a field on the way
-    holds none."""
+    a template's), a NamedTuple or an optimizer's sequence of states (by index), or the mapping a host
+    restore and Orbax's metadata give; None where a node on the way holds none."""
     for name in path:
         if tree is None:
             return None
-        tree = tree.get(name) if isinstance(tree, Mapping) else getattr(tree, name)
+        if isinstance(tree, Mapping):
+            tree = tree.get(name)
+        elif isinstance(tree, list | tuple) and not isinstance(tree, _NamedTupleLike):
+            tree = tree[int(name)] if name.isdigit() and int(name) < len(tree) else None
+        else:
+            tree = getattr(tree, name)
     return tree
 
 
-def _with(tree, path: TreePath, value):
-    """`tree` with its subtree at `path` (`_at`) replaced by `value`, every container on the way copied."""
+@overload
+def _with(tree: Mapping | None, path: TreePath, value) -> dict: ...
+
+
+@overload
+def _with[Tree](tree: Tree, path: TreePath, value) -> Tree: ...
+
+
+def _with(tree, path, value):
+    """`tree` with its subtree at `path` (`_at`) replaced by `value`, every container on the way copied as the
+    kind it is: a mapping (one made where `tree` is None), a NamedTuple, a sequence of states (an
+    optimizer's chain) or a dataclass."""
     if not path:
         return value
     name, rest = path[0], path[1:]
     if tree is None or isinstance(tree, Mapping):
         return {**(tree or {}), name: _with(None if tree is None else tree.get(name), rest, value)}
-    return dataclasses.replace(tree, **{name: _with(getattr(tree, name), rest, value)})
+    child = _with(_at(tree, (name,)), rest, value)
+    if isinstance(tree, _NamedTupleLike):
+        return tree._replace(**{name: child})
+    if isinstance(tree, list | tuple):
+        entries = list(tree)
+        entries[int(name)] = child
+        return type(tree)(entries)
+    if dataclasses.is_dataclass(tree) and not isinstance(tree, type):
+        return dataclasses.replace(tree, **{name: child})
+    raise TypeError(f"a {type(tree).__name__} holds no field {name!r} to replace")
 
 
 def _named(path: TreePath) -> str:
@@ -565,7 +545,7 @@ def _profile_deltas(
     if path is None:
         return None, None, {}
     stored = _at(dict(_item_metadata(metadata)), path)
-    found = _resolve_profile_node(stored, node, allow_partial=True)
+    _, found = _located_profiles(stored, node)
     if found is None:
         return None, None, {}
     avgs = tuple(_averages_of(found))
@@ -617,10 +597,11 @@ def _decode_host_deltas(restored: Mapping[str, object], snapshot: _StepFacts) ->
                 leaf, weights[keys], encoding)
             if keys in deltas else leaf, _at(out, path)))
     p_path, p_node, p_deltas = _profile_deltas(snapshot)
-    if p_path is not None and p_deltas and (opt := _at(out, p_path)) is not None and (
-            found := _resolve_profile_node(opt, p_node, allow_partial=True)) is not None:
+    opt = None if p_path is None or not p_deltas else _at(out, p_path)
+    at, found = _located_profiles(opt, p_node)
+    if p_path is not None and found is not None:
         decoded_avgs = _decode_profile_averages_host(_averages_of(found), snapshot.custom_metadata)
-        out = _with(out, p_path, _replace_profile_averages(opt, decoded_avgs, p_node, allow_partial=True))
+        out = _with(out, p_path, _replace_profile_averages(opt, decoded_avgs, at))
     assert isinstance(out, dict)
     return out
 
@@ -688,7 +669,7 @@ def _decode_profile_averages_device(
     if plan is None:
         return out
     opt = _at(out, plan.path)
-    found = _resolve_profile_node(opt, plan.node, allow_partial=True)
+    at, found = _located_profiles(opt, plan.node)
     if found is None:
         return out
     avgs = list(_averages_of(found))
@@ -723,7 +704,7 @@ def _decode_profile_averages_device(
         )
         for slot, orig in enumerate(plan.original_avgs)
     )
-    updated = _with(out, plan.path, _replace_profile_averages(opt, rebuilt, plan.node, allow_partial=True))
+    updated = _with(out, plan.path, _replace_profile_averages(opt, rebuilt, at))
     assert isinstance(updated, dict)
     return updated
 
@@ -766,15 +747,14 @@ def _logical_averages(
             lambda keys, leaf, held=held: held.get(keys, leaf), _at(tree, path)))
     if profiles_path is not None and profile_deltas:
         opt = _at(tree, profiles_path)
-        found = _resolve_profile_node(opt, profiles_node, allow_partial=True)
+        at, found = _located_profiles(opt, profiles_node)
         if found is not None:
             avgs = list(_averages_of(found))
             for slot, held in profile_deltas.items():
                 if slot < len(avgs):
                     avgs[slot] = jax.tree_util.tree_map_with_path(
                         lambda keys, leaf, held=held: held.get(keys, leaf), avgs[slot])
-            tree = _with(tree, profiles_path,
-                         _replace_profile_averages(opt, tuple(avgs), profiles_node, allow_partial=True))
+            tree = _with(tree, profiles_path, _replace_profile_averages(opt, tuple(avgs), at))
     return tree
 
 
@@ -807,7 +787,7 @@ def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
     profile_plan: _ProfileRestorePlan | None = None
     if profiles_path is not None and profile_deltas:
         opt = _at(state_tree, profiles_path)
-        found = _resolve_profile_node(opt, profiles_node, allow_partial=True)
+        at, found = _located_profiles(opt, profiles_node)
         if found is not None:
             original_avgs = tuple(_averages_of(found))
             avgs = list(original_avgs)
@@ -848,9 +828,7 @@ def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
                         decode_keys.setdefault(prev_slot, set()).add(keys)
                     avgs[prev_slot] = _insert_keypath(avgs[prev_slot], keys, ancestor)
             if any(profile_targets.values()):
-                state_tree = _with(
-                    state_tree, profiles_path,
-                    _replace_profile_averages(opt, tuple(avgs), profiles_node, allow_partial=True))
+                state_tree = _with(state_tree, profiles_path, _replace_profile_averages(opt, tuple(avgs), at))
                 profile_plan = _ProfileRestorePlan(
                     path=profiles_path,
                     node=profiles_node,
@@ -950,10 +928,23 @@ def parameter_storage(param_dtype) -> Storage | None:
 
 
 def parameter_paths(variables, parameter_roots: tuple[tuple[str, ...], ...]) -> set[jax.tree_util.KeyPath]:
-    """The paths of `variables`' floating leaves (bfloat16 and the float8s among them) under
-    `parameter_roots`: those a read's `param_dtype` casts, as the step stores them."""
+    """The paths of `variables`' floating leaves (bfloat16 and the float8s among them) the run holds under
+    `parameter_roots` (`stored_as_parameter`): those a read's `param_dtype` casts, as the step stores them."""
     return {path for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]
-            if jnp.issubdtype(leaf.dtype, jnp.floating) and under_roots(path, parameter_roots)}
+            if jnp.issubdtype(leaf.dtype, jnp.floating) and stored_as_parameter(path, parameter_roots)}
+
+
+def stored_as_parameter(path: jax.tree_util.KeyPath, parameter_roots: tuple[tuple[str, ...], ...]) -> bool:
+    """Whether the leaf a step holds at `path` (in its variables, from their collection) lies under
+    `parameter_roots` where the run holds it (`pass_rules.legacy_place`), the leaves a read's `param_dtype`
+    casts: a loop bridge's calibration an earlier Dew held among its parameters reads in its stored dtype,
+    as the constants it restores among do, before a migration moves it there (row 19430)."""
+    from dew.checkpoints._packed import _names
+    from dew.nn.pass_rules import legacy_place
+
+    names = _names(path)
+    place = legacy_place(names)
+    return under_roots(path if place == names else tuple(map(jax.tree_util.DictKey, place)), parameter_roots)
 
 
 def _clip_states_unpooled(tree) -> bool:

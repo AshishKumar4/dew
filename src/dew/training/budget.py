@@ -121,7 +121,8 @@ class Plateau:
 def every_step(value: Cadence | str, steps: int | None, tokens: int | None, accumulation: int, *,
                name: str, examples: int | None = None) -> Cadence:
     """`value`, a cadence of steps, an explicit list of them (`parse_step_list`) or a share of the run such
-    as `5%`, resolved once against the run's planned length (`every_point`)."""
+    as `5%`, resolved once against the run's planned length (`every_point`). A list's steps are the run's
+    committed updates (`AtSteps`)."""
     if not isinstance(value, str):
         return value
     if (explicit := parse_step_list(value)) is not None:

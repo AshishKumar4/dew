@@ -158,7 +158,8 @@ def retains(name: str) -> bool:
 offered_p = programs.register_positionwise(jcore.Primitive("dew_offered_residual"))
 """A value marked with the residual its producer would keep beside it where its rung kept the name
 (`offer`): the value itself, every lowering's, derivative's and batch's (its tangent unmarked, so a
-backward prices nothing), its parameters the residual's `name`, its `width` a row and its `dtype`."""
+backward prices nothing), its parameters the residual's `name` and its bytes a byte of the value (`scale`),
+which a batch of the value scales with it."""
 offered_p.def_impl(lambda value, **_: value)
 offered_p.def_abstract_eval(lambda value, **_: value)
 mlir.register_lowering(offered_p, lambda ctx, value, **_: [value])
@@ -167,14 +168,14 @@ ad.primitive_jvps[offered_p] = lambda primals, tangents, **params: (offered_p.bi
 batching.defvectorized(offered_p)
 
 
-def offer(name: str, value: jax.Array, width: int | None = None, dtype=None) -> jax.Array:
+def offer(name: str, value: jax.Array, held: int | None = None) -> jax.Array:
     """`value` marked with the residual `name` its producer would keep where its rung kept it, keeping it
-    nowhere here (`retains`): `width` entries a row of `value`'s rows (`value`'s own width where None), of
-    `dtype` (`value`'s where None). The step's own trace then holds what keeping it would, which a planner
-    prices as it prices a name a rung saves (`dew.training.keeping.priced_saves`), lowering no other step to
-    (row 19356). The value is `value` itself."""
-    return offered_p.bind(value, name=str(name), width=int(value.shape[-1] if width is None else width),
-                          dtype=jnp.dtype(value.dtype if dtype is None else dtype))
+    nowhere here (`retains`): `held` bytes of it beside `value` (`value`'s own where None). The step's own
+    trace then holds what keeping it would, which a planner prices as it prices a name a rung saves
+    (`dew.training.keeping.priced_saves`), lowering no other step to (row 19356). The value is `value`
+    itself."""
+    size = value.size * jnp.dtype(value.dtype).itemsize
+    return offered_p.bind(value, name=str(name), scale=1.0 if held is None else held / size)
 
 
 OFFLOADED = _cache.OFFLOADED

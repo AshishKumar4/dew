@@ -188,17 +188,17 @@ class _Reading:
         held = None if self.stored is None else self.stored.specs(component)
         return None if held is None else {name: spec.shape for name, (_, spec) in held.items()}
 
-    def bound[Component](self, component: str, model: nn.Module,
+    def bound[Component](self, component: str, config: dict, model: nn.Module,
                          path_of: Callable[[str], tuple[str, ...] | None],
                          wrap: Callable[[Variables], Component], params: Variables | None, *,
                          prefix: tuple[str, ...],
                          validate: Callable[[Mapping[str, Stored]], None] | None = None,
                          state: Callable[[str], bool] | None = None
                          ) -> tuple[Component, Variables, tuple[WeightLayout, ...], dict]:
-        """`component`'s `model` bound into `wrap`, by `params` as they are or its stored tensors
-        (`bind_component`)."""
+        """`component`'s `model`, built from its `config`, bound into `wrap`, by `params` as they are or its
+        stored tensors (`bind_component`)."""
         return bind_component(
-            self.directory / component, component, self.config(component), model,
+            self.directory / component, component, config, model,
             lambda name, rank: path_of(name), wrap, prefix=prefix, params=params,
             param_dtype=self.param_dtype, lazy=self.lazy, validate=validate, state=state,
             shapes=self.shapes(component), tensors=None if params is not None else self.tensors(component))
@@ -238,8 +238,7 @@ class _TextTowers:
         names = tuple(name for name in self.towers if component_present(index, name))
         if not names:
             raise ValueError("A latent diffusion source needs at least one text encoder")
-        towers, tokenizers, text_params, layouts, pins = _clip_towers(source, names, params)
-        components: dict[str, Mapping[str, object]] = {name: source.config(name) for name in names}
+        towers, tokenizers, text_params, layouts, pins, components = _clip_towers(source, names, params)
         t5 = None
         if self.t5_tower is not None and component_present(index, self.t5_tower):
             t5, t5_params, t5_layouts, components[self.t5_tower] = _t5_tower(
@@ -725,23 +724,25 @@ def _diffusion_vae(source: _Reading, params: Variables | None
     layouts; supplied `params` are bound without a weight read."""
     from dew.interop.autoencoders.pretrained import load_kl_vae, registration
 
-    class_name = source.config("vae").get("_class_name")
+    config = source.config("vae")
+    class_name = config.get("_class_name")
     # A class no built-in loads is refused by name as the KL loader checks it.
     load = registration(class_name if isinstance(class_name, str) else None) or load_kl_vae
     return load(source.directory, source.compute, subfolder="vae", param_dtype=source.param_dtype,
-                params=params, lazy=source.lazy, shapes=source.shapes("vae"),
+                params=params, lazy=source.lazy, read=config, shapes=source.shapes("vae"),
                 tensors=None if params is not None else source.tensors("vae", load.metadata_tensors))
 
 
 def _clip_towers(source: _Reading, names: tuple[str, ...], params: Variables | None):
     """Build the published CLIP text towers, their tokenizers, their parameters, the layouts those
-    parameters came from and the tokenizers' files, each pinned as it is loaded."""
+    parameters came from, the tokenizers' files, each pinned as it is loaded, and the towers' configs."""
     from dew.interop.text_encoders import translate_config
 
     towers, tokenizers, pins, layouts = [], [], [], ()
+    configs: dict[str, Mapping[str, object]] = {}
     bound = {} if params is None else params
     for name in names:
-        (tower, pinned), tree, recorded, _ = _conditioning_tower(
+        (tower, pinned), tree, recorded, configs[name] = _conditioning_tower(
             source, name, translate_config, _text_head_path, lambda tower, pinned, _: (tower, pinned), params)
         towers.append(tower)
         if params is None:
@@ -750,7 +751,7 @@ def _clip_towers(source: _Reading, names: tuple[str, ...], params: Variables | N
         pins.append(pinned)
         # The slow CLIP tokenizer the pipeline's own loads (`CLIPTokenizer`), through the one loader.
         tokenizers.append(pinned.transformers(cls="CLIPTokenizer"))
-    return tuple(towers), tuple(tokenizers), bound, layouts, tuple(pins)
+    return tuple(towers), tuple(tokenizers), bound, layouts, tuple(pins), configs
 
 
 def _t5_tower(source: _Reading, component: str, tokens: int, params: Variables | None):
@@ -796,9 +797,10 @@ def _conditioning_tower(source: _Reading, component: str, translate, path_of, wr
     bound into `wrap(tower, pinned, bound)`: that, the parameters, their layouts, the config."""
     from dew.data.text import pin_tokenizer
 
-    tower = translate(source.config(component)).value.clone(dtype=source.compute)
+    config = source.config(component)
+    tower = translate(config).value.clone(dtype=source.compute)
     pinned = pin_tokenizer(str(source.directory / ("tokenizer" + component.removeprefix("text_encoder"))))
-    return source.bound(component, tower, path_of, lambda bound: wrap(tower, pinned, bound), params,
+    return source.bound(component, config, tower, path_of, lambda bound: wrap(tower, pinned, bound), params,
                         prefix=("encoders", "conditioning", component), validate=validate)
 
 
@@ -988,7 +990,7 @@ def _image_safety(source: _Reading, params: Variables | None):
     head = CLIPSafetyHead(translate_vision_config(config).value.clone(dtype=source.compute),
                           int(config["projection_dim"]), dtype=source.compute)
     finish, bound, layouts, _ = source.bound(
-        "safety_checker", head, _safety_path,
+        "safety_checker", config, head, _safety_path,
         lambda bound: ImageSafety(head, CLIPImageTransform.from_config(transform)), params,
         prefix=("encoders", "safety"),
         # The root scoring vectors and thresholds, the head's only one-name paths.
