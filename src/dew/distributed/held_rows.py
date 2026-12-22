@@ -170,7 +170,10 @@ class HeldRows:
         return jax.tree_util.tree_map_with_path(trim, tree)
 
 
-_READ: contextvars.ContextVar[HeldRows] = contextvars.ContextVar("held_rows", default=HeldRows())
+NO_TABLES = HeldRows()
+"""A placement holding no table padded."""
+
+_READ: contextvars.ContextVar[HeldRows] = contextvars.ContextVar("held_rows", default=NO_TABLES)
 
 
 def _whole_along(leaf, shape: tuple[int, ...]):

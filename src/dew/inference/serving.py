@@ -103,6 +103,7 @@ from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
+from dew.distributed.held_rows import HeldRows
 from dew.distributed.placement import placed_bytes
 from dew.inference.engine import (
     Waiting,
@@ -329,9 +330,6 @@ class Server:
         """Whether the server's mesh spans several processes, which step it together (`run`, `step`); an
         `Engine` steps a server of one process."""
 
-        # The host tables the weights hold, padded past their own rows or not, which a reload hands at any
-        # placement's rows (`engine.checked`) and a prefill mesh copies at their own (row 19475).
-        self._held_tables = held_tables(model, variables)
         self.prefill_mesh, self._apart = prefill_mesh, None if prefill_mesh is None else PrefillMesh(
             prefill_mesh, self.mesh, self.variables, self._held_tables)
         """Where the prompts prefill, where that is a mesh of their own (`from_task`'s `prefill_mesh`)."""
@@ -1041,6 +1039,13 @@ class Server:
         """The tokens a decoding step feeds a row at most: one, or a speculative block's."""
         plan = self.rows.placement.plan
         return 1 if plan is None else plan.block
+
+    @functools.cached_property
+    def _held_tables(self) -> HeldRows:
+        """The host tables the weights hold, padded past their own rows or not, which a reload hands at any
+        placement's rows (`engine.checked`) and a prefill mesh copies at their own (row 19475): as the
+        weights are placed, which a reload or a release keeps."""
+        return held_tables(self.model, self.variables)
 
     @functools.cached_property
     def _opening(self) -> np.ndarray | None:

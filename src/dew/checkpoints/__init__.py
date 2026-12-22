@@ -194,7 +194,7 @@ from dew.checkpoints.averaging import (
     averaged_pinned as averaged_pinned,
 )
 from dew.checkpoints.submesh import save_args
-from dew.distributed.held_rows import HeldRows
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.mesh import LogicalAxes
 from dew.nn import sharding
 from dew.nn.finite import refuse_non_finite
@@ -1474,7 +1474,7 @@ class Checkpoints:
             self._hold(artifact, tokenizer)
             profiles = None if weights_only else _profiles_at(snapshot.tree)
             held, frozen = self._frozen(snapshot.tree, _laid.held_apart, frozen_ema=_laid.frozen_ema,
-                                        rows=HeldRows() if _laid.staging is None else _laid.staging.tables)
+                                        rows=NO_TABLES if _laid.staging is None else _laid.staging.tables)
             state_tree, deltas, profile_deltas = (
                 _with_ema_deltas(held) if any(frozen.values()) else snapshot.encoded)
             payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
@@ -1630,7 +1630,7 @@ class Checkpoints:
             raise failures[0]
 
     def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False, *,
-                frozen_ema: bool = False, rows: HeldRows = HeldRows()
+                frozen_ema: bool = False, rows: HeldRows = NO_TABLES
                 ) -> tuple[Mapping[str, object], dict[str, dict[str, str]]]:
         """Deduplicate frozen collections (and `ema['params']` when `frozen_ema`) into `FROZEN_STORE`, each
         by its digest, a host table's at its own rows (`rows`)."""

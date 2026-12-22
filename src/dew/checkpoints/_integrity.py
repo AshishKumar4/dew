@@ -12,7 +12,7 @@ import numpy as np
 
 from dew._coordination import read_by_holders
 from dew._hashing import fmix32
-from dew.distributed.held_rows import HeldRows
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.nn.kernels.options import program
 from dew.nn.sharding import parameter_path
 
@@ -92,7 +92,7 @@ def _held_marks(leaves: list[jax.Array], own: tuple[tuple[int, ...], ...], pinne
     return np.asarray(jax.device_get(_marks(leaves, own).addressable_data(0)))
 
 
-def _digest(tree, rows: HeldRows = HeldRows()) -> str:
+def _digest(tree, rows: HeldRows = NO_TABLES) -> str:
     """The SHA-256 of `tree`'s paths, shapes, dtypes and each leaf's marks (`_marks`), taken of the bytes as
     stored, whatever dtypes JAX allows now, each host table `rows` names at its own rows (`HeldRows`): one
     digest of a table however many devices held it padded. The device leaves are marked in one call a set of

@@ -33,7 +33,7 @@ from jax.experimental.layout import Format
 from dew import _cache
 from dew._coordination import agreed, agreeing_apart, stop_at_exit
 from dew.batch import Variables
-from dew.distributed.held_rows import HeldRows, held_past, padded_leaf
+from dew.distributed.held_rows import NO_TABLES, HeldRows, held_past, padded_leaf
 from dew.nn.sharding import parameter_path
 
 _log = logging.getLogger(__name__)
@@ -75,7 +75,7 @@ def _thawed(tree: Variables) -> Variables:
     return jax.tree.map(thawed, tree, is_leaf=lambda node: isinstance(node, FrozenDict))
 
 
-def checked(variables: Variables, served: Variables, tables: HeldRows = HeldRows()) -> Variables:
+def checked(variables: Variables, served: Variables, tables: HeldRows = NO_TABLES) -> Variables:
     """`variables`, each leaf as given, once the entire tree is checked against `served`: its nodes and static
     fields (a packed matrix's form) the served tree's, frozen and plain mappings alike, and each leaf the
     served one's shape, a host table the server holds (`tables`, row 19475) at its own rows whatever rows it
@@ -111,7 +111,7 @@ def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Va
 
 
 def normalized(variables: Variables, served: Variables, *, place: bool = False,
-               tables: HeldRows = HeldRows()) -> Variables:
+               tables: HeldRows = NO_TABLES) -> Variables:
     """`variables` checked against `served` (`checked`, a host table at its own rows where `tables` names it)
     and each leaf cast to the served one's dtype where it lies: what packing and restacking read on the source
     device, before stacking could promote an integer row into a float bank. With `place`, a tree already in

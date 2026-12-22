@@ -19,7 +19,7 @@ from flax import linen as nn
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding
 
 from dew.batch import Variables
-from dew.distributed.held_rows import HeldRows
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.distributed.placement import placed_bytes
 from dew.inference.serving_kernel import (
     Admission,
@@ -42,7 +42,7 @@ class PrefillMesh:
     """The mesh a server prefills on, its program there and its copy of the weights."""
 
     def __init__(self, mesh: Mesh, decoding: Mesh | None, variables: Variables,
-                 tables: HeldRows = HeldRows()) -> None:
+                 tables: HeldRows = NO_TABLES) -> None:
         spans = {device.process_index for device in mesh.devices.flat}
         if spans != ({jax.process_index()} if decoding is None else
                      {device.process_index for device in decoding.devices.flat}):

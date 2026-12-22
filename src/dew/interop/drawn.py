@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from dew.batch import Variables, unboxed
-from dew.distributed.held_rows import HeldRows
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.nn.kernels.options import owned_program
 
 
@@ -21,7 +21,7 @@ def held_tables(model: nn.Module, variables: Variables) -> HeldRows:
     host memory, else read off its draw traced for its shapes and its boxes' axes alone."""
     if not any(isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and leaf.sharding is not None
                and leaf.sharding.memory_kind == "pinned_host" for leaf in jax.tree.leaves(variables)):
-        return HeldRows()
+        return NO_TABLES
     return HeldRows.placed(jax.eval_shape(lambda: _drawn(model, jax.random.key(0))), variables)
 
 

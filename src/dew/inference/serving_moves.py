@@ -13,7 +13,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make
 
 from dew.batch import Variables
 from dew.collective import collective_host
-from dew.distributed.held_rows import HeldRows, padded_leaf
+from dew.distributed.held_rows import NO_TABLES, HeldRows, padded_leaf
 from dew.inference.pages import Transfers
 from dew.mesh import batch_axes, mesh_axes
 from dew.nn.host_memory import on_host
@@ -64,7 +64,7 @@ def row_groups(mesh: Mesh | None) -> int:
     return 1 if mesh is None else math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
 
 
-def on_mesh(variables: Variables, mesh: Mesh, tables: HeldRows = HeldRows()) -> Variables:
+def on_mesh(variables: Variables, mesh: Mesh, tables: HeldRows = NO_TABLES) -> Variables:
     """`variables` placed on `mesh` as they lie on their own, each leaf's partition spec kept, and one in host
     memory (a lookup table its layout keeps there) in that mesh's: a copy of a server's weights on its prefill
     mesh. A leaf on one device is replicated. A host table the server holds (`tables`, row 19475) is held at
