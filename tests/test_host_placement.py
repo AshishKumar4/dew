@@ -598,7 +598,8 @@ def test_a_distillations_shared_frozen_table_kept_on_the_host_is_one_copy_both_m
                                       LMObjective(model, 7, variables=variables, ema_decay=None),
                                       shared_frozen=(path,))
     resident = fit_three_steps(objective, DEVICE)
-    hosted = fit_three_steps(objective, dataclasses.replace(DEVICE, host_parameters=("/".join((FROZEN, *path)),)))
+    table = "/".join((FROZEN, *path))
+    hosted = fit_three_steps(objective, dataclasses.replace(DEVICE, host_parameters=(table,)))
     assert identical(objective.student_variables(hosted.variables)["params"],
                      objective.student_variables(resident.variables)["params"])
     pinned = [jax.tree_util.keystr(at) for at, leaf in jax.tree_util.tree_leaves_with_path(hosted.variables)
