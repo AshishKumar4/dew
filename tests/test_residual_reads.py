@@ -1821,14 +1821,21 @@ def test_a_residual_read_loops_cached_decode_is_its_prefills(reads):
     """A residual-read loop's cached decode, a token at a time after its prompt's prefill, scores each place
     as the prefill of its prefix does (check 1): anchored reads, and LoopRes's (`ResidualReads.loop_res`: its
     layers' and feed-forwards' mixtures of their sources by their keys, and each pass's core read) beside a
-    differential attention (`differential_attention`), its reference's queries reading the one cache."""
+    differential attention (`differential_attention`), its reference's queries reading the one cache, each
+    head normed once by its drawn scale (a decoding token's reference queries were normed twice, which
+    norms of unit scale hid)."""
     looped = decoder(Loop(3, step_norm=False, rule=reads))
     drawn = model_draw(looped, (2, 12), VOCAB)
     prompt = 8
 
     def draw(seed):
         variables, tokens = drawn(seed)
-        return moved_reads(variables, seed), tokens
+        rng = np.random.default_rng(seed)
+        scaled = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: (leaf + rng.normal(0.0, 0.3, leaf.shape).astype(leaf.dtype)
+                                if any(getattr(key, "key", None) in ("q_norm", "k_norm") for key in path)
+                                else leaf), variables)
+        return moved_reads(scaled, seed), tokens
 
     def decoded(variables, tokens):
         made, step = decode_steps(looped)
@@ -2255,6 +2262,32 @@ def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
                   None, None, None, [], *hoisted)
     np.testing.assert_array_equal(np.asarray(ran), np.full(3, 2.0))
 
+
+
+@pytest.mark.parametrize("head", [{"loop": Loop(2, layers=(0, 4), step_norm=False,
+                                               rule=ResidualReads(2, TimeReads(2)))},
+                                  {"loop": None, "logits_scaling": 4.0}], ids=["a loop's", "a scaled head's"])
+def test_a_bf16_tied_heads_logits_are_its_output_tables(head):
+    """A bf16 decoder whose head is tied to its embeddings, handed float32 final states (a looped stack
+    leaves them wide; a head scaling its states, `logits_scaling`, divides them in float32): its logits
+    (`logits_from_hidden`) are its output table's (`OutputTable.logits`, the chunked loss's head) bit for
+    bit at the default precision, each a product of the model's compute dtype's operands, as an untied
+    head's and the reference's bf16 head are (a tied head that followed its states and a table that took
+    the model's dtype trained other logits than a draw sampled)."""
+    from test_loop import tiny
+
+    model = tiny(num_layers=4, dtype="bfloat16", tie_embeddings=True, **head)
+    tokens = ids(length=8, seed=1)
+    variables = jax.jit(model.init)(jax.random.key(0), tokens)
+    states = jax.eval_shape(functools.partial(model.apply, method="hidden_states"), variables, tokens)
+    hidden = jax.random.normal(jax.random.key(1), states.shape, jnp.float32)
+    # At the default precision a bf16 run's products take (`operand_precision`), as a GPU run's do.
+    with jax.default_matmul_precision("default"):
+        logits = jax.jit(functools.partial(model.apply, method="logits_from_hidden"))(variables, hidden)
+        table = model.bind(variables).output_table()
+        assert table is not None
+        tabled = jax.jit(table.logits)(hidden)
+    np.testing.assert_array_equal(logits, tabled.astype(logits.dtype))
 
 def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptors():
     """`RematPolicy.spanned_chunk` splits a periodic `spanned_local` sub-block into physical replay chunks
