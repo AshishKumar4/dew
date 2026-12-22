@@ -112,7 +112,6 @@ from .decoder_block import (
     RematPolicy,
     decoder_norm,
     feedforward_factories,
-    remat_record,
     residual_normed,
 )
 from .decoder_cache import named_caches, trunk_cache
@@ -2140,7 +2139,8 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def recompute_record(self) -> JSON:
-        return remat_record(self.remat)
+        """Its place as a checkpoint records it (`decoder_recompute.record`)."""
+        return decoder_recompute.record(self)
 
     @nn.nowrap
     def recompute_more(self) -> Self | None:

@@ -581,3 +581,72 @@ def test_a_local_save_list_restores_as_itself_and_keeps_its_field_through_a_fits
     assert saved([model.clone(remat=local)]) is None
     (kept,) = saving([model.clone(remat=local)], ("normed",))
     assert kept.remat == dataclasses.replace(local, save=(*local.save, "normed")), kept.remat
+
+
+def test_an_auto_loops_ladder_keeps_its_passes_whole_then_spans_then_recomputes_them_before_its_rungs():
+    """A looped decoder whose loop leaves its passes' recomputation to its run's search (`Loop(remat="auto")`)
+    climbs from its passes kept whole, its start, to each pass recomputed with its sub-blocks spanned where
+    its layers recompute by a save list (`RematPolicy.spanned_local`), to each pass recomputed whole, its
+    layers' rung as it stood, then up its rungs (`decoder_recompute.more`); each place records apart, a resume
+    moving a decoder below a recorded place up to it (`restore_recompute`); a loop that states its remat, or
+    none, climbs its rungs alone, recording them as every record before (row 17771)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.registry import from_record, to_record
+    from dew.training.keeping import same_rungs
+
+    minimal = REMAT_POLICIES["minimal"]
+    plain = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, mlp_features=16, max_seq_len=8,
+                              num_layers=2, remat=minimal)
+    auto = plain.clone(loop=Loop(steps=2, remat="auto"))
+    assert from_record(to_record(auto)) == auto
+
+    def climbed(model, count):
+        places = [model]
+        for _ in range(count):
+            places.append(places[-1].recompute_more())
+        return places
+
+    start, spanned, whole, rung = climbed(auto, 3)
+    assert (start.loop.checkpoints, spanned.loop.checkpoints, whole.loop.checkpoints) == (False, True, True)
+    assert spanned.remat == dataclasses.replace(minimal, spanned_local=True) and whole.remat == minimal
+    assert rung.loop.planned_remat is True and rung.remat == plain.recompute_more().remat
+    records = [place.recompute_record() for place in (start, spanned, whole, rung)]
+    assert len({repr(record) for record in records}) == 4 and records[0] == plain.recompute_record(), records
+    assert start.restore_recompute(records[2]) == whole
+    assert start.restore_recompute(records[3]).loop.planned_remat is True
+    # A run stating its rung moves its passes alone: to each pass recomputed whole, on its own rung.
+    assert same_rungs([whole], [start])
+    assert not same_rungs([spanned], [start]) and not same_rungs([rung], [start])
+    for stated in (plain, plain.clone(loop=Loop(steps=2, remat=True))):
+        assert stated.recompute_more() == stated.clone(remat=plain.recompute_more().remat)
+        assert stated.recompute_record() == plain.recompute_record()
+    unlisted = auto.clone(remat=None)
+    assert unlisted.recompute_more() == unlisted.clone(loop=Loop(steps=2, remat="auto", planned_remat=True))
+
+
+def test_an_auto_loop_unsearched_keeps_its_passes_whole_and_recomputed_replays_its_block():
+    """A looped decoder's training step (two passes of two layers, a save-list rung): under
+    `Loop(remat="auto")` unsearched it keeps each pass whole, its compiled step issuing as many dots as with
+    the loop's remat off, and fewer than where its search recomputes each pass (`planned_remat=True`), which
+    replays each pass's layers before their own rung replays them again (row 17771)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.backbones.decoder_stack import Loop
+
+    model = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, mlp_features=16, max_seq_len=8,
+                              num_layers=2, remat=REMAT_POLICIES["minimal"])
+    tokens = jnp.zeros((1, 8), jnp.int32)
+
+    def dots(loop):
+        looped = model.clone(loop=loop)
+        variables = nn.unbox(jax.eval_shape(lambda: looped.init(jax.random.key(0), tokens)))
+
+        def step(variables):
+            return jax.grad(lambda v: jnp.sum(looped.apply(v, tokens).astype(jnp.float32)))(variables)
+
+        text = jax.jit(step).lower(variables).compile().as_text()
+        return text.count(" dot(") + text.count("custom-call(")
+
+    off, auto, whole = (dots(Loop(steps=2, remat=remat, planned_remat=planned))
+                        for remat, planned in ((False, None), ("auto", None), ("auto", True)))
+    assert auto == off < whole, (off, auto, whole)
