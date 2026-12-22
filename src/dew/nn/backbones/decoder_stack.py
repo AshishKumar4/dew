@@ -1330,7 +1330,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
                                    following=functools.partial(first_of, index + 1), in_place=in_place,
                                    parents=None if cached is None else regrouped_rows(run.path))
 
-        x, changed, staged = applied_in_scope(run, through)
+        x, changed, staged = applied_in_scope(run, through, method=_publishing)
         for collection, tree in changed.items():
             for name, value in tree.items():
                 run.put_variable(collection, name, value)
@@ -1346,10 +1346,21 @@ def _applied[Hidden: (jax.Array, Carried)](apply: Callable, store, read, state, 
     one, as `_scanned_runs`'s layers do. The hidden state comes out as it went in, a residual stream or
     `Carried` streams."""
     variables = {**read, **state} if cache is None else {**read, **state, 'cache': cache}
-    hidden, written = apply(variables, {}, hidden, train=train, decode=decode, kv_store=store,
-                            per_layer_input=per_layer_slice, attention_metadata=attention_metadata,
-                            **({} if prior_bank is None else {'prior_bank': prior_bank}))
+    (hidden, left), written = apply(variables, {}, hidden, train=train, decode=decode, kv_store=store,
+                                    per_layer_input=per_layer_slice, attention_metadata=attention_metadata,
+                                    **({} if prior_bank is None else {'prior_bank': prior_bank}))
+    if store is not None:
+        # A provider's keys and values, which its call left in the store it was handed (`_publishing`).
+        store.update(left)
     return hidden, {name: tree for name, tree in written.items() if opened is True or name in opened}
+
+
+def _publishing(module: nn.Module, *args, kv_store=None, **kwargs):
+    """A run's layer call, `applied_in_scope`'s target: its output and the store it was handed (`kv_store`)
+    as the call left it. A lifted call is handed its arguments' containers anew (flax's `set_module_scopes`),
+    so a provider's keys and values reach its caller's store as an output alone: written into the store
+    the layer was handed, they were left in a copy no later layer read."""
+    return module(*args, kv_store=kv_store, **kwargs), kv_store
 
 
 def _opened(run: nn.Module, call: Callable, spec: LayerSpec, probed: list[tuple[LayerSpec, list[str]]], read,
