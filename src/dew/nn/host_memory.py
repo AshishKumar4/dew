@@ -149,10 +149,10 @@ def rows_at(table: jax.Array | CodedRows, ids: jax.Array) -> jax.Array:
     return jnp.where(real[..., None], _held_rows_of(table, held), jnp.nan)
 
 
-def _held_rows_of(table: jax.Array, ids: jax.Array) -> jax.Array:
+def _held_rows_of(table: jax.Array | np.ndarray, ids: jax.Array) -> jax.Array:
     """`table`'s rows at `ids`, each a row it holds, in device memory: gathered on the host where it lies
     there (`compute_on`), the ids sent and the rows alone brought back, else on the device."""
-    def taken(table: jax.Array, ids: jax.Array) -> jax.Array:
+    def taken(table: jax.Array | np.ndarray, ids: jax.Array) -> jax.Array:
         return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0, mode="clip")
 
     if not on_host(table):

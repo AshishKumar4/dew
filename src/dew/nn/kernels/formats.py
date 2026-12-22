@@ -1164,8 +1164,8 @@ class CodedRows:
     rows and decodes there (`dew.nn.host_memory.rows_at`), a host table's codes and scales alone crossing
     (row 19339)."""
 
-    codes: jax.Array
-    scales: jax.Array
+    codes: jax.Array | np.ndarray
+    scales: jax.Array | np.ndarray
 
     @property
     def shape(self) -> tuple[int, ...]:

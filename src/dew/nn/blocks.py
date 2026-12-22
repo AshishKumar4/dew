@@ -158,8 +158,9 @@ def host_rows(table: jax.Array | CodedRows, ids: jax.Array, dtype: DTypeLike, ax
 
     rows = jax.sharding.PartitionSpec(*spec_partitions(placed, ids.ndim), width)
     split = jax.sharding.PartitionSpec(*leading, width)
-    coded = isinstance(table, CodedRows)
-    held = CodedRows(split, jax.sharding.PartitionSpec(*leading, None)) if coded else split
+    # A coded table's codes split as a table's rows are, its scales as its rows alone.
+    held = (jax.tree.unflatten(jax.tree.structure(table), [split, jax.sharding.PartitionSpec(*leading, None)])
+            if isinstance(table, CodedRows) else split)
     return manual_map(local, in_specs=(held, placed), out_specs=rows)(
         table, _from_the_first(ids, math.prod(codes.shape[:-1])))
 
