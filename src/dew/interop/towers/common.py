@@ -13,7 +13,16 @@ from dew import _records
 from dew.batch import Variables
 from dew.interop.config_records import NativeFields
 from dew.interop.decoder_parts import read_rope_theta
-from dew.interop.layouts import ConfigField, ConfigLayout, ConfigPart, Routes, Table, placed_at, tensor_routes
+from dew.interop.layouts import (
+    ConfigField,
+    ConfigLayout,
+    ConfigPart,
+    Routes,
+    Table,
+    placed_at,
+    tensor_routes,
+    written,
+)
 from dew.interop.unread import Stored
 from dew.interop.weights import in_params, placed
 from dew.nn.vision.common import TowerBase
@@ -32,41 +41,6 @@ type StoredShape = Callable[[TowerBase], tuple[int, ...]]
 fields (a tower's, a projector's), where the tensor folds or unfolds its leaf's axes as well as
 transposing them: a patch convolution `[out, in, time, h, w]` its Dense map `[in * time * h * w, out]`
 holds, a position grid `[h, w, d]` its table's rows."""
-
-
-def written(routes: Routes, variables: Mapping[str, Mapping[str, object]], kept: Collection[str] = (),
-            shapes: Mapping[str, tuple[int, ...]] | None = None) -> tuple[WeightLayout, ...]:
-    """The layouts that write a component's leaves (`variables`, its collections; abstract ones will do)
-    under the names `routes` give them, oriented as a reader of those names orients them (a kernel's
-    `[out, in, ...]` as `[..., in, out]`, `stored_shape`), but a `kept` name as its leaf is, and a name
-    `shapes` folds stored in its shape; refused (`ExportRefused`) where a leaf has no name, which a model
-    of that layout cannot write."""
-    import jax
-    import numpy as np
-    from flax.traverse_util import flatten_dict
-
-    from dew.interop.decoder_parts import refuse_export
-    from dew.interop.streaming import WeightLayout
-    from dew.interop.weights import orders, stored_shape
-
-    layouts, missing = [], []
-    for collection, tree in variables.items():
-        for path, leaf in flatten_dict(dict(tree)).items():
-            rooted = (collection, *path)
-            name = routes.write(rooted, {})
-            if name is None:
-                missing.append("/".join(rooted))
-                continue
-            if not isinstance(leaf, jax.Array | jax.ShapeDtypeStruct | np.ndarray):
-                raise TypeError(f"{'/'.join(rooted)} is a {type(leaf).__name__}, not a leaf")
-            rank = len(leaf.shape)
-            order = None if name in kept else orders(rooted, rank)[1]
-            shape = (shapes or {}).get(name) or (tuple(leaf.shape) if name in kept
-                                                 else stored_shape(path, tuple(leaf.shape)))
-            layouts.append(WeightLayout(name, (rooted,), tuple(shape), order))
-    if missing:
-        refuse_export(", ".join(missing), "no tensor of the release's layout holds it")
-    return tuple(layouts)
 
 
 @dataclasses.dataclass(frozen=True)
