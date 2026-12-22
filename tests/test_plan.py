@@ -10,6 +10,7 @@ import contextlib
 import dataclasses
 import functools
 import gc
+import itertools
 import json
 import logging
 import struct
@@ -753,6 +754,69 @@ def test_a_swiglu_feed_forward_offers_its_gated_product_and_a_short_room_lowers_
     candidate = SimpleNamespace(traced=plain, share=1.0)
     assert FitSearch.kept(search, place, candidate, held - 1, 1.0) == []
     assert FitSearch.kept(search, place, candidate, held, 1.0) == [(Residual.GATED_PRODUCT, held)]
+
+
+def test_a_step_keeps_what_saves_the_most_work_in_its_room_and_every_process_keeps_the_same():
+    """What a step keeps is the best of every choice its room holds: taken by most operations a byte first,
+    the first case's room went to one value where two saving more fit it. Two processes holding different
+    shares of a step's rows, in different rooms, keep the same names, each at its own bytes."""
+    from types import SimpleNamespace
+
+    from jax.ad_checkpoint import checkpoint_name
+
+    from dew.nn.residuals import RESIDUALS, Residual
+    from dew.training import keeping
+    from dew.training.ladder import Rung
+    from dew.training.planning import FitSearch
+
+    up, down, gate = Residual.UP_PROJ, Residual.DOWN_PROJ, Residual.GATE_PROJ
+
+    def chosen(offers, *rooms: int) -> list[str]:
+        return keeping.chosen([keeping.Offer(*offer) for offer in offers], rooms)
+
+    assert chosen([(up, 66, (6,)), (down, 50, (5,)), (gate, 50, (5,))], 10) == [down, gate]
+    # Each process's bytes count against its own room, not the most of any against the least.
+    halved = [(up, 528, (96, 48)), (down, 400, (80, 40)), (gate, 400, (80, 40))]
+    assert chosen(halved, 256, 128) == [up, down, gate]
+    # A policy names no value of a layer's own, and no room refuses a value of no bytes.
+    assert chosen([("a layer's own", 5, (1,)), (up, 5, (0,))], 10) == []
+    rng = np.random.default_rng(0)
+    for processes in (1, 2) * 20:
+        offers = [(name, int(rng.integers(1, 1 << 44)), tuple(map(int, rng.integers(1, 1 << 33, processes))))
+                  for name in RESIDUALS[:9]]
+        rooms = tuple(map(int, rng.integers(0, 1 << 35, processes)))
+        fitting = [some for count in range(10) for some in itertools.combinations(offers, count)
+                   if all(sum(held[at] for *_, held in some) <= room for at, room in enumerate(rooms))]
+        kept = tuple(offer for offer in offers if offer[0] in chosen(offers, *rooms))
+        assert kept in fitting, (offers, rooms, kept)
+        assert sum(work for _, work, _ in kept) == max(sum(work for _, work, _ in some) for some in fitting)
+
+    def loss(wide, rows, widened, narrowed, gated):
+        wide, rows = rows_of(wide), rows_of(rows)
+        return (checkpoint_name(wide @ widened, up).sum() + checkpoint_name(rows @ narrowed, down).sum()
+                + checkpoint_name(rows @ gated, gate).sum())
+
+    # `up` holds 96 bytes and saves 528 operations, the others 80 and 400 each.
+    step = jax.make_jaxpr(loss)(*(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in (
+        (4, 11), (4, 10), (11, 6), (10, 5), (10, 5)))).jaxpr
+    model = lm(policy="auto").objective.model.clone(remat=REMAT_POLICIES["full"])
+    place = Rung((model,), None, fused=False, xla_defaults=False, narrow=False)
+
+    def keeps(share: float, room: int, gather) -> list[tuple[str, int]]:
+        candidate = SimpleNamespace(traced=step, share=share)
+        return FitSearch.kept(SimpleNamespace(gather=gather), place, candidate, room, 1.0)
+
+    said: list = []
+
+    def alone(value) -> list:
+        said.append(json.loads(json.dumps(value)))
+        return [value]
+
+    processes = ((1.0, 160), (0.5, 176))
+    apart = [keeps(share, room, alone) for share, room in processes]
+    assert apart == [[(down, 80), (gate, 80)], [(down, 40), (gate, 40), (up, 48)]]
+    assert [keeps(share, room, lambda _: said) for share, room in processes] == [
+        [(down, 80), (gate, 80)], [(down, 40), (gate, 40)]]
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():

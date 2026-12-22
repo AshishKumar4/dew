@@ -9,10 +9,11 @@ import dataclasses
 import json
 import math
 from collections.abc import Mapping, Sequence
-from typing import Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax.extend.core as jcore
 import numpy as np
+import rime as _rime
 from flax import linen as nn
 from jax._src.state import types as state_types
 from jax.core import ShapedArray
@@ -560,19 +561,37 @@ def unmade(named: Mapping[str, tuple[int, int]], kept: frozenset[str], offered: 
     return tuple(sorted(name for name in offered if name not in named and name not in kept))
 
 
-def chosen(offered: Sequence[tuple[str, int, int]], room: int) -> list[tuple[str, int]]:
-    """The names of `offered` (each with a device's bytes and the operations its making takes) kept within
-    `room`, the most operations a byte first, while their bytes stay within it: those a remat policy may
-    name alone (`RESIDUALS`), a trace's other names (a layer's own, a step's bookkeeping) none of a
-    policy's, and each with bytes to charge (one a split's rows scaled to none is no offer, which no room
-    could refuse)."""
-    taken, used = [], 0
-    saveable = [each for each in offered if each[0] in RESIDUALS and each[1] > 0]
-    for name, held, _ in sorted(saveable, key=lambda each: -each[2] / each[1]):
-        if used + held <= room:
-            taken.append((name, held))
-            used += held
-    return taken
+class Offer(NamedTuple):
+    """A value a step could keep: its name, the operations its making takes, and the bytes a device of each
+    process holds of it."""
+
+    name: str
+    work: int
+    held: tuple[int, ...]
+
+
+def chosen(offers: Sequence[Offer], rooms: Sequence[int]) -> list[str]:
+    """The names of `offers` whose values fit each process's room of `rooms` together and save the most
+    operations: those a remat policy may name alone (`RESIDUALS`), a trace's other names (a layer's own, a
+    step's bookkeeping) none of a policy's, and each with bytes to charge (one a split's rows scaled to none
+    is no offer, which no room could refuse).
+
+    Rust's planner chooses, and proves that no other choice saves more. It plans memory over time, so each
+    process is a moment of its own, short of the roomiest by a buffer nothing can drop, and each value a stack
+    across them, which holds no memory at all where it is dropped."""
+    saveable = [offer for offer in offers if offer.name in RESIDUALS and any(offer.held)]
+    if not saveable:
+        return []
+    most, processes = max(rooms), len(rooms)
+    # Each value by what each process holds of it, with the unit that drops it; then what no unit drops.
+    rows = [*((offer.held, place) for place, offer in enumerate(saveable)),
+            (tuple(most - room for room in rooms), None)]
+    dropped = _rime.remat_plan_schedule(
+        [{"storage_group": row * processes + at, "stack_group": unit, "remat_unit": unit, "bytes": held,
+          "start": at, "end": at + 1, "recompute_start": at + 1}
+         for row, (each, unit) in enumerate(rows) for at, held in enumerate(each)],
+        [float(offer.work) for offer in saveable], most)["drop_units"]
+    return [offer.name for offer, drop in zip(saveable, dropped, strict=True) if not drop]
 
 
 @runtime_checkable
