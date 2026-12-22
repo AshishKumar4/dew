@@ -422,9 +422,9 @@ def _first[Found](found: Iterator[Found | None]) -> Found | None:
 @dataclass(frozen=True, eq=False)
 class Unwritten:
     """Names read by `path` alone (a name and the record into its leaf, None for one that fills none),
-    which no route writes: a layout read but not yet declared both ways (a type verified from parts,
-    MiMo-V2.6's audio tower), so a model of it is `Unwritable` where it would be written. A registered
-    family's routes hold none (`tests/test_layouts.py`)."""
+    which no route writes: a layout read but not yet declared both ways (a type verified from parts), so a
+    model of it is `Unwritable` where it would be written. A registered family's routes hold none
+    (`tests/test_layouts.py`)."""
 
     path: Callable[[str, Config], tuple[str, ...] | None]
 
