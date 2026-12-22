@@ -17,6 +17,7 @@ from reference_error import Followed, Rounded, as_given, assert_as_exact, widene
 from dew._hashing import array_fingerprint
 from dew.batch import Variables
 from dew.inference.serving import Server
+from dew.inference.serving_rows import PagedRows
 from dew.inference.tasks import TextGeneration
 from dew.nn.inputs import ModelInputs
 from dew.nn.kv_cache import KVCache
@@ -490,3 +491,9 @@ def admission_bytes(server, rows: int, width: int, fields: tuple[str, ...] = (),
     placed = server._terms(size)[0]
     assert placed is not None
     return sum(placed)
+
+
+def paged_rows(server: Server) -> PagedRows:
+    """The host side of `server`'s rows, which lie in pages."""
+    assert isinstance(server.rows, PagedRows)
+    return server.rows

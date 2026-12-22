@@ -15,8 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import attending, decoder, initialized
-from serving_support import assert_same_draws, assert_same_generation
-from test_serving import paged_rows
+from serving_support import assert_same_draws, assert_same_generation, paged_rows
 
 from dew import kernels
 from dew.inference import PagedKV, Server, TextGeneration

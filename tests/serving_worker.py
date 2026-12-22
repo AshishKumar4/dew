@@ -1,5 +1,5 @@
 """One process of a pool serving text through one `Server` over a mesh that spans the pool, driven by
-tests/test_serving.py's test_a_server_over_a_pool_draws_what_each_request_draws_alone, or alone over its own
+tests/test_serving_room.py's test_a_server_over_a_pool_draws_what_each_request_draws_alone, or alone over its own
 device (tests/test_prefix_store.py). It records what it drew into --out and asserts nothing, so the
 invariants stay in the test that reads the file back.
 """
