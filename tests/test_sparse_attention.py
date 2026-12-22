@@ -229,16 +229,15 @@ def test_a_querys_empty_selection_slots_leave_the_next_querys_keys_alone():
                                   expected)
 
 
-@pytest.mark.parametrize("kernel", ["xla", "mosaic"])
-def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_its_runs(kernel):
+def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *, interpreted: bool) -> None:
     """`top_k_keys`, its k-th key found with no sort (a warpgroup a row on the Mosaic GPU row template,
-    `mosaic`, interpreted off a GPU as an H100's; XLA's top-k of its order keys, `xla`), is
-    `top_k_selection`'s mask bit for bit over scores tied in runs, a row allowing fewer entries than k and
-    one allowing none; it takes -0 as 0, ties to the lower entry, and a NaN above every number, each route
-    alike; a row wider than a warpgroup's registers hold walks its tiles (`_top_k_tiled`), its quota past half
-    a tile and its ties across tiles, staged in shared memory or, past it, reread; and a window selection's
-    keys' bits (`selected_bits`, QSA's) hold exactly the keys its runs (`selected_runs`) and each query's own
-    run do."""
+    `mosaic`, `interpreted` off a GPU as an H100's or launched on the GPU it runs on; XLA's top-k of its order
+    keys, `xla`), is `top_k_selection`'s mask bit for bit over scores tied in runs, a row allowing fewer
+    entries than k and one allowing none; it takes -0 as 0, ties to the lower entry, and a NaN above every
+    number, each route alike; a row wider than a warpgroup's registers hold walks its tiles (`_top_k_tiled`),
+    its quota past half a tile and its ties across tiles, staged in shared memory or, past it, reread; and a
+    window selection's keys' bits (`selected_bits`, QSA's) hold exactly the keys its runs (`selected_runs`)
+    and each query's own run do."""
     from dew.nn.attention_masks import KeyBits
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates import attention as template
@@ -256,7 +255,7 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
     wide = rng.integers(-40, 41, (1, 2, 20000)).astype(np.float32)
     allowed = rng.random(wide.shape) < 0.7
     widest = rng.integers(-300, 301, (1, 1, 65536)).astype(np.float32)
-    assumed = generation.assumed("sm90", interpreted=True) if kernel == "mosaic" else contextlib.nullcontext()
+    assumed = generation.assumed("sm90", interpreted=True) if interpreted else contextlib.nullcontext()
     with assumed, generation.chosen(top_k=kernel):
         mask = top_k_keys(jnp.asarray(scores), jnp.asarray(complete), picks)
         edges = top_k_keys(jnp.asarray(signed), jnp.ones(signed.shape, bool), 3)
@@ -284,6 +283,13 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
     assert isinstance(bits, KeyBits) and bits.words.shape == (rows, keys // 32 + 1, queries)
     np.testing.assert_array_equal(np.asarray(template.dense(template.spans(queries, keys, rows, runs=bits))),
                                   np.asarray(template.dense(template.spans(queries, keys, rows, runs=runs))))
+
+
+@pytest.mark.parametrize("kernel", ["xla", "mosaic"])
+def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_its_runs(kernel):
+    """Each route off a GPU, the Mosaic GPU one by its interpreted form: JAX's histogram and tie count, not the
+    launch's own, which the attention kernels' GPU flow runs (tests/test_gpu_attention_kernels.py)."""
+    a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel, interpreted=kernel == "mosaic")
 
 
 def test_a_selection_of_no_keys_packs_one_empty_word():
