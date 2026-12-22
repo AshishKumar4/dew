@@ -62,7 +62,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from functools import cache, partial
 from types import MappingProxyType
-from typing import Literal, overload
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -100,11 +100,7 @@ def _bytes(array: ArrayLike, dtypes: tuple[np.dtype, ...]) -> Stored:
     return values.view(np.uint8)
 
 
-@overload
-def e8m0_scales(exponents: np.ndarray) -> np.ndarray: ...
-@overload
-def e8m0_scales(exponents: Stored) -> Stored: ...
-def e8m0_scales(exponents: Stored) -> Stored:
+def e8m0_scales[Held: (np.ndarray, Stored)](exponents: Held) -> Held:
     """The float32 scale 2 ** (b - 127) of each E8M0 exponent byte b,
     uint8 or float8_e8m0fnu: exact down to byte 0's subnormal 2 ** -127,
     and NaN for byte 255, as float8_e8m0fnu reads."""
@@ -1224,11 +1220,7 @@ def _words(values: np.ndarray, bits: int) -> np.ndarray:
     return np.bitwise_or.reduce(grouped << shifts, axis=-1).view(np.int32)
 
 
-@overload
-def _codes(words: np.ndarray, bits: int) -> np.ndarray: ...
-@overload
-def _codes(words: Stored, bits: int) -> Stored: ...
-def _codes(words: Stored, bits: int) -> Stored:
+def _codes[Held: (np.ndarray, Stored)](words: Held, bits: int) -> Held:
     """int32 words [..., m] to their unsigned codes [..., m * 32 / bits], low bits first."""
     shifts = np.arange(32 // bits, dtype=np.uint32) * bits
     codes = (words.astype(np.int32).view(np.uint32)[..., None] >> shifts) & ((1 << bits) - 1)
@@ -1278,11 +1270,7 @@ def _gridded(
     return tuple(np.asarray(grid[part]) for part in parts)
 
 
-@overload
-def _awq_columns(words: np.ndarray, bits: int) -> np.ndarray: ...
-@overload
-def _awq_columns(words: Stored, bits: int) -> Stored: ...
-def _awq_columns(words: Stored, bits: int) -> Stored:
+def _awq_columns[Held: (np.ndarray, Stored)](words: Held, bits: int) -> Held:
     """AWQ gemm words [..., m] to their codes [..., m * 32 / bits] in column order (`AWQ_ORDER`), the
     inverse of `_awq_words`."""
     codes = _codes(words, bits)
@@ -1295,13 +1283,8 @@ def _awq_words(codes: np.ndarray, bits: int) -> np.ndarray:
     return _words(ordered.reshape(codes.shape), bits)
 
 
-@overload
-def _awq_grid(zeros: np.ndarray, scales: np.ndarray, inputs: int, *, bits: int,
-              group: int) -> tuple[np.ndarray, np.ndarray]: ...
-@overload
-def _awq_grid(zeros: Stored, scales: Stored, inputs: int, *, bits: int,
-              group: int) -> tuple[Stored, Stored]: ...
-def _awq_grid(zeros: Stored, scales: Stored, inputs: int, *, bits: int, group: int) -> tuple[Stored, Stored]:
+def _awq_grid[Held: (np.ndarray, Stored)](zeros: Held, scales: Held, inputs: int, *, bits: int,
+                                          group: int) -> tuple[Held, Held]:
     """The zero codes and scales of each of `inputs` rows from the stored packed zeros and scales, a row
     taking its `group`'s."""
     rows = np.arange(inputs) // group
@@ -1349,11 +1332,7 @@ one per code, as an integer add over the word (utils/model.py
 `convert_gptq_v1_to_v2_format_module`), carries included."""
 
 
-@overload
-def _gptq_zeros(packed: np.ndarray, bits: int, v1: bool) -> np.ndarray: ...
-@overload
-def _gptq_zeros(packed: Stored, bits: int, v1: bool) -> Stored: ...
-def _gptq_zeros(packed: Stored, bits: int, v1: bool) -> Stored:
+def _gptq_zeros[Held: (np.ndarray, Stored)](packed: Held, bits: int, v1: bool) -> Held:
     words = packed.astype(np.int64)
     if v1:
         words = (words + _V1_ZERO_OFFSET[bits]) & 0xFFFFFFFF
@@ -1546,14 +1525,8 @@ def _block_structure(weights: Mapping[str, object]) -> tuple[int, int] | None:
     return _records.integer(block[0], 'block_structure'), _records.integer(block[1], 'block_structure')
 
 
-@overload
-def _per_input(values: np.ndarray, scheme: _WeightScheme, shape: tuple[int, int],
-               order: np.ndarray | None) -> np.ndarray: ...
-@overload
-def _per_input(values: Stored, scheme: _WeightScheme, shape: tuple[int, int],
-               order: Stored | None) -> Stored: ...
-def _per_input(values: Stored, scheme: _WeightScheme, shape: tuple[int, int],
-               order: Stored | None) -> Stored:
+def _per_input[Held: (np.ndarray, Stored)](values: Held, scheme: _WeightScheme, shape: tuple[int, int],
+                                           order: Held | None) -> Held:
     """A per-tensor, per-channel, per-group or per-block table spread over an [output, input] weight."""
     outputs, inputs = shape
     if scheme.strategy == 'tensor':
@@ -1605,11 +1578,7 @@ def _ct_partners(scheme: _WeightScheme, name: str) -> tuple[str, ...]:
     return (*_ct_parts(scheme, name).values(), name.removesuffix('.weight') + CT_PARTS['order'])
 
 
-@overload
-def _unpacked(words: np.ndarray, bits: int, length: int) -> np.ndarray: ...
-@overload
-def _unpacked(words: Stored, bits: int, length: int) -> Stored: ...
-def _unpacked(words: Stored, bits: int, length: int) -> Stored:
+def _unpacked[Held: (np.ndarray, Stored)](words: Held, bits: int, length: int) -> Held:
     """`unpack_from_int32` along the last axis: signed codes, the padding past `length` dropped."""
     return _codes(words, bits)[..., :length] - (1 << (bits - 1))
 
@@ -1622,14 +1591,8 @@ def _ct_codes(scheme: _WeightScheme, tensors: Mapping[str, Stored], name: str) -
     return _unpacked(unread.held(tensors[parts['packed']]), scheme.bits, inputs).reshape(outputs, inputs)
 
 
-@overload
-def _ct_zero(scheme: _WeightScheme, tensors: Mapping[str, np.ndarray], name: str,
-             shape: tuple[int, int]) -> np.ndarray | int: ...
-@overload
-def _ct_zero(scheme: _WeightScheme, tensors: Mapping[str, Stored], name: str,
-             shape: tuple[int, int]) -> Stored | int: ...
-def _ct_zero(scheme: _WeightScheme, tensors: Mapping[str, Stored], name: str,
-             shape: tuple[int, int]) -> Stored | int:
+def _ct_zero[Held: (np.ndarray, Stored)](scheme: _WeightScheme, tensors: Mapping[str, Held], name: str,
+                                         shape: tuple[int, int]) -> Held | int:
     parts = _ct_parts(scheme, name)
     if 'zero' not in parts:
         return 0
@@ -1640,14 +1603,8 @@ def _ct_zero(scheme: _WeightScheme, tensors: Mapping[str, Stored], name: str,
     return zero
 
 
-@overload
-def _nvfp4_scales(scheme: _WeightScheme, scales: np.ndarray, overall: np.ndarray,
-                  shape: tuple[int, int]) -> np.ndarray: ...
-@overload
-def _nvfp4_scales(scheme: _WeightScheme, scales: Stored, overall: Stored,
-                  shape: tuple[int, int]) -> Stored: ...
-def _nvfp4_scales(scheme: _WeightScheme, scales: Stored, overall: Stored,
-                  shape: tuple[int, int]) -> Stored:
+def _nvfp4_scales[Held: (np.ndarray, Stored)](scheme: _WeightScheme, scales: Held, overall: Held,
+                                              shape: tuple[int, int]) -> Held:
     """NVFP4's effective per-input scale: the E4M3 group scale over the float32
     global scale, a float32 division, as `_dequantize` divides them."""
     spread = unread.held(_per_input(scales.astype(np.float32), scheme, shape, None))
@@ -1824,11 +1781,7 @@ def _modelopt_names(tensors: Mapping[str, Stored], *, method: str = 'NVFP4',
     return tuple(stem + '.weight' for stem in stems)
 
 
-@overload
-def _modelopt_scales(scale: np.ndarray, overall: np.ndarray) -> np.ndarray: ...
-@overload
-def _modelopt_scales(scale: Stored, overall: Stored) -> Stored: ...
-def _modelopt_scales(scale: Stored, overall: Stored) -> Stored:
+def _modelopt_scales[Held: (np.ndarray, Stored)](scale: Held, overall: Held) -> Held:
     """ModelOpt NVFP4's scale of each block of 16 inputs, `scale`'s shape: its E4M3 block scale times the
     float32 global scale, one for the tensor or one per leading expert."""
     leading = () if overall.size == 1 else (scale.shape[0], *(1 for _ in scale.shape[1:]))
