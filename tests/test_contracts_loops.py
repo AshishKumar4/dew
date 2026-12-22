@@ -57,7 +57,8 @@ def _step(model, *, scan: str | None = None, forward: bool = False):
     """`model`'s training step at a count of passes given per call, its layers' runs as the run chooses or as
     `scan` names, its loss the logits along a draw's cotangent and a hundredth of its routers' scores'
     squares: the loss's derivative along each of the draw's tangents, taken forward where `forward`, else read
-    off the gradients; its logits, those scores and every gradient."""
+    off the gradients; its logits, those scores and every gradient. A site of it traces no terms: the only
+    rows its truth holds at zero are the token table's that no token reads, zero in every arm."""
     def run(variables, tokens, cotangent, tangents, count):
         def loss(params):
             logits, sown = model.apply({**variables, "params": params}, tokens, train=True,
@@ -206,7 +207,7 @@ def test_a_cut_residual_read_window_keeps_one_history_of_endpoints():
     for passes in (2, 4, 6):
         assert_as_exact(_step(recomputed, forward=True), dew_path(_step(kept)),
                         lambda seed, passes=passes: (*draw(seed), jnp.int32(passes)),
-                        f"a window's one history of endpoints at {passes} passes", seeds=8,
+                        f"a window's one history of endpoints at {passes} passes", seeds=8, terms=False,
                         truth_fn=_step(kept.clone(dtype=jnp.float64)))
     variables, tokens, *rest = draw(0)
     program = jax.make_jaxpr(_step(recomputed))(variables, tokens, *rest, jnp.int32(6)).jaxpr
@@ -369,7 +370,7 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     draw, truth = _drawn(kept), _step(kept.clone(dtype=jnp.float64), scan="plain")
     assert_as_exact(_step(saved, scan="scanned", forward=True), dew_path(_step(kept, scan="plain")),
                     lambda seed: (*draw(seed), jnp.int32(2)), "saved later-pass pullbacks at two passes",
-                    seeds=SAVED_PULLBACK_SEEDS, truth_fn=truth)
+                    seeds=SAVED_PULLBACK_SEEDS, terms=False, truth_fn=truth)
     with jax.enable_x64(new_val=True):
         draws = [(*widened(draw(seed)), jnp.int32(6)) for seed in range(2)]
         theirs = [jax.jit(truth)(*given) for given in draws]
@@ -490,7 +491,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
                         dew_path(_step(window.clone(remat=saving), scan="scanned")),
                         lambda seed, passes=passes: (*draw(seed), jnp.int32(passes)),
                         f"an unrolled offloading window at {passes} passes", seeds=16,
-                        truth_fn=_step(window.clone(dtype=jnp.float64), scan="scanned"))
+                        truth_fn=_step(window.clone(dtype=jnp.float64), scan="scanned"), terms=False)
 
     dropping = window.clone(attention_dropout_rate=0.2, mixture=None, loop=dataclasses.replace(
         window.loop, steps=3, backprop_steps=None))

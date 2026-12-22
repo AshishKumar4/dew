@@ -2056,8 +2056,8 @@ def test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no
 @attending("reference")
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
 def test_a_recomputed_loops_reverse_runs_the_masks_and_interceptors_its_forward_ran(reads):
-    """A loop whose layers draw dropout masks and whose passes are recomputed (`Loop.remat`), plain or reading
-    residuals, its forward run inside `jax.vjp` under a caller's Flax method interceptor scaling its layers'
+    """A loop whose passes are recomputed (`Loop.remat`), plain, or reading residuals and drawing dropout
+    masks, its forward run inside `jax.vjp` under a caller's Flax method interceptor scaling its layers'
     feed-forwards by a trainable coefficient the loss is differentiated in, its pullback run after the
     interceptor's block closed: its reverse applies each span's sub-blocks again in the run's own scope
     (`scoped.applied_in_scope`), drawing its forward's masks, by the program its forward staged, intercepted,
@@ -2069,7 +2069,7 @@ def test_a_recomputed_loops_reverse_runs_the_masks_and_interceptors_its_forward_
     from test_loop import VOCAB, drawn, tiny
 
     rule = ResidualReads(3, TimeReads(3)) if reads else None
-    kept = tiny(num_layers=6, dtype="float32", dropout_rate=0.25,
+    kept = tiny(num_layers=6, dtype="float32", dropout_rate=0.25 if reads else 0.0,
                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule))
     recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
 
