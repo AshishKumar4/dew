@@ -3,9 +3,11 @@ choice and a program's kept communicators key on (row 10743): an edit outside a 
 records, one inside it computes them again, and a closure holding an import by a computed name no review
 covers is keyed by the whole package."""
 
+import dataclasses
 import functools
 import json
 import shutil
+import sys
 from pathlib import Path
 
 from process_support import REPO_ROOT, fresh
@@ -647,6 +649,42 @@ def test_two_quantized_classes_of_one_model_are_never_stated_alike():
     assert statements[0] is None or statements[0] != statements[1], statements
 
 
+def test_a_value_is_stated_as_its_class_stands_then():
+    """What states a value is read of its class at each statement: a dataclass is stated by its fields, and
+    once it is registered as a mapping by its entries, as one registered before any value of it was stated
+    is; one whose metaclass hashes nothing is stated as any other."""
+    from collections.abc import Mapping
+
+    from dew._stated import stated
+
+    class Unhashed(type):
+        __hash__ = None  # type: ignore[assignment]
+
+    def made(metaclass: type = type):
+        @dataclasses.dataclass
+        class Table(metaclass=metaclass):
+            rows: tuple
+            read: int = 0
+
+            def items(self):
+                return self.rows
+        return Table
+
+    def of(held: type) -> object:
+        return stated(held((("a", 1), ("b", 2))), "a table")
+
+    before, after = made(), made()
+    fields = of(after)
+    assert of(before) == fields
+    Mapping.register(before)
+    assert of(before) != fields
+    Mapping.register(after)
+    assert of(after) == of(before)
+    unhashed = made(Unhashed)
+    assert of(unhashed) == of(unhashed)
+    assert stated(unhashed(()), "a table") != of(unhashed)
+
+
 def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a_part():
     """A closure 40 levels deep whose every level reads the level below through two cells, a list 40 levels
     deep holding the level below twice, and that list's ladder closed back on its root, each 2**40 paths, are
@@ -655,11 +693,13 @@ def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a
     where the deepest value differs, never a literal for a reference; a list holding itself and a function
     calling itself are stated too, alike where they unfold alike (a 40-layer model's step, whose every
     layer's closures read the same shared values, walked each path apart and filled its host's memory before
-    any compile)."""
+    any compile). A graph of one long cycle is written in proportion to its length, each of its parts told
+    from the others and each cycle from one closed otherwise, whatever order its parts were made in; a chain
+    is stated past Python's recursion limit; and a mapping's and a set's observed orders are part of it."""
     import copy
     import json
 
-    from dew._stated import stated
+    from dew._stated import stated, stated_with_stats
 
     def levels(scale: float):
         def bottom(x):
@@ -715,6 +755,35 @@ def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a
     beside.extend((beside, twice))
     assert written(twice) != written(beside) and written(twice) != written(itself)
     assert written(((), ())) != written(((), ("same", 1)))
+
+    def ladder(rungs: int, flipped: int | None = None) -> dict:
+        # Rungs of two arms each onto the next, the last back to the first: one cycle through them all.
+        held: list[dict] = [{} for _ in range(rungs)]
+        for place, rung in enumerate(held):
+            names = ("other", "left") if place == flipped else ("left", "right")
+            rung["arms"] = [{"arm": f"{name}:{place}", "next": held[(place + 1) % rungs]} for name in names]
+        return held[0]
+
+    lengths = [stated_with_stats(ladder(rungs), "a cycle")[1]["encoded_bytes"] for rungs in (50, 200)]
+    assert lengths[1] < 5 * lengths[0], lengths
+    assert written(ladder(64)) == written(ladder(64)) != written(ladder(64, flipped=37))
+
+    def circulant(step: int, made: tuple[int, ...]) -> list:
+        # Four lists, each holding the next and the one `step` on, made in the order `made`.
+        held = {place: [] for place in made}
+        for place, each in held.items():
+            each.extend((held[(place + 1) % 4], held[(place + step) % 4]))
+        return held[0]
+
+    assert (written(circulant(2, (0, 1, 2, 3))) == written(circulant(2, (3, 1, 0, 2)))
+            != written(circulant(3, (0, 1, 2, 3))) == written(circulant(3, (2, 0, 3, 1))))
+    chain: list = []
+    for link in range(3_000):
+        chain = [link, chain]
+    assert written(chain) != written([0, chain])
+    assert written({"a": 1, "b": 2}) != written({"b": 2, "a": 1})
+    one, alike = 1, 1 + sys.hash_info.modulus  # of one hash, so a set keeps the order they came in
+    assert {one, alike} == {alike, one} and written({one, alike}) != written({alike, one})
 
     from dew.data.plan import by_content, structured
 
