@@ -704,6 +704,18 @@ def specified_layer_types(hf_config: Mapping[str, object], used: set[str],
     return tuple(cycle[index % len(cycle)] for index in range(count))
 
 
+def kind_a_layer(stated: object, field: str, layers: int, kinds: Collection[str],
+                 each: str) -> tuple[str, ...]:
+    """The kind `field` states of each of `layers` layers, each one of `kinds`; `each` says, in a refusal,
+    what an entry may be."""
+    types = _records.strings(stated, field)
+    if len(types) != layers:
+        refuse(f"{field} of {len(types)} entries", f"the model has {layers} layers, one entry each")
+    if unknown := sorted(set(types) - set(kinds)):
+        refuse(f"{field} entries {unknown}", each)
+    return types
+
+
 def config_flag(hf_config: Mapping[str, object], name: str, *, default: bool) -> bool:
     """The config's boolean `name`, its class's `default` where it states none or null: a value of
     another type is refused, as the config's typed class refuses it, where truthiness would read the
