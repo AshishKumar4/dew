@@ -935,14 +935,15 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         read = functools.partial(_adapted_shift, norm_eps=norm_eps, scaled=scaled,
                                  shifted_partial=shifted_partial, active_rows=active_rows)
 
-        def shifting(values, at, state, tables, valid, *operand):
-            return (read(values, at, state, starts if stated else operand[0], tables, valid),)
+        def shifting(values, at, state, fixed_scores, tables, valid, *operand):
+            return (read(values, at, state, starts if stated else operand[0], tables, valid,
+                         fixed_scores=fixed_scores),)
         # Each shard's own rows (`mixed_sources.rows_per_shard`): one unified tensor-core shift path
-        # (`_adapted_shift`, row 18759).
-        operands = (values, jnp.asarray(at), None if shifted_partial else state, tables, valid,
+        # (`_adapted_shift`, rows 18759, 18901).
+        operands = (values, jnp.asarray(at), None if shifted_partial else state, fixed_scores, tables, valid,
                     *(() if stated else (jnp.asarray(starts),)))
         return mixed_sources.rows_per_shard(shifting, operands, residual_axes(_leaf(values[0])), (True,),
-                                            rowed=1)[0]
+                                            rowed=2)[0]
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
     if whole or adapted or not mixed_sources.walks(values):
         formed = tuple(_formed(value) for value in values)
@@ -1011,24 +1012,74 @@ def _shift_launches(values) -> bool:
             and all(jnp.dtype(leaf.dtype) != wide for leaf in jax.tree.leaves(values)))
 
 
+def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weights, *,
+                         eps: float, scaled: bool) -> jax.Array | None:
+    """Precompute `q_l · RMSNorm(v_f) (/ sqrt(D))` across all `L` sites of a spanned pass for every fixed
+    source `v_f` once (1x HBM read and 1x inv-RMS per fixed source instead of `L`x inside the scan) for both
+    XLA departure and Mosaic `_adapted_shift` (row 18901). Supports global 1D `weights` `[r]` and batch-row
+    `weights` `[B, 1, ..., r]` (and small per-token weights where `L * r <= 64`)."""
+    from .precision import EXACT_FLOAT32, rms_statistics
+    from .sharding import explicit_spec
+
+    if not fixed or tables.adapter_a is None or tables.adapter_b is None:
+        return None
+    leaf = _leaf(fixed[0])
+    wide = at_least_fp32(leaf.dtype)
+    at_w = jnp.asarray(weights, wide)
+    queries = tables.queries.astype(wide)
+    factor = jnp.asarray(queries.shape[-1] ** -0.5, wide) if scaled else None
+    batch_rows = _batch_rows(at_w, leaf)
+    if at_w.ndim == 1:
+        q_all = jnp.einsum('r,lrd->ld', at_w, queries, precision=EXACT_FLOAT32, preferred_element_type=wide)
+        def dot_of(wide_src: jax.Array) -> jax.Array:
+            return jnp.einsum('...d,ld->l...', wide_src, q_all,
+                              precision=EXACT_FLOAT32, preferred_element_type=wide)
+    elif batch_rows is not None:
+        at_b = at_w.reshape(batch_rows, -1)
+        if (src_spec := explicit_spec(leaf)) is not None:
+            want = jax.sharding.PartitionSpec(src_spec.spec[0], None)
+            if (at_spec := explicit_spec(at_b)) is None or at_spec.spec != want:
+                at_b = jax.sharding.reshard(at_b, jax.sharding.NamedSharding(src_spec.mesh, want))
+        q_all = jnp.einsum('br,lrd->lbd', at_b, queries, precision=EXACT_FLOAT32, preferred_element_type=wide)
+        def dot_of(wide_src: jax.Array) -> jax.Array:
+            return jnp.einsum('b...d,lbd->lb...', wide_src, q_all,
+                              precision=EXACT_FLOAT32, preferred_element_type=wide)
+    elif queries.shape[0] * queries.shape[1] <= 64:
+        from .pass_rules import over_streams
+
+        at_over = over_streams(at_w, leaf.ndim)
+        def dot_of(wide_src: jax.Array) -> jax.Array:
+            dots_r = jnp.einsum('...d,lrd->l...r', wide_src, queries,
+                                precision=EXACT_FLOAT32, preferred_element_type=wide)
+            return jnp.einsum('l...r,...r->l...', dots_r, at_over,
+                              precision=EXACT_FLOAT32, preferred_element_type=wide)
+    else:
+        return None
+    per_source = []
+    for source in fixed:
+        wide_src = source.astype(wide)
+        inv = rms_statistics(wide_src, eps)[1][..., 0]
+        scored = dot_of(wide_src) * inv[None, ...]
+        if factor is not None:
+            scored = scored * factor
+        per_source.append(scored)
+    return jnp.stack(per_source, axis=-1)
+
+
 def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
                    valid: jax.Array | None, *, norm_eps: float, scaled: bool,
                    shifted_partial: bool = False, active_rows: int | None = None,
-                   interpret=None) -> jax.Array:
+                   fixed_scores: jax.Array | None = None, interpret=None) -> jax.Array:
     """Unified adapted anchored/mixture read on the shared tensor-core GEMM contraction (rows 17674, 17943,
-    18759): computes `(shares, normed)` via factored `mixed_sources.whole_adapter_inputs`, forms `low` via
-    `_adapted_low`, and dispatches multi-batch-row grouped anchored reads (`B > 1` with `bias`) through
-    `adapted_read.shifted` (`shares_matrix`) and all single-group, mixture, and per-token packed reads
-    through `adapted_read.packed_shifted`."""
+    18759, 18901): dispatches dense-epilogue multi-batch-row (`shifted`) and single-group/packed
+    (`packed_shifted`) reads through `adapted_read.adapted_shift_bound` (one forward without retained
+    `normed`, one L2-tiled pullback combining epilogue + scoring + RMSNorm + adapter-A gradients), and
+    falls through to `whole_adapter_inputs` + `packed_shifted` for sparse `TableMix.fold` walks."""
     from .kernels import adapted_read, mixed_sources
 
-    assert tables.adapter_b is not None  # an adapted read's (its caller's)
+    assert tables.adapter_a is not None and tables.adapter_b is not None  # an adapted read's (its caller's)
     leaf = _leaf(values[0])
     wide, compute = at_least_fp32(leaf.dtype), leaf.dtype
-    shares, normed = mixed_sources.whole_adapter_inputs(
-        values, at, tables.queries, starts=starts, bias=tables.bias, known=_known(tables, wide), valid=valid,
-        norm_eps=norm_eps, scaled=scaled, dtype=compute, axes=residual_axes(leaf), interpret=interpret)
-    low = _adapted_low(normed, at, tables, leaf).astype(compute)
     held = values[-1].state if shifted_partial else state
     batch_rows = _batch_rows(at, leaf)
     gpu_packed = mixed_sources.walks(values, interpret)
@@ -1036,26 +1087,22 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
         (batch_rows is not None and tables.bias is not None and (batch_rows > 1 or not gpu_packed))
         or (tables.bias is None and (not gpu_packed or not any(_is_partial(value) for value in values)))
     )
-    if use_shifted:
-        formed = tuple(_formed(value) for value in values)
-        shape, width = leaf.shape, leaf.shape[-1]
-        rows, rank = tables.adapter_b.shape[0], tables.adapter_b.shape[1]
-        if tables.bias is None:
-            betas = None
-        else:
-            weights = jnp.reshape(jnp.asarray(at, wide), (-1, rows))
-            betas = jnp.einsum('ar,rnd->and', weights, tables.bias.astype(wide))
-        shifted = adapted_read.shifted(
-            tuple(value.reshape(-1, width) for value in formed),
-            shares.reshape(-1, len(formed)), low.reshape(-1, rows * rank),
-            tables.adapter_b.reshape(rows * rank, width),
-            starts=starts if isinstance(starts, tuple) else jnp.asarray(starts, wide),
-            betas=betas, state=None if held is None else held.reshape(-1, width),
-            interpret_on_cpu=interpret is not None)
-        return shifted.reshape(shape)
-    return adapted_read.packed_shifted(
-        values, at, shares, starts, tables.bias, low, tables.adapter_b, state=held,
-        active_rows=active_rows, interpret=interpret)
+    if not use_shifted and adapted_read.uses_sparse_walk(
+            values, at, tables.bias, tables.adapter_b, starts=starts, state=held,
+            active_rows=active_rows, interpret=interpret):
+        shares, normed = mixed_sources.whole_adapter_inputs(
+            values, at, tables.queries, starts=starts, bias=tables.bias, known=_known(tables, wide),
+            valid=valid, norm_eps=norm_eps, scaled=scaled, dtype=compute, axes=residual_axes(leaf),
+            interpret=interpret, fixed_scores=fixed_scores)
+        low = _adapted_low(normed, at, tables, leaf).astype(compute)
+        return adapted_read.packed_shifted(
+            values, at, shares, starts, tables.bias, low, tables.adapter_b, state=held,
+            active_rows=active_rows, interpret=interpret)
+    return adapted_read.adapted_shift_bound(
+        values, at, state, starts, tables.queries, tables.bias, _known(tables, wide), valid,
+        tables.adapter_a, tables.adapter_b, fixed_scores, norm_eps=norm_eps, scaled=scaled,
+        shifted_partial=shifted_partial, use_shifted=use_shifted, active_rows=active_rows,
+        interpret=interpret)
 
 
 def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,

@@ -70,6 +70,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import (
     KEY_ROWS,
+    RotarySpec,
     _Backward,
     _dq_added,
     _query_tile_loaded,
@@ -84,15 +85,32 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     column_launches,
     k_working_bytes,
     launch_grid,
+    rotary_stage_columns,
+    rotary_stored,
     walk_streams,
 )
 from dew.nn.kernels.templates.hooks import Side
 
 
+def dkv_output_dtype(family: mosaic.Family, key_dtype, value_dtype, *, sole_writer: bool,
+                     rounded: bool, accurate: bool) -> tuple[jnp.dtype, jnp.dtype]:
+    """Direct `bf16` dK/dV outputs when one CTA owns each key head (`sole_writer`) on a placed fast
+    rounded launch with sub-tiled output staging, avoiding standalone f32->bf16 conversion fusions."""
+    if (sole_writer and rounded and not accurate and family.places_on_role
+            and not _stores_whole(family)
+            and jnp.dtype(key_dtype) == jnp.dtype(jnp.bfloat16)
+            and jnp.dtype(value_dtype) == jnp.dtype(jnp.bfloat16)):
+        return jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.bfloat16)
+    return jnp.dtype(jnp.float32), jnp.dtype(jnp.float32)
+
+
 def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
                      stages: int, columns: int = 1, tiled: bool = False, params: tuple = (),
                      logits: bool = True, dq_columns: int | None = None,
-                     stats: "_StatisticsLayout"
+                     stats: "_StatisticsLayout",
+                     out_dtypes: tuple[jnp.dtype, jnp.dtype] = (jnp.dtype(jnp.float32),
+                                                                jnp.dtype(jnp.float32)),
+                     key_rotary: RotarySpec | None = None
                      ) -> tuple[list, dict, list]:
     """Scoped shared-memory, stream, and post-walk allocations for `_dkv_launch`; `logits`, whether its walk
     streams its logits' queries beside its queries (`_Backward.streams_logits`); `stats`, the walk's
@@ -100,6 +118,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     `dq_columns`, a fused launch's dQ stage's columns (`fused_dq_columns`, its whole width where None)."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     split = split_queries(family)
+    dk_dtype, dv_dtype = out_dtypes
     # A family placing its products on a role keys first (`placed.KEYS`) holds one key block its compute
     # warpgroups walk in turn, each a whole slot of queries a step.
     holders, rows = ((1, block_q // consumers) if split else (1, block_q) if family.places_on_role
@@ -116,11 +135,13 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     keyed = any(kind is Kind.KEY for kind, _ in params)
     out_width, value_out = width // columns, value_width // columns
     if family.places_on_role and not whole:
-        out_width = value_out = stores.staged_columns(out_width, (jnp.float32,))
+        out_width = rotary_stage_columns(key_rotary, out_width, dk_dtype)
+        value_out = (out_width if value_width == width and dk_dtype == dv_dtype
+                     else stores.staged_columns(value_out, (dv_dtype,)))
     outputs = [] if split else [
-        family.staged_memory((holders, block_k if whole else max(block_q, block_k), out_width), jnp.float32),
-        *([] if value_width == width
-          else [family.staged_memory((holders, block_k, value_out), jnp.float32)]),
+        family.staged_memory((holders, block_k if whole else max(block_q, block_k), out_width), dk_dtype),
+        *([] if value_width == width and dk_dtype == dv_dtype
+          else [family.staged_memory((holders, block_k, value_out), dv_dtype)]),
         *family.vector_stage((holders * (key_copies(family, consumers) if keyed else 1), block_k),
                              jnp.float32)]
     after = outputs if stages_after_walks(family) else []
@@ -216,7 +237,10 @@ DQ_STRIP = 64
 
 def fused_dq_columns(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
                      stages: int, limit: int, columns: int = 1, tiled: bool = False, params: tuple = (),
-                     logits: bool = True, stats: "_StatisticsLayout", reduces: bool = False) -> int:
+                     logits: bool = True, stats: "_StatisticsLayout", reduces: bool = False,
+                     out_dtypes: tuple[jnp.dtype, jnp.dtype] = (jnp.dtype(jnp.float32),
+                                                                jnp.dtype(jnp.float32)),
+                     key_rotary: RotarySpec | None = None) -> int:
     """The columns a keys-first fused launch's consumers stage their dQ tiles' adds in
     (`_fused_dq_allocations`, `Family.added` adding a tile a strip at a time through a narrower stage): its
     whole width where its walk's scope at it fits `limit` bytes of shared memory, else `DQ_STRIP` (an H100's
@@ -225,14 +249,16 @@ def fused_dq_columns(family: mosaic.Family, config: BackwardTiles, width: int, v
     if not config.fused or family.places_on_role or width <= DQ_STRIP:
         return width
     allocations = _dkv_allocations(family, config, width, value_width, dtype, stages=stages, columns=columns,
-                                   tiled=tiled, params=params, logits=logits, dq_columns=width, stats=stats)
+                                   tiled=tiled, params=params, logits=logits, dq_columns=width, stats=stats,
+                                   out_dtypes=out_dtypes, key_rotary=key_rotary)
     reduced = reducing(family, config.consumers, reduces)
     whole = resources.shared_bytes(family, launch_scope(family, allocations, reduced))
     return width if whole <= limit else DQ_STRIP
 
 
 def dkv_launches(family: mosaic.Family, tiles: BackwardTiles, width: int, value_width: int, dtype, *,
-                 key_grads: int, folded: bool = False, **allocated) -> list[tuple]:
+                 key_grads: int, folded: bool = False, key_rotary: RotarySpec | None = None,
+                 **allocated) -> list[tuple]:
     """The dK/dV launches `MosaicBackward._scopes_with_bytes` prices and bounds, each `(False, family, tiles,
     allocations, summed)` (`dkv_allocations` at `allocated`, `_dkv_summed_allocations`): one, or a launch
     apart by output (`BackwardTiles.outputs`) each pass's, its streams what its products read alone."""
@@ -240,14 +266,19 @@ def dkv_launches(family: mosaic.Family, tiles: BackwardTiles, width: int, value_
                                      key_grads=key_grads)
     return [(False, each, tiles,
              dkv_allocations(each, tiles, width, value_width, dtype,
-                             stats=_statistics_layout(each, folded=folded), **allocated),
+                             stats=_statistics_layout(each, folded=folded),
+                             key_rotary=key_rotary if placed.DK in kept_outputs(each) else None,
+                             **allocated),
              summed)
             for each in placed.launch_walks(family, apart=tiles.outputs)]
 
 
 def dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
                     stages: int, limit: int | None = None, tiled: bool = False, params: tuple = (),
-                    logits: bool = True, stats: "_StatisticsLayout", reduces: bool = False
+                    logits: bool = True, stats: "_StatisticsLayout", reduces: bool = False,
+                    out_dtypes: tuple[jnp.dtype, jnp.dtype] = (jnp.dtype(jnp.float32),
+                                                               jnp.dtype(jnp.float32)),
+                    key_rotary: RotarySpec | None = None
                     ) -> tuple[list, dict, list]:
     """`_dkv_allocations` at `config`'s column shares and the dQ stage its walk takes within `limit` bytes of
     shared memory (the GPU in effect's block where None, `fused_dq_columns`): the launch's own and its
@@ -255,9 +286,11 @@ def dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, va
     limit = targets.shared_budget(generation.gpu_target()) if limit is None else limit
     dq_columns = fused_dq_columns(family, config, width, value_width, dtype, stages=stages, limit=limit,
                                   columns=config.columns, tiled=tiled, params=params, logits=logits,
-                                  stats=stats, reduces=reduces)
+                                  stats=stats, reduces=reduces, out_dtypes=out_dtypes,
+                                  key_rotary=key_rotary)
     return _dkv_allocations(family, config, width, value_width, dtype, stages=stages, columns=config.columns,
-                            tiled=tiled, params=params, logits=logits, dq_columns=dq_columns, stats=stats)
+                            tiled=tiled, params=params, logits=logits, dq_columns=dq_columns, stats=stats,
+                            out_dtypes=out_dtypes, key_rotary=key_rotary)
 
 
 def _exchange_opened(scoped: tuple) -> handoffs.PeerRef:
@@ -1030,11 +1063,14 @@ def _dkv_summed_allocations(family: mosaic.Family, config: BackwardTiles, width:
     return tuple(_summed_allocations(family, shape, config.consumers) for shape in shapes)
 
 
-def _summed_stored(family: mosaic.Family, sums: tuple, views: tuple, consumers: int) -> None:
+def _summed_stored(family: mosaic.Family, sums: tuple, views: tuple, consumers: int, *,
+                   dk_transform: Callable[[jax.Array], jax.Array] | None = None) -> None:
     """Reduce shared-key-block dK/dV/key-hook sums across `consumers` in fixed order and store once."""
     family.store_wait(0)
     for place, (value, view) in enumerate(zip(sums, views, strict=True)):
         def written(summed, stage, view=view, place=place):
+            if place == 0 and dk_transform is not None:
+                summed = dk_transform(summed)
             family.stored((summed if place < 2 else family.as_row(summed),), (view,), smem=stage)
 
         def total(stage, value=value, written=written, **scratch):
@@ -1059,7 +1095,9 @@ def _keys_last(arrays, kinds, *, transpose_kinds=TILED) -> tuple[jax.Array, ...]
 
 def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, name: str, *,
                 grid: tuple[int, int, int], grid_names: tuple[str, str, str], by_key: bool = False,
-                asymmetric: bool = False, tmem: int = 0):
+                asymmetric: bool = False, tmem: int = 0,
+                out_dtypes: tuple[jnp.dtype, jnp.dtype] = (jnp.dtype(jnp.float32),
+                                                           jnp.dtype(jnp.float32))):
     """Build the keys-first dK/dV `family.kernel` with `Counted` registers, cost, and model FLOPs; `tmem`, the
     tensor memory its walk allocates (its placed products', `MosaicBackward`'s `_LaunchScope.tmem`)."""
     _, queries, heads, width = query.shape
@@ -1067,9 +1105,10 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
     family, consumers, tiles = walk.program.family, walk.consumers, walk.program.tiles
     rows, keys = outputs.axis(query, 0), outputs.axis(key, 1)
     heads_of = outputs.axis(key, 2) if by_key else outputs.axis(query, 2)
-    dkv_shape = (rows, heads_of, keys) if head_first(family, jnp.float32) else (rows, keys, heads_of)
-    dk, dv = (outputs.output(jnp.float32, *dkv_shape, column_share(array, share))
-              for array, (_, share) in zip((key, value), shares, strict=True))
+    dk, dv = (
+        outputs.output(dt, *((rows, heads_of, keys) if head_first(family, dt) else (rows, keys, heads_of)),
+                       column_share(array, share))
+        for dt, array, (_, share) in zip(out_dtypes, (key, value), shares, strict=True))
     tile_walk = TileWalk((queries, keys_padded), (tiles.block_q, tiles.block_k),
                          holders(family, consumers), keyed=True,
                          common=family.feeds_itself or tiles.staged_logits or family.pairs_product)
@@ -1109,17 +1148,19 @@ def _reader_sized(walk: _Backward, width: int) -> dict:
 
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
-                score_params: tuple, drop: Dropout | None, scaled: jax.Array | None, *, walk: _Backward
+                score_params: tuple, drop: Dropout | None, scaled: jax.Array | None, *, walk: _Backward,
+                key_rotary: tuple | None = None
                 ) -> tuple[jax.Array, ...]:
     """Launch `_dkv_columns` across `walk.program.tiles.columns` and join column shares; `scaled`, the
     logits' queries by the power where its walk streams them (`_Backward.streams_logits`)."""
     name = "attention_dkv_fused" if walk.fused else "attention_dkv"
 
-    def launched(shares, col, at: _Backward = walk) -> tuple[jax.Array, ...]:
+    def launched(shares, col, at: _Backward = walk,
+                 rotary: tuple | None = key_rotary) -> tuple[jax.Array, ...]:
         stats = _statistics_layout(at.program.family, folded=at.folded)
         statistics = stats.operands(peak, total, anchor, delta, key_index)
-        return _dkv_columns(query, key, value, dout, statistics, spans, score_params, drop, scaled, walk=at,
-                            shares=shares, name=col, stats=stats)
+        return _dkv_columns(query, key, value, dout, statistics, spans, score_params, drop, scaled, rotary,
+                            walk=at, shares=shares, name=col, stats=stats)
 
     widths = (query.shape[-1], value.shape[-1])
     if not walk.program.tiles.outputs:
@@ -1127,9 +1168,11 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
     # Apart by output (`BackwardTiles.outputs`): its passes as every price reads them (`placed.launch_walks`),
     # dK's with its hook gradients and key sums, then dV's.
     whole = tuple((0, width) for width in widths)
-    passes = (dataclasses.replace(walk, program=dataclasses.replace(walk.program, family=each))
+    passes = (dataclasses.replace(walk, program=dataclasses.replace(walk.program, family=each),
+                                  key_rotary=walk.key_rotary if placed.DK in kept_outputs(each) else None)
               for each in placed.launch_walks(walk.program.family, apart=True))
-    keyed, valued = (launched(whole, f"{name}_{output}", each)
+    keyed, valued = (launched(whole, f"{name}_{output}", each,
+                              rotary=key_rotary if output == "keys" else None)
                      for each, output in zip(passes, ("keys", "values"), strict=True))
     return keyed[0], valued[1], *keyed[2:]
 
@@ -1382,8 +1425,8 @@ def _heads_walked(walk: _Backward, streams, views: tuple, step_of: Callable, hea
 
 @tuning.lowered_once(("walk", "shares", "name", "stats"))
 def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | None, score_params: tuple,
-                 drop: Dropout | None, scaled: jax.Array | None, *, walk: _Backward, shares: tuple, name: str,
-                 stats: _StatisticsLayout) -> tuple[jax.Array, ...]:
+                 drop: Dropout | None, scaled: jax.Array | None, key_rotary: tuple | None, *, walk: _Backward,
+                 shares: tuple, name: str, stats: _StatisticsLayout) -> tuple[jax.Array, ...]:
     """Keys-first dK/dV launch over column `shares` of its rows' `statistics` (`stats.operands`), its keys
     resident over their query tiles (`_dkv_step`): fp32 dK/dV a key head's (`walked_group`) or a query's."""
     _, queries, heads, width = query.shape
@@ -1400,9 +1443,11 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
     grid_shape = query.shape[0], key.shape[1] // pair
     group_dkv, walked, by_key = key_head_walks(family, kinds, group, grid_shape[0] * kv_heads * grid_shape[1],
                                                fused=walk.fused)
+    out_dtypes = dkv_output_dtype(family, key.dtype, value.dtype, sole_writer=by_key or heads == kv_heads,
+                                  rounded=walk.rounded, accurate=walk.accurate)
     scaled_in = None if program.tiles.staged_logits or scaled is None else head_layout(family, scaled)
     stored = _keys_last(score_params, kinds, transpose_kinds=keys_first_sides(family))
-    leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in))
+    leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in, key_rotary))
     tiled = any(kind in TILED for kind in graded)
     working = k_working_bytes(queries, width, value_width, query.dtype, dout.dtype, fused=walk.fused)
     grid, grid_names = launch_grid(family, kv_heads if by_key else heads, *grid_shape,
@@ -1410,9 +1455,10 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
     def body(*refs, streams, after=None):
         inputs, unflattened, outputs, held, (key_refs, tile_refs, band_refs) = _dkv_refs(
             refs, treedef, len(leaves), graded, groups, stats=stats, split=split,
-            widths=value_width == width, fused=walk.fused, after=after is not None,
-            vectors=family.stages_vectors, unioned=_stores_whole(family) and not split and after is None)
-        spans_of, score_refs, drop_of, l_ref = unflattened
+            widths=value_width == width and out_dtypes[0] == out_dtypes[1], fused=walk.fused,
+            after=after is not None, vectors=family.stages_vectors,
+            unioned=_stores_whole(family) and not split and after is None)
+        spans_of, score_refs, drop_of, l_ref, k_rotary_refs = unflattened
         banded = tuple(zip(band_refs, [origins for origins, kind in zip(band_paired(score_refs, kinds), kinds,
                                                                         strict=True) if kind is Kind.BAND],
                            strict=True)) if band_refs else ()
@@ -1471,9 +1517,13 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
                 family.turn(stage[2], consumers, arrive=False)
             if split:
                 return (dk, dv, *key_sums)
+            if dk is not None and not (family.places_on_role and index):
+                dk = rotary_stored(family, dk, walk.key_rotary, k_rotary_refs, row, k_first,
+                                   share_first=shares[0][0])
             _consumer_stored(family, (dk, dv, *key_sums), (dk_ref, dv_ref, key_refs), (row, head, k_first),
                              (out_smem, dv_smem, rows_smem), after, index=index, shares=shares,
-                             widths=value_width == width, keys=key.shape[1], block_k=block_k)
+                             widths=value_width == width and out_dtypes[0] == out_dtypes[1],
+                             keys=key.shape[1], block_k=block_k)
             return None
         return _keys_first_roles(walk, consumer, streams_opened, (views, viewed), (head * walked, passes),
                                  streamed, ring, resident=(k_smem, v_smem, k_loaded, v_loaded),
@@ -1482,21 +1532,29 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
     scoped, allocated, after = dkv_allocations(
         family, program.tiles, width, value_width, query.dtype, stages=stages, tiled=tiled,
         params=param_types(map(Side, score_params, kinds)), logits=walk.streams_logits,
-        stats=stats, reduces=walk.reduces)
+        stats=stats, reduces=walk.reduces, out_dtypes=out_dtypes, key_rotary=walk.key_rotary)
     products = placed_scratch(family, block_q, query.dtype, dq_widths(family, width, block_q) if walk.fused
                               else (), tuple(share for _, share in shares))
     def entry(*refs):
         summed = family.scoped(functools.partial(body, *refs), *scoped, streams=allocated,
                                after_walks=tuple(after), **products)
         if summed is not None:
-            grads, outputs = _dkv_ref_boundary(
-                refs, stats=stats, leaves=len(leaves), fused=walk.fused, groups=groups)[3:5]
+            _, leaf_refs, _, grads, outputs, _ = _dkv_ref_boundary(
+                refs, stats=stats, leaves=len(leaves), fused=walk.fused, groups=groups)
+            k_rotary_refs = treedef.unflatten(leaf_refs)[-1]
+            dk_transform = None
+            if walk.key_rotary is not None and k_rotary_refs is not None:
+                row, _ = batch_head(family, kv_heads if by_key else heads, grid, grid_names)
+                k_first = family.program_index("k_tiles") * block_k
+
+                def dk_transform(val, r=row, k0=k_first, kr=k_rotary_refs):
+                    return rotary_stored(family, val, walk.key_rotary, kr, r, k0, share_first=shares[0][0])
             _summed_stored(family, summed, _shared_views(
                 family, outputs, grads, graded, block_k, heads=kv_heads if by_key else heads, grid=grid,
-                grid_names=grid_names), consumers)
+                grid_names=grid_names), consumers, dk_transform=dk_transform)
     launch = _dkv_kernel(walk, entry, query, key, value, dout, shares, name, grid=grid, grid_names=grid_names,
                          by_key=by_key, asymmetric=group_dkv,
-                         tmem=family.product_columns(products.get("products")))
+                         tmem=family.product_columns(products.get("products")), out_dtypes=out_dtypes)
     return _dkv_launched(walk, launch, (query, key, value, dout, *statistics, *leaves), graded, buffers,
                          groups, query_first=query_first, dq_shape=query.shape,
                          dkv_heads=kv_heads if by_key else heads)

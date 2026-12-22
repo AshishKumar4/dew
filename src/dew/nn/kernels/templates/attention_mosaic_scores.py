@@ -7,6 +7,7 @@ import dataclasses
 import functools
 from collections.abc import Callable
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -23,6 +24,9 @@ from dew.nn.kernels.templates import (
     placed,
     resources,
     rings,
+    stores,
+    swizzling,
+    walks,
 )
 from dew.nn.kernels.templates.attention import DQ_GRADS, LOG2E, Draw, Kind, by_power
 from dew.nn.kernels.templates.attention_backward_algebra import (
@@ -59,7 +63,184 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters
 from dew.nn.precision import scalar_power2
 
+if TYPE_CHECKING:
+    from dew.nn.rope import RotaryPullback
+
 KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
+
+
+@dataclasses.dataclass(frozen=True)
+class RotarySpec:
+    """Static geometry and scale of a backward inverse-RoPE store transform (`rotary_spec`)."""
+
+    start: int
+    count: int
+    scale: float = 1.0
+
+
+def rotary_spec(pullback: "RotaryPullback | None", width: int) -> RotarySpec | None:
+    """Resolve `pullback` against logical head width `width`, or None when absent or out of range."""
+    if pullback is None or pullback.count <= 0:
+        return None
+    start = 0 if pullback.span == "leading" else width - 2 * pullback.count
+    if start < 0 or start + 2 * pullback.count > width:
+        return None
+    return RotarySpec(start, pullback.count, pullback.scale)
+
+
+def pad_rotary(angles: tuple[jax.Array, jax.Array] | None, padded_tokens: int
+               ) -> tuple[jax.Array, jax.Array] | None:
+    """Pad `(cos, sin)` `[B or 1, T, 1, P]` along axis 1 to `padded_tokens`."""
+    if angles is None:
+        return None
+    cos, sin = angles
+    pad = padded_tokens - cos.shape[1]
+    if pad <= 0:
+        return cos, sin
+    spec = ((0, 0), (0, pad), (0, 0), (0, 0))
+    return jnp.pad(cos, spec), jnp.pad(sin, spec)
+
+
+def rotary_stage_columns(spec: RotarySpec | None, share_width: int, dtype) -> int:
+    """SMEM staging column width for a placed store applying `spec` (`owns_rotary`, `_dkv_allocations`)."""
+    stage = stores.staged_columns(share_width, (dtype,))
+    if spec is None:
+        return stage
+    tile = min(stage, swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, stage)))
+    if (spec.count < tile and spec.count >= 16 and spec.count & (spec.count - 1) == 0
+            and stage % spec.count == 0):
+        return spec.count
+    return stage
+
+
+def owns_rotary(spec: RotarySpec | None, family: mosaic.Family, share: tuple[int, int], *,
+                smem_dtype=jnp.float32, stage_columns: int | None = None) -> bool:
+    """Whether a GPU backward store over logical column slice `share` owns every rotated pair of `spec`
+    (or is disjoint from them) and aligns with `family`'s store tiling."""
+    if spec is None or not family.budgets_registers:
+        return False
+    share_first, share_width = share
+    share_end = share_first + share_width
+    rot_start, rot_end = spec.start, spec.start + 2 * spec.count
+    disjoint = rot_end <= share_first or rot_start >= share_end
+    if not disjoint and not (share_first <= rot_start and rot_end <= share_end):
+        return False
+    if family.places_on_role:
+        if isinstance(family, placed.Tcgen05Walked) and family.staged_lefts:
+            unit = swizzling.swizzle_columns(smem_dtype, swizzling.SWIZZLE_BYTES)
+            return spec.start % unit == 0 and spec.count % unit == 0
+        stage = (rotary_stage_columns(spec, share_width, smem_dtype) if stage_columns is None
+                 else stage_columns)
+        tile = min(stage, swizzling.swizzle_columns(smem_dtype, swizzling.swizzle_for(smem_dtype, stage)))
+        return spec.start % tile == 0 and spec.count % tile == 0
+    unit = family.sliced_columns
+    return spec.start % unit == 0 and spec.count % unit == 0
+
+
+def rotary_register_tile(family: mosaic.Family, tile: jax.Array, spec: RotarySpec, cos_ref, sin_ref,
+                         row, first_pos, *, share_first: int = 0) -> jax.Array:
+    """Apply exact fp32 inverse RoPE + scale to register tile `[rows, share_width]` before store."""
+    width = tile.shape[1]
+    rot_start, count, scale = spec.start, spec.count, spec.scale
+    rot_end = rot_start + 2 * count
+    if rot_end <= share_first or rot_start >= share_first + width:
+        return tile if scale == 1.0 else tile * jnp.float32(scale)
+    local = rot_start - share_first
+    rows = tile.shape[0]
+    c_row = row if cos_ref.shape[0] > 1 else 0
+    first = tile[:, local:local + count]
+    second = tile[:, local + count:local + 2 * count]
+    c = family.tile_of(cos_ref.at[c_row, pl.ds(first_pos, rows), 0, :]).astype(jnp.float32)
+    first_c, second_c = first * c, second * c
+    s = family.tile_of(sin_ref.at[c_row, pl.ds(first_pos, rows), 0, :]).astype(jnp.float32)
+    out_first = first_c + second * s
+    out_second = second_c - first * s
+    parts = [part for part in (tile[:, :local], out_first, out_second, tile[:, local + 2 * count:])
+             if part.shape[1]]
+    out = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
+    return out if scale == 1.0 else out * jnp.float32(scale)
+
+
+def rotary_kept(family: mosaic.Family, kept: walks.Kept, spec: RotarySpec, cos_ref, sin_ref, row,
+                first_pos, *, share_first: int = 0) -> walks.Kept:
+    """Attach exact fp32 inverse RoPE + scale to a placed TMEM `walks.Kept` store (either per read-out chunk
+    for `acc.whole is None`, or in-place on staged SMEM in `WGMMA` chunks for `acc.whole is not None`)."""
+    acc = kept.acc
+    start, count, scale = spec.start, spec.count, spec.scale
+    rows = acc.shape[0]
+    c_row = row if cos_ref.shape[0] > 1 else 0
+    if acc.whole is not None:
+        home = family.prologue_home
+        local = start - share_first
+
+        def stage_transform(smem) -> None:
+            unit = swizzling.swizzle_columns(smem.dtype, swizzling.SWIZZLE_BYTES)
+            if 0 <= local and local + 2 * count <= smem.shape[1]:
+                for off in range(0, count, unit):
+                    c_col = pl.ds(off, unit)
+                    first = family.tile_of(smem.at[:, pl.ds(local + off, unit)],
+                                           home.layout).astype(jnp.float32)
+                    second = family.tile_of(smem.at[:, pl.ds(local + count + off, unit)],
+                                            home.layout).astype(jnp.float32)
+                    c = family.tile_of(cos_ref.at[c_row, pl.ds(first_pos, rows), 0, c_col],
+                                       home.layout).astype(jnp.float32)
+                    first_c, second_c = first * c, second * c
+                    s = family.tile_of(sin_ref.at[c_row, pl.ds(first_pos, rows), 0, c_col],
+                                       home.layout).astype(jnp.float32)
+                    out_first = first_c + second * s
+                    out_second = second_c - first * s
+                    if scale != 1.0:
+                        out_first = out_first * jnp.float32(scale)
+                        out_second = out_second * jnp.float32(scale)
+                    smem[:, pl.ds(local + off, unit)] = out_first.astype(smem.dtype)
+                    smem[:, pl.ds(local + count + off, unit)] = out_second.astype(smem.dtype)
+            if scale != 1.0:
+                for col in range(0, smem.shape[1], unit):
+                    if not (local <= col < local + 2 * count):
+                        val = family.tile_of(smem.at[:, pl.ds(col, unit)], home.layout).astype(jnp.float32)
+                        smem[:, pl.ds(col, unit)] = (val * jnp.float32(scale)).astype(smem.dtype)
+
+        return kept.with_staged(stage_transform)
+
+    def transform(value: jax.Array, column: int) -> jax.Array:
+        width_chunk = value.shape[1]
+        logical = share_first + column
+        if start <= logical < start + count:
+            c_col = pl.ds(logical - start, width_chunk)
+            c = family.tile_of(cos_ref.at[c_row, pl.ds(first_pos, rows), 0, c_col],
+                               layout=kept.layout).astype(jnp.float32)
+            base = value * c
+            partner = family.read(acc, first=column + count, columns=width_chunk)
+            s = family.tile_of(sin_ref.at[c_row, pl.ds(first_pos, rows), 0, c_col],
+                               layout=kept.layout).astype(jnp.float32)
+            out = base + partner * s
+        elif start + count <= logical < start + 2 * count:
+            c_col = pl.ds(logical - start - count, width_chunk)
+            c = family.tile_of(cos_ref.at[c_row, pl.ds(first_pos, rows), 0, c_col],
+                               layout=kept.layout).astype(jnp.float32)
+            base = value * c
+            partner = family.read(acc, first=column - count, columns=width_chunk)
+            s = family.tile_of(sin_ref.at[c_row, pl.ds(first_pos, rows), 0, c_col],
+                               layout=kept.layout).astype(jnp.float32)
+            out = base - partner * s
+        else:
+            out = value
+        return out if scale == 1.0 else out * jnp.float32(scale)
+
+    return kept.scaled(transform)
+
+
+def rotary_stored(family: mosaic.Family, value, spec: RotarySpec | None, rotary_refs: tuple | None,
+                  row, first_pos, *, share_first: int = 0):
+    """Apply `spec` to a finalized backward sum (`walks.Kept` or register tile) when `spec` and
+    `rotary_refs` are present."""
+    if spec is None or rotary_refs is None:
+        return value
+    cos_ref, sin_ref = rotary_refs
+    if isinstance(value, walks.Kept):
+        return rotary_kept(family, value, spec, cos_ref, sin_ref, row, first_pos, share_first=share_first)
+    return rotary_register_tile(family, value, spec, cos_ref, sin_ref, row, first_pos,
+                                share_first=share_first)
 
 
 def column_launches(columns: int, widths: tuple[int, ...], name: str,
@@ -134,6 +315,10 @@ class _Backward:
     """Its queries as the call took them, not by its power (`spec.prescale`): each score taken by the power
     where it is scaled (`unscaled_factor`, in the folded form's multiplier), its dK of them as it is, so no
     pass over the queries runs ahead of the launch (`prescaled_queries`') nor any in it (`scaled`')."""
+    query_rotary: RotarySpec | None = None
+    """Optional inverse-RoPE + scale pullback fused into a split `attention_dq` store."""
+    key_rotary: RotarySpec | None = None
+    """Optional inverse-RoPE + scale pullback fused into a `dK` backward store."""
 
     def registers(self, *, dq: bool) -> int | None:
         if self.registered is None or not self.program.family.budgets_registers:

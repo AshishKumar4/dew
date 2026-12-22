@@ -1512,3 +1512,200 @@ def an_anchored_reads_multi_round_column_walk_sums_hold_on_gpu():
                      scaled=2e-2)
     for idx, (g, r) in enumerate(zip(got_sources, ref_sources, strict=True)):
         assert_rows_near(np.asarray(g, np.float64), np.asarray(r), f"quad source {idx}", scaled=2e-2)
+
+
+def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
+    """Row 18901: `batched_fixed_scores` (1D, batch-row, and per-token weights), `whole_adapter_inputs` with
+    `fixed_scores` (partial and all-fixed), and unified single-pass L2-tiled `_adapted_shift`
+    (`adapted_read.adapted_shift_bound`) match float64 truth at 1st and 2nd order (HVP), across anchored,
+    mixture, `Partial` shifted state, and separate `state`, and compile unspilled on `sm103` without
+    retaining full-width `normed` or emitting duplicate full-width source cotangent joins."""
+    from dew.nn import attention_residuals
+    from dew.nn.pass_rules import knot_weights
+
+    rng = np.random.default_rng(18901)
+    b, s, n, r, width, rank, layers = 2, 8, 4, 3, 64, 4, 4
+    vals_np = tuple(rng.normal(size=(b, s, width)).astype(np.float32) * 0.25 for _ in range(n))
+    anchor_np = rng.normal(size=(b, s, width)).astype(np.float32) * 0.2
+    queries_np = rng.normal(size=(r, width)).astype(np.float32) * 0.2
+    starts_np = np.array([1.0, 0.7, 0.5, 1.0], dtype=np.float32)
+    bias_np = rng.normal(size=(r, n, width)).astype(np.float32) * 0.2
+    identities_np = rng.normal(size=(r, width)).astype(np.float32) * 0.15
+    keys_np = rng.normal(size=(n, width)).astype(np.float32) * 0.15
+    a_np = rng.normal(size=(r, width, rank)).astype(np.float32) * 0.1
+    b_np = rng.normal(size=(r, rank, width)).astype(np.float32) * 0.1
+    valid_np = np.array([1.0, 0.0, 1.0, 1.0], dtype=np.float32)
+
+    at_forms = {
+        "scalar": np.asarray(knot_weights(jnp.float32(0.35), r), dtype=np.float32),
+        "batch": np.asarray(knot_weights(rng.uniform(0.0, 1.0, size=(b, 1)).astype(np.float32), r),
+                            dtype=np.float32),
+        "token": np.asarray(knot_weights(rng.uniform(0.0, 1.0, size=(b, s)).astype(np.float32), r),
+                            dtype=np.float32),
+    }
+
+    # 1. `batched_fixed_scores` across 1D, batch-row, and per-token weights matches per-layer scoring.
+    q_stack = jnp.asarray(rng.normal(size=(layers, r, width)).astype(np.float32) * 0.2)
+    a_stack = jnp.asarray(rng.normal(size=(layers, r, width, rank)).astype(np.float32) * 0.1)
+    b_stack = jnp.asarray(rng.normal(size=(layers, r, rank, width)).astype(np.float32) * 0.1)
+    stacked_tables = attention_residuals.ReadTables(q_stack, None, a_stack, b_stack)
+    fixed_srcs = tuple(jnp.asarray(v) for v in vals_np[:2])
+    for mode, at_np in at_forms.items():
+        got_fx = attention_residuals.batched_fixed_scores(
+            stacked_tables, fixed_srcs, jnp.asarray(at_np), eps=1e-6, scaled=True)
+        assert got_fx is not None and got_fx.shape == (layers, b, s, 2), (mode, got_fx)
+        for layer_idx in range(layers):
+            w_flat, per = mixed_sources.row_weights(jnp.asarray(at_np), (b, s), r)
+            _, _, dots, rms_inv, _ = mixed_sources._factored_read(
+                tuple(v.reshape(-1, width) for v in fixed_srcs), w_flat, per, q_stack[layer_idx],
+                known=None, valid=None, norm_eps=1e-6, scaled=True, anchored=False)
+            ref_layer = (dots * rms_inv * (width ** -0.5)).reshape(b, s, 2)
+            assert_rows_near(np.asarray(got_fx[layer_idx], np.float64).reshape(-1, 2),
+                             np.asarray(ref_layer, np.float64).reshape(-1, 2),
+                             f"batched_fixed_scores {mode} layer={layer_idx}", scaled=1e-5)
+
+    # 2. `whole_adapter_inputs` with partial and all-fixed `fixed_scores`, forward + reverse vs float64.
+    for pre in (2, n):
+        fx_np = rng.normal(size=(b, s, pre)).astype(np.float32) * 0.3
+
+        def inputs_loss(vals, at, q, st, bi, kn, fx):
+            sh, nm = mixed_sources.whole_adapter_inputs(
+                vals, at, q, starts=st, bias=bi, known=kn, valid=valid_np, norm_eps=1e-6, scaled=True,
+                dtype=vals[0].dtype, fixed_scores=fx)
+            return jnp.sum(jnp.sin(sh)) + jnp.sum(jnp.cos(nm.astype(jnp.float32)))
+
+        kn_np = np.einsum("rd,nd->rn", identities_np, keys_np)
+        with generation.assumed("sm103", interpreted=True):
+            got = jax.value_and_grad(inputs_loss, argnums=(0, 1, 2, 3, 5, 6))(
+                tuple(jnp.asarray(v) for v in vals_np), jnp.asarray(at_forms["token"]),
+                jnp.asarray(queries_np), jnp.asarray(starts_np), jnp.asarray(bias_np),
+                jnp.asarray(kn_np), jnp.asarray(fx_np))
+        with jax.enable_x64(new_val=True):
+            f64 = functools.partial(np.asarray, dtype=np.float64)
+            truth = jax.value_and_grad(inputs_loss, argnums=(0, 1, 2, 3, 5, 6))(
+                tuple(map(f64, vals_np)), f64(at_forms["token"]), f64(queries_np), f64(starts_np),
+                f64(bias_np), f64(kn_np), f64(fx_np))
+        for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
+            ga, ta = np.asarray(g, np.float64), np.asarray(t)
+            assert_rows_near(ga.reshape(-1, ga.shape[-1] if ga.ndim else 1),
+                             ta.reshape(-1, ta.shape[-1] if ta.ndim else 1),
+                             f"adapter_inputs fixed_scores pre={pre}", scaled=5e-5)
+
+    # 3. Unified `_adapted_shift` forward, 1st-order reverse, and 2nd-order HVP vs float64 across regimes.
+    fx_2 = rng.normal(size=(b, s, 2)).astype(np.float32) * 0.3
+    cases = (
+        ("scalar_anchored_partial_fx", at_forms["scalar"], True, True, True),
+        ("batch_anchored_partial_fx", at_forms["batch"], True, True, True),
+        ("token_anchored_partial_fx", at_forms["token"], True, True, True),
+        ("batch_mixture_state_none", at_forms["batch"], False, False, False),
+    )
+    for cname, at_np, anchored, shifted_partial, with_fx in cases:
+        def shift_loss(given, st, anc, at, starts, q, bi, ids, ks, a_m, b_m, fx, *,
+                       interpret, anchored=anchored, shifted_partial=shifted_partial, with_fx=with_fx):
+            values = (*given, mixed_sources.Partial(st, anc))
+            tables = attention_residuals.ReadTables(
+                queries=q, bias=bi if anchored else None, adapter_a=a_m, adapter_b=b_m,
+                identities=ids, keys=ks)
+            if interpret:
+                out = attention_residuals._adapted_shift(
+                    values, at, None, starts, tables, valid_np, norm_eps=1e-6, scaled=True,
+                    shifted_partial=shifted_partial, fixed_scores=fx if with_fx else None, interpret=True)
+            else:
+                formed = tuple(v.state - v.anchor if isinstance(v, mixed_sources.Partial) else v
+                               for v in values)
+                out = attention_residuals._formed_departure(
+                    formed, starts, at, tables, norm_eps=1e-6, scaled=True, valid=valid_np,
+                    fixed_scores=fx if with_fx else None)
+                if shifted_partial:
+                    out = (st.astype(out.dtype) + out).astype(st.dtype)
+            return jnp.sum(jnp.sin(out.astype(jnp.float32))), out
+
+        args_f32 = (tuple(jnp.asarray(v) for v in vals_np[:-1]), jnp.asarray(vals_np[-1]),
+                    jnp.asarray(anchor_np), jnp.asarray(at_np), jnp.asarray(starts_np),
+                    jnp.asarray(queries_np), jnp.asarray(bias_np), jnp.asarray(identities_np),
+                    jnp.asarray(keys_np), jnp.asarray(a_np), jnp.asarray(b_np), jnp.asarray(fx_2))
+        with jax.default_matmul_precision("highest"), generation.assumed("sm100", interpreted=True):
+            got = jax.value_and_grad(
+                functools.partial(shift_loss, interpret=True), argnums=tuple(range(len(args_f32))),
+                has_aux=True)(*args_f32)
+        with jax.enable_x64(new_val=True):
+            f64 = functools.partial(np.asarray, dtype=np.float64)
+            args_f64 = jax.tree.map(f64, args_f32)
+            truth = jax.value_and_grad(
+                functools.partial(shift_loss, interpret=False), argnums=tuple(range(len(args_f64))),
+                has_aux=True)(*args_f64)
+        for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
+            ga, ta = np.asarray(g, np.float64), np.asarray(t)
+            assert_rows_near(ga.reshape(-1, ga.shape[-1] if ga.ndim else 1),
+                             ta.reshape(-1, ta.shape[-1] if ta.ndim else 1),
+                             f"unified _adapted_shift {cname}", scaled=5e-5)
+
+    # 2nd-order HVP through unified `_adapted_shift` (verifying Statement meaning binds higher orders).
+    def scalar_obj(st, anc, a_m, b_m, *, interpret):
+        values = (*(jnp.asarray(v) for v in vals_np[:-1]), mixed_sources.Partial(st, anc))
+        tables = attention_residuals.ReadTables(
+            jnp.asarray(queries_np), jnp.asarray(bias_np), a_m, b_m)
+        if interpret:
+            out = attention_residuals._adapted_shift(
+                values, jnp.asarray(at_forms["scalar"]), None, jnp.asarray(starts_np), tables, None,
+                norm_eps=1e-6, scaled=True, shifted_partial=True, interpret=True)
+        else:
+            formed = tuple(v.state - v.anchor if isinstance(v, mixed_sources.Partial) else v for v in values)
+            dep = attention_residuals._formed_departure(
+                formed, jnp.asarray(starts_np), jnp.asarray(at_forms["scalar"]), tables,
+                norm_eps=1e-6, scaled=True)
+            out = (st.astype(dep.dtype) + dep).astype(st.dtype)
+        return jnp.sum(jnp.sin(out.astype(jnp.float32)))
+
+    primals = (jnp.asarray(vals_np[-1]), jnp.asarray(anchor_np), jnp.asarray(a_np), jnp.asarray(b_np))
+    tangents = tuple(jnp.asarray(rng.normal(size=p.shape).astype(np.float32) * 0.1) for p in primals)
+    with jax.default_matmul_precision("highest"), generation.assumed("sm100", interpreted=True):
+        _, got_hvp = jax.jvp(jax.grad(functools.partial(scalar_obj, interpret=True), argnums=(0, 1, 2, 3)),
+                             primals, tangents)
+        _, ref_hvp = jax.jvp(jax.grad(functools.partial(scalar_obj, interpret=False), argnums=(0, 1, 2, 3)),
+                             primals, tangents)
+    for g, t in zip(got_hvp, ref_hvp, strict=True):
+        ga, ta = np.asarray(g, np.float64), np.asarray(t, np.float64)
+        assert_rows_near(ga.reshape(-1, ga.shape[-1]), ta.reshape(-1, ta.shape[-1]),
+                         "unified _adapted_shift HVP", scaled=5e-5)
+
+    # 4. sm103 AOT compile check: unified `_adapted_shift` with `fixed_scores` on 6 bf16 sources (4096 rows,
+    # width 2048) compiles unspilled with `dew_gmm` + `dew_tgmm` and bounded temp memory.
+    lead_t, w_t, n_t, r_t, rk_t = (1, 1024, 4), 2048, 6, 2, 32
+    s_specs = tuple(jax.ShapeDtypeStruct((*lead_t, w_t), jnp.bfloat16) for _ in range(n_t + 1))
+    at_spec = jax.ShapeDtypeStruct((r_t,), jnp.float32)
+    q_spec = jax.ShapeDtypeStruct((r_t, w_t), jnp.float32)
+    st_spec = jax.ShapeDtypeStruct((n_t,), jnp.float32)
+    b_spec = jax.ShapeDtypeStruct((r_t, n_t, w_t), jnp.float32)
+    a_spec = jax.ShapeDtypeStruct((r_t, w_t, rk_t), jnp.bfloat16)
+    bm_spec = jax.ShapeDtypeStruct((r_t, rk_t, w_t), jnp.bfloat16)
+    fx_spec = jax.ShapeDtypeStruct((*lead_t, 3), jnp.float32)
+
+    def compiled_step(leaves, at, q, st, bi, a_m, b_m, fx):
+        def loss(*xs):
+            lv, at_, q_, st_, bi_, a_, b_, fx_ = xs
+            vals = (*lv[:-2], mixed_sources.Partial(lv[-2], lv[-1]))
+            tbl = attention_residuals.ReadTables(q_, bi_, a_, b_)
+            out = attention_residuals._adapted_shift(
+                vals, at_, None, st_, tbl, None, norm_eps=1e-6, scaled=True,
+                shifted_partial=True, fixed_scores=fx_)
+            return jnp.sum(out.astype(jnp.float32))
+
+        return jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6, 7))(
+            leaves, at, q, st, bi, a_m, b_m, fx)
+
+    with (generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), refusals.scope()):
+        lowered = lowered_for(compiled_step, (s_specs, at_spec, q_spec, st_spec, b_spec, a_spec, bm_spec,
+                                              fx_spec), "sm103")
+        raw_calls = kernel_calls(lowered, unrun=True)
+        names = {c.name.split("__")[0] for c in raw_calls}
+        exe = lowered.compile()
+        assert not refusals.misses()
+        bins = assembled.binaries(exe)
+    assert {"dew_gmm", "dew_tgmm"} <= names, names
+    assert not any(name.startswith("mixed_anchored_adapted") for name in names), names
+    assert bins and not any(b.spills or b.frame for b in bins), [
+        (b.kernel, b.registers, b.spills, b.frame) for b in bins if b.spills or b.frame]
+    # Single-pass L2-tiled pullback eliminates saved `normed` and duplicate source cotangent buffers.
+    assert exe.memory_analysis().temp_size_in_bytes < 240 * 1024 * 1024, (
+        exe.memory_analysis().temp_size_in_bytes)

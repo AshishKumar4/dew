@@ -45,10 +45,6 @@ VALUE = jnp.dtype(jnp.float32)
 """The dtype a term's value is priced at where the e-graph holds none (a leaf's and a product's are their
 own): a vector lane's fp32, as `LANE_BYTES` keeps it."""
 
-CUBLAS_PADDING: tuple[tuple[tuple[int, int], np.dtype, int], ...] = (
-    ((7, 0), np.dtype(np.int8), 4), ((7, 0), np.dtype(np.float16), 8), ((8, 0), jnp.dtype(jnp.bfloat16), 8))
-"""XLA's padding of a product cuBLAS runs (`CublasPadForGemms`'s `CublasPaddingRequirements`)."""
-
 LANE_BYTES = 4
 """The bytes a reduction's result element takes in what XLA's fusion keeps on chip: a vector lane's,
 32 bits, the width a TPU's vector unit reduces in."""

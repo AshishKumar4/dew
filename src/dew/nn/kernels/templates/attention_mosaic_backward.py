@@ -50,7 +50,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     score_places,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters
-from dew.nn.kernels.templates.attention_mosaic_scores import _Backward, folds
+from dew.nn.kernels.templates.attention_mosaic_scores import RotarySpec, _Backward, folds, pad_rotary
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.precision import correctly_rounded_divide
 
@@ -98,7 +98,9 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                      prescale: float, spec: algebra.Forward, accurate: bool, tiles: BackwardTiles,
                      family: mosaic.Family, interpret: bool, drop: Dropout | None = None,
                      rounded: bool = True, registered: BackwardRegisters | None = None,
-                     certify: bool = False, query_only: bool = False, bits: jax.Array | None = None):
+                     certify: bool = False, query_only: bool = False, bits: jax.Array | None = None,
+                     query_rotary: RotarySpec | None = None, key_rotary: RotarySpec | None = None,
+                     query_angles: tuple | None = None, key_angles: tuple | None = None):
     """Run fused (`_coop_launch`/`_fused_launch`/`_dkv_launch`) or split (`_dq_launch` + `dq_finish` +
     `_dkv_launch`) Mosaic backward launches and return the gradient tuple for `attention.gradients`; `bits`
     a call's packed keys (`KeySpans.bits`, padded as its queries are)."""
@@ -125,7 +127,7 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                                                differentiated=True)
     walk = _Backward(program, spec, accurate, tiles.consumers, interpret, tiles.fused, score_kinds,
                      approx_math, score_places(hooks), drop is not None, hook_reduces(hooks), rounded,
-                     registered, query_only=query_only)
+                     registered, query_only=query_only, query_rotary=query_rotary, key_rotary=key_rotary)
     padded = PaddedCall(query, key, value, start, end, query_ids, key_ids, (), (), query.shape[1], spec.keys,
                         bits=bits)
     spans = _spans_of(spec, padded, tiles.block_q, tiles.block_k, family, readers=not query_only,
@@ -157,7 +159,7 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                 rows, logits = (folded[0], folded[0], folded[1], folded[1]), None
                 dkv_walk = dataclasses.replace(dkv_walk, folded=True, unscaled_logits=True)
             dq, dk, dv = _dkv_launch(query, key, value, dout, *rows, chosen, dkv_spans, score_params, drop,
-                                     logits, walk=dkv_walk)
+                                     logits, walk=dkv_walk, key_rotary=key_angles)
         else:
             row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
             # The folded fast form where its walk takes it, on the queries as the call took them, the power in
@@ -170,10 +172,11 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                                              unscaled_logits=folded is not None and prescale != 1.0)
             if tiles.shared_keys:
                 dq, dk, dv = _coop_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
-                                          chosen, spans, walk=fused_walk)
+                                          chosen, spans, walk=fused_walk, key_rotary=key_angles)
             else:
                 dq, dk, dv = _fused_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
-                                           chosen, spans, drop, folded, walk=fused_walk)
+                                           chosen, spans, drop, folded, walk=fused_walk,
+                                           key_rotary=key_angles)
         mass = (jnp.ones_like(delta) if anchor_value is None
                 else gradient.split_mass(own, others_total, forward_total, shift))
         # The forward's D, no refinement of it, so nothing a rounding lost (`gradient.dq_finish`).
@@ -183,7 +186,8 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
     # program reads them for their logits alone.
     scaled = by_power(query, prescale)
     dq_sum, keyed, rows = _dq_launch(scaled, key, value, queried, maximum, forward_total,
-                                     anchor, delta, chosen, spans, score_params, drop, walk=walk)
+                                     anchor, delta, chosen, spans, score_params, drop, walk=walk,
+                                     query_rotary=query_angles)
     if query_only and not accurate:
         _, ratio = gradient.dq_denominator(forward_total, state_total, rows[0])
         return (dq_sum[..., :width] * jnp.swapaxes(ratio, 1, 2)[..., None],)
@@ -202,7 +206,8 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
     dkv_spans, dkv_walk = key_gradient_walk()
     row_peak, inv_denom, dkv_walk = _row_stats(dkv_walk, maximum, denominator)
     dk, dv, *key_tile = _dkv_launch(query, key, value, dout, row_peak, inv_denom, anchor, refined, chosen,
-                                    dkv_spans, score_params, drop, scaled, walk=dkv_walk)
+                                    dkv_spans, score_params, drop, scaled, walk=dkv_walk,
+                                    key_rotary=key_angles)
     summed_kinds = [kind for kind in score_kinds if kind in DQ_GRADS]
     head_query = tuple(grad.sum(axis=-1)[None, :, :, None] if kind == Kind.HEAD else grad
                        for grad, kind in zip(dq_grads, summed_kinds, strict=True))
@@ -212,16 +217,22 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
 
 def launch_gradients[Result](finish: Callable[..., Result], query, key, value, dout, spans, hooks, residuals,
                              *, interpret, config, spec, registered, accurate, rounded, query_only, certify,
-                             offset=None) -> Result:
+                             offset=None, query_rotary: RotarySpec | None = None,
+                             key_rotary: RotarySpec | None = None, query_pullback=None,
+                             key_pullback=None) -> Result:
     """Run the configured walk and hand its padded outputs to their requested gradient form."""
     family = bundle_of(config, query.dtype)
     if reason := refused(query.dtype, query.shape[3], value.shape[3], hooks, backward=True, family=family):
         raise NotImplementedError(reason)
     padded_queries, padded_keys = _padded(spans.start.shape[1], key.shape[1], config)
+    q_angles = pad_rotary(query_pullback, padded_queries) if query_rotary is not None else None
+    k_angles = pad_rotary(key_pullback, padded_keys) if key_rotary is not None else None
     launch = functools.partial(_launch_backward, spec=spec, accurate=accurate, tiles=config, family=family,
                                interpret=interpret,
                                drop=placed_draws(hooks.drop, padded_queries, padded_keys),
-                               rounded=rounded, registered=registered, query_only=query_only, certify=certify)
+                               rounded=rounded, registered=registered, query_only=query_only, certify=certify,
+                               query_rotary=query_rotary, key_rotary=key_rotary,
+                               query_angles=q_angles, key_angles=k_angles)
     return finish(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
                   scale=spec.scale, prepare=functools.partial(padding_for(family), widths=head_width),
                   compact=True, offset=offset)

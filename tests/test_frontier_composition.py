@@ -643,6 +643,8 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         logits = out[0] if isinstance(out, tuple) else out
         return jnp.mean(jnp.asarray(logits, jnp.float32) ** 2)
 
+    from dew.nn.kernels.lowered import read_operations, typed
+
     with (
         compiling_for("sm103", built),
         nn.logical_axis_rules(DEFAULT_RULES),
@@ -654,8 +656,62 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         calls = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)}
         compiled = lowered.compile()
         bins = assembled.binaries(compiled)
+    # Row 19006: positive forward/reverse evidence at the adapted ResidualReads site (typed bf16 operands,
+    # post-SPMD FSDP-local row placement `local_rows = (batch // fsdp) * seq_len * hc_mult = 4096`, batched
+    # fixed-source scoring, and bounded compiled temporary memory) alongside zero retired row walks.
+    global_rows = batch * seq_len * 4
+    local_rows = (batch // 8) * seq_len * 4
+    valid_rows = (local_rows, global_rows)
+    knots, rank, width = 2, 32, 2048
+
+    def _dot_sig(op):
+        if op.name != "stablehlo.dot_general":
+            return None
+        return typed(op.operands), typed(op.results)
+
+    dots = read_operations(lowered, _dot_sig)
+    # Forward adapter_a `(..., 2048) bf16 x (2, 2048, 32) bf16` and adapter_b `(..., 2, 32) bf16 x
+    # (2, 32, 2048) bf16`, plus reverse parameter gradients producing `(2, 2048, 32)` and `(2, 32, 2048)`.
+    fwd_a = [(ops, res) for ops, res in dots
+             if any(sh == (knots, width, rank) and dt == "bf16" for sh, dt in ops)
+             and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "bf16"
+                     for sh, dt in ops)]
+    fwd_b = [(ops, res) for ops, res in dots
+             if any(sh == (knots, rank, width) and dt == "bf16" for sh, dt in ops)
+             and any(math.prod(sh[:-2]) in valid_rows and sh[-2:] == (knots, rank) and dt == "bf16"
+                     for sh, dt in ops)]
+    rev_a = [(ops, res) for ops, res in dots
+             if any(sh == (knots, width, rank) for sh, _ in res)
+             and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "bf16"
+                     for sh, dt in ops)]
+    rev_b = [(ops, res) for ops, res in dots
+             if any(sh == (knots, rank, width) for sh, _ in res)
+             and any(math.prod(sh[:-2]) in valid_rows and sh[-2:] == (knots, rank) and dt == "bf16"
+                     for sh, dt in ops)]
+    # Batched per-pass fixed-source scoring (`(4, 2048) f32` against `(..., 2048) f32`).
+    batched_fx = [(ops, res) for ops, res in dots
+                  if any(sh == (4, width) and dt == "f32" for sh, dt in ops)
+                  and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "f32"
+                          for sh, dt in ops)]
+    assert fwd_a and fwd_b, (fwd_a, fwd_b)
+    assert rev_a and rev_b, (rev_a, rev_b)
+    assert batched_fx, batched_fx
+    assert {"dew_gmm", "dew_tgmm"} <= calls, calls
     assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
     insts = list(hlo_instructions(compiled).values())
+    # Post-SPMD FSDP placement proof: adapted low-rank intermediates run on local rows (`4096`), never
+    # replicated across all `global_rows` (`32768`).
+    local_adapted = [inst for inst in insts
+                     if (len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == local_rows
+                         and inst.dims[-2:] == (knots, rank))
+                     or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == local_rows
+                         and inst.dims[-1] == knots * rank)]
+    replicated_adapted = [inst for inst in insts
+                          if (len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == global_rows
+                              and inst.dims[-2:] == (knots, rank))
+                          or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == global_rows
+                              and inst.dims[-1] == knots * rank)]
+    assert local_adapted and not replicated_adapted, (local_adapted[:4], replicated_adapted[:4])
     singleton_scatters = [inst for inst in insts
                           if ("scatter" in inst.op or "scatter" in inst.fused)
                           and inst.element in ("bf16", "f32")
@@ -665,6 +721,8 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
     checked = [b for b in bins if b.kernel.split("__")[0].startswith(("dew_gmm", "dew_tgmm", "mixed_"))]
     assert checked and not any(b.spills or b.frame for b in checked), [
         (b.kernel, b.registers, b.spills, b.frame) for b in checked if b.spills or b.frame]
+    assert compiled.memory_analysis().temp_size_in_bytes < 4 * 1024 * 1024 * 1024, (
+        compiled.memory_analysis().temp_size_in_bytes)
     _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults()
 
 

@@ -18,7 +18,7 @@ transformers' float32 `pow`.
 import dataclasses
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -30,6 +30,7 @@ from dew.registry import from_record
 from .precision import at_least_fp32, rounding_alone
 
 if TYPE_CHECKING:
+    from .kernels.templates.hooks import Hook
     from .norms import RowNorm
 
 
@@ -477,6 +478,50 @@ class _RotatedRows:
     def _rotated(self, x, cos, sin, *, kernel: bool = False):
         turned = rotate(x, cos, sin, span=self.span, scale=self.scale, kernel=kernel)
         return turned if self.after is None else turned * self.after
+
+
+class RotaryPullback(NamedTuple):
+    """Linear inverse-rotary and scale pullback extracted from a `_RotatedRows` prologue hook
+    (`rotary_pullback`) for fusion into an attention backward store."""
+
+    count: int
+    span: Literal['leading', 'trailing']
+    scale: float
+    cos: jax.Array
+    sin: jax.Array
+
+
+def rotary_pullback(hook: "Hook", *, angles_live: bool = False) -> RotaryPullback | None:
+    """Return the linear rotary+scale pullback for `hook` when it is a `_RotatedRows` hook whose angle
+    tables are not differentiated (`not angles_live`), else None."""
+    fn = hook.fn
+    if angles_live or not isinstance(fn, _RotatedRows) or fn.count <= 0 or len(hook.sides) < 2:
+        return None
+    cos, sin = hook.sides[-2].value, hook.sides[-1].value
+    if (cos.ndim != 4 or sin.shape != cos.shape or cos.shape[2] != 1 or cos.shape[3] != fn.count):
+        return None
+    scale = (1.0 if fn.scale is None else float(fn.scale)) * (1.0 if fn.after is None else float(fn.after))
+    return RotaryPullback(fn.count, fn.span, scale, cos, sin)
+
+
+def pullback_without_rotation(operand: jax.Array, hook: "Hook", cotangent: jax.Array
+                              ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """Pull back only the optional pre-rotation `RowNorm` of a `_RotatedRows` `hook` after an attention
+    backward store has already applied the inverse rotation and scale to `cotangent`."""
+    fn = hook.fn
+    assert isinstance(fn, _RotatedRows)
+    dy = cotangent.astype(operand.dtype)
+    if fn.norm is None:
+        return dy, ()
+    weight_vals = tuple(side.value for side in hook.sides[:-2])
+    norm = fn.norm
+
+    def normed(x, *weights):
+        return norm.whole(x, *(w[0] for w in weights)).astype(operand.dtype)
+
+    _, pull = jax.vjp(normed, operand, *weight_vals)
+    dx, *d_weights = pull(dy)
+    return dx, tuple(d_weights)
 
 
 def yarn_inv_freq(head_dim: int, theta: float, yarn: YarnScaling, *,

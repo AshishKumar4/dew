@@ -160,7 +160,10 @@ from dew.nn.kernels.templates.attention_mosaic_registers import (
     staged_prologue_for,
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import (
+    RotarySpec,
     folds,
+    owns_rotary,
+    rotary_spec,
     splits_scores,
     step_live_tiles,
     uses_anchor_key,
@@ -1663,6 +1666,16 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     rounded: bool = True
     score_slopes: tuple[int, int] = (0, 0)
     score_reads: tuple[bool, bool] = (False, False)
+    query_rotary: tuple[int, int, float] | None = None
+    key_rotary: tuple[int, int, float] | None = None
+
+    @property
+    def _q_rotary(self) -> RotarySpec | None:
+        return None if self.query_rotary is None else RotarySpec(*self.query_rotary)
+
+    @property
+    def _k_rotary(self) -> RotarySpec | None:
+        return None if self.key_rotary is None else RotarySpec(*self.key_rotary)
 
     def emitted(self, config: Hashable, kernel: str) -> Hashable:
         """Two separate walks carry their own schedule in the compiled kernel name."""
@@ -1675,17 +1688,19 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
 
     def _fwd(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial, residuals,
              drop=None, offset=None, bits=None, *, interpret: bool, config: BackwardTiles,
-             return_residuals: bool = False):
+             query_rotary=None, key_rotary=None, return_residuals: bool = False):
         finish = query_gradient if self.query_only else functools.partial(gradients, accurate=self.accurate,
                                                                            rounded=self.rounded)
         cotangents = self._gradient_call(finish, query, key, value, dout, start, end, query_ids, key_ids,
                                          score_params, initial, residuals, drop, offset, bits,
-                                         interpret=interpret, config=config)
+                                         interpret=interpret, config=config,
+                                         query_rotary=query_rotary, key_rotary=key_rotary)
         return cotangents, None
 
     def _gradient_call[Result](self, finish: Callable[..., Result], query, key, value, dout, start, end,
                                query_ids, key_ids, score_params, initial, residuals, drop=None, offset=None,
-                               bits=None, *, interpret, config, certify=False) -> Result:
+                               bits=None, *, interpret, config, certify=False,
+                               query_rotary=None, key_rotary=None) -> Result:
         spans = self.spans(start, end, query_ids, key_ids, bits)
         hooks = Hooks(score=self._score_hook(score_params), initial=initial, drop=drop)
         spec = self._spec(start.shape[1], key.shape[1], ids=query_ids is not None,
@@ -1695,7 +1710,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return launch_gradients(finish, query, key, value, dout, spans, hooks, residuals, interpret=interpret,
                                 config=config, spec=spec, registered=registered, accurate=self.accurate,
                                 rounded=self.rounded, query_only=self.query_only, certify=certify,
-                                offset=offset)
+                                offset=offset, query_rotary=self._q_rotary, key_rotary=self._k_rotary,
+                                query_pullback=query_rotary, key_pullback=key_rotary)
 
     def _spec(self, queries: int, keys: int, *, ids: bool, initial: bool,
               config: BackwardTiles) -> algebra.Forward:
@@ -1832,6 +1848,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                      and config.block_q == dq_family.rows and config.block_k == dq_family.rows)
                     or not (MIN_FUSED_PRESCALE <= prescale(dtype, q_head, self.scale)[0] <= 1.0)
                     or dq_family.product_columns(products) > (target.tmem_columns or 0)):
+                return False
+        if self.query_rotary is not None or self.key_rotary is not None:
+            owns_q, owns_k = self.rotary_ownership(ba, config, target, self._q_rotary, self._k_rotary)
+            if (self.query_rotary is not None and not owns_q) or (self.key_rotary is not None and not owns_k):
                 return False
         return Template.legal(self, ba, config, target)
 
@@ -2031,7 +2051,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         """Price `config`'s backward launches on `target` as `(rank, seconds)`, or None if uncountable: rank 0
         priced, 1 holding work `target` prices none of, 2 a launch past its register cap (`over_cap`)."""
         operands = tuning.shapes(ba.args)
-        hookless = self._hookless(score_slopes=(0, 0), score_reads=(False, False))
+        hookless = self._hookless(score_slopes=(0, 0), score_reads=(False, False),
+                                  query_rotary=None, key_rotary=None)
         with generation.assumed(target):
             if ba.arguments["score_params"] or not (
                     found := backward_price_work(hookless, ba, operands, config, target, DQ_KERNEL)):
@@ -2226,6 +2247,14 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         start = None if gpu else ba.arguments["start"]
         runs = 1 if start is None or start.ndim != 3 else start.shape[-1]
 
+        pair = holders(dkv_family, dkv.consumers) * dkv.block_k
+        dkv_by_key = dkv_launch.key_head_walks(
+            dkv_family, self.score_kinds, query.shape[2] // key.shape[2],
+            query.shape[0] * key.shape[2] * (padded_k // pair), fused=config.fused)[2]
+        dkv_out_dtypes = dkv_launch.dkv_output_dtype(
+            dkv_family, key.dtype, value.dtype, sole_writer=dkv_by_key or query.shape[2] == key.shape[2],
+            rounded=self.rounded, accurate=self.accurate)
+
         def build() -> tuple[_LaunchScope, ...]:
             width, value_width = (_width(array.shape[-1], family, dtype) for array in (query, value))
             streamed = 0
@@ -2254,10 +2283,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                     dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, params=self.score_types,
                     key_grads=sum(kind == Kind.KEY for kind in self.score_kinds), logits=not dkv_folded,
                     folded=dkv_folded, limit=targets.shared_budget(target), reduces=self.score_reduces,
-                    tiled=any(kind in TILED for kind in self.score_kinds))
+                    tiled=any(kind in TILED for kind in self.score_kinds), out_dtypes=dkv_out_dtypes,
+                    key_rotary=self._k_rotary)
             if not config.fused:
                 dq = _dq_allocations(family, config, width, value_width, dtype, dq_stages,
-                                     params=self.score_types)
+                                     params=self.score_types, query_rotary=self._q_rotary)
                 launches.insert(0, (True, family, config, dq, ()))
             scaled = config.fused and staged_parts(dtype) > 1
             entries = []
@@ -2310,7 +2340,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         else:
             mode_key = ("split", 0 if self.query_only else dkv_stages, 0 if config.fused else dq_stages,
                         () if self.query_only else self.score_kinds,
-                        () if (self.query_only and config.fused) else self.score_types, dkv_folded)
+                        () if (self.query_only and config.fused) else self.score_types, dkv_folded,
+                        dkv_out_dtypes, self.query_rotary, self.key_rotary)
         scope_key = (target.generation, target.shared_limit, config, dtype, query.shape[-1], value.shape[-1],
                      self.query_only, self.score_reduces, mode_key, tpu_key)
         return _cache.holding(_BACKWARD_SCOPES, scope_key, build, DERIVATIONS_HELD)
@@ -2367,6 +2398,49 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return next((family for family in backward_layouts(target.generation, query.dtype)
                      if self.refusal(ba, family) is None), None)
 
+    def rotary_ownership(
+        self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget,
+        q_spec: RotarySpec | None, k_spec: RotarySpec | None,
+    ) -> tuple[bool, bool]:
+        """Whether this backward schedule's stores legally own `dQ` (`q_spec`) and `dK` (`k_spec`)
+        inverse-RoPE + scale pullbacks without cross-share splitting."""
+        if self.accurate:
+            return False, False
+        query, key, value = (ba.arguments[name] for name in ("query", "key", "value"))
+        dtype = jnp.dtype(query.dtype)
+        family = bundle_of(config, dtype, target=target)
+        width = _width(query.shape[-1], family, dtype)
+        owns_q = False
+        if not config.fused and q_spec is not None:
+            share_w = width // config.columns
+            owns_q = all(owns_rotary(q_spec, family, (c * share_w, share_w), smem_dtype=jnp.float32)
+                         for c in range(config.columns))
+        owns_k = False
+        if not self.query_only and k_spec is not None:
+            if config.queries_first:
+                if config.shared_keys:
+                    cols = width // config.consumers
+                    owns_k = all(owns_rotary(k_spec, family, (i * cols, cols))
+                                 for i in range(config.consumers))
+                else:
+                    owns_k = owns_rotary(k_spec, family, (0, width))
+            else:
+                dkv = config.dkv
+                dkv_family = bundle_of(dkv, dtype, target=target)
+                dkv_width = _width(query.shape[-1], dkv_family, dtype)
+                _, padded_k = _padded(query.shape[1], key.shape[1], config)
+                pair = holders(dkv_family, dkv.consumers) * dkv.block_k
+                by_key = dkv_launch.key_head_walks(
+                    dkv_family, self.score_kinds, query.shape[2] // key.shape[2],
+                    query.shape[0] * key.shape[2] * (padded_k // pair), fused=config.fused)[2]
+                dk_dtype = dkv_launch.dkv_output_dtype(
+                    dkv_family, key.dtype, value.dtype, sole_writer=by_key or query.shape[2] == key.shape[2],
+                    rounded=self.rounded, accurate=self.accurate)[0]
+                share_w = dkv_width // dkv.columns
+                owns_k = all(owns_rotary(k_spec, dkv_family, (c * share_w, share_w), smem_dtype=dk_dtype)
+                             for c in range(dkv.columns))
+        return owns_q, owns_k
+
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
         query, value = ba.arguments["query"], ba.arguments["value"]
         hooks = Hooks(score=self._score_hook(ba.arguments["score_params"]),
@@ -2407,10 +2481,46 @@ def backward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans:
     return (op.uncertified if certified else op.declined)(ba, generation.gpu_target())
 
 
-def bind_backward(query, key, value, spans, hooks, dout, *, residuals, interpret=False, **form):
+def with_rotary_pullback(op: MosaicBackward, ba: tokamax.BoundArguments,
+                         query_rotary=None, key_rotary=None
+                         ) -> tuple[MosaicBackward, tokamax.BoundArguments]:
+    """Attach `query_rotary`/`key_rotary` store pullbacks to `(op, ba)` when the derived schedule owns them
+    and certifies cleanly (preserving the plain schedule on any refusal)."""
+    if (query_rotary is None and key_rotary is None) or op.accurate:
+        return op, ba
+    target = generation.gpu_target()
+    config = op.pinned(ba) or op.derived(ba, target)
+    if config is None:
+        return op, ba
+    q_spec = rotary_spec(query_rotary, ba.arguments["query"].shape[-1])
+    k_spec = rotary_spec(key_rotary, ba.arguments["key"].shape[-1])
+    owns_q, owns_k = op.rotary_ownership(ba, config, target, q_spec, k_spec)
+    if not (owns_q or owns_k):
+        return op, ba
+    interpret = bool(ba.arguments.get("interpret", False))
+    rot_op = dataclasses.replace(
+        op,
+        query_rotary=(q_spec.start, q_spec.count, q_spec.scale) if owns_q and q_spec is not None else None,
+        key_rotary=(k_spec.start, k_spec.count, k_spec.scale) if owns_k and k_spec is not None else None)
+    rot_args = dict(ba.arguments)
+    rot_args["query_rotary"] = ((query_rotary.cos, query_rotary.sin)
+                                if owns_q and query_rotary is not None else None)
+    rot_args["key_rotary"] = ((key_rotary.cos, key_rotary.sin)
+                              if owns_k and key_rotary is not None else None)
+    rot_ba = tokamax.BoundArguments(rot_op, rot_args)
+    if rot_op.declined(rot_ba, target) is not None:
+        return op, ba
+    if not interpret and rot_op.uncertified(rot_ba, target, checked=True) is not None:
+        return op, ba
+    return rot_op, rot_ba
+
+
+def bind_backward(query, key, value, spans, hooks, dout, *, residuals, interpret=False,
+                  query_rotary=None, key_rotary=None, **form):
     query, key, hooks = prologues_taken(query, key, hooks)
     op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, **form)
-    return op, op.bind(*args, interpret=interpret)
+    ba = op.bind(*args, interpret=interpret)
+    return with_rotary_pullback(op, ba, query_rotary=query_rotary, key_rotary=key_rotary)
 
 
 def query_backward(full, bound):

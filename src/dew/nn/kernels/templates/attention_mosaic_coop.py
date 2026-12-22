@@ -47,6 +47,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _tile_scores,
     k_working_bytes,
     launch_grid,
+    rotary_stored,
 )
 
 
@@ -211,7 +212,8 @@ def _load_shared_kv(family: mosaic.Family, k_ref, v_ref, k_smem, v_smem, loads, 
 
 @tuning.lowered_once(("walk",))
 def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None, *,
-                 walk: _Backward) -> tuple[jax.Array, jax.Array, jax.Array]:
+                 walk: _Backward, key_rotary: tuple | None = None
+                 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The fast form's shared-keys launch (`BackwardTiles.shared_keys`): one resident key block per program
     walked by its reading query tiles (`_coop_step`), with each consumer adding its column share of dQ per
     tile and dK/dV into one shared ref (`stacked.zeros`). Returns fp32 dQ `[B, Qp, H, D]` and dK/dV
@@ -223,7 +225,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
     columns = width // consumers
     q_steps = queries // block_q
-    leaves, treedef = jax.tree.flatten(spans)
+    leaves, treedef = jax.tree.flatten((spans, key_rotary))
     # dK's and dV's zeros one ref of both, the program's views and the host's read of one grouping.
     shapes = [(batch, keys_padded, kv_heads, width)] * 2
     groups = stacked.groups(shapes)
@@ -233,7 +235,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
 
     def body(*refs, streams):
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
-        spans_of, refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
+        (spans_of, k_rotary_refs), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
         dq_ref, dkv_ref, k_smem, v_smem, exchanged, out_smem, loads, staged_meet, read_meet, *exponents = refs
         dk_ref, dv_ref = stacked.views([dkv_ref], groups)
         exchange = mosaic.Exchange(staged_meet, read_meet)
@@ -277,6 +279,8 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
             shapes = ((block_k, columns), (block_k, columns))
             dk, dv = walked_sums(walk, streams, views, (lo, hi), streamed, index, segments, shapes,
                                  scaled=bool(exponents), common=family.walks_streamed)
+            dk = rotary_stored(family, dk, walk.key_rotary, k_rotary_refs, row, k_first,
+                               share_first=index * columns)
             if not walk.interpret:
                 family.store_wait(0)
             for value, ref in ((dk, dk_ref), (dv, dv_ref)):
