@@ -1702,7 +1702,7 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
-             | (sharding.STORING if launch else set()))
+             | ((sharding.STORING | _cache.OUTSIDE_LAUNCH) if launch else set()))
     # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).
     variables = sorted(((variable, held) for variable, value in contextvars.copy_context().items()
                         if variable not in apart and not isinstance(value, decimal.Context)

@@ -545,8 +545,17 @@ def test_a_kernel_a_pricing_trace_named_keeps_its_identity_where_its_launch_name
 def test_a_kernel_named_where_launches_read_stored_picks_is_named_as_elsewhere_and_keyed():
     """A launch's kernel named where launches read stored picks (`tuning.reading`: a tuned server's calls)
     is named as outside such a run, its pick's config being part of its name already, and keyed for every
-    process (`launch_names.kernel_identity`): with that state no price stated, no kernel named there was
-    keyed, and no lowering worker or stored lowering served it (row 17283)."""
+    process (`launch_names.kernel_identity`), and an unportable trace (`options.kernel_context() is None`)
+    takes a distinct unstated name so it neither inherits a portable entry nor poisons it, for both plain and
+    hooked (`called_name`) launches (19511)."""
+    import contextvars
+    import types
+
+    from kernel_compile import triton_kernel
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings, kernel_names
+
     launch = _HookedKernel()
     bound = launch.bind(TILE, _Hooks(None, ()))
     with launch_names.launching(launch, bound, 1):
@@ -554,6 +563,51 @@ def test_a_kernel_named_where_launches_read_stored_picks_is_named_as_elsewhere_a
     with tuning.reading(), launch_names.launching(launch, bound, 1):
         inside = launch_names.named("read_kernel")
     assert inside == outside and launch_names.kernel_identity(inside) is not None
+
+    opaque = contextvars.ContextVar("opaque_unportable_state", default=None)
+    tok = opaque.set(object())
+    try:
+        with launch_names.launching(launch, bound, 1):
+            unportable_first = launch_names.named("unportable_first_kernel")
+            unportable_after = launch_names.named("read_kernel")
+    finally:
+        opaque.reset(tok)
+    assert unportable_after != outside and launch_names.kernel_identity(outside) is not None
+    assert launch_names.kernel_identity(unportable_after) is None
+    with refusals._GUARD:
+        assert not kernel_names.launched(unportable_first)
+        assert not kernel_names.launched(unportable_after)
+    body = jax.make_jaxpr(lambda x: x + 1)(jax.ShapeDtypeStruct((4,), jnp.float32)).jaxpr
+    provider = kept_lowerings.PallasLowerings(None, launch_names.kernel_identity)
+    for name in (unportable_first, unportable_after):
+        assert provider.identity_of(types.SimpleNamespace(name=name, jaxpr=body)) == (
+            kept_lowerings.body_identity(types.SimpleNamespace(name=name, jaxpr=body)))
+    with launch_names.launching(launch, bound, 1):
+        portable_second = launch_names.named("unportable_first_kernel")
+    assert portable_second != unportable_first and launch_names.kernel_identity(portable_second) is not None
+
+    hooked_bound = launch.bind(TILE, _Hooks(_scaled_hook, ()))
+
+    def renamed_hooked() -> tuple[str, str]:
+        with generation.assumed("sm90"), launch_names.launching(launch, hooked_bound, 1):
+            prov = launch_names.named("hooked_unstated_kernel")
+            traced = jax.make_jaxpr(triton_kernel(_scaled_hook, TILE, prov))(TILE)
+            renamed = launch_names.kernels_renamed(traced.jaxpr)
+            (final,) = [eqn.params["name"] for eqn in programs.equations(renamed)
+                        if eqn.primitive in programs.NATIVE_KERNELS]
+            return prov, final
+
+    prov_p, final_p = renamed_hooked()
+    tok = opaque.set(object())
+    try:
+        prov_u, final_u = renamed_hooked()
+    finally:
+        opaque.reset(tok)
+    assert prov_u != prov_p and final_u != final_p
+    assert launch_names.kernel_identity(final_p) is not None
+    assert launch_names.kernel_identity(final_u) is None
+    with refusals._GUARD:
+        assert not kernel_names.launched(final_u)
 
 
 def _scaled_hook(tile):

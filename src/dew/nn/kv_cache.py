@@ -255,14 +255,14 @@ def stated(spec: Mapping[str, object], name: str, shape: tuple[int, ...],
                          f"forward computes {list(shape)}")
 
 
-# What a cached call reads of its caller, no kernel's price or body (`_cache.outside_pricing`): a kernel a
-# served step traces is the one any call of its operands lowers.
-_STAGED: contextvars.ContextVar[bool] = _cache.outside_pricing(
+# What a cached call reads of its caller, no kernel's price or launch trace (`_cache.outside_launch`): a
+# kernel a served step traces is shared across reach buckets and staged/unstaged calls alike.
+_STAGED: contextvars.ContextVar[bool] = _cache.outside_launch(
     contextvars.ContextVar("dew_staged_decode", default=False))
 """Whether a decode call keeps each state it overwrites after every token it feeds (`staged`)."""
-_HELD: contextvars.ContextVar[jax.Array | None] = _cache.outside_pricing(
+_HELD: contextvars.ContextVar[jax.Array | None] = _cache.outside_launch(
     contextvars.ContextVar("dew_held_rows", default=None))
-_REACH: contextvars.ContextVar[int | None] = _cache.outside_pricing(
+_REACH: contextvars.ContextVar[int | None] = _cache.outside_launch(
     contextvars.ContextVar("dew_cache_reach", default=None))
 """The slots of each row a call's reads take at most (`reaching`), None for every slot the cache holds."""
 
