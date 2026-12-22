@@ -458,7 +458,8 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
     chain, still does, as does a red whose evidence names no input this lookup reads otherwise (its digests
     lost or none kept). Unplaced (the planner, a kept task), a limit read here is no destination's
     (`deferred_limits`): a red differing only there ran on these inputs as far as can be known, and
-    revokes."""
+    revokes. A check-1 site's draws and judge run on hosts of their own, so nothing read of a host (a limit,
+    its linker cache) tells a red of one from this lookup's tree, wherever it is made."""
     since, reds = record.get("epoch"), getattr(epoch, "reds", ())
     if not isinstance(since, str) or not reds:
         return False
@@ -469,7 +470,9 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
     else:
         return False
     python, name, split = ci.parsed_row(place)
-    unknown = set() if placed else deferred_limits()
+    followed = ci.run_keys.followed
+    hosts = ((*followed.LIMITS.values(), followed.LINKER_CACHE) if ci.invocation.SITE.fullmatch(split) else
+             () if placed else tuple(deferred_limits()))
     for red in after:
         kept = ci.recorded(ci.red_key(python, place, held, red), token, until=until)
         if (not isinstance(kept, dict) or not isinstance(kept.get("depends"), list)
@@ -480,7 +483,7 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
         except (OSError, ValueError):
             return False
         # Proof it ran on other inputs: an input both name whose digests differ; one missing is no proof.
-        if not {part for part, digest in now.items() if part not in unknown and isinstance(
+        if not {part for part, digest in now.items() if not part.startswith(hosts) and isinstance(
                 kept["parts"].get(part), str) and kept["parts"][part] != digest}:
             return False
     return True
