@@ -287,7 +287,7 @@ class Building:
     """A fresh run's state (its owned `trials`', which its loop steps, holding no copies), on which its first
     step's plan, made before the state was placed, builds its narrow copies (`narrowing`, a pure function of
     its variables) and is judged on the allocators holding them where they landed, beside its step what they
-    do not hold yet (its window, its batches) at worst (`memory.placeable_beside`): a step admitted before its
+    do not hold yet (its window, its batches) at worst (`room.placeable_beside`): a step admitted before its
     copies were built had its copies take the one block its temporaries were admitted to. Their making is
     agreed across processes (`_coordination.agreed_count`: an allocator's refusal anywhere a miss everywhere,
     any other failure, an interrupt among them, the compile's end everywhere); a miss deletes them on every
@@ -363,7 +363,7 @@ def placed_plan(compiled: Compiled, planned: Planned, probes: Sequence[Mapping[s
     allocators did not."""
     held_out, built = charged
     stats = compiled_memory(planned.judged)
-    # Its admitted terms the placed judgement's too (`memory.admission`), beside them as it placed.
+    # Its admitted terms the placed judgement's too (`room.admission`), beside them as it placed.
     admitted = None if stats is None else list(admission(stats, held_out, built))
     placed = {"headroom": room.headroom, **({} if room.commit is None else {"commit": room.commit})}
     probes = [*probes[:own], {**probes[own], **placed, "beside": None if admitted is None else admitted[1],

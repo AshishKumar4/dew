@@ -40,7 +40,7 @@ def main(mode: str) -> dict:
             fitted = trainer(layout)
             fitted.fit(data(), steps=1, log_every=100)
             probe = next(probe for probe in fitted.plan["probes"] if probe["fits"])
-            # The bytes its fit check admitted the step by (`memory.admission`): its own, where the pool's
+            # The bytes its fit check admitted the step by (`room.admission`): its own, where the pool's
             # headroom also reads what the process holds beside it (the earlier fit's programs and state).
             needs[name] = sum(probe["admitted"])
         return {"limit": limit, **needs}

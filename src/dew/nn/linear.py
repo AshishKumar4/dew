@@ -51,14 +51,15 @@ from dew.nn.kv_cache import (
     admitted_rows,
     cache_variables,
     compute_dtype,
+    decode_tokens,
     is_staged,
     kept,
-    kept_steps,
+    staged,
     stated,
-    tokenwise,
 )
 from dew.nn.protocols import ProjectionGroup
 from dew.nn.residuals import Residual, recurrence_output
+from dew.nn.staged_steps import kept_steps
 
 from . import norms
 from .activations import silu
@@ -563,6 +564,7 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
         assert spec is not None and conv_state is not None and held is not None, "a mixed call decodes"
         assert coordinates.forks is None, "a mixed call runs its server's rows, no forks"
         return _admitted(admitted, mixed, taps, bias, scan, coordinates.valid, spec, (conv_state, held),
+                         token=token,
                          state=state, parts=parts, dtypes=(dtype, dtype) if dtypes is None else dtypes,
                          sides=sides, between=mapped, named=named)
     if coordinates.forks is not None:
@@ -641,18 +643,48 @@ def _staged_run(mixed, taps, bias, scan, mapped, valid, sides, history, state, *
 
 
 def _admitted(admitted: AdmittedRows, mixed, taps, bias, scan, valid, spec: Mapping[str, Opened], cache, *,
-              state: str, parts, dtypes, sides, between, named: bool):
+              state: str, parts, dtypes, sides, between, named: bool, token=None):
     """`held_scan` of a server's mixed call (`admitted`): the conv over the decoding rows and the admitted
     pieces apart, each after the history its row holds or a fresh row's, rounded to its side's dtype
     (`dtypes`, the decoding rows' then the pieces'), then `between` over the call's one row, then the scan
     apart again, each from its row's state or a fresh row's, the cache leaves `cache` (`conv_state`, then
-    `state`) written as `AdmittedRows.held` writes them."""
+    `state`) written as `AdmittedRows.held` writes them. Where a token kernel takes a decode token whole
+    (`token`), the decoding rows run it as their own decode call does, a staged one's tokens in its one
+    launch whose record a commit folds (`FusedSteps`), and the pieces run whole beside them, one of one token
+    through that kernel too."""
     conv_state, held = cache
 
     def convolved(dtype):
         def run(x, valid, history):
             return held_conv1d(x, taps, valid, history.astype(x.dtype), bias=bias, parts=parts, dtype=dtype)
         return run
+
+    if token is not None:
+        fed, prompted = (jax.tree.map(lambda x, side=side: admitted.apart(x)[side], (mixed, sides, valid))
+                         for side in (0, 1))
+        leaves = {'conv_state': conv_state, state: held}
+        decoding, own, live = fed
+        fused = token(own, live, None)
+        out, *left = fused(decoding, conv_state.value, held.value, last=is_staged())
+        history, memory = (admitted.entered(leaf.value, spec[name]) for name, leaf in leaves.items())
+        x, own, live = prompted
+        # The pieces as their own prefill runs them, which stages nothing.
+        with staged(stages=False):
+            if admitted.width == 1:
+                piece, *entered = token(own, live, None)(x, history, memory)
+            else:
+                x, history = convolved(dtypes[1])(x, live, history)
+                piece, memory = scan(between(x, live), starts=None, valid=live, held=memory, sides=own)
+                piece, entered = piece.reshape(*piece.shape[:2], -1), (history, memory)
+        finals = {name: (leaf, admitted.seated(rows.astype(leaf.value.dtype), pieces))
+                  for (name, leaf), rows, pieces in zip(leaves.items(), left, entered, strict=True)}
+        if is_staged():
+            kept_steps(FusedSteps(fused, decoding), finals)
+        else:
+            for name, (leaf, value) in finals.items():
+                kept(leaf, value, name)
+        out = admitted.joined(out, piece)
+        return recurrence_output(out) if named else out
 
     mixed, history = admitted.held(convolved(dtypes[0]), mixed, valid, conv_state.value, spec['conv_state'],
                                    pieces=convolved(dtypes[1]))
@@ -1266,10 +1298,10 @@ class FusedToken:
 @dataclasses.dataclass(frozen=True)
 class FusedSteps:
     """A staged call's tokens as its fused token took them (`FusedToken`, `mixed` their conv's input), kept in
-    its `STAGED` collection in place of the history and the state after each token (`kv_cache.kept_steps`):
-    those a row keeps after its accepted tokens are one launch from what it held before them, the state
-    written once and no output (`folded`), where the state after each of the call's tokens was written and
-    one kept (row 19341)."""
+    its `STAGED` collection in place of the history and the state after each token
+    (`staged_steps.kept_steps`): those a row keeps after its accepted tokens are one launch from what it held
+    before them, the state written once and no output (`folded`), where the state after each of the call's
+    tokens was written and one kept (row 19341)."""
 
     token: FusedToken
     mixed: jax.Array
@@ -1760,13 +1792,26 @@ class GatedDeltaNet(nn.Module):
         return scan_cache(rows, self.conv_kernel, self.conv_features, 'recurrent_state',
                           (self.num_v_heads, self.head_k_dim, self.head_v_dim), stored, conv)
 
-    def _decode_kernel(self, x, operand, *, fuses: bool) -> str:
-        """The kernel a decode token runs (`decode_kernel`): the fused step with the layer's conv,
-        gates and norm (`_fused_token`) where it `fuses` them, the step alone between them
-        (`decode_gated_delta_rule`), or the portable recurrence ('xla')."""
-        state = jax.ShapeDtypeStruct((x.shape[0], self.num_v_heads, self.head_k_dim, self.head_v_dim),
+    def _decode_kernel(self, rows: int, tokens: int, operand, *, fuses: bool) -> str:
+        """The kernel the decode tokens of `rows` rows run, `tokens` a row (`decode_kernel`): the fused step
+        with the layer's conv, gates and norm (`_fused_token`) where it `fuses` them, the step alone between
+        them (`decode_gated_delta_rule`), or the portable recurrence ('xla')."""
+        state = jax.ShapeDtypeStruct((rows, self.num_v_heads, self.head_k_dim, self.head_v_dim),
                                      self._stored(operand)[0])
-        return decode_kernel(state, groups=self.num_k_heads, fuses=fuses, tokens=x.shape[1])
+        return decode_kernel(state, groups=self.num_k_heads, fuses=fuses, tokens=tokens)
+
+    def _tokens_gated(self, a, b, valid):
+        """Each token's log decay and write gate `[B, S, Hv]` from their pre-activations `a` and `b`, in the
+        dtype those take, a padded token's leaving the memory as it is (`exp(0) = 1`, a zero gate)."""
+        # A padded token's gates formed from zeros, its head's rate among them (`recurrence.gated`), as the
+        # chunked op forms them: a rate of exp(100) beside its zero cotangent was NaN in the split rule's
+        # gradient.
+        g, beta = recurrence.gated(self._gates, a, self.A_log.astype(a.dtype), self.dt_bias.astype(a.dtype),
+                                   b, valid)
+        assert beta is not None, "the gated delta rule's write gate is its sigmoid's"
+        if valid is None:
+            return g, beta
+        return (jnp.where(valid[:, :, None], each, 0.0) for each in (g, beta))
 
     @property
     def _gates(self) -> recurrence.Gates:
@@ -1824,14 +1869,17 @@ class GatedDeltaNet(nn.Module):
         operand = mixed.dtype
         token, stepped = None, False
         forked = tokens.forks is not None
-        steps_tokens = tokenwise(decode, S, forks=tokens.forks, admitted=admitted)
+        # The tokens a row decodes one at a time, and whether they are the whole call: a mixed call's pieces
+        # run whole beside its rows' tokens.
+        fed = decode_tokens(decode, S, forks=tokens.forks, admitted=admitted)
+        steps_tokens = fed > 0 and admitted is None
         # A caller watching or capturing the norm's call (`dense.watched_or_owned`) has it run as its module:
         # no kernel takes it in an epilogue then (train 1484's K-F3).
         fusing = not self.is_initializing() and not watched_or_owned(self.norm)
         # An initialization runs the general path, where the layer makes its parameters; a DeltaProduct's
         # updates the step's reference (`_updates_token`).
-        if steps_tokens and not self.is_initializing() and self.householders == 1:
-            kernel = self._decode_kernel(x, operand, fuses=fusing)
+        if fed and not self.is_initializing() and self.householders == 1:
+            kernel = self._decode_kernel(B if admitted is None else admitted.rows, fed, operand, fuses=fusing)
             token = self._fused_token(operand) if kernel == 'fused' else None
             stepped = kernel == 'step'
 
@@ -1839,16 +1887,7 @@ class GatedDeltaNet(nn.Module):
         # underflow to -inf (modeling_qwen3_next.py:652-653); at least fp32,
         # so a float64 model's stays float64 (`at_least_fp32`).
         wide = at_least_fp32(operand)
-        # A padded token's gates formed from zeros, its head's rate among them (`recurrence.gated`), as the
-        # chunked op forms them: a rate of exp(100) beside its zero cotangent was NaN in the split rule's
-        # gradient (train 1484's K-F4).
-        g, beta = recurrence.gated(self._gates, a.astype(wide), self.A_log.astype(wide),
-                                   self.dt_bias.astype(wide), b.astype(wide), valid)
-        assert beta is not None, "the gated delta rule's write gate is its sigmoid's"
-        if valid is not None:
-            # exp(0)=1 and beta=0 preserve recurrent memory for invalid input.
-            beta = jnp.where(valid[:, :, None], beta, 0.0)
-            g = jnp.where(valid[:, :, None], g, 0.0)
+        g, beta = self._tokens_gated(a.astype(wide), b.astype(wide), valid)
         # The conv rounds once, to the dtype the rule takes: the projections' where the port runs it
         # (`chunk_gated_delta_rule`), the wide one for the math.
         widths = (self.head_k_dim, self.head_k_dim, self.head_v_dim)
@@ -1869,10 +1908,11 @@ class GatedDeltaNet(nn.Module):
         # The chunked op forms the gates from their pre-activations and, where the layer has made its
         # parameters, gates and norms its output in its epilogue (`_chunk_hooks`), as the decode token does:
         # its gate, weight and output dtype, the sequence's either path's. A mixed call's rows run each
-        # recurrence as their own calls do, a decoding row's a token's, and norm on the call's one row; a
-        # DeltaProduct's norms after its chunked op.
-        normed = ((S > 1 or forked) and not steps_tokens and fusing and admitted is None
-                  and self.householders == 1)
+        # recurrence as their own calls do, its pieces' output normed in their epilogue where its decoding
+        # rows' tokens norm theirs, else both on the call's one row; a DeltaProduct's norms after its chunked
+        # op.
+        normed = ((S > 1 or forked) and not steps_tokens and fusing
+                  and (admitted is None or token is not None) and self.householders == 1)
         hooks = self._chunk_hooks(operand, normed)
         weight = {'weight': self.norm.variables['params']['weight']} if normed else {}
         normed_dtype = (self.norm.dtype or operand) if normed else None

@@ -68,7 +68,7 @@ from dew.nn.kernels import recurrence, recurrence_algebra
 from dew.nn.kernels.generation import cuda_at_least
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kv_cache import Opened, compute_dtype, tokenwise
+from dew.nn.kv_cache import Opened, compute_dtype, decode_tokens
 from dew.nn.linear import (
     DepthwiseConv1d,
     Heads,
@@ -477,10 +477,10 @@ class Mamba2(nn.Module):
         state = (self.num_heads, self.state_size, self.head_dim)
         token = None
         # An initialization runs the general path, where the layer makes its parameters.
-        steps_tokens = tokenwise(decode, length, forks=tokens.forks, admitted=admitted)
-        if steps_tokens and not self.is_initializing() and decode_kernel(
-                jax.ShapeDtypeStruct((batch, *state), wide), groups=self.n_groups, fuses=True,
-                normed=False, tokens=length) == 'fused':
+        fed = decode_tokens(decode, length, forks=tokens.forks, admitted=admitted)
+        if fed and not self.is_initializing() and decode_kernel(
+                jax.ShapeDtypeStruct((batch if admitted is None else admitted.rows, *state), wide),
+                groups=self.n_groups, fuses=True, normed=False, tokens=fed) == 'fused':
             token = self._fused_token(taps, bias, compute)
 
         # The gated norm in the scan where it takes the whole sequence (`_in_scan`: a prefill or a training

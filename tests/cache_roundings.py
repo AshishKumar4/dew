@@ -130,7 +130,8 @@ def traced(decided: dict | None = None):
             write(store, key, value, positions)
 
     def tokens_written(store: KVStore, key, value, rows, positions, groups=None) -> None:
-        with placed(store, rows, positions):
+        assert rows.groups == 1, "a report names rows of a cache of one group"
+        with placed(store, rows.within, positions):
             write_tokens(store, key, value, rows, positions, groups)
 
     def rounded(values, dtype):

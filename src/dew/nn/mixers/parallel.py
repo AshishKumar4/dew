@@ -169,6 +169,10 @@ class ParallelMixer(MixerBase):
         return any(branch.mixer.keeps_triton_gemm for branch in self.branches)
 
     @property
+    def works_by_slot(self) -> bool:
+        return any(branch.mixer.works_by_slot for branch in self.branches)
+
+    @property
     def draws_init_std(self) -> bool:
         return all(branch.mixer.draws_init_std for branch in self.branches)
 

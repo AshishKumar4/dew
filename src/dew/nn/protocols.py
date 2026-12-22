@@ -1679,6 +1679,15 @@ class TritonGemm(Protocol):
 
 
 @runtime_checkable
+class WorksBySlot(Protocol):
+    """Whether a mixer of a model works over every slot of the cache a call is handed
+    (`MixerBase.works_by_slot`), or `drafting`, its block drafter, which attends a row's whole context under a
+    mask: a server's steps over a dense cache then stop at their rows' reach."""
+
+    def works_by_slot(self, *, drafting: bool) -> bool: ...
+
+
+@runtime_checkable
 class BlockDenoiser(Protocol):
     """A diffusion language model that generates a canvas at a time, as
     DiffusionGemma does. `init_cache` allocates `batch_size` rows of a
