@@ -29,7 +29,7 @@ KERNELS = {short_conv.CONV.choice: frozenset(kernel.name for kernel in short_con
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
 one each is held to: the recurrence template's conv."""
 
-KERNEL = "pallas"
+KERNEL = "mosaic_gpu"
 assert KERNEL in KERNELS[short_conv.CONV.choice]
 """The conv's template kernel each cell holds to XLA's (`short_conv.conv`)."""
 

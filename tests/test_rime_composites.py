@@ -11,6 +11,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from generation_support import COMPILES_ON_CPU
 from reference_error import assert_rows_near
 
