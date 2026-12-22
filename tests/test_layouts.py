@@ -121,3 +121,32 @@ def test_a_tower_reads_a_size_under_whichever_of_its_names_a_config_states():
     for refused in ({**llama4, "vision_output_dim": 64}, {k: v for k, v in llama4.items() if k not in keys}):
         with pytest.raises(ValueError):
             translate_llama4_vision_config(refused)
+
+
+def test_a_towers_declared_config_reads_every_release_as_its_translation_does():
+    """A wrapper's vision_config read by its tower's declared layout alone gives the fields its translation
+    gives, whatever key or null a release states a field by (row 19456: MiMo's `in_chans`)."""
+    import json
+    from pathlib import Path
+
+    from dew.interop.hf_decoders import translate_wrapper_config
+    from dew.interop.towers import TOWER_LAYOUTS
+    from dew.registry import towers
+
+    read = set()
+    for path in sorted((Path(__file__).parent / "fixtures/hf").glob("*/config.json")):
+        stated = json.loads(path.read_text())
+        # MiMo's tower alone, beside a text_config that states no decoder.
+        if not isinstance(stated.get("vision_config"), dict) or path.parent.name == "mimo-vision-tiny":
+            continue
+        try:
+            tower = translate_wrapper_config(stated)["tower"]
+        except ValueError:  # DiffusionGemma, which is no wrapper, or one Dew reads the text of alone.
+            continue
+        if tower is None or (layout := TOWER_LAYOUTS[towers[tower["class"]]]).config is None:
+            continue
+        kind = towers[tower["class"]]
+        fields = layout.config.fields(kind, stated["vision_config"])
+        assert dict(fields) == dict(tower["fields"]), path.parent.name
+        read.add(tower["class"])
+    assert {"mimo", "llama4", "moonvit", "qwen3_5", "siglip"} <= read

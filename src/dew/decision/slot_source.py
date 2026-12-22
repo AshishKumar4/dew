@@ -312,5 +312,6 @@ class SlotSource(SourceKind):
                 "label_ids": [row[0] for row in ids], "head_dim": dimension, "slot_rows": count}},
                 _PATHS.get, weight_file="readout_head.pt", initialize=initialized_head,
                 bind_shapes=_slot_rows)
-        return CompositeSource(NativeComponent(config), head, PretrainedDecision.from_components, "",
+        return CompositeSource(NativeComponent(config), head,
+                               PretrainedDecision, PretrainedDecision.from_components, "",
                                {"layout": layout, "calibration": calibration, "strict_specials": False})

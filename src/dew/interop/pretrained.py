@@ -81,6 +81,7 @@ from dew.interop.routes import (
 from dew.interop.safetensors_io import MAX_SHARD_SIZE, LazyTensors, tensor_specs
 from dew.interop.saved_sources import (
     RunPipeline,
+    another_kind,
     native_release,
     native_source,
     of_kind,
@@ -141,32 +142,6 @@ def _as_read(variables: Variables, model: RefinesLayout | None = None,
              axes: Mapping[tuple[str, ...], tuple[str | None, ...]] | None = None) -> Variables:
     """The placement of a load that places nothing."""
     return variables
-
-
-@dataclass(frozen=True)
-class _Options:
-    """What a load asks of its source, whatever kind it is (`Pretrained.load`)."""
-
-    dtype: str
-    param_dtype: str
-    placed: Placing
-    streaming: bool
-    """Whether its leaves are translated as `SourceLeaf`s, each read as `placed` places it; without `weights`,
-    views nothing reads."""
-    weights: bool = True
-    max_seq_len: int | None = None
-    overrides: Mapping[str, object] | None = None
-    text_only: bool = False
-    prediction_depths: int | None = None
-    packed_weights: bool = False
-
-    def refuse_unread(self, route: str) -> None:
-        """Refuse the overrides and the packed weights on a `route` that reads neither, rather than load
-        without them."""
-        unread_overrides(self.overrides, route)
-        if self.packed_weights:
-            raise ValueError(f"packed_weights serves the 4-bit weights of a model Dew translates; {route} "
-                             "loads its weights dense")
 
 
 def on_default_device(variables: Variables, *, cast: Callable[[KeyPath, Leaf], Leaf] | None = None
@@ -632,16 +607,16 @@ class Pretrained(decoders.ReleaseRecord):
             sources.SourceReference(str(name_or_dir), revision, subfolder, remote_code=trust_remote_code),
             selected, fallback, modeling_overrides)
         loading = load_settings(reference.directory(directory), numerics, dtype, param_dtype, max_seq_len)
-        loaded, extracted = _loaded_kind(
-            reference, directory, composite, _Options(
-                loading.dtype, loading.param_dtype, placed, streaming=streaming or not weights,
-                weights=weights, max_seq_len=loading.max_seq_len, overrides=modeling_overrides,
-                text_only=text_only, prediction_depths=prediction_depths, packed_weights=packed_weights),
-            fallback=fallback, gguf_file=gguf_file, single_file=single_file, dduf_file=dduf_file)
+        options = _Options(loading.dtype, loading.param_dtype, placed, streaming=streaming or not weights,
+                           weights=weights, max_seq_len=loading.max_seq_len, overrides=modeling_overrides,
+                           text_only=text_only, prediction_depths=prediction_depths,
+                           packed_weights=packed_weights, dex=dex, kind=cls)
+        loaded, extracted = _loaded_kind(reference, directory, composite, options, fallback=fallback,
+                                         gguf_file=gguf_file, single_file=single_file, dduf_file=dduf_file)
         loaded = of_kind(loaded, cls, name_or_dir, "load")
         loaded = replace(loaded, model=with_rounding(loaded.model, loading.rounds))
         extended = _extended(_published(loaded, name_or_dir, selected=bool(selected) or extracted
-                                        or reference.subfolder is not None), dex, placed)
+                                        or reference.subfolder is not None), options)
         return replace(_resident(extended, weights=weights, streaming=streaming, on_host=on_host),
                        settings=loading.settings, numerics=loading.numerics, kernels=loading.kernels)
 
@@ -1283,6 +1258,55 @@ class PretrainedFallback(Pretrained):
         return _text_generation(self, sampling)
 
 
+@dataclass(frozen=True)
+class _Options:
+    """What a load asks of its source, whatever kind it is (`Pretrained.load`)."""
+
+    dtype: str
+    param_dtype: str
+    placed: Placing
+    streaming: bool
+    """Whether its leaves are translated as `SourceLeaf`s, each read as `placed` places it; without `weights`,
+    views nothing reads."""
+    weights: bool = True
+    max_seq_len: int | None = None
+    overrides: Mapping[str, object] | None = None
+    text_only: bool = False
+    prediction_depths: int | None = None
+    packed_weights: bool = False
+    dex: DifferentialExtension | None = None
+    kind: type[Pretrained] = Pretrained
+    """The kind of source the load was called on (`PretrainedDecoder.load`)."""
+
+    def refuse_another(self, source: str, *kinds: type[Pretrained]) -> None:
+        """Refuse `source`, which loads as one of `kinds`, where none is the kind asked for, before it reads a
+        weight."""
+        if not any(issubclass(found, self.kind) for found in kinds):
+            raise another_kind(kinds[0], self.kind, source, "load")
+
+    def refuse_unread(self, route: str) -> None:
+        """Refuse the overrides, the packed weights and the extension on a `route` that takes none of them,
+        before it reads a weight, rather than load without them."""
+        unread_overrides(self.overrides, route)
+        if self.packed_weights:
+            raise ValueError(f"packed_weights serves the 4-bit weights of a model Dew translates; {route} "
+                             "loads its weights dense")
+        if self.dex is not None:
+            raise TypeError(f"{route} takes no differential extension")
+
+    def refuse_unserved(self, routed: RoutedSource) -> None:
+        """Refuse what a source routed as `routed` states it cannot serve, before any of its weights is read:
+        `refuse_unread`'s options where transformers' forward runs it, DEX on DiffusionGemma, and packed
+        weights where it states no quantization."""
+        if isinstance(routed.route, TorchRoute):
+            self.refuse_unread("the transformers forward (tier 3)")
+        if isinstance(routed.route, DiffusionGemmaRoute) and self.dex is not None:
+            raise TypeError("DiffusionGemma takes no differential extension")
+        if self.packed_weights and source_quantization(routed.config) is None:
+            raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; this "
+                             "source states no quantization")
+
+
 def _text_generation(loaded: Pretrained, sampling: Sampling | None) -> TextGeneration:
     """The text generation task a causal source describes (`PretrainedDecoder.text_generation`): a saved
     run's from its own declaration (`settings`), as the run's loader builds it, `sampling` replacing
@@ -1388,10 +1412,8 @@ def load_diffusion_source(checkpoint: str, *, dtype: str = "bfloat16", param_dty
         dtype, param_dtype,
         lambda variables, model=None, axes=None: place(variables, mesh, layout) if streaming else variables,
         streaming=streaming or not weights, weights=weights, overrides=modeling_overrides,
-        packed_weights=packed_weights)
+        packed_weights=packed_weights, dex=dex)
     options.refuse_unread("a diffusion pipeline")
-    if dex is not None:
-        raise TypeError("a diffusion pipeline takes no differential extension")
     if text_only:
         _no_language_model(checkpoint, "diffusion pipeline")
     run = pinned_run(checkpoint, step=step, ema=ema, mesh=mesh, layout=layout)
@@ -1405,12 +1427,12 @@ def load_diffusion_source(checkpoint: str, *, dtype: str = "bfloat16", param_dty
         raise ValueError("supplied variables bind every component; text=False skips reading one")
     if size is not None and len(size) not in (2, 3):
         raise ValueError(f"size is (height, width) or (frames, height, width), not {size}")
+    if not _is_pipeline(directory):
+        raise ValueError(f"{checkpoint} is not a diffusion pipeline: it has no model_index.json, or its "
+                         "config.json names the model it is")
     loaded = _pipeline_source(
         sources.SourceReference(checkpoint, None if os.path.isdir(checkpoint) else directory.name),
         directory, options, size=size, variables=variables, text=text)
-    if loaded is None:
-        raise ValueError(f"{checkpoint} is not a diffusion pipeline: it has no model_index.json, or its "
-                         "config.json names the model it is")
     # Without its weights, their shapes alone, as `Pretrained.load`'s (`_resident`).
     return _published(loaded if weights else _resident(loaded, weights=False, streaming=False, on_host=False),
                       checkpoint, selected=False)
@@ -1568,13 +1590,9 @@ def load_processor(source: sources.SourceReference, model: nn.Module, *, run: st
 def _pipeline_source(source: sources.SourceReference, root: Path, options: _Options, *,
                      single_file: str | None = None, dduf_file: str | None = None,
                      size: tuple[int, ...] | None = None, variables: Variables | None = None,
-                     text: bool = True) -> PretrainedPipeline | None:
-    """The source as a latent diffusion pipeline, or None when it is a decoder.
-    A single file converts into the pipeline it describes, and a DDUF file
-    unpacks into the one it packs; a directory with a model_index.json is
-    one unless its own config.json names a model (`_names_a_model`): a
-    decoder that also ships a pipeline index for its sampler (DiffusionGemma)
-    is loaded as the decoder its config names. A single file's conversion is kept
+                     text: bool = True) -> PretrainedPipeline:
+    """The source as the latent diffusion pipeline its directory holds (`_is_pipeline`), or its
+    `single_file` converts into, or its `dduf_file` packs. A single file's conversion is kept
     only once its variables are placed too. `size`,
     supplied `variables` and `text` are a training run's (`load_diffusion_source`):
     the geometry the pipeline runs at, a saved tree a directory's components
@@ -1616,20 +1634,19 @@ def _pipeline_source(source: sources.SourceReference, root: Path, options: _Opti
         with original.unpacked(source.file(root, single_file), configs, hub) as (
                 converted, published):
             return replace(pipeline(converted), source=published)
-    if (directory / "model_index.json").is_file() and not _names_a_model(directory):
-        if variables is not None or not weights:
-            return pipeline(directory, sources.StoredWeights(source.name, root, source.subfolder or ""))
-        index = json.loads((directory / "model_index.json").read_text())
-        skipped = () if text else text_components(
-            pipeline_denoiser(directory, dtype=options.dtype).text, index)
-        return pipeline(_pipeline_weights(source, root, index, skipped))
-    return None
+    if variables is not None or not weights:
+        return pipeline(directory, sources.StoredWeights(source.name, root, source.subfolder or ""))
+    index = json.loads((directory / "model_index.json").read_text())
+    skipped = () if text else text_components(pipeline_denoiser(directory, dtype=options.dtype).text, index)
+    return pipeline(_pipeline_weights(source, root, index, skipped))
 
 
-def _names_a_model(directory: Path) -> bool:
-    """Whether `directory`'s own config.json names a model by its `model_type`."""
+def _is_pipeline(directory: Path) -> bool:
+    """Whether `directory` holds a diffusion pipeline: a model_index.json, beside no config.json that names a
+    model by its `model_type`, as a decoder's that ships an index for its sampler does (DiffusionGemma)."""
     path = directory / "config.json"
-    return path.is_file() and "model_type" in _records.record(json.loads(path.read_text()), "config.json")
+    return (directory / "model_index.json").is_file() and not (
+        path.is_file() and "model_type" in _records.record(json.loads(path.read_text()), "config.json"))
 
 
 def _loaded_kind(reference: sources.SourceReference, directory: Path, composite: CompositeSource | None,
@@ -1638,12 +1655,13 @@ def _loaded_kind(reference: sources.SourceReference, directory: Path, composite:
     """The source `Pretrained.load` resolved, loaded as its kind loads: a composite release, the
     transformers forward it asks for, a diffusion pipeline, or a natively translated decoder or
     wrapper; and whether it is a wrapper's language model, taken out of it."""
-    folder = reference.directory(directory)
+    # A selected GGUF file is a decoder, whatever pipeline index the repo also ships.
     pipeline = (single_file is not None or dduf_file is not None
-                or (gguf_file is None and (folder / "model_index.json").is_file()
-                    and not _names_a_model(folder)))
-    if options.text_only and fallback is None and (pipeline or composite is not None):
-        _no_language_model(reference.name, "diffusion pipeline" if pipeline else "composite release")
+                or (gguf_file is None and _is_pipeline(reference.directory(directory))))
+    if options.text_only and (pipeline or composite is not None or fallback is not None):
+        _no_language_model(reference.name, "composite release" if composite is not None else
+                           "model the transformers forward runs" if fallback is not None else
+                           "diffusion pipeline")
     def code() -> Path | None:
         """The snapshot holding the source's own modules, which tier 2 reads where the load opted into
         running them, fetched for a loader that reads them alone: a native decoder's at its folder, a
@@ -1651,17 +1669,20 @@ def _loaded_kind(reference: sources.SourceReference, directory: Path, composite:
         return sources.remote_code(reference.name, directory) if reference.remote_code else None
 
     if composite is not None:
+        options.refuse_another(reference.name, Pretrained if composite.backbone is None else composite.kind)
         return _load_composite_source(reference, directory, composite, options,
                                       code=None if composite.backbone is None else code()), False
     if fallback is not None:
+        options.refuse_another(reference.name, PretrainedFallback)
         options.refuse_unread("the transformers forward")
         return _torch_forward(reference, directory, options), False
-    # A selected GGUF file is a decoder, whatever pipeline index the repo also ships.
-    loaded = None if gguf_file is not None else _pipeline_source(
-        reference, directory, options, single_file=single_file, dduf_file=dduf_file)
-    if loaded is not None:
+    if pipeline:
+        options.refuse_another(reference.name, PretrainedPipeline)
         options.refuse_unread("a diffusion pipeline")
-        return loaded, False
+        if options.max_seq_len is not None:
+            raise ValueError("max_seq_len sizes a decoder's cache, and a diffusion pipeline keeps none")
+        return _pipeline_source(reference, directory, options, single_file=single_file,
+                                dduf_file=dduf_file), False
     remote = code()
     return _load_native_source(reference, directory, options, gguf_file=gguf_file,
                                remote=None if remote is None else reference.directory(remote))
@@ -1923,11 +1944,11 @@ def _decoder_source(config: Mapping[str, object], tensors: Mapping[str, unread.S
     return _Built(model, variables, record, built, layouts, retained, export_adapter, axes)
 
 
-def _extended[Loaded: Pretrained](loaded: Loaded, dex: DifferentialExtension | None,
-                                   placed: Callable[[Variables], Variables]) -> Loaded:
+def _extended[Loaded: Pretrained](loaded: Loaded, options: _Options) -> Loaded:
     """`loaded` with DEX attached where a load names it (`Pretrained.with_dex`), drawn from key 0, its
-    parameters placed as the load places the source's (`placed`), before the load's residency."""
-    return loaded if dex is None else loaded.with_dex(dex, key=0).map_variables(placed)
+    parameters placed as the load places the source's, before the load's residency."""
+    return loaded if options.dex is None else loaded.with_dex(options.dex, key=0).map_variables(
+        options.placed)
 
 
 def _unwritten(layout: Unwritable) -> Callable[..., Mapping[str, np.ndarray]]:
@@ -2037,6 +2058,7 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
         remote = None if code is None else pinned.directory(code)
         routed = routed_source(component.config, remote=remote, pinned=pinned, text_only=False,
                                overrides=options.overrides, prediction_depths=options.prediction_depths)
+        options.refuse_unserved(routed)
         forwarded = isinstance(routed.route, TorchRoute)
         reads_shared = not forwarded or bool(head_source.weight_file is None and component.tensor_prefix)
         config_root = root
@@ -2133,9 +2155,7 @@ def _translated(config: Mapping[str, object],
     # The source's quantization, resolved once for every reader of it below.
     codec = source_quantization(config)
     if options.packed_weights:
-        if codec is None:
-            raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; this "
-                             "source states no quantization")
+        assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
         tensors, banks = quantized_loads.packed_banks(tensors, codec)
         # A bank whose layer the source stores an input scale for (W4A4's), as the inputs' binding reads one
         # (`quantized_loads.with_inputs`): a weight-only bank (an MXFP4 or W4A16 expert's) quantizes none.
@@ -2273,9 +2293,10 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
         routed = routed_source(config, remote=remote, pinned=source, text_only=options.text_only,
                                overrides=options.overrides, prediction_depths=options.prediction_depths,
                                inventory=inventory, folders=lambda raw: _with_folders(raw, configured, root))
+        options.refuse_another(name_or_dir, *_routed_kinds(routed.route))
+        options.refuse_unserved(routed)
     config, route, language, released = routed
     if isinstance(route, TorchRoute):
-        options.refuse_unread("the transformers forward (tier 3)")
         return _torch_forward(configured, root, options, route.admitted), False
     if tensors is None and not options.weights:
         tensors = sources.stored_tensors(source, root)
@@ -2326,8 +2347,27 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
 
     if family == "diffusion_gemma":
         return bundle(PretrainedBlockDecoder), False
-    # The masked-diffusion families' records attend both ways and reserve a
-    # mask id to denoise; a wrapper's record nests its decoder's.
-    if record.get("causal") is False and record.get("mask_token_id") is not None:
-        return bundle(PretrainedMaskedDecoder), language is not None
-    return bundle(PretrainedDecoder), language is not None
+    return bundle(_decoder_kind(record)), language is not None
+
+
+def _decoder_kind(record: Mapping[str, object]) -> type[PretrainedMaskedDecoder] | type[PretrainedDecoder]:
+    """The kind a translated decoder's `record` loads as. The masked-diffusion families' attend both ways and
+    reserve a mask id to denoise; a wrapper's nests its decoder's."""
+    masked = record.get("causal") is False and record.get("mask_token_id") is not None
+    return PretrainedMaskedDecoder if masked else PretrainedDecoder
+
+
+def _routed_kinds(route: SourceRoute) -> tuple[type[Pretrained], ...]:
+    """The kinds a source routed by `route` may load as, which the route settles but for a decoder verified
+    against transformers' class, whose tensors complete its record."""
+    match route:
+        case TorchRoute():
+            return (PretrainedFallback,)
+        case DiffusionGemmaRoute():
+            return (PretrainedBlockDecoder,)
+        case DecoderRoute(record=record):
+            return (_decoder_kind(record),)
+        case WrapperRoute():
+            return (PretrainedDecoder,)
+        case VerifiedRoute():
+            return (PretrainedDecoder, PretrainedMaskedDecoder)

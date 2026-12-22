@@ -173,6 +173,6 @@ class GlideSource(SourceKind):
         # prediction depth, which the release's config may count and its checkpoint holds none of.
         decoder = {**config, "mtp_num_hidden_layers": 0, "modeling_overrides": native}
         return CompositeSource(NativeComponent(decoder), head,
-                               PretrainedDecision.from_components, "",
+                               PretrainedDecision, PretrainedDecision.from_components, "",
                                {"layout": layout(labels, prefill(tokenizer)),
                                 "calibration": Calibration(temperatures), "strict_specials": False})
