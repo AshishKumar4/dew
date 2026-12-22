@@ -373,7 +373,7 @@ def _assert_emulated_device_class_and_deferred_publish(
             ci.kept_records(
                 "3.12", [], [], tmp_path / "norec.json", (tmp_path / "l", tmp_path / "u"),
                 "common", network=False, began_in=None, recording=False,
-                reads=(set(), set(), None), held_class=None,
+                reads=(set(), set(), None), reds={}, held_class=None,
             )
     finally:
         emu_path.write_text(orig_emu_text)
