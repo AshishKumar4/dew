@@ -549,7 +549,9 @@ def test_place_streams_the_held_tree_and_releases_each_source():
 def test_a_tree_of_frozen_dicts_is_placed_as_a_tree_of_dicts_is():
     """An objective given its tree as Flax `FrozenDict`s, as a loaded task holds one, holds it as
     dicts: the placed arrays stream into it as they land and its frozen rows become the run's bank,
-    as a dict tree's do."""
+    as a dict tree's do, each layer's leaf its row of that bank at its layer's shape (row 19303)."""
+    from dew.nn.backbones.layer_names import StoredRow
+
     model = decoder()
     given = frozen_dict(freeze(
         jax.tree.map(np.asarray, nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32)))),
@@ -560,10 +562,12 @@ def test_a_tree_of_frozen_dicts_is_placed_as_a_tree_of_dicts_is():
     held = objective.held_variables()
     assert held is not None
     for path, leaf in _named_leaves(held):
-        assert isinstance(leaf, jax.Array), path
+        assert isinstance(leaf, jax.Array | StoredRow), path
     bank = state.variables[FROZEN]["layers_0_1"]["mlp"]["gate_proj"]["kernel"]
-    assert held[FROZEN]["layers_0"]["mlp"]["gate_proj"]["kernel"] is bank
-    assert held[FROZEN]["layers_1"]["mlp"]["gate_proj"]["kernel"] is bank
+    for index in range(2):
+        row = held[FROZEN][f"layers_{index}"]["mlp"]["gate_proj"]["kernel"]
+        assert isinstance(row, StoredRow) and row.bank is bank and row.index == (index,), row
+        assert row.shape == bank.shape[1:]
 
 
 def streaming_model(dtype=None) -> CausalTransformer:

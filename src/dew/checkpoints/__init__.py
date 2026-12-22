@@ -986,21 +986,27 @@ class Checkpoints:
         return self.keep.ranked or (bool(rule) and rule.get("implicit") is False)
 
     def _candidates(self, rankings: Sequence[Ranking]) -> tuple[Ranking, ...]:
-        eligible = [rank for rank in rankings if rank.score is not None
-                    and (self.keep.ranked or not rank.implicit)]
+        """The `rankings` whose scores enter their trackers' best-K sets, against each retained step and the
+        save in flight that the same ranking ranks (`_rank_active`, which retention and `best` read too): an
+        implicit score a run that opts out of ranked retention recorded competes with nothing (row 19331)."""
+        eligible = [rank for rank in rankings
+                    if rank.score is not None and self._rank_active(dataclasses.asdict(rank))]
         if not eligible:
             return ()
         store = self._open()
         if self._pending is not None and not store.is_saving_in_progress():
             self._pending = None
-        retained = {checkpoint.step: checkpoint.metrics for checkpoint in self.kept()}
+        retained = {checkpoint.step: checkpoint for checkpoint in self.kept()}
         if self._pending is not None and (entry := self._known(self._pending)) is not None:
-            retained.setdefault(self._pending, Metrics(entry.metrics))
+            retained.setdefault(self._pending,
+                                _kept(self._pending, entry.metrics, entry.custom, entry.payloads))
         candidates = []
         for rank in eligible:
             assert rank.score is not None
             key = f'checkpoint/rank/{rank.metric}'
-            held = sorted(scores[key] for scores in retained.values() if key in scores)
+            held = sorted(checkpoint.metrics[key] for checkpoint in retained.values()
+                          if key in checkpoint.metrics
+                          and self._rank_active(checkpoint.rankings.get(rank.metric)))
             if len(held) < rank.top or rank.score < held[rank.top - 1]:
                 candidates.append(rank)
         return tuple(candidates)

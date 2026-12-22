@@ -152,7 +152,7 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
                 fake.misses[(fake.rung(), 1)] = MemoryMiss(1, scaled=100, shortfall=30)
             return split > 1 and (accept_kept or policy == model.remat)
 
-        def kept(base, candidate, room, ratio):
+        def kept(base, candidate, room, ratio, split):
             asked.append((room, ratio))
             return [("attention_output", 10)] if room > 0 else []
 
@@ -229,7 +229,7 @@ def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_miss
                 return True
             return False
 
-        def kept(self, place, candidate, room, ratio):
+        def kept(self, place, candidate, room, ratio, split):
             return [(kept, 1)] if room > 0 and keeping.saved(place.modules) is not None else []
 
     trainer = lm(policy="auto")
@@ -638,6 +638,8 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
 
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.numerics import MXFP8, Numerics
     from dew.nn.residuals import Residual
     from dew.training.keeping import named_saves
     from dew.training.ladder import Rung
@@ -651,14 +653,19 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     held, _ = named_saves(keeping_codes, 1.0)[Residual.MX_CODES]
     assert held > 0
 
-    def kept(gather, room: int, lowered: list) -> list[tuple[str, int]]:
-        def traced_keeping(at, names, split, ratio):
+    def kept(gather, room: int, lowered: list, numerics=MXFP8) -> list[tuple[str, int]]:
+        def traced_keeping(at, names, split):
             lowered.append((at, tuple(names), split))
-            return named_saves(keeping_codes, 1.0, ratio)
+            return named_saves(keeping_codes, 1.0)
         search = SimpleNamespace(gather=gather, traced_keeping=traced_keeping)
-        return FitSearch.kept(search, place, SimpleNamespace(traced=plain, share=1.0), room, 1.0, 1)
+        with run_precision(numerics):
+            return FitSearch.kept(search, place, SimpleNamespace(traced=plain, share=1.0), room, 1.0, 1)
 
     assert (Residual.MX_CODES, held) in kept(lambda value: [value], 1 << 40, [])
+    # A run coding no projection in MXFP8, whose step names no gate projection (row 19329): nothing it could
+    # keep is absent from its trace, so no step is lowered to price one.
+    unasked: list = []
+    assert kept(lambda value: [value], 1 << 40, unasked, numerics=Numerics()) == [] and unasked == []
 
     meeting, said, rooms, lowered = threading.Barrier(2), [None, None], (1 << 40, 0), ([], [])
 
@@ -674,6 +681,20 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     with ThreadPoolExecutor(2) as pool:
         assert list(pool.map(of, range(2))) == [[], []]
     assert lowered[0] == lowered[1] and len(lowered[0]) == 1, lowered
+
+    # The step priced keeping them is lowered once, at the split the walk compiles next, and held for that
+    # compile (`FitSearch.priced`, which `fits_here` takes), its place installed again after (row 19329).
+    lowerings: list[int] = []
+    at = SimpleNamespace(rung=place)
+    search = SimpleNamespace(
+        lowered={}, priced={}, ahead=None, rung_now=lambda: at.rung,
+        at=lambda rung: setattr(at, "rung", rung), rung=lambda: repr(at.rung.modules[0].remat),
+        lowering=lambda split: lowerings.append(split) or SimpleNamespace(traced=keeping_codes, share=1.0))
+    priced = named_saves(keeping_codes, 1.0)
+    for _ in range(2):
+        assert FitSearch.traced_keeping(search, place, [Residual.MX_CODES], 2) == priced
+    (split, rung), = search.priced
+    assert lowerings == [2] and split == 2 and "mx_codes" in rung and at.rung is place, search.priced
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():

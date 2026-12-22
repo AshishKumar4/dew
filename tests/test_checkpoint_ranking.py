@@ -331,28 +331,24 @@ def _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path) -> None:
     sep_steps = sorted({at for at, scalars in sep_tracker.scalars if "near/loss" in scalars})
     assert sep_steps == [4, 5], sep_steps
 
-    # `eval_every="checkpoint"` couples validation directly to `run.checkpoint_due`.
-    tied_tracker = RecordingTracker()
-    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=tied_tracker,
-            checkpoints=Checkpoints(str(tmp_path / "tied"), keep=Keep(latest=2))).fit(
-        dataset(train=Training), steps=5, checkpoint_every=2, eval_every="checkpoint", log_every=1,
-        validation=two_suites(), best=Best("near/loss", mode="min"))
-    tied_steps = sorted({at for at, scalars in tied_tracker.scalars if "near/loss" in scalars})
-    assert tied_steps == [2, 4, 5], tied_steps
+    # Rows 18907, 19190: `--trainer.eval-every checkpoint`, as the command line parses it, couples validation
+    # to `run.checkpoint_due`; step lists (`steps:a,b`) cadence evaluations and checkpoints alike, a log's
+    # recurring, and only an evaluation follows the checkpoints.
+    def cadenced(arguments: list[str], directory: str, keep: Keep, best: Best | None) -> list[int]:
+        trainer, data, tracker = RunConfig.cli(arguments).trainer, dataset(train=Training), RecordingTracker()
+        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=tracker,
+                checkpoints=Checkpoints(directory, keep=keep)).fit(
+            data, steps=5, checkpoint_every=trainer.checkpoint_interval(data),
+            eval_every=trainer.eval_interval(data), log_every=1, validation=two_suites(), best=best)
+        return sorted({at for at, scalars in tracker.scalars if "near/loss" in scalars})
 
-    # Row 19190: CLI accepts `--trainer.eval-every checkpoint` and step lists (`steps:a,b`) for evaluations
-    # and checkpoints alike; a log recurs, and only an evaluation follows the checkpoints.
-    cfg = RunConfig.cli(["--trainer.eval-every", "checkpoint", "--trainer.checkpoint-every", "2"])
-    assert cfg.trainer.eval_every == "checkpoint" and cfg.trainer.checkpoint_every == 2
-    cfg_steps = RunConfig.cli(
-        ["--trainer.eval-every", "steps:2,4", "--trainer.checkpoint-every", "steps:1,3"])
-    assert cfg_steps.trainer.eval_every == "steps:2,4" and cfg_steps.trainer.checkpoint_every == "steps:1,3"
-    steps_tracker, listed = RecordingTracker(), str(tmp_path / "listed")
-    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=steps_tracker,
-            checkpoints=Checkpoints(listed, keep=Keep(latest=5, ranked=False))).fit(
-        dataset(train=Training), steps=5, eval_every="steps:2,4", checkpoint_every="steps:1,3", log_every=1,
-        validation=two_suites())
-    assert sorted({at for at, sc in steps_tracker.scalars if "near/loss" in sc}) == [2, 4, 5]
+    tied_steps = cadenced(["--trainer.eval-every", "checkpoint", "--trainer.checkpoint-every", "2"],
+                          str(tmp_path / "tied"), Keep(latest=2), Best("near/loss", mode="min"))
+    assert tied_steps == [2, 4, 5], tied_steps
+    listed = str(tmp_path / "listed")
+    listed_steps = cadenced(["--trainer.eval-every", "steps:2,4", "--trainer.checkpoint-every", "steps:1,3"],
+                            listed, Keep(latest=5, ranked=False), None)
+    assert listed_steps == [2, 4, 5], listed_steps
     assert sorted(record.step for record in Checkpoints(listed).kept()) == [1, 3, 5]
     for bad in (["--trainer.log-every", "checkpoint"], ["--trainer.checkpoint-every", "checkpoint"],
                 ["--trainer.log-every", "steps:2,4"]):
@@ -421,18 +417,24 @@ def _check_mixed_cadence_unranked_and_timed_drift(tmp_path) -> None:
 
     from dew.checkpoints import Keep, Ranking
     from dew.training import Observe
+    from dew.training.cadence import AtSteps
     from dew.training.evaluation import EvalSuite
 
-    # Row 19145: an unrelated cadenced suite must not disable checkpoint scoring for an uncadenced `Best`.
+    # Rows 19145, 19330: each ranking's own suites decide whether a periodic save scores it. The uncadenced
+    # `near`, which no evaluation of its own scores before the end, is scored at each save, a cadenced suite
+    # beside it notwithstanding; the cadenced `far` ranks the steps its own cadence evaluates, its winner
+    # saved there, and is evaluated at no save the other ranking scores.
     mixed_tracker = RecordingTracker()
     base = counted_suites({})
-    mixed_suites = {"near": EvalSuite(base["near"], every=None), "far": EvalSuite(base["far"], every=1)}
+    mixed_suites = {"near": EvalSuite(base["near"], every=None),
+                    "far": EvalSuite(base["far"], every=AtSteps((3,)))}
     Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=mixed_tracker,
             checkpoints=Checkpoints(str(tmp_path / "mixed_cadence"), keep=Keep(latest=1))).fit(
-        dataset(train=Training), steps=4, checkpoint_every=2, eval_every=None, log_every=1,
-        validation=mixed_suites, best=Best("near/loss", mode="min"))
-    mixed_near_evals = sorted({at for at, sc in mixed_tracker.scalars if "near/loss" in sc})
-    assert 2 in mixed_near_evals and 4 in mixed_near_evals, mixed_near_evals
+        dataset(train=Training), steps=5, checkpoint_every=2, eval_every=None, log_every=1,
+        validation=mixed_suites, best=(Best("near/loss", mode="min"), Best("far/loss", mode="min")))
+    evaluated = {split: sorted({at for at, sc in mixed_tracker.scalars if f"{split}/loss" in sc})
+                 for split in mixed_suites}
+    assert evaluated == {"near": [2, 4, 5], "far": [3, 5]}, evaluated
 
     # Row 19146: `Keep(ranked=False)` filters implicit and legacy untagged ranks consistently across
     # retention, `_candidates`, and `best`.
@@ -444,6 +446,10 @@ def _check_mixed_cadence_unranked_and_timed_drift(tmp_path) -> None:
         assert ck._candidates([Ranking("train/loss", 0.1, implicit=True)]) == ()
         assert ck.best is None
         assert [entry.step for entry in ck.kept()] == [2]
+    # Row 19331: reopened with an explicit ranking of the same metric, the implicit score step 2 recorded,
+    # which retention and `best` ignore, sets no bar for a worse explicit score to clear.
+    with Checkpoints(str(unranked_dir), keep=Keep(latest=1, ranked=False)) as ck:
+        assert ck.would_keep(Ranking("train/loss", 3.0))
 
     # Row 19147: timed `last_checkpoint` advances only on persistent save attempts, not after evaluation.
     from dew.training.evaluation import Evaluation

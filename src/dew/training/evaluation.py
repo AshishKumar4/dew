@@ -141,10 +141,13 @@ class EvalSuite:
     """A validation split `fit` scores with its own metrics on its own cadence.
 
     Empty `metrics` scores fit's, and `every` None scores it on fit's
-    `eval_every`. A suite an explicit `best` or `stop` reads is also scored
-    at every checkpoint, and every suite at the end, so no ranking reads an
-    earlier score (`FitPlan.saved_suites`). A split scored by its episodes
-    holds an `Episodes` as its `data`.
+    `eval_every`. A `best` or `stop` policy that reads a suite running on no
+    cadence also scores every checkpoint, by each suite it reads; one whose
+    suites all run on cadences ranks the steps their evaluations score, a
+    winner saved there, and leaves the checkpoints between them unscored.
+    Every suite is scored at the end, so no ranking reads an earlier score
+    (`FitPlan.saved_suites`). A split scored by its episodes holds an
+    `Episodes` as its `data`.
     """
 
     data: Split

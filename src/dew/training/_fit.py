@@ -401,42 +401,53 @@ class FitPlan:
 
     def scores_at_save(self, *, paused: bool) -> bool:
         """Whether a checkpoint written between evaluations is scored (`saved_suites`; rows 15980, 15993,
-        18907, 19145): a deliberate pause scores wherever the run validates; a periodic cadence save scores
-        whenever a `best` or `stop` policy reads a training scalar or a validation suite without its own
-        cadence (unrelated cadenced suites never silence an uncadenced policy suite)."""
+        18907, 19145, 19330): a deliberate pause scores wherever the run validates; a periodic cadence save
+        scores where a policy needs it to rank anything before the end (`_saves_read`)."""
         if paused:
             return bool(self.best or self.stop or self.validation)
-        if not (self.best or self.stop):
-            return False
-        needed = self.saved_suites(paused=False)
-        if needed is None:
-            return any(suite.every is None for suite in self.suites.values())
-        # A policy reading a training scalar, which the save's evaluation carries, scores every save (row
-        # 15993); one reading suites where one of them runs on no cadence of its own (row 19145).
-        policies = (*self.best, *(() if self.stop is None else (self.stop,)))
-        return (any(selection.split not in self.suites and selection.split != Summary.SPLIT
-                    for selection in policies)
-                or any(self.suites[name].every is None for name in needed))
+        return bool(self._saves_read(paused=False))
 
     def saved_suites(self, *, paused: bool) -> tuple[str, ...] | None:
         """The suites a checkpoint written between evaluations scores where it is scored (`scores_at_save`):
-        what its policies read, never every suite where they name some: its `best`'s splits, or with none,
-        in a run that restores its best or at a pause, its first suite, whose loss ranks the run's steps
-        (`rankings`), and its `stop`'s split; a summary named among them by the splits it weighs
-        (`Summary.weights`); none for a training scalar, which the step's evaluation carries. Every suite
-        (None) where a `best` scores the fit's scores in code (`Best.score`), which names none."""
-        if any(selection.score is not None for selection in self.best):
+        what the policies scoring it read (`_saves_read`), never every suite where they name some; with no
+        `best`, in a run that restores its best or at a pause, its first suite, whose loss ranks the run's
+        steps (`rankings`). Every suite (None) where a policy scoring it ranks in code (`Best.score`)."""
+        reads = self._saves_read(paused=paused)
+        if any(read is None for read in reads):
             return None
-        summaries = {summary.name: summary for summary in self.summaries}
         first = not self.best and bool(self.validation) and (paused or self.restore_best)
-        named: set[str] = {next(iter(self.suites))} if first else set()
-        for selection in (*self.best, *(() if self.stop is None else (self.stop,))):
-            if selection.split == Summary.SPLIT:
-                named.update(score.rpartition("/")[0] for score in summaries[str(selection.metric)].weights)
-            elif selection.split is not None:
-                named.add(selection.split)
+        named = {name for read in reads if read is not None for name in read}
+        named.update((next(iter(self.suites)),) if first else ())
         return tuple(name for name in self.suites if name in named)
 
+    def _saves_read(self, *, paused: bool) -> list[tuple[str, ...] | None]:
+        """What each `best` and `stop` policy scoring a checkpoint written between evaluations reads
+        (`_read`): at a pause, every policy; at a periodic save, those whose own evaluations rank no step
+        before the end (rows 15980, 18907, 19330): one reading a training scalar, which the step's
+        evaluation carries (row 15993), and one reading a suite that runs on no cadence (row 19145), with
+        every other suite it reads. A policy whose suites all run on cadences ranks the steps their
+        evaluations score, a winner among them saved there (`Checkpoints._candidates`), and a periodic
+        save between them stays a recovery save, scored by none and evaluating nothing, whatever another
+        policy's needs are."""
+        policies = (*self.best, *(() if self.stop is None else (self.stop,)))
+        reads = [self._read(selection) for selection in policies]
+        if paused:
+            return reads
+        return [read for read in reads if read == () or any(
+            suite.every is None for suite in (self.suites.values() if read is None
+                                              else (self.suites[name] for name in read)))]
+
+    def _read(self, selection: Best | Plateau) -> tuple[str, ...] | None:
+        """The suites a policy reads: every suite (None) for a score in code (`Best.score`), which names
+        none; a summary's, the suites among the splits it weighs (`Summary.weights`); its split where that
+        is a suite; none for a training scalar."""
+        if isinstance(selection, Best) and selection.score is not None:
+            return None
+        if selection.split == Summary.SPLIT:
+            summary = next(each for each in self.summaries if each.name == str(selection.metric))
+            return tuple(dict.fromkeys(name for score in summary.weights
+                                       if (name := score.rpartition("/")[0]) in self.suites))
+        return (selection.split,) if selection.split in self.suites else ()
 
 
 _FULL: list[int] = []
