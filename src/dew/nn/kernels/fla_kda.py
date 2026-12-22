@@ -900,7 +900,7 @@ def _key_grad(q, k, v, g, g_lo, beta, akk, h0, h, corrected, daqk, do, dh, dh0, 
     group = v.shape[2] // k.shape[2]
     if group > 1:
         dq, dk = (x.reshape(*x.shape[:2], k.shape[2], group, x.shape[-1]).sum(axis=3) for x in (dq, dk))
-    dg = first_decay_grad(recurrence.cumulated(dg, reverse=True, **kernels) + ranged, h0, dh0, spans)
+    dg = first_decay_grad(recurrence.cumulated(dg, form="reverse", **kernels) + ranged, h0, dh0, spans)
     return (dq.astype(q.dtype), dk.astype(k.dtype), dv.astype(v.dtype), dg, db.astype(beta.dtype), dh0, None)
 
 

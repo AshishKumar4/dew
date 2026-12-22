@@ -150,7 +150,7 @@ def test_a_port_call_reads_its_decay_prefix_in_the_templates_words_and_form(per_
         traced = jax.make_jaxpr(jax.grad(loss, argnums=tuple(range(5))))(q, k, v, g, beta)
     cumulated = [launch.arguments.arguments for launch in launches
                  if isinstance(launch.op, chunked_launch.ChunkLocalCumsum)
-                 and not launch.arguments.arguments["reverse"]]
+                 and launch.arguments.arguments["form"] != "reverse"]
     assert [held["form"] for held in cumulated] == [form], cumulated
     walked = list(equations(traced.jaxpr))
     sums = [launch for launch in walked if launch.primitive in programs.NATIVE_KERNELS
