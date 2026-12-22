@@ -954,6 +954,7 @@ def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
     from kernel_compile import Expected, lowered_for
     from sharded import collective_axes
 
+    from dew.nn.kernels import generation
     from dew.nn.kernels.templates import assembled
 
     shard = delta_decode_matrix.per_shard("delta_decode", "rime")["gated delta net-data"]
@@ -976,6 +977,7 @@ def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
         assert all(shape[0] == expected_rows for shape, _ in in_types if len(shape) >= 2), in_types
         assert all(shape[0] == expected_rows for shape, _ in out_types if len(shape) >= 2), out_types
     compiled = lowered.compile()
-    assert collective_axes(compiled) == frozenset(), collective_axes(compiled)
+    mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus(shard.target, 2)), ("data",))
+    assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
     bins = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "rec_step" in b.kernel]
     assert bins and all(b.spills == 0 for b in bins), assembled.binaries(compiled)
