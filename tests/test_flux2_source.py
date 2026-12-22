@@ -28,8 +28,6 @@ from model_support import attending
 from reference_error import as_given, assert_as_exact
 
 from dew.interop.autoencoders.flux2 import load_flux2_vae
-from dew.interop.diffusion import flux2_fields, flux2_path
-from dew.nn.backbones.flux2 import Flux2Transformer
 from dew.nn.inputs import DenoisingCondition
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,7 +49,7 @@ def arrays(source):
 
 
 def load(source, name):
-    return source_transformer(source, name, Flux2Transformer, flux2_fields, flux2_path)
+    return source_transformer(source, name, "flux2")
 
 
 def walk(name, arrays, record):

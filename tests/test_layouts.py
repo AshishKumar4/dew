@@ -68,3 +68,22 @@ def test_a_decoder_subclass_is_unwritable_whether_or_not_it_declares_fields_of_i
         assert isinstance(format_unstated("joint", model), Unwritable)
         with pytest.raises(ExportRefused):
             PretrainedDecoder.from_model(model, {})
+
+
+def test_a_towers_written_config_reads_back_as_the_tower_and_one_without_its_size_is_refused():
+    """Each media tower whose config Dew declares writes one its declaration reads back as the same tower, an
+    unset width as the width it stands for; a config that omits a size its class requires is refused, never
+    read at some release's."""
+    from dew.interop.towers import TOWER_LAYOUTS
+    from dew.nn.vision.qwen35 import Qwen35Vision
+
+    for owner, layout in TOWER_LAYOUTS.items():
+        if layout.config is not None:
+            tower = layout.config.fields(owner, layout.config.write(owner())).value
+            assert layout.config.write(tower) == layout.config.write(owner())
+            assert layout.config.fields(owner, layout.config.write(tower)).value == tower
+    config = TOWER_LAYOUTS[Qwen35Vision].config
+    assert config is not None
+    unsized = {key: value for key, value in config.write(Qwen35Vision()).items() if key != "depth"}
+    with pytest.raises(ValueError):
+        config.fields(Qwen35Vision, unsized)

@@ -21,10 +21,10 @@ from dew.batch import FROZEN, Variables
 from dew.inputs.condition import ConditionEncoder
 from dew.inputs.encoders import AudioRow
 from dew.interop.text_encoders import (
-    _t5_path,
-    _text_path,
     bind_text_tower,
     t5_embedding,
+    t5_path,
+    text_path,
     translate_config,
     translate_t5_config,
 )
@@ -162,7 +162,7 @@ class CLIPText(_TextTower):
                         revision: str | None = None, param_dtype: str = "float32",
                         params: Variables | None = None) -> CLIPText:
         dtype = resolve_dtype(dtype)
-        transformer, variables = bind_text_tower("CLIP text", translate_config, _text_path, checkpoint,
+        transformer, variables = bind_text_tower("CLIP text", translate_config, text_path, checkpoint,
                                                  revision, params, dtype, param_dtype)
         pinned = _pinned_tokenizer(checkpoint, revision)
         return cls(checkpoint=checkpoint, transformer=transformer, params=variables,
@@ -195,7 +195,7 @@ class T5Text(_TextTower):
                         max_length: int = 256, param_dtype: str = "float32",
                         params: Variables | None = None) -> T5Text:
         dtype = resolve_dtype(dtype)
-        transformer, variables = bind_text_tower("T5", translate_t5_config, _t5_path, checkpoint, revision,
+        transformer, variables = bind_text_tower("T5", translate_t5_config, t5_path, checkpoint, revision,
                                                  params, dtype, param_dtype, validate=t5_embedding)
         pinned = _pinned_tokenizer(checkpoint, revision)
         return cls(checkpoint=checkpoint, transformer=transformer, params=variables,
