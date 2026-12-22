@@ -161,7 +161,7 @@ from dew.inference.serving_kernel import (
     table_program,
 )
 from dew.inference.serving_keys import key_data, no_rows, row_keys, row_seed
-from dew.inference.serving_moves import Places, held_here, local_groups, padded, row_groups, without
+from dew.inference.serving_moves import Places, held_here, keyed_on, local_groups, padded, row_groups, without
 from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import Fit, Terms, cut_piece, expected_times, next_size, shorter, times_over
 from dew.inference.serving_rows import (
@@ -185,7 +185,7 @@ from dew.lora import adapter_names
 from dew.mesh import batch_axes
 from dew.nn.backbones.layer_names import restaged, stacked_by_stage, stage_count, stored_layers
 from dew.nn.cross_attention import CrossBlocks
-from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, default_placement, host_token_rows, mesh_of
+from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, host_token_rows, mesh_of
 from dew.nn.kernels import generation
 from dew.nn.kernels.options import Fetched, OuterProgram, compiler_options, shapes_of
 from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, leaf_name, row_axis
@@ -318,11 +318,7 @@ class Server:
         self._admitted = (
             None if self.mesh is None else NamedSharding(self.mesh, P(batch_axes(self.mesh) or None))
         )
-        lies = default_placement() if self._admitted is None else self._admitted
-        self._keyed_on = jax.sharding.make_single_device_sharding(
-            min(lies.addressable_devices, key=lambda device: device.id))
-        """The device of this process's an admission's keys are made on (`_row_keys`): one its state lies on
-        (`state_shardings`)."""
+        self._keyed_on = keyed_on(self._admitted)
         self._local = local_groups(self._admitted, slots, self.groups)
         """The groups of slots on this process's devices, which it seats and reads: every group on one
         process; on a mesh over several, each process its own, and every step agreed among them

@@ -9,13 +9,22 @@ from collections.abc import Callable, Mapping, Sequence
 
 import jax
 import numpy as np
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 
 from dew.batch import Variables
 from dew.collective import collective_host
 from dew.inference.pages import Transfers
 from dew.mesh import batch_axes
+from dew.nn.inputs import default_placement
 from dew.nn.scatter import DROPPED
+
+
+def keyed_on(admitted: NamedSharding | None) -> Sharding:
+    """The device of this process's a server makes its admissions' keys on (`Server._row_keys`), its state
+    lying there too (`dew.inference.serving_kernel.state_shardings`): the first of the mesh's its rows are
+    `admitted` over, or the default one off a mesh."""
+    lies = default_placement() if admitted is None else admitted
+    return make_single_device_sharding(min(lies.addressable_devices, key=lambda device: device.id))
 
 
 def local_groups(rows: NamedSharding | None, slots: int, groups: int) -> tuple[int, ...]:
