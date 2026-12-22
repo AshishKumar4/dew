@@ -138,7 +138,7 @@ def test_a_weight_laid_for_its_servers_steps_arrives_in_the_default_layout(elsew
     from dew.inference.serving_moves import on_mesh
 
     served, other = jax.devices()[:2]
-    lies = jax.sharding.SingleDeviceSharding(served)
+    lies = jax.sharding.make_single_device_sharding(served)
     values = {"laid": np.arange(32, dtype=np.float32).reshape(8, 4), "plain": np.ones((3, 5), np.float32)}
     held = {"laid": jax.device_put(values["laid"], Format(Layout((1, 0)), lies)),
             "plain": jax.device_put(values["plain"], lies)}
