@@ -143,32 +143,12 @@ def _chat_image(image: object) -> Media | str | bytes:
 type MediaInput = Media | str | bytes | bytearray | Path | Sequence[MediaInput]
 
 
-def chat_call(processor: HostProcessor, tokenizer: PreTrainedTokenizerBase,
-              conversation: Sequence[Mapping[str, object]], name: str,
-              **kwargs: JSON) -> str | Sequence[int] | Mapping[str, object]:
-    """A Dew-owned processor's chat (`OWN_PROCESSORS`'): the tokenizer's template over `conversation`; asked
-    for its tokens as named fields (`tokenize`, `return_dict`), the template's text and its image parts'
-    images (`chat_images`) through `processor`'s own call, as a release's processor reads a chat. `name`
-    names the source in a refusal."""
-    if not hosts(tokenizer):
-        raise TypeError(f"{name}'s tokenizer lacks a host processor operation")
-    if not (kwargs.get("tokenize") and kwargs.get("return_dict")):
-        return tokenizer.apply_chat_template(conversation, **kwargs)
-    options = {key: value for key, value in kwargs.items()
-               if key not in ("tokenize", "return_dict", "return_tensors")}
-    text = tokenizer.apply_chat_template(conversation, tokenize=False, **options)
-    if not isinstance(text, str):
-        raise TypeError(f"{name}'s chat template must render text")
-    return processor(text=text, images=_as_host_media(chat_images(conversation, type(processor).__name__)),
-                     return_tensors=_records.text(kwargs.get("return_tensors", "np"), "return_tensors"))
-
-
 def is_image_collection(value: MediaInput) -> TypeGuard[Sequence[MediaInput]]:
     """Whether `value` is a sequence of media items rather than one atomic path, byte buffer or array."""
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
 
 
-def _as_host_media(value: MediaInput) -> HostMedia:
+def as_host_media(value: MediaInput) -> HostMedia:
     """`value` as a `HostProcessor` takes its images: a path or URL as its text, which the processor
     loads itself (`transformers.image_utils.load_image`), a `Path` as its text, a byte buffer opened as
     the image it holds, an array or an image as it is."""
@@ -182,7 +162,7 @@ def _as_host_media(value: MediaInput) -> HostMedia:
         return str(value)
     if isinstance(value, bytes | bytearray):
         return Image.open(io.BytesIO(value))
-    return [_as_host_media(entry) for entry in value]
+    return [as_host_media(entry) for entry in value]
 
 
 def takes_medias(reference: HostProcessor | MediasProcessor) -> TypeGuard[MediasProcessor]:
@@ -348,11 +328,6 @@ def _row_padding(reference: HostProcessor) -> tuple[int, Literal["left", "right"
             "left" if side == "left" else "right")
 
 
-row_padding = _row_padding
-"""The padding policy a processor of Dew's own pads its text rows by (`InklingProcessor`), the host
-processors' own (`_row_padding`): one owner of it."""
-
-
 def _row_start(reference: HostProcessor) -> int | None:
     """Return the id the tokenizer starts a sequence with, or None, read at the
     boundary `_row_padding` reads its padding at: off the tokenizer a
@@ -446,7 +421,7 @@ class Processor:
         # An audio-only processor takes no images keyword at all.
         if images is None:
             return self._media_reference(**kwargs)
-        return self._media_reference(images=_as_host_media(images), **kwargs)
+        return self._media_reference(images=as_host_media(images), **kwargs)
 
     def _medias_fields(self, images: MediaInput | None,
                        **kwargs: Unpack[ProcessorCall]) -> dict[str, np.ndarray]:

@@ -159,11 +159,9 @@ def task(python: str, tests: list[str], split: str, out: Path, deadline: float, 
         part = out.with_name(f"{out.name}.{index}")
         recycle_at = None if coverage is not None or census else ci.PLAIN_RECYCLE_AT
         code = max(code, ci.tested(python, left_tests, group, part, left, "off", grace, common, environ,
-                                   coverage, written=written, recycle_at=recycle_at))
-        part_rows = json.loads(part.read_text())["rows"]
-        rows += part_rows
-        if later and any("pending_revocations" in r for r in part_rows):
-            ci.running.write_verdict(out, rows)
+                                   coverage, written=written, recycle_at=recycle_at,
+                                   on_local_verdict=ci.running.requests_told(out, rows, part)))
+        rows += json.loads(part.read_text())["rows"]
         # The next process sees the commit's checkout, not what this one left in it (row 3932's review).
         if later:
             ci.restored(written[-1] if written else set(), before, out)
@@ -481,6 +479,18 @@ def write_verdict(out: Path, rows: list[dict]) -> None:
     tmp.replace(out)
 
 
+def requests_told(out: Path, rows: list[dict], part: Path) -> Callable[[], None]:
+    """What a task does as one of its processes writes its first verdict `part` (`tested`'s
+    `on_local_verdict`), before its rows are recorded: the task's own verdict `out`, the one the agent reads
+    of an attempt it ends, written with them after its earlier processes' `rows`, where a red among them asks
+    trainci's outbox to begin its epochs (`run_keys.requested`)."""
+    def tell() -> None:
+        ran = json.loads(part.read_text())["rows"]
+        if any("pending_revocations" in found for found in ran):
+            ci.running.write_verdict(out, rows + ran)
+    return tell
+
+
 def _emit_verdict(out: Path, rows: list[dict], on_local_verdict: Callable[[], None] | None) -> None:
     ci.running.write_verdict(out, rows)
     if on_local_verdict is not None:
@@ -495,7 +505,9 @@ def _record_and_flush(
     seal_progress: tuple[Path, int] | None = None,
 ) -> None:
     """Seal recall progress, persist unit verdict, and notify the lane BEFORE `kept_records`,
-    ensuring a failure in any local write never skips later writes or mandatory red revocation."""
+    ensuring a failure in any local write never skips later writes or mandatory red revocation. Under
+    trainci's outbox (`run_keys.outboxed`) a red's revocation is a request its verdict carries from its first
+    write."""
     flush_error: BaseException | None = None
     if seal_progress is not None:
         pid_path, exit_code = seal_progress
@@ -503,6 +515,9 @@ def _record_and_flush(
             ci.progress.ended(ci.read_text(pid_path), exit_code)
         except BaseException as error:
             flush_error = error
+    if recording and ci.run_keys.outboxed():
+        held = ci.run_keys.device_class(network) if held_class is None else held_class
+        ci.run_keys.requested(python, ran, held, ci.pinned_classes(), common)
     try:
         ci.running.write_verdict(out, rows + ran)
         if on_local_verdict is not None:
@@ -510,6 +525,9 @@ def _record_and_flush(
     except BaseException as error:
         if flush_error is None:
             flush_error = error
+        # No verdict carries its reds' requests: the task begins their epochs itself (`run_keys.revokers`).
+        for found in ran:
+            found.pop("pending_revocations", None)
     updated = ci.kept_records(
         python, rows, ran, out, files, common, network, began_in, recording,
         reads, publish_by, held_class=held_class,
@@ -832,9 +850,7 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
             if ci.run_keys.baselines_asked()
             else set()
         )
-    if unnamed or any(
-        "prepare_publication" in r or "result_pointer" in r or "pending_revocations" in r for r in ran
-    ):
+    if unnamed or any("prepare_publication" in r or "result_pointer" in r for r in ran):
         ci.running.write_verdict(out, rows + ci.unbaselined(python, ran, unnamed))
         return True
     return False

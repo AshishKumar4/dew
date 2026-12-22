@@ -14,15 +14,13 @@ tools/inkling2_fixture.py --processor records the reference's fields this module
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
-from pathlib import Path
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Unpack
 
 import numpy as np
 
 from dew import _records
-from dew._records import JSON
-from dew.nn.inputs import pad_token_rows
+from dew.interop.own_processors import OwnProcessor
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -41,16 +39,14 @@ rescale factor 1 / 255, fused as the reference fuses them."""
 
 
 def rgb(image: object) -> np.ndarray:
-    """An image as `[height, width, 3]` uint8, as the reference reads one: a path, a URL, a base64 string
-    or data URI, or encoded bytes decoded in its own mode (`opened`); a PIL image turned upright by its EXIF
-    orientation, as transformers' `load_image` turns one, and converted to RGBA where it holds transparency
-    and else to RGB; an RGBA array laid over the checkerboard (`composited`); an RGB array as it is. Its
-    alpha rule and its orientation hold however the image is given: transformers' `load_image` converts a
-    path's or a URL's to RGB, its transparent pixels black, before any processor reads it."""
+    """An image as `[height, width, 3]` uint8, as the reference reads one: a PIL image, as an encoded one is
+    opened in its own mode (`own_processors.opened`), turned upright by its EXIF orientation, as
+    transformers' `load_image` turns one, and converted to RGBA where it holds transparency and else to RGB;
+    an RGBA array laid over the checkerboard (`composited`); an RGB array as it is. Its alpha rule and its
+    orientation hold however the image is given: transformers' `load_image` converts a path's or a URL's to
+    RGB, its transparent pixels black, before any processor reads it."""
     from PIL import Image, ImageOps
 
-    if isinstance(image, str | Path | bytes | bytearray):
-        image = opened(image)
     if isinstance(image, Image.Image):
         upright = ImageOps.exif_transpose(image)
         image = np.asarray(upright.convert("RGBA" if upright.has_transparency_data else "RGB"))
@@ -59,46 +55,6 @@ def rgb(image: object) -> np.ndarray:
         raise ValueError(f"an image is [height, width, 3 or 4] uint8 or a PIL image, got {held.dtype} "
                          f"{held.shape}")
     return composited(held) if held.shape[-1] == 4 else held
-
-
-URL_BYTES = 64 * 2**20
-"""The most bytes an image a URL names is read to (`opened`), as Dew's url fetch reads one (`Fetch`)."""
-URL_SECONDS = 60.0
-"""The time an image a URL names is read within, from connecting to its last byte (`bounded_read`)."""
-
-
-def opened(image: str | Path | bytes | bytearray, *, url_bytes: int = URL_BYTES):
-    """An encoded image as PIL opens it, in its own mode, from each form transformers' `load_image` reads:
-    a URL's bytes fetched within a deadline and a size (`URL_SECONDS`, `URL_BYTES`, `bounded_read`), a
-    file's path, a base64 string or data URI
-    (`data:image/...;base64,...`) decoded, and bytes as given."""
-    import base64
-    import binascii
-    import io
-    import os
-
-    from PIL import Image
-
-    if isinstance(image, str) and image.startswith(("http://", "https://")):
-        from dew.data.sources.urls import bounded_read
-
-        status, payload = bounded_read(image, url_bytes + 1, URL_SECONDS, web_only=True)
-        if not 200 <= status < 300:
-            raise ValueError(f"the image at {image} answered HTTP {status}")
-        if len(payload) > url_bytes:
-            raise ValueError(f"the image at {image} is past {url_bytes} bytes")
-        image = payload
-    elif isinstance(image, str) and (image.startswith("data:image/") or not os.path.isfile(image)):
-        # Inline before any path probe (a long data URI is no path, `os.path.isfile` False where
-        # `Path.is_file` raises), decoded as transformers' `base64.decodebytes` decodes one: line-wrapped
-        # base64 too, any other character refused.
-        encoded = "".join((image.split(",", 1)[1] if image.startswith("data:image/") else image).split())
-        try:
-            image = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError) as error:
-            raise ValueError(f"an image string is a URL, a file's path, base64 or a data URI: {image[:64]!r}"
-                             ) from error
-    return Image.open(io.BytesIO(image) if isinstance(image, bytes | bytearray) else Path(image))
 
 
 def composited(rgba: np.ndarray) -> np.ndarray:
@@ -125,25 +81,23 @@ def merged_blocks(image: np.ndarray, side: int) -> tuple[np.ndarray, tuple[int, 
     return blocks.reshape(rows * columns, side, side, channels), (1, rows, columns)
 
 
-class InklingProcessor:
+class InklingProcessor(OwnProcessor):
     """Inkling 2's processor of text and raw images (`dew.interop.processors.HostProcessor`), from its
     tokenizer and its config's `vision_config` (a merged token's side, `native_patch_size *
     adapter_merge_size`) and `image_token_id`, its placeholder. Its fields are the reference's: the model
     reads its merged blocks as packed patches (`Processor._unmerged`)."""
 
+    source = "Inkling 2"
+
     def __init__(self, tokenizer: PreTrainedTokenizerBase, config: Mapping[str, object]) -> None:
-        self.tokenizer = tokenizer
+        super().__init__(tokenizer)
         vision = _records.record(config.get("vision_config") or {}, "vision_config")
         patch = _records.integer(vision.get("native_patch_size", vision.get("patch_size", 20)), "patch_size")
         merge = _records.integer(vision.get("adapter_merge_size", vision.get("spatial_merge_size", 2)),
                                  "adapter_merge_size")
         self.side = patch * merge
         self.image_token_id = _records.integer(config.get("image_token_id", 200054), "image_token_id")
-        held = tokenizer.convert_ids_to_tokens(self.image_token_id)
-        if not isinstance(held, str):
-            raise TypeError(f"the tokenizer reads image_token_id {self.image_token_id} as {held!r}, not one "
-                            "token")
-        self.image_token = held
+        self.image_token = self.token(self.image_token_id, "image_token_id")
 
     def __call__(self, *, images: HostMedia | None = None,
                  **kwargs: Unpack[ProcessorCall]) -> dict[str, np.ndarray]:
@@ -151,20 +105,11 @@ class InklingProcessor:
         in order, each placeholder made as many as its image's merged tokens: `input_ids` and
         `attention_mask` padded as the tokenizer pads (`pad_token_rows`), `pixel_values` and
         `image_grid_thw` where any image is given. Videos and audio are refused."""
-        text = kwargs.get("text")
-        if text is None or {"audio", "videos", "video_metadata"} & kwargs.keys() \
-                or kwargs.get("return_tensors", "np") != "np":
-            raise ValueError("Inkling 2's processor here reads text and raw images into NumPy fields")
-        from dew.interop.processors import is_image_collection
-
-        # A path, URL or byte buffer is one image, not a sequence of its characters (the host processor's
-        # one rule, `is_image_collection`).
-        given = [rgb(image) for image in ([] if images is None else images if is_image_collection(images)
-                                          else [images])]
-        processed = [merged_blocks(image, self.side) for image in given]
+        texts, given = self.asked(images, kwargs)
+        processed = [merged_blocks(rgb(image), self.side) for image in given]
         remaining = iter(processed)
         rows = []
-        for row in [text] if isinstance(text, str) else list(text):
+        for row in texts:
             parts = row.split(self.image_token)
             expanded = parts[0]
             for part in parts[1:]:
@@ -175,27 +120,4 @@ class InklingProcessor:
             rows.append(list(self.tokenizer.encode(expanded)))
         if next(remaining, None) is not None:
             raise ValueError(f"the prompts hold fewer image placeholders than their {len(given)} images")
-        from dew.interop.processors import row_padding
-
-        pad, side = row_padding(self)
-        padded, valid = pad_token_rows(rows, pad_id=pad, padding_side=side)
-        fields = {"input_ids": padded, **valid}
-        if processed:
-            fields.update(pixel_values=np.concatenate([blocks for blocks, _ in processed]),
-                          image_grid_thw=np.asarray([grid for _, grid in processed], np.int64))
-        return fields
-
-    def apply_chat_template(self, conversation: Sequence[Mapping[str, object]],
-                            **kwargs: JSON) -> str | Sequence[int] | Mapping[str, object]:
-        """The tokenizer's template over `conversation`, its images through this processor's own call
-        (`dew.interop.processors.chat_call`)."""
-        from dew.interop.processors import chat_call
-
-        return chat_call(self, self.tokenizer, conversation, "Inkling 2", **kwargs)
-
-    def batch_decode(self, sequences: list[list[int]], *, skip_special_tokens: bool) -> list[str]:
-        return self.tokenizer.batch_decode(sequences, skip_special_tokens=skip_special_tokens)
-
-    def save_pretrained(self, save_directory: str) -> None:
-        # The release's processor files beside the tokenizer's are its own; the tokenizer's here.
-        self.tokenizer.save_pretrained(save_directory)
+        return self.fields(rows, [blocks for blocks, _ in processed], [grid for _, grid in processed])

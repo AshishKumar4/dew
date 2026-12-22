@@ -2062,20 +2062,24 @@ def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_
     assert kept_rows(ci) == {("tests/test_site.py", "")}
     assert [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
     monkeypatch.setenv("SITE_FLAKES", "1")
-    monkeypatch.setattr(ci.run_keys.records, "begun", lambda *args, **named: ci.run_keys.UNREAD)
-    with pytest.raises(ci.run_keys.Unread):
+    with monkeypatch.context() as unread, pytest.raises(ci.run_keys.Unread):
+        unread.setattr(ci.run_keys.records, "begun", lambda *args, **named: ci.run_keys.UNREAD)
         entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/unrevoked")
-    # Under trainci's durable outbox, an unrevoked red delegates its epoch keys instead of crashing the task.
-    outbox_out = tmp_path / ".verdict/outbox-unrevoked.json"
+    # Under trainci's outbox the controller begins a red's epochs: the task asks for each, writing none.
+    epochs = {key: body for key, body in cache_worker[1].items() if "-epochs/" in key}
+    outbox_out = tmp_path / ".verdict/outbox.json"
     monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
-    monkeypatch.setenv("DEW_OUTBOX_REVOCATION", "1")
+    monkeypatch.setenv("DEW_OUTBOX_EPOCHS", "1")
     assert entry_task(ci, monkeypatch, draw, outbox_out, artifacts=tmp_path / ".verdict/outbox") == 1
     outbox_row = row_of(outbox_out)
     site_row, shared = ci.row("3.12", *SITE_ROW), ci.shared("3.12")
     epoch_key = ci.run_keys.records.epoch_key
     classes = [ci.run_keys.device_class(network=False), *ci.pinned_classes()]
-    assert outbox_row["exitCode"] != 0 and outbox_row["pending_revocations"] == sorted(
-        {epoch_key("3.12", site_row, cls, shared) for cls in classes})
+    asked = outbox_row["pending_revocations"]
+    assert outbox_row["exitCode"] != 0 and {each["key"] for each in asked} == {
+        epoch_key("3.12", site_row, cls, shared) for cls in classes}
+    assert len({each["epoch"] for each in asked}) == len(asked) == len(set(classes))
+    assert {key: body for key, body in cache_worker[1].items() if "-epochs/" in key} == epochs
     assert ci.run_keys.revocation_targets("3.12", draw, shared) == {
         outbox_row["name"]: [epoch_key("3.12", site_row, "__worker__", shared)]}
     assert ci.run_keys.revocation_targets("3.12", {**draw, "gpu": True}, shared) == {}
@@ -2105,8 +2109,8 @@ def test_a_sites_final_red_on_another_class_revokes_its_green_on_every_class(ci,
         monkeypatch.delenv("DEW_TEST_CACHE")
     else:
         failed = {"name": ci.row("3.12", "tests/test_site.py", "test_site"), "exitCode": 1, "inline": True}
-        revoked = ci.run_keys.revokers_of("3.12", failed, "AuthenticAMD-25-1", "began", ci.pinned_classes(),
-                                          ci.shared("3.12"), "token")
+        revoked = ci.run_keys.revokers("3.12", failed, "AuthenticAMD-25-1", ci.pinned_classes(),
+                                       ci.shared("3.12"), "token")
         assert sorted(revoked) == ["AuthenticAMD-25-1", "GenuineIntel-6-143"]
         assert ci.run_keys.UNREAD not in revoked.values()
     assert kept_rows(ci) == {("tests/test_site.py", "")}
