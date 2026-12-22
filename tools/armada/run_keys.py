@@ -954,7 +954,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     `until` where one is given (a dry prepare's task's shared budget, row 13014), a write past it not made;
     each red row's epoch ended first, whatever the time, on each class it revokes (`reds`, `revokers`), and
     `Unread` raised where the Worker took a red's revocation nowhere; then what each red ran on sealed
-    (`sealed`), before any other record is made, and kept by its epochs (`kept_evidence`).
+    (`sealed`) and kept by its epochs (`kept_evidence`), before any other record is made.
     Returns the green rows whose baseline the store did not take (`baselined`), which stand stale
     (`unbaselined`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
@@ -973,15 +973,17 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     if opened is not None:
         recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
         opened = opened | native_inputs(opened, recorded)
-    # Each red's run first, what it ran on sealed before the store is asked for anything else.
+    # Each red's run first, what it ran on sealed, then sent, before the store is asked for anything else.
     runs: dict[str, Run] = {}
     for row_ in (each for each in rows if each["name"] in reds):
         place, names = reds[row_["name"]]
         runs[row_["name"]] = run_of(python, row_, place, executed, opened, changed)
         sealed(python, runs[row_["name"]], names)
     for row_, began in zip(rows, ended, strict=True):
+        if row_["name"] in runs:
+            kept_evidence(python, runs[row_["name"]], began, token, until)
+    for row_, began in zip(rows, ended, strict=True):
         run = runs.get(row_["name"]) or run_of(python, row_, row_["name"], executed, opened, changed)
-        kept_evidence(python, run, began, token, until)
         # A test node's row (`file::test`) keeps its file's record, the one its process's log holds.
         file = grading.owning(parsed_row(row_["name"])[1])
         ran, why = run.ran, run.why
