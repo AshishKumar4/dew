@@ -117,7 +117,8 @@ with tuning.reading():
     # Whether every launch of the step has a stored pick, every process taking process 0's (`_settle`).
     with tuning.seen() as traced:
         step().lower(*_shapes(15))
-    settled = bool(traced) and tuning_run._settle(tuning_run.Reach(tuple(traced), ()), measurer=None) == 0
+    reach = tuning_run.Reach(tuple(traced), ())
+    settled = bool(traced) and not tuning_run._settle(reach, measurer=None)
 print(json.dumps([found, settled, path]))
 """
 
@@ -2122,3 +2123,47 @@ def test_a_first_sweep_reads_the_shipped_calibration_and_times_every_unpriced_co
     )
     assert wanted_mix == 2 and set(ranked_mix[:wanted_mix]) == {"fast", "unpriced"}
     assert ranked_mix[-1] == "slow"
+
+
+@pytest.mark.distributed
+def test_a_pool_lowers_again_by_what_it_settled_whatever_another_thread_does_to_one_rank(tmp_path):
+    """Two processes tune a program for which process 0 alone holds a pick, and process 0's count of tunes
+    moves as it lowers to that pick, as a thread tuning beside it moves it (a server compiling its next pool
+    behind its steps) before its peer's does. Both lower twice, to the pick alike: the count sent process 0
+    round again, alone, to an agreement its peer had left."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    lowered, theirs = run_pool("moved", tmp_path / "pool", 2, timeout=300, rows=13,
+                               script=Path(__file__).with_name("tuning_worker.py"))
+    assert lowered == theirs, (lowered, theirs)
+    assert len(lowered) == 2 and lowered[0] != lowered[1], lowered
+
+
+def test_a_thread_reads_the_picks_its_own_stream_settled():
+    """A launch lowered over a pool takes the pick its thread's stream of agreements settled (`settled_only`)
+    and none another stream did, which its peers may not have reached."""
+    from dew._coordination import agreeing_apart
+
+    with generation.assumed("sm80"), tuning.reading(), tuning.seen() as found:
+        jax.make_jaxpr(step())(*_shapes(15))
+        observed, pick = next((observed, held) for observed in found
+                              for config in observed.keyed.autotuning_configs
+                              if (held := tuning_run._usable(tuning.Timings({config: tokamax.BenchmarkData(
+                                  compile_time_ms=0.0, lower_time_ms=0.0, metadata={},
+                                  evaluation_times_ms=(1.0,))}), [observed])) is not None)
+
+        def taken():
+            with tuning.settled_only():
+                return tuning_run._effective(observed)
+
+        identity, key = tuning_run._launch_key(observed.keyed)
+        settled = tuning.settled_picks(identity, tuning_run._mesh_kind(observed.placed), "beside")
+        settled[key] = pick
+        try:
+            with agreeing_apart("beside"):
+                beside = taken()
+            assert (taken(), beside) == (None, next(iter(pick)))
+        finally:
+            settled.clear()

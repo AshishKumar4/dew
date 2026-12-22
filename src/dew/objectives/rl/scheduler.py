@@ -196,7 +196,8 @@ from .sessions import (
 )
 
 if TYPE_CHECKING:
-    from dew.inference.serving import PageSize, Server
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import PageSize
 
 
 class Publisher(Protocol):
@@ -796,7 +797,8 @@ class RolloutScheduler:
         devices, which every process steps together as it admits each call's groups and reloads at each
         push (`NativeRolloutServer.waited`): its draws run between the trainer's steps, not beside them."""
         from dew.inference.rollouts import NativeRolloutServer
-        from dew.inference.serving import Server, named_cache
+        from dew.inference.serving import Server
+        from dew.inference.serving_caches import named_cache
 
         from .sources import PromptSource
 
@@ -834,7 +836,7 @@ class RolloutScheduler:
         `served_layout`, one row a prompt):
         each turn prefills only what follows its row's history, where the policy drawn whole ('whole')
         prefills every turn's history again (row 5374)."""
-        from dew.inference.serving import PagedKV, named_cache, served_layout
+        from dew.inference.serving_caches import PagedKV, named_cache, served_layout
         from dew.inference.tasks import TextGeneration
 
         if not isinstance(policy, TextGeneration) and page_size not in (None, "whole"):

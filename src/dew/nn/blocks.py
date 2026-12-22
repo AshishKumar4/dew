@@ -21,11 +21,13 @@ from dew.nn.dropout import Dropout
 from . import activations
 from .conv import Conv
 from .flops import projection_flops
+from .host_memory import rows_at
 from .norms import GroupNorm, RMSNorm
 from .precision import at_least_fp32, exact_float32, float32_dot_general, float32_einsum
 from .rope import sinusoid_frequencies, sinusoids
 from .sharding import (
     LogicalAxes,
+    automatic_axes,
     constrain,
     constrained,
     explicit_spec,
@@ -98,20 +100,10 @@ def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
     # Never scatter onto an Explicit vocabulary axis when `ids` arrived replicated over it.
     scattered = (not (set(vocabulary) & set(mesh.explicit_axes))
                  and ids.shape[0] % (math.prod(mesh.shape[axis] for axis in first) * shards) == 0)
-    # A negative id counts from the table's end, as the whole take and the gradient's scatter read it (row
-    # 16038), before its shard is found, in a dtype that holds the table's rows (row 16042: an int8 -1 of a
-    # 256-row table).
-    if jnp.issubdtype(ids.dtype, jnp.signedinteger):
-        ids = ids.astype(jnp.promote_types(ids.dtype, jnp.int32))
-    ids = jnp.where(ids < 0, ids + table.shape[0], ids)
+    ids = _from_the_first(ids, table.shape[0])
 
     def local(shard: jax.Array, ids: jax.Array) -> jax.Array:
-        size = shard.shape[0]
-        at = ids - jax.lax.axis_index(vocabulary) * size
-        held = (at >= 0) & (at < size)
-        taken = jnp.take(shard, jnp.clip(at, 0, size - 1), axis=0)
-        mask = held.reshape(*held.shape, *((1,) * (shard.ndim - 1)))
-        rows = jnp.where(mask, taken, jnp.zeros((), taken.dtype)).astype(dtype)
+        rows = _held_rows(shard, ids, vocabulary, dtype)
         if scattered:
             return jax.lax.psum_scatter(rows, vocabulary, scatter_dimension=0, tiled=True)
         return jax.lax.psum(rows, vocabulary)
@@ -121,6 +113,47 @@ def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
                                       *placed_parts[1:], *tail_parts)
     table_spec = jax.sharding.PartitionSpec(vocabulary, *tail_parts)
     return manual_map(local, in_specs=(table_spec, placed), out_specs=rows)(table, ids)
+
+
+def _from_the_first(ids: jax.Array, rows: int) -> jax.Array:
+    """`ids` of a table of `rows`, each counted from its first row before its shard is found: a negative id
+    counts from the table's end, as the whole take and the gradient's scatter read it (row 16038), in a dtype
+    that holds the table's rows (row 16042: an int8 -1 of a 256-row table)."""
+    if jnp.issubdtype(ids.dtype, jnp.signedinteger):
+        ids = ids.astype(jnp.promote_types(ids.dtype, jnp.int32))
+    return jnp.where(ids < 0, ids + rows, ids)
+
+
+def _held_rows(shard: jax.Array, ids: jax.Array, vocabulary: tuple[str, ...], dtype: DTypeLike) -> jax.Array:
+    """In `dtype`, the rows at `ids` that this device's `shard` `[..., D]` of a table split over the
+    `vocabulary` axes holds (`rows_at`, wherever it lies), zeros at another shard's: what the shards sum to
+    the lookup's rows."""
+    size = math.prod(shard.shape[:-1])
+    at = ids - jax.lax.axis_index(vocabulary) * size
+    taken = rows_at(shard, jnp.clip(at, 0, size - 1))
+    held = ((at >= 0) & (at < size))[..., None]
+    return jnp.where(held, taken, jnp.zeros((), taken.dtype)).astype(dtype)
+
+
+def host_rows(table: jax.Array, ids: jax.Array, dtype: DTypeLike, axes: LogicalAxes) -> jax.Array:
+    """`table[ids]` in `dtype` of a `table` `[..., D]` its layout keeps in host memory
+    (`Layout.host_parameters`), laid on the logical `axes`, its rows those its leading axes count in order:
+    the rows asked for alone cross to the device (`rows_at`), on a mesh each device its own rows' from its own
+    host shard, a table split over the vocabulary's axes summed over them (`_held_rows`)."""
+    if not automatic_axes():
+        return rows_at(table, ids).astype(dtype)
+    *leading, width = spec_partitions(placed_on_mesh(table, axes), table.ndim)
+    vocabulary = tuple(axis for part in leading for axis in mesh_axes(part))
+    placed = _rows_placed(ids, (*vocabulary, *mesh_axes(width)))
+
+    def local(shard: jax.Array, ids: jax.Array) -> jax.Array:
+        if not vocabulary:
+            return rows_at(shard, ids).astype(dtype)
+        return jax.lax.psum(_held_rows(shard, ids, vocabulary, dtype), vocabulary)
+
+    rows = jax.sharding.PartitionSpec(*spec_partitions(placed, ids.ndim), width)
+    return manual_map(local, in_specs=(jax.sharding.PartitionSpec(*leading, width), placed), out_specs=rows)(
+        table, _from_the_first(ids, math.prod(table.shape[:-1])))
 
 
 def _rows_placed(x: jax.Array, apart: Collection[str]) -> jax.sharding.PartitionSpec:

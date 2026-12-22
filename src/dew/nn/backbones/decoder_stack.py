@@ -42,7 +42,7 @@ from ..attention_residuals import PassRead, PeriodReads, ReadBank, SpanCarry, Sp
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..expert_parameters import BANKED_EXPERTS, at_iteration, experts_apart, holds_experts
-from ..host_memory import Index, fetched, fetched_at, fetched_row, on_host
+from ..host_memory import Index, fetched, fetched_at, fetched_layer, fetched_row, fetched_with_layers, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
@@ -166,10 +166,11 @@ The collection holds each run's rows by the collection they join."""
 
 
 def weights_on_host(variables: Mapping) -> bool:
-    """Whether a module's layers' weights lie in host memory: in a host bank (`params`) or as rows read where
-    they lie (`LAYER_ROWS`, a run held wholly as rows keeping no bank). A stack fetches such weights a layer
-    at a time, and no resident scan's body reads them."""
-    return on_host((variables.get('params', {}), variables.get(LAYER_ROWS, {})))
+    """Whether a module's layers' weights lie in host memory: in a host bank (`params`, but a table a layer
+    looks rows up in, which stays there: `fetched_with_layers`) or as rows read where they lie (`LAYER_ROWS`,
+    a run held wholly as rows keeping no bank). A stack fetches such weights a layer at a time, and no
+    resident scan's body reads them."""
+    return fetched_with_layers(variables.get('params', {})) or on_host(variables.get(LAYER_ROWS, {}))
 
 
 def rowed(trees: Sequence) -> dict:
@@ -1378,7 +1379,7 @@ def _layer_reader(read: dict, count: int, stream) -> tuple[Callable[[Index, jax.
 
     def reading(index: Index, dependency: jax.Array) -> dict:
         del dependency
-        held = fetched(banks) if count == 1 else fetched_at(banks, index)
+        held = fetched_layer(banks) if count == 1 else fetched_at(banks, index)
         return held if rows is None else _rows_joined({**held, LAYER_ROWS: rows}, index)
 
     return reading, in_place

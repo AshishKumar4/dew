@@ -3,6 +3,7 @@ keeps the keys a selection over its whole cache keeps, and a decoder and a serve
 their full forwards."""
 import contextlib
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -17,7 +18,7 @@ from serving_support import Served, assert_served_as_exact, assert_served_throug
 from test_causal_transformer import decoded_against_full, drawn, float64, tiny as decoder
 
 from dew.inference import TextGeneration
-from dew.inference.serving import DenseKV, PagedKV
+from dew.inference.serving_caches import DenseKV, PagedKV
 from dew.layout import Forks, coordinates
 from dew.nn import programs
 from dew.nn.kv_cache import KVCache, write_cache
@@ -876,29 +877,36 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
     of four and its prefix (259 keys), lowered for an H100 and a B200: its indexer scores the cache's 1024
     windows, its top-k mask chooses among them, and its attention is the template's split decode
     (`attention_forward_split`, then its merge) over the keys it gathered, so no launch reads the cache's
-    4096 slots (row 17287: its selection scored every slot and its attention read them all)."""
+    4096 slots (row 17287: its selection scored every slot and its attention read them all). Its indexer
+    reads the windows where the cache keeps them: a dense cache's rows of them, or a paged one's pool through
+    its rows' tables, none gathered (row 19335)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
 
     capacity, fields = 4096, {"indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 256,
                               "indexer_compress_ratio": 4}
-    model = decoder(mixer=mixers.build("qsa_attention", **fields), emb_features=512, num_heads=4,
-                    num_layers=1, max_seq_len=capacity, dtype="bfloat16")
     ids = jnp.zeros((2, 1), jnp.int32)
-    params = jax.eval_shape(model.init, jax.random.key(0), ids)
-    cache = jax.eval_shape(lambda p: allocated_cache(model, p, 2), params)
+    windows = {KVCache(): [(2, 1024, 128)], KVCache(page_size=64): [(128, 16, 128), (2, 64)]}
+    for layout, kept in windows.items():
+        model = decoder(mixer=mixers.build("qsa_attention", **fields), emb_features=512, num_heads=4,
+                        num_layers=1, max_seq_len=capacity, dtype="bfloat16", kv_cache=layout)
+        params = jax.eval_shape(model.init, jax.random.key(0), ids)
+        cache = jax.eval_shape(functools.partial(allocated_cache, model, rows=2), params)
 
-    def step(params, cache, ids):
-        return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])
+        def step(params, cache, ids, model=model):
+            return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])
 
-    calls = kernel_calls(lowered_for(jax.jit(step), (params, cache, ids), target))
-    names = [call.name for call in calls]
-    split = [call.signature[0][1][0] for call in calls if call.name == "attention_forward_split"]
-    read = [shape for call in calls for shape, _ in call.signature[0] if capacity in shape]
-    assert "top_k_mask" in names and split and all(259 <= keys[1] < capacity for keys in split), (names,
-                                                                                                  split)
-    assert not read, read
+        calls = kernel_calls(lowered_for(jax.jit(step), (params, cache, ids), target))
+        names = [call.name for call in calls]
+        split = [call.signature[0][1][0] for call in calls if call.name == "attention_forward_split"]
+        read = [shape for call in calls for shape, _ in call.signature[0] if capacity in shape]
+        assert "top_k_mask" in names and split and all(259 <= keys[1] < capacity for keys in split), (names,
+                                                                                                      split)
+        assert not read, read
+        (scored,) = [[shape for shape, _ in call.signature[0]] for call in calls
+                     if call.name == "indexer_scores"]
+        assert scored == [(2, 1, 4, 128), *kept, (2,)], scored
 
 
 @COMPILES_ON_CPU

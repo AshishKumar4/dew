@@ -265,6 +265,11 @@ pool no row ever takes (`Pages`), so a table's unassigned entries name no row's 
 keys its row's lengths mask."""
 
 
+def laid(count: int) -> int:
+    """The pages a pool's part of `count` pages lays: them and the null page (`NULL_PAGE`)."""
+    return count + 1
+
+
 class Pages:
     """Free, held and cached pages of one pool of `count` pages of `size` slots, with `host` page slots in
     host memory that a reclaimed prefix page goes to (`Transfers`), and with `states` the row states a
@@ -305,8 +310,8 @@ class Pages:
 
     @property
     def pool(self) -> int:
-        """The pages its part of the pool lays: its `count` and the null page (`NULL_PAGE`)."""
-        return self.count + 1
+        """The pages its part of the pool lays (`laid`)."""
+        return laid(self.count)
 
     @property
     def available(self) -> int:

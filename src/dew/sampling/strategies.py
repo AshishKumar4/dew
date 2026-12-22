@@ -1334,9 +1334,10 @@ def _drafting_after(ops: DecodeOps, state: DecoderState, following: DecoderState
     the drafter's state after the kept ones: a block drafter's windows record the forward's states `seen`
     over them, the prediction depths' caches are reseeded over them (`reseed`, `prior` the real tokens
     before), and the target's last state (`hidden`) is the forward's at the last kept. A row that keeps none
-    keeps what it had; a row whose forward rebuilt its caches across a positional table change was reseeded
-    over its whole history, the kept tokens among it (`DecoderState.rebuilt`): its stretch is not written
-    again, and its predecessors are the rebuilt ones."""
+    keeps what it had. A row whose forward made its caches anew (`DecoderState.rebuilt`), across a positional
+    table change or for a prompt a server admits beside the block, was seeded over its whole history, any kept
+    tokens among it: its stretch is not written again, its predecessors are the ones the forward left, and
+    where it keeps none so are its scores and last state."""
     width = fed.shape[1]
     last = jnp.maximum(kept - 1, 0)
     rebuilt = jnp.zeros(kept.shape[0], bool) if following.rebuilt is None else following.rebuilt
@@ -1362,12 +1363,14 @@ def _drafting_after(ops: DecodeOps, state: DecoderState, following: DecoderState
     elif seen is not None:
         # The target's own state at each row's last kept token; a row that kept nothing keeps what it had, a
         # forward that returns states holding one (`run`).
-        assert state.hidden is not None, "a model that returns its states holds its last one"
+        assert state.hidden is not None and following.hidden is not None, (
+            "a model that returns its states holds its last one")
         at_last = jnp.take_along_axis(seen, last[:, None, None], axis=1)[:, 0]
-        following = dataclasses.replace(following,
-                                        hidden=jnp.where((kept > 0)[:, None], at_last, state.hidden))
+        left = jnp.where(rebuilt[:, None], following.hidden, state.hidden)
+        following = dataclasses.replace(following, hidden=jnp.where((kept > 0)[:, None], at_last, left))
     scored = jnp.take_along_axis(logits, last[:, None, None], axis=1)[:, 0]
-    return dataclasses.replace(following, logits=jnp.where((kept > 0)[:, None], scored, state.logits))
+    left = jnp.where(rebuilt[:, None], following.logits, state.logits)
+    return dataclasses.replace(following, logits=jnp.where((kept > 0)[:, None], scored, left))
 
 
 def _settled(state: DecoderState, step: StepState, terminated: jax.Array, ops: DecodeOps, stopping,

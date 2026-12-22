@@ -2738,9 +2738,9 @@ with a kept index. openxla/xla#49498 fixes it (issue #49380), in the XLA
 jaxlib 0.12.0.1 builds from (an A100's red and green, PC-951-scatter-redgreen-a100).
 
 Open: latent attention (MLA, DSA), sliding windows, sinks, quantized or
-rotated caches, a pool split into groups, hybrids whose recurrent layers
-read their row's tokens in order, and prediction depths keep the two
-forwards; a server names which (`Server.mixed_refusal`, logged at build).
+rotated caches, a pool split into groups and hybrids whose recurrent layers
+read their row's tokens in order keep the two forwards; a server names which
+(`Server.mixed_refusal`, logged at build).
 
 ### A hybrid: Qwen3.5-0.8B, 2026-10-05
 

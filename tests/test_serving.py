@@ -32,7 +32,8 @@ from sharded import assert_sharded
 from dew.inference import RunProcessor, TextGeneration
 from dew.inference.banks import HeldBanks
 from dew.inference.loading import place
-from dew.inference.serving import DenseKV, PagedKV, Server
+from dew.inference.serving import Server
+from dew.inference.serving_caches import DenseKV, PagedKV
 from dew.interop.decoder_parts import decoder_axes
 from dew.mesh import BATCH_AXES
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -868,6 +869,8 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
         alone = workload(bound)
         server = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps)
+    # Prompts prefill in the blocks' own verify (row 19031), over the pool below too.
+    assert server.mixed_refusal is None, server.mixed_refusal
     server, tickets = served_by(server)
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), lone)
@@ -875,6 +878,7 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
         paged = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps,
                                  cache=pooled)
+    assert paged.mixed_refusal is None, paged.mixed_refusal
     paged, tickets = served_by(paged)
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), lone)
@@ -1040,13 +1044,19 @@ def banked_task(sampling: Sampling, *, layers: int = 4, devices: int = 1) -> Tex
     return TextGeneration(scanned, banked, RunProcessor(Digits()), sampling=sampling)
 
 
+@pytest.mark.parametrize("drafts", [False, True], ids=["sampled", "drafted"])
 @pytest.mark.parametrize("paged", [True, False], ids=["paged", "dense"])
-def test_an_offloaded_cache_serves_what_a_resident_one_serves(paged):
+def test_an_offloaded_cache_serves_what_a_resident_one_serves(paged, drafts):
     """A server whose keys and values live in host memory (`KVCache.offloaded`, Hugging Face's offloaded
     cache), each layer's brought to the device for its step and written back after it, serves every
     request what the same server over a resident cache serves, its pool held in pinned host memory: the
-    same program over the same values, moved and not recomputed, so the draws are the same bits."""
+    same program over the same values, moved and not recomputed, so the draws are the same bits. So does one
+    drawing speculative blocks, whose prediction depth's own cache lies there too."""
     bound = task()
+    if drafts:
+        model = bound.model.clone(num_nextn_predict_layers=1)
+        bound = TextGeneration(model, initialized(model), RunProcessor(Digits()),
+                               sampling=dataclasses.replace(GREEDY, strategy=Speculative(block=3)))
     resident, offloaded = (Server.from_task(bound, slots=4, capacity=128, admission=2, cache=(
         PagedKV(layout=KVCache(page_size=16, offloaded=held)) if paged else DenseKV(KVCache(offloaded=held))))
                            for held in (False, True))
@@ -1367,32 +1377,175 @@ def test_speculative_rows_take_the_pages_of_their_kept_draws_and_their_calls_in_
         assert_same_draws(ticket.result(), lone(prompt, 96, key=index))
 
 
-def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_them_to_their_reach():
-    """A server whose caller names no cache, over rows of four times the measured crossover's capacity
-    (`SHARED_PAGES_FROM`), pages its rows itself (`_laid`): its pool begins at every slot's crossover of
-    pages and doubles as its rows' draws reach past them (`Server._grow_pool`), short of its most, each
-    decoding step reading its rows to the power of two their slots reach (`Dense.reach`), and every request
-    draws what it draws alone; a stack of recurrent mixers alone, which keeps no keys to page, holds its rows
-    whole."""
-    from dew.inference.serving import SHARED_PAGES_FROM, PagedRows, served_layout
+def paged_rows(server: Server):
+    """The host side of `server`'s rows, which lie in pages."""
+    from dew.inference.serving import PagedRows
 
-    capacity = 4 * SHARED_PAGES_FROM
-    lone = task(Sampling(temperature=0.0), capacity=capacity)
-    server = Server.from_task(lone, slots=3, capacity=capacity, decode_steps=4)
     assert isinstance(server.rows, PagedRows)
-    begun = server.rows.pages[0].count
-    # Prompts a little short of the crossover, whose draws reach past every slot's first pages.
-    prompts = [str(key + 1) * (SHARED_PAGES_FROM - 8) for key in range(3)]
-    budgets = [24] * 3
-    tickets = [server.submit(prompt, budget, key=key)
-               for key, (prompt, budget) in enumerate(zip(prompts, budgets, strict=True))]
-    server.run()
-    assert begun < server.rows.pages[0].count < server.rows.most
-    for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
-        assert_same_draws(ticket.result(), lone(prompt, budgets[key], key=key))
+    return server.rows
+
+
+def long_rows(slots: int, kind: type[Server] = Server, **options):
+    """A greedy task over rows of twice the measured crossover's capacity (`SHARED_PAGES_FROM`), a server of
+    `slots` of them whose caller names no cache, one prompt admitted a step, and a request a slot: a prompt a
+    little short of the crossover, whose draws reach past every slot's first pages."""
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
+
+    capacity = 2 * SHARED_PAGES_FROM
+    lone = task(Sampling(temperature=0.0), capacity=capacity)
+    server = kind.from_task(lone, slots=slots, capacity=capacity, decode_steps=4, admission=1, **options)
+    return lone, server, [(str(key + 1) * (SHARED_PAGES_FROM - 8), 24) for key in range(slots)]
+
+
+def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_them_to_their_reach():
+    """A server whose caller names no cache, over rows of twice the measured crossover's capacity
+    (`SHARED_PAGES_FROM`), pages its rows itself (`_laid`): its pool begins at every slot's crossover of
+    pages and doubles as its rows' draws reach past them (`Server._grow_pool`), each decoding step reading its
+    rows to the power of two their slots reach (`Dense.reach`), and every request draws what it draws alone.
+    Prepared for its prompts' length (`Server.prepare`), no step compiles, the ones that grow the pool among
+    them (row 19337: each growth compiled every step again as its rows waited); a stack of recurrent mixers
+    alone, which keeps no keys to page, holds its rows whole."""
+    from process_support import compiled_while
+
+    from dew.inference.serving_caches import SHARED_PAGES_FROM, served_layout
+
+    lone, server, requests = long_rows(2)
+    (pool,) = paged_rows(server).pages
+    begun = pool.count
+    server.prepare([len(prompt) for prompt, _ in requests])
+    with compiled_while(Server, "step") as compiled:
+        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+        server.run()
+    assert begun < pool.count and not server.preempted
+    assert not compiled, compiled
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
     recurrent = decoder("recurrent").clone(max_seq_len=SHARED_PAGES_FROM)
     laid = served_layout(TextGeneration(recurrent, initialized(recurrent)), SHARED_PAGES_FROM)
     assert laid is not None and laid.page_size is None
+
+
+@pytest.mark.parametrize("rounds, sizes, prepared",
+                         [([(300, 300), (800, 800)], (16, 32), True), ([(300, 800)], (32,), True),
+                          ([(300, 300), (800, 800)], (16, 32), False)],
+                         ids=["a-size-at-a-time", "past-a-size", "compiled-behind"])
+def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared, monkeypatch):
+    """A pool of two rows that begins at eight pages and may hold 32 grows to 16 and then to 32 as its rounds'
+    prompts lengthen, or to 32 at once where one round needs it, its rows' state moved from the size it held:
+    each request draws what it draws alone. Prepared for its prompts (`Server.prepare`), no step compiles at
+    any size; prepared for none, each next size compiles behind the steps in turn."""
+    from process_support import compiled_while
+
+    from dew.inference import serving, serving_caches
+
+    for module in (serving, serving_caches):
+        monkeypatch.setattr(module, "SHARED_PAGES_FROM", 256)
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1)
+    (pool,) = paged_rows(server).pages
+    assert (pool.count, paged_rows(server).most) == (8, 32)
+    if prepared:
+        server.prepare({length for lengths in rounds for length in lengths})
+    grown = []
+    with compiled_while(Server, "step") as compiled:
+        for lengths in rounds:
+            requests = [(str(key + 1) * length, 24) for key, length in enumerate(lengths)]
+            tickets = [server.submit(prompt, budget, key=key)
+                       for key, (prompt, budget) in enumerate(requests)]
+            # The first row seated and drawing, the size compiling behind it, if any, waited for: the second
+            # row then takes its pages of the larger pool.
+            server.step()
+            server.step()
+            if server._ahead is not None:
+                server._ahead[1].join()
+            server.run()
+            grown.append(pool.count)
+            for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+                assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+    assert tuple(grown) == sizes and not server.preempted
+    assert not prepared or not compiled, compiled
+
+
+def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles():
+    """`Server.release` frees the server's copy of its weights with the pool's next size still compiling
+    behind its steps: that compile takes their shapes alone (it held the arrays until it ended, on the device
+    beside a trainer's step); and the server, handed weights again, serves on."""
+    import gc
+    import threading
+    import weakref
+
+    compiling, released = threading.Event(), threading.Event()
+
+    class Paused(Server):
+        """A server whose larger pool's compile, holding what it was given, waits for its release."""
+
+        def _programs(self, model, shapes, weights):
+            if threading.current_thread().name == "serving-pool-ahead":
+                compiling.set()
+                released.wait()
+            return super()._programs(model, shapes, weights)
+
+    lone, server, requests = long_rows(2, kind=Paused)
+    server.variables = jax.tree.map(jnp.copy, server.variables)
+    held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.variables)]
+    server._compile_ahead(2 * paged_rows(server).pages[0].count)
+    assert server._ahead is not None and compiling.wait(60)
+    _, behind, _ = server._ahead
+    ticket = server.submit(requests[0][0][:200], 4, key=0)
+    server.run()
+    ticket.result()
+    server.release()
+    gc.collect()
+    alive = [leaf().shape for leaf in held if leaf() is not None]
+    released.set()
+    behind.join()
+    assert not alive, alive
+    server.reload(lone.variables)
+    prompt, budget = requests[0]
+    ticket = server.submit(prompt, budget, key=0)
+    server.run()
+    assert_same_draws(ticket.result(), lone(prompt, budget, key=0))
+
+
+def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_waits_for_it():
+    """A server prepared for nothing compiles its pool's next size on a thread of its own once its rows hold
+    half the pool, and the steps after take it as it is ready: the stepping thread compiles nothing more, the
+    pool grown and every request drawing what it draws alone. A request whose prompt alone outgrows the first
+    pool, with no row to run beside it, waits for the size that holds it and draws so too."""
+    import threading
+
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
+
+    lone, server, requests = long_rows(2)
+    (pool,) = paged_rows(server).pages
+    begun = pool.count
+    tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+    # Both rows seated, one a step: the pool is held whole.
+    server.step()
+    server.step()
+    (behind,) = [thread for thread in threading.enumerate() if thread.name == "serving-pool-ahead"]
+    behind.join()
+    stepping, compiled = threading.get_ident(), []
+
+    def heard(event: str, seconds: float, **named) -> None:
+        if event == "/jax/core/compile/backend_compile_duration" and threading.get_ident() == stepping:
+            compiled.append(named.get("fun_name"))
+
+    jax.monitoring.register_event_duration_secs_listener(heard)
+    try:
+        server.run()
+    finally:
+        jax.monitoring.unregister_event_duration_listener(heard)
+    assert begun < pool.count and not server.preempted
+    assert not [name for name in compiled if "step" in str(name) or "grown" in str(name)], compiled
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+
+    lone, server, _ = long_rows(1)
+    prompt = "12" * (SHARED_PAGES_FROM // 2 + 32)
+    ticket = server.submit(prompt, 4, key=0)
+    server.run()
+    assert_same_draws(ticket.result(), lone(prompt, 4, key=0))
 
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
@@ -1400,7 +1553,8 @@ def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_
     one page and a budget of one finishes, its slot held until its state at the page's end is kept; the step
     after keeps it and seats the request queued behind, which draws in that step's call (row 17726: the call
     ran first with no row, the request seated a step later)."""
-    from dew.inference.serving import PagedKV, Server
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import PagedKV
 
     server = Server.from_task(hybrid_task(), slots=1, capacity=64,
                               cache=PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=4))
@@ -1612,7 +1766,7 @@ def _check_b200_serving_tuned_and_local_dispatch(
     planned_calls, spy_planned,
 ) -> None:
     """Verify `TUNING_READS` appends after `NAMED_DECISIONS`, preserves `PriceContext`
-    selector, and runs local-mesh `resident_formats(..., pooled=False)` and `dispatched(..., read_picks=True)`
+    selector, and runs local-mesh `resident_formats(..., pooled=False)` and `Dispatched(..., read_picks=True)`
     with zero pool-wide collectives while honoring split-specific decode picks."""
     from test_tuning_store import _timed
 
@@ -1672,7 +1826,7 @@ def _check_b200_serving_tuned_and_local_dispatch(
             decode_program.released()
             _cache.KERNEL_TUNES.set_global(prev_tunes + 3)
             planned_calls.clear()
-            disp = serving_kernel.dispatched(decode_program, read_picks=True, pooled=False)
+            disp = serving_kernel.Dispatched(decode_program, read_picks=True, pooled=False)
             mp.setattr(decode_program, "invoked", lambda exe, *_a, **_kw: exe)
             disp_exe = disp(*arguments)
             assert disp_exe is not untuned_exe[0]
@@ -1689,11 +1843,11 @@ def _check_b200_serving_tuned_and_local_dispatch(
 def _check_pooled_tuning_dispatch(
     mp, small_server, decode_program, arguments, walk, expected_tile, planned_calls,
 ) -> None:
-    """Verify pooled tuning settlement on `dispatched` and `_counted_programs` (row 19117), and
+    """Verify pooled tuning settlement on `Dispatched` and a server's own steps (row 19117), and
     two-pass settled-only discovery preventing rank-local pick divergence across `_agreed_reach`
     (row 19118)."""
     from dew import _coordination
-    from dew.inference import serving as serving_mod, serving_kernel
+    from dew.inference import serving, serving_kernel
     from dew.nn.kernels import tuning, tuning_run
 
     pooled_collectives: list[bool] = []
@@ -1704,24 +1858,28 @@ def _check_pooled_tuning_dispatch(
         return real_tuned_compiled(prog, *args, collective=False, **kwargs)
 
     mp.setattr(tuning_run, "tuned_compiled", spy_pooled_tuned)
-    pooled_disp = serving_kernel.dispatched(decode_program, read_picks=True, pooled=True)
+    pooled_disp = serving_kernel.Dispatched(decode_program, read_picks=True, pooled=True)
     pooled_disp(*arguments)
     assert pooled_collectives == [True], pooled_collectives
 
-    seen_counted_args: list[tuple[bool, bool]] = []
-    real_dispatched = serving_kernel.dispatched
+    # One dispatcher serves every reach and count of passes a server's decoding step runs at, a server's over
+    # several processes settling each beside its peers.
+    def dispatch(over) -> list[tuple[bool, bool]]:
+        return [(step.read_picks, step.pooled) for step in (over.decoding, over.admitting)]
 
-    def spy_dispatched(prog, *, read_picks: bool = False, pooled: bool = False, **held):
-        seen_counted_args.append((read_picks, pooled))
-        return real_dispatched(prog, read_picks=read_picks, pooled=pooled, **held)
+    held, chosen_over = small_server._over, []
 
-    mp.setattr(serving_mod, "dispatched", spy_dispatched)
-    mp.setattr(small_server, "pooled", True)
-    mp.setattr(small_server, "_tuned_picks", True)
-    small_server.__dict__.pop("_counted_programs", None)
-    _ = small_server._counted_programs
-    assert seen_counted_args == [(True, True), (True, True)], seen_counted_args
-    small_server.__dict__.pop("_counted_programs", None)
+    def layout_chosen(*_arguments, pooled: bool, **_named):
+        chosen_over.append(pooled)
+        return held.formats, held.chosen
+
+    assert dispatch(held) == [(True, False)] * 2
+    with pytest.MonkeyPatch.context() as spanning:
+        spanning.setattr(small_server, "pooled", True)
+        spanning.setattr(serving, "resident_formats", layout_chosen)
+        over = small_server._programs(held.model, small_server._shapes_over(held.model, held.weights),
+                                      held.weights)
+    assert dispatch(over) == [(True, True)] * 2 and chosen_over == [True], chosen_over
 
     tuning._SETTLED_PICKS.clear()
     mp.setattr(_coordination, "pool_size", lambda: 2)
@@ -1786,7 +1944,8 @@ def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
     rows prefill a piece only in the mixed admitting step, which row groups refuse, so the crossover is no
     choice there (row 13539); each row draws what the task alone draws. A pool of named pages its groups
     cannot split whole (five over two) is refused by name, no page of it lost to the split."""
-    from dew.inference.serving import SHARED_PAGES_FROM, PagedRows
+    from dew.inference.serving import PagedRows
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
 
     sampling = Sampling(temperature=0, eos_token_ids=EOS)
     lone = banked_task(sampling)

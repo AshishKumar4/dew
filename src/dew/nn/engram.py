@@ -45,15 +45,17 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
+from jax.typing import DTypeLike
 
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_places, valid_order
 from dew.mesh import LogicalAxes, inferred_like
 from dew.nn.activations import logistic
-from dew.nn.blocks import TokenEmbedding, table_rows
+from dew.nn.blocks import TokenEmbedding, host_rows, table_rows
 from dew.nn.dense import Dense
 from dew.nn.protocols import ProjectionGroup
 
 from .flops import conv_flops, projection_flops
+from .host_memory import on_host
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
 from .kept_slices import Kept
 from .kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, stated
@@ -437,11 +439,14 @@ class EngramLayer(nn.Module):
         token_mask = None if media is None else ~media
         # The rows are gathered from the table in its storage dtype and cast after, so the table itself is
         # never cast whole, placed as the ids are where an Explicit axis splits them (`blocks.table_rows`):
-        # inside a gathered loop's region, its rows by the stream's.
+        # inside a gathered loop's region, its rows by the stream's. A table its layout keeps on the host is
+        # read there, its rows alone crossing (`blocks.host_rows`).
+        axes = ('vocab', None)
         table = TokenEmbedding(self.rows, self.head_dim, name='embed',
-                               embedding_init=declared(nn.initializers.normal(1.0), ('vocab', None)))
+                               embedding_init=declared(nn.initializers.normal(1.0), axes))
         dtype = streams.dtype if self.dtype is None else self.dtype
-        looked = table(hash_ids).astype(dtype).reshape(*hash_ids.shape[:2], -1)
+        looked = (host_rows(table.embedding, hash_ids, dtype, axes) if on_host(table.embedding)
+                  else table(hash_ids).astype(dtype)).reshape(*hash_ids.shape[:2], -1)
         kv = Dense(self.emb_features * (self.hc_mult + 1), use_bias=False, dtype=self.dtype,
                    precision=self.precision, name='wkv', kernel_axes=(None, 'embed'),
                    dot_general=float32_dot_general)(looked)
@@ -471,10 +476,11 @@ class ShardedTable(nn.Module):
     """A table of `rows` stored in `parts` equal row shards, one `[parts, rows / parts, features]` leaf at
     `embed/embedding`, which a load stacks from the shards and an export writes back shard by shard
     (`decoder_parts.expert_slot`); a lookup reads the rows in order. The rows are gathered in the
-    table's storage dtype and cast after, so the table itself is never cast whole; those of the parts an
-    adapter trains whole are its own (`Embedded.kept`), gathered from the adapter's master and rounded to
-    the table's dtype as a merge holds them, so each row's gradient sums its lookups at the master's
-    width (a bf16 table's sums stopped moving past 256 equal ones)."""
+    table's storage dtype and cast after, so the table itself is never cast whole, and where its layout keeps
+    it on the host, there (`blocks.host_rows`); those of the parts an adapter trains whole are its own
+    (`Embedded.kept`), gathered from the adapter's master and rounded to the table's dtype as a merge holds
+    them, so each row's gradient sums its lookups at the master's width (a bf16 table's sums stopped moving
+    past 256 equal ones)."""
 
     parts: int
     rows: int
@@ -484,8 +490,9 @@ class ShardedTable(nn.Module):
     def __call__(self, ids, dtype: Dtype | None = None):
         embed = Embedded(self.parts, self.rows // self.parts, self.features, name='embed')
         table = embed.stacked()
-        flat = table.reshape(self.rows, self.features)
-        looked = table_rows(flat, ids, flat.dtype if dtype is None else dtype)
+        read_in: DTypeLike = table.dtype if dtype is None else dtype
+        looked = (host_rows(table, ids, read_in, embed.slice_axes()) if on_host(table)
+                  else table_rows(table.reshape(self.rows, self.features), ids, read_in))
         if (held := embed.kept()) is None:
             return looked
         parts, kept = held
