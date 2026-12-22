@@ -285,20 +285,11 @@ def _text_config(hf_config: Mapping[str, object]) -> Mapping[str, object]:
     return text
 
 
-def _wrapper_token_id(hf_config: Mapping[str, object], used: set, *names: str) -> int:
-    """Return a placeholder token id under the first of its spellings that is set."""
-    for name in names:
-        if hf_config.get(name) is not None:
-            used.add(name)
-            return _records.integer(hf_config[name], name)
-    return refuse(names[0], f"the placeholder positions are marked by {list(names)}, none is set")
-
-
-def _defaulted_token_id(hf_config: Mapping[str, object], used: set[str], name: str, default: int) -> int:
-    """A placeholder id the source's transformers config class defaults: the config's own where it states
-    one, else that default, as the config class reads it."""
-    used.add(name)
-    return _records.integer(hf_config.get(name, default), name)
+def _placeholders(hf_config: Mapping[str, object], used: set[str],
+                  *tokens: "ConfigField[MultimodalTransformer]") -> tuple[int, ...]:
+    """The placeholder ids a wrapper's `tokens` (`_token`) state, in their order."""
+    keys = ConfigLayout(*tokens).read(hf_config, used, _wrapper_keys())
+    return tuple(record_int(keys, token.field) for token in tokens)
 
 
 def _video_token_id(hf_config: Mapping[str, object]) -> int | None:
@@ -400,18 +391,6 @@ def _wrapper_audio(hf_config: Mapping[str, object], used: set, text_width: int,
             "audio_token_id": audio_token_id, "audio_soft_tokens": slots, "audio_projector": projector}
 
 
-def _gemma4_placeholders(hf_config: Mapping[str, object], used: set[str]) -> tuple[int, int, int]:
-    """A Gemma 4 wrapper's image, video and audio placeholder ids, each read once here. The image's is
-    the config's own and refused where it names none, as every wrapper's is; the video's and audio's
-    default as Gemma4Config's and Gemma4UnifiedConfig's do, which agree (transformers 5.17.0,
-    configuration_gemma4.py:349,352 and configuration_gemma4_unified.py:309,312), and both stay
-    placeholders to the decoder whether or not a tower reads them."""
-    keys = ConfigLayout(*_GEMMA4_TOKENS).read(hf_config, used, _wrapper_keys())
-    return (_records.integer(keys["image_token_id"], "image_token_id"),
-            _records.integer(keys["video_token_id"], "video_token_id"),
-            _records.integer(keys["audio_token_id"], "audio_token_id"))
-
-
 def _gemma4_wrapper(hf_config: Mapping[str, object], used: set) -> WrapperFields:
     """Read a Gemma 4 wrapper: 2D-table tower, position pooler, embedder, decoder."""
     text = _wrapper_text(hf_config, used)
@@ -422,7 +401,7 @@ def _gemma4_wrapper(hf_config: Mapping[str, object], used: set) -> WrapperFields
     # it open and each call reads it off the tower output. The wrapper's
     # vision_soft_tokens_per_image is the processor's budget, not the count.
     used.update(("vision_soft_tokens_per_image", "boa_token_id", "eoa_token_id", "eoa_token_index"))
-    image, video, audio = _gemma4_placeholders(hf_config, used)
+    image, video, audio = _placeholders(hf_config, used, *_GEMMA4_TOKENS)
     return _wrapper_fields("gemma4", used, text, tower, projector, image, None,
                            _wrapper_audio(hf_config, used, record_int(text, "emb_features"), audio),
                            video=video, extra=(video, audio))
@@ -440,7 +419,7 @@ def _gemma4_unified_wrapper(hf_config: Mapping[str, object], used: set[str]) -> 
         projector = translate_gemma4_projector_config(vision, width,
                                                       record_int(tower['fields'], 'mm_embed_dim'))
     used.update(('boa_token_id', 'eoa_token_index'))
-    image, video, audio = _gemma4_placeholders(hf_config, used)
+    image, video, audio = _placeholders(hf_config, used, *_GEMMA4_TOKENS)
     return _wrapper_fields('gemma4_unified', used, text, tower, projector, image, None,
                            _wrapper_audio(hf_config, used, width, audio), video=video, extra=(video, audio))
 
@@ -482,10 +461,10 @@ def _muse_glimmer_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wr
     text = _wrapper_text(hf_config, used)
     tower = translate_muse_glimmer_vision_config(hf_config)
     projector = translate_muse_glimmer_projector_config(hf_config)
-    used.update(("out_hidden_size", "projector_hidden_size", "projector_hidden_act", "video_token_id"))
+    used.update(("out_hidden_size", "projector_hidden_size", "projector_hidden_act"))
     # MuseGlimmerConfig's placeholders where a config leaves them out (configuration_muse_glimmer.py:194).
-    image = _defaulted_token_id(hf_config, used, "image_token_id", 200092)
-    video = _records.integer(hf_config.get("video_token_id", 200091), "video_token_id")
+    image, video = _placeholders(hf_config, used, _token("image_token_id", "image_token_id", default=200092),
+                                 _token("video_token_id", "video_token_id", default=200091))
     # MuseGlimmerModel embeds both placeholders as token zero, filled or not (modeling_muse_glimmer.py's
     # forward); its language model alone (`text_only`) reads its own config and looks them up.
     text["embedding_zero_ids"] = (image, video)
@@ -510,11 +489,11 @@ def _lfm3_vl_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrapper
     tower = translate_lfm3_vl_vision_config(hf_config)
     projector = translate_lfm3_vl_projector_config(hf_config, record_int(text, "emb_features"))
     used.update(("downsample_factor", "projector_bias", "projector_hidden_act", "projector_hidden_size",
-                 "projector_layer_norm_eps", "video_token_id", "vision_start_token_id", "vision_end_token_id",
+                 "projector_layer_norm_eps", "vision_start_token_id", "vision_end_token_id",
                  "auto_map", "bos_token_id", "eos_token_id", "pad_token_id", "dtype"))
     # Lfm3VlConfig's placeholders where a config leaves them out (configuration_lfm3_vl.py).
-    image = _defaulted_token_id(hf_config, used, "image_token_id", 125030)
-    video = _defaulted_token_id(hf_config, used, "video_token_id", 125029)
+    image, video = _placeholders(hf_config, used, _token("image_token_id", "image_token_id", default=125030),
+                                 _token("video_token_id", "video_token_id", default=125029))
     return _wrapper_fields("lfm3_vl", used, text, tower, projector, image, None, video=video,
                            text_type=_text_type(hf_config))
 
@@ -527,11 +506,11 @@ def _gemma3n_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrapper
     count = record_int(tower["fields"], "msfa_output_resolution") ** 2
     if hf_config.get("vision_soft_tokens_per_image", count) != count:
         refuse("vision_soft_tokens_per_image", f"the MobileNet adapter produces {count} tokens")
-    image = _wrapper_token_id(hf_config, used, "image_token_id")
     used.update(("vision_soft_tokens_per_image", "boa_token_id", "eoa_token_id"))
     # Gemma3nConfig's audio placeholder where the config leaves it out (transformers 5.17.0,
     # configuration_gemma3n.py:460).
-    audio = _defaulted_token_id(hf_config, used, "audio_token_id", 262273)
+    image, audio = _placeholders(hf_config, used, _token("image_token_id", "image_token_id"),
+                                 _token("audio_token_id", "audio_token_id", default=262273))
     return _wrapper_fields("gemma3n", used, text, tower, projector, image, count,
                            _wrapper_audio(hf_config, used, record_int(text, "emb_features"), audio))
 
@@ -547,7 +526,7 @@ def _text_vlm_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrappe
     model_type = _records.text(hf_config["model_type"], "model_type")
     used.update(("video_token_id", "vision_start_token_id", "vision_end_token_id", "vision_token_id",
                  "bos_token_id", "eos_token_id", "pad_token_id", "dtype"))
-    image = _wrapper_token_id(hf_config, used, "image_token_id")
+    [image] = _placeholders(hf_config, used, _token("image_token_id", "image_token_id"))
     fields = _wrapper_fields(model_type, used, text, None, None, image, None,
                              video=_video_token_id(hf_config), text_type=_text_type(hf_config))
     fields["unported"] = {"visual.": f"{model_type}'s vision tower has no Dew port"}

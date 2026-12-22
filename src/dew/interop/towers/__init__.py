@@ -10,38 +10,68 @@ from __future__ import annotations
 from collections.abc import Mapping
 from types import MappingProxyType
 
-from dew.interop.towers import (
-    deepseek_v41,
-    gemma3n,
-    gemma4,
-    gemma4_unified,
-    inkling,
-    lfm3,
-    llama4,
-    mimo,
-    mimo_audio,
-    moonvit,
-    muse_glimmer,
-    qwen35,
-    siglip,
-)
 from dew.interop.towers.common import ProjectorLayout, TowerLayout
+from dew.interop.towers.deepseek_v41 import DEEPSEEK_V41_PROJECTOR, DEEPSEEK_V41_VISION
+from dew.interop.towers.gemma3n import GEMMA3N_PROJECTOR, GEMMA3N_VISION
+from dew.interop.towers.gemma4 import GEMMA4_PROJECTOR, GEMMA4_VISION
+from dew.interop.towers.gemma4_unified import GEMMA4_UNIFIED_VISION
+from dew.interop.towers.inkling import INKLING_PROJECTOR, INKLING_VISION
+from dew.interop.towers.lfm3 import LFM3_VL_PROJECTOR, LFM3_VL_VISION
+from dew.interop.towers.llama4 import LLAMA4_PROJECTOR, LLAMA4_VISION
+from dew.interop.towers.mimo import MIMO_PROJECTOR, MIMO_VISION
+from dew.interop.towers.mimo_audio import MIMO_AUDIO
+from dew.interop.towers.moonvit import MOONVIT, MOONVIT_PROJECTOR, MOONVIT_PROJECTOR_V2
+from dew.interop.towers.muse_glimmer import MUSE_GLIMMER_PROJECTOR, MUSE_GLIMMER_VISION
+from dew.interop.towers.qwen35 import QWEN35_PROJECTOR, QWEN35_VISION
+from dew.interop.towers.siglip import GEMMA_PROJECTOR, SIGLIP_VISION
+from dew.nn.mimo_audio import MiMoAudio
 from dew.nn.vision.common import ProjectorBase, TowerBase
+from dew.nn.vision.deepseek_v41 import DeepseekV41Projector, DeepseekV41Vision
+from dew.nn.vision.gemma3n import Gemma3nProjector, Gemma3nVision
+from dew.nn.vision.gemma4 import Gemma4Projector, Gemma4Vision
+from dew.nn.vision.gemma4_unified import Gemma4UnifiedVision
+from dew.nn.vision.inkling import InklingProjector, InklingVision
+from dew.nn.vision.lfm3 import Lfm3VlProjector, Lfm3VlVision
+from dew.nn.vision.llama4 import Llama4Projector, Llama4Vision
+from dew.nn.vision.mimo import MiMoProjector, MiMoVision
+from dew.nn.vision.moonvit import MoonViT, MoonViTProjector, MoonViTProjectorV2
+from dew.nn.vision.muse_glimmer import MuseGlimmerProjector, MuseGlimmerVision
+from dew.nn.vision.qwen35 import Qwen35Projector, Qwen35Vision
+from dew.nn.vision.siglip import GemmaProjector, SiglipVision
 from dew.registry import projectors, towers
 
-_PROJECTED = (deepseek_v41, gemma3n, gemma4, inkling, lfm3, llama4, mimo, moonvit, muse_glimmer, qwen35,
-              siglip)
-"""The family modules that declare projector layouts; each declares its towers' too."""
+TOWER_LAYOUTS: Mapping[type[TowerBase], TowerLayout] = MappingProxyType({
+    DeepseekV41Vision: DEEPSEEK_V41_VISION,
+    Gemma3nVision: GEMMA3N_VISION,
+    Gemma4Vision: GEMMA4_VISION,
+    Gemma4UnifiedVision: GEMMA4_UNIFIED_VISION,
+    InklingVision: INKLING_VISION,
+    Lfm3VlVision: LFM3_VL_VISION,
+    Llama4Vision: LLAMA4_VISION,
+    MiMoVision: MIMO_VISION,
+    MiMoAudio: MIMO_AUDIO,
+    MoonViT: MOONVIT,
+    MuseGlimmerVision: MUSE_GLIMMER_VISION,
+    Qwen35Vision: QWEN35_VISION,
+    SiglipVision: SIGLIP_VISION,
+})
+"""Each tower class's layout: a tower read another way (Gemma's audio towers) has none."""
 
-TOWER_LAYOUTS: Mapping[type[TowerBase], TowerLayout] = MappingProxyType(
-    {kind: layout for family in (*_PROJECTED, gemma4_unified, mimo_audio)
-     for kind, layout in family.TOWERS.items()})
-"""Each tower class's layout, by the family modules that declare them: a tower read another way (Gemma's
-audio towers) has none."""
-
-PROJECTOR_LAYOUTS: Mapping[type[ProjectorBase], ProjectorLayout] = MappingProxyType(
-    {kind: layout for family in _PROJECTED for kind, layout in family.PROJECTORS.items()})
-"""Each projector class's layout, by the family modules that declare them."""
+PROJECTOR_LAYOUTS: Mapping[type[ProjectorBase], ProjectorLayout] = MappingProxyType({
+    DeepseekV41Projector: DEEPSEEK_V41_PROJECTOR,
+    Gemma3nProjector: GEMMA3N_PROJECTOR,
+    Gemma4Projector: GEMMA4_PROJECTOR,
+    InklingProjector: INKLING_PROJECTOR,
+    Lfm3VlProjector: LFM3_VL_PROJECTOR,
+    Llama4Projector: LLAMA4_PROJECTOR,
+    MiMoProjector: MIMO_PROJECTOR,
+    MoonViTProjector: MOONVIT_PROJECTOR,
+    MoonViTProjectorV2: MOONVIT_PROJECTOR_V2,
+    MuseGlimmerProjector: MUSE_GLIMMER_PROJECTOR,
+    Qwen35Projector: QWEN35_PROJECTOR,
+    GemmaProjector: GEMMA_PROJECTOR,
+})
+"""Each projector class's layout."""
 
 
 def layout_of[Layout](table: Mapping[type, Layout], kind: type) -> Layout | None:

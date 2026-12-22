@@ -8,7 +8,7 @@ from dew import _records
 from dew._model_types import WRAPPERS
 from dew.interop.layouts import ConfigLayout, Table, block_routes, config_fields, tensor_routes, unplaced
 from dew.nn.text_encoders import TOWER_ACTIVATIONS
-from dew.nn.vision.qwen35 import Qwen35Projector, Qwen35Vision
+from dew.nn.vision.qwen35 import Qwen35Vision
 from dew.registry import Record
 
 from .common import (
@@ -100,11 +100,3 @@ QWEN35_PROJECTOR = ProjectorLayout("visual.merger.", {
     "linear_fc1.weight": ("fc1", "kernel"), "linear_fc1.bias": ("fc1", "bias"),
     "linear_fc2.weight": ("fc2", "kernel"), "linear_fc2.bias": ("fc2", "bias"),
 }, strip="merger.")
-
-TOWERS = {Qwen35Vision: QWEN35_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {Qwen35Projector: QWEN35_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

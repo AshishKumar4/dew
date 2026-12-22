@@ -15,7 +15,7 @@ from dew.interop.layouts import (
     config_fields,
     tensor_routes,
 )
-from dew.nn.vision.deepseek_v41 import DeepseekV41Projector, DeepseekV41Vision
+from dew.nn.vision.deepseek_v41 import DeepseekV41Vision
 from dew.registry import Record
 
 from .common import BLOCK_NORMS, ProjectorLayout, TowerLayout, _vision_section, rope_part
@@ -89,11 +89,3 @@ DEEPSEEK_V41_PROJECTOR = ProjectorLayout("aligner.", {
     "w2.weight": ("w2", "kernel"), "w2.bias": ("w2", "bias"),
     "image_start": ("image_start",), "image_newline": ("image_newline",), "image_end": ("image_end",),
 })
-
-TOWERS = {DeepseekV41Vision: DEEPSEEK_V41_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {DeepseekV41Projector: DEEPSEEK_V41_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

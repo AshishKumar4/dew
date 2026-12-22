@@ -5,7 +5,7 @@ from collections.abc import Mapping
 
 from dew import _records
 from dew.interop.layouts import SCALE, Route, Table, block_routes, config_fields, same, unplaced
-from dew.nn.vision.mimo import MiMoProjector, MiMoVision
+from dew.nn.vision.mimo import MiMoVision
 from dew.registry import Record
 
 from .common import (
@@ -60,11 +60,3 @@ MIMO_VISION = TowerLayout("visual.", _MIMO_ROUTES, shapes=PATCH_SHAPES, config=_
 MIMO_PROJECTOR = ProjectorLayout("visual.merger.", {
     "ln_q.weight": ("norm", "scale"), "mlp.0.weight": ("fc1", "kernel"), "mlp.2.weight": ("fc2", "kernel"),
 }, strip="merger.")
-
-TOWERS = {MiMoVision: MIMO_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {MiMoProjector: MIMO_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""
