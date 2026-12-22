@@ -19,8 +19,9 @@ a private method there.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
-from typing import TYPE_CHECKING
+import tempfile
+from collections.abc import Callable, Mapping
+from typing import IO, TYPE_CHECKING, Literal
 
 import ml_dtypes
 import numpy as np
@@ -266,8 +267,81 @@ def _values(tensor: ReaderTensor) -> np.ndarray:
     return dequantize(tensor.data, tensor.tensor_type).reshape(shape)
 
 
-def read(path: str | os.PathLike[str]) -> tuple[Mapping[str, object], dict[str, np.ndarray]]:
-    """Read one GGUF file as its HF config dict and its tensors under HF names.
+def _reader(path: str | os.PathLike[str]) -> GGUFReader:
+    try:
+        from gguf import GGUFReader
+    except ImportError as missing:
+        raise ImportError("reading a GGUF file needs the gguf extra: "
+                          "pip install 'dewml[gguf]'") from missing
+    return GGUFReader(path)
+
+
+def read(path: str | os.PathLike[str]) -> tuple[Mapping[str, object], Callable[[], dict[str, np.ndarray]]]:
+    """One GGUF file's HF config, and its tensors under HF names read where they are asked for (`_tensors`):
+    a load its config refuses dequantizes none."""
+    reader = _reader(path)
+    architecture, config = _config(reader)
+    return config, lambda: _tensors(reader, architecture, config)
+
+
+def described(stream: IO[bytes]) -> Mapping[str, object]:
+    """The HF config of the GGUF file a seekable `stream` holds, as `read` reads it, no byte of a tensor's
+    values fetched: gguf-py maps a file, so its header (`_header`) is laid in a sparse one of its size."""
+    header, size = _header(stream), stream.seek(0, os.SEEK_END)
+    with tempfile.TemporaryDirectory(prefix="dew-gguf-") as folder:
+        path = os.path.join(folder, "header.gguf")
+        with open(path, "wb") as file:
+            file.write(header)
+            file.truncate(size)
+        return _config(_reader(path))[1]
+
+
+def _header(stream: IO[bytes]) -> bytes:
+    """The bytes of a GGUF file before its tensors' values, read in order and none past them: its version and
+    counts, each metadata entry, and each tensor's name, shape, type and offset (ggml's docs/gguf.md). Of a
+    file whose version gguf-py does not read, its first bytes, which gguf-py refuses."""
+    from gguf import GGUFReader, GGUFValueType
+    from gguf.gguf_reader import READER_SUPPORTED_VERSIONS
+
+    held = bytearray(stream.read(8))
+    # A file written big-endian states its version's low half last.
+    order: Literal["little", "big"] = "big" if held[4:6] == bytes(2) else "little"
+    if held[:4] != b"GGUF" or int.from_bytes(held[4:], order) not in READER_SUPPORTED_VERSIONS:
+        return bytes(held)
+
+    def take(count: int) -> bytes:
+        part = stream.read(count)
+        if len(part) < count:
+            raise ValueError("this GGUF file ends within its header")
+        held.extend(part)
+        return part
+
+    def number(size: int) -> int:
+        return int.from_bytes(take(size), order)
+
+    def pass_values(kind: int, count: int = 1) -> None:
+        if kind == GGUFValueType.STRING:
+            for _ in range(count):
+                take(number(8))
+        elif kind == GGUFValueType.ARRAY:
+            for _ in range(count):
+                pass_values(number(4), number(8))
+        else:
+            take(count * np.dtype(GGUFReader.gguf_scalar_to_np[GGUFValueType(kind)]).itemsize)
+
+    tensors, entries = number(8), number(8)
+    for _ in range(entries):
+        pass_values(GGUFValueType.STRING)
+        pass_values(number(4))
+    for _ in range(tensors):
+        pass_values(GGUFValueType.STRING)
+        # Its axes, its type and its offset.
+        take(8 * number(4) + 4 + 8)
+    return bytes(held)
+
+
+def _tensors(reader: GGUFReader, architecture: str, config: Mapping[str, object]) -> dict[str, np.ndarray]:
+    """The tensors of `reader`'s file under HF names.
 
     F32, F16 and BF16 tensors stay memory mapped in their stored dtype, but
     for Llama's reordered Q/K rows and Gemma's shifted norms; every block
@@ -276,16 +350,9 @@ def read(path: str | os.PathLike[str]) -> tuple[Mapping[str, object], dict[str, 
     place (Llama 3's `rope_freqs`, which carries a frequency scaling the
     metadata does not state) is refused rather than dropped.
     """
-    try:
-        from gguf import GGUFReader
-    except ImportError as missing:
-        raise ImportError("reading a GGUF file needs the gguf extra: "
-                          "pip install 'dewml[gguf]'") from missing
-    reader = GGUFReader(path)
-    architecture, config = _config(reader)
     layers = config.get("num_hidden_layers")
     if not isinstance(layers, int):
-        raise ValueError(f"{path} states no block_count, so its layers are unknown")
+        raise ValueError("this GGUF file states no block_count, so its layers are unknown")
     stems = _hf_names(architecture, layers)
     heads = {"attn_q": config.get("num_attention_heads"), "attn_k": config.get("num_key_value_heads")}
     experts = _EXPERTS.get(architecture, ("", ()))[0]
@@ -302,9 +369,8 @@ def read(path: str | os.PathLike[str]) -> tuple[Mapping[str, object], dict[str, 
         if architecture in ("llama", MIXTRAL) and projection in heads:
             count = heads[projection]
             if not isinstance(count, int):
-                raise ValueError(
-                    f"{path} states no head counts, so its {projection} rows cannot be reordered"
-                )
+                raise ValueError(f"this GGUF file states no head counts, so its {projection} rows cannot be "
+                                 "reordered")
             values = unpermute(values, count)
         if architecture in _NORM_SHIFT and tensor.name.endswith("norm.weight"):
             values = values - np.ones((), values.dtype)
@@ -319,4 +385,4 @@ def read(path: str | os.PathLike[str]) -> tuple[Mapping[str, object], dict[str, 
                 tensors[f"{prefix}.{experts}.{expert}.{module}.{suffix}"] = rows
         else:
             tensors[f"{name}.{suffix}"] = values
-    return config, tensors
+    return tensors

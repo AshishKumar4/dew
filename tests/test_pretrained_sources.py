@@ -190,7 +190,8 @@ def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weig
     for source in (pipeline, decoder, wrapper, denoiser):
         with pytest.raises(FileNotFoundError):
             Pretrained.load(source)
-    dex, past = (DifferentialExtension(((layer, (0,)),)) for layer in (0, 2))
+    dex, past, headless = (DifferentialExtension(((layer, (head,)),))
+                           for layer, head in ((0, 0), (2, 0), (0, 64)))
     for source in (decoder, wrapper):
         with pytest.raises(FileNotFoundError):
             Pretrained.load(source, dex=dex)
@@ -204,6 +205,8 @@ def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weig
             (Pretrained, decoder, {"packed_weights": True}, ValueError),
             (Pretrained, decoder, {"dex": past}, ValueError),
             (Pretrained, wrapper, {"dex": past}, ValueError),
+            (Pretrained, decoder, {"dex": headless}, ValueError),
+            (Pretrained, wrapper, {"dex": headless}, ValueError),
             (Pretrained, decoder, {"text_only": True, "fallback": "torchax"}, ValueError),
             (pretrained.PretrainedPipeline, decoder, {}, TypeError),
             (pretrained.PretrainedMaskedDecoder, decoder, {}, TypeError),
