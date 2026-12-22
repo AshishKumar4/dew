@@ -13,6 +13,7 @@ optimization barrier, so the slice stays the dynamic one a scanned layer takes.
 import contextlib
 import dataclasses
 import functools
+import math
 from collections.abc import Callable, Sequence
 
 import jax
@@ -118,15 +119,21 @@ def rows_at(table: jax.Array, ids: jax.Array) -> jax.Array:
     """`table[ids]` in device memory, `table` `[..., D]` read as the rows its leading axes count in order: a
     table in device memory by a gather there; one in host memory by the host's own gather of those rows
     (`compute_on`), its ids sent to the host and the rows alone brought back, the copy issued and not waited
-    for, as `fetched`'s is."""
-    def taken(table: jax.Array, ids: jax.Array) -> jax.Array:
-        return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0)
+    for, as `fetched`'s is. Either way a negative id counts from the table's end and one past it reads NaN
+    (`jnp.take`): the device settles a host table's ids, as a host computation compares with no constant of
+    the device's memory."""
+    def taken(table: jax.Array, ids: jax.Array, mode: str | None = None) -> jax.Array:
+        return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0, mode=mode)
 
     if not on_host(table):
         return taken(table, ids)
-    host = jax.memory.Space.Host
-    gathered = compute_on(taken, compute_type="device_host", out_memory_spaces=host)
-    return fetched(gathered(table, jax.device_put(ids, host)))
+    host, count = jax.memory.Space.Host, math.prod(table.shape[:-1])
+    places = jnp.where(ids < 0, ids + count, ids)
+    real = (places >= 0) & (places < count)
+    gathered = compute_on(functools.partial(taken, mode="clip"), compute_type="device_host",
+                          out_memory_spaces=host)
+    rows = fetched(gathered(table, jax.device_put(jnp.where(real, places, 0), host)))
+    return jnp.where(real[..., None], rows, jnp.nan)
 
 
 def placed_like(leaf: jax.Array, value: jax.Array) -> jax.Array:

@@ -440,7 +440,7 @@ def looked_up_model(kind: str, dtype="float32"):
     def placed(path, leaf):
         return leaf if path != table else jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host"))
 
-    return model, variables, {"params": path_aware_map(placed, variables["params"])}, table
+    return model, variables, {**variables, "params": path_aware_map(placed, variables["params"])}, table
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -486,7 +486,7 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     crossed = [aval.shape for aval in moved if aval.memory_space is jax.memory.Space.Device]
     assert crossed and all(np.prod(shape) < rows.size for shape in crossed), crossed
 
-    fresh = jax.tree.map(lambda leaf: jnp.roll(leaf, 1, axis=0), variables)
+    fresh = {**variables, "params": jax.tree.map(lambda leaf: jnp.roll(leaf, 1, axis=0), variables["params"])}
     for server in (resident, served):
         server.reload(fresh)
     after = drawn(resident)
@@ -518,6 +518,19 @@ def test_a_host_tables_lookup_compiles_for_a_gpu_with_the_table_left_in_host_mem
               for instruction in computation.instructions]
     held = [shape.layout.memory_space for shape in shapes if tuple(shape.dimensions) == table.shape]
     assert held and set(held) == {HOST_SPACE}, held
+
+
+def test_a_host_table_reads_every_id_as_a_device_table_does():
+    """`host_memory.rows_at` over a table in host memory and over the same one on the device: a negative id
+    counts from the table's end, and one past either end reads NaN, no other row."""
+    from dew.nn.host_memory import rows_at
+
+    table = jax.device_put(np.random.default_rng(19339).standard_normal((3, 4, 2)).astype(np.float32))
+    hosted = jax.device_put(table, table.sharding.with_memory_kind("pinned_host"))
+    ids = jnp.asarray([[0, 11, -1], [-12, 12, -13]])
+    mine, theirs = (np.asarray(jax.jit(rows_at)(held, ids)) for held in (hosted, table))
+    np.testing.assert_array_equal(mine, theirs)
+    assert np.isnan(mine[1, 1:]).all() and np.isfinite(mine[0]).all() and np.isfinite(mine[1, 0]).all()
 
 
 def test_a_host_table_split_over_a_mesh_reads_the_rows_the_whole_table_holds():
