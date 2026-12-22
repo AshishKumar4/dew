@@ -3,10 +3,13 @@ choice and a program's kept communicators key on (row 10743): an edit outside a 
 records, one inside it computes them again, and a closure holding an import by a computed name no review
 covers is keyed by the whole package."""
 
+import abc
+import dataclasses
 import functools
 import json
 import shutil
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from process_support import REPO_ROOT, fresh
@@ -648,6 +651,31 @@ def test_two_quantized_classes_of_one_model_are_never_stated_alike():
     assert statements[0] is None or statements[0] != statements[1], statements
 
 
+@dataclasses.dataclass
+class _Table:
+    """A record that reads as a mapping of its rows, once it is registered as one."""
+
+    rows: tuple[tuple[str, int], ...]
+    read: int = 0
+
+    def items(self) -> tuple[tuple[str, int], ...]:
+        return self.rows
+
+
+def test_a_value_is_stated_as_its_class_stands_then():
+    """What states a value is read of its class at each statement: a dataclass is stated by its fields until
+    it is registered as a mapping, and by its entries from then on, though its fields stated it before."""
+    from dew._stated import stated
+
+    def told(read: int) -> object:
+        return stated(_Table((("a", 1), ("b", 2)), read), "a table")
+
+    fields = told(0)
+    assert fields == told(0) != told(1)
+    abc.ABCMeta.register(Mapping, _Table)
+    assert fields != told(0) == told(1)
+
+
 def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a_part():
     """A closure 40 levels deep whose every level reads the level below through two cells, a list 40 levels
     deep holding the level below twice, and that list's ladder closed back on its root, each 2**40 paths, are
@@ -745,8 +773,8 @@ def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a
         chain = [link, chain]
     assert written(chain) != written([0, chain])
     assert written({"a": 1, "b": 2}) != written({"b": 2, "a": 1})
-    alike = (1, 1 + sys.hash_info.modulus)  # of one hash, so a set keeps the order they came in
-    assert set(alike) == set(alike[::-1]) and written(set(alike)) != written(set(alike[::-1]))
+    one, alike = 1, 1 + sys.hash_info.modulus  # of one hash, so a set keeps the order they came in
+    assert {one, alike} == {alike, one} and written({one, alike}) != written({alike, one})
 
     from dew.data.plan import by_content, structured
 

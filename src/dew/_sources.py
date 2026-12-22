@@ -249,24 +249,28 @@ def hand_written(member, own: Callable[[str | None], bool] = own_source) -> bool
         member = member.__wrapped__ if isinstance(member, Wrapping) else None
     return False
 
-def function_reads(function: types.FunctionType) -> tuple[dict, dict]:
-    """What `function`'s body reads outside its arguments: the cells it closed over (None for one nothing
-    has filled yet), and each name its code or the code nested in it reads (`names_read`) that its globals
-    hold or that is a loaded module of the user's (one its body imports). A name is every use of it, an
-    attribute's among them, so more is read than is used, never less. The one statement of what a function
-    reads, which a stated value (`dew._stated`) and a data step's held code (`dew.data.plan`) walk."""
-    code = function.__code__
+def closed_over(function: types.FunctionType) -> dict:
+    """The cells `function` closed over, by name (None for one nothing has filled yet)."""
     cells = {}
-    for name, cell in zip(code.co_freevars, function.__closure__ or (), strict=True):
+    for name, cell in zip(function.__code__.co_freevars, function.__closure__ or (), strict=True):
         try:
             cells[name] = cell.cell_contents
         except ValueError:
             cells[name] = None
-    names = names_read(code)
+    return cells
+
+
+def function_reads(function: types.FunctionType) -> tuple[dict, dict]:
+    """What `function`'s body reads outside its arguments: the cells it closed over (`closed_over`), and each
+    name its code or the code nested in it reads (`names_read`) that its globals
+    hold or that is a loaded module of the user's (one its body imports). A name is every use of it, an
+    attribute's among them, so more is read than is used, never less. The one statement of what a function
+    reads, which a stated value (`dew._stated`) and a data step's held code (`dew.data.plan`) walk."""
+    names = names_read(function.__code__)
     held = {name: function.__globals__[name] for name in names if name in function.__globals__}
     imported = {name: sys.modules[name] for name in names - held.keys()
                 if name in sys.modules and own_source(name)}
-    return cells, held | imported
+    return closed_over(function), held | imported
 
 
 _ABC_STATE = type(vars(abc.ABC)["_abc_impl"])
@@ -314,13 +318,17 @@ class GeneratedField(NamedTuple):
     parts: tuple[tuple[str, Any], ...] = ()
 
 
-def instance_fields(held: type) -> list[GeneratedField]:
-    """The fields an instance of `held`, a generated class (`generated`), holds: those its nearest class in
-    its method resolution order that a generator made itself recorded (`generated_fields`), so a subclass
-    no generator decorated holds its base's (train 1013's review)."""
-    made = next((base for base in held.__mro__ if "__dataclass_fields__" in vars(base) or attrs_made(base)),
+def _made(held: type) -> type:
+    """The nearest class in `held`'s method resolution order that a generator made itself, whose fields an
+    instance of `held` holds, so a subclass no generator decorated holds its base's."""
+    return next((base for base in held.__mro__ if "__dataclass_fields__" in vars(base) or attrs_made(base)),
                 held)
-    return generated_fields(made)
+
+
+def instance_fields(held: type) -> list[GeneratedField]:
+    """The fields an instance of `held`, a generated class (`generated`), holds (`_made`'s,
+    `generated_fields`)."""
+    return generated_fields(_made(held))
 
 
 def decides(field: GeneratedField) -> bool:
@@ -350,8 +358,11 @@ def generated_instance(value) -> bool:
 
 def field_names(held: type) -> list[str]:
     """The names of the fields a class generator recorded for `held` (`generated`), in order: what an
-    instance of it holds, a record's parts."""
-    return [field.name for field in instance_fields(held)]
+    instance of it holds, a record's parts (`instance_fields`', whose every other part is not read)."""
+    made = _made(held)
+    recorded = (dataclasses.fields(made) if "__dataclass_fields__" in vars(made)
+                else vars(made).get("__attrs_attrs__", ()))
+    return [field.name for field in recorded]
 
 
 def _setattr_hooks(held: type) -> Mapping[str, Callable]:
