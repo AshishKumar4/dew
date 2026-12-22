@@ -1981,8 +1981,11 @@ def compact(value: np.ndarray) -> np.ndarray:
             value = first(value, axis)
     for axis, size in enumerate(value.shape):
         if size > 1:
-            bits = np.ascontiguousarray(value).view(f"V{value.dtype.itemsize}")
-            if bool(np.all(bits == first(bits, axis))):
+            held = np.ascontiguousarray(value)
+            # As bytes, which NumPy compares many at once, each entry's along a last axis of their own.
+            bits = held.view(np.uint8).reshape(*held.shape, held.itemsize)
+            along = (slice(None),) * axis
+            if np.array_equal(bits[(*along, slice(1, None))], bits[(*along, slice(None, -1))]):
                 value = first(value, axis)
     return value
 
