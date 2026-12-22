@@ -1662,27 +1662,29 @@ class CausalSelfAttention(nn.Module):
         return jnp.zeros((store.rows if rows is None else rows.within.shape[0], store.reached), jnp.int32)
 
     def _windows_read(self, store: KVStore, turn, traced: bool, rows=None
-                      ) -> tuple[jax.Array | PagedEntries, jax.Array]:
+                      ) -> tuple[jax.Array | PagedEntries, jax.Array | PagedEntries | None]:
         """The cache's windows a call scores, their keys `[B, G, width]` and first slots `[B, G]` (of `rows`
-        where given): those it keeps (`_windows_closed`), a paged store's where they lie (`PagedEntries`),
-        or, where the call observes or replaces its indexer's norm (`traced`), its own from their raw keys
-        (`window_keys`, traced), turned by `turn`. A paged store's entry whose first slot is not its own (a
-        page another row's windows left, recycled) names none (-1); a dense row's entries are its own, each
-        written at its first slot over the ratio. A row of one document closes a window every ratio slots from
-        its first, so its entries' first slots are read from no page: past its keys, no query sees them whole
-        (`qsa._windows_chosen`)."""
+        where given): those it keeps (`_windows_closed`), a paged store's where they lie (`PagedEntries`) so
+        neither keys nor `INDEX_FIRSTS` gather full table width (rows 19335, 19417), or, where the call
+        observes or replaces its indexer's norm (`traced`), its own from their raw keys (`window_keys`,
+        traced), turned by `turn`. A row of one document closes a window every ratio slots from slot 0, so
+        untraced calls pass `firsts=None` with no full-width broadcast."""
         assert self.qsa is not None
         ratio, paged = self.qsa.indexer_compress_ratio, store.layout.page_size is not None
-        own = jnp.arange(store.reached // ratio, dtype=jnp.int32)
-        if not store.layout.documents:
-            count = store.rows if rows is None else rows.within.shape[0]
-            firsts = jnp.broadcast_to(own * ratio, (count, own.size))
-        else:
-            firsts = store.entries(INDEX_FIRSTS, rows=rows)
-            firsts = jnp.where(firsts // ratio == own, firsts, -1) if paged else firsts
         if traced:
+            own = jnp.arange(store.reached // ratio, dtype=jnp.int32)
+            if not store.layout.documents:
+                count = store.rows if rows is None else rows.within.shape[0]
+                firsts = jnp.broadcast_to(own * ratio, (count, own.size))
+            else:
+                firsts = store.entries(INDEX_FIRSTS, rows=rows)
+                firsts = jnp.where(firsts // ratio == own, firsts, -1) if paged else firsts
             return self._window_keys(store, firsts, turn, rows, traced=True), firsts
-        return (store.paged_entries if paged else store.entries)(INDEX_WINDOWS, rows=rows), firsts
+        blocks = (store.paged_entries if paged else store.entries)(INDEX_WINDOWS, rows=rows)
+        if not store.layout.documents:
+            return blocks, None
+        firsts = (store.paged_entries if paged else store.entries)(INDEX_FIRSTS, rows=rows)
+        return blocks, firsts
 
     def _window_keys(self, store: KVStore, firsts, turn, rows=None, *, traced: bool = False) -> jax.Array:
         """The keys (`window_keys`) of the windows from slots `firsts` `[B, N]` (-1 none) over the raw keys

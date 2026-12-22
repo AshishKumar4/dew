@@ -113,6 +113,17 @@ def gather_pages(pool: jax.Array, table: jax.Array, groups: int) -> jax.Array:
                                      table.shape[1] * pool.shape[2], *pool.shape[3:]), 0, 2)
 
 
+def window_slice(offset: jax.Array | int, count: int, total: int, rows: int,
+                 live: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Slice geometry `(entries, in_bounds, safe)` over `[offset, offset + count)` bounded by `total` and
+    optional per-row `live` `[rows]`: `entries` `[1, count]`, `in_bounds` and `safe` `[rows, count]`."""
+    entries = (jnp.asarray(offset, jnp.int32) + jnp.arange(count, dtype=jnp.int32))[None, :]
+    in_bounds = jnp.broadcast_to(entries < total, (rows, count))
+    if live is not None:
+        in_bounds = in_bounds & (entries < live[:, None])
+    return entries, in_bounds, jnp.where(in_bounds, entries, 0)
+
+
 class PagedEntries(struct.PyTreeNode):
     """A paged slot leaf's entries where they lie (`KVStore.paged_entries`): its pool `[pages, entries a page,
     *shape]` and each row's `table` `[rows, pages a row]`, which names its pages within its group's part of
@@ -142,6 +153,33 @@ class PagedEntries(struct.PyTreeNode):
         page, offset = self.places(entries)
         held = self.ungrouped()
         return held.pool[jnp.take_along_axis(held.table, page, axis=1), offset]
+
+    def _slice_entries(self, offset: jax.Array | int, count: int,
+                       live: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Gather `[offset, offset + count)` bounded by `self.count` and optional `live` `[rows]`."""
+        entries, in_bounds, safe = window_slice(offset, count, self.count, self.table.shape[0], live)
+        return entries, in_bounds, self.at(safe)
+
+    def slice_at(self, offset: jax.Array | int, count: int, live: jax.Array | None = None) -> jax.Array:
+        """Chunk `[offset, offset + count)` of each row's entries (`[rows, count, *shape]`), zeroing entries
+        past `self.count` (and past `live[row]` when given) without gathering full table width."""
+        rows = self.table.shape[0]
+        if self.count == 0 or count == 0:
+            return jnp.zeros((rows, count, *self.pool.shape[2:]), self.pool.dtype)
+        _, in_bounds, taken = self._slice_entries(offset, count, live)
+        mask = in_bounds.reshape(rows, count, *((1,) * (taken.ndim - 2)))
+        return jnp.where(mask, taken, jnp.zeros((), taken.dtype))
+
+    def slice_owned(self, offset: jax.Array | int, count: int, live: jax.Array) -> jax.Array:
+        """Chunk `[offset, offset + count)` of paged `INDEX_FIRSTS` (`[rows, count]`), masking out-of-range
+        entries past `min(self.count, live[row])` and recycled-page entries failing ownership
+        (`first // per != global_entry`) to `-1` without gathering full table width."""
+        rows = self.table.shape[0]
+        if self.count == 0 or count == 0:
+            return jnp.full((rows, count), -1, self.pool.dtype)
+        entries, in_bounds, taken = self._slice_entries(offset, count, live)
+        own = in_bounds & (taken // self.per == entries)
+        return jnp.where(own, taken, jnp.asarray(-1, taken.dtype))
 
     def gathered(self) -> jax.Array:
         """Every entry of each row in order, `[rows, count, *shape]`."""
