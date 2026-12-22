@@ -40,6 +40,7 @@ import dataclasses
 import functools
 from typing import ClassVar
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
@@ -469,7 +470,8 @@ class ShardedTable(nn.Module):
     """A table of `rows` stored in `parts` equal row shards, one `[parts, rows / parts, features]` leaf at
     `embed/embedding`, which a load stacks from the shards and an export writes back shard by shard
     (`decoder_parts.expert_slot`); a lookup reads the rows in order. The rows are gathered in the
-    table's storage dtype and cast after, so the table itself is never cast whole."""
+    table's storage dtype and cast after, so the table itself is never cast whole; those of the parts an
+    adapter trains whole are its own (`kept_parts`)."""
 
     parts: int
     rows: int
@@ -479,7 +481,20 @@ class ShardedTable(nn.Module):
     def __call__(self, ids, dtype: Dtype | None = None):
         table = Embedded(self.parts, self.rows // self.parts, self.features, name='embed')()
         flat = table.reshape(self.rows, self.features)
-        return table_rows(flat, ids, flat.dtype if dtype is None else dtype)
+        looked = table_rows(flat, ids, flat.dtype if dtype is None else dtype)
+        if (held := self.kept_parts()) is None:
+            return looked
+        parts, kept = held
+        part, row = jnp.divmod(ids, kept.shape[1])
+        own = part[..., None] == jnp.asarray(parts, part.dtype)
+        rows = kept.astype(table.dtype).reshape(-1, self.features)
+        trained = table_rows(rows, jnp.argmax(own, axis=-1) * kept.shape[1] + row, looked.dtype)
+        return jnp.where(jnp.any(own, axis=-1, keepdims=True), trained, looked)
+
+    def kept_parts(self) -> tuple[tuple[int, ...], jax.Array] | None:
+        """The parts of the table an adapter trains whole and their rows `[selected, rows / parts, features]`
+        (`dew.lora`, `WeightLayout.expert_index`), the table's own frozen; None for none."""
+        return None
 
 
 class Embedded(nn.Module):

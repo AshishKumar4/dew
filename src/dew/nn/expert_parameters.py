@@ -1,11 +1,11 @@
 """How an expert dispatch reads its parameters (`dew.nn.moe.expert_dispatch`): a bank read in place at its
-layer of its stack (`Layered`), each leaf's spec in the dispatch's map over its manual axes, a leaf as a
-device of that map reads it (gathered whole, in its readers' dtype), and the matrices an exchange's rounds
-read through one widened value each."""
+layer of its stack (`Layered`, `experts_apart`), each leaf's spec in the dispatch's map over its manual
+axes, a leaf as a device of that map reads it (gathered whole, in its readers' dtype), and the matrices an
+exchange's rounds read through one widened value each."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -13,6 +13,7 @@ from flax import struct
 from flax.typing import Dtype
 from jax.sharding import PartitionSpec as P
 
+from dew.batch import leaves_by_path
 from dew.mesh import EXPERT_AXIS, LogicalAxes, kept_axes, logical_spec, spec_axes
 from dew.nn.copies import compute_read
 
@@ -38,11 +39,60 @@ def _layered(value) -> bool:
     return isinstance(value, Layered)
 
 
+EXPERT_AXES: Mapping[str, LogicalAxes] = {
+    'gate_proj': ('exp', 'embed', 'mlp'),
+    'up_proj': ('exp', 'embed', 'mlp'),
+    'down_proj': ('exp', 'mlp', 'embed'),
+}
+"""The stacked expert kernels' axes, in the order `ExpertMLP` projects through them."""
+
+
+BANKED_EXPERTS = 'banked_experts'
+"""The collection a run over a bank in device memory hands its experts' kernels in: each `ExpertLinear`'s
+kernel the bank's whole `[layers, experts, in, out]` and the layer read (`experts_apart`, `at_iteration`),
+read where it lies (`Layered`)."""
+
+
+def expert_kernel(path: tuple[str, ...]) -> bool:
+    """Whether a run's parameter at `path` is an `ExpertMLP`'s expert kernel (`EXPERT_AXES`)."""
+    return len(path) >= 3 and path[-1] == 'kernel' and path[-2] in EXPERT_AXES and path[-3] == 'experts'
+
+
+def holds_experts(params: Mapping) -> bool:
+    """Whether a banked run's `params` hold an `ExpertMLP`'s expert kernels (`experts_apart`)."""
+    return any(map(expert_kernel, leaves_by_path(params)))
+
+
+def experts_apart(variables: Mapping[str, Mapping]) -> dict:
+    """A banked run's `params` and `BANKED_EXPERTS` collections with its experts' kernels moved from the
+    first to the second, at their paths, so the run reads the rest a layer at a time and hands the kernels
+    whole to every layer (`at_iteration`)."""
+    params: dict = {}
+    moved: dict = {}
+    for keys, leaf in leaves_by_path(variables.get('params', {})).items():
+        node = moved if expert_kernel(keys) else params
+        for key in keys[:-1]:
+            node = node.setdefault(key, {})
+        node[keys[-1]] = leaf
+    return {'params': params, BANKED_EXPERTS: moved}
+
+
+def at_iteration(variables: Mapping[str, Mapping], layer: jax.Array) -> dict:
+    """The `BANKED_EXPERTS` collection with `layer`, the layer of the run read, beside each kernel, as
+    its `ExpertLinear` reads them (`Layered`)."""
+    def indexed(tree: Mapping) -> dict:
+        if 'kernel' in tree:
+            return {**tree, 'layer': layer}
+        return {key: indexed(value) for key, value in tree.items()}
+
+    return {BANKED_EXPERTS: indexed(variables.get(BANKED_EXPERTS, {}))}
+
+
 def _parameter_specs(parameters, parameter_axes: Sequence[LogicalAxes], manual: set[str], *,
                      explicit: bool) -> tuple[list[P], list[P]]:
     """An expert dispatch's parameters' specs in its map over the `manual` axes, each leaf's in the order
-    of `jax.tree.leaves(parameters)` (a `Layered` kernel's stack's and its layer's), and each parameter's
-    experts' (a `Layered` stack's past its layers' dimension, where it holds them). A leaf typed over the
+    of `jax.tree.leaves(parameters)` (a `Layered` kernel's stack's and its layer's), and each expert-major
+    one's experts' (`over_experts`; a `Layered` stack's past its layers' dimension). A leaf typed over the
     map's Explicit axes (`explicit`) enters it as its type places it: a looped block's gathered copy
     (`sharding.gathered_over`) whole, its sum over the axes its passes read it across still to take, so no
     pass gathers it again and its gradient leaves each pass a partial sum, reduce-scattered once after the
@@ -62,17 +112,25 @@ def _parameter_specs(parameters, parameter_axes: Sequence[LogicalAxes], manual: 
             stored.append(P())
         else:
             stored.append(spec(parameter, axes))
-            experts.append(stored[-1])
+            if over_experts(axes):
+                experts.append(stored[-1])
     return stored, experts
 
 
-def _read_parameter(parameter, spec, dtype: Dtype | None, *, own_experts: int | None):
+def over_experts(axes: LogicalAxes) -> bool:
+    """Whether a parameter of logical `axes` holds one entry for each expert, which an exchange's devices
+    split: a bank's, its biases', an adapter's factors'; not the matrices an adapter keeps of some experts
+    (`expert_updates.Kept`), which every device reads whole."""
+    return axes[:1] == ('exp',)
+
+
+def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | None):
     """A parameter leaf of an expert dispatch as its projections read it on a device of its map, its spec
     there `spec` (a `Layered` kernel's its stack's and its layer's): gathered whole along each axis the spec
     splits, a bank's in its readers' `dtype` (`sharding.narrowly`), whose transpose reduces and scatters the
     master gradient before any rounding. An exchange's (`own_experts`, the experts each device holds) at
     this device's experts, which the expert axis gathers none of: a copy held whole over that axis, its sum
-    over it still to take, read at them."""
+    over it still to take, read at them; None for a parameter of no expert's own (`over_experts`)."""
     if _layered(parameter):
         spec = spec.stack.update(partitions=spec.stack.partitions[1:])
     # A copy held whole over the expert axis read at this device's experts, as many as `own`.

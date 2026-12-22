@@ -5,6 +5,7 @@ and produces several axes against a float64 oracle of its forward and its
 factors' gradient."""
 
 import contextlib
+import dataclasses
 import functools
 import itertools
 import json
@@ -36,6 +37,7 @@ from tool_support import run_from
 from dew import lora
 from dew.batch import FROZEN, merge, thaw
 from dew.interop.pretrained import Pretrained
+from dew.interop.safetensors_io import read_file
 from dew.lora import Adapter, LoRA, Target
 from dew.nn.backbones.layer_names import Deferred
 from dew.objectives.base import Step
@@ -452,38 +454,101 @@ def test_a_multi_axis_target_steps_as_its_flattened_matrix_does():
 MIXTRAL = ROOT / "tests" / "fixtures" / "hf" / "mixtral-tiny"
 
 
-@attending("reference")
-def test_an_adapter_training_one_expert_of_a_bank_whole_moves_that_expert_alone_and_saves_it(tmp_path):
-    """An adapter that trains one expert of a Mixtral source's bank whole (`LoRA.trained` naming
-    `...experts.3.w1`, which its checkpoint writes apart, `WeightLayout.expert_index`): the bank stays frozen
-    and the expert trains as a leaf of its own (`lora.KEPT_EXPERTS`), so a gradient step moves its matrix
-    alone, every other expert of the bank as it was; merged, the bank holds the trained expert at its row;
-    saved, the expert's own tensor is the trained one (row 19306: the bank trained whole while a save wrote
-    the expert alone)."""
-    decoder = Pretrained.load(MIXTRAL, dtype="float32")
-    tokens = np.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
-    spec = LoRA(rank=2, modules=("w2",), trained=("layers.0.block_sparse_moe.experts.3.w1",))
-    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
-    (name,) = adapter.trained
-    variables = adapter.variables
+def _joined_inputs(layouts):
+    """`layouts` with each expert's gate and up matrices (`w1`, `w3`) one tensor of the file, `wi`, side by
+    side as a source packing the pair writes them: one tensor of an expert built of two banks."""
+    joined = {name: layout for name, layout in layouts.items() if not name.endswith((".w1", ".w3"))}
+    for name, gate in layouts.items():
+        if name.endswith(".w1"):
+            up, stem = layouts[name.removesuffix("w1") + "w3"], name.removesuffix("w1") + "wi"
+            joined[stem] = dataclasses.replace(gate, name=stem + ".weight", paths=(*gate.paths, *up.paths),
+                                               shape=(2 * gate.shape[0], gate.shape[1]), concatenate=1)
+    return joined
 
+
+def _leaf(tree, path):
+    return np.asarray(functools.reduce(lambda node, key: node[key], path, tree))
+
+
+@attending("reference")
+@pytest.mark.parametrize("tensor", ["w1", "wi"])
+def test_an_adapter_training_one_expert_of_a_bank_whole_moves_that_expert_alone_and_saves_it(
+        tmp_path, tensor):
+    """An adapter that trains one expert of a Mixtral source's banks whole (`LoRA.trained` naming
+    `...experts.3.w1`, which its checkpoint writes apart, `WeightLayout.expert_index`; or `wi`, one tensor
+    of the expert's gate and up matrices): each bank stays frozen, as stored, and the expert trains as a
+    leaf of its own (`lora.KEPT_EXPERTS`), a float32 master beside a bfloat16 bank, so a gradient step moves
+    its matrices alone, every other expert of its banks as it was (row 19306: the bank trained whole while a
+    save wrote the expert alone). Merged, a bank holds the trained expert at its row in the bank's dtype, and
+    a save writes that same matrix off the expert's own leaf, building no bank (row 19323); loaded, it
+    computes what it computed."""
+    decoder = Pretrained.load(MIXTRAL, dtype="float32", param_dtype="bfloat16")
+    layouts = decoder.layouts if tensor == "w1" else _joined_inputs(decoder.layouts)
+    tokens = np.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
+    spec = LoRA(rank=2, modules=("w2",), trained=(f"layers.0.block_sparse_moe.experts.3.{tensor}",))
+    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=layouts)
+    ((name, layout),) = adapter.trained.items()
+    variables = {**adapter.variables, "params": jax.tree.map(lambda leaf: leaf.astype(jnp.float32),
+                                                             adapter.variables["params"])}
+
+    @jax.jit
     def loss(params):
         return jnp.sum(jnp.square(adapter.model.apply({**variables, "params": params}, tokens)))
 
-    gradient = jax.grad(loss)(variables["params"])
-    stepped = {**variables, "params": jax.tree.map(lambda leaf, step: leaf - 0.01 * step,
-                                                   variables["params"], gradient)}
-    gate = ("layers_0", "mlp", "experts", "gate_proj", "kernel")
+    stepped = {**variables, "params": jax.tree.map(lambda leaf, step: leaf - 0.01 * step, variables["params"],
+                                                   jax.grad(loss)(variables["params"]))}
+    before, after = (adapter.merge(tree) for tree in (variables, stepped))
+    for path in layout.paths:
+        frozen, moved = _leaf(before, path), _leaf(after, path)
+        assert moved.dtype == jnp.bfloat16 and not np.array_equal(moved[3], frozen[3])
+        np.testing.assert_array_equal(np.delete(moved, 3, axis=0), np.delete(frozen, 3, axis=0))
 
-    def bank(tree):
-        return np.asarray(functools.reduce(lambda node, key: node[key], gate, adapter.merge(tree)["params"]))
+    built: list[tuple] = []
 
-    before, after = bank(variables), bank(stepped)
-    assert not np.array_equal(after[3], before[3])
-    np.testing.assert_array_equal(np.delete(after, 3, axis=0), np.delete(before, 3, axis=0))
+    def held(path, leaf):
+        keys = tuple(getattr(key, "key", None) for key in path)
+        if ("params", *keys) not in layout.paths:
+            return leaf
+        return Deferred(leaf.shape, leaf.dtype, lambda: built.append(keys) or leaf)
+
+    adapter.save({**stepped, FROZEN: jax.tree_util.tree_map_with_path(held, stepped[FROZEN])}, tmp_path)
+    assert not built
+    written = read_file(tmp_path / lora.PEFT_WEIGHTS)[0][lora.PEFT_PREFIX + name]
+    whole = np.concatenate([_leaf(after, path)[3].T for path in layout.paths])
+    assert written.dtype == whole.dtype
+    np.testing.assert_array_equal(written, whole)
+    loaded = LoRA.load(decoder.model, decoder.variables, tmp_path, layouts=layouts)
+    apply = jax.jit(adapter.model.apply)
+    np.testing.assert_array_equal(apply(loaded.variables, tokens), apply(stepped, tokens))
+
+
+@attending("reference")
+def test_an_adapter_training_one_shard_of_a_table_moves_that_shards_rows_alone(tmp_path):
+    """An adapter that trains one shard of an n-gram table its source writes in equal row shards
+    (`engram.ShardedTable`, `...ngram_embedding.shard_2`): lookups of that shard's rows read the adapter's,
+    so a gradient step moves them alone, and the model computes what its merge computes (the shard's trained
+    leaf was read by nothing: it never moved)."""
+    source = ROOT / "tests" / "fixtures" / "hf" / "qwen4-exp-tiny"
+    decoder = Pretrained.load(source, dtype="float32")
+    tokens = np.asarray(np.load(source / "input_ids.npy"))
+    adapter = LoRA(rank=2, modules=("value_proj",), trained=("shard_2",)).apply(
+        decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
+    ((name, layout),) = adapter.trained.items()
+    variables = adapter.variables
+
+    @jax.jit
+    def loss(params):
+        return jnp.sum(jnp.square(adapter.model.apply({**variables, "params": params}, tokens)))
+
+    stepped = {**variables, "params": jax.tree.map(lambda leaf, step: leaf - 0.01 * step, variables["params"],
+                                                   jax.grad(loss)(variables["params"]))}
+    before, after = (_leaf(adapter.merge(tree), layout.paths[0]) for tree in (variables, stepped))
+    assert not np.array_equal(after[2], before[2])
+    np.testing.assert_array_equal(np.delete(after, 2, axis=0), np.delete(before, 2, axis=0))
+    np.testing.assert_array_equal(jax.jit(adapter.model.apply)(stepped, tokens),
+                                  jax.jit(decoder.model.apply)(adapter.merge(stepped), tokens))
     adapter.save(stepped, tmp_path)
-    written = load_file(tmp_path / lora.PEFT_WEIGHTS)
-    np.testing.assert_array_equal(written[lora.PEFT_PREFIX + name], after[3].T)
+    np.testing.assert_array_equal(load_file(tmp_path / lora.PEFT_WEIGHTS)[lora.PEFT_PREFIX + name], after[2])
 
 
 def _kept_moved(params):
@@ -497,9 +562,9 @@ def _kept_moved(params):
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_scanned_decode_reads_each_layers_trained_expert_as_its_merge_holds_it():
     """A scanned decode of an adapter training expert 3 of each layer's bank whole (`...experts.3.w1`, both
-    layers'): the bank, read in place a layer at a time (`dew.nn.moe.Layered`), reads each layer's trained
-    expert at its row, so the decode's logits are the merged weights' bit for bit (row 19322: the banked read
-    refused the trained experts)."""
+    layers'): the bank read in place a layer at a time (`expert_parameters.Layered`), the rows routed to a
+    layer's trained expert go through its own matrix, so the decode's logits are the merged weights' bit for
+    bit (row 19322: the banked read refused the trained experts)."""
     decoder = Pretrained.load(MIXTRAL, dtype="float32")
     tokens = jnp.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
     spec = LoRA(rank=2, modules=("w2",), trained=("experts.3.w1",))
@@ -511,32 +576,82 @@ def test_a_scanned_decode_reads_each_layers_trained_expert_as_its_merge_holds_it
     np.testing.assert_array_equal(adapted, merged)
 
 
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_scanned_decode_of_trained_experts_reads_its_banks_where_they_lie():
+    """A scanned decode step of an adapter training one expert of each layer's gate bank whole, compiled for
+    a B300: one paired launch reads the gate's and the up's stacks of every layer in place, as the base's
+    step does, and no instruction makes a layer's bank (setting the trained expert into its layer's bank
+    copied every expert of it a token, and ran the pair apart)."""
+    from kernel_compile import _device, compiling_for
+    from model_support import allocated_cache
+
+    from dew.interop.streaming import WeightLayout
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels.lowered import kernel_launches
+    from dew.telemetry import hlo
+
+    layers, experts, width, hidden = 2, 4, 256, 512
+    model = CausalTransformer(vocab_size=64, emb_features=width, num_layers=layers, num_heads=4,
+                              mlp_features=hidden, max_seq_len=64, dtype=jnp.bfloat16,
+                              mixture=Mixture(experts=experts, top_k=2))
+    variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), nn.unbox(
+        jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 2), jnp.int32))))
+    layouts = {f"layers.{layer}.experts.{expert}.{name}": WeightLayout(
+        f"layers.{layer}.experts.{expert}.{name}.weight",
+        (("params", f"layers_{layer}", "mlp", "experts", name, "kernel"),), shape, (1, 0),
+        expert_index=expert)
+        for layer in range(layers) for expert in range(experts)
+        for name, shape in (("gate_proj", (hidden, width)), ("down_proj", (width, hidden)))}
+    adapter = LoRA(rank=2, modules=("down_proj",), trained=("experts.3.gate_proj",)).apply(
+        model, variables, key=0, layouts=layouts)
+
+    def step(variables, cache, ids):
+        return adapter.model.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+    held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), adapter.variables)
+    cache = jax.eval_shape(lambda tree: allocated_cache(adapter.model, tree, 1), held)
+    with compiling_for("sm103", _device("sm103")):
+        lowered = jax.jit(step).trace(held, cache, jax.ShapeDtypeStruct((1, 1), jnp.int32)).lower()
+        compiled = lowered.compile()
+    stack = ((layers, experts, width, hidden), "bf16")
+    assert any(call.signature[0].count(stack) == 2 for call, _ in kernel_launches(lowered))
+    made = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
+            if sorted(size for size in each.proto.shape.dimensions if size > 1) == [experts, width, hidden]]
+    assert not made, [each.name for each in made]
+
+
 @attending("reference")
-def test_a_save_writes_a_banks_trained_expert_off_its_own_leaf_building_no_bank(tmp_path):
-    """A save of an adapter training one expert of each layer's bank whole writes each expert off its own
-    leaf (`lora.KEPT_EXPERTS`): the frozen banks, held as leaves an export builds as it reads them
-    (`Deferred`), are never built (row 19323: a save composed every layer's bank anew, a second bank resident
-    beside the first, to write one row)."""
+@pytest.mark.mesh(devices=4)
+def test_trained_experts_on_an_expert_mesh_compute_and_learn_as_their_merged_banks_do():
+    """Experts an adapter trains whole, run by an exchange over four devices of one expert each: each device
+    multiplies the rows routed to the trained experts it owns by their own matrices, so the logits are the
+    merged banks' on that mesh, and each trained expert's gradient, summed over the devices, is its row of
+    the merged bank's."""
+    from dew.training import MeshSpec
+
     decoder = Pretrained.load(MIXTRAL, dtype="float32")
-    spec = LoRA(rank=2, modules=("w2",), trained=("experts.3.w1",))
+    tokens = jnp.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
+    spec = LoRA(rank=2, modules=("w2",), trained=("experts.3.w1", "experts.1.w1"))
     adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
-    params = _kept_moved(adapter.variables["params"])
-    built: list[tuple] = []
+    variables = {**adapter.variables, "params": _kept_moved(adapter.variables["params"])}
+    merged = adapter.merge(variables)
 
-    def held(path, leaf):
-        keys = tuple(getattr(key, "key", None) for key in path)
-        if keys[-2:] != ("gate_proj", "kernel"):
-            return leaf
-        return Deferred(leaf.shape, leaf.dtype, lambda: built.append(keys) or leaf)
+    def loss(model, tree, params):
+        logits = model.apply({**tree, "params": params}, tokens)
+        return jnp.sum(jnp.sin(logits)), logits
 
-    frozen = jax.tree_util.tree_map_with_path(held, adapter.variables[FROZEN])
-    adapter.save({**adapter.variables, "params": params, FROZEN: frozen}, tmp_path)
-    assert not built
-    written = load_file(tmp_path / lora.PEFT_WEIGHTS)
-    for name, layout in adapter.trained.items():
-        kept = functools.reduce(lambda node, key: node[key], (*layout.paths[0][:-1], lora.KEPT_EXPERTS),
-                                {"params": params})
-        np.testing.assert_array_equal(written[lora.PEFT_PREFIX + name], np.asarray(kept)[0].T)
+    def run(model, tree):
+        return jax.jit(jax.value_and_grad(functools.partial(loss, model, tree), has_aux=True))(tree["params"])
+
+    with jax.set_mesh(MeshSpec(expert=4).build(jax.devices()[:4])):
+        (_, adapted), learned = run(adapter.model, variables)
+        (_, whole), banks = run(decoder.model, merged)
+    np.testing.assert_array_equal(adapted, whole)
+    for layer in ("layers_0", "layers_1"):
+        gate = (layer, "mlp", "experts", "gate_proj")
+        np.testing.assert_array_equal(_leaf(learned, (*gate, lora.KEPT_EXPERTS)),
+                                      _leaf(banks, (*gate, "kernel"))[[1, 3]])
 
 
 def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_experts_own(tmp_path):

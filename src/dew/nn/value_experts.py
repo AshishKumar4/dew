@@ -24,6 +24,7 @@ from dew.nn.activations import silu
 from dew.nn.residuals import Residual
 
 from .dense import noted_amax
+from .expert_updates import KeptSite, LowRankSite
 from .moe import (
     ExpertLinear,
     Layered,
@@ -34,6 +35,7 @@ from .moe import (
     expert_compute_dtype,
     expert_dispatch,
     expert_projection,
+    updated,
 )
 from .precision import at_least_fp32, float32_einsum
 
@@ -76,12 +78,17 @@ class ValueProjection:
     precision: PrecisionLike
     dtype: Dtype
     delayed: bool
+    updates: tuple[KeptSite | LowRankSite, ...] = ()
+    """An adapter's updates of its bank (`ExpertLinear.updates`), their leaves past the scale."""
     accepts_mxfp8: ClassVar[bool] = True
 
     def __call__(self, tokens, sizes, _expert_ids, parameters) -> Projected:
-        kernel, *scale = parameters
+        held = iter(parameters)
+        kernel, scale = next(held), next(held) if self.delayed else None
         projected = expert_projection(tokens, kernel, sizes, self.dtype, self.implementation, self.precision,
-                                      tensor_scale=scale[0] if self.delayed else None)
+                                      tensor_scale=scale)
+        projected = updated(projected, tokens, [site.bound(held) for site in self.updates], sizes, self.dtype,
+                            self.implementation, self.precision, tensor_scale=scale)
         # The largest magnitude among the rows it quantizes, the dispatch's to return.
         observed = (admitted_amax(tokens, sizes, self.dtype),) if self.delayed else ()
         return silu(checkpoint_name(jnp.asarray(projected), Residual.V_PROJ)), observed
@@ -119,9 +126,13 @@ class RoutedValues(nn.Module):
                                        dtype=self.dtype)
         history = self.projection.history
         scales = delayed_scales((history,))
-        project = ValueProjection(self.mixture.implementation, self.precision, compute, history is not None)
+        updates = self.projection.updates()
+        project = ValueProjection(self.mixture.implementation, self.precision, compute, history is not None,
+                                  tuple(update.site for update in updates))
         slots, observed = expert_dispatch(
-            project, x, indices, (kernel, *scales), (VALUE_EXPERT_AXES, *((),) * len(scales)),
+            project, x, indices, (kernel, *scales, *(leaf for update in updates for leaf in update.leaves())),
+            (VALUE_EXPERT_AXES, *((),) * len(scales),
+             *(axes for update in updates for axes in update.axes(VALUE_EXPERT_AXES))),
             num_experts=self.spec.experts, dispatch=self.mixture.dispatch,
             capacity_factor=self.mixture.capacity_factor, initializing=self.is_initializing(),
             output_dtype=compute, wire_dtype=compute)
