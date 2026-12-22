@@ -422,6 +422,7 @@ class Dense:
     holding no more after it (`dew.nn.kv_cache.reaching`): the server's
     pure decode steps run at the bucket its rows' extents reach, so a short
     context reads and scores that much of the cache; None reads all of it.
+    `alone` admits prompt pieces and runs no iteration (`_admitted_alone`).
     """
 
     groups: int = 1
@@ -432,6 +433,7 @@ class Dense:
     counted: bool = False
     width: int | None = None
     reach: int | None = None
+    alone: bool = False
 
     def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
                   admission: Admission, progress: Progress = END) -> tuple[DecoderState, jax.Array]:
@@ -523,7 +525,7 @@ class Paged:
 
     `mixed` runs the admitting step as one forward, as `Dense.mixed` does;
     `continuing` pieces (chunks, or a shared prefix's pages) read their
-    row's earlier keys; `plan`, `prng`, `counted`, `width` and `reach` are `Dense`'s,
+    row's earlier keys; `plan`, `prng`, `counted`, `width`, `reach` and `alone` are `Dense`'s,
     a reach reading each row's first pages of its table alone.
     """
 
@@ -535,6 +537,7 @@ class Paged:
     counted: bool = False
     width: int | None = None
     reach: int | None = None
+    alone: bool = False
 
     def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
                   admission: Admission, progress: Progress = END) -> tuple[DecoderState, jax.Array]:
@@ -845,6 +848,34 @@ def _drafting_admitted(model: nn.Module, params: Variables, pad_id: int, placeme
     return unflatten_dict({**resident, **flatten_dict(drafted)}), seated
 
 
+def _admitted_alone(model: nn.Module, params: Variables, pad_id: int, placement: Placement, state: Slots,
+                    admission: Admission, progress: Progress) -> Slots:
+    """`state` with `admission`'s prompt pieces in their rows and no iteration run (`Dense.alone`): what the
+    pieces that end no prompt leave where no row draws, so none drafts, verifies or draws over rows that
+    keep nothing. Pages take them in a forward of their own; a dense cache, whose pieces go on in the mixed
+    forward alone, beside one padding token a row, every row but theirs left as it was."""
+    if isinstance(placement, Paged):
+        prefilled = placement.prefilled(model, params, pad_id, state, admission, progress)
+        return _seated(state, *prefilled, admission, placement.groups)[0]
+    decoder, held = state.decoder, jnp.zeros_like(state.active)
+    blank = jnp.full(held.shape, pad_id, state.tokens.dtype)
+    if placement.plan is None:
+        decoder = _mixed_step(model, params, pad_id, placement, decoder, blank, held, admission, progress)
+    else:
+        ops = decode_ops(model, params, pad_id, drafting_depths(model, placement.plan), progress)
+        verify = _mixed_verify(model, params, pad_id, placement, ops, admission, progress)
+        after, _, _ = verify(decoder, blank[:, None], held[:, None], staging=True)
+        assert ops.commit is not None and after.rebuilt is not None, "a mixed verify names the rows it admits"
+        # A row that feeds nothing keeps its caches (`DecodeOps.commit`), its scores and its last state.
+        ours = after.rebuilt[:, None]
+        decoder = dataclasses.replace(
+            ops.commit(decoder, after, jnp.zeros(held.shape, jnp.int32)), rebuilt=None,
+            logits=jnp.where(ours, after.logits, decoder.logits),
+            hidden=jnp.where(ours, after.hidden, decoder.hidden))
+    real = jnp.any(real_slots(admission.prompts.token_fields, admission.prompts.tokens.shape), axis=1)
+    return _seated(state, decoder, real, admission, placement.groups)[0]
+
+
 def mixed_refusal(model: nn.Module, shapes: Slots, placement: Placement) -> str | None:
     """Why a server's admitting step keeps the prompts' prefill in a forward
     of its own, or None when one mixed forward (`_mixed_forward`) runs the model
@@ -898,7 +929,7 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
              resident: Slots, carried: Slots,
              admission: Admission | None, transforms: tuple[LogitsTransform, ...],
              stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress, head: int = 0,
-             settled: bool = False) -> tuple[checkify.Error, tuple[Slots, Slots, Draws]]:
+             settled: bool = False) -> tuple[checkify.Error, tuple[Slots, Slots, Draws | None]]:
     """Run `steps` iterations of `_advanced` over a split state, carrying their device checks as a value,
     at the run's `progress`, an input like the weights, so a server serves each version it loads at its
     own without a compile of its own.
@@ -916,7 +947,8 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     step before it writes them, so a dependent launch reads its matrix ahead of its wait
     (`settled_executable`), a static argument by its place (a jit placing its inputs takes none by name).
     Every read of the cache takes each row's first `placement.reach` slots (`reaching`), a decoding step's
-    bucket; an admitting step's reads every slot.
+    bucket; an admitting step's reads every slot. A placement that admits `alone` runs no iteration and
+    draws None.
     """
     with bodies.settled(*(jax.tree.leaves(params) if settled else ())), reaching(placement.reach):
 
@@ -930,6 +962,16 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
                 return _with_counts(state, None), draws
             return checkify.checkify(iterated, errors=checkify.user_checks)(state, admission)
 
+        if placement.alone:
+            assert admission is not None, "a step of no admission runs its iterations"
+
+            def admitted(state: Slots) -> Slots:
+                counts = _checked(model, placement.plan, state.passes) if placement.counted else None
+                return _with_counts(_admitted_alone(model, params, pad_id, placement, _with_counts(
+                    state, counts), admission, progress), None)
+
+            error, state = checkify.checkify(admitted, errors=checkify.user_checks)(joined(resident, carried))
+            return error, (*split_donated(state), None)
         error, (state, draws) = advanced(joined(resident, carried), admission)
         draws = jax.tree.map(lambda leaf: leaf[None], draws)
         if steps > 1:

@@ -453,7 +453,7 @@ class Server:
         self.arrived: Callable[[], None] = _nothing
         self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
         self._rows: dict[int, Row] = {}
-        self._pending: tuple[checkify.Error, Draws] | None = None
+        self._pending: tuple[checkify.Error, Draws | None] | None = None
         self.rows = rows
         self.grammar = grammar
         self.prefix_hits = 0
@@ -853,18 +853,25 @@ class Server:
         def fits(width: int, count: int) -> bool:
             return count == 1 or self._room(admitting, count, width, []) >= 1
 
-        admissions = [self._admit([[] for _ in range(self.groups)], count, width, []) for width in widths
+        admissions = [(width, self._admit([[] for _ in range(self.groups)], count, width, []))
+                      for width in widths
                       for count in itertools.takewhile(functools.partial(fits, width), counts)]
+        # The width of the pieces that end no prompt, which may run alone (`Dense.alone`).
+        chunk = self.rows.chunk
+        within = (self._admitted_width(chunk) if self._iterates and chunk is not None
+                  and max(lengths, default=0) > chunk else None)
         tokens = {self._block} if self._opening is None else {
             self._width(deepest) for deepest in range(1, self._block + 1)}
         with self._context():
             calls = [(self._decoding((slots, fed)), None) for slots in (self.capacity, *reaches)
                      for fed in sorted(tokens, reverse=True)]
-            for admission in admissions:
+            for width, admission in admissions:
                 if self.prefill_mesh is not None:
                     assert admission is not None
                     admission = self._prefilled_elsewhere(admission, admitting)
                 calls.append((admitting, shapes_of(admission)))
+                if width == within:
+                    calls.append((self._admitting(alone=True), shapes_of(admission)))
             self._compiled_for(self._over, calls)
             if not isinstance(self.rows, PagedRows):
                 return
@@ -1453,7 +1460,9 @@ class Server:
             # one, the one program of every count, compiled at the first (`Dense.counted`); a decoding step at
             # the reach its rows' slots take (`_reached`).
             counted = any(held["counted"] for held in said)
-            placement = (self._admitting(counted=counted) if admission is not None else
+            # Pieces that end no prompt, where no row draws, run no iteration after them (`Dense.alone`).
+            alone = self._iterates and admission is not None and not any(held["draws"] for held in said)
+            placement = (self._admitting(counted=counted, alone=alone) if admission is not None else
                          self._decoding(self._read_to(said, counted=counted), counted=counted))
             if admission is not None and self.prefill_mesh is not None:
                 admission = self._prefilled_elsewhere(admission, placement)
@@ -1476,7 +1485,7 @@ class Server:
         if ahead := max(held["ahead"] for held in said):
             self._compile_ahead(ahead)
         self._decode_ahead(said)
-        self.steps += self.decode_steps
+        self.steps += 0 if alone else self.decode_steps
         self._settle()
         # The call just made draws nothing at a withdrawn row's slot (`_stopped`), and the one before it has
         # been read: the slot is free for the next seating.
@@ -1789,6 +1798,7 @@ class Server:
                          "retired": retired, "running": bool(self._rows), "retiring": bool(self._retiring),
                          "holding": bool(self._holding), "part": part, "ready": self._larger_ready(),
                          "ahead": self._foreseen(), "deepest": self._deepest(),
+                         "draws": any(self._piece_end(row) == len(row.prompt) for row in self._rows.values()),
                          "decodes": [list(held) for held in sorted(self._over.decodes)],
                          "decodes_behind": self._behind is not None and not self._behind[1].done(),
                          "reach": max((row.due if row.prefilled == len(row.prompt) else
@@ -1820,11 +1830,18 @@ class Server:
             rows = 1 << (max(1, min(int(rows * room), rows - 1)).bit_length() - 1)
         return None if room < 1 and self._shortened(widest, room) else (min(waiting, rows), widest)
 
-    def _admitting(self, *, counted: bool = False) -> Placement:
+    @property
+    def _iterates(self) -> bool:
+        """Whether an admitting step runs more than its prompts' forward: a block's draft and verify, or
+        iterations after its first."""
+        return self._block > 1 or self.decode_steps > 1
+
+    def _admitting(self, *, counted: bool = False, alone: bool = False) -> Placement:
         """The placement of a step that admits prompts: its pieces go on from others wherever rows prefill in
-        pieces, a prefix's pages or a prompt cut to the devices' room (`_shortened`) among them."""
+        pieces, a prefix's pages or a prompt cut to the devices' room (`_shortened`) among them; `alone`, one
+        that runs them and no iteration (`Dense.alone`)."""
         placement = self.rows.placement
-        return dataclasses.replace(placement, counted=counted,
+        return dataclasses.replace(placement, counted=counted, alone=alone,
                                    continuing=placement.continuing or self.rows.chunk is not None)
 
     def _shortened(self, widest: int, room: float) -> bool:
@@ -2335,7 +2352,7 @@ class Server:
             raise
         now = time.perf_counter()
         drew: dict[int, Row] = {}
-        for step in range(draws.drawn.shape[0]):
+        for step in range(0 if draws is None else draws.drawn.shape[0]):
             for slot, row in list(self._rows.items()):
                 kept = np.flatnonzero(draws.drawn[step, slot])
                 if not len(kept):
