@@ -229,6 +229,41 @@ def test_ttts_prefix_keeps_cancelling_large_and_small_steps_finite():
     assert float(bias_sub[0, 0, 0, 0]) == big - 4.0, bias_sub
 
 
+def test_layer_normed_large_cotangent_and_folded_corners_stay_in_range():
+    """`recurrence_inner.layer_normed` keeps both forward and pullback (and second-order `jvp` of `grad`)
+    finite across every scale corner: a cotangent of `2^110` over centered `2^32` and root `2^50` at
+    weight `2` yields `dw = 2^92` (row 14200, where folded `x (w / root)` overflowed `g x = 2^142`), while
+    small centered `2^-100` under weight `2^100` and small weight `2^-101` over root `2^50` remain exact."""
+    x = jnp.asarray([-(2.0 ** 32), 2.0 ** 32], jnp.float32)
+    weight = jnp.asarray([2.0, 2.0], jnp.float32)
+    bias = jnp.zeros((2,), jnp.float32)
+    eps = 2.0 ** 100
+    out, pullback = jax.vjp(lambda x_, w_, b_: recurrence_inner.layer_normed(x_, w_, b_, eps),
+                            x, weight, bias)
+    dx, dw, db = pullback(jnp.asarray([0.0, 2.0 ** 110], jnp.float32))
+    assert np.isfinite(np.asarray(out)).all()
+    assert float(dw[1]) == 2.0 ** 92, dw
+    assert np.isfinite(np.asarray(dx)).all()
+    np.testing.assert_array_equal(np.asarray(db), [0.0, 2.0 ** 110])
+
+    def grad_fn(x_, w_):
+        return jax.grad(lambda a, b: jnp.sum(
+            recurrence_inner.layer_normed(a, b, bias, eps) * jnp.asarray([0.0, 2.0 ** 110], jnp.float32)),
+            argnums=(0, 1))(x_, w_)
+
+    _, (ddx, ddw) = jax.jvp(grad_fn, (x, weight),
+                            (jnp.asarray([1.0, -1.0], jnp.float32), jnp.asarray([0.5, 0.5], jnp.float32)))
+    assert np.isfinite(np.asarray(ddx)).all() and np.isfinite(np.asarray(ddw)).all()
+
+    x_tiny = jnp.asarray([-(2.0 ** -100), 2.0 ** -100], jnp.float32)
+    w_huge = jnp.asarray([2.0 ** 100, 2.0 ** 100], jnp.float32)
+    out_tiny, pull_tiny = jax.vjp(lambda x_, w_: recurrence_inner.layer_normed(x_, w_, bias, eps),
+                                  x_tiny, w_huge)
+    np.testing.assert_array_equal(np.asarray(out_tiny), [-(2.0 ** -50), 2.0 ** -50])
+    dx_tiny, dw_tiny = pull_tiny(jnp.asarray([0.0, 2.0 ** 50], jnp.float32))
+    assert np.isfinite(np.asarray(dx_tiny)).all() and np.isfinite(np.asarray(dw_tiny)).all()
+
+
 def test_ungated_momentum_holds_the_last_real_update_through_padding():
     # Starting gaps retain the entering momentum, internal gaps retain the most recent real update.
     real = jnp.array([[False, True, False, True], [False, False, False, False]])
@@ -245,6 +280,19 @@ def test_ungated_momentum_holds_the_last_real_update_through_padding():
     np.testing.assert_array_equal(du[..., 0], [[0, 5, 0, 2], [0, 0, 0, 0]])
     np.testing.assert_array_equal(dm[:, 0], [1, 4])
     np.testing.assert_array_equal(dw[:, 0], [4, 4])
+
+
+@pytest.mark.usefixtures("accurate_forms")
+def test_momentum_keeps_both_low_words_while_large_terms_cancel():
+    """Under the run's accurate forms, the momentum walk's two bands (`recurrence_inner.BANDED`): the small
+    band's residual survives while the large band holds a separate value."""
+    large, middle, small = 2.0 ** 126, 2.0 ** 40, 2.0 ** -30
+    updates = jnp.array([[large, middle, small, -large, -middle]], jnp.float32)
+    gate = jnp.ones_like(updates)
+    initial = jnp.zeros((1, 1), jnp.float32)
+    _, weights = recurrence_inner.momentum_walk(jnp.zeros_like(gate), gate, gate.astype(bool),
+                                                updates[..., None], initial, initial)
+    np.testing.assert_array_equal(weights[0, -1, 0], small)
 
 
 @pytest.mark.mesh(devices=2)

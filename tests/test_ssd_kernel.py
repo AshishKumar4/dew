@@ -1003,3 +1003,142 @@ def test_tpu_forked_padded_document_with_nonfinite_entry_has_zero_gradient():
         arr = np.asarray(grad)
         assert np.all(np.isfinite(arr)), arr
         np.testing.assert_array_equal(arr[:, 2], 0.0)
+
+
+def _turned_zero_chunk():
+    """Shared 64-token, 1-head, 16-wide fp32 turned chunk fixture for TPU numerical witnesses."""
+    hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, scale=1.0, turns=4)
+    zeros4 = jnp.zeros((1, 64, 1, 16), jnp.float32)
+    zeros3 = jnp.zeros((1, 64, 1), jnp.float32)
+    turn0 = jnp.zeros((1, 64, 1, 4), jnp.float32)
+    return hooks, zeros4, zeros3, turn0
+
+
+@pytest.mark.parametrize('route', ['xla', 'tpu', 'mosaic_gpu'])
+def test_a_turned_fork_decays_the_sum_of_two_large_slots_without_overflow(route):
+    from test_recurrence_chunk import chunk_on
+
+    hooks, z, a, turns = _turned_zero_chunk()
+    state = jnp.zeros((1, 2, 1, 16, 16), jnp.float32).at[0, :, 0, 8, 0].set(2. ** 127)
+    firsts = jnp.zeros((1, 1), jnp.int32)
+    query = z.at[0, 0, 0, 8].set(1.)
+    def apply(given):
+        op = recurrence_chunk.Chunk(query, z, z, log_decay=a.at[0, 0, 0].set(-np.log(4.)), beta=a,
+                                    state=given, turn=turns, firsts=firsts, loads=jnp.ones_like(firsts),
+                                    adds=jnp.full_like(firsts, 2), stores=jnp.zeros_like(firsts))
+        y, last = chunk_on(route, hooks, op, chunk_size=64)
+        return y[0, 0, 0, 0], last[0, 0, 8, 0]
+    y, end = jax.jit(apply)(state)
+    np.testing.assert_array_equal((y, end), (2. ** 126, 2. ** 126))
+
+
+def test_a_continuing_chunk_keeps_an_unlandable_fork_checkpoint_for_the_rate_adjoint():
+    from test_recurrence_chunk import chunk_on
+
+    hooks, z, a, turns = _turned_zero_chunk()
+    z, a, turns = (jnp.concatenate((x, x), axis=1) for x in (z, a, turns))
+    given = jnp.zeros((1, 2, 1, 16, 16), jnp.float32).at[0, :, 0, 8, 0].set(2. ** 127)
+    firsts = jnp.zeros((1, 1), jnp.int32)
+    def final(slots, g):
+        op = recurrence_chunk.Chunk(z, z, z, log_decay=g, beta=a, state=slots, turn=turns, firsts=firsts,
+                                    loads=jnp.ones_like(firsts), adds=jnp.full_like(firsts, 2),
+                                    stores=jnp.zeros_like(firsts))
+        return chunk_on('xla', hooks, op, chunk_size=64)[1][0, 0, 8, 0]
+
+    grads = jax.jit(jax.value_and_grad(final, argnums=(0, 1)))
+    y, (dslots, dg) = grads(given, a.at[0, 64, 0].set(-np.log(4.)))
+    np.testing.assert_array_equal(y, 2. ** 126)
+    np.testing.assert_array_equal(dslots[0, :, 0, 8, 0], [.25, .25])
+    np.testing.assert_array_equal(dg[0, 64, 0], 2. ** 126)
+
+
+def test_turned_tpu_forked_load_large_cotangent_stays_finite():
+    """A one-chunk turned fork loading a given slot with zero decay and `dfinal = 2^127` on an unturned lane
+    recovers exact `2^127` without overflowing `TURN_LOAD_SCALE * dnext`."""
+    from test_recurrence_chunk import chunk_on
+
+    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
+    big = np.float32(2.0 ** 127)
+    given = jnp.zeros((1, 1, 1, 16, 16), jnp.float32)
+    firsts = jnp.zeros((1, 1), jnp.int32)
+    loads, stores = jnp.ones((1, 1), jnp.int32), jnp.zeros((1, 1), jnp.int32)
+    dfinal = jnp.zeros((1, 1, 16, 16), jnp.float32).at[0, 0, 8, 0].set(big)
+
+    def fork_loss(st_in):
+        op = recurrence_chunk.Chunk(zeros4, zeros4, zeros4, log_decay=zeros3, beta=zeros3, state=st_in,
+                                    turn=turn0, firsts=firsts, loads=loads, stores=stores, held=0)
+        _, final = chunk_on("tpu", hooks, op, chunk_size=64)
+        return jnp.sum(final * dfinal)
+
+    dgiven = jax.jit(jax.grad(fork_loss))(given)
+    assert float(dgiven[0, 0, 0, 8, 0]) == big, dgiven[0, 0, 0, 8, 0]
+    assert np.all(np.isfinite(np.asarray(dgiven)))
+
+
+def test_turned_tpu_apart_excludes_overflowing_diagonal_score():
+    """With `apart=1` and `q[0] = k[0] = 2^70`, excluded diagonal scores are selected out before decay so the
+    first read is exact 0.0 and all gradients stay finite."""
+    from test_recurrence_chunk import chunk_on
+
+    _, zeros4, zeros3, turn0 = _turned_zero_chunk()
+    hooks_apart = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, scale=1.0,
+                                   reads="apart", ranks=1, turns=4)
+    huge70 = np.float32(2.0 ** 70)
+    op = recurrence_chunk.Chunk(zeros4.at[0, 0, 0, 8].set(huge70), zeros4.at[0, 0, 0, 8].set(huge70),
+                                zeros4.at[0, 0, 0, 0].set(1.0), log_decay=zeros3,
+                                beta=zeros3.at[0, 0, 0].set(1.0),
+                                state=jnp.zeros((1, 1, 16, 16), jnp.float32), turn=turn0)
+    (out, final), grads = jax.jit(with_gradients(
+        lambda given_op: chunk_on("tpu", hooks_apart, given_op, chunk_size=64)))(
+        op, (jnp.ones_like(zeros4), jnp.ones((1, 1, 16, 16), jnp.float32)))
+    assert float(out[0, 0, 0, 0]) == 0.0, out[0, 0, 0, 0]
+    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves((out, final, grads)))
+
+
+def test_turned_tpu_vanishing_decay_isolates_later_write():
+    """A vanishing `log_decay = -inf` at token 0 cuts the entering state without poisoning `_segment_sums`,
+    so token 1's write survives intact with finite gradients."""
+    from test_recurrence_chunk import chunk_on
+
+    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
+    op = recurrence_chunk.Chunk(zeros4, zeros4.at[0, 1, 0, 8].set(1.0), zeros4.at[0, 1, 0, 0].set(2.5),
+                                log_decay=zeros3.at[0, 0, 0].set(-jnp.inf), beta=zeros3.at[0, 1, 0].set(1.0),
+                                state=jnp.ones((1, 1, 16, 16), jnp.float32), turn=turn0)
+    (out, final), grads = jax.jit(with_gradients(
+        lambda given_op: chunk_on("tpu", hooks, given_op, chunk_size=64)))(
+        op, (jnp.ones_like(zeros4), jnp.ones((1, 1, 16, 16), jnp.float32)))
+    assert float(final[0, 0, 8, 0]) == 2.5, final[0, 0, 8, 0]
+    assert float(grads.log_decay[0, 0, 0]) == 0.0, grads.log_decay[0, 0, 0]
+    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves((out, final, grads)))
+
+
+def test_turned_tpu_carry_read_stays_in_range_at_reset_and_live_decay():
+    """Two incoming lanes of `2^127` with query `[1, 1]`: (1) under a packed reset at token 0 the carry read
+    is exact 0.0 with finite gradients; (2) under a live first-token decay of `log(1/4)` the decay enters the
+    readout contraction before summing so the read stays `2^126` (matching tokenwise) with finite grads."""
+    import dataclasses
+
+    from test_recurrence_chunk import chunk_on
+
+    hooks, zeros4, zeros3, turn0 = _turned_zero_chunk()
+    big = np.float32(2.0 ** 127)
+    state = jnp.zeros((1, 1, 16, 16), jnp.float32).at[0, 0, 8:10, 0].set(big)
+    query = zeros4.at[0, 0, 0, 8:10].set(1.0)
+    cot = (jnp.ones_like(zeros4), jnp.ones((1, 1, 16, 16), jnp.float32))
+
+    starts = jnp.zeros((1, 64), bool).at[0, 0].set(True)
+    op_reset = recurrence_chunk.Chunk(query, zeros4, zeros4, log_decay=zeros3, beta=zeros3, state=state,
+                                      turn=turn0)
+    (out_r, fin_r), grads_r = jax.jit(with_gradients(
+        lambda given_op: chunk_on("tpu", hooks, dataclasses.replace(given_op, starts=starts),
+                                  chunk_size=64)))(op_reset, cot)
+    assert float(out_r[0, 0, 0, 0]) == 0.0, out_r[0, 0, 0, 0]
+    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves((out_r, fin_r, grads_r)))
+
+    op_live = recurrence_chunk.Chunk(query, zeros4, zeros4,
+                                     log_decay=zeros3.at[0, 0, 0].set(np.float32(np.log(0.25))),
+                                     beta=zeros3, state=state, turn=turn0)
+    (out_l, fin_l), grads_l = jax.jit(with_gradients(
+        lambda given_op: chunk_on("tpu", hooks, given_op, chunk_size=64)))(op_live, cot)
+    assert float(out_l[0, 0, 0, 0]) == float(np.float32(2.0 ** 126)), out_l[0, 0, 0, 0]
+    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves((out_l, fin_l, grads_l)))

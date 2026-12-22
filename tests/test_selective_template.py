@@ -1012,6 +1012,11 @@ def the_accurate_forms_hold_the_fast_backwards_least_normal_states() -> None:
     np.testing.assert_array_equal(ddt[:, -1, 0], 2.0)
 
 
+def test_the_accurate_forms_hold_the_fast_backwards_least_normal_states():
+    """`the_accurate_forms_hold_the_fast_backwards_least_normal_states` on CPU."""
+    the_accurate_forms_hold_the_fast_backwards_least_normal_states()
+
+
 MAMBA_STEP_TEMPORARIES = 12
 """Mamba-2.8B's mixer training step's planned temporaries on an A100 at eight rows of 2048 tokens
 (`test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100`), in bf16 `[B, S, D]` tensors: 11.01 with
