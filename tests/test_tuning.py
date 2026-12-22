@@ -15,8 +15,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 import tokamax
-from generation_support import lowers
 from lane_environment import DETERMINISTIC_OPS
+from generation_support import lowers
 from process_support import READ_ONLY, fresh, keeping_picks
 from reference_error import equations
 from tuned import recorded

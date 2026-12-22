@@ -19,8 +19,8 @@ import jax.numpy as jnp
 import multiprocess_worker as worker
 import numpy as np
 import pytest
-from interop_support import assert_same_stored_tensors, written_tensors
 from lane_environment import MESH_DEVICES
+from interop_support import assert_same_stored_tensors, written_tensors
 from model_support import attending
 from pool_records import served_image
 from process_support import (
