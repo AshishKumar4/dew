@@ -152,7 +152,7 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
                 fake.misses[(fake.rung(), 1)] = MemoryMiss(1, scaled=100, shortfall=30)
             return split > 1 and (accept_kept or policy == model.remat)
 
-        def kept(base, candidate, room, ratio, split):
+        def kept(base, candidate, room, ratio):
             asked.append((room, ratio))
             return [("attention_output", 10)] if room > 0 else []
 
@@ -229,7 +229,7 @@ def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_miss
                 return True
             return False
 
-        def kept(self, place, candidate, room, ratio, split):
+        def kept(self, place, candidate, room, ratio):
             return [(kept, 1)] if room > 0 and keeping.saved(place.modules) is not None else []
 
     trainer = lm(policy="auto")
@@ -630,67 +630,48 @@ def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_spl
 def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_keeps_them():
     """An MX projection's step at a rung keeping nothing codes none of its operands for its backward in its
     forward (`projections._held_codes`), so its trace marks no codes; its producer offers them as it traces
-    (`residuals.offered`, a step keeping them offering none), and a planner keeping beside a place's saves
-    prices them off the step keeping them (`FitSearch.kept`, rows 19320, 19329): the bytes that step marks
-    them by, asking nothing where no producer offered. Over a pool each process has its own room, and a
-    lowering agrees over the pool: every process lowers the step keeping the names one asks, or a peer
-    without room, which offers none, leaves it waiting. The lowering it prices off is held for the walk's
-    compile where that keeps what it priced, and let go where it does not."""
+    (`residuals.offer`, a step keeping them offering none), priced off that trace as a rung keeping them
+    prices them (`keeping.priced_saves`): the rows' codes at a split's share, the matrix's whole. A planner
+    keeping beside a place's saves chooses them within its room off the offer, lowering no step to price
+    them (`FitSearch.kept`, rows 19320, 19329, 19356), asking nothing where no producer offered; over a
+    pool, the names every process keeps, a peer without room offering none."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
 
-    from dew.nn.kernels.generation import run_precision
-    from dew.nn.numerics import MXFP8, LowPrecision
-    from dew.nn.residuals import Residual, offered
-    from dew.training import _candidates
-    from dew.training.keeping import named_saves
+    from dew.nn.residuals import Residual
+    from dew.training.keeping import named_saves, priced_saves
     from dew.training.ladder import Rung
     from dew.training.planning import FitSearch
 
     model = CausalTransformer(vocab_size=8, emb_features=8, num_layers=1, num_heads=1, mlp_features=8,
                               max_seq_len=4, remat=REMAT_POLICIES["full"])
     place = Rung((model,), None, fused=False, xla_defaults=False, narrow=False)
-    (plain, offers), (keeping_codes, kept_offers) = (offered(lambda names=names: _mx_projection_step(names))
-                                                     for names in ((), (Residual.MX_CODES,)))
-    assert Residual.MX_CODES not in named_saves(plain, 1.0)
-    assert offers == {Residual.MX_CODES} and kept_offers == frozenset(), (offers, kept_offers)
+    plain, keeping_codes = (_mx_projection_step(names) for names in ((), (Residual.MX_CODES,)))
+    named, offers = priced_saves(plain, 1.0)
+    assert Residual.MX_CODES not in named and Residual.MX_CODES in offers, (named, offers)
+    assert Residual.MX_CODES not in priced_saves(keeping_codes, 1.0)[1]
     # An H100's MX product decodes its gradient's operands off the template, holding no codes at any rung,
     # so it offers none, its route asked of shapes alone (row 19329).
-    assert offered(lambda: _mx_projection_step((), "sm90"))[1] == frozenset()
-    held, _ = named_saves(keeping_codes, 1.0)[Residual.MX_CODES]
-    assert held > 0
+    assert Residual.MX_CODES not in priced_saves(_mx_projection_step((), "sm90"), 1.0)[1]
+    # The offer holds what keeping them holds, at every split's share of the rows.
+    for ratio in (1.0, 0.5):
+        assert (priced_saves(plain, 1.0, ratio)[1][Residual.MX_CODES][0]
+                == named_saves(keeping_codes, 1.0, ratio)[Residual.MX_CODES][0])
+    held = offers[Residual.MX_CODES][0]
 
-    lowering = SimpleNamespace(program=object())
+    def kept(gather, room: int, traced=plain) -> list[tuple[str, int]]:
+        # A search holding no lowering: one priced off another step would raise.
+        search = SimpleNamespace(gather=gather)
+        return FitSearch.kept(search, place, SimpleNamespace(traced=traced, share=1.0), room, 1.0)
 
-    def kept(gather, room: int, lowered: list, offering=offers, priced=None) -> list[tuple[str, int]]:
-        def traced_keeping(at, names, split):
-            lowered.append((at, tuple(names), split))
-            search.priced[split, tuple(names)] = lowering
-            return named_saves(keeping_codes, 1.0), (split, tuple(names))
-        search = SimpleNamespace(gather=gather, traced_keeping=traced_keeping,
-                                 priced={} if priced is None else priced)
-        candidate = SimpleNamespace(traced=plain, share=1.0, offered=offering)
-        return FitSearch.kept(search, place, candidate, room, 1.0, 1)
+    assert kept(lambda value: [value], 1 << 40) == [(Residual.MX_CODES, held)]
+    assert kept(lambda value: [value], held - 1) == []
+    # A step no producer offered a name of (row 19329): nothing asked.
+    unoffered = jax.make_jaxpr(lambda x: x * 2)(jax.ShapeDtypeStruct((4, 4), jnp.float32)).jaxpr
+    assert kept(lambda value: [value], 1 << 40, unoffered) == []
 
-    held_for: dict = {}
-    assert kept(lambda value: [value], 1 << 40, [], priced=held_for) == [(Residual.MX_CODES, held)]
-    assert list(held_for) == [(1, (Residual.MX_CODES,))]
-    # Priced and not kept, its room short of them: its lowering is let go, the search's and the process's
-    # kept steps' (`forget_unplanned`, its trace kept).
-    forgotten: list = []
-    with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(_candidates, "forget_unplanned", forgotten.extend)
-        assert kept(lambda value: [value], 1, [], priced=held_for) == [] and held_for == {}
-    assert forgotten == [lowering.program], forgotten
-    # A step no producer offered a name of (row 19329), a dense model's under a recipe coding its experts
-    # alone: no step is lowered to price one.
-    unasked: list = []
-    experts = dataclasses.replace(MXFP8, low_precision=LowPrecision(recipe="mxfp8", roles=("experts",)))
-    with run_precision(experts):
-        assert kept(lambda value: [value], 1 << 40, unasked, offering=frozenset()) == [] and unasked == []
-
-    meeting, said, rooms, lowered = threading.Barrier(2), [None, None], (1 << 40, 0), ([], [])
+    meeting, said, rooms = threading.Barrier(2), [None, None], (1 << 40, 0)
 
     def of(rank: int) -> list[tuple[str, int]]:
         def gather(value):
@@ -699,26 +680,49 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
             heard = list(said)
             meeting.wait(timeout=60)
             return heard
-        return kept(gather, rooms[rank], lowered[rank])
+        return kept(gather, rooms[rank])
 
     with ThreadPoolExecutor(2) as pool:
         assert list(pool.map(of, range(2))) == [[], []]
-    assert lowered[0] == lowered[1] and len(lowered[0]) == 1, lowered
 
-    # The step priced keeping them is lowered once, at the split the walk compiles next, and held for that
-    # compile (`FitSearch.priced`, which `fits_here` takes), its place installed again after (row 19329).
-    lowerings: list[int] = []
-    at = SimpleNamespace(rung=place)
-    search = SimpleNamespace(
-        lowered={}, priced={}, ahead=None, rung_now=lambda: at.rung,
-        at=lambda rung: setattr(at, "rung", rung), rung=lambda: repr(at.rung.modules[0].remat),
-        lowering=lambda split: lowerings.append(split) or SimpleNamespace(traced=keeping_codes, share=1.0))
-    priced = named_saves(keeping_codes, 1.0)
-    for _ in range(2):
-        prices, key = FitSearch.traced_keeping(search, place, [Residual.MX_CODES], 2)
-        assert prices == priced and list(search.priced) == [key], (prices, search.priced)
-    (split, rung), = search.priced
-    assert lowerings == [2] and split == 2 and "mx_codes" in rung and at.rung is place, search.priced
+
+def test_a_swiglu_decoder_offers_its_gated_product_and_a_short_room_lowers_nothing_to_price_it():
+    """A SwiGLU decoder's step at a rung keeping nothing names no gated product; its producer offers it as it
+    traces (`residuals.offer`), priced off that trace as a rung keeping it prices the name
+    (`keeping.priced_saves`). A planner whose room a miss left short of the product keeps nothing and lowers
+    no step to price it; one with the room keeps it at that price (row 19356: a lowering, certified whole,
+    made to price a residual and discarded where the room was smaller than it)."""
+    from types import SimpleNamespace
+
+    from dew.nn.residuals import Residual, recomputing
+    from dew.training.keeping import named_saves, priced_saves, saving
+    from dew.training.ladder import Rung
+    from dew.training.planning import FitSearch
+
+    model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=1, mlp_features=16,
+                              max_seq_len=8, remat=REMAT_POLICIES["full"])
+    tokens = jax.ShapeDtypeStruct((2, 8), jnp.int32)
+    params = jax.eval_shape(lambda: model.init(jax.random.key(0), jnp.zeros(tokens.shape, tokens.dtype)))
+
+    def step(retained: tuple[str, ...]):
+        def loss(weights, given):
+            return model.apply(weights, rows_of(given)).astype(jnp.float32).sum()
+        with recomputing((), retained=retained):
+            return jax.make_jaxpr(jax.grad(loss))(params, tokens).jaxpr
+
+    plain, keeping_product = step(()), step((Residual.GATED_PRODUCT,))
+    named, offers = priced_saves(plain, 1.0)
+    assert Residual.GATED_PRODUCT not in named and Residual.GATED_PRODUCT in offers, (named, offers)
+    assert Residual.GATED_PRODUCT not in priced_saves(keeping_product, 1.0)[1]
+    held = named_saves(keeping_product, 1.0)[Residual.GATED_PRODUCT][0]
+    assert offers[Residual.GATED_PRODUCT][0] == held > 0, (offers, held)
+    # A place already saving each name the step marks, the product the one value left to keep beside them.
+    place = Rung(saving((model,), list(named)), None, fused=False, xla_defaults=False, narrow=False)
+    # A search holding no lowering: one made to price the product would raise.
+    search = SimpleNamespace(gather=lambda value: [value])
+    candidate = SimpleNamespace(traced=plain, share=1.0)
+    assert FitSearch.kept(search, place, candidate, held - 1, 1.0) == []
+    assert FitSearch.kept(search, place, candidate, held, 1.0) == [(Residual.GATED_PRODUCT, held)]
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():

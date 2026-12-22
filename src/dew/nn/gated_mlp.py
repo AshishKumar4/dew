@@ -46,7 +46,7 @@ from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, hook_lowers
 from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
 from dew.nn.kernels.templates.product import declared
 from dew.nn.norms import RmsRead
-from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, retains
+from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, offer, retains
 from dew.nn.sharding import on_shards
 
 RECIPE_DOWN_ROW = 'ledger 17087'
@@ -1164,7 +1164,9 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
             implementation = "xla" if xla_products.interpreted(interpret_on_cpu) else "auto"
             hidden = activations.gated_product(activation, implementation=implementation)(gate, up)
         else:
-            hidden = gate
+            # The product a retaining rung would keep, the gate's rows as wide (`_paired_form`'s 'retained').
+            hidden = _offered_product(gate) if not _recomputes_gate_up() and not any(
+                bias is not None and bias.fn is not None for bias in biases[:2]) else gate
             options.update(prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
                            applied=pair[2], applied_name=kept_gated_product())
     out = _down_product(hidden, kernels[2], down_bias, precision, interpret_on_cpu, squares, **options)
@@ -1172,8 +1174,8 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
 
 
 def kept_gated_product(*, explicit: bool = False) -> Residual | None:
-    """The formed residual in a retaining rung, optionally requiring a policy's explicit request, which a
-    rung that requests none is offered (`retains`)."""
+    """The formed residual in a retaining rung, optionally requiring a policy's explicit request
+    (`retains`)."""
     recomputed = RECOMPUTED.value
     name = Residual.GATED_PRODUCT
     if recomputed is None or name in recomputed or (explicit and not retains(name)):
@@ -1182,8 +1184,19 @@ def kept_gated_product(*, explicit: bool = False) -> Residual | None:
 
 
 def named_gated_product(hidden: jax.Array) -> jax.Array:
-    """The rounded hidden rows at the down-input seam, named only for a retaining rung, which a rung keeping
-    none is offered (`retains`)."""
+    """The rounded hidden rows at the down-input seam, named only for a retaining rung, offered to a rung
+    keeping none (`residuals.offer`, row 19356)."""
     if retains(Residual.GATED_PRODUCT):
         return checkpoint_name(hidden, Residual.GATED_PRODUCT)
-    return hidden
+    return offer(Residual.GATED_PRODUCT, hidden)
+
+
+def _offered_product(rows: jax.Array) -> jax.Array:
+    """`rows`, the paired product's gate as wide as the gated product it forms in its down product's
+    prologue, offered that product (`residuals.offer`) where a rung that keeps no name of it would form it
+    retained by an explicit request (`kept_gated_product`): what a planner prices keeping off the step's
+    own trace (row 19356)."""
+    recomputed = RECOMPUTED.value
+    if recomputed is None or Residual.GATED_PRODUCT in recomputed or retains(Residual.GATED_PRODUCT):
+        return rows
+    return offer(Residual.GATED_PRODUCT, rows)

@@ -3,13 +3,16 @@ policy saves, offloads or recomputes by (`dew.nn.backbones.decoder_block.RematPo
 once, here, and named by its member where it is marked."""
 
 import contextlib
-import contextvars
 import enum
-from collections.abc import Callable
 
+import jax
+import jax.extend.core as jcore
+import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
+from jax.interpreters import ad, batching, mlir
 
 from dew import _cache
+from dew.nn import programs
 
 
 class Residual(enum.StrEnum):
@@ -145,46 +148,33 @@ names, so a block reads it without importing a recurrence's kernels."""
 RETAINED = _cache.RETAINED
 """Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
 
-_OFFERED: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar("dew_offered_residuals",
-                                                                           default=None)
-"""The names the producers of a trace `offered` watches would make where its rung kept them (`retains`)."""
-
-
 def retains(name: str) -> bool:
     """Whether the rung traced here keeps `name` (`RETAINED`), asked by a producer that makes the value it
     names wherever its rung keeps it (a gated feed-forward's product), of the rung alone and of nothing it
-    traces: one it does not keep is offered (`offer`), what a planner prices keeping
-    (`dew.training.keeping.unmade`, row 19329)."""
-    if name in RETAINED.value:
-        return True
-    offer(name)
-    return False
+    traces; one it does not keep it offers (`offer`)."""
+    return name in RETAINED.value
 
 
-def offering() -> bool:
-    """Whether a trace's producers' offers are watched (`offered`): where a producer that keeps its value
-    only past a check of its own (an MX product's codes, on the template alone) asks that check to offer
-    it."""
-    return _OFFERED.get() is not None
+offered_p = programs.register_positionwise(jcore.Primitive("dew_offered_residual"))
+"""A value marked with the residual its producer would keep beside it where its rung kept the name
+(`offer`): the value itself, every lowering's, derivative's and batch's (its tangent unmarked, so a
+backward prices nothing), its parameters the residual's `name`, its `width` a row and its `dtype`."""
+offered_p.def_impl(lambda value, **_: value)
+offered_p.def_abstract_eval(lambda value, **_: value)
+mlir.register_lowering(offered_p, lambda ctx, value, **_: [value])
+ad.primitive_jvps[offered_p] = lambda primals, tangents, **params: (offered_p.bind(*primals, **params),
+                                                                    tangents[0])
+batching.defvectorized(offered_p)
 
 
-def offer(name: str) -> None:
-    """Offer `name` to the trace `offered` watches, as a producer that would make it where its rung kept
-    it, keeping it nowhere here (`retains`); nothing where none watches."""
-    if (watched := _OFFERED.get()) is not None:
-        watched.add(name)
-
-
-def offered[T](trace: Callable[[], T]) -> tuple[T, frozenset[str]]:
-    """`trace()`'s result and the names its producers would make where its rung kept them (`retains`):
-    none where it traced nothing anew (JAX's trace cache), as a trace's other notes (`head_products`)."""
-    watched: set[str] = set()
-    token = _OFFERED.set(watched)
-    try:
-        traced = trace()
-    finally:
-        _OFFERED.reset(token)
-    return traced, frozenset(watched)
+def offer(name: str, value: jax.Array, width: int | None = None, dtype=None) -> jax.Array:
+    """`value` marked with the residual `name` its producer would keep where its rung kept it, keeping it
+    nowhere here (`retains`): `width` entries a row of `value`'s rows (`value`'s own width where None), of
+    `dtype` (`value`'s where None). The step's own trace then holds what keeping it would, which a planner
+    prices as it prices a name a rung saves (`dew.training.keeping.priced_saves`), lowering no other step to
+    (row 19356). The value is `value` itself."""
+    return offered_p.bind(value, name=str(name), width=int(value.shape[-1] if width is None else width),
+                          dtype=jnp.dtype(value.dtype if dtype is None else dtype))
 
 
 OFFLOADED = _cache.OFFLOADED
