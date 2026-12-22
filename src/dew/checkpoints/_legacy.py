@@ -1,7 +1,7 @@
 """Leaves an earlier Dew wrote otherwise than the run's template holds them: a loop memory's tables under
 other names (`dew.nn.pass_rules.legacy_tables`, row 17119), a message clock's tables with a row a knot,
 some no count of passes reaches (`dew.nn.cross_pass.legacy_clock_rows`, row 17181), and a loop bridge's
-calibration among the parameters or a frozen split where the run holds it among its constants
+calibration among the parameters where the run holds it among its constants
 (`dew.nn.pass_rules.legacy_collections`, row 19376). A read asks the step for
 each such leaf as the step holds it (`migration`, `asked`) and hands it back as the template holds it
 (`migrated`), every tree that mirrors the parameters alike (an optimizer's moments, an average, a frozen
@@ -61,8 +61,8 @@ class Migration(NamedTuple):
     moved: Mapping[Path, Path] = types.MappingProxyType({})
     """Each leaf of the template, by its path's names, the step holds in another collection, by the path the
     step holds it at (`pass_rules.legacy_collections`: a loop bridge's calibration a Dew kept among the
-    parameters, stepped by its optimizer, or a run froze, which the run holds among its constants); its
-    optimizer's mirrors of it, which the template keeps none of, `dropped`."""
+    parameters, stepped by its optimizer, which the run holds among its constants); its optimizer's mirrors
+    of it, which the template keeps none of, `dropped`."""
 
 
 WEIGHTS: Path = ("variables", "params")

@@ -34,7 +34,6 @@ from flax import linen as nn
 
 from .. import _cache
 from .._records import ADDED
-from ..batch import FROZEN
 from .activations import logistic
 from .derivative_kinds import Protected
 from .derivatives import contracted, declared_tangent
@@ -556,14 +555,15 @@ def legacy_collections(path: Sequence[str], names: Mapping[str, tuple[int, ...]]
     under (`BRIDGE_CALIBRATION`), among `names` (each leaf's shape by its name) of the template's module at
     `path`, a bridge among the model's constants (`('variables', 'constants', ..., 'loop_bridge')`): its
     parameters' (`params`, where a Dew that kept the calibration among them, stepped by its optimizer, held
-    it), then a frozen split's (`dew.batch.FROZEN`, a run that froze it), in that order and in `path`'s
-    address space; none for any other module or leaf. A restore reads each from the first the step holds
-    (`dew.checkpoints._legacy.Migration`), its optimizer's mirrors of it left out (row 19376)."""
+    it), in `path`'s address space; none for any other module or leaf. A restore reads each from there
+    (`dew.checkpoints._legacy.Migration`), its optimizer's mirrors of it left out (row 19376); a frozen
+    split's, which a step stores apart under its own record, is no place a restore moves a leaf from, and
+    a step holding the calibration there is refused naming it."""
     if tuple(path[-1:]) != ('loop_bridge',) or 'constants' not in path[:-1]:
         return {}
     *outer, module = path
     at = outer.index('constants')
-    held = tuple((*outer[:at], collection, *outer[at + 1:], module) for collection in ('params', FROZEN))
+    held = ((*outer[:at], 'params', *outer[at + 1:], module),)
     return {name: held for name in names if name in BRIDGE_CALIBRATION}
 
 

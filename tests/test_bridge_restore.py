@@ -1,16 +1,14 @@
 """A loop bridge's calibration a checkpoint an earlier Dew wrote holds among its parameters, stepped by its
-optimizer, or a run held frozen, where the run holds it among its constants (`dew.nn.pass_rules`'s
-`legacy_collections`, `dew.checkpoints._legacy.Migration.moved`, row 19376)."""
+optimizer, where the run holds it among its constants (`dew.nn.pass_rules`'s `legacy_collections`,
+`dew.checkpoints._legacy.Migration.moved`, row 19376)."""
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import pytest
 from flax import linen as nn
 from model_support import TINY_DECODER
 
-from dew.batch import FROZEN
 from dew.checkpoints import Checkpoints
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
@@ -33,13 +31,12 @@ def stepped(variables: dict, params: dict) -> TrainState:
                       window_size=jnp.ones((), jnp.int32))
 
 
-@pytest.mark.parametrize("held", ["among its parameters", "frozen"])
-def test_a_bridges_calibration_an_earlier_dew_held_apart_resumes_among_its_constants(tmp_path, held):
+def test_a_bridges_calibration_an_earlier_dew_held_as_parameters_resumes_among_its_constants(tmp_path):
     """A step holding a bridge's calibration among its parameters, its optimizer's moments of it beside them
-    (as a Dew before the calibration moved to the constants wrote it), or in a frozen split, restores through
-    the run's template: the calibration among its constants exactly as the step holds it, the moments the
-    template's own, none of the calibration's kept, each the step's; and the decoder over it computes and
-    learns as it does over the run's own layout."""
+    (as a Dew before the calibration moved to the constants wrote it), restores through the run's template:
+    the calibration among its constants exactly as the step holds it, the moments the template's own, none
+    of the calibration's kept, each the step's; and the decoder over it computes and learns as it does over
+    the run's own layout."""
     variables = nn.unbox(BRIDGED.init(jax.random.key(0), TOKENS))
     params = variables["params"]
     calibration = {name: jnp.asarray(leaf) + 0.25
@@ -47,12 +44,8 @@ def test_a_bridges_calibration_an_earlier_dew_held_apart_resumes_among_its_const
     own = {**variables, "constants": {**variables["constants"], "loop_bridge": calibration}}
     # The step's other constants as the run's, its calibration elsewhere.
     others = {name: tree for name, tree in own["constants"].items() if name != "loop_bridge"}
-    if held == "frozen":
-        earlier_params = params
-        earlier = {**own, "constants": others, FROZEN: {"loop_bridge": calibration}}
-    else:
-        earlier_params = {**params, "loop_bridge": {**params["loop_bridge"], **calibration}}
-        earlier = {**own, "constants": others, "params": earlier_params}
+    earlier_params = {**params, "loop_bridge": {**params["loop_bridge"], **calibration}}
+    earlier = {**own, "constants": others, "params": earlier_params}
     earlier = {name: tree for name, tree in earlier.items() if tree}
     state = stepped(own, params)
     template = jax.tree.map(
