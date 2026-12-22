@@ -44,10 +44,14 @@ class AtSteps:
     """An explicit step list (`AtSteps((2, 4))`, `--trainer.eval-every updates:2,4`): due as the run's
     committed updates (`TrainState.updates`) reach each of its `steps`, however many batches an update adds
     up, never on a batch an update has not committed (row 19388); on the `"steps"` clock, as the run's
-    steps reach them, as a list an earlier Dew recorded (`steps:a,b`) is read (row 19461)."""
+    steps reach them (`steps:2,4`, row 19461). A `clock` of None is a list an earlier Dew saved without one:
+    its run counted its batches (before row 19388) or its committed updates (after it), which differ where a
+    batch commits no update (one of no target tokens, a loss scale's rejected step) or an update adds up
+    several, and its record says not which, so a run trains on it only once it is stated (`counted`, row
+    19531)."""
 
     steps: tuple[int, ...]
-    clock: StepClock = "updates"
+    clock: StepClock | None = "updates"
 
     def __post_init__(self):
         normalized = tuple(sorted({int(step) for step in self.steps}))
@@ -58,8 +62,20 @@ class AtSteps:
     def due(self, counts: Mapping[str, tuple[int, int]]) -> bool:
         """Whether the step that brought its clock's count from the second of `counts[clock]` to the first
         reached a listed one."""
-        now, before = counts[self.clock]
+        now, before = counts[self.counted("a step list")]
         return any(before < step <= now for step in self.steps)
+
+    def counted(self, name: str) -> StepClock:
+        """The clock it counts, `name` (`eval_every`) refused where it states none (an earlier Dew's record):
+        never read on a clock its run may not have counted (row 19531)."""
+        if self.clock is None:
+            listed = ",".join(map(str, self.steps))
+            raise ValueError(f"{name} lists steps {listed} without the clock they count, as an earlier Dew "
+                             "saved it: its run counted its batches or its committed updates, which a batch "
+                             "that commits none (no target tokens, a loss scale's rejected step) or an "
+                             "update of several batches sets apart, and its record says not which; state it: "
+                             f"updates:{listed} or steps:{listed}")
+        return self.clock
 
     def before(self, limit: int | None) -> bool:
         """Whether a listed count falls before the run's last, `limit` (its planned count on the list's
@@ -68,8 +84,9 @@ class AtSteps:
 
     @property
     def literal(self) -> str:
-        """The list as a command line and a record write it, its clock named (`parse_step_list`)."""
-        return f"{self.clock}:{','.join(map(str, self.steps))}"
+        """The list as a command line writes it, its clock named (`parse_step_list`); one an earlier Dew saved
+        without its clock as `unstated:a,b`, which no command line reads."""
+        return f"{self.clock or 'unstated'}:{','.join(map(str, self.steps))}"
 
 
 def parse_step_list(value: str) -> AtSteps | None:
