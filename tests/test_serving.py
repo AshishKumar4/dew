@@ -893,6 +893,8 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
         alone = workload(bound)
         server = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps)
+    # Prompts prefill in the blocks' own verify (row 19031), over the pool below too.
+    assert server.mixed_refusal is None, server.mixed_refusal
     server, tickets = served_by(server)
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), lone)
@@ -900,6 +902,7 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
         paged = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps,
                                  cache=pooled)
+    assert paged.mixed_refusal is None, paged.mixed_refusal
     paged, tickets = served_by(paged)
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), lone)

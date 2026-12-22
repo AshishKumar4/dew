@@ -14,9 +14,9 @@ and bucket filler.
 The model's attention indexes its cache by batch row (`open_kv_cache` writes
 `cache[row, cursor]`). Where the model says its layers run it
 (`dew.nn.protocols.Serving`), over a dense cache or one page pool, an
-admitting step is one forward over every token it runs: each row's last draw
-and the admitted prompts, laid out in one row (`dew.nn.inputs.Admitted`), so
-the projections read their weights once.
+admitting step is one forward over every token it runs: each row's last draw,
+or the speculative block it verifies, and the admitted prompts, laid out in one
+row (`dew.nn.inputs.Admitted`), so the projections read their weights once.
 Otherwise (`Server.mixed_refusal` says why) the prompts run as one forward at
 their own width and the decode trip as another, in one program. The prompts
 are the fewest power-of-two rows that hold them (`admission_share`) at a
@@ -1672,7 +1672,8 @@ class Server:
                 waiting.append((slot, row))
                 # Its piece, and where it ends the prompt what the call writes past it (`call_writes`).
                 end = self._piece_end(row)
-                fed = call_writes(self.decode_steps, self.rows.placement.plan, admitting=True)
+                fed = call_writes(self.decode_steps, self.rows.placement.plan, admitting=True,
+                                  mixed=self.rows.placement.mixed)
                 row.due = end if end < len(row.prompt) else min(row.most, end + fed)
         widest = max((self._piece_end(row) - row.prefilled for waiting in pending for _, row in waiting),
                      default=0)

@@ -51,7 +51,7 @@ from typing_extensions import TypeIs
 
 from dew import _cache
 from dew._records import ADDED
-from dew.layout import prefix_sum
+from dew.layout import Forks, prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
@@ -303,16 +303,16 @@ feeds: the leaf's own path, the call's tokens an axis before the leaf's rows (`r
 
 
 @contextlib.contextmanager
-def staged() -> Iterator[None]:
-    """Within the block, a decode call keeps each cache leaf it overwrites rather than appends to (a
-    recurrent mixer's state, a convolution's window, a selection) after every token it feeds as well as
-    after the call, in the `STAGED` collection (`kept`), which the call holds mutable, so `committed` keeps
-    any prefix of the call: a speculative block's one verify of its candidates, which keeps those the
+def staged(stages: bool = True) -> Iterator[None]:
+    """Within the block, where `stages`, a decode call keeps each cache leaf it overwrites rather than
+    appends to (a recurrent mixer's state, a convolution's window, a selection) after every token it feeds as
+    well as after the call, in the `STAGED` collection (`kept`), which the call holds mutable, so `committed`
+    keeps any prefix of the call: a speculative block's one verify of its candidates, which keeps those the
     target accepts (row 17289). A leaf written at its tokens' places behind the row's cursor, or keyed by
     them, its writer declaring it so (`kept(..., positioned=True)`, a key pool's `put_variable`), and a
     cursor (`ROW_CURSORS`), are written as ever: the commit sets the cursor back. A staged call's write of
     any other leaf after its last token alone is refused (`kept`), so no rejected token's state is kept."""
-    token = _STAGED.set(True)
+    token = _STAGED.set(stages)
     try:
         yield
     finally:
@@ -353,6 +353,14 @@ def pooled_as(entering: Mapping, current: Mapping | None) -> dict:
 def is_staged() -> bool:
     """Whether the call is a staged one (`staged`): each state it overwrites written after every token."""
     return _STAGED.get()
+
+
+def tokenwise(decode: bool, length: int, *, forks: Forks | None, admitted: AdmittedRows | None) -> bool:
+    """Whether a recurrent layer's call of `length` tokens a row runs each as a decode token, through the
+    kernel a decode token takes: a decode call's one token, or a staged call's few (`staged`). A call over
+    `forks` runs each document after its chain, and a server's mixed call (`admitted`) runs its rows and its
+    prompts apart (`AdmittedRows.held`), its projections and norm on its one row."""
+    return decode and forks is None and admitted is None and (length == 1 or is_staged())
 
 
 def committed(before: Mapping[str, object], after: Mapping[str, object], steps: Mapping[str, object],
@@ -2284,37 +2292,32 @@ def appended_slots(index: jax.Array, valid: jax.Array) -> jax.Array:
 
 def mixed_positions(index: jax.Array, admitted: Admitted, valid) -> jax.Array:
     """Each token's slot in its row in a serving step's mixed call (`dew.nn.inputs.Admitted`), `[1,
-    tokens]`, -1 for padding: a decoding row's token at its row's count `index` `[rows]`, an admitted
+    tokens]`, -1 for padding: a decoding row's tokens after its row's count `index` `[rows]`, an admitted
     prompt's after its row's start (`Admitted.cursors`)."""
-    rows, pieces = index.shape[0], admitted.slots.shape[0]
-    valid = jnp.asarray(valid, bool)[0]
-    prompt = valid[rows:].reshape(pieces, -1)
-    filled = admitted.cursors[:, None] + prefix_sum(prompt, dtype=jnp.int32) - 1
-    positions = jnp.concatenate([jnp.where(valid[:rows], index, -1),
-                                 jnp.where(prompt, filled, -1).reshape(-1)])
-    return positions[None]
+    valid = jnp.asarray(valid, bool)
+    layout = AdmittedRows.of(admitted, index.shape[0], valid.shape[1])
+    live, prompt = layout.apart(valid)
+    return layout.joined(appended_slots(index, live), appended_slots(admitted.cursors, prompt))
 
 
 def mixed_counts(index: jax.Array, admitted: Admitted, positions: jax.Array) -> jax.Array:
     """Each row's count of real tokens `[rows]` after a mixed call whose tokens sit at `positions` `[1,
-    tokens]` (`mixed_positions`): a decoding row's one more where its token is real, an admitted row's its
-    start and its prompt's real tokens, a padding piece's (its slot past the rows) dropped."""
-    rows, pieces = index.shape[0], admitted.slots.shape[0]
-    prompt = positions[0, rows:].reshape(pieces, -1)
-    return (index + (positions[0, :rows] >= 0)).at[admitted.slots].set(
-        admitted.cursors + jnp.sum(prompt >= 0, axis=1, dtype=jnp.int32), mode="drop")
+    tokens]` (`mixed_positions`): a decoding row's its real tokens more, an admitted row's its start and its
+    prompt's real tokens, a padding piece's (its slot past the rows) dropped."""
+    live, prompt = (jnp.sum(side >= 0, axis=1, dtype=jnp.int32) for side in
+                    AdmittedRows.of(admitted, index.shape[0], positions.shape[1]).apart(positions))
+    return (index + live).at[admitted.slots].set(admitted.cursors + prompt, mode="drop")
 
 
 @dataclasses.dataclass(frozen=True)
 class AdmittedRows:
     """A serving step's mixed call (`dew.nn.inputs.Admitted`) as a layer that holds each row's own state
-    reads it (a recurrence's memory, a convolution's history, `held`): the call's `[1, rows + A * W]` tokens
-    apart (`apart`) into the decoding rows', one token a row continuing that row's state, and the `A`
-    admitted pieces', `W` tokens a row continuing its slot's state where it continues the slot (its cursor
-    past 0) and the state a fresh row opens with where it starts it (`entered`), each run as the separate
-    decode and prefill calls run them; their outputs joined in the call's order (`joined`), and the state
-    each leaves written to its row (`written`): a decoding row's where its token is real, an idle row's left
-    as it was, an admitted piece's to its slot, a padding piece's (its slot past the rows) nowhere. The one
+    reads it (a recurrence's memory, a convolution's history, `held`): the call's `[1, rows * fed + A * W]`
+    tokens apart (`apart`) into the decoding rows', `fed` tokens a row (one, or a speculative block's,
+    `Admitted.fed`) continuing that row's state, and the `A` admitted pieces', `W` tokens a row continuing
+    its slot's state where it continues the slot (its cursor past 0) and the state a fresh row opens with
+    where it starts it (`entered`), each run as the separate decode and prefill calls run them; their outputs
+    joined in the call's order (`joined`), and the state each leaves written to its row (`held`). The one
     policy every such layer's mixed call reads, as attention reads the call's rows by `mixed_positions`."""
 
     admitted: Admitted
@@ -2323,13 +2326,13 @@ class AdmittedRows:
 
     @classmethod
     def of(cls, admitted: Admitted, rows: int, length: int) -> AdmittedRows:
-        """The mixed call of `length` tokens over a cache of `rows` rows: `rows` decoding tokens, then the
-        admitted pieces' tokens, as many a piece."""
-        pieces = admitted.slots.shape[0]
-        width, extra = divmod(length - rows, pieces)
-        if length < rows or extra:
+        """The mixed call of `length` tokens over a cache of `rows` rows: each row's decoding tokens
+        (`Admitted.fed`), then the admitted pieces' tokens, as many a piece."""
+        pieces, drawn = admitted.slots.shape[0], rows * admitted.fed
+        width, extra = divmod(length - drawn, pieces)
+        if length < drawn or extra:
             raise ValueError(f"a mixed call of {length} tokens over {rows} rows holds its {pieces} pieces' "
-                             "tokens, as many a piece, after a token a row")
+                             f"tokens, as many a piece, after each row's {admitted.fed}")
         return cls(admitted, rows, width)
 
     @property
@@ -2337,22 +2340,29 @@ class AdmittedRows:
         """The admitted pieces, a row each."""
         return self.admitted.slots.shape[0]
 
+    @property
+    def fed(self) -> int:
+        """The tokens each decoding row brings."""
+        return self.admitted.fed
+
     def token_rows(self) -> jax.Array:
-        """Each of the call's tokens' cache row `[rows + A * W]`: a decoding row's own, a piece's its slot
-        (`Admitted.slots`), where its writes go (`KVStore.write_tokens`)."""
-        return jnp.concatenate([jnp.arange(self.rows), jnp.repeat(self.admitted.slots, self.width)])
+        """Each of the call's tokens' cache row `[rows * fed + A * W]`: a decoding row's own, a piece's its
+        slot (`Admitted.slots`), where its writes go (`KVStore.write_tokens`)."""
+        return jnp.concatenate([jnp.repeat(jnp.arange(self.rows), self.fed),
+                                jnp.repeat(self.admitted.slots, self.width)])
 
     def apart(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """`x` `[1, rows + A * W, ...]`, a token's each, as the decoding rows' `[rows, 1, ...]` and the
-        pieces' `[A, W, ...]`."""
-        tail = x.shape[2:]
-        return x[0, :self.rows, None], x[0, self.rows:].reshape(self.pieces, self.width, *tail)
+        """`x` `[1, rows * fed + A * W, ...]`, a token's each, as the decoding rows' `[rows, fed, ...]` and
+        the pieces' `[A, W, ...]`."""
+        drawn, tail = self.rows * self.fed, x.shape[2:]
+        return (x[0, :drawn].reshape(self.rows, self.fed, *tail),
+                x[0, drawn:].reshape(self.pieces, self.width, *tail))
 
     def joined(self, decoded: jax.Array, prompted: jax.Array) -> jax.Array:
-        """The decoding rows' `[rows, 1, ...]` and the pieces' `[A, W, ...]` as the call's `[1, rows + A *
-        W, ...]` (`apart`'s inverse)."""
+        """The decoding rows' `[rows, fed, ...]` and the pieces' `[A, W, ...]` as the call's `[1, rows * fed
+        + A * W, ...]` (`apart`'s inverse)."""
         tail = decoded.shape[2:]
-        return jnp.concatenate([decoded.reshape(self.rows, *tail),
+        return jnp.concatenate([decoded.reshape(self.rows * self.fed, *tail),
                                 prompted.reshape(self.pieces * self.width, *tail)])[None]
 
     def entered(self, held: jax.Array, opened: Opened | jax.Array) -> jax.Array:
@@ -2370,31 +2380,43 @@ class AdmittedRows:
             fresh = jnp.asarray(opened, held.dtype)
         return jnp.where(continues.reshape(-1, *(1,) * (held.ndim - 1)), taken.astype(fresh.dtype), fresh)
 
-    def written(self, held: jax.Array, decoded: jax.Array, prompted: jax.Array, fed: jax.Array) -> jax.Array:
-        """The rows' state `held` `[rows, ...]` after the call: a decoding row's `decoded` `[rows, ...]` where
-        its token is real (`fed` `[rows]`), else its own, then each admitted piece's `prompted` `[A, ...]` at
-        its slot, a padding piece's dropped; in `held`'s dtype."""
-        kept = jnp.where(fed.reshape(-1, *(1,) * (held.ndim - 1)), decoded.astype(held.dtype), held)
-        return kept.at[self.admitted.slots].set(prompted.astype(held.dtype), mode="drop")
-
     def held(self, run: Callable, operands, valid: jax.Array | None, held, opened, *,
              pieces: Callable | None = None):
         """`run(operands, valid, held) -> (outputs, held')` over the decoding rows and over the pieces apart
         (`apart`), the pieces by `pieces` where given (a side whose separate call rounds otherwise, a
-        prefill's conv): `operands` a tree of the call's `[1, rows + A * W, ...]` leaves, `valid` its tokens'
-        reality `[1, rows + A * W]` (every token real where None), `held` a tree of the rows' state leaves
-        `[rows, ...]` and `opened` the holder's statement of each, a tree of `Opened` leaves alike (a fresh
-        row's, `entered`). Returns the outputs joined in the call's order (`joined`) and each state leaf
-        written (`written`)."""
+        prefill's conv): `operands` a tree of the call's `[1, rows * fed + A * W, ...]` leaves, `valid` its
+        tokens' reality `[1, rows * fed + A * W]` (every token real where None), `held` a tree of the rows'
+        state leaves `[rows, ...]` and `opened` the holder's statement of each, a tree of `Opened` leaves
+        alike (a fresh row's, `entered`). Returns the outputs joined in the call's order (`joined`) and each
+        state leaf after the call: a decoding row's after its last real token, an idle row's as it was, an
+        admitted piece's at its slot, a padding piece's nowhere.
+
+        The rows decode a token at a time, each a decode call's, so a staged call (`staged`, a speculative
+        block's verify) returns each state leaf after every token the rows feed, a leading axis of them that
+        `kept` keeps; a piece, which its row keeps whole (`committed`'s `whole`), its last in each."""
         decoding = jax.tree.map(lambda x: self.apart(x)[0], operands)
         prompted = jax.tree.map(lambda x: self.apart(x)[1], operands)
-        length = self.rows + self.pieces * self.width
+        length = self.rows * self.fed + self.pieces * self.width
         live, prompt = self.apart(jnp.ones((1, length), bool) if valid is None else jnp.asarray(valid, bool))
-        out, kept_rows = run(decoding, live, held)
         entering = jax.tree.map(self.entered, held, opened)
-        piece_out, kept_pieces = (run if pieces is None else pieces)(prompted, prompt, entering)
-        written = jax.tree.map(lambda leaf, decoded, piece: self.written(leaf, decoded, piece, live[:, 0]),
-                               held, kept_rows, kept_pieces)
+        slots, each = self.admitted.slots, is_staged()
+        state, outs, steps = held, [], []
+        # Each side runs as its own separate call does, which stages nothing.
+        with staged(False):
+            for at in range(self.fed):
+                real = live[:, at]
+                token = jax.tree.map(lambda x, at=at: x[:, at:at + 1], decoding)
+                out, left = run(token, real[:, None], state)
+                state = jax.tree.map(lambda new, old, real=real: jnp.where(
+                    real.reshape(-1, *(1,) * (old.ndim - 1)), new.astype(old.dtype), old), left, state)
+                outs.append(out)
+                steps.append(state)
+            piece_out, kept_pieces = (run if pieces is None else pieces)(prompted, prompt, entering)
+        out = jax.tree.map(lambda *tokens: jnp.concatenate(tokens, axis=1), *outs)
+        rows, seats = ((jax.tree.map(lambda *states: jnp.stack(states), *steps), (slice(None), slots)) if each
+                       else (state, slots))
+        written = jax.tree.map(lambda leaf, piece: leaf.at[seats].set(piece.astype(leaf.dtype), mode="drop"),
+                               rows, kept_pieces)
         return jax.tree.map(self.joined, out, piece_out), written
 
 
@@ -2446,7 +2468,6 @@ def cached_validity(module: nn.Module, length: int) -> jax.Array:
     a step on Qwen3-0.6B, 0.6% of a 32-slot serving step on an RTX 4080
     (docs/performance.md)."""
     return filled_slots(module.get_variable("cache", CURSOR), length)
-
 
 
 def open_kv_cache(module: nn.Module, spec: KVSpec, key: jax.Array | jax.ShapeDtypeStruct, *,

@@ -499,7 +499,7 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
     )
     states, logits = answer if exposed or selective else (None, answer)
     if ops.record is not None:
-        states = _context(model, params, updated, adapters)
+        states = drafter_context(model, params, updated, adapters)
     drawn = logits if selective else logits[rows, slot]
     rotary = flat_field(inputs.token_fields, "rotary_positions")
     logical = jnp.asarray(rotary) if rotary is not None else token_positions(inputs.token_fields)
@@ -518,32 +518,64 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
         history = write_cache(jnp.zeros((batch, model.max_seq_len), inputs.tokens.dtype),
                               inputs.tokens, slots)
         state = dataclasses.replace(state, tokens=history, lengths=lengths, rebuilt=jnp.zeros(batch, bool))
-    prepared = jax.tree.leaves(updated.get("embeddings", {}))
+    return drafting_seeded(ops, state, states, sown_embeddings(updated), real, logical), last >= 0
+
+
+def sown_embeddings(updated: Mapping) -> jax.Array | None:
+    """The unscaled embeddings a forward sowed for the prediction depths (`updated`), None where it sowed
+    none."""
+    return next(iter(jax.tree.leaves(updated.get("embeddings", {}))), None)
+
+
+def drafting_seeded(ops: DecodeOps, state: DecoderState, states: jax.Array | None,
+                    embeddings: jax.Array | None, real: jax.Array, logical: jax.Array | None = None
+                    ) -> DecoderState:
+    """`state`, whose rows a forward took through their prompts, with what `ops`' drafter keeps of them: the
+    prediction depths' cache over the prompts (`_seeded_depths`) and their predecessors, or a block
+    drafter's windows, from the forward's `states` `[B, W, D]` at each prompt's `real` tokens `[B, W]` and
+    the `embeddings` it sowed there, the tokens at their `logical` places where a caller gave them. A
+    prompt's own prefill and a server's mixed step, whose forward runs the prompts beside its rows'
+    blocks, both seed a row so."""
+    batch, width = real.shape
     if ops.depths > 1 and states is not None:
         # Every later depth needs a predecessor slot in the carry from the
         # start, so a block's loop keeps one structure whatever the prompt
         # held; a depth without enough history never reads it.
-        state = dataclasses.replace(state, drafts=(states[rows, slot],) * (ops.depths - 1))
-    if ops.depths and width > 1 and states is not None and prepared:
-        state = _seeded_depths(ops, state, states, prepared[0], real, logical, batch, width)
+        assert state.hidden is not None, "a model that returns its states holds its last one"
+        state = dataclasses.replace(state, drafts=(state.hidden,) * (ops.depths - 1))
+    if ops.depths and width > 1 and states is not None and embeddings is not None:
+        state = _seeded_depths(ops, state, states, embeddings, real, logical, batch, width)
     if ops.record is not None and states is not None:
         state = ops.record(state, states, real)
-    return state, last >= 0
+    return state
 
 
 def empty_cache(model: nn.Module, params: Variables, batch: int, depths: int, drafter: bool,
                 adapters: jax.Array | None = None) -> Variables:
     """An empty decode cache for `batch` rows, with the prediction depths' (`depths`) and the block
-    drafter's own (`drafter`) beside it, opened as the model's holders state it (`Decoding.init_cache`,
-    which traces no forward) under the rows' `adapters` (`DecoderState.adapters`). A decoder whose every
-    mixer is tokenwise (`MLPMixer`) keeps no cache, and its collection is empty."""
-    def initialized(method: str) -> dict:
-        _, mutated = model.apply(params, batch, method=method, mutable=["cache"], **adapter_field(adapters))
-        return flatten_dict(dict(mutated["cache"])) if "cache" in mutated else {}
+    drafter's own (`drafter`) beside it (`drafting_cache`), opened as the model's holders state it
+    (`Decoding.init_cache`, which traces no forward) under the rows' `adapters` (`DecoderState.adapters`). A
+    decoder whose every mixer is tokenwise (`MLPMixer`) keeps no cache, and its collection is empty."""
+    return _opened(model, params, batch, ("init_cache", *_drafting_holders(depths, drafter)), adapters)
 
-    cache = initialized("init_cache")
-    for method in ("init_mtp_cache",) * bool(depths) + ("init_draft_cache",) * drafter:
-        cache.update(initialized(method))
+
+def drafting_cache(model: nn.Module, params: Variables, batch: int, depths: int, drafter: bool) -> Variables:
+    """The drafters' part of `empty_cache` alone: the prediction depths' and the block drafter's own."""
+    return _opened(model, params, batch, _drafting_holders(depths, drafter))
+
+
+def _drafting_holders(depths: int, drafter: bool) -> tuple[str, ...]:
+    """The methods that open the prediction depths' cache and the block drafter's."""
+    return ("init_mtp_cache",) * bool(depths) + ("init_draft_cache",) * drafter
+
+
+def _opened(model: nn.Module, params: Variables, batch: int, holders: Sequence[str],
+            adapters: jax.Array | None = None) -> Variables:
+    """The cache `model`'s methods `holders` open for `batch` rows, theirs together."""
+    cache = {}
+    for method in holders:
+        _, mutated = model.apply(params, batch, method=method, mutable=["cache"], **adapter_field(adapters))
+        cache.update(flatten_dict(dict(mutated.get("cache", {}))))
     return unflatten_dict(cache)
 
 
@@ -553,7 +585,7 @@ def offloaded_like(model: nn.Module, cache: Variables) -> Variables:
     return offloaded(cache, model.kv_cache) if isinstance(model, Layered) else cache
 
 
-def _context(model: nn.Module, params: Variables, updated: Mapping,
+def drafter_context(model: nn.Module, params: Variables, updated: Mapping,
              adapters: jax.Array | None = None) -> jax.Array:
     """The block drafter's context `[B, S, targets * D]` a forward recorded, under the rows' `adapters`."""
     context = model.apply(params, updated["prediction_inputs"], method="draft_context",
@@ -753,7 +785,7 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
             before = slots < original
             answer, updated = append(valid & (before | ~crossing[:, None]))
             ordinary = (answer, updated["cache"], drafts,
-                        None if blocks is None else _context(model, params, updated, state.adapters))
+                        None if blocks is None else drafter_context(model, params, updated, state.adapters))
 
             def rebuild():
                 fresh = _rebuilt(model, params, made, state, history, following, slots, progress)
@@ -775,7 +807,8 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
         else:
             answer, updated = append(valid)
             cache, context = (updated["cache"],
-                              None if blocks is None else _context(model, params, updated, state.adapters))
+                              None if blocks is None else
+                              drafter_context(model, params, updated, state.adapters))
         states, logits = answer if exposed else (None, answer)
         if blocks is not None:
             states = context
@@ -906,7 +939,7 @@ def _rebuilt(model: nn.Module, params: Variables, ops: DecodeOps, state: Decoder
     context = None
     if ops.record is not None:
         # The drafter's windows over the history's context, as a prefill records them.
-        context = _context(model, params, updated, state.adapters)
+        context = drafter_context(model, params, updated, state.adapters)
         reseeded = ops.record(reseeded, context, real)
         context = context[rows, slots]
     if ops.depths and states is not None:

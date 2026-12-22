@@ -26,6 +26,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   the next size compiles on a background thread while the server serves, and a row that needs pages sooner
   preempts the one seated last. A QSA layer over a paged cache scores its windows where the pool keeps them,
   through each row's page table and up to its last key, where each decoding step gathered every row's first.
+- A server that draws speculative blocks prefills an admitted prompt in the forward that verifies its other
+  rows' blocks, where it ran each prompt in a forward of its own: the projections read their weights once for
+  both, and the prompt's drafting state is seeded from that forward as its own prefill seeds it. The row
+  draws its first block an iteration later. A model whose layers take no mixed step keeps the two forwards
+  (`Server.mixed_refusal`).
 - `Layout.host_parameters` may name a lookup table inside a layer (an n-gram or per-layer embedding's) on its
   own: the table stays in host memory, the host gathers the rows a call names and those alone cross to the
   device, where the layer copied the whole table at every step and no other weight was packed or scanned. A

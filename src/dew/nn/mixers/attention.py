@@ -1891,77 +1891,89 @@ class CausalSelfAttention(nn.Module):
         # A mixed call continues the rows its server opened, the cursor among them.
         index = self.variable("cache", CURSOR)
         store = KVStore.open(self, self._kv_spec(index.value.shape[0]))
-        rows, pieces = index.value.shape[0], admitted.slots.shape[0]
-        width = (query.shape[1] - rows) // pieces
+        layout = AdmittedRows.of(admitted, index.value.shape[0], query.shape[1])
+        rows = layout.rows
+        live, prompt = layout.apart(positions)
         positions = positions[0]
         if admitted.tables is not None:
             # A paged row reads and writes through the pages its admission assigned.
             self.put_variable("cache", TABLE, self.get_variable("cache", TABLE).at[admitted.slots].set(
                 admitted.tables, mode="drop"))
-        token_rows = AdmittedRows(admitted, rows, width).token_rows()
+        token_rows = layout.token_rows()
         # The call's tokens' groups of the fields the layer reads whole, kept beside their keys (`GROUPS`).
         groups = {name: jnp.asarray(getattr(metadata, name), jnp.int32)[0] for name in self._group_fields()
                   if getattr(metadata, name) is not None}
         store.write_tokens(key[0], value[0], token_rows, positions, groups)
-        prompt = positions[rows:].reshape(pieces, width)
         kept(index, mixed_counts(index.value, admitted, positions[None]), CURSOR)
         # A cache keeping its keys rotated (an int8 one's) is read by queries in the same rotation.
         rotation = self.ctx.kv_cache.key_rotation(self.ctx.head_dim)
         if rotation is not None:
             query = rotated(query, rotation)
-        # A windowed layer's window where it narrows the cache: each decoding row from its first key under
-        # it (`_decode_masks`, a block read whole from its start), each piece's query over its own window.
+        # A windowed layer's window where it narrows the cache.
         window = self.ctx.sliding_window
         window = None if window is None or window >= self.ctx.max_seq_len else window
-        history = {name: store.read_groups(name)[:rows] for name in groups}
-        starts = (None if window is None else
-                  self._decode_masks(positions[:rows, None], rows, self.ctx.max_seq_len, None, history)[1])
         if self.qsa is not None:
             indexed = self._indexed_written(store, x, key_input, rotary_positions, positions, token_rows)
             # Where no window is discarded, a query reads every key it sees, as any layer's does.
             if INDEX_WINDOWS in dict(store.slot_leaves):
-                return self._qsa_mixed(store, query, indexed, positions, index.value, admitted, width)
+                return self._qsa_mixed(store, query, indexed, live, prompt, index.value, layout)
         # A piece reading its groups whole sees its group's keys past its own slot (`visibility_mask`), which
         # the work list's spans, each its query's slot, do not state: its keys by the mask below.
         if not groups and self._one_work_list(store, query):
-            return self._worked(store, query, index.value, positions[:rows], prompt, admitted.slots, starts,
-                                window)
-        decoded = self._decode_step(
-            store, query[0, :rows], store.read, held_reads(index.value, positions[:rows]),
-            jnp.maximum(positions[:rows] + 1, 1).astype(jnp.int32), starts, self.sinks)
-        queries = query[0, rows:].reshape(pieces, width, *query.shape[2:])
+            return self._worked(store, query, live, prompt, layout, window)
+        queries, prompted = layout.apart(query)
+
+        def continued(queries: jax.Array, slots: jax.Array, owners: jax.Array) -> jax.Array:
+            """`queries` at `slots` over the keys their rows `owners` hold, as the cache keeps them."""
+            keys, values = store.read_rows(owners)
+            return self._several_read(queries, keys, values, slots, window,
+                                      filled_slots(index.value[owners], self.ctx.max_seq_len),
+                                      {name: store.read_groups(name)[owners] for name in groups})
+
+        if layout.fed == 1:
+            # Under a window each row reads from its first key in it, a block read whole from its start.
+            history = {name: store.read_groups(name)[:rows] for name in groups}
+            starts = (None if window is None else
+                      self._decode_masks(live, rows, self.ctx.max_seq_len, None, history)[1])
+            decoded = self._decode_step(
+                store, queries[:, 0], store.read, held_reads(index.value, live[:, 0]),
+                jnp.maximum(live[:, 0] + 1, 1).astype(jnp.int32), starts, self.sinks)
+        else:
+            decoded = continued(queries, live, jnp.arange(rows))
         # A piece over a quantized or rotated cache reads its keys as the cache keeps them, from its row,
         # as its own prefill reads them back (`KVStore.read_rows`).
         if admitted.continuing or self.ctx.kv_cache.quantized is not None or rotation is not None:
             # A padding piece's row is past the cache's; it reads row 0 and is never drawn from.
-            held = jnp.where(admitted.slots < rows, admitted.slots, 0)
-            keys, values = store.read_rows(held)
-            real, slots = filled_slots(index.value[held], self.ctx.max_seq_len), prompt
-            key_groups = {name: store.read_groups(name)[held] for name in groups}
+            prefilled = continued(prompted, prompt, jnp.where(admitted.slots < rows, admitted.slots, 0))
         else:
             # A piece that starts its row reads only its own keys, in its own order.
-            keys, values = (x[0, rows:].reshape(pieces, width, *x.shape[2:]) for x in (key, value))
+            keys, values = (layout.apart(x)[1] for x in (key, value))
             real = prompt >= 0
-            slots = jnp.where(real, jnp.arange(width, dtype=jnp.int32), -1)
-            key_groups = {name: held[rows:].reshape(pieces, width) for name, held in groups.items()}
-        prefill = functools.partial(
+            slots = jnp.where(real, jnp.arange(layout.width, dtype=jnp.int32), -1)
+            own = {name: layout.apart(held[None])[1] for name, held in groups.items()}
+            prefilled = self._several_read(prompted, keys, values, slots, window, real, own)
+        return layout.joined(decoded, prefilled)
+
+    def _several_read(self, queries, keys, values, slots, window: int | None, real,
+                      groups: Mapping[str, jax.Array]) -> jax.Array:
+        """A mixed call's `queries` `[B, Q, H, D]`, several a row, each at its slot `slots` `[B, Q]` over its
+        row's `keys` and `values` up to it (`real` `[B, K]` the filled ones, `groups` the ids of the fields
+        the layer reads whole); a negative slot is padding, whose output nothing reads."""
+        attention = functools.partial(
             scaled_dot_product_attention, queries, keys, values, dtype=self.ctx.dtype,
             precision=self.ctx.precision, force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
             softcap=self.ctx.attn_logit_softcap, sinks=self.sinks)
-        blocks, images = key_groups.get("block_groups"), key_groups.get("image_groups")
+        blocks, images = groups.get("block_groups"), groups.get("image_groups")
         if chosen_attention() == 'template':
-            # A negative query slot reads nothing, as in the work list. These are the piece's own
+            # A negative query slot reads nothing, as in the work list. These are the rows' own
             # coordinates; _mixed_attended refuses an additional arbitrary mask before writing the cache.
-            prefilled = prefill(implementation='template', causal=True, sliding_window=window,
-                                key_valid=real, query_slots=slots, block_groups=blocks, image_groups=images)
-        else:
-            keep = visibility_mask(width, keys.shape[1], causal=True, sliding_window=window, key_valid=real,
-                                   query_slots=slots, block_groups=blocks, image_groups=images)
-            # A padding query reads one key, so its (unused) output stays finite.
-            keep = keep | ((prompt < 0)[:, None, :, None] & (jnp.arange(keep.shape[-1]) == 0))
-            prefilled = prefill(implementation=self._mask_kernel(queries, keys, decode=True), mask=keep)
-        return jnp.concatenate([decoded.reshape(1, rows, *decoded.shape[2:]),
-                                prefilled.reshape(1, -1, *prefilled.shape[2:])], axis=1)
+            return attention(implementation='template', causal=True, sliding_window=window, key_valid=real,
+                             query_slots=slots, block_groups=blocks, image_groups=images)
+        keep = visibility_mask(queries.shape[1], keys.shape[1], causal=True, sliding_window=window,
+                               key_valid=real, query_slots=slots, block_groups=blocks, image_groups=images)
+        # A padding query reads one key, so its (unused) output stays finite.
+        keep = keep | ((slots < 0)[:, None, :, None] & (jnp.arange(keep.shape[-1]) == 0))
+        return attention(implementation=self._mask_kernel(queries, keys, decode=True), mask=keep)
 
     def _indexed_written(self, store: KVStore, x, key_input, rotary_positions, positions, token_rows):
         """A QSA layer's mixed call's indexer queries `[tokens, heads, width]`, turned by their places, its
@@ -1976,40 +1988,47 @@ class CausalSelfAttention(nn.Module):
         store.put_entries(INDEX_PLACES, placed[:, None], positions[:, None], token_rows)
         return rotate(indexed, cos, sin)[0]
 
-    def _qsa_mixed(self, store: KVStore, query, indexed, positions, held, admitted, width: int) -> jax.Array:
+    def _qsa_mixed(self, store: KVStore, query, indexed, live, prompt, held, layout: AdmittedRows
+                   ) -> jax.Array:
         """A QSA layer's mixed serving step where a query may discard a window (`_mixed_attended`'s, its keys
-        and its indexer's written, `_indexed_written`): its tokens' documents' first slots and the windows
-        they close kept (each decoding row's, each piece's row's); each decoding row then reads the keys it
-        keeps alone (`_kept`), and each piece its row's keys through its queries' selections packed as bits
-        (`piece_bits`: no `[pieces, width, capacity]` mask)."""
+        and its indexer's written, `_indexed_written`), its rows' tokens at slots `live` `[rows, fed]` and its
+        pieces' at `prompt` `[A, W]`: the documents' first slots and the windows they close kept (each
+        decoding row's, each piece's row's); each decoding query then reads the keys it keeps alone (`_kept`)
+        while a row's queries keep fewer than its slots, and each piece, or a row whose queries keep more, its
+        row's keys through its queries' selections packed as bits (`piece_bits`: no `[pieces, width,
+        capacity]` mask)."""
         assert self.qsa is not None
-        rows, pieces, capacity = held.shape[0], admitted.slots.shape[0], self.ctx.max_seq_len
+        rows, capacity, slots = layout.rows, self.ctx.max_seq_len, layout.admitted.slots
         # A padding piece's row is past the cache's; it reads row 0, and its slots (-1) write nothing.
-        owners = jnp.where(admitted.slots < rows, admitted.slots, 0)
-        decoding, prompt = positions[:rows, None], positions[rows:].reshape(pieces, width)
+        owners = jnp.where(slots < rows, slots, 0)
         traced = self._norm_traced
         turn = self._window_turn(functools.partial(store.entries, INDEX_PLACES))
         owned = self._window_turn(lambda first: store.entries(INDEX_PLACES, first, owners))
-        started = self._starts_written(store, decoding)
-        self._windows_closed(store, decoding, started, turn)
-        piece_starts = self._starts_written(store, prompt, owners)
-        self._windows_closed(store, prompt, piece_starts, owned, owners)
-        key, value, reads = self._kept(store, indexed[:rows, None], started, decoding,
-                                       self._windows_read(store, turn, traced))
-        decoded = self._decode_attention(query[0, :rows, None], key[:, 0], value[:, 0], reads[:, 0], None,
-                                         self.sinks)
-        real = filled_slots(held[owners], capacity)
-        blocks, firsts = self._windows_read(store, owned, traced, owners)
-        bits = piece_bits(self.qsa, indexed[rows:].reshape(pieces, width, *indexed.shape[1:]), blocks, firsts,
-                          prompt, store.entries(INDEX_STARTS, rows=owners), real, self.indexer)
-        keys, values = store.read_rows(owners)
-        prefilled = scaled_dot_product_attention(
-            query[0, rows:].reshape(pieces, width, *query.shape[2:]), keys, values, dtype=self.ctx.dtype,
-            precision=self.ctx.precision, force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
-            softcap=self.ctx.attn_logit_softcap, sinks=self.sinks, causal=True, key_valid=real,
-            query_slots=prompt, key_runs=bits)
-        return jnp.concatenate([decoded.reshape(1, rows, *decoded.shape[2:]),
-                                prefilled.reshape(1, -1, *prefilled.shape[2:])], axis=1)
+        started = self._starts_written(store, live)
+        self._windows_closed(store, live, started, turn)
+        self._windows_closed(store, prompt, self._starts_written(store, prompt, owners), owned, owners)
+        (query, prompted), (indexer, piece_indexer) = layout.apart(query), layout.apart(indexed[None])
+
+        def packed(query, indexer, places, turn, owners):
+            blocks, firsts = self._windows_read(store, turn, traced, owners)
+            real = filled_slots(held[owners], capacity)
+            bits = piece_bits(self.qsa, indexer, blocks, firsts, places,
+                              store.entries(INDEX_STARTS, rows=owners), real, self.indexer)
+            keys, values = store.read_rows(owners)
+            return scaled_dot_product_attention(
+                query, keys, values, dtype=self.ctx.dtype, precision=self.ctx.precision,
+                force_fp32_for_softmax=self.ctx.force_fp32_for_softmax, softcap=self.ctx.attn_logit_softcap,
+                sinks=self.sinks, causal=True, key_valid=real, query_slots=places, key_runs=bits)
+
+        if layout.fed == 1 or layout.fed * self._kept_keys <= capacity:
+            kept_keys = self._kept(store, indexer, started, live, self._windows_read(store, turn, traced))
+            # Each query over its own kept keys, as a decode step's one.
+            each, key, value, reads = (jax.lax.collapse(x, 0, 2) for x in (query, *kept_keys))
+            decoded = self._decode_attention(each[:, None], key, value, reads, None, self.sinks)
+            decoded = decoded.reshape(rows, layout.fed, *decoded.shape[2:])
+        else:
+            decoded = packed(query, indexer, live, turn, jnp.arange(rows))
+        return layout.joined(decoded, packed(prompted, piece_indexer, prompt, owned, owners))
 
     def _one_work_list(self, store: KVStore, query) -> bool:
         """Whether mixed decode + prompt pieces can run as one work list via `store.attend_rows`."""
@@ -2022,26 +2041,27 @@ class CausalSelfAttention(nn.Module):
                               softcap=self.ctx.attn_logit_softcap, named=chosen_attention())
         return case.quantized is None and select(ATTENTION, case).kernel == 'template'
 
-    def _worked(self, store: KVStore, query, index, positions, prompt, slots, starts=None,
-                window: int | None = None) -> jax.Array:
-        """Pack decoding queries and prompt pieces into one `store.attend_rows` work list."""
+    def _worked(self, store: KVStore, query, live, prompt, layout: AdmittedRows, window: int | None
+                ) -> jax.Array:
+        """Pack decoding queries and prompt pieces into one `store.attend_rows` work list: each query at its
+        slot (`live` `[rows, fed]`, `prompt` `[A, W]`) over its row's keys up to it, under its `window`."""
         from dew.nn.kernels.templates import attention as template
 
-        rows, (pieces, width) = index.shape[0], prompt.shape
-        # A padding piece's row is past the cache's; it reads row 0 over no key.
+        rows, slots, longest = layout.rows, layout.admitted.slots, max(layout.fed, layout.width)
+
+        def padded(x: jax.Array, fill: int) -> jax.Array:
+            return jnp.pad(x, ((0, 0), (0, longest - x.shape[1]), *((0, 0),) * (x.ndim - 2)),
+                           constant_values=fill)
+
+        # A padding piece's row is past the cache's; it reads row 0 over no key, as a padding query does its
+        # own.
         sources = jnp.concatenate([jnp.arange(rows, dtype=jnp.int32), jnp.where(slots < rows, slots, 0)])
-        decoding = jnp.pad(query[0, :rows, None], ((0, 0), (0, width - 1), (0, 0), (0, 0)))
-        queries = jnp.concatenate([decoding, query[0, rows:].reshape(pieces, width, *query.shape[2:])])
-        decoded = jnp.zeros((rows, width), jnp.int32).at[:, 0].set(held_reads(index, positions))
-        ends = jnp.concatenate([decoded, jnp.where(prompt >= 0, prompt + 1, 0)])
-        firsts = jnp.zeros_like(ends)
-        if window is not None:
-            firsts = jnp.concatenate([jnp.zeros((rows, width), jnp.int32).at[:, 0].set(starts),
-                                      jnp.maximum(ends[rows:] - window, 0)])
+        queries = jnp.concatenate([padded(side, 0) for side in layout.apart(query)])
+        ends = jnp.maximum(jnp.concatenate([padded(live, -1), padded(prompt, -1)]) + 1, 0)
+        firsts = jnp.zeros_like(ends) if window is None else jnp.maximum(ends - window, 0)
         spans = template.KeySpans(firsts, ends, None, None, keys=self.ctx.max_seq_len)
         out = store.attend_rows(queries, spans, sources, self.ctx.attn_logit_softcap, self.sinks)
-        return jnp.concatenate([out[:rows, :1].reshape(1, rows, *out.shape[2:]),
-                                out[rows:].reshape(1, pieces * width, *out.shape[2:])], axis=1)
+        return layout.joined(out[:rows, :layout.fed], out[rows:, :layout.width])
 
     def _decode_call(self, reads, starts, sinks) -> dict:
         """A decode call's arguments, its planned route's and its launch's alike: the attention its caller
