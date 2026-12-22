@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unp
 
 import jax
 import numpy as np
-from jax._src import api_util, config as jax_config, core as jax_core
+from jax._src import api_util, config as jax_config, core as jax_core, xla_metadata_lib
 from jax._src.array import ArrayImpl
 from jax._src.interpreters import partial_eval, pxla
 from jax._src.layout import AutoLayoutSingleton
@@ -1922,6 +1922,10 @@ def _price_state(value, *, provenance: bool = True):
         return ("tokamax default",)
     if value is None or type(value) in (bool, int, float, str):
         return value
+    if isinstance(value, xla_metadata_lib.XlaMetadata):
+        # The attributes a block marks its operations with (`jax.experimental.xla_metadata.set_xla_metadata`):
+        # none left (a mark lifted within it) as none set.
+        return priced(value.val) if value.val else None
     if isinstance(value, enum.Enum):
         return type(value).__module__, type(value).__qualname__, value.name
     if isinstance(value, type) and "<locals>" not in value.__qualname__:

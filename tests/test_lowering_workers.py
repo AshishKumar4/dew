@@ -233,7 +233,8 @@ def test_a_served_steps_kernels_are_read_from_the_processes_that_lowered_them():
     unshared. The settings a served step makes of its cache's reads and writes were registered as none a
     price leaves out, so no kernel traced in one had a key, and every process lowered each again."""
     told = _told_by_fresh_workers(1536, within=_served_step)
-    assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
+    assert told["workers/lowered"] + told["workers/read"], told
+    assert not (told["workers/unkeyed"] or told["lowerings/unshared"]), told
 
 
 SETTINGS = ("every slot read", "slots reached", "staged verify", "held rows", "fanned streams",
@@ -275,15 +276,22 @@ def test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its
     assert None not in outside and inside == outside
 
 
-def test_a_solvers_model_call_keeps_a_portable_context_within_marked_arithmetic():
+def test_a_solvers_model_call_keeps_its_portable_context_within_marked_arithmetic():
     """A model a solver's step calls within arithmetic marked to round alone (`precision.rounding_alone`),
-    the mark lifted for it (`rounding_as_compiled`): its kernels priced and named in a context every process
-    states, the mark's setting at its default as one never set."""
+    the mark lifted for it (`rounding_as_compiled`): its kernels priced and named in the contexts they have
+    outside it, the mark's setting at its default as one never set and its operations' attributes none; and
+    within a block marking its operations with others, in one that states them."""
+    from jax.experimental.xla_metadata import set_xla_metadata
+
     from dew.nn import precision
     from dew.nn.kernels import options
 
+    outside = options.price_context(), options.kernel_context()
     with precision.rounding_alone(), precision.rounding_as_compiled():
-        assert None not in (options.price_context(), options.kernel_context())
+        assert (options.price_context(), options.kernel_context()) == outside
+    with set_xla_metadata(stage="solver"):
+        marked = options.price_context()
+    assert None not in (*outside, marked) and marked != outside[0]
 
 
 class _Attached:
