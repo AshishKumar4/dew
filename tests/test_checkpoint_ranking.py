@@ -606,6 +606,10 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     from dew.training.budget import Pause
     from dew.training.cadence import AtSteps
 
+    from dew.telemetry.records import FitStarted
+
+    started: dict[str, object] = {}
+
     def run(directory: str, listed: tuple[int, ...] | AtSteps = (2, 3), accumulation=2, steps=8,
             checkpoint_every=4, data=None, **options):
         tracker = RecordingTracker()
@@ -615,6 +619,8 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
             dataset(train=Training) if data is None else data, steps=steps,
             eval_every=listed if isinstance(listed, AtSteps) else AtSteps(listed),
             checkpoint_every=checkpoint_every, log_every=2, validation=two_suites(), **options)
+        started[directory] = next(value.cadences["eval_every"] for _, value in tracker.artifacts
+                                  if isinstance(value, FitStarted))
         return state, sorted({at for at, scalars in tracker.scalars if "near/loss" in scalars})
 
     straight, evaluated = run("straight")
@@ -637,6 +643,8 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     assert parse_step_list(AtSteps((2, 3)).literal) == AtSteps((2, 3))
     _, stepped = run("legacy", listed=legacy)
     assert stepped == [2, 3, 8], stepped
+    # Its record names its clock (row 19485).
+    assert (started["first"], started["legacy"]) == ({"updates": [1]}, {"steps": [2, 3]}), started
     # A run on the examples clock (over a chain it bounds) whose last update its batches end inside commits
     # that update shortened, at its last batch: a step list naming it saves there, no final save beside it
     # (row 19434).

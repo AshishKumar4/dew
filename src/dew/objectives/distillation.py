@@ -355,7 +355,7 @@ def _pairs(batch: Batch, view: Batch, *, xp=jnp) -> _Pairs:
         if teacher is not None and teacher.firsts is not None:
             firsts = xp.asarray(teacher.firsts)
             index = xp.clip(documents - 1, 0, firsts.shape[1] - 1)
-            starts = xp.take_along_axis(firsts, index, axis=1)
+            starts = _taken(firsts, index, xp=xp)
     return _Pairs(xp.where(aligned, starts + places, 0), aligned)
 
 
@@ -381,9 +381,16 @@ def _misaligned(batch: Batch, view: Batch, *, xp=jnp) -> tuple:
     if teacher is not None:
         segments = xp.asarray(teacher.segments)
         paired = segments[:, :1] if documents is None else documents[:, :-1]
-        within = (within & (xp.take_along_axis(segments, held, axis=1) == paired)
-                  & (xp.take_along_axis(segments, following, axis=1) == paired))
-    return at, targets & ~(within & (xp.take_along_axis(own, following, axis=1) == text[:, 1:]))
+        within = (within & (_taken(segments, held, xp=xp) == paired)
+                  & (_taken(segments, following, xp=xp) == paired))
+    return at, targets & ~(within & (_taken(own, following, xp=xp) == text[:, 1:]))
+
+
+def _taken(values, positions, *, xp=jnp):
+    """`values` `[B, L]` at each row's `positions` `[B, K]`: on the host NumPy's gather, in a step the one
+    gather along a row (`gather_positions`), whose rows an Explicit axis splitting them it reads whole
+    (row 19484: a raw gather of a teacher view split over a sequence axis failed to trace)."""
+    return np.take_along_axis(values, positions, axis=1) if xp is np else gather_positions(values, positions)
 
 
 def _refuse_misaligned(batch: Batch, view: Batch) -> None:
