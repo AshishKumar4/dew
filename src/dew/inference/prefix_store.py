@@ -21,6 +21,7 @@ import contextlib
 import dataclasses
 import errno
 import hashlib
+import importlib.metadata
 import io
 import json
 import logging
@@ -35,10 +36,10 @@ from typing import Literal, NamedTuple
 from weakref import WeakValueDictionary
 
 import jax
-import jaxlib
 import numpy as np
 from filelock import FileLock
 from flax import linen as nn
+from jaxlib._jax import Device
 
 from dew._files import Unlocking, locked, replacing, reserved, write_atomically
 from dew.batch import Variables
@@ -388,7 +389,7 @@ def _described(shapes: Variables) -> list[tuple[tuple[int, ...], np.dtype]]:
 
 
 def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind, Variables], *,
-                   progress: Progress, prng: str | None, lookahead: int, devices: Iterable[jax.Device],
+                   progress: Progress, prng: str | None, lookahead: int, devices: Iterable[Device],
                    alone: bool) -> str:
     """The name of everything a prefix's keys depend on but its tokens: the settings of `model`, over a pool
     of whatever size, split over whatever rows, and the code that computes with them; the numerics in effect,
@@ -414,7 +415,7 @@ def store_identity(model: nn.Module, variables: Variables, shapes: Mapping[Kind,
     point = jax.device_get(progress) if alone else collective_host(progress, phase="the served progress")
     kinds = sorted({(device.platform, device.device_kind) for device in devices})
     settings = [alike, numerics(), jax.config.jax_default_matmul_precision, _cache.KERNEL_CHOICES.value,
-                kinds, jaxlib.__version__, point, prng, lookahead]
+                kinds, importlib.metadata.version("jaxlib"), point, prng, lookahead]
     try:
         served = stated(settings, "a prefix store's settings", installed=True)
     except Unestablished as refused:
