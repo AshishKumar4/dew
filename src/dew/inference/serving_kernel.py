@@ -1258,18 +1258,22 @@ def prefix_rows(decoder: DecoderState) -> Variables:
     return jax.tree_util.tree_map_with_path(kept, fields)
 
 
+def _rows_set(held: Variables, places: jax.Array, rows: Variables, taken: jax.Array) -> Variables:
+    """`held` with its `places` set to the rows `taken` of `rows`, a tree alike, a place past it dropped: a
+    run's bank holds its layers first in both (`row_axis`)."""
+    def moved(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array, given: jax.Array) -> jax.Array:
+        layers = (slice(None),) * row_axis(path)
+        return leaf.at[(*layers, places)].set(given[(*layers, taken)].astype(leaf.dtype), mode="drop")
+
+    return jax.tree_util.tree_map_with_path(moved, held, rows)
+
+
 def _restored(resident: Slots, carried: Slots, states: Variables, slots: jax.Array,
               entries: jax.Array) -> tuple[Slots, Slots]:
     """The state with each of its `prefix_rows`' `slots` rows set to `states`' `entries`, the rest as it is; a
     slot past the rows is dropped."""
     state = joined(resident, carried)
-
-    def restored(path, held, leaf):
-        # A run's bank holds its layers first, both in the store and in the slots (`row_axis`).
-        layers = (slice(None),) * row_axis(path)
-        return leaf.at[(*layers, slots)].set(held[(*layers, entries)].astype(leaf.dtype), mode="drop")
-
-    rows = jax.tree_util.tree_map_with_path(restored, states, prefix_rows(state.decoder))
+    rows = _rows_set(prefix_rows(state.decoder), slots, states, entries)
     # A leaf the store keeps none of stays the slots'.
     cache = jax.tree.map(lambda leaf, row: leaf if row is None else row, state.decoder.cache,
                          rows.pop("cache"))
@@ -1281,11 +1285,7 @@ def _captured(states: Variables, resident: Slots, carried: Slots, slots: jax.Arr
               entries: jax.Array) -> Variables:
     """`states` with `entries` set to the `slots` rows a prefix keeps (`prefix_rows`); an entry past the store
     is dropped."""
-    def captured(path, held, leaf):
-        layers = (slice(None),) * row_axis(path)
-        return held.at[(*layers, entries)].set(leaf[(*layers, slots)].astype(held.dtype), mode="drop")
-
-    return jax.tree_util.tree_map_with_path(captured, states, prefix_rows(joined(resident, carried).decoder))
+    return _rows_set(states, entries, prefix_rows(joined(resident, carried).decoder), slots)
 
 
 def _pages_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int:

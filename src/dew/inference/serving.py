@@ -143,8 +143,8 @@ from dew.inference.serving_kernel import (
     page_shapes,
     parameter_formats,
     prefill_program,
-    resident_formats,
     prefix_rows,
+    resident_formats,
     split_donated,
     state_programs,
     state_shapes,
@@ -835,7 +835,6 @@ class Server:
         block groups, or a count of passes of its own, still compiles at its first step. A program a size:
         name the prompts' lengths that matter. Serialize it with `step`, as `reload` is; over several
         processes every process prepares alike."""
-        base = self.rows.placement
         reaches: list[int] = []
         reach = self._reached(1)
         while reach is not None:
@@ -900,9 +899,13 @@ class Server:
                 lowered = step.program.lower(
                     over.model, over.weights, self.pad_id, self._decoding((self.capacity, tokens)),
                     self.decode_steps, *over.state, None, self.transforms, self.stopping, self.grammar,
-                    self.progress, self.sampling.head, False)
+                    self.progress, self.sampling.head)
                 seconds = roofline(lowered, gpu_target())
-                costs.append(float(lowered.cost_analysis()["flops"]) if seconds is None else seconds)
+                if seconds is None:
+                    counted = lowered.cost_analysis()
+                    assert counted is not None, "XLA counts a lowered step's work"
+                    seconds = float(counted["flops"])
+                costs.append(seconds)
         one, whole = costs
         return max(0.0, whole - one) / ((self._block - 1) * one)
 

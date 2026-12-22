@@ -1569,13 +1569,12 @@ def test_a_row_reaching_further_waits_on_no_decoding_step_to_compile():
 
 
 @pytest.mark.parametrize("cache", [DenseKV(), PagedKV(page_size=64)], ids=["dense", "paged"])
-def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_long_for_them(cache,
-                                                                                            monkeypatch):
+def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_long_for_them(cache):
     """On a device that states less memory than one long prompt's step takes, a server prefills that prompt in
     the pieces it has room for and as many short ones together as fit, launching no admission past its room,
     and every request draws what it draws alone; with no memory stated the same server takes each whole."""
-    from dew._devices import STATED_GPUS, StatedGpu
     from dew.nn.kernels.options import shapes_of
+    from dew.training.ahead import stand_in_gpus
     from dew.training.memory import step_admitted
 
     device = jax.devices()[0]
@@ -1604,8 +1603,8 @@ def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_lo
     longest, short = (taken(whole, whole._admitting(), shapes_of(whole._admit([[]], 1, width, [])))
                       for width in (560, 64))
     limit = (longest + short) // 2
-    monkeypatch.setitem(STATED_GPUS, device, StatedGpu(memory=limit, share=1.0))
-    tight = served()
+    with stand_in_gpus([device], limit, share=1.0):
+        tight = served()
     assert tight.rows.chunk is not None and tight.rows.chunk < 560
     admissions = [(placement, admission) for placement, admission in tight._calls.values()
                   if admission is not None]
