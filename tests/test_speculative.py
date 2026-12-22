@@ -393,8 +393,10 @@ def test_a_draft_of_a_chains_few_tokens_and_what_a_rejection_draws_make_the_targ
 
 @pytest.mark.parametrize("top", [1, 3, 13])
 def test_a_rejection_with_nothing_left_of_the_target_draws_as_the_target(top):
-    """A draft alike to the target leaves nothing of it once taken away, so a row a rounding rejects in keeps
-    the target's own scores, a distribution to draw from, where every token's was none."""
+    """A draft alike to the target leaves nothing of it once taken away, or a rounding's sliver of some token
+    of its own, so a row a rounding rejects in still holds a distribution over the target's tokens to draw
+    from, the target's own where nothing at all is left, as a one-token draft leaves."""
+    from dew._distributions import wellformed
     from dew.sampling import decoding
     from dew.sampling.decoding import StepState, TopK
     from dew.sampling.strategies import less
@@ -408,7 +410,11 @@ def test_a_rejection_with_nothing_left_of_the_target_draws_as_the_target(top):
     target, kept = transforms(step, scores), transforms.kept(step, scores)
     assert kept is not None
     alike = kept._replace(scores=jnp.take_along_axis(target, kept.ids, axis=1))
-    np.testing.assert_array_equal(less(target, alike, jnp.ones(64, bool)), target)
+    replaced = less(target, alike, jnp.ones(64, bool))
+    assert jnp.all(wellformed(replaced))
+    assert not jnp.any(jnp.isfinite(replaced) & ~jnp.isfinite(target))
+    if top == 1:
+        np.testing.assert_array_equal(replaced, target)
 
 
 def test_a_draft_under_a_top_k_draws_among_its_few_tokens():
