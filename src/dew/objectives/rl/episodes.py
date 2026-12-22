@@ -985,7 +985,7 @@ class _ServedTurns:
         # The settings `Server.from_task` builds from, the model and processor by themselves (`_cache.Same`):
         # neither states an equality of its own to compare by (a processor's lookup arrays among its fields),
         # and a policy's `bind` keeps them; a subclass's fields of its own the server reads none of. The run's
-        # numerics and kernel pins the server's steps trace under (`InItsForm`, `Server._context`) are the
+        # numerics and kernel pins the server's steps trace under (`InItsForm`, `Programs.context`) are the
         # task's own, set on its server as it is made and never by `reload`, so a policy bound to other ones
         # over the same model and tree is served by a server of its own: its
         # numerics, and its pins as they hold where a server is made (`InItsForm.pinned`, a caller's own

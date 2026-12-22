@@ -457,7 +457,7 @@ class NativeRolloutServer:
     def _served(self, server: Server, version: int) -> None:
         """Serve `server`, its weights at `version`, refused where its draws would end on a criterion no
         draw's policy names or would draw a model that reads the run's progress at the run's end."""
-        ending, sampling = server.stopping.ending, server.sampling
+        ending, sampling = server.programs.stopping.ending, server.sampling
         eos = [criterion for criterion in ending if isinstance(criterion, EndOfSequence)]
         strings = [criterion for criterion in ending if isinstance(criterion, StopStrings)]
         ids = {token for criterion in eos for token in np.asarray(criterion.eos).reshape(-1).tolist()}

@@ -7,6 +7,7 @@ import functools
 import os
 import shutil
 from collections.abc import Callable
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +20,7 @@ from serving_support import assert_same_draws, assert_same_generation, paged_row
 
 from dew import kernels
 from dew.inference import PagedKV, Server, TextGeneration
-from dew.inference.prefix_store import PrefixStore, store_identity
+from dew.inference.prefix_store import Entry, PrefixStore, store_identity
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels.generation import run_precision
 from dew.nn.numerics import Numerics
@@ -211,6 +212,47 @@ def test_a_burst_after_a_restart_reads_its_shared_prefix_from_the_store(tmp_path
     for key, (own, prompt) in enumerate(zip(drawn(later, *prompts), prompts, strict=True)):
         assert_same_draws(own, task([prompt], BUDGET, key=key))
     assert later.prefix_hits == len(prompts) * len(SHARED)
+
+
+@attending("reference")
+def test_a_pool_compiled_ahead_counts_the_pages_a_waiting_request_still_reads(tmp_path):
+    """A server compiles a larger pool's admitting steps for what is left of each waiting prompt: past the
+    pages it shares now, and past those the store is still reading for it, which it shares by the time the
+    pool has grown (it counted the first alone, so the step that seated the prompt compiled as it met it)."""
+    task = served("attention")
+    prompt = [1 + 5 * place % 12 for place in range(100)]
+
+    def opening() -> Server:
+        return Server.from_task(task, slots=2, capacity=128, cache=PagedKV(
+            page_size=4, pages=64, prefix_cache=True, prefix_store=tmp_path))
+
+    earlier = opening()
+    # A page is stored once a second request reads it.
+    drawn(earlier, prompt)
+    drawn(earlier, prompt)
+    written(earlier)
+    later = opening()
+    later.submit(prompt, BUDGET, key=0)
+    paged_rows(later).fetch_ahead(later._waiting.queue, later.slots)
+    row, = later._waiting.queue
+    assert row.fetch is not None and row.fetch.pages == 24
+    # Every read still in flight: the prompt's 100 tokens now, its last 4 once they are done.
+    row.fetch = dataclasses.replace(row.fetch, entries=tuple(Entry(Future()) for _ in row.fetch.entries))
+    assert {piece.width for _, piece, *_ in later._waiting_sizes()} == {128, 64}
+
+
+@attending("reference")
+def test_a_pool_compiled_ahead_counts_the_pages_a_row_beside_still_writes():
+    """The same of a prompt whose first pages a row seated before it is to write in a later step: its 100
+    tokens now, its last 4 once they are written."""
+    first, second = ([place % 11 + start for place in range(100)] for start in (1, 2))
+    server = Server.from_task(served("attention"), slots=3, capacity=128, admission=1, cache=PagedKV(
+        page_size=4, pages=96, prefix_cache=True))
+    for prompt in (first, second, second):
+        server.submit(prompt, BUDGET, key=0)
+    server.step()
+    assert server.occupancy == 2 and server.queued == 1
+    assert {piece.width for _, piece, *_ in server._waiting_sizes()} == {128, 64}
 
 
 @attending("reference")

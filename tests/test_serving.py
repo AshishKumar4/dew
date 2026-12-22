@@ -316,13 +316,15 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     shapes = serving_kernel.joined(resident, carried)
     shardings = serving_kernel.state_shardings(mesh, shapes)
     arguments = (server.model, variables, server.pad_id, server.rows.placement, 1, resident, carried, None,
-                 server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head)
+                 server.programs.transforms, server.programs.stopping, server.grammar, server.progress,
+                 server.sampling.head)
 
     with compiling_for(target, mesh):
         weights = serving_kernel.parameter_formats(variables, slots)
         formats, _ = serving_kernel.resident_formats(
             server.model, variables, server.pad_id, server.rows.placement, 1, shapes, shardings, None,
-            server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head,
+            server.programs.transforms, server.programs.stopping, server.grammar, server.progress,
+            server.sampling.head,
             weights=weights)
         decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options(), weights=weights)
         compiled, settled = serving_kernel.settled_executable(
@@ -363,10 +365,10 @@ def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
                               prefill_mesh=MeshSpec().build(jax.devices()[:1]))
     mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
     on_gpu = NamedSharding(mesh, PartitionSpec())
-    assert server._apart is not None
-    model, variables, pad_id, placement, slots, admission, progress, _ = server._apart._arguments(
+    assert server.programs.apart is not None
+    model, variables, pad_id, placement, slots, admission, progress, _ = server.programs.apart._arguments(
         server.model, server.pad_id, server.rows.placement, serving_kernel.Piece(64, 64),
-        server._blank(1, 64, ()), server.progress, None, shapes=True)
+        server.programs.blank(1, 64, ()), server.progress, None, shapes=True)
     variables, admission = jax.tree.map(
         lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu), (variables, admission))
     arguments = (model, variables, pad_id, placement, slots, admission, progress, None)
@@ -1145,14 +1147,14 @@ def test_served_snapshots_release_bound_arguments_and_reuse_their_programs():
     server = Server.from_task(first, slots=1, capacity=model.max_seq_len)
     prompt = PROMPTS[0]
     previous = server([prompt], 3, key=7)[0]
-    programs = set(server._bindings)
+    programs = set(server.programs.bindings)
     assert programs
     server.release()
-    assert not server._bindings
+    assert not server.programs.bindings
     changed = jax.tree.map(lambda w: -w if jnp.issubdtype(w.dtype, jnp.floating) else w, params)
     server.reload(changed)
     loaded = server([prompt], 3, key=7)[0]
-    assert set(server._bindings) == programs
+    assert set(server.programs.bindings) == programs
     assert_same_draws(loaded, first.bind(changed)(prompt, 3, key=7))
     assert not np.array_equal(previous.host().raw_log_probs, loaded.host().raw_log_probs)
 
@@ -1415,7 +1417,7 @@ def test_speculative_rows_take_the_pages_of_their_kept_draws_and_their_calls_in_
         for row in server._rows.values():
             if row.prefilled == len(row.prompt):
                 kept = len(row.asked) + len(row.tokens)
-                assert len(row.pages) <= rows.needed(kept + 2 * server.written), (kept, len(row.pages))
+                assert len(row.pages) <= rows.needed(kept + 2 * server.sizes.written), (kept, len(row.pages))
     for index, (ticket, prompt) in enumerate(zip(tickets, ("12", "98"), strict=True)):
         assert_same_draws(ticket.result(), lone(prompt, 96, key=index))
 
@@ -1583,11 +1585,11 @@ def _check_b200_serving_preserves_split_pick() -> None:
     shapes = place_gpu(jax.eval_shape(functools.partial(
         serving_kernel.opened, model, pad_id=small_server.pad_id, slots=8, capacity=32768,
         plan=small_server.rows.placement.plan, impl=small_server.prng,
-        types=small_server._admitted_types()), variables))
+        types=small_server.programs.types), variables))
     shardings = serving_kernel.state_shardings(mesh, shapes)
     resident, carried = serving_kernel.split_donated(shapes)
     arguments = (model, variables, small_server.pad_id, small_server.rows.placement, 1, resident, carried,
-                 None, small_server.transforms, small_server.stopping, small_server.grammar,
+                 None, small_server.programs.transforms, small_server.programs.stopping, small_server.grammar,
                  small_server.progress, small_server.sampling.head)
 
     with compiling_for("sm100", mesh), generation.chosen(decode="template"):
@@ -1614,7 +1616,7 @@ def _check_b200_serving_preserves_split_pick() -> None:
             mp.setattr(attention_decode, "_stream_op", spy_stream_op)
             base_formats, _ = serving_kernel.resident_formats(
                 model, variables, small_server.pad_id, small_server.rows.placement, 1, shapes, shardings,
-                None, small_server.transforms, small_server.stopping, small_server.grammar,
+                None, small_server.programs.transforms, small_server.programs.stopping, small_server.grammar,
                 small_server.progress, small_server.sampling.head)
         assert planned_calls and planned_calls[-1][1].slices > 1, planned_calls
         walk = planned_calls[-1][1]
@@ -1675,7 +1677,7 @@ def _check_b200_serving_tuned_and_local_dispatch(
             planned_calls.clear()
             formats, _ = serving_kernel.resident_formats(
                 model, variables, small_server.pad_id, small_server.rows.placement, 1, shapes, shardings,
-                None, small_server.transforms, small_server.stopping, small_server.grammar,
+                None, small_server.programs.transforms, small_server.programs.stopping, small_server.grammar,
                 small_server.progress, small_server.sampling.head, pooled=False)
             assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
                                          for r, p in planned_calls), planned_calls
@@ -1719,7 +1721,7 @@ def _check_pooled_tuning_dispatch(
     two-pass settled-only discovery preventing rank-local pick divergence across `_agreed_reach`
     (row 19118)."""
     from dew import _coordination
-    from dew.inference import serving, serving_kernel
+    from dew.inference import serving_kernel, serving_programs
     from dew.nn.kernels import tuning, tuning_run
 
     pooled_collectives: list[bool] = []
@@ -1739,7 +1741,7 @@ def _check_pooled_tuning_dispatch(
     def dispatch(over) -> list[tuple[bool, bool]]:
         return [(step.read_picks, step.pooled) for step in (over.decoding, over.admitting)]
 
-    held, chosen_over = small_server._over, []
+    held, chosen_over = small_server.programs.over, []
 
     def layout_chosen(*_arguments, pooled: bool, **_named):
         chosen_over.append(pooled)
@@ -1747,10 +1749,10 @@ def _check_pooled_tuning_dispatch(
 
     assert dispatch(held) == [(True, False)] * 2
     with pytest.MonkeyPatch.context() as spanning:
-        spanning.setattr(small_server, "pooled", True)
-        spanning.setattr(serving, "resident_formats", layout_chosen)
-        over = small_server._programs(held.model, small_server._shapes_over(held.model, held.weights),
-                                      held.weights)
+        spanning.setattr(small_server.programs, "pooled", True)
+        spanning.setattr(serving_programs, "resident_formats", layout_chosen)
+        over = small_server.programs.made(
+            held.model, small_server.programs.shapes(held.model, held.weights), held.weights)
     assert dispatch(over) == [(True, True)] * 2 and chosen_over == [True], chosen_over
 
     tuning._SETTLED_PICKS.clear()

@@ -502,6 +502,19 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     assert any(not np.array_equal(new, old) for new, old in zip(after, before, strict=True))
 
 
+def test_a_wider_table_reloaded_over_one_in_host_memory_is_rounded_into_host_memory():
+    """A trainer's fp32 table on the device, reloaded over a bf16 one served from host memory
+    (`engine.reloaded`): it lands there, each value rounded once."""
+    from dew.inference.engine import reloaded
+
+    device = jax.sharding.make_single_device_sharding(jax.devices()[0])
+    trained = jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(8, 4) / 3, device)
+    served = jax.device_put(jnp.zeros((8, 4), jnp.bfloat16), device.with_memory_kind("pinned_host"))
+    table = reloaded({"table": trained}, {"table": served})["table"]
+    assert table.sharding == served.sharding and table.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(table, trained.astype(jnp.bfloat16))
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_prefill_mesh_keeps_a_lookup_table_in_host_memory_as_its_server_does():
     """A server that prefills on a mesh of its own over a decoder whose n-gram table lies in host memory: the
@@ -519,8 +532,8 @@ def test_a_prefill_mesh_keeps_a_lookup_table_in_host_memory_as_its_server_does()
                               prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
     prompts = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
     for reloads in range(2):
-        assert server._apart is not None
-        kept = [leaf for leaf in jax.tree.leaves(server._apart.variables) if on_host(leaf)]
+        assert server.programs.apart is not None
+        kept = [leaf for leaf in jax.tree.leaves(server.programs.apart.variables) if on_host(leaf)]
         assert len(kept) == len(tables)
         tickets = [server.submit(prompt, 8, key=key) for key, prompt in enumerate(prompts)]
         server.run()
