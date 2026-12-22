@@ -1259,9 +1259,11 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
               periods: Sequence[int] = (), prior_bank=None, publishes: bool = True):
     """Run resident layers through the same boundary regardless of period. Providers publish
     into `kv_store` from singleton runs, and a run reading it is handed it (`_run_store`); a period's
-    layers (`publishes` False) read it alone. Training, and a looped pass reading the bank its pass before
-    left (`prior_bank`), refetches offloaded banks under remat. In inference prefetch at most the next row,
-    crossing a run boundary only on the last row."""
+    layers (`publishes` False) read it alone. Training, and a pass reading its bank a row a layer
+    (`ReadBank`, `PeriodReads`, `SpanReads`), refetches offloaded banks under remat. In inference prefetch
+    at most the next row, crossing a run boundary only on the last row, every layer handed a looped pass's
+    bank as a layer's call takes it (`prior_bank`: the one the pass before left, which each layer reads
+    whole; row 19389)."""
     runs = [layers[first] if count == 1 else _run_module(block, specs, first, count, period)
             for (first, count), period in zip(groups, periods or (1,) * len(groups), strict=True)]
     # Periodic bodies are selected only for resident layers. Avoid opening a second
@@ -1275,7 +1277,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
                             "streamed from disk reads none of: run the loop's layers resident or from host "
                             "banks")
     fetching = not periodic and (streaming or banked or any(weights_on_host(run.variables) for run in runs))
-    if not fetching or train or prior_bank is not None:
+    if not fetching or train or isinstance(prior_bank, ReadBank | PeriodReads | SpanReads):
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
                              kv_store=kv_store, per_layer_input=per_layer_input,
                              attention_metadata=attention_metadata,
@@ -1314,10 +1316,10 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
                          state if count == 1 else _layer_slice(state, 0),
                          cached if count == 1 or cached is None else _layer_slice(cached, 0), x,
                          first_slice, store=store, train=train, decode=decode,
-                         attention_metadata=attention_metadata)
+                         attention_metadata=attention_metadata, prior_bank=prior_bank)
 
         layer = functools.partial(_applied, run, store, opened=opened, train=train, decode=decode,
-                                  attention_metadata=attention_metadata)
+                                  attention_metadata=attention_metadata, prior_bank=prior_bank)
 
         if count == 1:
             following = first_of(index + 1, x)
@@ -1336,23 +1338,25 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
 
 def _applied[Hidden: (jax.Array, Carried)](run: nn.Module, store, read, state, cache, hidden: Hidden,
                      per_layer_slice, *, opened: bool | list[str], train: bool, decode: bool,
-                     attention_metadata) -> tuple[Hidden, dict]:
+                     attention_metadata, prior_bank=None) -> tuple[Hidden, dict]:
     """One layer of `run` applied in a scope of its own: `read` its read-only variables, `state`
     the caller's held collections and `cache` its cache slice, writing the `opened` collections
-    (`run_stack`). Binding instead of nesting `apply` leaves Linen's enclosing
+    (`run_stack`), reading a looped pass's `prior_bank` where it is handed one, as `_scanned_runs`'s
+    layers do. Binding instead of nesting `apply` leaves Linen's enclosing
     capture policy active, including a filter over individual sublayers.
     The hidden state comes out as it went in, a residual stream or `Carried` streams."""
     variables = {**read, **state} if cache is None else {**read, **state, 'cache': cache}
     bound = run.bind(variables, mutable=opened)
     hidden = bound(hidden, train=train, decode=decode, kv_store=store,
-                   per_layer_input=per_layer_slice, attention_metadata=attention_metadata)
+                   per_layer_input=per_layer_slice, attention_metadata=attention_metadata,
+                   **({} if prior_bank is None else {'prior_bank': prior_bank}))
     return hidden, {name: tree for name, tree in bound.variables.items()
                     if bound.is_mutable_collection(name)}
 
 
 def _opened(run: nn.Module, spec: LayerSpec, probed: list[tuple[LayerSpec, list[str]]], read, state,
             cache, hidden, per_layer_slice, *, store, train: bool, decode: bool,
-            attention_metadata) -> list[str]:
+            attention_metadata, prior_bank=None) -> list[str]:
     """The collections a run applied in a scope of its own opens: those its caller
     opened that a layer of it writes into, DSpark's `prediction_inputs` among them,
     which a layer reads to choose what it records, and the ones the caller holds
@@ -1371,7 +1375,7 @@ def _opened(run: nn.Module, spec: LayerSpec, probed: list[tuple[LayerSpec, list[
             _, changed = jax.eval_shape(lambda variables: _applied(
                 run, None if store is None else dict(store), variables, {}, None, hidden,
                 per_layer_slice, opened=True, train=train, decode=decode,
-                attention_metadata=attention_metadata), variables)
+                attention_metadata=attention_metadata, prior_bank=prior_bank), variables)
         written = list(changed)
         probed.append((spec, written))
     # Capture filters may select one module name but not another with the same layer spec. Keep
