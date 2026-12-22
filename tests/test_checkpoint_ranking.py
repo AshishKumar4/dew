@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Counting, dataset, val_batches
+from affine_run import BATCH, Counting, dataset, val_batches
 from recording import RecordingTracker
 
 from dew.artifacts import TokenScores
@@ -626,8 +626,8 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
                                   np.asarray(straight.variables["params"]["w"]))
     _, first = run("first", listed=(1,))
     assert first == [2, 8], first
-    # A run's last update, shortened where its batches end inside its window, commits at its last batch: a
-    # step list naming it saves there, no final save beside it (row 19434).
-    run("short", listed=(2,), accumulation=4, steps=5, checkpoint_every=AtSteps((2,)),
+    # A run on the examples clock whose last update its batches end inside commits that update shortened, at
+    # its last batch: a step list naming it saves there, no final save beside it (row 19434).
+    run("short", listed=(2,), accumulation=4, steps=None, examples=5 * BATCH, checkpoint_every=AtSteps((2,)),
         checkpoint_final=False)
     assert [record.step for record in Checkpoints(str(tmp_path / "short")).kept()] == [5]
