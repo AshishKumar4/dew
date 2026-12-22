@@ -68,6 +68,9 @@ class Reading:
 
     parts: dict[str, bytes] = dataclasses.field(default_factory=dict)
     modules: dict[str, dict[str, bytes] | bytes] = dataclasses.field(default_factory=dict)
+    directories: dict[str, tuple[Mapping[str, Sequence[str]] | None]] = dataclasses.field(
+        default_factory=dict)
+    """Each directory an import searched, its entries by name (`digests.named_entries`), in a tuple of one."""
     durations: dict[str, dict[str, float]] | None = None
     cuts: dict[tuple[str, int, bool], list[list[str]]] = dataclasses.field(default_factory=dict)
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
@@ -112,6 +115,11 @@ class Reading:
         return self.once(self.parts, "part", path, lambda: self.read(path))
 
     def read(self, path: str) -> bytes:
+        if path.startswith(followed.LOOKUP):
+            looked = Path(path.removeprefix(followed.LOOKUP))
+            named, = self.once(self.directories, "directory", str(looked.parent),
+                               lambda: (digests.named_entries(looked.parent),))
+            return digests.looked_up(looked, named)
         module, _, executed = path.partition(followed.CODE)
         if not executed or executed == followed.WHOLE or not Path(module).is_file():
             return digests.contents(path)

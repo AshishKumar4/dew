@@ -15,6 +15,7 @@ import re
 import sys
 import tomllib
 import types
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 MISSING = b"missing"
@@ -430,7 +431,8 @@ def contents(name: str) -> bytes:
     if name.startswith(followed.PROBED):
         return probed(Path(name.removeprefix(followed.PROBED)))
     if name.startswith(followed.LOOKUP):
-        return looked_up(Path(name.removeprefix(followed.LOOKUP)))
+        looked = Path(name.removeprefix(followed.LOOKUP))
+        return looked_up(looked, named_entries(looked.parent))
     if name.startswith(followed.DIST):
         return distribution(name.removeprefix(followed.DIST))
     if followed.CODE in name:
@@ -486,21 +488,32 @@ def probed(path: Path) -> bytes:
     return f"file{size} {int(bool(stat.st_mode & 0o111))}".encode()
 
 
-def looked_up(looked: Path) -> bytes:
-    """What an import of name `looked.name` finds in directory `looked.parent`: the entries there of that
-    name, a module of any suffix (source, bytecode, an extension) or a package, and a package's __init__ of
-    any suffix, which decides whether it is a regular package or a namespace's portion; none of any other
-    name (train 668: a module added under nn/backbones re-keyed the 589 rows that imported its siblings)."""
-    directory = looked.parent
+def named_entries(directory: Path) -> Mapping[str, Sequence[str]] | None:
+    """`directory`'s entries, sorted, by each name an import could find them by: an entry's own and each part
+    of it before a dot (`module.cpython-312.so` by `module` too); None where it is no directory. Listed once
+    for every name asked of it (`run_keys.Reading`): a plan asks thousands of tests/, which holds over a
+    thousand entries, and listing it again for each held its 32 threads to one core."""
     if not directory.is_dir():
+        return None
+    named: dict[str, list[str]] = {}
+    for entry in sorted(os.listdir(directory)):
+        end = len(entry)
+        while end > 0:
+            named.setdefault(entry[:end], []).append(entry)
+            end = entry.rfind(".", 0, end)
+    return named
+
+
+def looked_up(looked: Path, named: Mapping[str, Sequence[str]] | None) -> bytes:
+    """What an import of name `looked.name` finds in directory `looked.parent`, whose entries by name are
+    `named` (`named_entries`): the entries there of that name, a module of any suffix (source, bytecode, an
+    extension) or a package, and a package's __init__ of any suffix, which decides whether it is a regular
+    package or a namespace's portion; none of any other name, so a module added beside others re-keys no row
+    that imported its siblings alone."""
+    if named is None:
         return MISSING
-    # The name first: whether an entry is a build's output walks into a directory, and a search's directory
-    # holds hundreds of other names (2026-11-12: 47 million entries examined for a task's 156,000 lookups).
-    # Its names are read as text: a path made of each was most of what the name-first search still took (284
-    # of a test's 336 s under a profile, 165 s of them making the paths).
-    name, dotted = looked.name, f"{looked.name}."
-    found = sorted(entry for entry in os.listdir(directory)
-                   if (entry == name or entry.startswith(dotted)) and not built(directory / entry))
+    # The name first: whether an entry is a build's output walks into a directory.
+    found = [entry for entry in named.get(looked.name, ()) if not built(looked.parent / entry)]
     if looked.is_dir() and not looked.is_symlink():
         found += sorted(f"{looked.name}/{entry.name}" for entry in looked.iterdir()
                         if entry.name.partition(".")[0] == "__init__" and not built(entry))
