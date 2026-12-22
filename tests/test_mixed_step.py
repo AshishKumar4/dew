@@ -95,11 +95,11 @@ MIXED_SEEDS = {feature: 32 if feature in MIXED_WIDER else 8 for feature in FEATU
 paired, on an AMD host, the most a host asked)."""
 
 
-def mixed_attention_step(model, continuing: bool, paged: bool, *, kept: bool = False):
+def mixed_attention_step(model, continuing: bool, paged: bool):
     """One mixed call over rows 0 and 1's tokens and row 3's prompt beside a padding piece, from the prompts
-    `prefilled` left: rows 0 and 1's logits, row 3's last and, where the cache holds its keys and values as
-    floats (not paged, not quantized), rows 0, 1 and 3's written; with `kept`, the cache before it and
-    after it."""
+    `prefilled` left: rows 0 and 1's logits, row 3's last, each layer's cursors and, where the cache holds its
+    keys and values as floats (not paged, not quantized), rows 0, 1 and 3's written and what row 2's, which
+    nothing feeds, moved by."""
     def run(params, fed, prompt):
         cache = prefilled(model, params)
         tokens = jnp.concatenate([jnp.where(FEEDS, fed, 0), jnp.where(PROMPT_VALID, prompt, 0),
@@ -113,18 +113,19 @@ def mixed_attention_step(model, continuing: bool, paged: bool, *, kept: bool = F
                               continuing=continuing,
                               tables=tables_of(model, params, cache, [3, 0]) if paged else None),
             method=CausalTransformer.states_and_logits_at)
-        if kept:
-            return cache, mixed["cache"]
-        written = [{name: (layer[name][:2], layer[name][3, :4]) for name in ("cached_key", "cached_value")}
-                   for layer in attention_caches(model, params, mixed["cache"])]
+        before, after = (attention_caches(model, params, held) for held in (cache, mixed["cache"]))
+        written = [{name: (layer[name][:2], layer[name][3, :4], layer[name][2] - prior[name][2])
+                    for name in ("cached_key", "cached_value")}
+                   for layer, prior in zip(after, before, strict=True)]
         return {"decoded": logits[0, :2], "admitted": logits[0, 4],
+                "cursors": [layer["cache_index"].astype(float) for layer in after],
                 "written": [] if paged or model.kv_cache.quantized else written}
     return run
 
 
-def separate_attention_steps(model, paged: bool, *, kept: bool = False):
+def separate_attention_steps(model, paged: bool):
     """The same as a decode call over the rows and a prefill of row 3's prompt alone, as
-    `mixed_attention_step` reads it; with `kept`, their caches."""
+    `mixed_attention_step` reads it, row 2 moved by nothing."""
     def run(params, fed, prompt):
         cache = prefilled(model, params)
         decoded, stepped = model.apply({**params, "cache": cache}, jnp.where(FEEDS, fed, 0)[:, None],
@@ -132,14 +133,13 @@ def separate_attention_steps(model, paged: bool, *, kept: bool = False):
         alone, admitted = model.apply({**params, "cache": cache_of(model, params, 1)},
                                       jnp.where(PROMPT_VALID, prompt, 0)[None],
                                       attention_mask=PROMPT_VALID[None], decode=True, mutable=["cache"])
-        if kept:
-            return stepped["cache"], admitted["cache"]
-        written = [{name: (decoded_layer[name][:2], alone_layer[name][0, :4])
-                    for name in ("cached_key", "cached_value")}
-                   for decoded_layer, alone_layer in zip(attention_caches(model, params, stepped["cache"]),
-                                                         attention_caches(model, params, admitted["cache"]),
-                                                         strict=True)]
+        layers = list(zip(attention_caches(model, params, stepped["cache"]),
+                          attention_caches(model, params, admitted["cache"]), strict=True))
+        written = [{name: (rows[name][:2], one[name][0, :4], jnp.zeros_like(rows[name][2]))
+                    for name in ("cached_key", "cached_value")} for rows, one in layers]
         return {"decoded": decoded[:2, 0], "admitted": alone[0, -1],
+                "cursors": [jnp.concatenate([rows["cache_index"][:3], one["cache_index"]]).astype(float)
+                            for rows, one in layers],
                 "written": [] if paged or model.kv_cache.quantized else written}
     return run
 
@@ -173,20 +173,18 @@ def test_a_mixed_call_decodes_and_prefills_as_the_separate_calls_do(continuing, 
     from reference_error import assert_as_exact
 
     model = tiny(**featured(feature, **({"page_size": 4, "pages": ROWS * 4} if paged else {})))
-    draw = attention_draw(model)
-    params = draw(0)[0]
-    before, mixed = jax.jit(mixed_attention_step(model, continuing, paged, kept=True))(*draw(0))
-    layers = zip(attention_caches(model, params, mixed), attention_caches(model, params, before), strict=True)
-    for attention, prior in layers:
-        np.testing.assert_array_equal(attention["cache_index"], [4, 6, 0, 4])
-        if not (paged or model.kv_cache.quantized):
-            for name in ("cached_key", "cached_value"):
-                np.testing.assert_array_equal(attention[name][2], prior[name][2])
+
+    def exact(outcome, _):
+        for cursors in outcome["cursors"]:
+            np.testing.assert_array_equal(cursors, [4, 6, 0, 4])
+        for *_, moved in (kept for written in outcome["written"] for kept in written.values()):
+            assert not np.any(np.asarray(moved))
+
     assert_as_exact(jax.jit(mixed_attention_step(model, continuing, paged)),
-                    dew_path(jax.jit(separate_attention_steps(model, paged))), draw,
+                    dew_path(jax.jit(separate_attention_steps(model, paged))), attention_draw(model),
                     f"a mixed call under {feature} against its separate calls",
                     seeds=MIXED_SEEDS[feature],
-                    truth_fn=separate_attention_steps(float64_twin(model), paged))
+                    truth_fn=separate_attention_steps(float64_twin(model), paged), held=exact)
 
 
 RECURRENT = {
@@ -264,12 +262,13 @@ def seated(cache, rows: dict):
 
 
 def stepped_after(model, params, logits, cache, following):
-    """A step's outcome: its logits, the cache's every floating leaf, and the logits of the step after it
-    feeding `following` to the rows `FOLLOWING` names, from that cache."""
+    """A step's outcome: its logits, the cache's every leaf (a count or a flag as the float that holds it
+    exactly), and the logits of the step after it feeding `following` to the rows `FOLLOWING` names, from
+    that cache."""
     after, _ = model.apply({**params, "cache": cache}, following[:, None], attention_mask=FOLLOWING[:, None],
                            decode=True, mutable=["cache"])
-    state = {jax.tree_util.keystr(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(cache)
-             if jnp.issubdtype(leaf.dtype, jnp.floating)}
+    state = {jax.tree_util.keystr(path): leaf if jnp.issubdtype(leaf.dtype, jnp.floating)
+             else leaf.astype(float) for path, leaf in jax.tree_util.tree_leaves_with_path(cache)}
     return {"logits": logits, "next": after[jnp.flatnonzero(FOLLOWING, size=3), 0], "state": state}
 
 
@@ -280,9 +279,15 @@ def history_cache(model, params, history):
     return held["cache"]
 
 
-def mixed_state_step(model, *, kept: bool = False):
-    """The mixed call over the rows (`ADMITTED`), as `stepped_after` reads it; with `kept`, the rows' cache
-    before it and after it, one program's."""
+def idle_moved(before, after):
+    """What the rows a step leaves idle (1 and 3) moved by between its caches `before` and `after`."""
+    return jax.tree.map(lambda prior, leaf: leaf.astype(float) - prior.astype(float),
+                        rows_of(before, [1, 3]), rows_of(after, [1, 3]))
+
+
+def mixed_state_step(model):
+    """The mixed call over the rows (`ADMITTED`), as `stepped_after` reads it, with what the idle rows moved
+    by (`idle_moved`)."""
     def run(params, history, fed, pieces, following):
         cache = history_cache(model, params, history)
         tokens = jnp.concatenate([jnp.where(FEEDING, fed, 0), pieces.reshape(-1),
@@ -292,14 +297,15 @@ def mixed_state_step(model, *, kept: bool = False):
         (_, logits), held = model.apply(
             {**params, "cache": cache}, tokens, picked, coordinates=coordinates(valid.shape, valid=valid),
             decode=True, mutable=["cache"], admitted=ADMITTED, method=CausalTransformer.states_and_logits_at)
-        return (cache, held["cache"]) if kept else stepped_after(model, params, logits[0], held["cache"],
-                                                                  following)
+        return {**stepped_after(model, params, logits[0], held["cache"], following),
+                "idle": idle_moved(cache, held["cache"])}
     return run
 
 
-def separate_state_steps(model, *, kept: bool = False):
+def separate_state_steps(model):
     """The same step as its separate calls: the rows' decode call, row 2's prompt over a fresh row and row
-    4's over its own, each written to its row; as `stepped_after` reads it, or with `kept` its cache."""
+    4's over its own, each written to its row; as `mixed_state_step` reads it, the idle rows moved by
+    nothing."""
     def run(params, history, fed, pieces, following):
         cache = history_cache(model, params, history)
         decoded, stepped = model.apply({**params, "cache": cache}, fed[:, None],
@@ -310,7 +316,8 @@ def separate_state_steps(model, *, kept: bool = False):
                                     attention_mask=PIECE_VALID[1][None], decode=True, mutable=["cache"])
         composed = seated(stepped["cache"], {4: carried["cache"], 2: opened["cache"]})
         logits = jnp.stack([decoded[0, 0], continued[0, -1], fresh[0, -1]])
-        return composed if kept else stepped_after(model, params, logits, composed, following)
+        return {**stepped_after(model, params, logits, composed, following),
+                "idle": jax.tree.map(jnp.zeros_like, idle_moved(cache, composed))}
     return run
 
 
@@ -489,31 +496,24 @@ def state_draw(model, *block: int):
 def test_a_recurrent_mixed_call_continues_each_rows_state_as_its_separate_calls_do(kind):
     """One mixed call over five rows (`ADMITTED`): row 0 decoding its seventh token, row 1 idle over five,
     row 4's second piece continuing the state and convolution history its first left, row 2's fresh
-    prompt in the slot a former occupant's four tokens left, and a padding piece. Its logits, every
-    floating leaf of its cache (each row's, the idle rows' among them) and the logits of the next step from
-    that cache are check 1's against the separate calls' (the rows' decode call, row 2's prompt over a fresh
-    row and row 4's over its own, each written to its row: Dew's own path), the truth those calls in
-    float64; each row's count is theirs exactly, and the idle rows' cache leaves are as the history left
-    them in the same program, bit for bit."""
+    prompt in the slot a former occupant's four tokens left, and a padding piece. Its logits, every leaf of
+    its cache (each row's, the idle rows' among them) and the logits of the next step from that cache are
+    check 1's against the separate calls' (the rows' decode call, row 2's prompt over a fresh row and row 4's
+    over its own, each written to its row: Dew's own path), the truth those calls in float64; each row's
+    count is theirs exactly, and the idle rows' leaves are as the history left them, bit for bit."""
     from arm_forms import dew_path
     from model_support import float64_twin
     from reference_error import assert_as_exact
 
     model = recurrent(kind)
     assert model.mixed_admission_refusal() is None
-    draw = state_draw(model)
-    (before, held), apart = (jax.jit(step(model, kept=True))(*draw(0)) for step in (mixed_state_step,
-                                                                                    separate_state_steps))
-    idle, untouched = (rows_of(cache, [1, 3]) for cache in (held, before))
-    for (path, leaf), other in zip(jax.tree_util.tree_leaves_with_path(held), jax.tree.leaves(apart),
-                                   strict=True):
-        if not jnp.issubdtype(leaf.dtype, jnp.floating):
-            np.testing.assert_array_equal(leaf, other, err_msg=jax.tree_util.keystr(path))
-    for (path, leaf), prior in zip(jax.tree_util.tree_leaves_with_path(idle), jax.tree.leaves(untouched),
-                                   strict=True):
-        np.testing.assert_array_equal(leaf, prior, err_msg=jax.tree_util.keystr(path))
-    assert_as_exact(jax.jit(mixed_state_step(model)), dew_path(jax.jit(separate_state_steps(model))), draw,
-                    f"{kind}'s mixed call against its separate calls", seeds=STATE_SEEDS,
-                    truth_fn=separate_state_steps(float64_twin(model)))
+
+    def exact(outcome, _):
+        for path, moved in jax.tree_util.tree_leaves_with_path(outcome["idle"]):
+            assert not np.any(np.asarray(moved)), jax.tree_util.keystr(path)
+
+    assert_as_exact(jax.jit(mixed_state_step(model)), dew_path(jax.jit(separate_state_steps(model))),
+                    state_draw(model), f"{kind}'s mixed call against its separate calls", seeds=STATE_SEEDS,
+                    truth_fn=separate_state_steps(float64_twin(model)), held=exact)
 
 

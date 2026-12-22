@@ -81,12 +81,13 @@ def test_a_gated_delta_net_on_fla_matches_it_on_xla(dtype):
     layer = GatedDeltaNet(emb_features=64, num_k_heads=1, num_v_heads=2, head_k_dim=64, head_v_dim=64,
                           dtype=dtype)
     wide = layer.clone(dtype=jnp.float64)
+    initialized = jax.jit(layer.init)
 
     def draw(seed):
         keys = drawn_keys(23, seed, 3)
         x = jax.random.normal(keys[0], (2, 72, 64)).astype(dtype)
         with row_names_port("gated_delta_rule", "fla", port=False):
-            params = nn.unbox(layer.init(keys[1], x))
+            params = nn.unbox(initialized(keys[1], x))
         return params, x, jax.random.normal(keys[2], x.shape).astype(dtype)
 
     def on(module, *, port: bool):

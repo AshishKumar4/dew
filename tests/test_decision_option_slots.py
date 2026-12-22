@@ -18,7 +18,7 @@ import pytest
 from decision_support import decision_windows
 from flax import linen as nn
 from model_support import attending
-from reference_error import assert_as_exact, widened, with_gradients
+from reference_error import assert_as_exact, dew_path, widened, with_gradients
 
 from dew.batch import VALID_ROWS, part, thaw
 from dew.data.text import ByteTokenizer
@@ -168,7 +168,8 @@ def test_a_ragged_batch_trains_on_compacted_options_as_on_the_grid():
 
     on_grid = scored(objective, grid)
     # A leaf zero by algebra cancels in its sum, which the check sizes by the terms it adds (`terms`).
-    assert_as_exact(scored(objective, compact), on_grid, draw, "compacted options logits and gradients",
+    assert_as_exact(scored(objective, compact), dew_path(on_grid), draw,
+                    "compacted options logits and gradients",
                     seeds=OPTION_SEEDS, truth_fn=on_grid, terms=True)
 
 

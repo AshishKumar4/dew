@@ -989,6 +989,7 @@ def test_trained_experts_on_an_expert_mesh_compute_and_learn_as_their_merged_ban
 
     adapted, merged, wide = (stepped(model) for model in (
         adapter.model, decoder.model, decoder.model.clone(dtype=jnp.float64)))
+    drawn_adapted, drawn_merged = jax.jit(adapter.model.apply), jax.jit(decoder.model.apply)
 
     def banked(run, variables, tokens):
         """The step's logits and the gradients of the trained experts, their rows of the merged banks'."""
@@ -1001,7 +1002,7 @@ def test_trained_experts_on_an_expert_mesh_compute_and_learn_as_their_merged_ban
         with jax.set_mesh(mesh):
             (_, logits), learned = adapted(variables["params"], rest, tokens)
             with inference_exchanges():
-                drawn = jax.jit(adapter.model.apply)(variables, tokens)
+                drawn = drawn_adapted(variables, tokens)
         return {"logits": np.asarray(logits), "drawn": np.asarray(drawn),
                 **{gate[0]: _leaf(learned, (*gate, lora.KEPT_EXPERTS)) for gate in gates}}
 
@@ -1009,7 +1010,7 @@ def test_trained_experts_on_an_expert_mesh_compute_and_learn_as_their_merged_ban
         with jax.set_mesh(mesh):
             stepped_whole = banked(merged, whole, tokens)
             with inference_exchanges():
-                drawn = jax.jit(decoder.model.apply)(whole, tokens)
+                drawn = drawn_merged(whole, tokens)
         return {**stepped_whole, "drawn": np.asarray(drawn)}
 
     def truth(variables, whole, tokens):
