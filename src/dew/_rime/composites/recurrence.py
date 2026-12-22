@@ -9,9 +9,6 @@ from jax import lax
 from .common import CompositeOut, _emit, _silu_f32, _take_optional
 
 
-# 5. Recurrence (GDN / KDA / SSD) & Causal Depthwise Conv1D (8 composites)
-# ---------------------------------------------------------------------------
-
 def _step_update_f32(h: jax.Array, q: jax.Array, k: jax.Array, v: jax.Array,
                      g: jax.Array | None, beta: jax.Array | None, skip: jax.Array | None,
                      *, decay: str, delta_rule: bool) -> tuple[jax.Array, jax.Array]:

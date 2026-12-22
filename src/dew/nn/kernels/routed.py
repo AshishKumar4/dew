@@ -85,7 +85,7 @@ RIME_ROUTED_SUPPORTS: tuple[Requirement[RoutedCase], ...] = (
                 row=INHERENT),
     Requirement('rime_dtypes', lambda case: case.rime_fits,
                 "rime.gather_row requires matching rows, initial/against, and output dtypes",
-                row=INHERENT),
+                row=INHERENT, kind='handoff'),
 )
 
 ROUTED: Op[RoutedCase] = Op(
