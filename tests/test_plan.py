@@ -706,7 +706,7 @@ def test_a_swiglu_feed_forward_offers_its_gated_product_and_a_short_room_lowers_
 
     def step(retained: tuple[str, ...]):
         def loss(weights, x):
-            return layer.apply(weights, rows_of(x)).astype(jnp.float32).sum()
+            return jnp.asarray(layer.apply(weights, rows_of(x)), jnp.float32).sum()
         with recomputing((), retained=retained):
             return jax.make_jaxpr(jax.grad(loss))(params, rows).jaxpr
 

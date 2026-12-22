@@ -27,7 +27,6 @@ from dew.algebra.forms import aval, meshed, softmax_stopped, typed
 from dew.nn import programs
 from dew.nn.derivative_kinds import marked_call_p, stated_operation
 from dew.nn.precision_values import dtype_lossless_in
-from dew.nn.residuals import offered_p
 from dew.nn.programs import (
     SCALAR_FOLDED,
     bound,
@@ -39,6 +38,7 @@ from dew.nn.programs import (
     ordered_reshape,
     own_preset,
 )
+from dew.nn.residuals import offered_p
 
 
 def canonical(closed: jcore.Jaxpr) -> jcore.Jaxpr:
