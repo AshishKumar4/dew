@@ -188,87 +188,78 @@ def _while_const_and_kept_carry(equation: jcore.JaxprEqn, body: jcore.Jaxpr) -> 
     cond_jaxpr = equation.params["cond_jaxpr"].jaxpr
     body_jaxpr = equation.params["body_jaxpr"].jaxpr
     carry_start = cond_n + body_n
-    pairs: list[tuple[int, int]] = []
+    kept = [k for k in range(len(equation.invars) - carry_start)
+            if body_jaxpr.outvars[k] is body_jaxpr.invars[body_n + k]]
     if body is cond_jaxpr:
-        pairs.extend((i, i) for i in range(cond_n))
-        for k in range(len(equation.invars) - carry_start):
-            if body_jaxpr.outvars[k] is body_jaxpr.invars[body_n + k]:
-                pairs.append((carry_start + k, cond_n + k))
-    elif body is body_jaxpr:
-        pairs.extend((cond_n + i, i) for i in range(body_n))
-        for k in range(len(equation.invars) - carry_start):
-            if body_jaxpr.outvars[k] is body_jaxpr.invars[body_n + k]:
-                pairs.append((carry_start + k, body_n + k))
-    return pairs
+        return [*((i, i) for i in range(cond_n)), *((carry_start + k, cond_n + k) for k in kept)]
+    if body is body_jaxpr:
+        return [*((cond_n + i, i) for i in range(body_n)), *((carry_start + k, body_n + k) for k in kept)]
+    return []
+
+
+def _inner_settled_bindings(equation: jcore.JaxprEqn, operands: Sequence[jcore.Var | None]
+                            ) -> list[tuple[jcore.Jaxpr, dict[int, jcore.Var]]]:
+    """Sub-bodies of `equation` and `{id(inner_var): outer_var}` maps for settled provenance walking."""
+    from jax._src import shard_map
+
+    from dew.nn.programs import is_inlined_call, scan_counts
+
+    prim = equation.primitive
+    if prim is shard_map.shard_map_p:
+        whole = jax.sharding.PartitionSpec()
+        body = equation.params["jaxpr"]
+        mapping = {id(var): atom for var, atom, spec in zip(body.invars, operands,
+                                                            equation.params["in_specs"], strict=True)
+                   if atom is not None and spec == whole}
+        return [(body, mapping)] if mapping else []
+    if prim is jax.lax.scan_p:
+        body = equation.params["jaxpr"].jaxpr
+        num_consts, _ = scan_counts(equation)
+        mapping = {id(var): atom for var, atom in zip(body.invars[:num_consts],
+                                                      operands[:num_consts], strict=True)
+                   if atom is not None}
+        return [(body, mapping)] if mapping else []
+    if prim is jax.lax.cond_p:
+        return [(branch.jaxpr, mapping) for branch in equation.params["branches"]
+                if (mapping := {id(var): atom for var, atom in zip(branch.jaxpr.invars, operands[1:],
+                                                                   strict=True)
+                                if atom is not None})]
+    if prim is jax.lax.while_p:
+        return [(body, mapping) for key in ("cond_jaxpr", "body_jaxpr")
+                if (body := equation.params[key].jaxpr)
+                and (mapping := {id(body.invars[bi]): op
+                                 for oi, bi in _while_const_and_kept_carry(equation, body)
+                                 if (op := operands[oi]) is not None})]
+    if not is_inlined_call(prim):
+        return []
+    bodies = list(jcore.jaxprs_in_params(equation.params))
+    if len(bodies) != 1:
+        return []
+    body = bodies[0]
+    if len(operands) == len(body.invars):
+        invars = body.invars
+    elif len(operands) == len(body.constvars) + len(body.invars):
+        invars = [*body.constvars, *body.invars]
+    else:
+        return []
+    mapping = {id(var): atom for var, atom in zip(invars, operands, strict=True) if atom is not None}
+    return [(body, mapping)] if mapping else []
 
 
 def settled_vars(jaxpr: jcore.Jaxpr, initial: frozenset[jcore.Var] = frozenset()) -> frozenset[jcore.Var]:
     """Outer `jcore.Var`s of `jaxpr` recorded as settled (`derivatives.marked` -> `settled`) on any marked
     span or nested call/map/control-flow reading them directly, plus bidirectional same-bytes views/moves
     (`reshape`/`squeeze`/`broadcast_in_dim`/`slice` over size-1 axes and metadata moves, row 17550)."""
-    from jax._src import shard_map
-
     from dew.nn import derivative_kinds
-    from dew.nn.programs import is_inlined_call, scan_counts
 
-    whole = jax.sharding.PartitionSpec()
     found: set[jcore.Var] = set(initial)
-
-    def inner_bindings(equation: jcore.JaxprEqn, operands: Sequence[jcore.Var | None]
-                       ) -> list[tuple[jcore.Jaxpr, dict[int, jcore.Var]]]:
-        prim = equation.primitive
-        if prim is shard_map.shard_map_p:
-            body = equation.params["jaxpr"]
-            specs = equation.params["in_specs"]
-            mapping = {id(var): atom for var, atom, spec in zip(body.invars, operands, specs, strict=True)
-                       if atom is not None and spec == whole}
-            return [(body, mapping)] if mapping else []
-        if prim is jax.lax.scan_p:
-            body = equation.params["jaxpr"].jaxpr
-            num_consts, _ = scan_counts(equation)
-            mapping = {id(var): atom for var, atom in zip(body.invars[:num_consts],
-                                                          operands[:num_consts], strict=True)
-                       if atom is not None}
-            return [(body, mapping)] if mapping else []
-        if prim is jax.lax.cond_p:
-            out = []
-            for branch in equation.params["branches"]:
-                body = branch.jaxpr
-                mapping = {id(var): atom for var, atom in zip(body.invars, operands[1:], strict=True)
-                           if atom is not None}
-                if mapping:
-                    out.append((body, mapping))
-            return out
-        if prim is jax.lax.while_p:
-            out = []
-            for key in ("cond_jaxpr", "body_jaxpr"):
-                body = equation.params[key].jaxpr
-                mapping = {id(body.invars[bi]): op for oi, bi in _while_const_and_kept_carry(equation, body)
-                           if (op := operands[oi]) is not None}
-                if mapping:
-                    out.append((body, mapping))
-            return out
-        if not is_inlined_call(prim):
-            return []
-        bodies = list(jcore.jaxprs_in_params(equation.params))
-        if len(bodies) != 1:
-            return []
-        body = bodies[0]
-        if len(operands) == len(body.invars):
-            invars = body.invars
-        elif len(operands) == len(body.constvars) + len(body.invars):
-            invars = [*body.constvars, *body.invars]
-        else:
-            return []
-        mapping = {id(var): atom for var, atom in zip(invars, operands, strict=True) if atom is not None}
-        return [(body, mapping)] if mapping else []
 
     def collect(equation: jcore.JaxprEqn, operands: Sequence[jcore.Var | None]) -> None:
         if equation.primitive is derivative_kinds.marked_call_p:
             for place in equation.params.get("settled", ()):
                 if place < len(operands) and (var := operands[place]) is not None:
                     found.add(var)
-        for body, mapping in inner_bindings(equation, operands):
+        for body, mapping in _inner_settled_bindings(equation, operands):
             for inner in body.eqns:
                 if (_is_settled_alias(inner) and isinstance(src := inner.invars[0], jcore.Var)
                         and (mapped := mapping.get(id(src))) is not None):

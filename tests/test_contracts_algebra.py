@@ -439,6 +439,8 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
                  if each.opcode == "custom-call"]
         count = sum(bool(attrs.get(compiling.SETTLED)) for _, attrs in calls)
         if is_settled and count == 0:
+            from jax.extend import core as jcore
+
             from dew.algebra import fusion, shards
 
             def bare_fn(a, b):
@@ -456,7 +458,8 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
             bcalls = [(e.custom_call_target, dict(e.frontend_attributes.map))
                       for c in hlo.walk(bmod).computations for e in c.instructions
                       if e.opcode == "custom-call"]
-            oeqs = [(e.primitive.name, [v in s1 for v in e.invars]) for e in opened.eqns]
+            oeqs = [(e.primitive.name, [isinstance(v, jcore.Var) and v in s1 for v in e.invars])
+                    for e in opened.eqns]
             raise AssertionError(
                 f"calls={calls} bare={bcalls} s0={len(s0)} s1={len(s1)} oeqs={oeqs}")
         return count
