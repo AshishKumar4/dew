@@ -346,14 +346,20 @@ def compact_selected_entries(picked, scores, firsts, kept: int) -> tuple[jax.Arr
 
 
 def merge_top_k_windows(best_scores, best_valid, best_firsts, chunk_scores, chunk_valid, chunk_firsts,
-                        kept: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+                        kept: int, *, return_rejected: bool = False) -> tuple[jax.Array, ...]:
     """Merge running top-`kept` winners (in ascending window-index order) with a subsequent window chunk
-    `[B, Q, C]` under exact IEEE totalOrder with lower-index tie-breaking (`top_k_chosen`)."""
+    `[B, Q, C]` under exact IEEE totalOrder with lower-index tie-breaking (`top_k_chosen`); with
+    `return_rejected=True`, also return the largest rejected valid score `[B, Q]` (`-inf` if none)."""
     all_scores = jnp.concatenate([best_scores, chunk_scores], axis=-1)
     all_valid = jnp.concatenate([best_valid, chunk_valid], axis=-1)
     all_firsts = jnp.concatenate([best_firsts, chunk_firsts], axis=-1)
     picked = top_k_chosen(all_scores, all_valid, kept) != 0
-    return compact_selected_entries(picked, all_scores, all_firsts, kept)
+    out_scores, out_valid, out_firsts = compact_selected_entries(picked, all_scores, all_firsts, kept)
+    if not return_rejected:
+        return out_scores, out_valid, out_firsts
+    rejected_max = jnp.max(
+        jnp.where(all_valid & ~picked, all_scores, jnp.asarray(-jnp.inf, all_scores.dtype)), axis=-1)
+    return out_scores, out_valid, out_firsts, rejected_max
 
 
 def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
@@ -379,27 +385,44 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
 
 def _packed_slots_xla(slots, count, keys: int, documents: tuple[jax.Array, jax.Array]) -> jax.Array:
     """Pack each query's distinct kept cache `slots` `[B, Q, K]` (first `count` `[B, Q]` live) filtered by
-    `documents` `([B, Q], [B, keys])` directly into `[B, W, Q]` `int32` words in XLA."""
+    `documents` `([B, Q], [B, keys])` directly into `[B, W, Q]` `int32` words in XLA, preserving both batch
+    and query sharding on Explicit meshes."""
+    from dew.mesh import explicit_placement, spec_partitions
     from dew.nn.kernels.templates.attention import bits_words
 
-    batch, queries, kept = slots.shape
+    _, _, kept = slots.shape
     words = bits_words(keys)
     q_ids, k_ids = documents
     at = jnp.arange(kept, dtype=jnp.int32)[None, None, :]
     safe = jnp.clip(slots, 0, max(keys - 1, 0))
-    key_doc = jnp.take_along_axis(k_ids, safe.reshape(batch, queries * kept), axis=1).reshape(
-        batch, queries, kept)
+    placed = explicit_placement(jax.typeof(safe))
+    parts = None if placed is None else spec_partitions(placed.spec, 3)
+    row_spec = None if parts is None else P(*parts[1:])
+    key_doc = jax.vmap(lambda ids, row_safe: ids.at[row_safe].get(out_sharding=row_spec))(k_ids, safe)
     live = ((at < count[..., None]) & (slots >= 0) & (slots < keys)
             & (key_doc == q_ids[..., None]) & (key_doc != 0))
     word_idx = jnp.where(live, safe // 32, words)
     bit = jnp.where(live, jax.lax.shift_left(jnp.uint32(1), (safe % 32).astype(jnp.uint32)), jnp.uint32(0))
-
-    def pack_row(w_idx, b_val):
-        q_idx = jnp.broadcast_to(jnp.arange(queries, dtype=jnp.int32)[:, None], w_idx.shape)
-        return jnp.zeros((words, queries), jnp.uint32).at[w_idx, q_idx].add(b_val, mode="drop")
-
-    packed = jax.vmap(pack_row)(word_idx, bit)
+    acc_sh = None if placed is None or parts is None else jax.sharding.NamedSharding(
+        placed.mesh, P(parts[0], parts[1], None))
+    zeros = (jnp.zeros((*word_idx.shape[:2], words), jnp.uint32) if acc_sh is None
+             else jax.lax.broadcast_in_dim(jnp.zeros((), jnp.uint32), (*word_idx.shape[:2], words), (),
+                                           out_sharding=acc_sh))
+    packed = jax.vmap(
+        jax.vmap(lambda acc, w_idx, b_val: acc.at[w_idx].add(b_val, mode="drop"), out_axes=1)
+    )(zeros, word_idx, bit)
     return jax.lax.bitcast_convert_type(packed, jnp.int32)
+
+
+def _shard_pack(pack_local: Callable, lead, operands: tuple,
+                specs_of: Callable[[str | None, str | None], tuple]) -> jax.Array:
+    """Shared row/query placement boundary for `[B, Q, ...] -> [B, W, Q]` selection packers (`selected_bits`
+    and `selected_slot_bits`, row 19557): Auto axes via `manual_map`, Explicit axes directly."""
+    if not automatic_axes():
+        return pack_local(lead, *operands)
+    batch, queries = rows_on_mesh(lead)
+    specs = (P(batch, queries, None), *specs_of(batch, queries))
+    return manual_map(pack_local, specs, P(batch, None, queries))(lead, *operands)
 
 
 def selected_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.Array]) -> KeyBits:
@@ -415,15 +438,10 @@ def selected_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.
     def local(s_l, c_l, q_l, k_l):
         return pack(s_l, c_l, keys, (q_l, k_l))
 
-    if not automatic_axes():
-        words = (local(slots, count, q_ids, k_ids) if launched
-                 else row_shards(local, slots, count, q_ids, k_ids))
-        return KeyBits(jax.lax.stop_gradient(words), documented=True)
-    batch, queries = rows_on_mesh(slots)
-    by_query, by_key = P(batch, queries), P(batch, None)
-    words = manual_map(
-        local, (P(batch, queries, None), by_query, by_query, by_key), P(batch, None, queries),
-    )(slots, count, q_ids, k_ids)
+    words = _shard_pack(
+        local, slots, (count, q_ids, k_ids),
+        lambda batch, queries: (P(batch, queries), P(batch, queries), P(batch, None)),
+    )
     return KeyBits(jax.lax.stop_gradient(words), documented=True)
 
 
@@ -452,25 +470,23 @@ def rows_mapped[R](local: Callable[..., R], *operands) -> R:
 
 def _packed_on_shards(pack: Callable, chosen, groups, own, documents):
     """`pack`'s words (`packed_bits`, `_packed_xla`) of a selection (`selected_bits`' operands) on each shard
-    of its rows where a mesh's automatic axes are active, its batch and queries split as they lie on Explicit
-    and Auto axes alike (`sharding.rows_on_mesh`), the one map over them, its words `[B, W, Q]` placed as its
-    queries are, the keys' entries and ids whole on each (every query reads every key's); the call's own
-    arrays where none is."""
+    of its rows and queries via `_shard_pack`."""
     rows = chosen.shape[0]
     ids = () if documents is None else (documents[0], _laid_keys(documents[1], rows, 0))
-    operands = (chosen, _laid_keys(groups, rows, -1), *(() if own is None else (own,)), *ids)
+    operands = (_laid_keys(groups, rows, -1), *(() if own is None else (own,)), *ids)
 
     def local(chosen, entry, *rest):
         mine, ids = (None, rest) if own is None else (rest[0], rest[1:])
         return pack(chosen, entry, mine, ids or None)
 
-    if not automatic_axes():
-        return local(*operands)
-    batch, queries = rows_on_mesh(chosen)
-    by_query, by_key = P(batch, queries), P(batch, None)
-    specs = (P(batch, queries, None), by_key, *(() if own is None else (P(batch, queries, None),)),
-             *(() if documents is None else (by_query, by_key)))
-    return manual_map(local, specs, P(batch, None, queries))(*operands)
+    return _shard_pack(
+        local, chosen, operands,
+        lambda batch, queries: (
+            P(batch, None),
+            *(() if own is None else (P(batch, queries, None),)),
+            *(() if documents is None else (P(batch, queries), P(batch, None))),
+        ),
+    )
 
 
 def _packed_xla(chosen, entry, own=None, documents=None):

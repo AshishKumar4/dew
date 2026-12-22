@@ -475,78 +475,162 @@ def _chunk_firsts(firsts: jax.Array | PagedEntries | None, offset: jax.Array | i
     return jnp.where(in_bounds, taken, jnp.int32(-1))
 
 
+def _obs_bounds(best_s, best_v, next_s, max_s, zero_gap, max_agr, score_dtype
+                ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Build bounded `[B, Q]` margin statistics `(kept_min, rejected_max, max_score, zero_gap, max_agreement)`
+    for `mla.sow_selection_bounds` without materializing or impersonating raw score/agreement tables
+    (row 19555)."""
+    kept_min = jnp.min(jnp.where(best_v, best_s, jnp.asarray(jnp.inf, score_dtype)), axis=-1)
+    return kept_min, next_s, max_s, zero_gap, max_agr
+
+
+def _chunk_obs_stats(c_scores, c_agr, comp, score_dtype) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Per-chunk `(max_score, zero_gap, max_agr)` `[B, Q]` from scores `[B, Q, C]` and agreements
+    `[B, Q, H, C]`."""
+    max_s = jnp.max(jnp.where(comp, jnp.abs(c_scores), jnp.asarray(0.0, score_dtype)), axis=-1)
+    agr_max = jnp.max(c_agr, axis=-2)
+    agr_abs = jnp.max(jnp.abs(c_agr), axis=-2)
+    zero_gap = jnp.min(jnp.where(comp & (c_scores == 0), jnp.abs(agr_max),
+                                 jnp.asarray(jnp.inf, score_dtype)), axis=-1)
+    max_agr = jnp.max(jnp.where(comp, agr_abs, jnp.asarray(0.0, score_dtype)), axis=-1)
+    return max_s, zero_gap, max_agr
+
+
+def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, indexer: QSAIndexer, *,
+                        total: int, chunk: int, observing: bool) -> tuple[jax.Array, ...]:
+    """Per-shard bounded live-window ranking (`_windows_winners`): returns `(win_f, win_c)` or, when
+    `observing`, `(win_f, win_c, kept_min, rejected_max, max_score, zero_gap, max_agreement)` (`[B, Q]`)."""
+    ratio, kept = spec.indexer_compress_ratio, spec.blocks
+    b_l, q_len = place_l.shape
+    score_dtype = at_least_fp32(q_l.dtype)
+    live_l = jnp.maximum(jnp.int32(0), (jnp.max(place_l, axis=1) + 1) // ratio)
+    max_live = jnp.minimum(jnp.max(live_l), jnp.int32(total))
+
+    def complete_of(c_firsts):
+        first = c_firsts[:, None, :]
+        opened = first - start_l[..., None]
+        return ((place_l >= 0)[..., None] & (first >= 0) & (opened >= 0) & (opened % ratio == 0)
+                & (first + ratio <= place_l[..., None] + 1))
+
+    def finish(best_s, best_v, best_f, next_s, max_s, zero_gap, max_agr):
+        win_c = jnp.sum(best_v, axis=-1, dtype=jnp.int32)
+        if not observing:
+            return best_f, win_c
+        return best_f, win_c, *_obs_bounds(best_s, best_v, next_s, max_s, zero_gap, max_agr, score_dtype)
+
+    def short_path():
+        span = min(total, kept)
+        c_firsts = _chunk_firsts(firsts_l, 0, span, total, live_l, ratio)
+        comp = complete_of(c_firsts)
+        if observing:
+            c_scores, c_agr = _scores(spec, q_l, blocks_l, indexer, live=live_l, offset=0, window_count=span)
+            assert c_agr is not None
+            max_s, zero_gap, max_agr = _chunk_obs_stats(c_scores, c_agr, comp, score_dtype)
+        else:
+            c_scores = jnp.zeros(comp.shape, score_dtype)
+            max_s = jnp.zeros((b_l, q_len), score_dtype)
+            zero_gap = jnp.full((b_l, q_len), jnp.inf, score_dtype)
+            max_agr = jnp.zeros((b_l, q_len), score_dtype)
+        best_s, valid, win_f = compact_selected_entries(
+            comp, c_scores, jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
+        return finish(best_s, valid, win_f, jnp.full((b_l, q_len), -jnp.inf, score_dtype),
+                      max_s, zero_gap, max_agr)
+
+    def scored_path():
+        if total <= chunk:
+            c_scores, c_agr = _scores(spec, q_l, blocks_l, indexer, live=live_l)
+            c_firsts = _chunk_firsts(firsts_l, 0, total, total, live_l, ratio)
+            comp = complete_of(c_firsts)
+            picked = top_k_chosen(c_scores, comp, kept) != 0
+            best_s, valid, win_f = compact_selected_entries(
+                picked, c_scores, jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
+            if observing:
+                assert c_agr is not None
+                next_s = jnp.max(
+                    jnp.where(comp & ~picked, c_scores, jnp.asarray(-jnp.inf, score_dtype)), axis=-1)
+                max_s, zero_gap, max_agr = _chunk_obs_stats(c_scores, c_agr, comp, score_dtype)
+            else:
+                next_s = jnp.full((b_l, q_len), -jnp.inf, score_dtype)
+                max_s = jnp.zeros((b_l, q_len), score_dtype)
+                zero_gap = jnp.full((b_l, q_len), jnp.inf, score_dtype)
+                max_agr = jnp.zeros((b_l, q_len), score_dtype)
+            return finish(best_s, valid, win_f, next_s, max_s, zero_gap, max_agr)
+
+        init = (
+            jnp.int32(0), jnp.zeros((b_l, q_len, kept), score_dtype),
+            jnp.zeros((b_l, q_len, kept), jnp.bool_), jnp.full((b_l, q_len, kept), -1, jnp.int32),
+            jnp.full((b_l, q_len), -jnp.inf, score_dtype), jnp.zeros((b_l, q_len), score_dtype),
+            jnp.full((b_l, q_len), jnp.inf, score_dtype), jnp.zeros((b_l, q_len), score_dtype),
+        )
+
+        def body(carry):
+            off, best_s, best_v, best_f, next_s, max_s, zero_gap, max_agr = carry
+            c_scores, c_agr = _scores(spec, q_l, blocks_l, indexer, live=live_l, offset=off,
+                                      window_count=chunk)
+            c_firsts = _chunk_firsts(firsts_l, off, chunk, total, live_l, ratio)
+            comp = complete_of(c_firsts)
+            if observing:
+                assert c_agr is not None
+                new_s, new_v, new_f, rej_s = merge_top_k_windows(
+                    best_s, best_v, best_f, c_scores, comp,
+                    jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept, return_rejected=True)
+                c_ms, c_zg, c_ma = _chunk_obs_stats(c_scores, c_agr, comp, score_dtype)
+                return (off + jnp.int32(chunk), new_s, new_v, new_f, jnp.maximum(next_s, rej_s),
+                        jnp.maximum(max_s, c_ms), jnp.minimum(zero_gap, c_zg), jnp.maximum(max_agr, c_ma))
+            new_s, new_v, new_f = merge_top_k_windows(
+                best_s, best_v, best_f, c_scores, comp,
+                jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
+            return off + jnp.int32(chunk), new_s, new_v, new_f, next_s, max_s, zero_gap, max_agr
+
+        _, final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma = jax.lax.while_loop(
+            lambda c: c[0] < max_live, body, init)
+        return finish(final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma)
+
+    return jax.lax.cond(max_live <= kept, short_path, scored_path)
+
+
 def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
                      firsts: jax.Array | PagedEntries | None, start, place, indexer: QSAIndexer
                      ) -> tuple[jax.Array, jax.Array]:
     """Select up to `spec.blocks` winning window first slots `[B, Q, kept]` (ascending in slot order, `-1`
     past the count) and their counts `[B, Q]` over each row's live windows `[0, live[row])` without
-    allocating or ranking full table width (rows 19335, 19417). Runs per row-shard so each shard terminates
-    at its own `max(live)` with zero collectives."""
+    allocating or ranking full table width (rows 19335, 19417, 19555). Runs per row-shard so each shard
+    terminates at its own `max(live)` with zero collectives; when `SELECTIONS` is mutable, collects bounded
+    per-query margin statistics and sows them via `mla.sow_selection_bounds`."""
     from jax.experimental import pallas as pl
     from jax.sharding import PartitionSpec as P
 
     from .kernels.indexer_scores import KEYS
+    from .mla import sow_selection_bounds
 
-    ratio, kept = spec.indexer_compress_ratio, spec.blocks
+    kept = spec.blocks
     total = blocks.count if isinstance(blocks, PagedEntries) else blocks.shape[1]
     batch, queries = place.shape
+    observing = _is_observing(indexer)
     if total == 0 or kept == 0:
-        return jnp.full((batch, queries, kept), -1, jnp.int32), jnp.zeros((batch, queries), jnp.int32)
-    chunk = min(total, max(KEYS, min(TOP_K_TILE, 2 * pl.next_power_of_2(kept))))
-
-    def local(q_l, blocks_l, firsts_l, start_l, place_l):
-        b_l, q_len = place_l.shape
-        score_dtype = at_least_fp32(q_l.dtype)
-        live_l = jnp.maximum(jnp.int32(0), (jnp.max(place_l, axis=1) + 1) // ratio)
-        max_live = jnp.minimum(jnp.max(live_l), jnp.int32(total))
-
-        def complete_of(c_firsts):
-            first = c_firsts[:, None, :]
-            opened = first - start_l[..., None]
-            return ((place_l >= 0)[..., None] & (first >= 0) & (opened >= 0) & (opened % ratio == 0)
-                    & (first + ratio <= place_l[..., None] + 1))
-
-        def short_path():
-            span = min(total, kept)
-            c_firsts = _chunk_firsts(firsts_l, 0, span, total, live_l, ratio)
-            comp = complete_of(c_firsts)
-            _, valid, win_f = compact_selected_entries(
-                comp, jnp.zeros(comp.shape, score_dtype),
-                jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
-            return win_f, jnp.sum(valid, axis=-1, dtype=jnp.int32)
-
-        def scored_path():
-            if total <= chunk:
-                c_scores, _ = _scores(spec, q_l, blocks_l, indexer, live=live_l)
-                c_firsts = _chunk_firsts(firsts_l, 0, total, total, live_l, ratio)
-                comp = complete_of(c_firsts)
-                picked = top_k_chosen(c_scores, comp, kept) != 0
-                _, valid, win_f = compact_selected_entries(
-                    picked, c_scores, jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
-                return win_f, jnp.sum(valid, axis=-1, dtype=jnp.int32)
-
-            init = (
-                jnp.int32(0),
-                jnp.zeros((b_l, q_len, kept), score_dtype),
-                jnp.zeros((b_l, q_len, kept), jnp.bool_),
-                jnp.full((b_l, q_len, kept), -1, jnp.int32),
+        win_f = jnp.full((batch, queries, kept), -1, jnp.int32)
+        win_c = jnp.zeros((batch, queries), jnp.int32)
+        if observing:
+            score_dt = at_least_fp32(query.dtype)
+            sow_selection_bounds(
+                indexer,
+                jnp.full((batch, queries), jnp.inf, score_dt),
+                jnp.full((batch, queries), -jnp.inf, score_dt),
+                jnp.zeros((batch, queries), score_dt),
+                jnp.full((batch, queries), jnp.inf, score_dt),
+                jnp.zeros((batch, queries), score_dt),
             )
+        return win_f, win_c
+    chunk = min(total, max(KEYS, min(TOP_K_TILE, 2 * pl.next_power_of_2(kept))))
+    local = functools.partial(_rank_local_windows, spec, indexer=indexer, total=total, chunk=chunk,
+                              observing=observing)
 
-            def body(carry):
-                off, best_s, best_v, best_f = carry
-                c_scores, _ = _scores(spec, q_l, blocks_l, indexer, live=live_l, offset=off,
-                                      window_count=chunk)
-                c_firsts = _chunk_firsts(firsts_l, off, chunk, total, live_l, ratio)
-                comp = complete_of(c_firsts)
-                new_s, new_v, new_f = merge_top_k_windows(
-                    best_s, best_v, best_f, c_scores, comp,
-                    jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
-                return off + jnp.int32(chunk), new_s, new_v, new_f
-
-            _, _, final_v, final_f = jax.lax.while_loop(lambda c: c[0] < max_live, body, init)
-            return final_f, jnp.sum(final_v, axis=-1, dtype=jnp.int32)
-
-        return jax.lax.cond(max_live <= kept, short_path, scored_path)
+    def unpack(ranked: tuple[jax.Array, ...]) -> tuple[jax.Array, jax.Array]:
+        if observing:
+            win_f, win_c, *bounds = ranked
+            sow_selection_bounds(indexer, *bounds)
+            return win_f, win_c
+        return ranked[0], ranked[1]
 
     if automatic_axes():
         b_axis, q_axis = rows_on_mesh(query)
@@ -556,10 +640,12 @@ def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
         if placed is None or not placed.spec.partitions or placed.spec.partitions[0] is None:
             b_in = blocks.ungrouped() if isinstance(blocks, PagedEntries) else blocks
             f_in = firsts.ungrouped() if isinstance(firsts, PagedEntries) else firsts
-            return local(query, b_in, f_in, start, place)
+            return unpack(local(query, b_in, f_in, start, place))
         b_axis = placed.spec.partitions[0]
         q_axis = placed.spec.partitions[1] if len(placed.spec.partitions) > 1 else None
         mesh_ctx = typed_mesh(query)
+    out_specs = ((P(b_axis, q_axis, None), P(b_axis, q_axis), *(P(b_axis, q_axis),) * 5)
+                 if observing else (P(b_axis, q_axis, None), P(b_axis, q_axis)))
     with mesh_ctx:
         b_held, b_spec = (_pool_on_shards(blocks, b_axis) if isinstance(blocks, PagedEntries)
                           else (blocks, P(b_axis, None, None)))
@@ -569,21 +655,12 @@ def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
             f_held, f_spec = None, None
         else:
             f_held, f_spec = firsts, P(b_axis, None)
-        return manual_map(
+        ranked = manual_map(
             local,
             (P(b_axis, q_axis, None, None), b_spec, f_spec, P(b_axis, q_axis), P(b_axis, q_axis)),
-            (P(b_axis, q_axis, None), P(b_axis, q_axis)),
+            out_specs,
         )(query, b_held, f_held, start, place)
-
-
-def _raw_firsts(firsts, blocks, batch: int, ratio: int) -> jax.Array:
-    """Materialize `[batch, total]` owned window first slots for the observed (`SELECTIONS`) path."""
-    if isinstance(firsts, PagedEntries):
-        return firsts.slice_owned(0, firsts.count, jnp.full((batch,), firsts.count, jnp.int32))
-    if firsts is None:
-        total = blocks.count if isinstance(blocks, PagedEntries) else blocks.shape[1]
-        return jnp.broadcast_to(jnp.arange(total, dtype=jnp.int32) * ratio, (batch, total))
-    return firsts
+    return unpack(ranked)
 
 
 def _slots_from_winners(win_firsts, win_count, start, place, *, ratio: int, kept: int):
@@ -603,69 +680,29 @@ def decode_slots(spec: QSA, query, blocks, firsts, start, place, indexer: QSAInd
     it reads and their counts `[B, Q]`, its queries `[B, Q, heads, width]` turned already, each at slot
     `place` `[B, Q]` (-1 none) of a document from slot `start` `[B, Q]`: the windows of its document it sees
     whole among its row's (their keys `blocks` and first slots `firsts`, `closed_windows`' entries, each at
-    its own: a paged cache's entry another row left names another; `window_keys`), scored and kept as
-    `qsa_bits` keeps a query's (`_windows_winners` when unobserved, `_windows_chosen` when observed), then
-    its unfinished prefix, in slot order, the slots past the count 0: a decode step's one query, or a cached
-    call's several (a speculative block's), each over its own."""
-    if not _is_observing(indexer):
-        win_firsts, win_count = _windows_winners(spec, query, blocks, firsts, start, place, indexer)
-        return _slots_from_winners(win_firsts, win_count, start, place,
-                                   ratio=spec.indexer_compress_ratio, kept=spec.blocks)
-    batch, count = place.shape
-    raw_firsts = _raw_firsts(firsts, blocks, batch, spec.indexer_compress_ratio)
-    chosen = _windows_chosen(spec, query, blocks, raw_firsts, start, place, indexer)
-    kept = functools.partial(_kept_slots, ratio=spec.indexer_compress_ratio, kept=spec.blocks)
-    slots, held = rows_mapped(kept, chosen.reshape(batch * count, -1), jnp.repeat(raw_firsts, count, axis=0),
-                              start.reshape(-1), place.reshape(-1))
-    return slots.reshape(batch, count, -1), held.reshape(batch, count)
-
-
-def _windows_chosen(spec: QSA, query, blocks, firsts, start, place, indexer: QSAIndexer) -> jax.Array:
-    """Which of a row's cached windows (keys `blocks` `[B, G, width]`, or a paged cache's where they lie
-    (`PagedEntries`), from slots `firsts` `[B, G]`, -1 none, `window_keys`) each query `[B, Q, heads,
-    width]` keeps `[B, Q, G]`: those of its document (from slot `start` `[B, Q]`) it sees whole at its slot
-    `place` `[B, Q]` (-1 none), scored and kept as `qsa_bits` keeps a query's, their scores and choice sown
-    (`_sown`). An entry a recycled page left another row's
-    names no window of this one's (its reader's, a paged store's `_windows_read`)."""
-    ratio = spec.indexer_compress_ratio
-    # A window lies at its first slot over the ratio: those a row's furthest query sees whole, its first.
-    live = (jnp.max(place, axis=1) + 1) // ratio
-    scores, agreements = _scores(spec, query, blocks, indexer, live=live)
-    first = firsts[:, None, :]
-    opened = first - start[..., None]
-    complete = ((place >= 0)[..., None] & (first >= 0) & (opened >= 0) & (opened % ratio == 0)
-                & (first + ratio <= place[..., None] + 1))
-    _sown(indexer, scores, agreements, complete, spec.blocks)
-    return top_k_keys(scores, complete, spec.blocks)
+    its own: a paged cache's entry another row left names another; `window_keys`), scored and kept via
+    `_windows_winners` (bounded live chunks in both observed and unobserved modes), then its unfinished
+    prefix, in slot order, the slots past the count 0."""
+    win_firsts, win_count = _windows_winners(spec, query, blocks, firsts, start, place, indexer)
+    return _slots_from_winners(win_firsts, win_count, start, place,
+                               ratio=spec.indexer_compress_ratio, kept=spec.blocks)
 
 
 def piece_bits(spec: QSA, query, blocks, firsts, slots, starts, held, indexer: QSAIndexer) -> KeyBits:
-    """A prompt piece's selected keys as bits over its row's cache (`KeyBits`, `selected_bits`): its queries
-    `[P, Q, heads, width]` turned already, at slots `slots` `[P, Q]` (-1 padding), each keeping the
+    """A prompt piece's selected keys as bits over its row's cache (`KeyBits`, `selected_slot_bits`): its
+    queries `[P, Q, heads, width]` turned already, at slots `slots` `[P, Q]` (-1 padding), each keeping the
     windows of its document it sees whole among its row's (keys `blocks` `[P, G, width]`, first slots
-    `firsts` `[P, G]`, `window_keys`), as `decode_slots` keeps a decoding query's
-    (`_windows_winners` when unobserved, `_windows_chosen` when observed), and its unfinished prefix, each
-    key's window its document's (`starts` `[P, T]`, its slots' documents' first slots) where the row holds it
-    (`held` `[P, T]`): no `[P, Q, T]` mask formed, its words `[P, T / 32, Q]` what its attention reads. A
-    window's entry is its first slot over the ratio, which a document opening off the ratio shares with the
-    keys before it of another's; its bits hold each query's own document's keys alone, the documents named by
-    their first slots (`KeyBits.documented`)."""
+    `firsts` `[P, G]`, `window_keys`) via `_windows_winners` (bounded live chunks in both observed and
+    unobserved modes), and its unfinished prefix, each key's window its document's (`starts` `[P, T]`, its
+    slots' documents' first slots) where the row holds it (`held` `[P, T]`): no `[P, Q, T]` mask formed."""
     ratio = spec.indexer_compress_ratio
     own = jnp.take_along_axis(starts, jnp.maximum(slots, 0), axis=1)
     # A document's id its first slot past zero, a slot the row holds no key at none's.
     documents = (own + 1, jnp.where(held, starts + 1, 0))
-    if not _is_observing(indexer):
-        win_firsts, win_count = _windows_winners(spec, query, blocks, firsts, own, slots, indexer)
-        kept_slots, kept_count = _slots_from_winners(win_firsts, win_count, own, slots,
-                                                     ratio=ratio, kept=spec.blocks)
-        return selected_slot_bits(kept_slots, kept_count, starts.shape[1], documents)
-    raw_firsts = _raw_firsts(firsts, blocks, slots.shape[0], ratio)
-    chosen = _windows_chosen(spec, query, blocks, raw_firsts, own, slots, indexer)
-    keys = jnp.arange(starts.shape[1], dtype=jnp.int32)[None]
-    groups = jnp.where(held, (starts + (keys - starts) // ratio * ratio) // ratio, -1)
-    prefix = own + (slots - own + 1) // ratio * ratio
-    runs = jnp.stack((prefix, jnp.maximum(slots + 1, prefix)), axis=-1)
-    return selected_bits(chosen, groups, jnp.where((slots >= 0)[..., None], runs, 0), documents)
+    win_firsts, win_count = _windows_winners(spec, query, blocks, firsts, own, slots, indexer)
+    kept_slots, kept_count = _slots_from_winners(win_firsts, win_count, own, slots,
+                                                 ratio=ratio, kept=spec.blocks)
+    return selected_slot_bits(kept_slots, kept_count, starts.shape[1], documents)
 
 
 def seen_windows(spec: QSA, query, keys, key_docs, places, query_docs, turn, indexer: QSAIndexer, *,
@@ -748,18 +785,3 @@ def _seen_kept(chosen, sources, seen, first, place, *, ratio: int, kept: int):
                                    .reshape(batch, -1), axis=1).reshape(batch, queries, -1)
     slots = jnp.where(at < windows[..., None], windowed, jnp.where(at < held[..., None], prefixed, 0))
     return slots, held
-
-
-def _kept_slots(chosen, firsts, start, place, *, ratio: int, kept: int):
-    """`decode_slots`' slots and count of a row's kept windows `chosen` `[B, G]` from slots `firsts`, then
-    its unfinished prefix, the keys after its document's last window it sees whole."""
-    rows = jnp.arange(chosen.shape[0])[:, None]
-    order = jnp.where(chosen, jnp.cumsum(chosen, axis=1, dtype=jnp.int32) - 1, kept)
-    taken = jnp.zeros((chosen.shape[0], kept), jnp.int32).at[rows, order].set(firsts, mode='drop')
-    windows = jnp.sum(chosen, axis=1, dtype=jnp.int32)[:, None] * ratio
-    prefix = (start + (place - start + 1) // ratio * ratio)[:, None]
-    held = windows + place[:, None] + 1 - prefix
-    at = jnp.arange(kept * ratio + ratio - 1, dtype=jnp.int32)
-    windowed = taken[:, jnp.minimum(at // ratio, kept - 1)] + at % ratio
-    slots = jnp.where(at < windows, windowed, jnp.where(at < held, prefix + at - windows, 0))
-    return slots, held[:, 0]
