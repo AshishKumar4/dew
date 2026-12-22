@@ -421,6 +421,8 @@ def test_a_draft_under_a_top_k_draws_among_its_few_tokens():
     """A block of four under a top-k draws noise for the vocabulary twice, the target's first token and the
     one that ends the block, and for each candidate its draft proposes over the `k` alone; without a top-k,
     for every one of them over the vocabulary."""
+    from jax.core import ShapedArray
+
     from dew.nn import programs
     from dew.sampling.decoding import TopK
 
@@ -431,8 +433,9 @@ def test_a_draft_under_a_top_k_draws_among_its_few_tokens():
     def widths(*logits) -> list[int]:
         block = block_program(model, params, prompt.shape, Speculative(block=4), logits)
         traced = jax.make_jaxpr(block)(prompt)
-        return [equation.outvars[0].aval.shape[-1] for equation in programs.equations(traced.jaxpr)
-                if equation.primitive.name == "random_bits" and equation.outvars[0].aval.shape]
+        drawn = [equation.outvars[0].aval for equation in programs.equations(traced.jaxpr)
+                 if equation.primitive.name == "random_bits"]
+        return [bits.shape[-1] for bits in drawn if isinstance(bits, ShapedArray) and bits.shape]
 
     few, whole = widths(TopK(5)), widths()
     assert few.count(model.vocab_size) == 2 and few.count(5) == 3, few

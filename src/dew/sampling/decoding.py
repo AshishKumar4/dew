@@ -1324,8 +1324,8 @@ class LogitsChain:
         which may be any (arXiv 2211.17192, algorithm 1): of scores tied at the cutoff, which the chain's own
         call keeps every one of, the first places' alone are among the `k`. Past the `TopK` the transforms
         that read scores alone run over those `k`."""
-        bounds = {at: 1 if type(each) is Greedy else each.k for at, each in enumerate(self.transforms)
-                  if type(each) in (TopK, Greedy)}
+        bounds = {at: each.k if type(each) is TopK else 1 for at, each in enumerate(self.transforms)
+                  if type(each) is TopK or type(each) is Greedy}
         if not bounds or _vocabulary_axes(logits) is not None:
             return None
         few, cut = min(*bounds.values(), logits.shape[-1]), min(bounds)
