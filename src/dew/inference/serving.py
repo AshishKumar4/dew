@@ -1475,18 +1475,18 @@ class Server:
             self.progress, lent, onto=self._landing))
 
     def _shaped_apart(self, admission: Admission, size: AdmittedSize
-                      ) -> tuple[Admission, jax.stages.Compiled]:
-        """The shapes of `admission`, itself shapes, with its pieces' rows as `_prefilled_apart` brings them,
-        and the prefill's executable, compiled and not run."""
+                      ) -> tuple[Admission, jax.stages.Compiled, int]:
+        """The shapes of `admission`, itself shapes, with its pieces' rows as `_prefilled_apart` brings them;
+        the prefill's executable, compiled and not run; and the bytes each device there is sent for it."""
         apart, over = self._apart, self._over
         assert apart is not None and over.lent is not None
         lent = None if not size.piece.continues else jax.eval_shape(
             functools.partial(over.lent.function, *self._lending(size, admission)), *over.state,
             admission.slots, admission.tables)
-        executable, left = apart.prepared(
+        executable, left, sent = apart.prepared(
             self.model, self.pad_id, self._admitting(size), size.piece, admission,
             self.progress, lent, onto=self._landing)
-        return dataclasses.replace(admission, prefilled=left), executable
+        return dataclasses.replace(admission, prefilled=left), executable, sent
 
     def _lending(self, size: AdmittedSize, admission: Admission) -> tuple[int, int | None, tuple | None]:
         """What `lent_rows` reads of the rows of an admission of `size` that go on, its static arguments."""
@@ -1860,17 +1860,19 @@ class Server:
         step runs, compiled where it is not yet: read once a size of the pool."""
         over = self._over
         if size not in over.placed:
+            sent = 0
             with self._context():
                 admission = self._blank(size.rows, size.piece.width, size.fields)
-                executable = (self._compiled(over, Call(self._admitting(size), admission, size))
-                              if self._apart is None else self._shaped_apart(admission, size)[1])
-            stats = None if executable is None else compiled_memory(executable)
-            terms = None if stats is None else placed_bytes(stats)
-            if terms is not None and self._apart is not None:
-                # What the rows are lent there is placed after the room is read, beside the mesh's weights.
-                resident, beside, temporaries = terms
-                lent = max(0, resident - self._apart.resident)
-                terms = resident - lent, beside + lent, temporaries
+                if self._apart is None:
+                    executable = self._compiled(over, Call(self._admitting(size), admission, size))
+                else:
+                    _, executable, sent = self._shaped_apart(admission, size)
+            terms = None
+            if executable is not None and (stats := compiled_memory(executable)) is not None:
+                # What a prefill mesh is sent, the admission and the rows it is lent, is placed there after
+                # the room is read.
+                resident, beside, temporaries = placed_bytes(stats)
+                terms = max(0, resident - sent), beside + sent, temporaries
             over.placed[size] = terms
         return over.placed[size]
 

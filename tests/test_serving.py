@@ -1837,7 +1837,7 @@ def test_a_step_takes_the_rows_its_devices_come_to_have_room_for():
     assert settled(beside, 120, one, eight) == (four, [four])
     # Two that say as much of a third, which place different bytes: every process reads the same, whatever
     # order it lists them in.
-    wide = AdmittedSize(4, Piece(128))
+    wide = AdmittedSize(4, Piece(256))
     tied = [(AdmittedSize(1, Piece(128)), Fit(3.0, 100)), (two, Fit(5.0, 60))]
     assert expected_times(wide, dict(tied)) == expected_times(wide, dict(reversed(tied)))
     alike = {one: 100, two: 200, four: 400, eight: 800}
@@ -1874,6 +1874,25 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
     assert not [name for name in compiled if "step" in name], compiled
     for key, ticket in enumerate(tickets):
         assert_same_draws(ticket.result(), lone(short, 4, key=key))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_prefill_mesh_counts_the_rows_it_is_lent_as_placed_there():
+    """A piece that goes on, on a prefill mesh, over what its row holds: those slots reach the mesh once the
+    step is admitted, so they count with what the step places and not with what the mesh holds already,
+    though its copy of the weights has some the prefill never reads, more of them than the slots take."""
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+
+    lone = task(Sampling(temperature=0.0), capacity=1024)
+    unread = {"params": {**lone.variables["params"], "unread": jnp.zeros((1 << 22,), jnp.float32)}}
+    server = Server.from_task(lone.bind(unread), slots=2, capacity=1024, chunk=64,
+                              prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+    fresh, going_on = (server._terms(AdmittedSize(1, piece)) for piece in (
+        Piece(64, 64), Piece(64, 1024, continues=True)))
+    held = jax.tree_util.tree_leaves_with_path(allocated_cache(lone.model, lone.variables, 1))
+    lent = sum(leaf.nbytes for path, leaf in held if leaf_name(path) in ("cached_key", "cached_value"))
+    assert 0 < lent < 1 << 24
+    assert going_on[1] - fresh[1] >= lent
 
 
 def test_a_cut_that_falls_in_a_block_ends_the_piece_before_it():

@@ -13,13 +13,13 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-import math
 
 import jax
 from flax import linen as nn
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding
 
 from dew.batch import Variables
+from dew.distributed.placement import placed_bytes
 from dew.inference.serving_kernel import (
     Admission,
     Dense,
@@ -58,12 +58,6 @@ class PrefillMesh:
     def whole(self) -> NamedSharding:
         """Every device of the mesh holding an array whole."""
         return NamedSharding(self.mesh, P())
-
-    @property
-    def resident(self) -> int:
-        """The bytes its copy of the weights takes on each of its devices: all it holds between calls."""
-        return sum(math.prod(leaf.sharding.shard_shape(leaf.shape)) * leaf.dtype.itemsize
-                   for leaf in jax.tree.leaves(self.variables))
 
     def copied(self, variables: Variables) -> Variables:
         """A copy of a server's `variables` on the mesh."""
@@ -113,14 +107,17 @@ class PrefillMesh:
             left = self.program(*arguments)
         return moved(left, onto, phase="prefilled rows to the decoding mesh")
 
-    def prepared(self, *call, onto: Sharding) -> tuple[jax.stages.Compiled, tuple[DecoderState, jax.Array]]:
-        """The executable `prefilled` runs, compiled and not run, and the shapes of what it leaves."""
+    def prepared(self, *call, onto: Sharding
+                 ) -> tuple[jax.stages.Compiled, tuple[DecoderState, jax.Array], int]:
+        """The executable `prefilled` runs, compiled and not run; the shapes of what it leaves; and the bytes
+        each device of the mesh is sent for it, the admission and what its rows are lent."""
         model, params, pad_id, placement, slots, *dynamic = self._arguments(*call, shapes=True)
         with self.running():
             executable, _ = self.program.prepared(model, params, pad_id, placement, slots, *dynamic)
             left = jax.eval_shape(lambda params, *dynamic: self.program.program.function(
                 model, params, pad_id, placement, slots, *dynamic), params, *dynamic)
-        return executable, _shaped(left, onto)
+        admission, _, lent = dynamic
+        return executable, _shaped(left, onto), placed_bytes((admission, lent))
 
 
 def _shaped[T](tree: T, sharding: Sharding, *, phase: str = "") -> T:
