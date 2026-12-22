@@ -504,36 +504,43 @@ def _record_and_flush(
     held_class: str | None, on_local_verdict: Callable[[], None] | None,
     seal_progress: tuple[Path, int] | None = None,
 ) -> None:
-    """Seal recall progress, persist unit verdict, and notify the lane BEFORE `kept_records`,
-    ensuring a failure in any local write never skips later writes or mandatory red revocation. Under
-    trainci's outbox (`run_keys.outboxed`) a red's revocation is a request its verdict carries from its first
-    write."""
-    flush_error: BaseException | None = None
+    """Seal recall progress, keep what each red ran on (`run_keys.evidenced`), persist unit verdict, and
+    notify the lane BEFORE `kept_records`, ensuring a failure in any of them never skips later writes or
+    mandatory red revocation. Under trainci's outbox (`run_keys.outboxed`) a red's revocation is a request its
+    verdict carries from its first write, which the controller answers wherever the task then ends: so its
+    evidence is kept before that write, holding it back EPOCH_SECONDS at most."""
+    failures: list[BaseException] = []
     if seal_progress is not None:
         pid_path, exit_code = seal_progress
         try:
             ci.progress.ended(ci.read_text(pid_path), exit_code)
         except BaseException as error:
-            flush_error = error
-    if recording and ci.run_keys.outboxed():
-        held = ci.run_keys.device_class(network) if held_class is None else held_class
-        ci.run_keys.requested(python, ran, held, ci.pinned_classes(), common)
+            failures.append(error)
+    reds = ci.run_keys.revocations(python, ran, ci.pinned_classes(), network, held_class) if recording else {}
+    try:
+        within = time.monotonic() + ci.EPOCH_SECONDS
+        opened, wrote, written = reads
+        ci.run_keys.evidenced(python, ran, reds, files[0], opened, wrote.union(*(written or [])),
+                              within if publish_by is None else min(within, publish_by))
+    except BaseException as error:
+        failures.append(error)
+    if ci.run_keys.outboxed():
+        ci.run_keys.requested(python, ran, reds, common)
     try:
         ci.running.write_verdict(out, rows + ran)
         if on_local_verdict is not None:
             on_local_verdict()
     except BaseException as error:
-        if flush_error is None:
-            flush_error = error
+        failures.append(error)
         # No verdict carries its reds' requests: the task begins their epochs itself (`run_keys.revokers`).
         for found in ran:
             found.pop("pending_revocations", None)
     updated = ci.kept_records(
         python, rows, ran, out, files, common, network, began_in, recording,
-        reads, publish_by, held_class=held_class,
+        reads, reds, publish_by, held_class=held_class,
     )
-    if flush_error is not None:
-        raise flush_error
+    if failures:
+        raise failures[0]
     if updated and on_local_verdict is not None:
         on_local_verdict()
 
@@ -822,13 +829,14 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
 def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, files: tuple[Path, Path],
                  common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
                  reads: tuple[set[str] | None, set[str], list[set[str]] | None],
-                 until: float | None = None, held_class: str | None = None) -> bool:
-    """A task's graded rows `ran`, where it is `recording`, recorded (`run_keys.record`) with what its pytest
-    read (`files`: its executed log and its unrecorded files' list; `reads`: what it opened, what it wrote,
-    and each earlier process's checkout writes, `written`, which it adds its own to whether it records or
-    not), `out` written again where a green row's baseline was not taken (`unbaselined`). A row run in more
-    than one process (what it opened None, as a blind watch's) keeps no key, what each read being no one
-    record's; its red still begins its next epoch and its green still writes its baseline. Its records'
+                 reds: Mapping[str, tuple[str, dict[str, str]]], until: float | None = None,
+                 held_class: str | None = None) -> bool:
+    """A task's graded rows `ran`, where it is `recording`, recorded (`run_keys.record`), its reds' epochs
+    begun by the names in `reds` (`run_keys.revocations`), with what its pytest read (`files`: its executed
+    log and its unrecorded files' list; `reads`: what it opened, what it wrote, and each earlier process's
+    checkout writes, `written`, which it adds its own to whether it records or not), `out` written again where
+    a green row's baseline was not taken (`unbaselined`). A row run in more than one process (what it opened
+    None, as a blind watch's) keeps no key, what each read being no one record's; its red still begins its next epoch and its green still writes its baseline. Its records'
     reads and writes within `until` where one is given. Not recording, it writes only the baselines the land
     queue's stale-row pass asks of this commit (`run_keys.BASELINES`). Returns whether `out` changed."""
     opened, wrote, written = reads
@@ -839,7 +847,7 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
         log, unrecorded = files
         unlisted = set(json.loads(unrecorded.read_text())) if unrecorded.is_file() else set()
         unnamed = ci.run_keys.record(python, ran, log, common, network, opened, unlisted, carried, began_in,
-                                     until, ci.pinned_classes(), held_class=held_class)
+                                     until, reds=reds, held_class=held_class)
     else:
         # No record kept (a suspect's run, `RECORDS`), but the baselines the land queue's stale-row pass
         # asks of the commit it tests (`run_keys.BASELINES`). Resolve `device_class` only when needed.
