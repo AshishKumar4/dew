@@ -27,6 +27,7 @@ from jax.core import Tracer
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew.batch import unboxed
+from dew.collective import collective_host
 from dew.nn.kernels.options import program
 from dew.nn.sharding import boxed_axes, parameter_path, spec_partitions
 
@@ -214,8 +215,8 @@ def padded_leaf(leaf, shape: tuple[int, ...], sharding, dtype=None):
     made of the parts of `leaf` it holds, cast, and zeros past them (`jax.make_array_from_callback`): a
     host array's as it is, and an array's (one in host memory, whose slice in a program a GPU computes in
     device memory, or on other devices) read off its own shards that reach it alone (`_read`), so no host
-    holds the table whole on the way; an array this process holds part of gathered first, as a server's
-    move of its weights between meshes over several processes gathers them."""
+    holds the table whole on the way; an array other processes hold parts of gathered first (`_sources`),
+    as a server's move of its weights between meshes over several processes gathers them."""
     dtype = np.dtype(leaf.dtype if dtype is None else dtype)
     if isinstance(leaf, Tracer):
         return _padded(leaf, shape, dtype)
@@ -237,10 +238,19 @@ def _padded(leaf: jax.Array, shape: tuple[int, ...], dtype: np.dtype) -> jax.Arr
 
 
 def _sources(leaf) -> list[tuple[tuple[range, ...], jax.Array | np.ndarray]]:
-    """The parts `leaf` is read from, each its own region's bounds and its values: an array's distinct
-    shards this process holds, a host array whole."""
+    """The parts `leaf` is read from, each its own region's bounds and its values, which together hold it
+    whole: an array's distinct shards where this process holds them all; one other processes hold parts of
+    gathered to every process's host first (`collective_host`, every process calling it, as each reads the
+    leaf in the same order); a host array whole."""
+    whole = tuple(range(size) for size in np.shape(leaf))
     if not isinstance(leaf, jax.Array):
-        return [(tuple(range(size) for size in np.shape(leaf)), np.asarray(leaf))]
+        return [(whole, np.asarray(leaf))]
+    if not leaf.is_fully_addressable:
+        mesh = leaf.sharding.mesh if isinstance(leaf.sharding, NamedSharding) else None
+        assert isinstance(mesh, jax.sharding.Mesh), "an array over several processes is placed on a mesh"
+        with jax.set_mesh(mesh):
+            (gathered,) = collective_host([leaf], phase="a table read whole")
+        return [(whole, np.asarray(gathered))]
     parts: dict[tuple[tuple[int, int], ...], tuple[tuple[range, ...], jax.Array]] = {}
     for shard in leaf.addressable_shards:
         bounds = tuple(range(*part.indices(size)) for part, size in zip(shard.index, leaf.shape, strict=True))

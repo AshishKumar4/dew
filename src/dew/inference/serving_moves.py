@@ -83,10 +83,8 @@ def on_mesh(variables: Variables, mesh: Mesh, tables: HeldRows = HeldRows()) -> 
     for index, leaf in zip(kept, moved([placed[index] for index in kept], [targets[index] for index in kept],
                                        phase="weights to the prefill mesh"), strict=True):
         placed[index] = leaf
-    held = [index for index in range(len(flat)) if index not in set(kept)]
-    for index, home in zip(held, at_home([placed[index] for index in held], "a table to the prefill mesh"),
-                           strict=True):
-        placed[index] = padded_leaf(home, shapes[index], targets[index])
+    for index in set(range(len(flat))) - set(kept):
+        placed[index] = padded_leaf(placed[index], shapes[index], targets[index])
     return structure.unflatten(placed)
 
 
@@ -99,18 +97,6 @@ def _held_on(tables: HeldRows, names: tuple[str, ...], shape: tuple[int, ...], t
         devices = math.prod(target.mesh.shape[name] for name in mesh_axes(parts[axis]))
         held[axis] = -(-rows // devices) * devices
     return tuple(held)
-
-
-def at_home(leaves: Sequence[jax.Array], phase: str) -> Sequence[jax.Array | np.ndarray]:
-    """`leaves` as this process reads them whole: as they are where it holds them all, each shard read where
-    it is wanted (`padded_leaf`), else gathered to every process's host under the mesh they lie on
-    (`collective_host`, every process calling it)."""
-    if all(leaf.is_fully_addressable for leaf in leaves):
-        return leaves
-    source = next(leaf.sharding.mesh for leaf in leaves if isinstance(leaf.sharding, NamedSharding))
-    assert isinstance(source, Mesh), "an array's placed sharding names a concrete mesh"
-    with jax.set_mesh(source):
-        return [np.asarray(value) for value in collective_host(leaves, phase=phase)]
 
 
 def moved[T](tree: T, sharding: jax.sharding.Sharding | T, *, phase: str) -> T:
