@@ -478,7 +478,8 @@ def test_a_tied_heads_wide_states_multiply_the_table_as_it_is_stored():
     """A bfloat16 decoder that scales its logits (`logits_scaling`) hands its tied head float32 states, which
     multiply the embedding as it is stored: at one-hot states its logits are the table's own float32 columns,
     as a released checkpoint's were, none rounded to bfloat16 first."""
-    model = tiny(dtype=jnp.bfloat16, logits_scaling=4.0)
+    # At the precision a run asks for by default, where a bfloat16 product rounds its operands.
+    model = tiny(dtype=jnp.bfloat16, logits_scaling=4.0, precision="tensorfloat32")
     ids = jnp.zeros((1, 2), jnp.int32)
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
     table = np.asarray(variables["params"]["embed_tokens"]["embedding"])

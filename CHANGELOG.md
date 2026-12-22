@@ -32,6 +32,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   `[experts, r, out]`, split over the experts' axis as the bank is) added through the dispatch's grouped
   products; a source that writes each expert apart (Mixtral's `experts.3.w1`) saves and loads each
   expert's factors under its own PEFT names, and merging adds each expert's update into its own matrix.
+  Naming some of a bank's experts (`--lora.modules experts.3.w2`) adapts those alone: their factors train,
+  save and load, and no other expert's do.
+- `AdapterSet` serves adapters over expert banks: each routed token takes its own row's adapter's factors of
+  its expert, and the experts that adapter trains whole.
+- A speculative block's verify steps a recurrent layer (a gated delta net, Kimi delta attention, Mamba-2)
+  through all its tokens in one launch on a GPU, its state read once, where it ran a launch a token.
 - A residual-read loop's later evaluations can bridge from the pass before (`ResidualReads.bridge_init`,
   `bridge_rank`): each entry moves by its knots' gate toward the previous pass's end, aligned by a
   calibrated map its caller sets and a trainable low-rank refinement.
