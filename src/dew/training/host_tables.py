@@ -40,12 +40,12 @@ def positions(tree, params) -> list[int | None]:
     """The parameter each leaf of `tree` (an optimizer's state, or a tree laid out as `params`) belongs to,
     by its place among `params`' leaves: each subtree laid out as `params` holds one leaf of a parameter at
     each of its places a mask leaves holding one; None for any other leaf (a step count)."""
-    laid = _laid(params)
+    laid = laid_as(params)
     found: list[int | None] = []
     for node in jax.tree.leaves(tree, is_leaf=laid):
         if laid(node):
-            found += [place for place, leaf in enumerate(jax.tree.leaves(node, is_leaf=_placeholder))
-                      if not _placeholder(leaf)]
+            found += [place for place, leaf in enumerate(jax.tree.leaves(node, is_leaf=placeholder))
+                      if not placeholder(leaf)]
         else:
             found.append(None)
     return found
@@ -71,26 +71,28 @@ def split(update: Update, gradient, state, params, extras: tuple, *, widening: b
                  for on_device, on_host_ in zip(device, host, strict=True))
 
 
-def _placeholder(node) -> bool:
-    """A leaf a mask leaves out: optax's `MaskedNode`, or None."""
+def placeholder(node) -> bool:
+    """A leaf an optimizer's state holds of no parameter of its own: one a mask leaves out (optax's
+    `MaskedNode`), or the absent scale of an unquantized moment (None)."""
     return node is None or isinstance(node, optax.MaskedNode)
 
 
-def _laid(params) -> Callable[..., bool]:
-    """Whether a node is laid out as `params`, a placeholder (`_placeholder`) one of its leaves."""
+def laid_as(params) -> Callable[..., bool]:
+    """Whether a node of an optimizer's state lays its leaves out as `params`' tree, a placeholder
+    (`placeholder`) one of its leaves."""
     layout = jax.tree.structure(params)
-    return lambda node: jax.tree.structure(node, is_leaf=_placeholder) == layout
+    return lambda node: jax.tree.structure(node, is_leaf=placeholder) == layout
 
 
 def _viewed(tree, params, kept: Sequence[bool]):
     """`tree` with each subtree laid out as `params` holding its leaves at `kept` alone, the others left out
     as optax's masks leave them (`optax.MaskedNode`)."""
-    laid, layout = _laid(params), jax.tree.structure(params)
+    laid, layout = laid_as(params), jax.tree.structure(params)
 
     def view(node):
         if not laid(node):
             return node
-        leaves = jax.tree.leaves(node, is_leaf=_placeholder)
+        leaves = jax.tree.leaves(node, is_leaf=placeholder)
         return layout.unflatten([leaf if keep else optax.MaskedNode()
                                  for leaf, keep in zip(leaves, kept, strict=True)])
 
@@ -100,13 +102,13 @@ def _viewed(tree, params, kept: Sequence[bool]):
 def _merged(on_device, on_host_, params, kept: Sequence[bool]):
     """The device call's tree (`on_device`) with the host call's leaves at `kept` in each subtree laid out as
     `params`."""
-    laid, layout = _laid(params), jax.tree.structure(params)
+    laid, layout = laid_as(params), jax.tree.structure(params)
 
     def merge(device_node, host_node):
         if not laid(device_node):
             return device_node
-        pairs = zip(jax.tree.leaves(device_node, is_leaf=_placeholder),
-                    jax.tree.leaves(host_node, is_leaf=_placeholder), kept, strict=True)
+        pairs = zip(jax.tree.leaves(device_node, is_leaf=placeholder),
+                    jax.tree.leaves(host_node, is_leaf=placeholder), kept, strict=True)
         return layout.unflatten([host_leaf if keep else device_leaf
                                  for device_leaf, host_leaf, keep in pairs])
 

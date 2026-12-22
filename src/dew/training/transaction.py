@@ -526,10 +526,10 @@ def _parameters_apart(update: Callable[..., tuple], gradient, state, params, ext
     names = ["/".join(map(str, parameter_path(path)))
              for path, _ in jax.tree_util.tree_leaves_with_path(params)]
     hosted = host_tables.hosted(params)
-    for together in gradients_read(program, read):
-        if len({hosted[place] for place in together}) > 1:
+    for joined in gradients_read(program, read):
+        if len({hosted[place] for place in joined}) > 1:
             raise LayoutRefused(
-                f"the optimizer's update reads {sorted(names[place] for place in together)[:4]} into one "
+                f"the optimizer's update reads {sorted(names[place] for place in joined)[:4]} into one "
                 "result, a transformation over a trained lookup table in host memory and parameters on the "
                 "device together (a clip other than Dew's, OptimConfig.clip, which reads the whole "
                 "gradient's norm as the step holds it), where the step updates the table there apart from "
@@ -574,18 +574,6 @@ def consumed_where_made(optimizer: optax.GradientTransformation, state: TrainSta
     return leaf_local(optimizer, params, opt_state, progressed=progressed)
 
 
-def _placeholder(node) -> bool:
-    """A masked parameter or an absent scale for an unquantized moment."""
-    return node is None or isinstance(node, optax.MaskedNode)
-
-
-def _laid_as(params) -> Callable[[optax.OptState], bool]:
-    """Whether a node of an optimizer's state lays its leaves out as `params`' tree, a placeholder
-    (`_placeholder`) a leaf."""
-    shape = jax.tree.structure(params)
-    return lambda node: jax.tree.structure(node, is_leaf=_placeholder) == shape
-
-
 def _copies(opt_state, params):
     """Flatten the optimizer once, treating a complete moment tree as a leaf. A matching
     tree contains at least one float array, with the parameter's shape wherever unmasked."""
@@ -593,12 +581,12 @@ def _copies(opt_state, params):
     matched = set()
 
     def selected(node):
-        if jax.tree.structure(node, is_leaf=_placeholder) != layout:
+        if jax.tree.structure(node, is_leaf=host_tables.placeholder) != layout:
             return False
-        values = jax.tree.leaves(node, is_leaf=_placeholder)
+        values = jax.tree.leaves(node, is_leaf=host_tables.placeholder)
         stored = False
         for leaf, param in zip(values, parameters, strict=True):
-            if not _placeholder(leaf):
+            if not host_tables.placeholder(leaf):
                 if np.shape(leaf) != np.shape(param) or not jnp.issubdtype(leaf.dtype, jnp.floating):
                     return False
                 stored = True
@@ -621,7 +609,7 @@ def _with_copies(opt_state, params, replaced: Callable[[int, Variables], Variabl
 
 def _placeholders_at(opt_state, params, path: tuple[str, ...]):
     """Restrict masked parameter trees to the current layer without dropping their placeholders."""
-    matches = _laid_as(params)
+    matches = host_tables.laid_as(params)
 
     def empty(node):
         return matches(node) and not jax.tree.leaves(node)
@@ -2047,7 +2035,7 @@ class Transaction:
             stepped_held = stepped(held, moved, before, after, post_step_order(self.optimizer, held, before))
             # Each copy's new value where the update leaves it in the state it read, which the update keeps
             # laid out as it was: a group with no parameter in this run holds placeholders alone there.
-            laid = _laid_as(held)
+            laid = host_tables.laid_as(held)
             slots = {id(node): slot for slot, node in enumerate(jax.tree.leaves(before, is_leaf=laid))}
             written = jax.tree.leaves(after, is_leaf=laid)
             stepped_copies = [written[slots[id(copy)]] for copy in copies]

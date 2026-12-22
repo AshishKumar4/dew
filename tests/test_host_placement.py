@@ -555,18 +555,18 @@ def test_a_residual_read_training_pass_leaves_a_layers_lookup_table_in_host_memo
 
 def fit_three_steps(objective, layout: Layout, checkpoints: Checkpoints | None = None,
                     devices: int | None = None, rows: int | None = None, optimizer=None,
-                    accumulation: int = 1, steps: int = 3, **options):
-    """`objective` trained three steps (or `steps`) of `optimizer` (SGD where None) on `rows` rows (a row a
-    device where None) of fixed tokens, each update of `accumulation` microbatches, placed by `layout` over
-    `devices` devices split by fsdp (every device where None), saving into `checkpoints` where given,
-    `options` the fit's."""
+                    accumulation: int = 1, **options):
+    """`objective` trained three steps of `optimizer` (SGD where None) on `rows` rows (a row a device where
+    None) of fixed tokens, each update of `accumulation` microbatches, placed by `layout` over `devices`
+    devices split by fsdp (every device where None), saving into `checkpoints` where given, `options` the
+    fit's."""
     rows = (jax.device_count() if devices is None else devices) if rows is None else rows
     tokens = (np.arange(8 * rows).reshape(rows, 8) % VOCAB).astype(np.int32)
     data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=rows, batch=rows)
     mesh = MeshSpec() if devices is None else MeshSpec(fsdp=devices).build(jax.devices()[:devices])
     trainer = Trainer(objective, optimizer or optax.sgd(0.1), key=jax.random.key(3), checkpoints=checkpoints,
                       mesh=mesh, accumulation=accumulation, advanced=TrainerAdvanced(layout=layout))
-    return trainer.fit(data, steps=steps, log_every=steps, **options)
+    return trainer.fit(data, steps=3, log_every=3, **options)
 
 
 def frozen_engram_run():
@@ -756,13 +756,20 @@ def test_a_host_table_two_processes_hold_parts_of_is_padded_with_every_row_it_ho
     assert [report["held"] for report in reports] == [True, True]
 
 
-def trained_engram_run():
+def trained_engram_run(nudged: bool = False):
     """`looked_up_model`'s engram decoder trained whole, its n-gram table of 168 rows among the parameters
-    the run trains, and the layout that keeps that table in host memory, by its path."""
+    the run trains (with `nudged`, each of its values one float32 ulp up), and the layout that keeps that
+    table in host memory, by its path."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
     from dew.objectives.lm import LMObjective
 
     model, variables, _, tables = looked_up_model("engram")
     table = ("params", *tables[0])
+    if nudged:
+        flat = flatten_dict(variables)
+        flat[table] = jnp.nextafter(flat[table], jnp.inf)
+        variables = unflatten_dict(flat)
     layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
     return LMObjective(model, 7, variables=variables, ema_decay=None), layout, table
 
@@ -776,18 +783,18 @@ def table_copies(opt_state, table) -> list:
 
 
 @pytest.mark.mesh
-@pytest.mark.parametrize("spec, accumulation, steps", [("adamw", 1, 3), ("muon", 1, 1), ("adamw", 2, 3)])
+@pytest.mark.parametrize("spec, accumulation", [("adamw", 1), ("muon", 1), ("adamw", 2)])
 def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory_beside_it(
-        spec, accumulation, steps):
+        spec, accumulation):
     """A run that trains its n-gram table of 168 rows, its layout keeping the table in host memory over five
     devices that hold it padded to 170 rows (row 19475), by a clipped AdamW with weight decay, or Muon, whose
     AdamW updates the table, each update of one microbatch or two: its table's gradient added into its rows
     on the host, pooled over the window there, and its update taken there, clipped by the whole gradient's
     norm (row 19525: a trained table in host memory was refused), it trains as the run with the table on
-    the device does; the table and its moments lie in host memory, split 34 rows a device, its own rows the
-    device run's and the rows past them zero. Muon over one step: its Newton-Schulz carries the float32 order
-    of a table row's sums into every matrix past it, three steps from a table one ulp apart parting the
-    runs by 0.018 where the host's parted them by 0.013."""
+    the device does, to within what that run moves by from a table one float32 ulp apart (the host's sums,
+    the clip's norm leaf by leaf and each row's cotangents, are float32's in another order, which three
+    steps carry into every leaf: Muon's Newton-Schulz parts a nudged run by 0.018, AdamW's by 1.2e-4); the
+    table and its moments lie in host memory, split 34 rows a device, the rows past its own zero."""
     from flax.traverse_util import flatten_dict
 
     from dew.optim import AdamW, Muon, OptimConfig
@@ -795,26 +802,28 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
     objective, layout, table = trained_engram_run()
     made = {"adamw": AdamW(weight_decay=0.1), "muon": Muon(weight_decay=0.1, adam_weight_decay=0.1)}[spec]
     config = OptimConfig(optimizer=made, lr=0.05, clip=0.5)
-    resident, hosted = (fit_three_steps(objective, placed, devices=5, rows=40, optimizer=config,
-                                        accumulation=accumulation, steps=steps)
-                        for placed in (DEVICE, layout))
-    # The clip's norm summed leaf by leaf where each lies, and each table row's cotangents added on the host:
-    # float32 sums in another order than the device run's.
-    near = functools.partial(np.testing.assert_allclose, rtol=1e-4, atol=1e-5)
-    theirs, mine = flatten_dict(resident.variables), flatten_dict(hosted.variables)
-    for path, leaf in theirs.items():
-        if path != table:
-            near(np.asarray(mine[path]), np.asarray(leaf), err_msg=str(path))
-    # The table, then each of its moments.
-    moments = zip(table_copies(resident.opt_state, table), table_copies(hosted.opt_state, table), strict=True)
-    pairs = [(theirs[table], mine[table]), *moments]
-    assert len(pairs) >= 3, pairs
-    for own, held in pairs:
-        assert isinstance(held, jax.Array)
-        assert held.shape[0] == 170 and held.sharding.memory_kind == "pinned_host", held.sharding
-        assert {shard.data.shape[0] for shard in held.addressable_shards} == {34}
-        near(np.asarray(held)[:168], np.asarray(own))
-        assert not np.asarray(held)[168:].any()
+    runs = ((objective, DEVICE), (trained_engram_run(nudged=True)[0], DEVICE), (objective, layout))
+    resident, nudged, hosted = (fit_three_steps(run, placed, devices=5, rows=40, optimizer=config,
+                                                accumulation=accumulation) for run, placed in runs)
+
+    def leaves(run) -> list:
+        # Its variables and its table's moments, in order.
+        return [*flatten_dict(run.variables).values(), *table_copies(run.opt_state, table)]
+
+    def apart(run) -> list[float]:
+        # Each leaf's largest difference from the device run's, a table's (or moment's) own rows alone.
+        return [float(np.max(np.abs(np.asarray(mine)[:np.shape(want)[0]] - np.asarray(want))))
+                for mine, want in zip(leaves(run), leaves(resident), strict=True)]
+
+    floor, held = apart(nudged), apart(hosted)
+    assert max(held.values()) <= 2 * max(floor.values()), (held, floor)
+    copies = [flatten_dict(hosted.variables)[table], *table_copies(hosted.opt_state, table)]
+    assert len(copies) >= 3, copies
+    for copy in copies:
+        assert isinstance(copy, jax.Array)
+        assert copy.shape[0] == 170 and copy.sharding.memory_kind == "pinned_host", copy.sharding
+        assert {shard.data.shape[0] for shard in copy.addressable_shards} == {34}
+        assert not np.asarray(copy)[168:].any()
 
 
 def test_a_trained_host_tables_run_whose_update_reads_several_parameters_together_is_refused():

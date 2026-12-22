@@ -1815,9 +1815,9 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
         pullback = functools.partial(_portable_pullback, portable, live=live, wide=wide_orders,
                                      zero_cotangents=zero_cotangents)
         value = pulled(saved, operands, cotangent, live)
-        # A cotangent no direction reaches (a linear map's along its operand) keeps its symbolic zero, typed as
-        # its value: JAX's jvp hands it back instantiated in device memory (`zeros_like_aval` types no memory
-        # space), where a host table's cotangent lies in host memory (row 19525).
+        # A cotangent no direction reaches (a linear map's along its operand) keeps its symbolic zero, typed
+        # as its value: JAX's jvp hands it back instantiated in device memory (`zeros_like_aval` types no
+        # memory space), where a host table's cotangent lies in host memory (row 19525).
         return value, symbolic_tangent(pullback, (operands, cotangent), (doperands, dcotangent), value,
                                        kept=True)
 

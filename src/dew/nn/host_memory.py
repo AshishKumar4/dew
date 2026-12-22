@@ -213,14 +213,14 @@ _host_rows = bind(Statement("test_a_host_tables_rows_hold_every_order", meaning=
 no array of the table's size on the device."""
 
 
-def lying[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+def lying[R](function: Callable[..., R]) -> Callable[..., R]:
     """`function`, of arrays leaf by leaf, run where its operands lie: on the host where any lies in host
     memory (`compute_on`), each other array operand (a scalar the device computed) brought there, each result
     of a dimension left there and a scalar brought back to the device (a sum, a finiteness), so no array of
     a host leaf's size reaches the device (row 19525: a trained table's gradient, moments and update); as it
     is where none does, or within a computation on the host already."""
     @functools.wraps(function)
-    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+    def run(*args, **kwargs) -> R:
         leaves, structure = jax.tree.flatten((args, kwargs))
         arrays = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array)]
         if (jax_config.compute_on_context_manager.value == "device_host"
