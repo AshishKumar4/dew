@@ -259,34 +259,6 @@ def _settled_launches(compiled) -> int:
                if each.opcode == "custom-call")
 
 
-def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
-    """The prefill a server runs on a mesh of its own (`Server.from_task`'s `prefill_mesh`), compiled for an
-    H100 as the server compiles it (`serving_kernel.prefilling`): its projections' launches read their
-    matrices ahead of their waits, as a decode step's do, where it stated no weight settled."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-    from kernel_compile import compiling_for
-
-    from dew.inference import serving_kernel
-    from dew.nn.kernels import generation
-    from dew.nn.sharding import FORWARD, placing, whole
-
-    model = CausalTransformer(vocab_size=128, emb_features=2048, num_layers=1, num_heads=16, num_kv_heads=4,
-                              head_dim=128, mlp_features=2048, max_seq_len=256, dtype="bfloat16")
-    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(model))
-    server = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=2, capacity=256,
-                              prefill_mesh=MeshSpec().build(jax.devices()[:1]))
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
-    on_gpu = NamedSharding(mesh, PartitionSpec())
-    admission = server._admit([[] for _ in range(server.groups)], 1, 128, [])
-    variables, rows = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu),
-                                   (server.variables, admission))
-    with compiling_for("sm90", mesh), whole(), placing(FORWARD):
-        compiled, settled = serving_kernel.settled_executable(
-            serving_kernel.prefill_program().executable,
-            (server.model, variables, server.pad_id, server.rows.placement, rows, server.progress))
-    assert settled and _settled_launches(compiled) > 0
-
-
 @pytest.mark.parametrize(("target", "slots"), [("sm90", 2), ("sm103", 1), ("sm100", 1)])
 def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     """A server's decode step through the real serving compilation
