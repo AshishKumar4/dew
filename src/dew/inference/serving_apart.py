@@ -19,6 +19,7 @@ from flax import linen as nn
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding
 
 from dew.batch import Variables
+from dew.distributed.held_rows import HeldRows
 from dew.distributed.placement import placed_bytes
 from dew.inference.serving_kernel import (
     Admission,
@@ -40,7 +41,8 @@ from dew.sampling.strategies import DecoderState
 class PrefillMesh:
     """The mesh a server prefills on, its program there and its copy of the weights."""
 
-    def __init__(self, mesh: Mesh, decoding: Mesh | None, variables: Variables) -> None:
+    def __init__(self, mesh: Mesh, decoding: Mesh | None, variables: Variables,
+                 tables: HeldRows = HeldRows()) -> None:
         spans = {device.process_index for device in mesh.devices.flat}
         if spans != ({jax.process_index()} if decoding is None else
                      {device.process_index for device in decoding.devices.flat}):
@@ -48,7 +50,9 @@ class PrefillMesh:
             # processes take together only where the server's mesh spans them all.
             raise ValueError("a server prefills on a mesh over the processes its own mesh spans; place its "
                              "weights over the same processes as prefill_mesh")
-        self.mesh = mesh
+        self.mesh, self.tables = mesh, tables
+        """`tables`: the host tables the server holds, padded or not (`HeldRows`, row 19475), which the
+        mesh holds at its own multiple of their rows (`on_mesh`)."""
         self.program = Dispatched(apart_program(), varying=Dispatched.APART)
         self.variables = self.copied(variables)
         self._narrow: dict[tuple[int, int], tuple] = {}
@@ -60,8 +64,9 @@ class PrefillMesh:
         return NamedSharding(self.mesh, P())
 
     def copied(self, variables: Variables) -> Variables:
-        """A copy of a server's `variables` on the mesh."""
-        return on_mesh(variables, self.mesh)
+        """A copy of a server's `variables` on the mesh, each host table at the mesh's multiple of its rows
+        (`on_mesh`)."""
+        return on_mesh(variables, self.mesh, self.tables)
 
     def lending(self, model: nn.Module, weights: Variables, rows: Rows, slots: int, count: int
                 ) -> tuple[int, int | None, tuple | None]:

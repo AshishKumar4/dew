@@ -32,11 +32,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
+from flax.core import meta
 from flax.linen.dtypes import promote_dtype
 from flax.linen.module import InterceptorContext
 from flax.typing import Array
 
 from dew._cache import INTERCEPTED
+from dew.mesh import vocabulary_held
 
 from .copies import read_narrow
 from .derivative_kinds import KernelGlue
@@ -45,7 +47,7 @@ from .kernels import projections
 from .kernels.formats import PACKED_FORMATS, Bf16Window, NvFp4, TernaryWeights
 from .numerics import LowPrecision, refuse_recipe
 from .precision import accumulated, biased, exact_products, float32_dot_general
-from .sharding import contracted_alike, declared
+from .sharding import abstract, contracted_alike, declared
 
 QWIX = importlib.util.find_spec("qwix") is not None
 """Whether Qwix is installed (`dew.quantization`'s extra), whose rules a layer's product may fall under."""
@@ -67,6 +69,26 @@ def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):
     if module.has_variable(QUANTIZATION, name):
         return module.get_variable(QUANTIZATION, name)
     return make()
+
+
+def lookup_table(module: nn.Module, name: str, init: Callable, shape: tuple[int, ...], dtype):
+    """`module`'s lookup table `name` of `shape`, read as `packed_matrix` reads a matrix: a parameter its
+    placement holds padded past its own rows (`dew.distributed.held_rows`, row 19475), its rows past them
+    addressed by no id, read as it is held, which Flax's check of a parameter's shape against its draw would
+    refuse; else the parameter `init` draws. The rows it holds are its own rounded up to the devices the
+    rules in context split its vocabulary over on the mesh in context (`dew.mesh.vocabulary_held`), the
+    shape its placement holds it in."""
+    def drawn():
+        if module.has_variable("params", name):
+            held = meta.unbox(module.get_variable("params", name))
+            if np.shape(held) != tuple(shape):
+                box = abstract(lambda: init(jax.random.key(0), shape, dtype))
+                names = tuple(box.names) if isinstance(box, nn.Partitioned) else ()
+                if np.shape(held) == vocabulary_held(tuple(shape), names):
+                    return held
+        return module.param(name, init, shape, dtype)
+
+    return packed_matrix(module, name, drawn)
 
 
 def packed_ternary(module: nn.Module, name: str = "kernel") -> bool:

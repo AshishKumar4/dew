@@ -42,6 +42,7 @@ from dew.mesh import (
     logical_spec,
     mesh_axes,
     spec_axes,
+    vocabulary_held,
 )
 from dew.nn.host_memory import looked_up
 from dew.nn.sharding import boxed, boxed_axes, current_boxes, declared_axes, ruled_boxes, spec_partitions
@@ -692,6 +693,19 @@ class Layout:
         """
         placed = self.shardings(mesh, tree)
         return self._on_host(placed) if self.host_parameters else placed
+
+    def held_shape(self, mesh: Mesh | AbstractMesh, path, shape: tuple[int, ...]) -> tuple[int, ...]:
+        """The shape a placement holds the leaf at `path` (a variables tree's, or a train state's) of `shape`
+        in, under the axes its module declared in context (`_declared`): a variable `host_parameters` names
+        held in host memory, each of its vocabulary axes (a declared `vocab`, rows read by their ids alone)
+        rounded up to a multiple of the devices its rule splits it over where they do not divide it, so its
+        host shards stay split rather than copied whole to every host, the rows past it addressed by no id
+        (row 19475); every other leaf as it is."""
+        within = _within_variables(path)
+        if (not self.host_parameters or within is None
+                or not host_selected(self.host_parameters, _variable_path(within))):
+            return shape
+        return vocabulary_held(shape, self._axes(path, len(shape)) or (), rules=self.axis_rules, mesh=mesh)
 
     def _on_host[TreeT](self, placed: TreeT) -> TreeT:
         """`placed`, the shardings of a variables tree or a train state's, each variable `host_parameters`

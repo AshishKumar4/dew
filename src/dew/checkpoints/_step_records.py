@@ -176,6 +176,9 @@ def step_record(tree: Mapping[str, object], deltas: Mapping[str, list[str]], lai
     ramp_stated = "position" in tree and saved is not None and not needs_ramp_steps(saved)
     return {"deltas": dict(deltas), "control": copy.deepcopy(control or {}), "rung": laid.rung,
             "artifact": artifact, "training": laid.training, "boxed": boxed_record(laid.boxed),
+            # Each host table's own rows, which its placement holds padded past (row 19475).
+            **({"held": laid.staging.tables.record()}
+               if laid.staging is not None and laid.staging.tables.entries else {}),
             "keys": key_record(tree), "save": identity,
             **({"profile_deltas": dict(profile_deltas)} if profile_deltas else {}),
             **({"delta_encoding": delta_encoding} if delta_encoding is not None else {}),

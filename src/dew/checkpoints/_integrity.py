@@ -3,6 +3,7 @@ restore checks what it read against."""
 
 from __future__ import annotations
 
+import functools
 import hashlib
 
 import jax
@@ -11,7 +12,9 @@ import numpy as np
 
 from dew._coordination import read_by_holders
 from dew._hashing import fmix32
+from dew.distributed.held_rows import HeldRows
 from dew.nn.kernels.options import program
+from dew.nn.sharding import parameter_path
 
 _SEEDS = (0x9E3779B9, 0x7F4A7C15)
 """The two multipliers `_marks` mixes a word's flat index by."""
@@ -31,9 +34,10 @@ def _mixed(module, words, index):
                          for seed in _SEEDS])
 
 
-@program
-def _marks(leaves: list[jax.Array]) -> jax.Array:
-    """Two 32-bit marks of each leaf's stored bits at their positions, `[leaves, 2]`.
+@functools.partial(program, static_argnums=1)
+def _marks(leaves: list[jax.Array], own: tuple[tuple[int, ...], ...]) -> jax.Array:
+    """Two 32-bit marks of each leaf's stored bits at their positions, `[leaves, 2]`, of its `own` shape's
+    leading elements alone: a host table's own rows, which a placement holds padded (`HeldRows.own_shape`).
 
     Each 32-bit word of a leaf's storage, in memory order (an 8-byte element
     is two, a narrower one is widened), is mixed with its flat index
@@ -43,7 +47,10 @@ def _marks(leaves: list[jax.Array]) -> jax.Array:
     compiles once however many shapes it holds. `_host_marks` computes the
     same marks of a host array.
     """
-    return jnp.stack([_leaf_marks(leaf) for leaf in leaves]) if leaves else jnp.zeros((0, 2), jnp.uint32)
+    if not leaves:
+        return jnp.zeros((0, 2), jnp.uint32)
+    return jnp.stack([_leaf_marks(leaf[tuple(slice(0, size) for size in shape)])
+                      for leaf, shape in zip(leaves, own, strict=True)])
 
 
 def _leaf_marks(leaf: jax.Array) -> jax.Array:
@@ -75,23 +82,26 @@ def _host_marks(leaf: np.ndarray, chunk: int = 1 << 24) -> np.ndarray:
     return marks
 
 
-def _held_marks(leaves: list[jax.Array], pinned: bool) -> np.ndarray:
-    """`_marks` of `leaves`, read from a device this process holds; a leaf in host memory brought to its
-    devices' memory first, one at a time, so no more than one is copied off the host at once."""
+def _held_marks(leaves: list[jax.Array], own: tuple[tuple[int, ...], ...], pinned: bool) -> np.ndarray:
+    """`_marks` of `leaves` at their `own` shapes, read from a device this process holds; a leaf in host
+    memory brought to its devices' memory first, one at a time, so no more than one is copied off the host at
+    once."""
     if pinned:
         (leaf,) = leaves
         leaves = [jax.device_put(leaf, leaf.sharding.with_memory_kind("device"))]
-    return np.asarray(jax.device_get(_marks(leaves).addressable_data(0)))
+    return np.asarray(jax.device_get(_marks(leaves, own).addressable_data(0)))
 
 
-def _digest(tree) -> str:
+def _digest(tree, rows: HeldRows = HeldRows()) -> str:
     """The SHA-256 of `tree`'s paths, shapes, dtypes and each leaf's marks (`_marks`), taken of the bytes as
-    stored, whatever dtypes JAX allows now. The device leaves are marked in one call a set of devices they
-    sit on (a stage-local run's rows sit on their own stage's, `dew.training.stages`). A host array is
-    marked on the host, so a float64 leaf restored with x64 off has the digest it was saved with. A device
-    leaf in host memory is marked on the devices one leaf at a time, so no more than one is copied off the
-    host at once."""
+    stored, whatever dtypes JAX allows now, each host table `rows` names at its own rows (`HeldRows`): one
+    digest of a table however many devices held it padded. The device leaves are marked in one call a set of
+    devices they sit on (a stage-local run's rows sit on their own stage's, `dew.training.stages`). A host
+    array is marked on the host, so a float64 leaf restored with x64 off has the digest it was saved with. A
+    device leaf in host memory is marked on the devices one leaf at a time, so no more than one is copied off
+    the host at once."""
     flat = jax.tree_util.tree_flatten_with_path(tree)[0]
+    own = [rows.own_shape(tuple(parameter_path(path)), np.shape(leaf)) for path, leaf in flat]
     # The plan: each set of devices' device-memory leaves marked in one call, each host-memory leaf alone.
     plan: list[tuple[frozenset, list[int], bool]] = []
     on_device: dict[frozenset, list[int]] = {}
@@ -104,15 +114,16 @@ def _digest(tree) -> str:
     # Each part's marks where its leaves are held, every process taking those it holds none of from one that
     # holds them, in one round where some part spans fewer than every process (a stage of one process's
     # devices, `dew.training.stages`): every process digests the tree alike.
-    reads = read_by_holders([_held_marks([flat[index][1] for index in indices], pinned).tolist()
-                             if flat[indices[0]][1].sharding.addressable_devices else None
-                             for _, indices, pinned in plan], [devices for devices, _, _ in plan])
+    held = [_held_marks([flat[index][1] for index in indices], tuple(own[index] for index in indices),
+                        pinned).tolist()
+            if flat[indices[0]][1].sharding.addressable_devices else None for _, indices, pinned in plan]
+    reads = read_by_holders(held, [devices for devices, _, _ in plan])
     marks = {index: np.asarray(mark, np.uint32) for (_, indices, _), read in zip(plan, reads, strict=True)
              for index, mark in zip(indices, read, strict=True)}
     digest = hashlib.sha256()
     for index, (path, leaf) in enumerate(flat):
         if index not in marks:
-            marks[index] = _host_marks(np.asarray(leaf))
-        digest.update(f"{jax.tree_util.keystr(path)}|{np.shape(leaf)}|{np.dtype(leaf.dtype)}|".encode())
+            marks[index] = _host_marks(np.asarray(leaf)[tuple(slice(0, size) for size in own[index])])
+        digest.update(f"{jax.tree_util.keystr(path)}|{own[index]}|{np.dtype(leaf.dtype)}|".encode())
         digest.update(marks[index].astype("<u4").tobytes())
     return digest.hexdigest()

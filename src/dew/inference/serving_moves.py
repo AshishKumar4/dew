@@ -13,10 +13,13 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make
 
 from dew.batch import Variables
 from dew.collective import collective_host
+from dew.distributed.held_rows import HeldRows, padded_leaf
 from dew.inference.pages import Transfers
-from dew.mesh import batch_axes
+from dew.mesh import batch_axes, mesh_axes
+from dew.nn.host_memory import on_host
 from dew.nn.inputs import default_placement
 from dew.nn.scatter import DROPPED
+from dew.nn.sharding import parameter_path, spec_partitions
 
 
 def keyed_on(admitted: NamedSharding | None) -> Sharding:
@@ -61,24 +64,65 @@ def row_groups(mesh: Mesh | None) -> int:
     return 1 if mesh is None else math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
 
 
-def on_mesh(variables: Variables, mesh: Mesh) -> Variables:
-    """`variables` placed on `mesh` as they lie on their own, each leaf's partition spec kept: a copy of a
-    server's weights on its prefill mesh. A leaf on one device is replicated."""
-    return moved(variables, lambda leaf: NamedSharding(
-        mesh, leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()),
-        phase="weights to the prefill mesh")
+def on_mesh(variables: Variables, mesh: Mesh, tables: HeldRows = HeldRows()) -> Variables:
+    """`variables` placed on `mesh` as they lie on their own, each leaf's partition spec kept, and one in host
+    memory (a lookup table its layout keeps there) in that mesh's: a copy of a server's weights on its prefill
+    mesh. A leaf on one device is replicated. A host table the server holds (`tables`, row 19475) is held at
+    its own rows rounded up to the devices that mesh splits them over, as the server holds its own: split
+    as it lies where they divide its rows as it holds them, else padded or cut to that mesh's rows from one
+    read of it on the host (`padded_leaf`)."""
+    flat, structure = jax.tree_util.tree_flatten_with_path(variables)
+    targets = [NamedSharding(mesh, leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P(),
+                             memory_kind=leaf.sharding.memory_kind if on_host(leaf) else None)
+               for _, leaf in flat]
+    shapes = [_held_on(tables, tuple(parameter_path(path)), leaf.shape, target)
+              for (path, leaf), target in zip(flat, targets, strict=True)]
+    kept = [index for index, ((_, leaf), shape) in enumerate(zip(flat, shapes, strict=True))
+            if shape == leaf.shape]
+    placed = [leaf for _, leaf in flat]
+    for index, leaf in zip(kept, moved([placed[index] for index in kept], [targets[index] for index in kept],
+                                       phase="weights to the prefill mesh"), strict=True):
+        placed[index] = leaf
+    held = [index for index in range(len(flat)) if index not in set(kept)]
+    for index, home in zip(held, at_home([placed[index] for index in held], "a table to the prefill mesh"),
+                           strict=True):
+        placed[index] = padded_leaf(home, shapes[index], targets[index])
+    return structure.unflatten(placed)
 
 
-def moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], jax.sharding.Sharding], *,
-             phase: str) -> T:
-    """`tree` placed by `sharding`, one for every leaf or each leaf's, a leaf placed so already as it is:
-    where JAX moves it between the device sets (`jax.device_put`, every array within this process's
+def _held_on(tables: HeldRows, names: tuple[str, ...], shape: tuple[int, ...], target: NamedSharding
+             ) -> tuple[int, ...]:
+    """`shape`, of the leaf at `names`, each table axis `tables` names holding its own rows rounded up to the
+    devices `target` splits it over."""
+    held, parts = list(shape), spec_partitions(target.spec, len(shape))
+    for axis, rows, _ in tables.axes(names, len(shape)):
+        devices = math.prod(target.mesh.shape[name] for name in mesh_axes(parts[axis]))
+        held[axis] = -(-rows // devices) * devices
+    return tuple(held)
+
+
+def at_home(leaves: Sequence[jax.Array], phase: str) -> list[np.ndarray]:
+    """`leaves` on this process's host, each whole: read off its devices where this process holds it all,
+    else gathered to every process's host under the mesh it lies on (`collective_host`, every process
+    calling it)."""
+    if all(leaf.is_fully_addressable for leaf in leaves):
+        return [np.asarray(leaf) for leaf in leaves]
+    source = next(leaf.sharding.mesh for leaf in leaves if isinstance(leaf.sharding, NamedSharding))
+    assert isinstance(source, Mesh), "an array's placed sharding names a concrete mesh"
+    with jax.set_mesh(source):
+        return [np.asarray(value) for value in collective_host(leaves, phase=phase)]
+
+
+def moved[T](tree: T, sharding: jax.sharding.Sharding | T, *, phase: str) -> T:
+    """`tree` placed by `sharding`, one for every leaf or a tree of each leaf's, a leaf placed so already as
+    it is: where JAX moves it between the device sets (`jax.device_put`, every array within this process's
     devices); between meshes over several processes, each leaf gathered to every process's host
     (`collective_host`, every process calling it) and each process's shards made of it. JAX moves some
     such arrays directly (matching shard layouts over a supported transport); this gather serves every
     placement until a two-slice witness qualifies that arm."""
     leaves, structure = jax.tree.flatten(tree)
-    targets = [sharding if isinstance(sharding, jax.sharding.Sharding) else sharding(leaf) for leaf in leaves]
+    targets = ([sharding] * len(leaves) if isinstance(sharding, jax.sharding.Sharding)
+               else structure.flatten_up_to(sharding))
     # A leaf placed as its target is stays as it is: none of it moves, nor is gathered to every host. Every
     # process finds the same, its leaves' global placements its peers'.
     moving = [index for index, (leaf, target) in enumerate(zip(leaves, targets, strict=True))

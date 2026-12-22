@@ -11,7 +11,18 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from dew.batch import Variables, unboxed
+from dew.distributed.held_rows import HeldRows
 from dew.nn.kernels.options import owned_program
+
+
+def held_tables(model: nn.Module, variables: Variables) -> HeldRows:
+    """The host tables `variables` (a placed tree of `model`'s, or its placed shapes) holds, padded past the
+    rows `model` draws them in or not (`HeldRows.placed`, row 19475): none where no leaf of them is placed in
+    host memory, else read off its draw traced for its shapes and its boxes' axes alone."""
+    if not any(isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and leaf.sharding is not None
+               and leaf.sharding.memory_kind == "pinned_host" for leaf in jax.tree.leaves(variables)):
+        return HeldRows()
+    return HeldRows.placed(jax.eval_shape(lambda: _drawn(model, jax.random.key(0))), variables)
 
 
 def extension_drawn(model: nn.Module, selected: Callable[[tuple[str, ...]], bool], key: int | jax.Array, *,
@@ -36,9 +47,14 @@ def initialized(model: nn.Module, key: jax.Array) -> Variables:
     certified at its shapes, its shapes alone traced (a source's layout, a loop's new parameters) or the
     draw run (row 15392: a Qwen3.5-9B's abstract draw certified its launches for an A100, 326 s of a cold
     start)."""
+    return unboxed(_drawn(model, key))
+
+
+def _drawn(model: nn.Module, key: jax.Array) -> Variables:
+    """`initialized`'s draw, its boxes (`nn.with_logical_partitioning`'s axes) kept."""
     from dew.nn.protocols import Predicting
     from dew.objectives.drawn import fresh_draw
 
     length = 1 + (model.num_nextn_predict_layers if isinstance(model, Predicting) else 0)
     with fresh_draw():
-        return unboxed(model.init(key, jnp.zeros((1, length), jnp.int32)))
+        return model.init(key, jnp.zeros((1, length), jnp.int32))

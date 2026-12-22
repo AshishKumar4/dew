@@ -46,7 +46,7 @@ from dew.inference.banks import HeldBanks
 from dew.nn.kv_cache import row_axis
 from dew.registry import models
 from dew.sampling.text import Sampling, generate
-from dew.training import Checkpoints, Layout, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 
 DEVICE = Layout(min_shard=1, tolerance=1.0)
 HOST = Layout(min_shard=1, tolerance=1.0, host=("opt_state", "ema"))
@@ -170,6 +170,17 @@ SHAPES = {
 HOST_SCAN_SEEDS = 32
 """The drawn prompts a fetched stack's logits are judged over against the plain loop's from float64
 (check 1, `assert_as_exact`)."""
+
+
+PROMPTS = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
+"""Two prompts a host table's servers draw from (`drawn`)."""
+
+
+def drawn(server, prompts) -> list[np.ndarray]:
+    """What `server` draws, eight tokens from each of `prompts`."""
+    tickets = [server.submit(prompt, 8, key=key) for key, prompt in enumerate(prompts)]
+    server.run()
+    return [np.asarray(ticket.result().tokens) for ticket in tickets]
 
 
 def pair(**overrides):
@@ -467,24 +478,18 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     greedy = Sampling(temperature=0.0)
     resident, served = (Server.from_task(TextGeneration(model, held, sampling=greedy), slots=2, capacity=32)
                         for held in (variables, hosted))
-    prompts = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
-
-    def drawn(server):
-        tickets = [server.submit(prompt, 8, key=key) for key, prompt in enumerate(prompts)]
-        server.run()
-        return [np.asarray(ticket.result().tokens) for ticket in tickets]
 
     def kinds(server):
         return {jax.tree_util.keystr(path): leaf.sharding.memory_kind
                 for path, leaf in jax.tree_util.tree_leaves_with_path(server.variables)}
 
-    before = drawn(resident)
-    for mine, theirs in zip(drawn(served), before, strict=True):
+    before = drawn(resident, PROMPTS)
+    for mine, theirs in zip(drawn(served, PROMPTS), before, strict=True):
         np.testing.assert_array_equal(mine, theirs)
     on_host = [path for path, kept in kinds(served).items() if kept == "pinned_host"]
     assert kinds(served).keys() == kinds(resident).keys() and len(on_host) == len(tables), on_host
 
-    tokens = jnp.asarray(prompts[0])[None]
+    tokens = jnp.asarray(PROMPTS[0])[None]
     traced = jax.make_jaxpr(model.apply)(hosted, tokens)
     moved = [eq.outvars[0].aval for eq in programs.equations(traced.jaxpr)
              if eq.primitive.name == "device_put"]
@@ -495,8 +500,8 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     fresh = {**variables, "params": jax.tree.map(lambda leaf: jnp.roll(leaf, 1, axis=0), variables["params"])}
     for server in (resident, served):
         server.reload(fresh)
-    after = drawn(resident)
-    for mine, theirs in zip(drawn(served), after, strict=True):
+    after = drawn(resident, PROMPTS)
+    for mine, theirs in zip(drawn(served, PROMPTS), after, strict=True):
         np.testing.assert_array_equal(mine, theirs)
     assert [path for path, kept in kinds(served).items() if kept == "pinned_host"] == on_host
     assert any(not np.array_equal(new, old) for new, old in zip(after, before, strict=True))
@@ -548,14 +553,161 @@ def test_a_residual_read_training_pass_leaves_a_layers_lookup_table_in_host_memo
                          scaled=1e-5)
 
 
-def fit_three_steps(objective, layout: Layout):
-    """`objective` trained three steps of SGD on a row a device of fixed tokens, placed by `layout`."""
-    rows = jax.device_count()
+def fit_three_steps(objective, layout: Layout, checkpoints: Checkpoints | None = None,
+                    devices: int | None = None, rows: int | None = None, **options):
+    """`objective` trained three steps of SGD on `rows` rows (a row a device where None) of fixed tokens,
+    placed by `layout` over `devices` devices split by fsdp (every device where None), saving into
+    `checkpoints` where given, `options` the fit's."""
+    rows = (jax.device_count() if devices is None else devices) if rows is None else rows
     tokens = (np.arange(8 * rows).reshape(rows, 8) % VOCAB).astype(np.int32)
     data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=rows, batch=rows)
-    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3),
+    mesh = MeshSpec() if devices is None else MeshSpec(fsdp=devices).build(jax.devices()[:devices])
+    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3), checkpoints=checkpoints, mesh=mesh,
                       advanced=TrainerAdvanced(layout=layout))
-    return trainer.fit(data, steps=3, log_every=3)
+    return trainer.fit(data, steps=3, log_every=3, **options)
+
+
+def frozen_engram_run():
+    """A LoRA run over `looked_up_model`'s engram decoder, its n-gram table of 168 rows frozen, and the
+    layout that keeps that table in host memory, by its path."""
+    from dew.batch import FROZEN
+    from dew.lora import LoRA
+    from dew.objectives.lm import LMObjective
+
+    model, variables, _, tables = looked_up_model("engram")
+    adapter = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=0)
+    table = (FROZEN, *tables[0])
+    layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
+    return LMObjective(adapter.model, 7, variables=adapter.variables, ema_decay=None), layout, table
+
+
+def held_split(tree, table, rows: int, own: np.ndarray):
+    """Assert `tree` holds `table` in host memory, `rows` of it split over its devices, its own rows `own`
+    and zeros past them."""
+    from flax.traverse_util import flatten_dict
+
+    held = flatten_dict(tree)[table]
+    assert isinstance(held, jax.Array)
+    assert held.shape[0] == rows and held.sharding.memory_kind == "pinned_host", held.sharding
+    split = rows // len(held.sharding.device_set)
+    assert {shard.data.shape[0] for shard in held.addressable_shards} == {split}
+    np.testing.assert_array_equal(np.asarray(held)[:len(own)], own)
+    assert not np.asarray(held)[len(own):].any()
+
+
+@pytest.mark.mesh
+def test_a_host_table_its_devices_do_not_divide_is_held_split_and_restored_onto_another_count(tmp_path):
+    """A LoRA run whose frozen n-gram table of 168 rows its layout keeps in host memory, its vocabulary split
+    over five devices that do not divide it (row 19475: the table lay whole on every host): its placement
+    holds the table split, padded with zero rows to 170, 34 a device; it trains as the run with the table on
+    the device does; its checkpoint states the table's own 168 rows; a resume of it on four devices holds
+    the table's own rows split there, the run it saved; and a read of its variables onto the devices holds
+    the table's own rows."""
+    from flax.traverse_util import flatten_dict
+
+    objective, layout, table = frozen_engram_run()
+    resident = fit_three_steps(objective, DEVICE, devices=5, rows=40)
+    hosted = fit_three_steps(objective, layout, Checkpoints(str(tmp_path / "run")), 5, 40, checkpoint_every=3)
+    own = np.asarray(flatten_dict(resident.variables)[table])
+    held_split(hosted.variables, table, 170, own)
+    assert identical(hosted.variables["params"], resident.variables["params"])
+    assert np.shape(flatten_dict(Checkpoints(str(tmp_path / "run")).stored()["variables"])[table])[0] == 168
+    resumed = fit_three_steps(objective, layout, Checkpoints(str(tmp_path / "run")), 4, 40, resume="require")
+    held_split(resumed.variables, table, 168, own)
+    assert identical(resumed.variables["params"], hosted.variables["params"])
+    # A read of the step's variables onto a layout of the devices holds the table's own rows.
+    read = Checkpoints(str(tmp_path / "run")).variables(mesh=MeshSpec(fsdp=4).build(jax.devices()[:4]),
+                                                        layout=DEVICE)
+    np.testing.assert_array_equal(np.asarray(flatten_dict(read)[table]), own)
+
+
+@pytest.mark.mesh
+def test_a_checkpoint_of_a_host_table_at_its_own_rows_restores_onto_a_placement_that_pads_it(tmp_path):
+    """A checkpoint written before a host table's placement padded it (row 19475: a run on the devices, its
+    frozen table at its own 168 rows, no record of them) resumes onto five devices that pad the table to 170:
+    the resume holds the table split, its own rows as written and zeros past them, and the run it saved."""
+    from flax.traverse_util import flatten_dict
+
+    objective, layout, table = frozen_engram_run()
+    run = str(tmp_path / "run")
+    written = fit_three_steps(objective, DEVICE, Checkpoints(run), 5, 40, checkpoint_every=3)
+    own = np.asarray(flatten_dict(written.variables)[table])
+    assert own.shape[0] == 168
+    resumed = fit_three_steps(objective, layout, Checkpoints(run), 5, 40, resume="require")
+    held_split(resumed.variables, table, 170, own)
+    assert identical(resumed.variables["params"], written.variables["params"])
+
+
+@pytest.mark.mesh
+def test_a_server_of_a_runs_host_table_its_devices_do_not_divide_draws_and_reloads_as_on_the_device():
+    """Servers of the policies of two LoRA runs whose frozen n-gram table of 168 rows their layout keeps in
+    host memory, over five devices that hold it padded to 170 rows and four that hold its own (row 19475),
+    and one of the five devices' prefilling on three others, whose copy holds the table's own rows split in
+    host memory, draw what the policy of the run on the device draws; each takes a reload of the other run's
+    weights, as the other's placement holds them on other devices, and, after a release, which holds the
+    weights' shapes alone, a reload of the table at its own rows from the host, keeping the table split in
+    host memory, the requests after each drawing by the new weights; a reload whose rows past the table's
+    own hold values is refused."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    from dew.inference.serving import Server
+
+    objective, layout, table = frozen_engram_run()
+    greedy = Sampling(temperature=0.0)
+    resident = fit_three_steps(objective, DEVICE, devices=5, rows=40)
+    runs = {170: fit_three_steps(objective, layout, devices=5, rows=40),
+            168: fit_three_steps(objective, layout, devices=4, rows=40)}
+    # Twenty slots, which the rows of five devices and of four divide; the five devices' run served again,
+    # prefilling on the three other devices, which hold the table's own 168 rows split, 56 a device.
+    on_device = Server.from_task(objective.policy(resident.variables, greedy), slots=20, capacity=32)
+    servers = {rows: Server.from_task(objective.policy(run.variables, greedy), slots=20, capacity=32)
+               for rows, run in runs.items()}
+    apart = Server.from_task(objective.policy(runs[170].variables, greedy), slots=20, capacity=32,
+                             prefill_mesh=MeshSpec(fsdp=3).build(jax.devices()[5:8]))
+
+    def table_of(variables) -> jax.Array:
+        # The served tree holds the frozen table among the weights it serves, under its own path.
+        (held,) = [leaf for path, leaf in flatten_dict(variables).items() if path[-4:] == table[-4:]]
+        assert isinstance(held, jax.Array)
+        return held
+
+    def agree():
+        before = drawn(on_device, PROMPTS)
+        for rows, server in (*servers.items(), (170, apart)):
+            for mine, theirs in zip(drawn(server, PROMPTS), before, strict=True):
+                np.testing.assert_array_equal(mine, theirs)
+            held = table_of(server.variables)
+            assert held.shape[0] == rows and held.sharding.memory_kind == "pinned_host", held.sharding
+        assert apart._apart is not None
+        copied = table_of(apart._apart.variables)
+        assert copied.shape[0] == 168 and copied.sharding.memory_kind == "pinned_host", copied.sharding
+        assert {shard.data.shape[0] for shard in copied.addressable_shards} == {56}
+
+    def scaled(variables, by: float):
+        # The policy's weights over `variables`, each scaled where it lies, a table's zero rows past its own
+        # kept zero: what a run hands its rollout server.
+        def scaled_leaf(leaf: jax.Array) -> jax.Array:
+            return jax.device_put(np.asarray(leaf) * np.asarray(by, leaf.dtype), leaf.sharding)
+
+        return objective.policy(jax.tree.map(scaled_leaf, variables), greedy).variables
+
+    agree()
+    on_device.reload(scaled(resident.variables, -1.5))
+    for server, other in zip((*servers.values(), apart), (168, 170, 168), strict=True):
+        server.reload(scaled(runs[other].variables, -1.5))
+    agree()
+    for server in (*servers.values(), apart):
+        server.release()
+    for server in (on_device, *servers.values(), apart):
+        server.reload(jax.tree.map(np.asarray, scaled(resident.variables, 0.5)))
+    agree()
+    tail = jax.tree.map(np.asarray, scaled(resident.variables, 1.0))
+    (path,) = [path for path in flatten_dict(tail) if path[-4:] == table[-4:]]
+    own = np.asarray(flatten_dict(tail)[path])
+    padded = np.concatenate([own, np.ones((8, *own.shape[1:]), own.dtype)])
+    # Refused as the only reload of a tree its shapes take is refused: by the values past the table's rows.
+    with pytest.raises(ValueError):
+        servers[170].reload(unflatten_dict({**flatten_dict(tail), path: padded}))
 
 
 def test_a_fit_keeping_a_trained_lookup_table_in_host_memory_is_refused_naming_it():

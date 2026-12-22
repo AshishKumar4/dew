@@ -14,7 +14,7 @@ from flax.typing import Dtype, PrecisionLike
 from jax.typing import DTypeLike
 
 from dew.mesh import mesh_axes, spec_axes
-from dew.nn.dense import Dense, DenseGeneral, packed_matrix
+from dew.nn.dense import Dense, DenseGeneral, lookup_table
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.dropout import Dropout
 from dew.nn.kernels.formats import CodedRows
@@ -381,10 +381,10 @@ class TokenEmbedding(nn.Embed):
     every row it reads."""
 
     def setup(self):
-        # A frozen table its run holds as its rows' codes (`dew.quantization.coded_tables`) is read as it is
-        # held (`dense.packed_matrix`), else the parameter `nn.Embed` draws.
-        self.embedding = packed_matrix(self, 'embedding', lambda: self.param(
-            'embedding', self.embedding_init, (self.num_embeddings, self.features), self.param_dtype))
+        # A frozen table its run holds as its rows' codes (`dew.quantization.coded_tables`), or one its
+        # placement holds padded, is read as it is held (`dense.lookup_table`), else the one `nn.Embed` draws.
+        self.embedding = lookup_table(self, 'embedding', self.embedding_init,
+                                      (self.num_embeddings, self.features), self.param_dtype)
 
     def __call__(self, inputs: jax.Array) -> jax.Array:
         if not jnp.issubdtype(inputs.dtype, jnp.integer):

@@ -112,6 +112,7 @@ from dew.inference.engine import (
     normalized,
     reloaded,
     settled,
+    zero_padded,
 )
 from dew.inference.pages import laid
 from dew.inference.serving_apart import PrefillMesh
@@ -180,6 +181,7 @@ from dew.inference.serving_rows import (
     row_fields,
 )
 from dew.inference.tasks import Processor, TextGeneration, generation_budget, prepared_inputs, shape_bucket
+from dew.interop.drawn import held_tables
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.lora import adapter_names
 from dew.mesh import batch_axes
@@ -327,8 +329,11 @@ class Server:
         """Whether the server's mesh spans several processes, which step it together (`run`, `step`); an
         `Engine` steps a server of one process."""
 
+        # The host tables the weights hold, padded past their own rows or not, which a reload hands at any
+        # placement's rows (`engine.checked`) and a prefill mesh copies at their own (row 19475).
+        self._held_tables = held_tables(model, variables)
         self.prefill_mesh, self._apart = prefill_mesh, None if prefill_mesh is None else PrefillMesh(
-            prefill_mesh, self.mesh, self.variables)
+            prefill_mesh, self.mesh, self.variables, self._held_tables)
         """Where the prompts prefill, where that is a mesh of their own (`from_task`'s `prefill_mesh`)."""
         with self._context():
             self._hold_layout(model, variables)
@@ -1096,11 +1101,13 @@ class Server:
             path for path, _ in jax.tree_util.tree_flatten_with_path(self._source_shapes)[0]]
         with self._context():
             if laid_out:
-                incoming = checked(variables, self._source_shapes)
+                incoming = checked(variables, self._source_shapes, self._held_tables)
             else:
-                incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
+                incoming = normalized(stored_layers(self.model, variables), self._layered_shapes,
+                                      tables=self._held_tables)
                 if staged:
-                    incoming = normalized(restaged(sites, incoming, served), self._source_shapes)
+                    incoming = normalized(restaged(sites, incoming, served), self._source_shapes,
+                                          tables=self._held_tables)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822), straight into the layout the step reads it in (`parameter_formats`); a prefill mesh's
@@ -1109,6 +1116,9 @@ class Server:
         packed = pack_projections(incoming, self._weight_groups)
 
         def placed() -> tuple[Variables, Variables | None]:
+            # A host table handed at another placement's padding holds zeros past its rows (row 19475), each
+            # process reading its own shards: refused on every process where one finds otherwise.
+            zero_padded(incoming, self._source_shapes, self._held_tables)
             held = reloaded(packed, self.variables, borrowed=borrowed, formats=self._weight_formats)
             return held, None if self._apart is None else self._apart.copied(held)
 
