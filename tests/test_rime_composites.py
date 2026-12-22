@@ -759,43 +759,47 @@ def _check_recurrence_step_and_blend(supported: bool) -> None:
     beta = jax.nn.sigmoid(jax.random.normal(jax.random.fold_in(prng, 5), (batch_size, heads), jnp.float32))
     mask = jnp.asarray([True, False], dtype=jnp.bool_)
     mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
-    with jax.set_mesh(mesh), generation.assumed("sm103"):
-        for active in (None, mask):
-            lowered = jax.jit(
-                lambda state_in, query_in, key_in, val_in, decay_in, write_in, act=active: (
-                    linear.stepped_per_shard(
-                        hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
-            ).lower(state, query, key_t, value, log_g, beta)
-            if supported:
-                assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
-            got_out, got_state = linear.stepped_per_shard(
-                hooks, state, query, key_t, value, log_g, beta, active)
-            ref_out, _, ref_state = recurrence.step_reference(
-                hooks,
-                recurrence.Step(
-                    state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta, active=active))
-            assert_rows_near(
-                np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
-                "stepped_out", scaled=2e-2)
-            assert_rows_near(
-                np.asarray(got_state, np.float32), np.asarray(ref_state, np.float32),
-                "stepped_state", scaled=2e-2)
-            if active is not None:
-                np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
-                np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
+    with jax.set_mesh(mesh):
+        with generation.assumed("sm103"):
+            for active in (None, mask):
+                lowered = jax.jit(
+                    lambda state_in, query_in, key_in, val_in, decay_in, write_in, act=active: (
+                        linear.stepped_per_shard(
+                            hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
+                ).lower(state, query, key_t, value, log_g, beta)
+                if supported:
+                    assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
+                got_out, got_state = linear.stepped_per_shard(
+                    hooks, state, query, key_t, value, log_g, beta, active)
+                ref_out, _, ref_state = recurrence.step_reference(
+                    hooks,
+                    recurrence.Step(
+                        state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta,
+                        active=active))
+                assert_rows_near(
+                    np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
+                    "stepped_out", scaled=2e-2)
+                assert_rows_near(
+                    np.asarray(got_state, np.float32), np.asarray(ref_state, np.float32),
+                    "stepped_state", scaled=2e-2)
+                if active is not None:
+                    np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
+                    np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
 
-        f_shape = (batch_size, 1, heads, 128)
-        fold_q = jax.random.normal(jax.random.fold_in(prng, 11), f_shape, jnp.bfloat16) * 0.2
-        fold_k = jax.random.normal(jax.random.fold_in(prng, 12), f_shape, jnp.bfloat16) * 0.2
-        fold_v = jax.random.normal(jax.random.fold_in(prng, 13), f_shape, jnp.bfloat16) * 0.2
-        fold_h = jax.random.normal(
-            jax.random.fold_in(prng, 14), (batch_size, heads, 128, 128), jnp.float32) * 0.1
-        state_only = recurrence.Step(
-            fold_h, query=fold_q, key=fold_k, value=fold_v,
-            log_decay=log_g[:, None], beta=beta[:, None])
-        lowered_fold = jax.jit(
-            lambda op: recurrence.steps(hooks, op, last=True, outputs=False)).lower(state_only)
-        assert "recurrence_step" not in {call.name for call in kernel_calls(lowered_fold)}
+            f_shape = (batch_size, 1, heads, 128)
+            fold_q = jax.random.normal(jax.random.fold_in(prng, 11), f_shape, jnp.bfloat16) * 0.2
+            fold_k = jax.random.normal(jax.random.fold_in(prng, 12), f_shape, jnp.bfloat16) * 0.2
+            fold_v = jax.random.normal(jax.random.fold_in(prng, 13), f_shape, jnp.bfloat16) * 0.2
+            fold_h = jax.random.normal(
+                jax.random.fold_in(prng, 14), (batch_size, heads, 128, 128), jnp.float32) * 0.1
+            state_only = recurrence.Step(
+                fold_h, query=fold_q, key=fold_k, value=fold_v,
+                log_decay=log_g[:, None], beta=beta[:, None])
+            lowered_fold = jax.jit(
+                lambda op: recurrence.steps(hooks, op, last=True, outputs=False)
+            ).trace(state_only).lower(lowering_platforms=("cuda",))
+            assert "recurrence_step" not in {call.name for call in kernel_calls(lowered_fold)}
+
         fold_out, _, fold_state = recurrence.steps(hooks, state_only, last=True, outputs=False)
         assert fold_out is None
         _, _, ref_fold = recurrence.step_reference(
