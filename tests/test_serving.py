@@ -1772,26 +1772,28 @@ def test_a_server_reads_its_devices_room_at_each_admission():
     assert widest() >= len(prompt)
 
 
-def test_a_prepared_server_compiles_nothing_to_learn_that_its_prompts_do_not_fit_together():
-    """Eight prompts at once on a device with room for two of them: a server prepared for them admits two a
-    step, and no step compiles, neither to serve them nor to find that four or eight do not fit; and each
-    request draws what it draws alone."""
+@pytest.mark.parametrize("slots, fits, more", [(8, 2, 4), (6, 2, 4), (24, 16, 24)])
+def test_a_prepared_server_compiles_nothing_to_learn_that_its_prompts_do_not_fit_together(slots, fits, more):
+    """A prompt a slot, all at once, on a device with room to admit `fits` of them a step and not `more`, the
+    next count of rows an admission takes, where the slots are a power of two or not: a server prepared for
+    them admits as many as fit, no step compiles, neither to serve them nor to find what does not fit, and
+    each request draws what it draws alone."""
     from process_support import compiled_while
 
     from dew.training.ahead import stand_in_gpus
 
     lone = task(Sampling(temperature=0.0), capacity=1024)
-    prompts = [str(1 + at % 9) * 40 for at in range(8)]
-    roomy = Server.from_task(lone, slots=8, capacity=1024)
-    limit = sum(admission_bytes(roomy, rows, 40) for rows in (2, 4)) // 2
+    prompts = [str(1 + at % 9) * 40 for at in range(slots)]
+    roomy = Server.from_task(lone, slots=slots, capacity=1024)
+    limit = sum(admission_bytes(roomy, rows, 40) for rows in (fits, more)) // 2
     with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
-        server = Server.from_task(lone, slots=8, capacity=1024)
+        server = Server.from_task(lone, slots=slots, capacity=1024)
         server.prepare([40])
         with compiled_while(Server, "step") as compiled:
             tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
             server.run()
     assert not compiled, compiled
-    assert max(call.size.rows for call in server._calls.values() if call.size is not None) == 2
+    assert max(call.size.rows for call in server._calls.values() if call.size is not None) == fits
     for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
         assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
 
@@ -1814,7 +1816,7 @@ def test_a_step_takes_the_rows_its_devices_come_to_have_room_for():
     not fit, so a step whose workspace is mostly the rows that draw takes as many as fit; none that is not to
     fit is compiled; and one already compiled that fits runs with no smaller one compiled to judge it by."""
     from dew.inference.serving_kernel import AdmittedSize, Piece
-    from dew.inference.serving_room import Fit, next_size
+    from dew.inference.serving_room import Fit, expected_times, next_size
 
     eight, four, two, one = candidates = [AdmittedSize(rows, Piece(64)) for rows in (8, 4, 2, 1)]
 
@@ -1833,6 +1835,11 @@ def test_a_step_takes_the_rows_its_devices_come_to_have_room_for():
     assert settled(beside, 99) == (None, [one])
     assert settled(beside, 150, eight) == (eight, [])
     assert settled(beside, 120, one, eight) == (four, [four])
+    # Two that say as much of a third, which place different bytes: every process reads the same, whatever
+    # order it lists them in.
+    wide = AdmittedSize(4, Piece(128))
+    tied = [(AdmittedSize(1, Piece(128)), Fit(3.0, 100)), (two, Fit(5.0, 60))]
+    assert expected_times(wide, dict(tied)) == expected_times(wide, dict(reversed(tied)))
     alike = {one: 100, two: 200, four: 400, eight: 800}
     assert settled(alike, 1000) == (eight, [one, eight])
     assert settled(alike, 250, one, two) == (two, [])
@@ -1849,14 +1856,14 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
 
     capacity = 2 * SHARED_PAGES_FROM
     lone = task(Sampling(temperature=0.0), capacity=capacity)
-    long, short = "5" * (SHARED_PAGES_FROM - 8), "3" * 40
+    short = "3" * 40
     with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
         server = Server.from_task(lone, slots=2, capacity=capacity, decode_steps=4)
         (pool,) = paged_rows(server).pages
         opened = pool.count
-        for prompt, budget in ((short, 4), (long, 24)):
+        for length, budget in ((40, 4), (SHARED_PAGES_FROM - 8, 24)):
             for key in range(2):
-                server.submit(prompt, budget, key=key)
+                server.submit(str(key + 1) * length, budget, key=key)
             server.run()
         assert pool.count > opened
         with compiled_on_this_thread() as compiled:
@@ -1867,6 +1874,20 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
     assert not [name for name in compiled if "step" in name], compiled
     for key, ticket in enumerate(tickets):
         assert_same_draws(ticket.result(), lone(short, 4, key=key))
+
+
+def test_a_cut_that_falls_in_a_block_ends_the_piece_before_it():
+    """A piece cut to 64 tokens where a block of 200 begins at the 30th: it ends where the block begins and
+    keeps the cut as the most it is padded to; from the block on, no shorter piece holds it than its 200; and
+    a server's own `chunk` reads on past the block, as its pieces are planned."""
+    from dew.inference.serving_room import cut_piece
+    from dew.inference.serving_rows import piece_end
+
+    ends = functools.partial(piece_end, 300, chunk=None, least=1, spans=[(30, 229)], kept=())
+    whole, block = functools.partial(ends, 0), functools.partial(ends, 30)
+    assert (cut_piece(whole, 0, whole(), 64), whole(cut=64)) == (64, 30)
+    assert (cut_piece(block, 30, block(), 64), block(cut=200)) == (200, 230)
+    assert piece_end(300, 0, chunk=64, least=1, spans=[(30, 229)], kept=()) == 230
 
 
 @pytest.mark.mesh(devices=2)

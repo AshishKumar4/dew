@@ -172,7 +172,7 @@ from dew.inference.serving_rows import (
     Rows,
     Ticket,
     admission_of,
-    admission_share,
+    admission_counts,
     call_writes,
     group_spans,
     piece_end,
@@ -727,12 +727,12 @@ class Server:
         fitting: list[AdmittedSize] = []
         for _, more in itertools.groupby(sorted(sizes, key=lambda size: (size[1:], size.rows)),
                                          key=lambda size: size[1:]):
-            held: list[AdmittedSize] = []
+            fits: list[AdmittedSize] = []
             for size in more:
-                if self._fitting([size, *reversed(held)])[0] != size:
+                if self._fitting([size, *reversed(fits)])[0] != size:
                     break
-                held.append(size)
-            fitting += held
+                fits.append(size)
+            fitting += fits
         admitting = self._admitting_calls({size: sizes[size] for size in fitting})
         with self._context():
             calls = [*(self._decoding_call((slots, fed)) for slots in self._buckets()
@@ -770,13 +770,13 @@ class Server:
         """Every admitting step the prompts of `rows`, each with its pieces, come to where at most `most` of
         them are seated together, by what it reads and feeds a row at the slots its prompts' own reach
         (`_reached`): the one plan `prepare` and a pool compiled behind the steps (`_compile_ahead`) read.
-        Each number of them a step seats (`admission_share`), with the group fields each carries and those all
-        do together, at rows' own counts of a loop's passes where one gives one, and those that end no prompt
-        alone where they may run so (`Dense.alone`)."""
+        Each number of them a step seats (`admission_counts`), with the group fields each carries and those
+        all do together, at rows' own counts of a loop's passes where one gives one, and those that end no
+        prompt alone where they may run so (`Dense.alone`)."""
         share = self.admission // self.groups
         every = tuple(sorted({name for row, _ in rows for name in row.groups}))
         any_counted = any(row.passes is not None for row, _ in rows)
-        counts = {admission_share(waiting, share) for waiting in range(1, min(most, share) + 1)}
+        counts = admission_counts(most, share)
         placement = self.rows.placement
         writes = call_writes(self.decode_steps, placement.plan, admitting=True, mixed=placement.mixed)
         pieces = {piece for _, held in rows for piece in held}
@@ -854,12 +854,12 @@ class Server:
             while True:
                 piece = self._piece([(begin, end, pad)])
                 size = AdmittedSize(1, piece, fields, row.passes is not None, alone and end < length)
-                room = 1.0 if not fitted else self._fitting([size])[1]
-                if room >= 1:
+                fits, room = self._fitting([size]) if fitted else (size, 1.0)
+                if fits is not None:
                     return end, piece
                 if (cut := shorter(piece.width, ends(cut=1) - begin, room)) is None:
                     return end, piece
-                pad = cut_piece(ends, begin, end, cut, spans)
+                pad = cut_piece(ends, begin, end, cut)
                 end = ends(cut=pad)
 
         pieces: dict[Piece, bool] = {}
@@ -1725,8 +1725,8 @@ class Server:
         groups: tuple[int, ...] = tuple(sorted(waiting))
         if not groups:
             return sized(0, groups), groups
-        rows = admission_share(max(map(len, waiting.values())), self.admission // self.groups)
-        candidates = [sized(rows >> halved, groups) for halved in range(rows.bit_length())]
+        candidates = [sized(rows, groups) for rows in admission_counts(
+            max(map(len, waiting.values())), self.admission // self.groups)]
         size, times = self._fitting(candidates)
         first = min(groups, key=lambda group: (waiting[group][0].seat, group))
         if size is None and len(groups) > 1:
@@ -1771,17 +1771,21 @@ class Server:
         ample = float(self.slots * self.capacity)
 
         def read() -> dict[str, Fit] | None:
-            if not stated([device_memory(device) for device in devices]):
+            terms = {repr(size): self._terms(size) for size in sizes}
+            resident = max((held[0] for held in terms.values() if held is not None), default=0)
+            memory = [device_memory(device, resident) for device in devices]
+            if not stated(memory):
                 return None
-            compiled = {repr(size): self._terms(size) for size in sizes}
-            return {name: Fit(times_over(devices, terms, ample), 0 if terms is None else sum(terms[1:]))
-                    for name, terms in compiled.items()}
+            return {name: Fit(times_over(devices, memory, held, ample), 0 if held is None else sum(held[1:]))
+                    for name, held in terms.items()}
 
-        said = self._agreed("the admissions' room", read, lambda held: held)[1]
+        said = self._agreed("the admissions' room", read, lambda held: None if held is None else {
+            name: list(fit) for name, fit in held.items()})[1]
         if any(held is None for held in said):
             return None
         fits: dict[AdmittedSize, Fit] = {}
-        for size in sizes:
+        # In one order on every process.
+        for size in sorted(sizes):
             name = repr(size)
             of = [Fit(*held[name]) for held in said if name in held]
             if len(of) == len(said):
@@ -1806,7 +1810,7 @@ class Server:
                     "workspace than the server's devices have room for beside its weights and cache, and no "
                     "shorter piece computes them"))
             return
-        row.cut = cut_piece(self._ends(row), piece.start, piece.end, most, group_spans(row.groups))
+        row.cut = cut_piece(self._ends(row), piece.start, piece.end, most)
         self.rows.deferred(row)
         self._misled(self.rows.unwritten(row), row.seat, self._unseated)
 
@@ -1861,7 +1865,13 @@ class Server:
                 executable = (self._compiled(over, Call(self._admitting(size), admission, size))
                               if self._apart is None else self._shaped_apart(admission, size)[1])
             stats = None if executable is None else compiled_memory(executable)
-            over.placed[size] = None if stats is None else placed_bytes(stats)
+            terms = None if stats is None else placed_bytes(stats)
+            if terms is not None and self._apart is not None:
+                # What the rows are lent there is placed after the room is read, beside the mesh's weights.
+                resident, beside, temporaries = terms
+                lent = max(0, resident - self._apart.resident)
+                terms = resident - lent, beside + lent, temporaries
+            over.placed[size] = terms
         return over.placed[size]
 
     def _grown(self, retired: list[int]) -> int:

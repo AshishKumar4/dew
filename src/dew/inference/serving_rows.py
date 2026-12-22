@@ -30,6 +30,13 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 
+def admission_counts(waiting: int, share: int) -> list[int]:
+    """The counts of rows a group's `share` of an admitting step may take of `waiting` pieces, the most first:
+    what each number of them is padded to (`admission_share`), so a step tries those `prepare` compiles."""
+    return sorted({admission_share(count, share) for count in range(1, min(waiting, share) + 1)},
+                  reverse=True)
+
+
 def admission_share(waiting: int, share: int) -> int:
     """The rows a group's share of an admitting step is padded to: the
     smallest power of two that holds `waiting` pieces, at most `share`.
@@ -164,14 +171,18 @@ def piece_end(length: int, start: int, *, chunk: int | None, cut: int | None = N
     tokens on where the rows prefill in pieces, and `cut` where its devices have room for no more, `least` at
     the fewest, and on past those to the last member of a group the piece would split (`group_spans`). A layer
     reads a group whole, so its tokens' keys and values are computed in one piece: a longer group is one
-    longer piece. A page boundary whose state the row keeps (`kept`) ends the piece before it, so the state
-    the call leaves is that boundary's."""
+    longer piece; but where it lies across a `cut`, the tokens before it are a piece where there are some. A
+    page boundary whose state the row keeps (`kept`) ends the piece before it, so the state the call leaves is
+    that boundary's."""
     most = min((bound for bound in (chunk, cut) if bound is not None), default=None)
-    end = length if most is None else min(length, start + max(most, least))
+    end = bound = length if most is None else min(length, start + max(most, least))
     # The end moves past the last member of every group with members on both sides of it, until none
     # straddles it.
     while (last := max((last for first, last in spans if first < end <= last), default=None)) is not None:
         end = last + 1
+    if cut is not None and end > bound:
+        end = max((before for before, _ in spans if start + least <= before <= bound
+                   and not any(first < before <= last for first, last in spans)), default=end)
     # A boundary whose state is kept for a later prompt ends a piece, where no group straddles it.
     return next((boundary for boundary in kept if start + least <= boundary < end
                  and not any(first < boundary <= last for first, last in spans)), end)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import math
 
 import jax
 from flax import linen as nn
@@ -57,6 +58,12 @@ class PrefillMesh:
     def whole(self) -> NamedSharding:
         """Every device of the mesh holding an array whole."""
         return NamedSharding(self.mesh, P())
+
+    @property
+    def resident(self) -> int:
+        """The bytes its copy of the weights takes on each of its devices: all it holds between calls."""
+        return sum(math.prod(leaf.sharding.shard_shape(leaf.shape)) * leaf.dtype.itemsize
+                   for leaf in jax.tree.leaves(self.variables))
 
     def copied(self, variables: Variables) -> Variables:
         """A copy of a server's `variables` on the mesh."""

@@ -7,7 +7,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
-from dew._devices import device_memory
 from dew.inference.serving_kernel import AdmittedSize
 from dew.telemetry.room import spare_bytes
 
@@ -19,17 +18,20 @@ type Terms = tuple[int, int, int] | None
 None where its compile states none."""
 
 
-def times_over(devices: Sequence[Device], terms: Terms, ample: float) -> float:
-    """How many times over `devices` have room now for what the program of `terms` places, 1 or more where it
-    fits: `ample` at most, and where they state no memory or it places nothing."""
+def times_over(devices: Sequence[Device], memory: Sequence[Mapping[str, int]], terms: Terms, ample: float
+               ) -> float:
+    """How many times over `devices`, whose allocators state `memory` (`dew._devices.device_memory`), have
+    room for what the program of `terms` places, 1 or more where it fits: `ample` at most, and where it
+    places nothing."""
     if terms is None:
         return ample
-    resident, beside, temporaries = terms
+    _, beside, temporaries = terms
     placed = beside + temporaries
-    spare = spare_bytes(devices, [device_memory(device, resident) for device in devices], beside, temporaries)
-    if spare is None or (spare >= 0 and not placed):
-        return ample
-    return max(0.0, min(ample, (placed + spare) / placed)) if placed else 0.0
+    spare = spare_bytes(devices, memory, beside, temporaries)
+    assert spare is not None, "the devices state their memory"
+    if not placed:
+        return ample if spare >= 0 else 0.0
+    return max(0.0, min(ample, (placed + spare) / placed))
 
 
 class Fit(NamedTuple):
@@ -50,10 +52,12 @@ def smaller_sizes(size: AdmittedSize, known: Iterable[AdmittedSize]) -> list[Adm
 def expected_times(size: AdmittedSize, known: Mapping[AdmittedSize, Fit]) -> float | None:
     """How many times over the devices would have room for an admission of `size`, by those `known`: by what
     each row adds between the two counts of rows nearest its own that its pieces were compiled at; else as its
-    workspace grows with its tokens from the one that says most of it. None where none says anything."""
+    workspace grows with its tokens from the one that says most of it. None where none says anything. Read
+    alike whatever order `known` lists them in, as every process compiles what it says."""
     alike = sorted((held for held in known if held[1:] == size[1:]),
-                   key=lambda held: abs(held.rows - size.rows))
-    near = alike or sorted(smaller_sizes(size, known), key=lambda held: -held.rows * held.piece.width)
+                   key=lambda held: (abs(held.rows - size.rows), held))
+    near = alike or sorted(smaller_sizes(size, known),
+                           key=lambda held: (-held.rows * held.piece.width, held))
     if not near:
         return None
     first = known[near[0]]
@@ -85,15 +89,10 @@ def next_size(candidates: Sequence[AdmittedSize], known: Mapping[AdmittedSize, F
     return None
 
 
-def cut_piece(ends: Callable[..., int], start: int, end: int, cut: int, spans: Sequence[tuple[int, int]]
-              ) -> int:
-    """`cut`, the tokens the piece from `start` to `end` is cut to (`shorter`); or where so many end it no
-    sooner, a group of `spans` lying across the cut, those before that group, and where there are none those
-    of the shortest piece there is. `ends` is its `piece_end`."""
-    if end - start <= cut or ends(cut=cut) < end:
-        return cut
-    return max((first - start for first, _ in spans if start < first <= start + cut
-                and ends(cut=first - start) == first), default=ends(cut=1) - start)
+def cut_piece(ends: Callable[..., int], start: int, end: int, cut: int) -> int:
+    """`cut`, the tokens the piece from `start` to `end` is cut to (`shorter`), or where so many end it no
+    sooner, in a group it goes on past, those of the shortest piece there is. `ends` is its `piece_end`."""
+    return cut if end - start <= cut or ends(cut=cut) < end else ends(cut=1) - start
 
 
 def shorter(width: int, least: int, room: float) -> int | None:
