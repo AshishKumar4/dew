@@ -159,13 +159,15 @@ def test_a_row_exit_over_cross_attention_stops_its_passes_over_every_row():
                                  "loop": Loop(3, layers=(1, 3), exit_gate=True, exit_threshold=0.6,
                                               exit_at="block", exit_by="row")})
 
+    initialized = jax.jit(model.init)
+
     def plain(seed):
         rng = np.random.default_rng([0xE9D, seed])
         ids = jnp.asarray(rng.integers(1, 64, (2, 10)), jnp.int32)
         context = jnp.asarray(rng.normal(size=(2, 6, 24)), jnp.float32)
         lengths = jnp.asarray([4, 6], jnp.int32)
         conditioning = {CONTEXT: context, CONTEXT_LENGTHS: lengths}
-        variables = nn.unbox(model.init(jax.random.key(seed), ids, conditioning=conditioning))
+        variables = nn.unbox(initialized(jax.random.key(seed), ids, conditioning=conditioning))
         return variables, ids, context, lengths
 
     def scored(module, *, captured: bool):
