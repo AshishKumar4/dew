@@ -376,12 +376,14 @@ def test_an_implicit_loop_takes_the_theta_method(case):
         return {**variables, "params": params}, ids, cotangent
 
     def reads(outputs, inputs):
-        """Each θ row a pass reads takes a gradient, and none past the passes run."""
+        """Each θ row a pass reads takes a gradient, and none past the passes run; at zero θ, where a pass
+        reads nothing of the pass before it, the last pass's row alone."""
         if loop.theta_passes is not None:
-            assert inputs[0]["params"]["loop_theta"].shape == (loop.theta_passes - 1, width)
+            theta, last = np.asarray(inputs[0]["params"]["loop_theta"]), loop.steps - 2
+            assert theta.shape == (loop.theta_passes - 1, width)
             gradient = np.asarray(outputs["gradients"]["params"]["loop_theta"])
             assert [bool(np.any(row != 0)) for row in gradient] == [
-                step + 1 < loop.steps for step in range(loop.theta_passes - 1)]
+                step <= last if np.any(theta) else step == last for step in range(loop.theta_passes - 1)]
 
     def reference(decoder):
         return _results(functools.partial(decoder.apply, method=_theta_method))

@@ -30,9 +30,14 @@ NARROW = {"num_layers": 8, "emb_features": 32, "num_heads": 4, "num_kv_heads": 2
 """A decoder whose keys and values its queries' heads share in pairs."""
 
 
+DIRECTIONS = 8
+"""The tangents of its parameters a draw takes a step's forward derivative along: one alone gives a draw one
+error, which few draws leave undecided."""
+
+
 def _drawn(model, shape: tuple[int, int] = (2, 12)):
     """A draw of a window's step: `model`'s parameters, their reads moved off their starts, tokens of `shape`,
-    a cotangent of its logits and a tangent of its parameters."""
+    a cotangent of its logits and `DIRECTIONS` tangents of its parameters."""
     from test_loop import VOCAB
     from test_residual_reads import moved_reads
 
@@ -42,18 +47,18 @@ def _drawn(model, shape: tuple[int, int] = (2, 12)):
         rng = np.random.default_rng([19425, seed])
         tokens = jnp.asarray(rng.integers(1, VOCAB, shape), jnp.int32)
         variables = moved_reads(nn.unbox(init(jax.random.key(seed), tokens)), seed)
-        tangent = jax.tree.map(lambda leaf: jnp.asarray(0.1 * rng.normal(size=leaf.shape), leaf.dtype),
-                               variables["params"])
-        return variables, tokens, jnp.asarray(0.1 * rng.normal(size=(*shape, VOCAB)), jnp.float32), tangent
+        tangents = jax.tree.map(lambda leaf: jnp.asarray(0.1 * rng.normal(size=(DIRECTIONS, *leaf.shape)),
+                                                         leaf.dtype), variables["params"])
+        return variables, tokens, jnp.asarray(0.1 * rng.normal(size=(*shape, VOCAB)), jnp.float32), tangents
     return draw
 
 
 def _step(model, *, scan: str | None = None, forward: bool = False):
     """`model`'s training step at a count of passes given per call, its layers' runs as the run chooses or as
-    `scan` names: its loss, the logits along a draw's cotangent and a hundredth of its routers' scores'
-    squares; the loss's derivative along the draw's tangent, taken forward where `forward`, else read off the
-    gradients; its logits, those scores and every gradient."""
-    def run(variables, tokens, cotangent, tangent, count):
+    `scan` names, its loss the logits along a draw's cotangent and a hundredth of its routers' scores'
+    squares: the loss's derivative along each of the draw's tangents, taken forward where `forward`, else read
+    off the gradients; its logits, those scores and every gradient."""
+    def run(variables, tokens, cotangent, tangents, count):
         def loss(params):
             logits, sown = model.apply({**variables, "params": params}, tokens, train=True,
                                        mutable=[ROUTER_COLLECTION], loop_passes=count)
@@ -62,11 +67,12 @@ def _step(model, *, scan: str | None = None, forward: bool = False):
             return jnp.sum(logits * cotangent) + 0.01 * balance, (logits, scores)
 
         with generation.chosen(**({} if scan is None else {"layer_scan": scan})):
-            (total, (logits, scores)), gradients = jax.value_and_grad(loss, has_aux=True)(variables["params"])
-            along = (jax.jvp(lambda params: loss(params)[0], (variables["params"],), (tangent,))[1] if forward
-                     else sum(jnp.vdot(leaf, held) for leaf, held in zip(
-                         jax.tree.leaves(tangent), jax.tree.leaves(gradients), strict=True)))
-        return total, along, logits, scores, gradients
+            gradients, (logits, scores) = jax.grad(loss, has_aux=True)(variables["params"])
+            along = (jax.lax.map(lambda tangent: jax.jvp(
+                lambda params: loss(params)[0], (variables["params"],), (tangent,))[1], tangents) if forward
+                     else sum(jnp.tensordot(leaf, held, held.ndim) for leaf, held in zip(
+                         jax.tree.leaves(tangents), jax.tree.leaves(gradients), strict=True)))
+        return along, logits, scores, gradients
     return run
 
 
@@ -78,23 +84,23 @@ def _histories(program, shape: tuple[int, ...]) -> int:
 
 def _manual_step(model, draw, *, passes: int) -> jax.Array:
     """`_step` of `model` at `passes` passes on each half of a draw's rows, inside a `shard_map` whose Manual
-    axis it checks (`check_vma`): each half's loss and its gradients' squares, summed."""
+    axis it checks (`check_vma`): each half's logits' and gradients' squares, summed."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.nn.kernels import options
 
     mesh, rows = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",)), PartitionSpec("data")
-    variables, tokens, cotangent, tangent = draw
+    variables, tokens, cotangent, tangents = draw
 
     @functools.partial(jax.shard_map, mesh=mesh, in_specs=(PartitionSpec(), rows, rows, PartitionSpec()),
                        out_specs=rows, check_vma=True)
-    def halves(variables, tokens, cotangent, tangent):
-        total, *_, gradients = _step(model)(variables, tokens, cotangent, tangent, jnp.int32(passes))
-        return (total + sum(jnp.sum(jnp.square(leaf)) for leaf in jax.tree.leaves(gradients)))[None]
+    def halves(variables, tokens, cotangent, tangents):
+        _, logits, _, gradients = _step(model)(variables, tokens, cotangent, tangents, jnp.int32(passes))
+        return sum(jnp.sum(jnp.square(leaf)) for leaf in jax.tree.leaves((logits, gradients)))[None]
 
     placed = jax.device_put((tokens, cotangent), NamedSharding(mesh, rows))
     with generation.chosen(layer_scan="scanned"):
-        return options.jit(halves)(variables, *placed, tangent)
+        return options.jit(halves)(variables, *placed, tangents)
 
 
 FIRST_ORDERS = ("primal", "jvp", "vjp")
@@ -344,16 +350,16 @@ def test_a_layers_taps_add_to_it_whichever_mapping_holds_it():
         np.testing.assert_array_equal(np.asarray(got), np.full((2,), expected))
 
 
-SAVED_PULLBACK_SEEDS = 512
-"""The saved later-pass pullbacks site's seeds at two passes, sized by `seeds_for` paired (armada, 12-21)."""
+SAVED_PULLBACK_SEEDS = 64
+"""The saved later-pass pullbacks site's seeds at two passes."""
 
 
 def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     """With `Loop.remat` off and a rung that saves (`RematPolicy`), later residual-read passes keep their
     sub-blocks' pullbacks (`jax.vjp(..., saveable_args=False)`), stacking no bank of the pass's finished
     offsets a sub-block: at two passes on par with the layers traced one by one, its derivative forward and
-    back (check 1); at six, whose float32 errors resolve no paired ratio within 512 seeds (its scalars and two
-    gradients), it computes that reference's function in float64 (`_assert_one_function`)."""
+    back (check 1); at six, two of whose gradients' float32 errors resolve no paired ratio within 512 seeds,
+    it computes that reference's function in float64 (`_assert_one_function`)."""
     from test_loop import tiny
 
     loop = Loop(6, layers=(1, 7), step_norm=False, backprop_steps=4, sampler="exp", rule=WINDOW_READS)
