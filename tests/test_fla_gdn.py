@@ -22,7 +22,7 @@ from port_support import row_names_port
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, widened, with_gradients
 from sharded import assert_runs_per_shard
 
-from dew.nn.kernels import fla_gdn, fla_kda, generation, mamba_ssd, recurrence_chunk
+from dew.nn.kernels import fla_gdn, fla_kda, generation, mamba_ssd, recurrence_chunk, tuning
 from dew.nn.kernels.recurrence_chunk import fla_rule
 from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.linear import GatedDeltaNet
@@ -106,6 +106,28 @@ def test_a_gated_delta_net_on_fla_matches_it_on_xla(dtype):
     label = f"a gated delta net on fla against it on xla, {jnp.dtype(dtype).name}"
     assert_as_exact(port, reference, draw, label, seeds=128 if dtype == jnp.float32 else 64,
                     truth_fn=on(wide, port=False))
+
+
+@pytest.mark.parametrize(("dtype", "precision", "separated"), [
+    (jnp.bfloat16, "default", False), (jnp.float32, "default", False), (jnp.float32, "highest", True)],
+    ids=["bf16", "fp32 rounded", "fp32 whole"])
+@pytest.mark.parametrize("per_key", [False, True], ids=["gated delta rule", "kimi delta attention"])
+def test_a_call_rounding_as_fla_reads_its_decay_prefix_as_one_word(dtype, precision, separated, per_key):
+    """A port call's training (`fla_rule`'s forward and reverse) on an A100 under the run's fast forms: one
+    taking their numbers (`recurrence_chunk.fast_rounding`: a 16-bit call's, an fp32 call's at the default
+    precision, its products TF32 as fla's) cumulates its decay's prefix as fla's one fp32 word, no launch
+    reading a low part of it (`g_lo`); an fp32 call at 'highest', whose products the run keeps whole, carries
+    the separated prefix's low part into every launch reading the prefix (row 17525)."""
+    q, k, v, g, beta, *_ = support.delta_operands(0, 1, 64, 1, 1, 64, 64, dtype, per_key=per_key)
+
+    def loss(*operands):
+        out, final = fla_rule(*operands)
+        return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
+
+    with (generation.assumed("sm80"), jax.default_matmul_precision(precision), tuning.seen() as launches):
+        jax.eval_shape(jax.grad(loss, argnums=tuple(range(5))), q, k, v, g, beta)
+    lows = [launch.arguments.arguments["g_lo"] for launch in launches if "g_lo" in launch.arguments.arguments]
+    assert lows and all((low is not None) == separated for low in lows), [launch.op for launch in launches]
 
 
 @pytest.mark.parametrize("width", [192, 256])
