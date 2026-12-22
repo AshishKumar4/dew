@@ -788,8 +788,6 @@ def test_the_releases_tokenizer_loads_with_the_checkpoint():
         str(TINY / 'tokenizer.json')).encode(text).ids
 
 
-@attending("reference")
-@pytest.mark.compiles_at_run(reason="a reload bit for bit, no check-1 site")
 def test_a_saved_checkpoint_reloads_bit_for_bit(tmp_path):
     """A loaded Dory saves its config and tensors as the released checkpoint names them, and the
     saved checkpoint rebuilds the same model and tensors."""
@@ -797,7 +795,7 @@ def test_a_saved_checkpoint_reloads_bit_for_bit(tmp_path):
     loaded.save(tmp_path)
     assert_same_stored_tensors(load_shards(tmp_path), load_shards(TINY))
     assert json.loads((tmp_path / 'config.json').read_text())['model_type'] == 'dory'
-    assert_reloads(loaded, tmp_path, REFERENCE['input_ids'])
+    assert_reloads(loaded, tmp_path)
 
 
 # Each parameter a symmetry reorders, by its name in an attention or a feed-forward layer: the map
