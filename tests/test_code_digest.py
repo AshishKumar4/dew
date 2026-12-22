@@ -685,8 +685,9 @@ def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a
     calling itself are stated too, alike where they unfold alike (a 40-layer model's step, whose every
     layer's closures read the same shared values, walked each path apart and filled its host's memory before
     any compile). A graph of one long cycle is written in proportion to its length, each of its parts told
-    from the others and each cycle from one closed otherwise, whatever order its parts were made in; a chain
-    is stated past Python's recursion limit; and a mapping's and a set's observed orders are part of it."""
+    from the others and each cycle from one closed otherwise, whatever order its parts were made in; a tree
+    of a hundred levels that each hold the last one twice visits a few values a level; a chain is stated
+    past Python's recursion limit; and a mapping's and a set's observed orders are part of it."""
     import copy
     import json
 
@@ -768,6 +769,10 @@ def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a
 
     assert (written(circulant(2, (0, 1, 2, 3))) == written(circulant(2, (3, 1, 0, 2)))
             != written(circulant(3, (0, 1, 2, 3))) == written(circulant(3, (2, 0, 3, 1))))
+    pairs: object = "leaf"
+    for level in range(100):
+        pairs = (level, pairs, pairs)
+    assert stated_with_stats(pairs, "a tree of 2**100 paths")[1]["nodes_visited"] < 1_000
     chain: list = []
     for link in range(3_000):
         chain = [link, chain]
