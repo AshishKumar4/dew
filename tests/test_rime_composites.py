@@ -641,7 +641,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
                     np.asarray(want, np.float32).reshape(-1, 1), f"{tag}_grad_{idx}", scaled=5e-2)
 
         # 1. Data-parallel scanned decoder emits `rime.swiglu` fwd+bwd composites with gradient parity.
-        check_mesh_parity(MeshSpec(data=2).build(jax.devices("cpu")[:2]), "data", require_composites=True)
+        check_mesh_parity(MeshSpec().build(jax.devices("cpu")[:2]), "data", require_composites=True)
         # 2. Pipelined `MeshSpec(stage=2)` holds fwd+bwd parity across `vmap` stages.
         check_mesh_parity(MeshSpec(stage=2).build(jax.devices("cpu")[:2]), "stage", require_composites=False)
 
