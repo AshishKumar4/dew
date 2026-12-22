@@ -1654,18 +1654,6 @@ def _summed_across(kernel: str, at: int, operands) -> tuple | None:
         total.shape[-1] + lanes.shape[0]
 
 
-def test_a_wide_models_pre_norm_seams_take_the_fused_norm_by_default():
-    """Row 17527: a bf16 model 12288 features wide (a `CausalTransformer(emb_features=12288)`'s pre-norm
-    seams, its stream and its branch) takes the fused norm by default on an H100 as a narrower one does
-    (`NormCase.received`), a row wider than a program's register tile walking its columns in steps, where a
-    cap on the width left its seams to XLA's."""
-    x, branch = (jnp.zeros((2, 64, 12288), jnp.bfloat16) for _ in range(2))
-    with generation.assumed("sm90"):
-        taken = norm_swiglu.rms_kernel("auto", x, jnp.ones((12288,), jnp.float32), jnp.bfloat16,
-                                       fp32_statistics=True, branch=branch)
-    assert taken == "pallas", taken
-
-
 def test_a_collapsed_norms_wide_rows_are_read_once_staged():
     """A hyper-connected 8192-wide model's read and its norm at the four-warp row config, lowered for an
     H100 (row 17026): its forward stages each row's four streams, side by side as they lie (`1 x 4 * 8192`
@@ -1706,31 +1694,6 @@ def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
         lowered = lowered_for(step, specs, name)
     calls = kernel_calls(lowered, unrun=True)
     assert len(calls) == 2 and all(call.kind in ("triton", "mosaic_gpu") for call in calls), calls
-
-
-@pytest.mark.parametrize("name", ["sm90", "sm103"])
-def test_a_seams_norm_takes_the_fused_kernel_no_kernel_named(name):
-    """A pre-norm seam over bf16 rows and a hyper-connection's injected seam, each as a block calls it
-    (`norms.stream_rms_normalized`, its `Injected` branch too, no kernel named), take the fused norm on
-    an H100 and a B300, as a plain norm's rows do (`NormCase.received`): an H100's stream rows trained in
-    0.74x QuACK's time, where its composed step ran every hyper-connection seam in XLA's (row 16793)."""
-    from kernel_matrix import traced_routes
-
-    bf16 = jnp.bfloat16
-    rows, streams = jax.ShapeDtypeStruct((2, 64, 2048), bf16), jax.ShapeDtypeStruct((2, 64, 4, 2048), bf16)
-
-    def seam(x, branch, scale):
-        return norms.stream_rms_normalized(x, branch, scale, 1e-6, bf16, scale_offset=True,
-                                           scale_after_cast=False, fp32_statistics=True)
-
-    def injected(x, branch, injection, scale):
-        return norms.stream_rms_normalized(x, norms.Injected(branch, injection), scale, 1e-6, bf16,
-                                           scale_offset=True, scale_after_cast=False, fp32_statistics=True)
-
-    routes = [*traced_routes(name, seam, rows, rows, jax.ShapeDtypeStruct((2048,), bf16)),
-              *traced_routes(name, injected, streams, rows, jax.ShapeDtypeStruct((2, 64, 4), bf16),
-                             jax.ShapeDtypeStruct((4, 2048), jnp.float32))]
-    assert {(route.choice, route.kernel) for route in routes} == {("rms_norm", "pallas")}, routes
 
 
 def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():

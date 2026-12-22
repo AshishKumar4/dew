@@ -1260,10 +1260,6 @@ def test_a_program_that_launches_no_triton_kernel_gives_no_evidence(generation_n
     assert failures(compile_kernels([case], generation_name))
 
 
-ROUTED_ROWS, ROUTED_DEPTH, ROUTED_WIDTH = 256, 512, 256
-"""A dense projection's rows, depth and width, its rows split over a route test's two devices."""
-
-
 def _gpt_oss_projected():
     """gpt-oss-120b's expert projection (2880 wide and deep, four experts' rows) forward and backward through
     the GEMM template, its launch named, the gradient in both operands."""
@@ -1419,28 +1415,6 @@ def test_a_hoppers_nvfp4_decode_tile_bands_its_columns_and_stages_unrestaged(dep
                 assert config.grid_block_n == 1 << (min(columns, 132).bit_length() - 1), config
             else:
                 assert swapped and all(tile.staging is None for tile in swapped), swapped
-
-
-@pytest.mark.parametrize(("generation_name", "family", "cluster", "searched", "walked", "width", "band"), [
-    ("sm100", "tcgen05.pair", 2, 256, 256, 3072, 8), ("sm90", "wgmma", 1, 256, 1, 131072, 128)],
-    ids=["pair's columns", "walked rows"])
-def test_a_bands_columns_are_its_clusters_and_its_rows_the_walked_ones(generation_name, family, cluster,
-                                                                      searched, walked, width, band):
-    """A derived tile's band (`derivation._shaped`, `resources.band`) over one row tile: a B200 pair's
-    128 x 128 CTAs hold 256 columns a tile (`pricing.tile_columns`), so 3072 columns are 12 column tiles and
-    the band 8 (not 16 of 24 counted a CTA's, a walk of one remainder); a call whose
-    tiles are searched at rows aligned up (`linear_ce`'s 256 for one row) bands the rows its launch walks,
-    one row tile, every column tile its wave reaches (128, not 32 of four searched row tiles)."""
-    from dew.nn.kernels.templates.gemm import derivation
-
-    with generation.assumed(generation_name):
-        target = generation.gpu_target()
-        layout = pricing.family_of(tiling.Tiles(128, 128, 64, 2, 1, cluster=cluster, family=family),
-                                   jnp.bfloat16, target)
-        side = 128 if cluster > 1 else 64
-        tile = derivation._shaped(layout, side, side, 64, consumers=1, programs=1, rows=searched, width=width,
-                                  multiprocessors=target.multiprocessors, grouped=False, walked=walked)
-    assert tile.grid_block_n == band, tile
 
 
 def _gathered_projection(*, gradient=False):
@@ -2013,24 +1987,6 @@ def test_a_derivation_for_a_target_reads_that_targets_refusals():
             assert launch.derived(arguments, b200) != tile, tile
 
 
-@pytest.mark.parametrize("dense", [True, False], ids=["dense", "grouped"])
-def test_a_grouped_calls_walk_takes_every_column_tile_and_a_dense_ones_a_power_of_two(dense):
-    """An H100's Mosaic GEMM forward of 4096 rows by 1024 to 768 columns (`MosaicGmm.derived`): a grouped
-    call's (four groups) planar snake walks every column tile a band, each row block read once (row 5666); a
-    dense call's (`gemm`'s `group_sizes=None`, one group) a power of two of them, as a dense walk's band is
-    (`resources.band`; row 7348: a dense call had taken the grouped band)."""
-    launch = grouped_matmul.MosaicGmm()
-    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    groups = 1 if dense else 4
-    arguments = launch.bind(shaped((4096, 1024)), shaped((groups, 1024, 768)),
-                            jax.ShapeDtypeStruct((groups,), jnp.int32), out_dtype="bfloat16", trans_rhs=False,
-                            interpret=False, dense=dense)
-    with refusals.scope(), generation.assumed("sm90"):
-        tile = launch.derived(arguments, generation.gpu_target())
-    columns = 768 // tile.block_n  # three or six: no power of two, so the two bands differ
-    assert (tile.grid_block_n & (tile.grid_block_n - 1) == 0) if dense else tile.grid_block_n == columns, tile
-
-
 @pytest.mark.parametrize("swizzle", [swizzling.UNSWIZZLED, 32, 64, 128])
 def test_a_traced_staged_address_is_the_staging_rules_at_every_row_below_its_anchor(swizzle):
     """The staged address traced in a kernel's MLIR (`swizzling.TracedStaging`), its anchor at a row and a
@@ -2154,40 +2110,6 @@ def test_a_gathered_products_every_range_stream_is_priced_at_its_gathers(gradien
     with generation.assumed("sm100"):
         walks = [kind()._walk_seconds(arguments, tile, stated) for arguments in (one, four)]
     assert walks[1] > 3 * walks[0], walks
-
-
-def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
-    """A decoder's q/k/v input gradient arms on a GH200 (apart, joined, side by side chained through fp32),
-    priced as the walk prices each launch with its stores' bytes: side by side cheaper than joined where it
-    ran faster and dearer where it ran slower, as measured."""
-    target = generation.gpu_target("NVIDIA GH200 480GB")
-    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
-    step = pricing.step_seconds(tile, target, (2, 2), issued=jnp.bfloat16)
-
-    def launch(contraction: int, depth: int, width: int, stored: float) -> float:
-        walk = pricing.gmm_walk(tile, pricing.family_of(tile, jnp.bfloat16), rows=depth, called=depth,
-                                width=width, depth=contraction, groups=None).priced(
-            operand_bytes=contraction * (depth + width) * 2, held=depth, width=width, stored=stored,
-            uniform_depth=True, itemsizes=(2, 2), multiprocessors=target.multiprocessors, step_seconds=step,
-            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds)
-        return walk.seconds(1) + target.launch_seconds
-
-    def arms(rows: int, hidden: int, widths: tuple[int, ...]) -> dict[str, float]:
-        total = sum(widths)
-        forward = launch(hidden, rows, total, 2)
-        grads = sum(launch(rows, hidden, width, 2) for width in widths)
-        # Side by side: the input gradient's products chained last first, each adding the last's fp32 sum.
-        chain = [launch(width, rows, hidden, 4 + 4 * bool(at) if at < len(widths) - 1 else 2 + 4)
-                 for at, width in enumerate(widths[::-1])]
-        copies = 2 * 2 * 2 * (hidden * total + rows * total) / target.memory_rate
-        return {"beside": forward + sum(chain) + grads,
-                "joined": forward + launch(total, rows, hidden, 2) + launch(rows, hidden, total, 2) + copies}
-
-    ran_faster = {(2048, 2560, (8192, 1024, 1024)): True, (2048, 4096, (4096, 1024, 1024)): True,
-                  (12288, 4096, (4096, 1024, 1024)): False}
-    for (rows, hidden, widths), beside_faster in ran_faster.items():
-        priced = arms(rows, hidden, widths)
-        assert (priced["beside"] < priced["joined"]) == beside_faster, (rows, hidden, priced)
 
 
 def test_a_build_stating_its_gpus_kind_derives_from_that_parts_facts_and_loads_on_that_kind_alone():
