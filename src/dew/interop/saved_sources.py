@@ -327,12 +327,12 @@ def pipeline_of_run(run: SavedRun, checkpoint: str, *, dtype: str, param_dtype: 
 
 def released_run(name_or_dir: str | Path, *, step: int | str | None = None, ema: bool | None = None,
                  trust: Sequence[str] = (), mesh: MeshSpec | Mesh | None = None,
-                 layout: Layout | None = None) -> str | Path:
+                 layout: Layout | None = None, kind: type[Pretrained] | None = None) -> str | Path:
     """`name_or_dir` as a language model's or a decision task's loader reads it: itself, or where it is a
     saved Dew run (`pinned_run`), the release its checkpoint at `step` with `ema` exports to
     (`export_run`), written once under Dew's cache by what the export reads (`_fingerprint`) and read
-    again by every later load of it. A diffusion run, which has no release (`samples_images`), is
-    refused before anything is restored.
+    again by every later load of it. A diffusion run, which has no release (`samples_images`), and a run
+    that is no `kind` of source, where given (`saved_kind`), are refused before anything is restored.
 
     Every process of a pool agrees on whether any of them lacks the release, and then all of them export
     it, each writing its own cache, as a restore is collective; the export restores where the load
@@ -346,6 +346,8 @@ def released_run(name_or_dir: str | Path, *, step: int | str | None = None, ema:
     if samples_images(run):
         raise ValueError(f"{name_or_dir} is a diffusion run, which Dew writes no release of: a diffusion run "
                          "starts from it (load_diffusion_source), and TextToImage.from_run serves it")
+    if kind is not None:
+        saved_kind(run, kind, name_or_dir, "load")
     release = Path(dew_cache_dir()) / RELEASES / _fingerprint(run, ema)
     lacking = any(from_every_process(not release.is_dir()))
     if not lacking:
@@ -526,9 +528,8 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
                                       weights: bool, max_seq_len: int | None,
                                       building: Mapping[str, object]) -> Loaded:
     """The native release in `source` as the `kind` of source a run starts from: its run's step
-    (`dew.inference.models.ReleasedRun`) as its task's bundle where its task declares one
-    (`ReleasedTask.source_kind`, a decision task's), else as its model's (`Pretrained.from_saved`: any
-    token task's run, its model in its native layout where no family's writes it; row 4785), placed on
+    (`dew.inference.models.ReleasedRun`) as the bundle its record names (`saved_kind`; a model in its native
+    layout where no family's writes it, row 4785), placed on
     `mesh` under `layout`, or on the host (`on_host`), every tree of it, computing in `dtype` and stored in
     `param_dtype` ("auto": as the release stores it), its weights read where `weights` asks, else their
     shapes alone from the files' headers (`ReleasedRun.shapes`). The load's `max_seq_len` is the cache the
@@ -540,8 +541,6 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
 
     from dew.inference.models import ReleasedRun
     from dew.inference.tasks import cache_sized, saved_model
-    from dew.interop.pretrained import Pretrained
-    from dew.objectives.base import ReleasedTask
     from dew.registry import ModelConfig
 
     built = [name for name, value in building.items() if value is not None and value is not False]
@@ -553,20 +552,34 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
         # The recorded model as the load asks it, which every builder of the run reads off its record.
         model = ModelConfig.from_model(cache_sized(saved_model(run.record, None).build(), max_seq_len))
         run = replace(run, record={**run.record, "model": to_record(model, ModelConfig)})
-    task = run.objective.saved_task
     # On the host, read into host arrays from storage, so no accelerator holds the weights on the way.
-    placed = {"mesh": mesh, "layout": layout, "dtype": dtype, "on_host": on_host and weights,
-              "param_dtype": None if param_dtype == "auto" else param_dtype}
+    return saved_kind(run, kind, source, "load").from_saved(
+        run, mesh=mesh, layout=layout, dtype=dtype, on_host=on_host and weights,
+        param_dtype=None if param_dtype == "auto" else param_dtype)
+
+
+def saved_kind[Loaded: Pretrained](run: SavedRun, kind: type[Loaded], source: str | Path,
+                                   reader: str) -> type[Loaded]:
+    """The bundle `run`'s step is a source as, told by its record before any of its weights is read: its
+    task's own where its task declares one (`ReleasedTask.source_kind`, a decision task's), else its model's
+    (`dew.interop.pretrained.recorded_bundle`). Every reader of a saved run asks it, `source` and `reader`
+    the ones a refusal names: a run that is no `kind`, or whose record names no model of Dew's."""
+    from dew.inference.tasks import saved_model
+    from dew.interop.pretrained import recorded_bundle
+    from dew.objectives.base import ReleasedTask
+
+    task = run.objective.saved_task
+    found: type[Pretrained]
     if task is not None and issubclass(task, ReleasedTask):
-        if not issubclass(found := task.source_kind(run), kind):
-            raise another_kind(found, kind, source, "load")
-        bundle = found.from_saved(run, **placed)
+        found = task.source_kind(run)
     elif "model" in run.record:
-        bundle = Pretrained.from_saved(run, **placed)
+        found, _ = recorded_bundle(run, saved_model(run.record, None).build())
     else:
-        raise ValueError(f"{source} is the native release of a {run.objective.__name__} run, which records "
-                         "no model of Dew's and declares no task a run starts from")
-    return of_kind(bundle, kind, source, "load")
+        raise ValueError(f"{source} is a {run.objective.__name__} run, which records no model of Dew's and "
+                         "declares no task a run starts from")
+    if not issubclass(found, kind):
+        raise another_kind(found, kind, source, reader)
+    return found
 
 
 def of_kind[Loaded: Pretrained](bundle: Pretrained, kind: type[Loaded], source: str | Path,

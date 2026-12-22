@@ -24,6 +24,7 @@ from dew.interop.composite import CompositeSource, HeadComponent, NativeComponen
 from dew.interop.layouts import parameter_at
 from dew.interop.pretrained import Pretrained
 from dew.interop.releases import ReleasePlan, writable
+from dew.interop.saved_sources import another_kind, saved_kind
 from dew.lora import FACTORS
 from dew.nn.cross_attention import ContextEncoder
 from dew.nn.sharding import drawn_axes
@@ -155,14 +156,14 @@ class PretrainedDecision(Pretrained):
     def from_saved(cls, run: "SavedRun", *, ema: bool | None = None, mesh: "MeshSpec | Mesh | None" = None,
                    layout: "Placement | None" = None, dtype: "DTypeLike | None" = None,
                    param_dtype: "DTypeLike | None" = None, on_host: bool = False) -> Self:
-        """The bundle of the task a decision run's step holds (`Decide.from_saved`, `of`): its head, layout,
+        """The bundle of the task a decision run's step holds (its own `from_saved`, `of`): its head, layout,
         calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`). A run
-        of another task is refused before its weights are read."""
+        of another task is refused before its weights are read, naming the kind it is (`saved_kind`)."""
         task = run.objective.saved_task
         if task is None or not issubclass(task, Decide):
-            raise TypeError(f"{run.directory} is a {run.objective.__name__} run, which trains no decision "
-                            "task; load it with Pretrained.from_run")
-        return cls.of(run.formed(Decide.from_saved(
+            found = saved_kind(run, Pretrained, run.directory, "from_run")
+            raise another_kind(found, cls, run.directory, "from_run")
+        return cls.of(run.formed(task.from_saved(
             run, ema=ema, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype, on_host=on_host)))
 
     @classmethod

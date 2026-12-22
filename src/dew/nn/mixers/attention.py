@@ -706,9 +706,6 @@ class CausalSelfAttention(nn.Module):
         """DEX's per-head projections of the chosen heads' outputs and its learned lambda, zero at the
         start as the paper's lambda_learn, and the heads and lambda_init the layer holds as constants
         (`DEX_COLLECTION`), which `start` gives where they are drawn (`dew.nn.dex`)."""
-        if start is not None and start.heads[-1] >= self.ctx.num_heads:
-            raise ValueError(f"DEX names heads {start.heads} of a layer of {self.ctx.num_heads}")
-
         def held(name: str, value: tuple[int, ...] | float, dtype) -> jax.Array:
             def drawn() -> jax.Array:
                 if start is None:
