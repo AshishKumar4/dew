@@ -1778,8 +1778,9 @@ def test_a_prepared_server_on_a_mesh_compiles_nothing_as_it_serves():
     from process_support import compiled_while
 
     lone = task(Sampling(temperature=0.0), capacity=64)
-    split = lone.bind(place(lone.variables, MeshSpec().build(jax.devices()[:2]), layout=Layout(
-        max_replicated_fraction=None)))
+    with boxed(decoder_axes(lone.model)):
+        split = lone.bind(place(lone.variables, MeshSpec().build(jax.devices()[:2]),
+                                Layout(min_shard=1, tolerance=1.0)))
     server = Server.from_task(split, slots=4, capacity=64)
     server.prepare([len(prompt) for prompt in PROMPTS[:3]])
     with compiled_while(Server, "step") as compiled:

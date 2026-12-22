@@ -69,7 +69,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   decoding mesh and hands back the pages it wrote.
 - A server never launches an admission it knows its devices have no room for: it reads the room at each one,
   works up from one prompt to as many as fit, compiling no program that does not come to fit, cuts the next
-  piece of a prompt too long for it, down to a token, and takes prompts whole again once they fit. A request whose piece fits nowhere fails alone with a `MemoryError`.
+  piece of a prompt too long for it, down to a token, and takes prompts whole again once they fit. A request
+  whose piece fits nowhere fails alone with a `MemoryError`.
 - An admitting step of speculative rows feeds each row as few tokens as its deepest row drafts by, as the
   steps between do, and pieces of a prompt run as short as `chunk` asks.
 - A speculative row that drafts less than the row beside it draws its next token by a chain that sees it still
