@@ -214,15 +214,16 @@ def test_a_runs_loop_leaving_its_passes_to_its_search_parses_reads_back_and_resu
     from dew.config.lm import LMRunConfig
     from dew.nn.backbones.decoder_stack import Loop
 
-    def run(remat) -> LMRunConfig:
+    def run(*, remat) -> LMRunConfig:
         return LMRunConfig(pretrained="decoder", loop=Loop(2, layers=(0, 1), remat=remat))
 
-    parsed = LMRunConfig.cli(["--loop.remat", "auto", "--trainer.multi-host", "False"], default=run(False))
+    parsed = LMRunConfig.cli(["--loop.remat", "auto", "--trainer.multi-host", "False"],
+                             default=run(remat=False))
     assert parsed.loop == Loop(2, layers=(0, 1), remat="auto"), parsed.loop
     assert LMRunConfig.read(parsed.record()).loop == parsed.loop
     for remat in (False, True):
-        parsed.check_resume(run(remat).record())
-        run(remat).check_resume(parsed.record())
+        parsed.check_resume(run(remat=remat).record())
+        run(remat=remat).check_resume(parsed.record())
 
 
 def test_a_saved_runs_step_list_names_its_clock_and_an_earlier_clockless_list_reads_only_where_unambiguous(

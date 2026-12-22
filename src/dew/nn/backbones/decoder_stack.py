@@ -640,6 +640,17 @@ class Loop:
                              f"passes no messages and takes no implicit step, cut or gathered copy, each of "
                              f"them one block's: got {sorted(name for name, on in held.items() if on)}")
 
+    def _refuse_unknown_remat(self) -> None:
+        """Refuse a pass recomputation other than a bool or 'auto', and a resolution (`planned_remat`) other
+        than an `auto` one's 'spanned' or 'whole'."""
+        if self.remat not in (False, True, "auto"):
+            raise ValueError(f"a loop's remat is a bool or 'auto', got {self.remat!r}")
+        if self.planned_remat not in (None, "spanned", "whole"):
+            raise ValueError(f"a loop's planned_remat is 'spanned', 'whole' or None, got "
+                             f"{self.planned_remat!r}")
+        if self.planned_remat is not None and self.remat != "auto":
+            raise ValueError(f"planned_remat resolves an 'auto' remat, got it beside remat={self.remat!r}")
+
     def _hold_router_passes(self) -> None:
         """Fix a plain loop's routers' rows at the count it is made at (`router_passes`), whatever count a run
         later sets, refusing fewer than one."""
@@ -652,13 +663,7 @@ class Loop:
     def __post_init__(self):
         if self.steps < 1:
             raise ValueError(f"a loop runs its stack at least once, got steps={self.steps}")
-        if self.remat not in (False, True, "auto"):
-            raise ValueError(f"a loop's remat is a bool or 'auto', got {self.remat!r}")
-        if self.planned_remat not in (None, "spanned", "whole"):
-            raise ValueError(f"a loop's planned_remat is 'spanned', 'whole' or None, got "
-                             f"{self.planned_remat!r}")
-        if self.planned_remat is not None and self.remat != "auto":
-            raise ValueError(f"planned_remat resolves an 'auto' remat, got it beside remat={self.remat!r}")
+        self._refuse_unknown_remat()
         if self.sampler not in SAMPLERS:
             raise ValueError(f"a sampler is one of {SAMPLERS}, got {self.sampler!r}")
         if self.horizon is not None and (not self.walk.spaced or self.horizon < 2):
