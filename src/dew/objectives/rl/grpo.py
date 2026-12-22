@@ -655,11 +655,10 @@ class GRPOObjective(TokenScorer):
         """A term over the policy's states read through its head, at `sampling_temperature`: `blocked` over
         the head's matrix a block of tokens at a time, or `whole` over the full logits of a head no matrix
         gives."""
-        params = thaw(variables)
-        head = head_table(self.model, params)
+        head = head_table(self.model, variables)
         if head is not None:
             return blocked(terms.hidden, head, *operands, temperature=self.sampling_temperature)
-        return whole(model_logits(self.model, params, terms.hidden), *operands,
+        return whole(model_logits(self.model, variables, terms.hidden), *operands,
                      temperature=self.sampling_temperature)
 
     def policy_ratio(self, terms: _Terms, effective: jax.Array, keep: jax.Array, importance=None

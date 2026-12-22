@@ -564,10 +564,23 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
     else:
         raise ValueError(f"{source} is the native release of a {run.objective.__name__} run, which records "
                          "no model of Dew's and declares no task a run starts from")
+    return of_kind(bundle, kind, source, "load")
+
+
+def of_kind[Loaded: Pretrained](bundle: Pretrained, kind: type[Loaded], source: str | Path,
+                                reader: str) -> Loaded:
+    """`bundle`, as `kind`'s `reader` read it from `source`; refused, naming the kind that reads it, where it
+    is another's."""
     if not isinstance(bundle, kind):
-        raise TypeError(f"{source} is a {type(bundle).__name__} source, not a {kind.__name__}; load it with "
-                        f"{type(bundle).__name__}.load or Pretrained.load")
+        raise another_kind(type(bundle), kind, source, reader)
     return bundle
+
+
+def another_kind(found: type[Pretrained], kind: type[Pretrained], source: str | Path,
+                 reader: str) -> TypeError:
+    """The refusal of `source`, a `found` source, by `kind`'s `reader`."""
+    return TypeError(f"{source} is a {found.__name__} source, not a {kind.__name__}; load it with "
+                     f"{found.__name__}.{reader} or Pretrained.{reader}")
 
 
 def released_source(name_or_dir: str | Path, asked: bool | None, **release) -> tuple[str | Path, bool]:

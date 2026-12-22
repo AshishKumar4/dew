@@ -6,25 +6,21 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from dew import _records
-from dew.interop.config_records import NativeFields
-from dew.interop.layouts import ConfigLayout, ConfigPart, Table
-from dew.interop.text_encoders import encoder_layer_routes
-from dew.nn.text_encoders import TOWER_ACTIVATIONS
-from dew.nn.vision.siglip import GemmaProjector, SiglipVision
-from dew.registry import Record
-
-from .common import (
-    TRUNK_FIELDS,
-    ProjectorLayout,
-    TowerLayout,
-    _vision_section,
-    activation_field,
-    integer_field,
-    number_field,
-    side_field,
+from dew.interop.layouts import (
+    ConfigLayout,
+    ConfigPart,
+    Table,
+    block_routes,
+    config_fields,
     tensor_routes,
     unplaced,
 )
+from dew.interop.text_encoders import CLIP_LAYER_MAPS, CLIP_LAYER_NORMS
+from dew.nn.text_encoders import TOWER_ACTIVATIONS
+from dew.nn.vision.siglip import SiglipVision
+from dew.registry import Record
+
+from .common import HF_DEPTHS, ProjectorLayout, TowerLayout, _vision_section, activation_field, side_field
 
 _SIGLIP_TENSORS = {
     "embeddings.patch_embedding.weight": ("patch_embed", "kernel"),
@@ -36,7 +32,7 @@ _SIGLIP_TENSORS = {
 
 
 _SIGLIP_ROUTES = Table(unplaced(r"embeddings\.position_ids|head\..+"), *tensor_routes(_SIGLIP_TENSORS),
-                       encoder_layer_routes("encoder", block="blocks"))
+                       block_routes(CLIP_LAYER_MAPS, CLIP_LAYER_NORMS, prefix="encoder.layers"))
 """A SigLIP trunk's tensor names, both ways. position_ids is an arange buffer, not a parameter; the
 attention pooling head some checkpoints carry maps to nothing, the Gemma path reading the trunk
 sequence alone."""
@@ -57,15 +53,15 @@ def translate_siglip_vision_config(hf_config: Mapping[str, object]) -> Record:
     (`TOWER_ACTIVATIONS`) refuses with its name. Dropout, which the eval trunk
     never applies, is left unread.
     """
-    fields = _SIGLIP_CONFIG.read(_vision_section(hf_config), set(), NativeFields(SiglipVision, {}))
+    fields = _SIGLIP_CONFIG.fields(SiglipVision, _vision_section(hf_config))
     return {"class": "siglip", "fields": fields}
 
 
 _SIGLIP_CONFIG = ConfigLayout(
-    *TRUNK_FIELDS, side_field("image_size", 224), side_field("patch_size", 16),
-    integer_field("num_channels", default=3),
+    config_fields(SiglipVision, "hidden_size", "intermediate_size", "num_layers", "num_heads",
+                  under=HF_DEPTHS, num_channels=3, layer_norm_eps=1e-6),
+    side_field("image_size", 224), side_field("patch_size", 16),
     activation_field(TOWER_ACTIVATIONS, "gelu_pytorch_tanh", "hidden_act", "hidden_activation"),
-    number_field("layer_norm_eps", default=1e-6),
     # The pooling head some releases carry, which the trunk does not compute with: a written tower has none.
     ConfigPart(lambda vision, used, record: (used.add("vision_use_head"), record)[1],
                lambda tower: {"vision_use_head": False}))
@@ -105,11 +101,3 @@ SIGLIP_VISION = TowerLayout("vision_tower.", _SIGLIP_ROUTES, config=_SIGLIP_CONF
 
 GEMMA_PROJECTOR = ProjectorLayout("multi_modal_projector.", GEMMA_PROJECTOR_TENSORS,
                                             kept=frozenset({"mm_input_projection_weight"}), complete=True)
-
-TOWERS = {SiglipVision: SIGLIP_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {GemmaProjector: GEMMA_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

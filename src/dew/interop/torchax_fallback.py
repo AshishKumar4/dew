@@ -52,6 +52,7 @@ from flax.typing import Dtype, PrecisionLike
 from jax.extend.core import Literal, primitives
 
 from dew import _records
+from dew._cache import outside_pricing
 from dew._records import JSON, scoped
 from dew.batch import COORDINATES_FIELD, Variables
 from dew.distributed.placement import Layout
@@ -321,7 +322,10 @@ _COMPUTED = frozenset({"sliding_window", "softcap", "s_aux"})
 """The keywords Dew's attention computes (`_dew_attention`): a window over the most recent keys, a
 tanh cap on the logits, and one value-free logit a head (sinks)."""
 
-_PROBING: contextvars.ContextVar[_Probe | None] = contextvars.ContextVar("dew_probe", default=None)
+# What a wrapped Torch model's traced forward keeps of its call, read as its modules dispatch, by no kernel
+# (`outside_pricing`).
+_PROBING: contextvars.ContextVar[_Probe | None] = outside_pricing(
+    contextvars.ContextVar("dew_probe", default=None))
 
 
 class _Probe:
@@ -465,7 +469,8 @@ class _Cached:
     written: dict[int, dict[str, jax.Array]] = field(default_factory=dict)
 
 
-_ATTENDING: contextvars.ContextVar[_Attending | None] = contextvars.ContextVar("dew_attending", default=None)
+_ATTENDING: contextvars.ContextVar[_Attending | None] = outside_pricing(
+    contextvars.ContextVar("dew_attending", default=None))
 
 
 def _attending(call: _Attending) -> contextlib.AbstractContextManager[None]:
@@ -896,7 +901,8 @@ def functional_parts(model: PreTrainedModel) -> int | None:
     return functional_rotaries(model)
 
 
-_REACH: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("dew_reach", default=None)
+_REACH: contextvars.ContextVar[jax.Array | None] = outside_pricing(
+    contextvars.ContextVar("dew_reach", default=None))
 """Each token's reach `[B, S]` in the traced call (`_reaching`), which a functional rotary reads."""
 
 
@@ -1394,7 +1400,8 @@ def _layer_list(model):
     return stack if isinstance(stack, torch.nn.ModuleList) else None
 
 
-_PASS: contextvars.ContextVar[int | jax.Array] = contextvars.ContextVar("dew_tier3_pass", default=0)
+_PASS: contextvars.ContextVar[int | jax.Array] = outside_pricing(
+    contextvars.ContextVar("dew_tier3_pass", default=0))
 """The pass of a tier-3 loop a replayed layer runs in (`_layer_seam`), which Dew's attention folds into its
 dropout's key past the first (`_dew_attention`), so each pass drops its own."""
 
@@ -1588,7 +1595,8 @@ class _Seam:
         return output
 
 
-_SEAM: contextvars.ContextVar[_Seam | None] = contextvars.ContextVar("dew_tier3_seam", default=None)
+_SEAM: contextvars.ContextVar[_Seam | None] = outside_pricing(
+    contextvars.ContextVar("dew_tier3_seam", default=None))
 """The seam of the trace running in this context (`_layer_seam`), which each layer's dispatcher reads
 (`_Dispatch`); None outside one."""
 

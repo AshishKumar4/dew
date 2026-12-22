@@ -13,19 +13,16 @@ import jax.numpy as jnp
 from dew import _records
 from dew.batch import Variables
 from dew.interop.components import bind_component, component_source
-from dew.interop.config_records import NativeFields, native_fields
-from dew.interop.unread import Stored
+from dew.interop.config_records import NativeFields
+from dew.interop.layouts import ConfigField, ConfigLayout, config_fields
 from dew.nn.autoencoders.rae import ENCODERS, HEAD_WIDTH, RAE, RAEAutoencoder, RepresentationEncoder
 from dew.nn.blocks import IMAGENET_MEAN, IMAGENET_STD
+from dew.registry import Configured
 
-from .common import published_source
+from .common import PublishedAutoencoder
 
 if TYPE_CHECKING:
     from dew.interop.streaming import WeightLayout
-
-PUBLISHED = ("AutoencoderRAE",)
-"""The `_class_name` a published AutoencoderRAE's config states."""
-
 
 RAE_ENCODERS = ("dinov2", "siglip2", "mae")
 
@@ -41,41 +38,39 @@ def rae_fields(config: Mapping[str, object]) -> NativeFields[RAE]:
     if _records.integer(config.get("num_channels", 3), "num_channels") != 3:
         raise ValueError("the RAE encoders read three-channel images")
 
-    def integer(name: str, default: int) -> int:
-        return _records.integer(config.get(name, default), name)
-
-    def per_channel(name: str, default: tuple[float, ...]) -> tuple[float, ...]:
-        value = config.get(name)
-        if value is None:
-            return default
-        if not isinstance(value, (list, tuple)) or len(value) != 3:
-            raise ValueError(f"{name}={value!r}: this field is one number per image channel")
-        return tuple(_records.number(entry, name) for entry in value)
-
-    input_size = integer("encoder_input_size", 224)
-    encoder_patch = integer("encoder_patch_size", 14)
-    patch = integer("patch_size", 16)
-    if input_size % encoder_patch:
-        raise ValueError(
-            f"encoder_input_size {input_size} is not a multiple of encoder_patch_size {encoder_patch}"
-        )
+    fields = _CONFIG.fields(RAE, config)
+    model = fields.value
+    if model.input_size % model.encoder_patch:
+        raise ValueError(f"encoder_input_size {model.input_size} is not a multiple of encoder_patch_size "
+                         f"{model.encoder_patch}")
     size = config.get("image_size")
-    if size is not None and size != patch * input_size // encoder_patch:
+    if size is not None and size != model.patch * model.input_size // model.encoder_patch:
         raise ValueError(f"image_size {size} is not patch_size times the encoder's grid")
-    return native_fields(RAE)(
-        kind=kind,
-        encoder_width=integer("encoder_hidden_size", 768),
-        encoder_layers=integer("encoder_num_hidden_layers", 12),
-        encoder_patch=encoder_patch,
-        input_size=input_size,
-        decoder_width=integer("decoder_hidden_size", 512),
-        decoder_layers=integer("decoder_num_hidden_layers", 8),
-        decoder_heads=integer("decoder_num_attention_heads", 16),
-        decoder_intermediate=integer("decoder_intermediate_size", 2048),
-        patch=patch,
-        pixel_mean=per_channel("encoder_norm_mean", IMAGENET_MEAN),
-        pixel_std=per_channel("encoder_norm_std", IMAGENET_STD),
-    )
+    return fields
+
+
+def _per_channel(key: str, field: str, default: tuple[float, ...]) -> ConfigField[RAE]:
+    """One number per image channel, `default` where the config states none or null."""
+    def parse(value: Configured, name: str) -> tuple[float, ...]:
+        numbers = default if value is None else _records.numbers(value, name)
+        if len(numbers) != 3:
+            raise ValueError(f"{name}={value!r}: this field is one number per image channel")
+        return numbers
+    return ConfigField(key, field, None, parse=parse)
+
+
+_CONFIG = ConfigLayout(
+    config_fields(
+        RAE, under={"kind": "encoder_type", "encoder_width": "encoder_hidden_size",
+                    "encoder_layers": "encoder_num_hidden_layers", "encoder_patch": "encoder_patch_size",
+                    "input_size": "encoder_input_size", "decoder_width": "decoder_hidden_size",
+                    "decoder_layers": "decoder_num_hidden_layers",
+                    "decoder_heads": "decoder_num_attention_heads",
+                    "decoder_intermediate": "decoder_intermediate_size", "patch": "patch_size"},
+        kind="dinov2", encoder_width=768, encoder_layers=12, encoder_patch=14, input_size=224,
+        decoder_width=512, decoder_layers=8, decoder_heads=16, decoder_intermediate=2048, patch=16),
+    _per_channel("encoder_norm_mean", "pixel_mean", IMAGENET_MEAN),
+    _per_channel("encoder_norm_std", "pixel_std", IMAGENET_STD))
 
 
 _LAYER = {
@@ -160,38 +155,14 @@ def rae_path(name: str, ndim: int) -> tuple[str, ...] | None:
     raise ValueError(f"{name!r} is not an AutoencoderRAE tensor")
 
 
-def load_rae(
-    name_or_dir: str | Path,
-    compute=jnp.float32,
-    *,
-    revision: str | None = None,
-    subfolder: str = "",
-    param_dtype: str = "float32",
-    params: Variables | None = None,
-    lazy: bool = False,
-    shapes: Mapping[str, tuple[int, ...]] | None = None,
-    tensors: Mapping[str, Stored] | None = None,
-    read: Mapping[str, object] | None = None,
-) -> tuple[RAEAutoencoder, Variables, tuple[WeightLayout, ...], dict]:
-    """Build a published RAE, its parameters and their source layouts from
-    `subfolder` of a directory or Hub repo, such as
-    `nyu-visionx/RAE-dinov2-wReg-base-ViTXL-n08`. Every tensor the module
-    declares must be published, in the shape it declares.
+load_rae = PublishedAutoencoder(
+    ("AutoencoderRAE",), rae_fields, rae_path,
+    lambda model, params, config: RAEAutoencoder(
+        model=model, params=params, latents_mean=config.get("latents_mean"),
+        latents_std=config.get("latents_std"), scaling_factor=config.get("scaling_factor", 1.0)),
+    RAEAutoencoder, sample=lambda model: (1, model.input_size, model.input_size, 3), subfolder="")
+"""Loads a published RAE, such as `nyu-visionx/RAE-dinov2-wReg-base-ViTXL-n08`."""
 
-    Supplied `params` are bound unchanged: only the config is read, and no
-    source layouts are returned. `lazy` leaves read ones `SourceLeaf`s for a
-    placement to read (`dew.interop.weights.record_layouts`)."""
-    directory, config = published_source(name_or_dir, revision, subfolder, PUBLISHED,
-                                         weights=params is None and tensors is None, read=read)
-    model = rae_fields(config).value.clone(dtype=compute)
-    image = jax.ShapeDtypeStruct((1, model.input_size, model.input_size, 3), jnp.float32)
-    return bind_component(
-        directory, "vae", config, model, rae_path,
-        lambda bound: RAEAutoencoder(model=model, params=bound, latents_mean=config.get("latents_mean"),
-                                     latents_std=config.get("latents_std"),
-                                     scaling_factor=config.get("scaling_factor", 1.0)),
-        prefix=("autoencoder",), params=params, param_dtype=param_dtype, lazy=lazy, inputs=(image,),
-        shapes=shapes, tensors=tensors)
 
 def load_dinov2(name_or_dir: str | Path, compute=jnp.float32, *, revision: str | None = None,
                 param_dtype: str = "float32", params: Variables | None = None
@@ -230,4 +201,3 @@ def load_dinov2(name_or_dir: str | Path, compute=jnp.float32, *, revision: str |
         prefix=("representation",), params=params, param_dtype=param_dtype,
         inputs=(jax.ShapeDtypeStruct((1, module.input_size, module.input_size, 3), jnp.float32),))
     return bound, tree, layouts
-

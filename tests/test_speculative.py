@@ -152,21 +152,37 @@ def controlled_depths(ops, walk: jax.Array, prompt: int, wrong: jax.Array):
 
 
 @attending("reference")
-@pytest.mark.parametrize("kind", ["attention", "recurrent", "parallel"])
-def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kind):
+@pytest.mark.parametrize("kind", ["attention", "recurrent", "parallel", "fused", "fused one-tap"])
+def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kind, request):
     """A block feeds each row's pending token and its candidates to the target once (`block_step`) and
     keeps the states after the tokens it accepts (`DecodeOps.commit`): at zero temperature, its prediction
     depth drafting the greedy walk but where a row's pattern puts a token off it (no candidate, every third
     place, every candidate), so the rows keep their own counts of each block, every row emits the greedy
     walk (`greedy_walk`), a gated delta net's state and convolution window, and a Mamba-2 branch's beside
-    attention, each as its accepted tokens left it; and a block runs the target once (row 17289)."""
+    attention, each as its accepted tokens left it, a fused token's verify (`delta_decode="fused"`, its state
+    written once and its accepted tokens folded at the commit, `FusedSteps`, row 19341) too; and a block runs
+    the target once (row 17289)."""
+    import contextlib
+
     from dew.nn.inputs import ModelInputs
+    from dew.nn.kernels import generation
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
     from dew.sampling import decoding
     from dew.sampling.decoding import StepState
     from dew.sampling.strategies import block_step
     from dew.sampling.text import decode_ops, prefill_state
 
-    model = predictor(kind)
+    if kind.startswith("fused"):
+        # A gated delta net at a head's widths its fused decode kernel takes, interpreted off a GPU; one of a
+        # one-tap conv, whose fold steps a token at a time, its history none (`recurrence._one_tap`).
+        stack = contextlib.ExitStack()
+        request.addfinalizer(stack.close)
+        stack.enter_context(generation.chosen(delta_decode="fused"))
+        model = predictor(mixer=GatedDeltaNetMixer(
+            linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
+            linear_value_head_dim=128, **({"linear_conv_kernel_dim": 1} if kind == "fused one-tap" else {})))
+    else:
+        model = predictor(kind)
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
     (rows, prompt), steps, block = prompts.shape, 8, 3
     params = jax.jit(model.init)(jax.random.key(0), prompts)
@@ -442,6 +458,71 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
 
 
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class _Counted:
+    """Kept steps (`staged_steps.FoldsSteps`) whose fold adds ten a kept token to the state it starts from,
+    recording each run of it, and whose rows fed their `valid` tokens."""
+
+    valid: jax.Array
+
+    @property
+    def fed(self) -> jax.Array:
+        return jnp.sum(self.valid, axis=-1)
+
+    def folded(self, leaves, kept):
+        jax.debug.callback(lambda kept: _FOLDS.append(np.asarray(kept)), kept)
+        (state,) = leaves
+        return (state + 10.0 * kept[:, None],)
+
+
+_FOLDS: list = []
+
+
+def test_a_commit_folds_the_rows_that_keep_a_part_of_what_they_fed():
+    """A commit of a staged call's kept steps (`kv_cache.committed`, `staged_steps.folded_leaves`): a row
+    keeping none of its tokens holds what it held, one keeping every token it fed (a budget-limited row's
+    two of a three-wide block among them) or rebuilt (`whole`) what the call left, and the rest their fold,
+    which runs over theirs alone (every other row's count none) and not at all where no row keeps a part
+    (row 19341's review: a row's extent was read off the block's width, the fold handed every row's count
+    and run for every block)."""
+    from dew.nn.kv_cache import STEPS, committed
+    from dew.nn.staged_steps import Folding
+
+    valid = jnp.asarray([[1, 1, 1], [1, 1, 0], [1, 1, 1], [1, 1, 1], [1, 1, 1]], bool)
+    before, after = ({"layer": {"state": jnp.full((5, 2), value)}} for value in (0.0, 99.0))
+    steps = {"layer": {STEPS: Folding(_Counted(valid), ("state",))}}
+    whole = jnp.asarray([False, False, False, False, True])
+
+    def kept(*counts):
+        _FOLDS.clear()
+        state = committed(before, after, steps, jnp.asarray(counts), whole)["layer"]["state"]
+        jax.effects_barrier()
+        return np.asarray(state[:, 0]), [list(each) for each in _FOLDS]
+
+    state, folds = kept(0, 2, 1, 3, 1)
+    np.testing.assert_array_equal(state, [0.0, 99.0, 10.0, 99.0, 99.0])
+    assert folds == [[0, 0, 1, 0, 0]], folds
+    state, folds = kept(0, 2, 3, 3, 1)
+    np.testing.assert_array_equal(state, [0.0, 99.0, 99.0, 99.0, 99.0])
+    assert folds == [], folds
+
+def test_a_staged_verify_takes_the_fused_token_where_a_lone_tokens_wave_would_not():
+    """On a B300 (148 SMs), a gated delta net's state of 8 rows by 32 value heads 128 wide fills more than
+    a wave: a decode call's one token runs the step alone, and a staged call's tokens (a verify's) the fused
+    token, which steps them in one launch, each state read and written once a call (row 19394: a staged
+    call chose as a lone token does, and ran a launch a token)."""
+    from dew._rime import composites as rime_composites
+    from dew.nn.kernels import generation
+    from dew.nn.linear import decode_kernel
+
+    state = jax.ShapeDtypeStruct((8, 32, 128, 128), jnp.float32)
+    step_kernel = "rime" if rime_composites.rime_composites_supported() else "step"
+    with generation.assumed("sm103"):
+        assert decode_kernel(state, groups=16, fuses=True) == step_kernel
+        assert decode_kernel(state, groups=16, fuses=True, tokens=4) == "fused"
+
 def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) run through the kernel a
     decode token takes on a GPU (`held_scan`'s `token`, `decode_kernel`), every token of the call in its one
@@ -480,16 +561,22 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
         return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
                                                          rebuilds=False, staging=True)[1]
 
+    def committing(params, state, tokens, kept):
+        ops = decode_ops(model, params, 0, None)
+        after = ops.verify(state, tokens, jnp.ones(tokens.shape, bool), rebuilds=False, staging=True)[0]
+        return ops.commit(state, after, kept).cache
+
     calls = []
     with generation.assumed("sm103"), generation.chosen(delta_decode="fused"):
-        for step, width in ((decoded, ()), (verified, (block,))):
-            given = jnp.zeros((rows, *width), jnp.int32)
-            lowered = jax.jit(step).trace(params, state, given).lower(lowering_platforms=("cuda",))
+        for step, width in ((decoded, ()), (verified, (block,)), (committing, (block,))):
+            given = (jnp.zeros((rows, *width), jnp.int32),
+                     *((jnp.ones(rows, jnp.int32),) if step is committing else ()))
+            lowered = jax.jit(step).trace(params, state, *given).lower(lowering_platforms=("cuda",))
             # Each Mosaic launch some run reaches (every arm of a conditional, none behind a loop of no
             # trips) by its kernel's name and module and the typed arrays it reads and returns.
             calls.append(collections.Counter((call.name, call.ir, call.signature)
                                              for call in reached_calls(lowered) if call.kind == "mosaic_gpu"))
-    token, staged = calls
+    token, staged, commit = calls
     # The layer's state `[B, Hv, Dk, Dv]`, its conv's history `[B, taps - 1, width]` and its taps `[width,
     # taps]`, which the fused step reads beside the token's gates and norm, the step alone the state.
     cache = jax.tree.leaves(state.cache)
@@ -506,7 +593,17 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     assert steps and len(verifies) == len(steps), listed
     whole = {(rows, block, width) for _, _, width in histories}
     assert all(whole & {shape for shape, _ in call[2][0]} for call in verifies), listed
+    # The state and the history after the call's last token alone, written once (`FusedSteps`, row 19341:
+    # the state after each token, a leading axis of them, written and one kept).
+    assert not any(shape[:1] == (block,) and shape[1:] in states | histories
+                   for call in verifies for shape, _ in call[2][1]), listed
     assert staged >= token - collections.Counter({call: token[call] for call in steps}), listed
+    # The commit's fold of a row's accepted tokens: a launch a layer, its results the state and the history
+    # alone, no output (row 19341's review: the commit replayed every token's conv, update, readout and
+    # norm and wrote an output it dropped).
+    folds = fused(commit - staged)
+    assert folds and all({shape for shape, _ in call[2][1]} <= states | histories for call in folds), [
+        signature for _, _, signature in folds]
 
 
 @pytest.mark.parametrize("layout", ["packed", "gapped"])

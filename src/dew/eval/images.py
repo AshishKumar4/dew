@@ -183,4 +183,3 @@ class CLIPScore(ImageMetric):
                 cosine = clip_image_text_cosine(pixels[start:stop], input_ids[start:stop],
                                                 attention_mask[start:stop], modelname=self.modelname)
                 yield np.asarray(_clip_score(cosine), dtype=np.float64)
-

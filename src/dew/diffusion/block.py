@@ -452,5 +452,3 @@ def _generate(model: nn.Module, variables: Variables, inputs: ModelInputs,
     # one continuation.
     generations, undefined = jax.lax.map(continued, continuation_keys(key, n))
     return prompt_major(generations), jnp.any(undefined)
-
-

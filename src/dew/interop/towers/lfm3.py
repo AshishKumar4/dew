@@ -2,13 +2,11 @@
 config's fields, both ways (`dew.interop.towers.common`), for the models `dew.nn.vision.lfm3` computes."""
 
 from collections.abc import Mapping
-from types import MappingProxyType
 
 from dew import _records
-from dew.interop.config_records import NativeFields
-from dew.interop.layouts import ConfigField, ConfigLayout, Route, Table, mapped
+from dew.interop.layouts import SCALE, ConfigField, ConfigLayout, Table, block_routes, modules, tensor_routes
 from dew.nn.activations import HIDDEN_ACT
-from dew.nn.vision.lfm3 import Lfm3VlProjector, Lfm3VlVision
+from dew.nn.vision.lfm3 import Lfm3VlVision
 from dew.registry import Record, towers
 
 from .common import (
@@ -18,8 +16,6 @@ from .common import (
     activation_name,
     attention_maps,
     axial_rope_part,
-    block_routes,
-    tensor_routes,
 )
 
 _TENSORS = {
@@ -28,24 +24,19 @@ _TENSORS = {
 }
 
 
-_BLOCK_MAPS = {**attention_maps(), ("conv", "in_proj"): ("self_attn", "in_proj"),
-               ("conv", "out_proj"): ("self_attn", "out_proj"),
-               ("conv", "spatial_conv"): ("self_attn", "spatial_conv"),
-               ("feed_forward", "w1"): ("mlp", "gate_proj"), ("feed_forward", "w3"): ("mlp", "up_proj"),
-               ("feed_forward", "w2"): ("mlp", "down_proj")}
+_BLOCK_MAPS = {**attention_maps(), "conv.in_proj": "self_attn/in_proj", "conv.out_proj": "self_attn/out_proj",
+               "conv.spatial_conv": "self_attn/spatial_conv", "feed_forward.w1": "mlp/gate_proj",
+               "feed_forward.w3": "mlp/up_proj", "feed_forward.w2": "mlp/down_proj"}
 
 
 _BLOCK_NORMS = {"operator_norm": "input_layernorm", "ffn_norm": "post_attention_layernorm"}
 
 
-_HEAD_NORMS = {"q_layernorm": "q_norm", "k_layernorm": "k_norm"}
-
-
 _LFM3_ROUTES = Table(
     *tensor_routes(_TENSORS),
-    block_routes(_BLOCK_MAPS, prefix="layers", norm_bias=False, norms=_BLOCK_NORMS),
-    Route("layers.{index}.self_attn.{norm}.weight", "params/blocks_{index}/self_attn/{norm}/scale",
-          MappingProxyType({"norm": mapped(_HEAD_NORMS)})))
+    block_routes(_BLOCK_MAPS, _BLOCK_NORMS, prefix="layers", norm=SCALE),
+    modules({"q_layernorm": "q_norm", "k_layernorm": "k_norm"}, "layers.{index}.self_attn.",
+            "blocks_{index}/self_attn/", tensors=SCALE))
 """An LFM3-VL trunk's tensor names past `vision_tower.`, both ways."""
 
 
@@ -79,7 +70,7 @@ def translate_lfm3_vl_vision_config(hf_config: Mapping[str, object]) -> Record:
     vision = _vision_section(hf_config)
     if vision.get("model_type", "lfm3_vl_vision") != "lfm3_vl_vision":
         raise ValueError(f"vision model_type {vision.get('model_type')!r} is not LFM3-VL's trunk")
-    fields = _LFM3_CONFIG.read(vision, set(), NativeFields(Lfm3VlVision, {}))
+    fields = _LFM3_CONFIG.fields(Lfm3VlVision, vision)
     record: Record = {"class": "lfm3_vl", "fields": fields}
     # Built here, so a config the value refuses (a cadence of another depth, an unknown kind) is refused
     # as it is read.
@@ -118,11 +109,3 @@ LFM3_VL_PROJECTOR = ProjectorLayout("multi_modal_projector.", {
     "linear_1.weight": ("fc1", "kernel"), "linear_1.bias": ("fc1", "bias"),
     "linear_2.weight": ("fc2", "kernel"), "linear_2.bias": ("fc2", "bias"),
 })
-
-TOWERS = {Lfm3VlVision: LFM3_VL_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {Lfm3VlProjector: LFM3_VL_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

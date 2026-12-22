@@ -480,7 +480,7 @@ class Mamba2(nn.Module):
         steps_tokens = tokenwise(decode, length, forks=tokens.forks, admitted=admitted)
         if steps_tokens and not self.is_initializing() and decode_kernel(
                 jax.ShapeDtypeStruct((batch, *state), wide), groups=self.n_groups, fuses=True,
-                normed=False, hooks=SSD) == 'fused':
+                normed=False, tokens=length, hooks=SSD) == 'fused':
             token = self._fused_token(taps, bias, compute)
 
         # The gated norm in the scan where it takes the whole sequence (`_in_scan`: a prefill or a training

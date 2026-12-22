@@ -5,19 +5,41 @@ scheduler implementation is imported by this module.
 """
 from __future__ import annotations
 
+import functools
 import json
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import numpy as np
+from flax import linen as nn
 from jax.typing import DTypeLike
 
 from dew import _records
 from dew._records import JSON
 from dew.interop import weights
-from dew.interop.config_records import NativeFields, native_fields
+from dew.interop.config_records import NativeFields, flag, native_fields
+from dew.interop.layouts import (
+    NORMS,
+    SCALE,
+    WEIGHT,
+    ConfigField,
+    ConfigLayout,
+    ConfigPart,
+    Route,
+    Table,
+    checked,
+    config_fields,
+    modules,
+    one_of,
+    parameter_at,
+    same,
+    tensor_routes,
+    unplaced,
+)
 from dew.interop.safetensors_io import LazyTensors, read_weights
 from dew.interop.sources import StoredWeights
 from dew.interop.unread import Stored, Unread, held as held_stored, unread as unread_map, valued
@@ -29,22 +51,10 @@ from dew.nn.backbones.sd3 import SD3Transformer
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.backbones.wan import WanTransformer
 from dew.nn.backbones.z_image import ZImageTransformer
-from dew.registry import resolve_dtype
+from dew.registry import Configured, resolve_dtype
 
 if TYPE_CHECKING:
     from dew.interop.streaming import LazyTree, WeightLayout
-
-
-def flag(config: Mapping[str, object], name: str, *, default: bool) -> bool:
-    """One boolean diffusers config field, read as diffusers reads it: a
-    missing field is the class's default, and a null one is False, since
-    diffusers only tests the value's truth (a null `flip_sin_to_cos` embeds
-    sin first although the default is True). SDXL's UNets store
-    `upcast_attention: null`."""
-    if name not in config:
-        return default
-    value = config[name]
-    return False if value is None else _records.boolean(value, name)
 
 
 def unet_fields(config: Mapping[str, object], *,
@@ -116,8 +126,9 @@ def unet_fields(config: Mapping[str, object], *,
             raise ValueError(f"Native UNet cannot honor active {name}={config[name]!r}")
     if config.get("time_embedding_dim") not in (None, widths[0] * 4):
         raise ValueError("Native UNet requires a time embedding four times its first width")
-    groups = _records.integer(config.get("norm_num_groups", 32), "norm_num_groups")
-    epsilon = _records.number(config.get("norm_eps", 1e-5), "norm_eps")
+    record = _UNET_CONFIG.fields(UNet2DCondition, config)
+    groups, epsilon = record["norm_groups"], record["norm_epsilon"]
+    assert isinstance(groups, int) and isinstance(epsilon, float)
     if groups < 1 or epsilon <= 0 or any(width < 1 or width % groups for width in widths):
         raise ValueError(
             "UNet normalization requires positive epsilon and widths divisible by its group count"
@@ -133,110 +144,59 @@ def unet_fields(config: Mapping[str, object], *,
     flax_semantics = source_name == "FlaxUNet2DConditionModel"
     if flax_semantics and (groups != 32 or epsilon != 1e-5):
         raise ValueError("The published Flax UNet has fixed normalization groups and epsilon")
-    return native_fields(UNet2DCondition)(
-        stages=tuple(
-            UNetStage(width, head, depth, attended, cross_only)
-            for width, head, depth, attended, cross_only in zip(
-                widths, heads, depths, cross, only_cross, strict=True
-            )
-        ),
-        in_channels=_records.integer(config["in_channels"], "in_channels"),
-        out_channels=_records.integer(config["out_channels"], "out_channels"),
-        blocks_per_level=_records.integer(config.get("layers_per_block", 2), "layers_per_block"),
+    record.update(native_fields(UNet2DCondition)(
+        stages=tuple(map(UNetStage, widths, heads, depths, cross, only_cross)),
         linear_projection=flag(config, "use_linear_projection", default=False),
         additional_time_features=_records.integer(config["addition_time_embed_dim"],
-                                                  "addition_time_embed_dim")
-        if addition
-        else 0,
+                                                  "addition_time_embed_dim") if addition else 0,
         middle_attention=middle is not None,
-        frequency_shift=_records.number(config.get("freq_shift", 0), "freq_shift"),
         cosine_first=flag(config, "flip_sin_to_cos", default=True),
-        dropout=_records.number(config.get("dropout", 0), "dropout"),
-        norm_groups=groups,
-        norm_epsilon=epsilon,
         attention_norm_epsilon=1e-5 if flax_semantics else 1e-6,
-        approximate_gelu=flax_semantics,
-        dtype=resolve_dtype(dtype),
-    )
+        approximate_gelu=flax_semantics, dtype=resolve_dtype(dtype)))
+    return record
 
 
-def _unet_path(name: str, rank: int) -> tuple[str, ...]:
-    """Return the `UNet2DCondition` parameter path for a Diffusers UNet tensor.
+_UNET_CONFIG = config_fields(
+    UNet2DCondition, "in_channels", "out_channels",
+    under={"blocks_per_level": "layers_per_block", "frequency_shift": "freq_shift",
+           "norm_groups": "norm_num_groups", "norm_epsilon": "norm_eps"},
+    blocks_per_level=2, frequency_shift=0.0, dropout=0.0, norm_groups=32, norm_epsilon=1e-5)
+"""The UNet config's fields read as they are stated."""
 
-    `parts` holds the dotted name segments still to read and shrinks as each
-    one is consumed; `path` holds the native path built so far; `leaf` is the
-    trailing `weight` or `bias`. `rank` picks `scale` over `kernel` for a
-    one-dimensional weight. An unknown name raises with that name.
-    """
-    parts = name.split(".")
-    leaf = parts.pop()
-    if leaf not in ("weight", "bias"):
-        raise ValueError(f"Unknown UNet tensor {name}")
-    head = parts.pop(0)
-    roots = {"conv_in": "input", "conv_out": "output", "conv_norm_out": "output_norm"}
-    # A TimestepEmbedding's two maps lie flat, `{name}_linear_1` and `_2`, as `joint.embedding` stores them.
-    embeddings = {"time_embedding": "time", "add_embedding": "additional_time"}
-    if head in roots:
-        path = [roots[head]]
-    elif head in embeddings:
-        path = [f"{embeddings[head]}_{parts.pop(0)}"]
-    elif head in ("down_blocks", "up_blocks"):
-        path = [f"{'down' if head == 'down_blocks' else 'up'}_{parts.pop(0)}"]
-        kind, index = parts.pop(0), parts.pop(0)
-        if kind == "resnets":
-            path.append(f"residual_{index}")
-        elif kind == "attentions":
-            path.append(f"attention_{index}")
-        elif kind in ("downsamplers", "upsamplers") and index == "0" and parts == ["conv"]:
-            path.append("resize")
-            parts = []
-        else:
-            raise ValueError(f"Unknown UNet stage tensor {name}")
-    elif head == "mid_block":
-        kind, index = parts.pop(0), parts.pop(0)
-        if kind == "resnets" and index in ("0", "1"):
-            path = ["middle_in" if index == "0" else "middle_out"]
-        elif kind == "attentions" and index == "0":
-            path = ["middle_attention"]
-        else:
-            raise ValueError(f"Unknown UNet middle tensor {name}")
-    else:
-        raise ValueError(f"Unknown UNet tensor {name}")
-    attention = any(part.startswith("attention_") for part in path) or path[0] == "middle_attention"
-    if attention and parts[:1] == ["transformer_blocks"]:
-        path.append(f"layer_{parts[1]}")
-        parts = parts[2:]
-        kind = parts.pop(0)
-        if kind in ("attn1", "attn2"):
-            path.append("Attention1" if kind == "attn1" else "Attention2")
-            projection = parts.pop(0)
-            if projection == "to_out" and parts == ["0"]:
-                path.append("to_out_0")
-                parts = []
-            elif projection in ("to_q", "to_k", "to_v"):
-                path.append(projection)
-            else:
-                raise ValueError(f"Unknown UNet attention tensor {name}")
-        elif kind == "ff":
-            # diffusers' GEGLU projection, the up half first, and its output map
-            # (`dew.nn.mlp.geglu_feed_forward`).
-            path.append("ff")
-            if parts == ["net", "0", "proj"]:
-                path.append("gate_up_proj")
-            elif parts == ["net", "2"]:
-                path.append("down_proj")
-            else:
-                raise ValueError(f"Unknown UNet feed-forward tensor {name}")
-            parts = []
-        elif kind in ("norm1", "norm2", "norm3"):
-            path.append(kind)
-        else:
-            raise ValueError(f"Unknown UNet transformer tensor {name}")
-    names = {"time_emb_proj": "temb_projection", "conv_shortcut": "residual_conv",
-             "proj_in": "input", "proj_out": "output"}
-    path.extend(names.get(part, part) for part in parts)
-    path.append("bias" if leaf == "bias" else "scale" if rank == 1 else "kernel")
-    return tuple(path)
+
+def _unet_routes() -> Table:
+    """A Diffusers UNet's tensor names, both ways: its levels' residual blocks, attentions and samplers, its
+    middle's, and what stands outside them."""
+    levels = [(f"{side}_blocks.{{stage}}.", f"{side}_{{stage}}/") for side in ("down", "up")]
+    residuals = [*((f"{stored}resnets.{{index}}.", f"{leaf}residual_{{index}}/") for stored, leaf in levels),
+                 ("mid_block.resnets.0.", "middle_in/"), ("mid_block.resnets.1.", "middle_out/")]
+    attentions = [*((f"{stored}attentions.{{index}}.", f"{leaf}attention_{{index}}/")
+                    for stored, leaf in levels), ("mid_block.attentions.0.", "middle_attention/")]
+    # A feed-forward's first map is diffusers' GEGLU projection, the up half first
+    # (`dew.nn.mlp.geglu_feed_forward`).
+    layer = {**{f"attn{index}.{stored}": f"Attention{index}/{leaf}" for index in (1, 2) for stored, leaf in (
+        ("to_q", "to_q"), ("to_k", "to_k"), ("to_v", "to_v"), ("to_out.0", "to_out_0"))},
+             "ff.net.0.proj": "ff/gate_up_proj", "ff.net.2": "ff/down_proj"}
+    return Table(
+        modules({"conv_in": "input", "conv_out": "output", **{
+            f"{stored}.linear_{index}": f"{leaf}_linear_{index}" for index in (1, 2)
+            for stored, leaf in (("time_embedding", "time"), ("add_embedding", "additional_time"))}}),
+        modules({"conv_norm_out": "output_norm"}, tensors=NORMS),
+        *(modules({f"{side}samplers.0.conv": "resize"}, *place)
+          for side, place in zip(("down", "up"), levels, strict=True)),
+        *(route for place in residuals for route in (
+            modules({**same("conv1", "conv2"), "time_emb_proj": "temb_projection",
+                     "conv_shortcut": "residual_conv"}, *place),
+            modules(same("norm1", "norm2"), *place, tensors=NORMS))),
+        *(route for stored, leaf in attentions for route in (
+            modules({"proj_in": "input", "proj_out": "output"}, stored, leaf),
+            modules(same("norm"), stored, leaf, tensors=NORMS),
+            modules(layer, f"{stored}transformer_blocks.{{layer}}.", f"{leaf}layer_{{layer}}/"),
+            modules(same("norm1", "norm2", "norm3"), f"{stored}transformer_blocks.{{layer}}.",
+                    f"{leaf}layer_{{layer}}/", tensors=NORMS))))
+
+
+_UNET_ROUTES = _unet_routes()
 
 
 def translate_unet_weights(tensors: Mapping[str, Stored], model: UNet2DCondition, *,
@@ -274,7 +234,8 @@ def _unet_leaf(name: str, shape: tuple[int, ...], model: UNet2DCondition
     """The export layout, read order and optional per-head shape of an attention kernel."""
     from dew.interop.streaming import WeightLayout
 
-    path = _unet_path(name, len(shape))
+    path = parameter_at(_UNET_ROUTES, name)
+    assert path is not None, "every UNet tensor is a parameter"
     order, inverse = weights.orders(path, len(shape))
     heads = None
     if inverse is not None and ("Attention1" in path or "Attention2" in path):
@@ -305,414 +266,234 @@ def unet_layouts(shapes: Mapping[str, tuple[int, ...]], model: UNet2DCondition) 
 
 
 
-def sd3_fields(config: Mapping[str, object], *,
-               dtype: DTypeLike | None = "float32") -> NativeFields[SD3Transformer]:
-    """Read a published `SD3Transformer2DModel` config into native model fields.
+@dataclass(frozen=True)
+class PublishedTransformer[Model: nn.Module]:
+    """A published transformer denoiser as its release stores it (`TRANSFORMERS`): the model it builds, its
+    config's fields and its tensors' names, both ways. Every geometry control the source declares is read,
+    and one whose active meaning the model does not carry is refused, so a checkpoint that means something
+    else cannot load as if it did not."""
 
-    Every geometry control the source declares is read. A control whose active
-    meaning this model does not carry is refused rather than dropped, so a
-    checkpoint that means something else cannot load as if it did not.
-    """
-    heads = _records.integer(config["num_attention_heads"], "num_attention_heads")
-    head_dim = _records.integer(config["attention_head_dim"], "attention_head_dim")
-    channels = _records.integer(config["in_channels"], "in_channels")
-    out_channels = config.get("out_channels")
-    dual = config.get("dual_attention_layers") or ()
-    if not isinstance(dual, (list, tuple)) or any(type(index) is not int for index in dual):
-        raise ValueError("dual_attention_layers must be a sequence of block indices")
-    qk_norm = config.get("qk_norm")
-    if qk_norm not in (None, "rms_norm"):
-        raise ValueError(f"Native SD3 implements qk_norm 'rms_norm', not {qk_norm!r}")
-    return native_fields(SD3Transformer)(
-        patch_size=_records.integer(config["patch_size"], "patch_size"), in_channels=channels,
-        out_channels=channels if out_channels is None else _records.integer(out_channels, "out_channels"),
-        num_layers=_records.integer(config["num_layers"], "num_layers"), heads=heads, head_dim=head_dim,
-        joint_attention_dim=_records.integer(config["joint_attention_dim"], "joint_attention_dim"),
-        caption_projection_dim=_records.integer(config["caption_projection_dim"], "caption_projection_dim"),
-        pooled_projection_dim=_records.integer(config["pooled_projection_dim"], "pooled_projection_dim"),
-        sample_size=_records.integer(config["sample_size"], "sample_size"),
-        pos_embed_max_size=_records.integer(config["pos_embed_max_size"], "pos_embed_max_size"),
-        dual_attention_layers=tuple(dual), qk_norm=qk_norm, dtype=resolve_dtype(dtype))
+    model: type[Model]
+    config: ConfigLayout[Model]
+    routes: Table
+
+    def fields(self, config: Mapping[str, object], *,
+               dtype: DTypeLike | None = "float32") -> NativeFields[Model]:
+        """The native fields a published `config` states, computing in `dtype`."""
+        fields = self.config.fields(self.model, config)
+        fields["dtype"] = resolve_dtype(dtype)
+        return fields
 
 
-_SD3_EMBEDDERS = {
-    "pos_embed.proj": ("pos_embed_proj",),
-    "context_embedder": ("context_embedder",),
-    "proj_out": ("proj_out",),
-    "norm_out.linear": ("norm_out", "linear"),
-    "time_text_embed.timestep_embedder.linear_1": ("timestep_embedder_linear_1",),
-    "time_text_embed.timestep_embedder.linear_2": ("timestep_embedder_linear_2",),
-    "time_text_embed.text_embedder.linear_1": ("text_embedder_linear_1",),
-    "time_text_embed.text_embedder.linear_2": ("text_embedder_linear_2",),
-}
-# The MM-DiT tensors SD3 and Flux share: the modulation linear of each
-# stream, the joint attention's projections, output projections and per-head
-# norms, and the two feed-forwards. The attention's own name is the caller's,
-# since SD3.5's dual-attention blocks carry a second one.
-_JOINT_ATTENTION = ("to_q", "to_k", "to_v", "add_q_proj", "add_k_proj", "add_v_proj",
-                    "to_add_out", "norm_q", "norm_k", "norm_added_q", "norm_added_k")
-_SINGLE_ATTENTION = ("to_q", "to_k", "to_v", "norm_q", "norm_k")
+_HEADS = {"heads": "num_attention_heads", "head_dim": "attention_head_dim"}
 
 
-def _dit_leaf(leaf: str) -> str:
-    if leaf == "weight":
-        return "kernel"
-    if leaf != "bias":
-        raise ValueError(f"unknown tensor leaf {leaf!r}")
-    return "bias"
+def _written_channels(omitted: int | None = None) -> ConfigPart:
+    """The channels a transformer writes: those its config states, its input's where null, `omitted` where
+    it states none."""
+    def read(config: Mapping[str, object], used: set[str], record: NativeFields) -> NativeFields:
+        used.add("out_channels")
+        stated = config.get("out_channels", omitted)
+        record["out_channels"] = (record["in_channels"] if stated is None
+                                  else _records.integer(stated, "out_channels"))
+        return record
+    return ConfigPart(read, lambda model: {"out_channels": model.out_channels})
 
 
-def _dit_attention(block: tuple[str, ...], attention: str, inner: list[str], leaf: str,
-                   name: str, *, joint: bool) -> tuple[str, ...]:
-    """Return the path of one attention tensor inside `block`.
-
-    The tensor is a projection, the output projection a joint attention holds,
-    or a per-head norm's scale. `inner` is the name's segments below the
-    attention.
-    """
-    if joint and inner == ["to_out", "0"]:
-        return (*block, attention, "to_out_0", _dit_leaf(leaf))
-    if len(inner) == 1 and inner[0] in (_JOINT_ATTENTION if joint else _SINGLE_ATTENTION):
-        if inner[0].startswith("norm"):
-            if leaf != "weight":
-                raise ValueError(f"unknown tensor name {name!r}")
-            return (*block, attention, inner[0], "scale")
-        return (*block, attention, inner[0], _dit_leaf(leaf))
-    raise ValueError(f"unknown tensor name {name!r}")
+def _axes(count: int) -> ConfigPart:
+    """A rotary whose `count` axes split a head's channels, each into whole pairs."""
+    def check(config: Mapping[str, object], record: NativeFields) -> None:
+        axes = _records.integers(record["axes_dims_rope"], "axes_dims_rope")
+        if len(axes) != count or any(size % 2 for size in axes) or sum(axes) != record["head_dim"]:
+            raise ValueError(f"axes_dims_rope {axes} must split the {record['head_dim']} head channels over "
+                             f"{count} axes, each a whole number of channel pairs")
+    return checked(check)
 
 
-def _dit_block(block: tuple[str, ...], rest: list[str], leaf: str, name: str, *,
-               attentions: tuple[str, ...]) -> tuple[str, ...]:
-    """Return the path of one tensor inside a joint block.
-
-    The tensor is either stream's modulation, one of the block's attentions,
-    or either stream's feed-forward. `rest` is the name's segments below the
-    block.
-    """
-    if rest in (["norm1", "linear"], ["norm1_context", "linear"]):
-        return (*block, rest[0], "linear", _dit_leaf(leaf))
-    if len(rest) > 1 and rest[0] in attentions:
-        return _dit_attention(block, rest[0], rest[1:], leaf, name, joint=True)
-    if len(rest) > 1 and rest[0] in ("ff", "ff_context"):
-        if rest[1:] == ["net", "0", "proj"]:
-            return (*block, rest[0], "up_proj", _dit_leaf(leaf))
-        if rest[1:] == ["net", "2"]:
-            return (*block, rest[0], "down_proj", _dit_leaf(leaf))
-    raise ValueError(f"unknown tensor name {name!r}")
+def _states(why: str, **values: Configured) -> ConfigPart:
+    """Controls the port computes at one value alone, refused at any other a config states, saying `why`."""
+    def check(config: Mapping[str, object], record: NativeFields) -> None:
+        for key, value in values.items():
+            stated = config.get(key, value)
+            if (tuple(stated) if isinstance(stated, list) else stated) != value:
+                raise ValueError(f"{key} {stated!r} is not {value!r}: {why}")
+    return checked(check)
 
 
-def _sd3_path(name: str) -> tuple[str, ...] | None:
-    """Return the `SD3Transformer` path for a published SD3 tensor name.
-
-    The position buffer is not a parameter and comes back as None. Every other
-    declared tensor maps, and an unknown name raises with that name so a
-    checkpoint carrying something else cannot load silently.
-    """
-    if name == "pos_embed.pos_embed":
-        return None
-    parts = name.split(".")
-    leaf, stem = parts[-1], ".".join(parts[:-1])
-    if stem in _SD3_EMBEDDERS:
-        return (*_SD3_EMBEDDERS[stem], _dit_leaf(leaf))
-    if parts[0] == "transformer_blocks" and parts[1].isdigit():
-        return _dit_block((f"transformer_blocks_{parts[1]}",), parts[2:-1], leaf, name,
-                          attentions=("attn", "attn2"))
-    raise ValueError(f"unknown tensor name {name!r}")
+def _embedders(stored: str, *names: str) -> dict[str, str]:
+    """The two maps of each timestep, guidance or pooled text embedder of `names` under `stored`, which lie
+    flat in Dew (`dew.nn.backbones.joint.embedding`)."""
+    return {f"{stored}.{name}.linear_{index}": f"{name}_linear_{index}" for name in names for index in (1, 2)}
 
 
-def flux_fields(config: Mapping[str, object], *,
-                dtype: DTypeLike | None = "float32") -> NativeFields[FluxTransformer]:
-    """Read a published `FluxTransformer2DModel` config into native model fields.
-
-    Every geometry control the source declares is read, including whether it
-    embeds its distilled guidance, which changes what the model takes as an
-    input rather than only which tensors it holds.
-    """
-    channels = _records.integer(config["in_channels"], "in_channels")
-    out_channels = config.get("out_channels")
-    axes = config.get("axes_dims_rope", (16, 56, 56))
-    if not isinstance(axes, (list, tuple)) or any(type(size) is not int for size in axes):
-        raise ValueError("axes_dims_rope must be a sequence of channel counts")
-    heads = _records.integer(config["num_attention_heads"], "num_attention_heads")
-    head_dim = _records.integer(config["attention_head_dim"], "attention_head_dim")
-    if sum(axes) != head_dim:
-        raise ValueError(f"axes_dims_rope {tuple(axes)} must cover the {head_dim} head channels")
-    if any(size % 2 for size in axes):
-        raise ValueError(f"axes_dims_rope {tuple(axes)} rotates channel pairs, so each is even")
-    return native_fields(FluxTransformer)(
-        patch_size=_records.integer(config.get("patch_size", 1), "patch_size"), in_channels=channels,
-        out_channels=channels if out_channels is None else _records.integer(out_channels, "out_channels"),
-        num_layers=_records.integer(config["num_layers"], "num_layers"),
-        num_single_layers=_records.integer(config["num_single_layers"], "num_single_layers"),
-        heads=heads, head_dim=head_dim,
-        joint_attention_dim=_records.integer(config["joint_attention_dim"], "joint_attention_dim"),
-        pooled_projection_dim=_records.integer(config["pooled_projection_dim"], "pooled_projection_dim"),
-        guidance_embeds=_records.boolean(config.get("guidance_embeds", False), "guidance_embeds"),
-        axes_dims_rope=tuple(axes), dtype=resolve_dtype(dtype))
+def _joint_attention(name: str) -> dict[str, str]:
+    """An attention over two streams, its projections and their outputs."""
+    maps = ("to_q", "to_k", "to_v", "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out")
+    return {**same(*(f"{name}.{projection}" for projection in maps)), f"{name}.to_out.0": f"{name}/to_out_0"}
 
 
-
-def flux2_fields(config: Mapping[str, object], *,
-                 dtype: DTypeLike | None = "float32") -> NativeFields[Flux2Transformer]:
-    """Read a published `Flux2Transformer2DModel` config into native model
-    fields, refusing a patch size the pipeline does not use."""
-    if _records.integer(config.get("patch_size", 1), "patch_size") != 1:
-        raise ValueError("FLUX.2's pipeline folds its latent 2x2 itself; the transformer's patch_size is 1")
-    channels = _records.integer(config.get("in_channels", 128), "in_channels")
-    out_channels = config.get("out_channels")
-    axes = config.get("axes_dims_rope", (32, 32, 32, 32))
-    heads = _records.integer(config.get("num_attention_heads", 48), "num_attention_heads")
-    head_dim = _records.integer(config.get("attention_head_dim", 128), "attention_head_dim")
-    if not isinstance(axes, (list, tuple)) or any(type(size) is not int or size % 2 for size in axes):
-        raise ValueError("axes_dims_rope must be a sequence of even channel counts")
-    if sum(axes) != head_dim or len(axes) != 4:
-        raise ValueError(f"axes_dims_rope {tuple(axes)} must split the {head_dim} head channels over the "
-                         f"four axes the pipeline's ids carry")
-    return native_fields(Flux2Transformer)(
-        in_channels=channels,
-        out_channels=channels if out_channels is None else _records.integer(out_channels, "out_channels"),
-        num_layers=_records.integer(config.get("num_layers", 8), "num_layers"),
-        num_single_layers=_records.integer(config.get("num_single_layers", 48), "num_single_layers"),
-        heads=heads, head_dim=head_dim,
-        joint_attention_dim=_records.integer(config.get("joint_attention_dim", 15360), "joint_attention_dim"),
-        timestep_guidance_channels=_records.integer(config.get("timestep_guidance_channels", 256),
-                                                   "timestep_guidance_channels"),
-        mlp_ratio=_records.number(config.get("mlp_ratio", 3.0), "mlp_ratio"), axes_dims_rope=tuple(axes),
-        rope_theta=_records.number(config.get("rope_theta", 2000), "rope_theta"),
-        eps=_records.number(config.get("eps", 1e-6), "eps"),
-        guidance_embeds=_records.boolean(config.get("guidance_embeds", True), "guidance_embeds"),
-        dtype=resolve_dtype(dtype))
+def _head_norms(*names: str) -> dict[str, str]:
+    """The per-head norms of each attention of `names`, both streams'."""
+    return same(*(f"{name}.{norm}" for name in names
+                  for norm in ("norm_q", "norm_k", "norm_added_q", "norm_added_k")))
 
 
-_FLUX2_EMBEDDERS = {
-    "x_embedder": ("x_embedder",),
-    "context_embedder": ("context_embedder",),
-    "proj_out": ("proj_out",),
-    "norm_out.linear": ("norm_out", "linear"),
-    "double_stream_modulation_img.linear": ("double_stream_modulation_img", "linear"),
-    "double_stream_modulation_txt.linear": ("double_stream_modulation_txt", "linear"),
-    "single_stream_modulation.linear": ("single_stream_modulation", "linear"),
-    "time_guidance_embed.timestep_embedder.linear_1": ("timestep_embedder_linear_1",),
-    "time_guidance_embed.timestep_embedder.linear_2": ("timestep_embedder_linear_2",),
-    "time_guidance_embed.guidance_embedder.linear_1": ("guidance_embedder_linear_1",),
-    "time_guidance_embed.guidance_embedder.linear_2": ("guidance_embedder_linear_2",),
-}
+_BLOCK = ("transformer_blocks.{index}.", "transformer_blocks_{index}/")
+_SINGLE_BLOCK = ("single_transformer_blocks.{index}.", "single_transformer_blocks_{index}/")
+_ATTENTION = same("attn.to_q", "attn.to_k", "attn.to_v")
+_ATTENTION_NORMS = same("attn.norm_q", "attn.norm_k")
 
 
-def flux2_path(name: str, rank: int) -> tuple[str, ...]:
-    """Return the `Flux2Transformer` path for a published FLUX.2 tensor name."""
-    parts = name.split(".")
-    leaf, stem = parts[-1], ".".join(parts[:-1])
-    if stem in _FLUX2_EMBEDDERS:
-        return (*_FLUX2_EMBEDDERS[stem], _dit_leaf(leaf))
-    if len(parts) > 3 and parts[1].isdigit():
-        block, rest = (f"{parts[0]}_{parts[1]}",), parts[2:-1]
-        if parts[0] == "transformer_blocks":
-            if len(rest) == 2 and rest[0] in ("ff", "ff_context") and rest[1] in ("linear_in", "linear_out"):
-                return (*block, rest[0], "gate_up_proj" if rest[1] == "linear_in" else "down_proj",
-                        _dit_leaf(leaf))
-            if len(rest) > 1 and rest[0] == "attn":
-                return _dit_attention(block, "attn", rest[1:], leaf, name, joint=True)
-        # A single block's fused maps and head norms sit under `attn` in the
-        # source, whose parallel attention holds the feed-forward too; here
-        # they are the block's own, the output map named as Flux's is.
-        if parts[0] == "single_transformer_blocks" and rest[:1] == ["attn"] and len(rest) == 2:
-            if rest[1] in ("to_qkv_mlp_proj", "to_out"):
-                return (*block, "proj_fused" if rest[1] == "to_out" else rest[1], _dit_leaf(leaf))
-            if rest[1] in ("norm_q", "norm_k") and leaf == "weight":
-                return (*block, rest[1], "scale")
-    raise ValueError(f"unknown tensor name {name!r}")
+def _joint_blocks(*attentions: str) -> tuple[Route, Route]:
+    """The MM-DiT blocks SD3 and Flux share: each stream's modulation and feed-forward, and the joint
+    `attentions`, SD3.5's dual blocks carrying a second one."""
+    maps = {**same("norm1.linear", "norm1_context.linear"),
+            **{f"{name}.net.{stored}": f"{name}/{leaf}" for name in ("ff", "ff_context")
+               for stored, leaf in (("0.proj", "up_proj"), ("2", "down_proj"))}}
+    for name in attentions:
+        maps.update(_joint_attention(name))
+    return modules(maps, *_BLOCK), modules(_head_norms(*attentions), *_BLOCK, tensors=SCALE)
 
 
-def z_image_fields(config: Mapping[str, object], *,
-                   dtype: DTypeLike | None = "float32") -> NativeFields[ZImageTransformer]:
-    """Read a published `ZImageTransformer2DModel` config into native model
-    fields, refusing what the port does not compute: another patch size,
-    grouped keys and values, no query and key norms, or the Omni model's
-    SigLIP stream."""
-    if _records.integers(config.get("all_patch_size", (2,)), "all_patch_size") != (2,) or _records.integers(
-            config.get("all_f_patch_size", (1,)), "all_f_patch_size") != (1,):
-        raise ValueError("the port computes Z-Image's 2x2 patches of one frame")
-    heads = _records.integer(config.get("n_heads", 30), "n_heads")
-    if _records.integer(config.get("n_kv_heads", heads), "n_kv_heads") != heads:
+def _one_norm(stated: Configured, computed: str) -> None:
+    """Refuse a query and key norm beside none and the `computed` one."""
+    if stated not in (None, computed):
+        raise ValueError(f"the port computes qk_norm {computed!r}, not {stated!r}")
+
+
+_SD3 = PublishedTransformer(SD3Transformer, ConfigLayout(
+    config_fields(SD3Transformer, "patch_size", "in_channels", "num_layers", "heads", "head_dim",
+                  "joint_attention_dim", "caption_projection_dim", "pooled_projection_dim", "sample_size",
+                  "pos_embed_max_size", under=_HEADS, qk_norm=None),
+    _written_channels(),
+    ConfigField("dual_attention_layers", "dual_attention_layers", (),
+                parse=lambda value, key: _records.integers(value or (), key)),
+    checked(lambda config, record: _one_norm(record["qk_norm"], "rms_norm"))), Table(
+    # The position embedding is a persistent buffer (`translate_sd3_weights`), not a parameter.
+    unplaced(r"pos_embed\.pos_embed"),
+    modules({"pos_embed.proj": "pos_embed_proj", **same("context_embedder", "proj_out", "norm_out.linear"),
+             **_embedders("time_text_embed", "timestep_embedder", "text_embedder")}),
+    *_joint_blocks("attn", "attn2")))
+
+
+# A single-stream block's fused output projection is `proj_out` in Flux's source, inside its own block; here
+# it is `proj_fused`, since the model's own `proj_out` runs the other way round and one name carries one pair
+# of axes. Its attention holds neither the context projections nor any output of its own.
+_FLUX = PublishedTransformer(FluxTransformer, ConfigLayout(
+    config_fields(FluxTransformer, "in_channels", "num_layers", "num_single_layers", "heads", "head_dim",
+                  "joint_attention_dim", "pooled_projection_dim", under=_HEADS, patch_size=1,
+                  guidance_embeds=False, axes_dims_rope=(16, 56, 56)),
+    _written_channels(), _axes(3)), Table(
+    modules({**same("x_embedder", "context_embedder", "proj_out", "norm_out.linear"),
+             **_embedders("time_text_embed", "timestep_embedder", "guidance_embedder", "text_embedder")}),
+    *_joint_blocks("attn"),
+    modules({**same("norm.linear", "proj_mlp"), **_ATTENTION, "proj_out": "proj_fused"}, *_SINGLE_BLOCK),
+    modules(_ATTENTION_NORMS, *_SINGLE_BLOCK, tensors=SCALE)))
+
+# A single block's fused maps and head norms sit under `attn` in FLUX.2's source, whose parallel attention
+# holds the feed-forward too; here they are the block's own, the output map named as Flux's is.
+_FLUX2 = PublishedTransformer(Flux2Transformer, ConfigLayout(
+    config_fields(Flux2Transformer, under=_HEADS, in_channels=128, num_layers=8, num_single_layers=48,
+                  heads=48, head_dim=128, joint_attention_dim=15360, timestep_guidance_channels=256,
+                  mlp_ratio=3.0, axes_dims_rope=(32, 32, 32, 32), rope_theta=2000.0, eps=1e-6,
+                  guidance_embeds=True),
+    _written_channels(), _axes(4),
+    _states("FLUX.2's pipeline folds its latent 2x2 itself", patch_size=1)), Table(
+    modules({**same("x_embedder", "context_embedder", "proj_out", "norm_out.linear",
+                    "double_stream_modulation_img.linear", "double_stream_modulation_txt.linear",
+                    "single_stream_modulation.linear"),
+             **_embedders("time_guidance_embed", "timestep_embedder", "guidance_embedder")}),
+    modules({**_joint_attention("attn"),
+             **{f"{name}.{stored}": f"{name}/{leaf}" for name in ("ff", "ff_context")
+                for stored, leaf in (("linear_in", "gate_up_proj"), ("linear_out", "down_proj"))}}, *_BLOCK),
+    modules(_head_norms("attn"), *_BLOCK, tensors=SCALE),
+    modules({"attn.to_qkv_mlp_proj": "to_qkv_mlp_proj", "attn.to_out": "proj_fused"}, *_SINGLE_BLOCK),
+    modules({"attn.norm_q": "norm_q", "attn.norm_k": "norm_k"}, *_SINGLE_BLOCK, tensors=SCALE)))
+
+# `QwenImage21SwiGLUFeedForward` is `out(silu(gate_layer(x)) * proj(x))`, bias free: GatedMLP's swiglu under
+# its own projection names. The class holds no bias anywhere, so a bias is an unknown name. The text
+# projection's norm stores its scale zero-centred, which the native norm reads the same way.
+_QWEN_IMAGE = PublishedTransformer(QwenImageTransformer, ConfigLayout(
+    config_fields(QwenImageTransformer, under=_HEADS, in_channels=64, num_layers=32, heads=32, head_dim=128,
+                  context_in_dim=4096, mlp_ratio=3, axes_dims_rope=(16, 56, 56), eps=1e-6,
+                  causal_condition=True),
+    _written_channels(omitted=64), _axes(3),
+    _states("Qwen-Image 2.1's pipeline reads its latent unpatched", patch_size=1)), Table(
+    modules({**same("img_in", "proj_out", "txt_in.in_layer", "txt_in.out_layer"),
+             "modulation.1": "modulation", "norm_out.linear": "norm_out_linear",
+             **_embedders("time_text_embed", "timestep_embedder")}, tensors=WEIGHT),
+    modules(same("txt_in.text_norm"), tensors=SCALE),
+    modules({**_ATTENTION, "attn.to_out.0": "attn/to_out_0", "img_mlp.gate_layer": "img_mlp/gate_proj",
+             "img_mlp.proj": "img_mlp/up_proj", "img_mlp.out": "img_mlp/down_proj"}, *_BLOCK, tensors=WEIGHT),
+    modules(_ATTENTION_NORMS, *_BLOCK, tensors=SCALE)))
+
+
+def _z_image_axes(config: Mapping[str, object], record: NativeFields[ZImageTransformer]) -> None:
+    model = record.value
+    if model.n_heads != _records.integer(config.get("n_kv_heads", model.n_heads), "n_kv_heads"):
         raise ValueError("the source's attention has as many key and value heads as query heads")
-    if not _records.boolean(config.get("qk_norm", True), "qk_norm"):
-        raise ValueError("the port computes Z-Image with its query and key norms")
-    if config.get("siglip_feat_dim") is not None:
-        raise ValueError("the SigLIP stream belongs to Z-Image Omni, which the port does not compute")
-    dim = _records.integer(config.get("dim", 3840), "dim")
-    axes = _records.integers(config.get("axes_dims", (32, 48, 48)), "axes_dims")
-    lengths = _records.integers(config.get("axes_lens", (1024, 512, 512)), "axes_lens")
-    if sum(axes) != dim // heads or len(axes) != 3 or len(lengths) != 3:
-        raise ValueError(f"axes_dims {axes} must split the {dim // heads} head channels over three axes")
-    return native_fields(ZImageTransformer)(
-        in_channels=_records.integer(config.get("in_channels", 16), "in_channels"),
-        dim=dim,
-        n_layers=_records.integer(config.get("n_layers", 30), "n_layers"),
-        n_refiner_layers=_records.integer(config.get("n_refiner_layers", 2), "n_refiner_layers"),
-        n_heads=heads,
-        norm_eps=_records.number(config.get("norm_eps", 1e-5), "norm_eps"),
-        cap_feat_dim=_records.integer(config.get("cap_feat_dim", 2560), "cap_feat_dim"),
-        rope_theta=_records.number(config.get("rope_theta", 256.0), "rope_theta"),
-        t_scale=_records.number(config.get("t_scale", 1000.0), "t_scale"),
-        axes_dims=axes,
-        axes_lens=lengths,
-        dtype=resolve_dtype(dtype),
-    )
+    if (sum(model.axes_dims) != model.dim // model.n_heads or len(model.axes_dims) != 3
+            or len(model.axes_lens) != 3):
+        raise ValueError(f"axes_dims {model.axes_dims} must split the {model.dim // model.n_heads} head "
+                         f"channels over three axes, each of a length axes_lens {model.axes_lens} states")
 
 
-_Z_IMAGE_MODULES = {
-    "all_x_embedder.2-1": ("x_embedder",), "all_final_layer.2-1.linear": ("final_linear",),
-    "all_final_layer.2-1.adaLN_modulation.1": ("final_modulation",), "t_embedder.mlp.0": ("t_embedder_1",),
-    "t_embedder.mlp.2": ("t_embedder_2",), "cap_embedder.1": ("cap_embedder",),
-}
-_Z_IMAGE_BLOCK = {
-    "attention.to_q": ("attention", "to_q"), "attention.to_k": ("attention", "to_k"),
-    "attention.to_v": ("attention", "to_v"), "attention.to_out.0": ("attention", "to_out_0"),
-    "attention.norm_q": ("attention", "norm_q"), "attention.norm_k": ("attention", "norm_k"),
-    "feed_forward.w1": ("feed_forward", "gate_proj"), "feed_forward.w2": ("feed_forward", "down_proj"),
-    "feed_forward.w3": ("feed_forward", "up_proj"), "adaLN_modulation.0": ("modulation",),
-    **{norm: (norm,) for norm in ("attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2")},
-}
+_Z_IMAGE_BLOCK = {"stored": "{stack}.{index}.", "leaf": "{stack}_{index}/",
+                  "stack": one_of("noise_refiner", "context_refiner", "layers")}
+_Z_IMAGE = PublishedTransformer(ZImageTransformer, ConfigLayout(
+    config_fields(ZImageTransformer, in_channels=16, dim=3840, n_layers=30, n_refiner_layers=2, n_heads=30,
+                  norm_eps=1e-5, cap_feat_dim=2560, rope_theta=256.0, t_scale=1000.0, axes_dims=(32, 48, 48),
+                  axes_lens=(1024, 512, 512)),
+    _states("the port computes Z-Image's 2x2 patches of one frame", all_patch_size=(2,),
+            all_f_patch_size=(1,)),
+    _states("the port computes Z-Image with its query and key norms", qk_norm=True),
+    _states("the SigLIP stream belongs to Z-Image Omni, which the port does not compute",
+            siglip_feat_dim=None),
+    checked(_z_image_axes)), Table(
+    *tensor_routes({"x_pad_token": ("x_pad_token",), "cap_pad_token": ("cap_pad_token",)}),
+    modules({"cap_embedder.0": "cap_norm"}, tensors=SCALE),
+    modules({"all_x_embedder.2-1": "x_embedder", "all_final_layer.2-1.linear": "final_linear",
+             "all_final_layer.2-1.adaLN_modulation.1": "final_modulation", "t_embedder.mlp.0": "t_embedder_1",
+             "t_embedder.mlp.2": "t_embedder_2", "cap_embedder.1": "cap_embedder"}),
+    modules({**same("attention.to_q", "attention.to_k", "attention.to_v"),
+             "attention.to_out.0": "attention/to_out_0", "feed_forward.w1": "feed_forward/gate_proj",
+             "feed_forward.w2": "feed_forward/down_proj", "feed_forward.w3": "feed_forward/up_proj",
+             "adaLN_modulation.0": "modulation"}, **_Z_IMAGE_BLOCK),
+    modules(same("attention.norm_q", "attention.norm_k", "attention_norm1", "attention_norm2", "ffn_norm1",
+                 "ffn_norm2"), **_Z_IMAGE_BLOCK, tensors=SCALE)))
 
 
-def z_image_path(name: str, rank: int) -> tuple[str, ...]:
-    """Return the `ZImageTransformer` path for a published Z-Image tensor
-    name; a one-axis weight is a norm's scale."""
-    if name in ("x_pad_token", "cap_pad_token"):
-        return (name,)
-    if name == "cap_embedder.0.weight":
-        return ("cap_norm", "scale")
-    stem, _, leaf = name.rpartition(".")
-    if leaf == "weight":
-        leaf = "kernel" if rank == 2 else "scale"
-    elif leaf != "bias":
-        raise ValueError(f"unknown tensor name {name!r}")
-    if stem in _Z_IMAGE_MODULES:
-        return (*_Z_IMAGE_MODULES[stem], leaf)
-    stack, _, rest = stem.partition(".")
-    index, _, inner = rest.partition(".")
-    if (
-        stack in ("noise_refiner", "context_refiner", "layers")
-        and index.isdigit()
-        and inner in _Z_IMAGE_BLOCK
-    ):
-        return (f"{stack}_{index}", *_Z_IMAGE_BLOCK[inner], leaf)
-    raise ValueError(f"unknown tensor name {name!r}")
-
-
-def wan_fields(config: Mapping[str, object], *,
-               dtype: DTypeLike | None = "float32") -> NativeFields[WanTransformer]:
-    """Read a published `WanTransformer3DModel` config into native model
-    fields, refusing what the text-to-video port does not compute: the
-    image-to-video models' image embedder and added key and value
-    projections, and a query and key norm other than across all heads. A
-    `qk_norm` of None is normed across heads too, as Diffusers computes it from
-    0.35.0 on (`WanTransformer`)."""
-    for name in ("image_dim", "added_kv_proj_dim", "pos_embed_seq_len"):
-        if config.get(name) is not None:
-            raise ValueError(f"{name} belongs to Wan's image-to-video models, which the port does not "
-                             "compute")
-    qk_norm = config.get("qk_norm", "rms_norm_across_heads")
-    if qk_norm not in (None, "rms_norm_across_heads"):
-        raise ValueError(f"the port computes Wan's qk_norm 'rms_norm_across_heads', not {qk_norm!r}")
-    patch = _records.integers(config.get("patch_size", (1, 2, 2)), "patch_size")
-    head_dim = _records.integer(config.get("attention_head_dim", 128), "attention_head_dim")
-    if len(patch) != 3 or head_dim % 2:
+def _wan_patches(config: Mapping[str, object], record: NativeFields[WanTransformer]) -> None:
+    model = record.value
+    if len(model.patch_size) != 3 or model.attention_head_dim % 2:
         raise ValueError("Wan's patches are (frames, rows, columns) and its heads rotate channel pairs")
-    channels = _records.integer(config.get("in_channels", 16), "in_channels")
-    out_channels = config.get("out_channels")
-    return native_fields(WanTransformer)(
-        patch_size=patch,
-        num_attention_heads=_records.integer(config.get("num_attention_heads", 40), "num_attention_heads"),
-        attention_head_dim=head_dim,
-        in_channels=channels,
-        out_channels=channels if out_channels is None else _records.integer(out_channels, "out_channels"),
-        text_dim=_records.integer(config.get("text_dim", 4096), "text_dim"),
-        freq_dim=_records.integer(config.get("freq_dim", 256), "freq_dim"),
-        ffn_dim=_records.integer(config.get("ffn_dim", 13824), "ffn_dim"),
-        num_layers=_records.integer(config.get("num_layers", 40), "num_layers"),
-        cross_attn_norm=_records.boolean(config.get("cross_attn_norm", True), "cross_attn_norm"),
-        qk_norm=qk_norm,
-        eps=_records.number(config.get("eps", 1e-6), "eps"),
-        rope_max_seq_len=_records.integer(config.get("rope_max_seq_len", 1024), "rope_max_seq_len"),
-        dtype=resolve_dtype(dtype),
-    )
 
 
-_WAN_MODULES = {
-    "patch_embedding": ("patch_embedding_3d",), "proj_out": ("proj_out",),
-    "condition_embedder.time_embedder.linear_1": ("time_embedder_linear_1",),
-    "condition_embedder.time_embedder.linear_2": ("time_embedder_linear_2",),
-    "condition_embedder.time_proj": ("time_proj", "linear"),
-    "condition_embedder.text_embedder.linear_1": ("text_embedder_linear_1",),
-    "condition_embedder.text_embedder.linear_2": ("text_embedder_linear_2",),
-}
+_WAN_BLOCK = ("blocks.{index}.", "blocks_{index}/")
+# A `qk_norm` of None is normed across heads too, as Diffusers computes it from 0.35.0 on (`WanTransformer`).
+_WAN = PublishedTransformer(WanTransformer, ConfigLayout(
+    config_fields(WanTransformer, patch_size=(1, 2, 2), num_attention_heads=40, attention_head_dim=128,
+                  in_channels=16, text_dim=4096, freq_dim=256, ffn_dim=13824, num_layers=40,
+                  cross_attn_norm=True, qk_norm="rms_norm_across_heads", eps=1e-6, rope_max_seq_len=1024),
+    _written_channels(),
+    _states("it belongs to Wan's image-to-video models, which the port does not compute", image_dim=None,
+            added_kv_proj_dim=None, pos_embed_seq_len=None),
+    checked(lambda config, record: _one_norm(record["qk_norm"], "rms_norm_across_heads")),
+    checked(_wan_patches)), Table(
+    *tensor_routes({"scale_shift_table": ("scale_shift_table",)}),
+    Route("blocks.{index}.scale_shift_table", "params/blocks_{index}/scale_shift_table"),
+    modules({"patch_embedding": "patch_embedding_3d", "proj_out": "proj_out",
+             "condition_embedder.time_proj": "time_proj/linear",
+             **_embedders("condition_embedder", "time_embedder", "text_embedder")}),
+    modules({**_joint_attention("attn1"), **_joint_attention("attn2"), "ffn.net.0.proj": "ffn/up_proj",
+             "ffn.net.2": "ffn/down_proj"}, *_WAN_BLOCK),
+    modules(_head_norms("attn1", "attn2"), *_WAN_BLOCK, tensors=SCALE),
+    modules(same("norm2"), *_WAN_BLOCK, tensors=NORMS)))
 
 
-def wan_path(name: str, rank: int) -> tuple[str, ...]:
-    """Return the `WanTransformer` path for a published Wan tensor name."""
-    parts = name.split(".")
-    if name == "scale_shift_table":
-        return (name,)
-    if parts[0] == "blocks" and len(parts) > 2 and parts[1].isdigit():
-        block, rest = (f"blocks_{parts[1]}",), parts[2:]
-        if rest == ["scale_shift_table"]:
-            return (*block, *rest)
-        if rest[0] in ("attn1", "attn2") and len(rest) > 2:
-            return _dit_attention(block, rest[0], rest[1:-1], rest[-1], name, joint=True)
-        if rest[0] == "norm2" and len(rest) == 2:
-            return (*block, "norm2", "scale" if rest[1] == "weight" else _dit_leaf(rest[1]))
-        if rest[:2] == ["ffn", "net"] and rest[2:-1] in (["0", "proj"], ["2"]):
-            return (*block, "ffn", "up_proj" if rest[2] == "0" else "down_proj", _dit_leaf(rest[-1]))
-    stem, _, leaf = name.rpartition(".")
-    if stem in _WAN_MODULES:
-        return (*_WAN_MODULES[stem], _dit_leaf(leaf))
-    raise ValueError(f"unknown tensor name {name!r}")
-
-
-_FLUX_EMBEDDERS = {
-    "x_embedder": ("x_embedder",),
-    "context_embedder": ("context_embedder",),
-    "proj_out": ("proj_out",),
-    "norm_out.linear": ("norm_out", "linear"),
-    "time_text_embed.timestep_embedder.linear_1": ("timestep_embedder_linear_1",),
-    "time_text_embed.timestep_embedder.linear_2": ("timestep_embedder_linear_2",),
-    "time_text_embed.guidance_embedder.linear_1": ("guidance_embedder_linear_1",),
-    "time_text_embed.guidance_embedder.linear_2": ("guidance_embedder_linear_2",),
-    "time_text_embed.text_embedder.linear_1": ("text_embedder_linear_1",),
-    "time_text_embed.text_embedder.linear_2": ("text_embedder_linear_2",),
-}
-
-
-def flux_path(name: str, rank: int) -> tuple[str, ...]:
-    """Return the `FluxTransformer` path for a published Flux tensor name.
-
-    A single-stream block's fused output projection is `proj_out` in the
-    source, inside its own block; here it is `proj_fused`, since the model's
-    own `proj_out` runs the other way round and one name carries one pair of
-    axes. Its attention is `pre_only`: it holds neither the context
-    projections nor any output of its own.
-    """
-    parts = name.split(".")
-    leaf, stem = parts[-1], ".".join(parts[:-1])
-    if stem in _FLUX_EMBEDDERS:
-        return (*_FLUX_EMBEDDERS[stem], _dit_leaf(leaf))
-    if parts[0] == "transformer_blocks" and parts[1].isdigit():
-        return _dit_block((f"transformer_blocks_{parts[1]}",), parts[2:-1], leaf, name,
-                          attentions=("attn",))
-    if parts[0] == "single_transformer_blocks" and parts[1].isdigit():
-        block = (f"single_transformer_blocks_{parts[1]}",)
-        rest = parts[2:-1]
-        if rest == ["norm", "linear"]:
-            return (*block, "norm", "linear", _dit_leaf(leaf))
-        if rest == ["proj_mlp"]:
-            return (*block, "proj_mlp", _dit_leaf(leaf))
-        if rest == ["proj_out"]:
-            return (*block, "proj_fused", _dit_leaf(leaf))
-        if len(rest) > 1 and rest[0] == "attn":
-            return _dit_attention(block, "attn", rest[1:], leaf, name, joint=False)
-    raise ValueError(f"unknown tensor name {name!r}")
+TRANSFORMERS: Mapping[str, PublishedTransformer] = MappingProxyType({
+    "sd3": _SD3, "flux": _FLUX, "flux2": _FLUX2, "qwen_image": _QWEN_IMAGE, "z_image": _Z_IMAGE, "wan": _WAN})
+"""Every published transformer denoiser, by its native family."""
 
 
 def translate_sd3_weights(tensors: Mapping[str, Stored], *, param_dtype: str = "float32",
@@ -725,8 +506,7 @@ def translate_sd3_weights(tensors: Mapping[str, Stored], *, param_dtype: str = "
     optimizer and an EMA see only `params`, and export writes the stored
     array back unchanged.
     """
-    parameters, layouts = weights.record_layouts(
-        "transformer", tensors, _sd3_path, ("params",), param_dtype=param_dtype, lazy=lazy)
+    parameters, layouts = read_transformer(tensors, _SD3.routes, param_dtype=param_dtype, lazy=lazy)
     position = tensors.get("pos_embed.pos_embed")
     if position is None:
         raise ValueError("An SD3 transformer stores its position embedding buffer")
@@ -748,105 +528,22 @@ def sd3_layouts(shapes: Mapping[str, tuple[int, ...]]) -> tuple[WeightLayout, ..
     alone, the position buffer's among them."""
     from dew.interop.streaming import WeightLayout
 
-    return (*weights.source_layouts("transformer", shapes, _sd3_path, ("params",)),
+    return (*transformer_layouts(shapes, _SD3.routes),
             *(WeightLayout(f"transformer/{name}", (("buffers", "pos_embed"),), tuple(shape), None)
               for name, shape in shapes.items() if name == "pos_embed.pos_embed"))
 
 
-def qwen_image_fields(config: Mapping[str, object], *,
-                      dtype: DTypeLike | None = "float32") -> NativeFields[QwenImageTransformer]:
-    """Read a published `QwenImage21Transformer2DModel` config into native fields.
-
-    Every control the class declares is read. Its pipeline hands the latent
-    over unpatched, so a patch size other than one is a checkpoint no
-    published pipeline drives and is refused rather than folded.
-    """
-    if _records.integer(config.get("patch_size", 1), "patch_size") != 1:
-        raise ValueError("Qwen-Image 2.1's pipeline reads its latent unpatched; patch_size must be 1")
-    channels = _records.integer(config.get("in_channels", 64), "in_channels")
-    out_channels = config.get("out_channels", 64)
-    axes = config.get("axes_dims_rope", (16, 56, 56))
-    if (not isinstance(axes, (list, tuple)) or len(axes) != 3
-            or any(type(size) is not int or size % 2 for size in axes)):
-        raise ValueError("axes_dims_rope must be three even channel counts")
-    head_dim = _records.integer(config.get("attention_head_dim", 128), "attention_head_dim")
-    if sum(axes) != head_dim:
-        raise ValueError(f"axes_dims_rope {tuple(axes)} must cover the {head_dim} head channels")
-    return native_fields(QwenImageTransformer)(
-        in_channels=channels,
-        out_channels=channels if out_channels is None else _records.integer(out_channels, "out_channels"),
-        num_layers=_records.integer(config.get("num_layers", 32), "num_layers"),
-        heads=_records.integer(config.get("num_attention_heads", 32), "num_attention_heads"),
-        head_dim=head_dim,
-        context_in_dim=_records.integer(config.get("context_in_dim", 4096), "context_in_dim"),
-        mlp_ratio=_records.integer(config.get("mlp_ratio", 3), "mlp_ratio"),
-        axes_dims_rope=tuple(axes), eps=_records.number(config.get("eps", 1e-6), "eps"),
-        causal_condition=_records.boolean(config.get("causal_condition", True), "causal_condition"),
-        dtype=resolve_dtype(dtype))
+def read_transformer(tensors: Mapping[str, Stored], routes: Table, *, param_dtype: str = "float32",
+                     lazy: bool = False) -> tuple[LazyTree, tuple[WeightLayout, ...]]:
+    """Map a transformer denoiser's tensors into its parameter tree and the layouts that invert it, each
+    placed where its family's `routes` say (`PublishedTransformer.routes`)."""
+    return weights.record_layouts("transformer", tensors, functools.partial(parameter_at, routes),
+                                  ("params",), param_dtype=param_dtype, lazy=lazy)
 
 
-_QWEN_IMAGE_EMBEDDERS = {
-    "img_in": ("img_in",),
-    "proj_out": ("proj_out",),
-    "modulation.1": ("modulation",),
-    "norm_out.linear": ("norm_out_linear",),
-    "txt_in.in_layer": ("txt_in", "in_layer"),
-    "txt_in.out_layer": ("txt_in", "out_layer"),
-    "time_text_embed.timestep_embedder.linear_1": ("timestep_embedder_linear_1",),
-    "time_text_embed.timestep_embedder.linear_2": ("timestep_embedder_linear_2",),
-}
-
-
-# `QwenImage21SwiGLUFeedForward` is `out(silu(gate_layer(x)) * proj(x))`, bias
-# free: GatedMLP's swiglu under its own projection names.
-_QWEN_IMAGE_MLP = {"gate_layer": "gate_proj", "proj": "up_proj", "out": "down_proj"}
-
-
-def qwen_image_path(name: str, rank: int) -> tuple[str, ...]:
-    """Return the `QwenImageTransformer` path for a published Qwen-Image 2.1 tensor name.
-
-    The class holds no bias anywhere, so a bias is an unknown name. The text
-    projection's norm stores its scale zero-centred, which the native norm
-    reads the same way.
-    """
-    parts = name.split(".")
-    leaf, stem = parts[-1], ".".join(parts[:-1])
-    if leaf != "weight":
-        raise ValueError(f"unknown tensor name {name!r}")
-    if stem in _QWEN_IMAGE_EMBEDDERS:
-        return (*_QWEN_IMAGE_EMBEDDERS[stem], "kernel")
-    if stem == "txt_in.text_norm":
-        return ("txt_in", "text_norm", "scale")
-    if parts[0] == "transformer_blocks" and parts[1].isdigit():
-        block = (f"transformer_blocks_{parts[1]}",)
-        rest = parts[2:-1]
-        if rest == ["attn", "to_out", "0"]:
-            return (*block, "attn", "to_out_0", "kernel")
-        if len(rest) == 2 and rest[0] == "img_mlp" and rest[1] in _QWEN_IMAGE_MLP:
-            return (*block, "img_mlp", _QWEN_IMAGE_MLP[rest[1]], "kernel")
-        if len(rest) > 1 and rest[0] == "attn":
-            return _dit_attention(block, "attn", rest[1:], leaf, name, joint=False)
-    raise ValueError(f"unknown tensor name {name!r}")
-
-
-def read_transformer(tensors: Mapping[str, Stored],
-                     path_of: Callable[[str, int], tuple[str, ...] | None], *,
-                     param_dtype: str = "float32", lazy: bool = False
-                     ) -> tuple[LazyTree, tuple[WeightLayout, ...]]:
-    """Map a transformer denoiser's tensors into its parameter tree and the layouts that invert
-    it, each placed where its family's `path_of(name, rank)` says (`flux_path`, `flux2_path`,
-    `qwen_image_path`, `wan_path`, `z_image_path`). Their rotary tables are computed, so none
-    stores a buffer outside `params`."""
-    return weights.record_layouts(
-        "transformer", tensors, lambda name: path_of(name, np.ndim(tensors[name])), ("params",),
-        param_dtype=param_dtype, lazy=lazy)
-
-
-def transformer_layouts(shapes: Mapping[str, tuple[int, ...]],
-                        path_of: Callable[[str, int], tuple[str, ...] | None]) -> tuple[WeightLayout, ...]:
+def transformer_layouts(shapes: Mapping[str, tuple[int, ...]], routes: Table) -> tuple[WeightLayout, ...]:
     """The layouts `read_transformer` returns, from the stored tensors' shapes alone."""
-    return weights.source_layouts("transformer", shapes, lambda name: path_of(name, len(shapes[name])),
-                                  ("params",))
+    return weights.source_layouts("transformer", shapes, functools.partial(parameter_at, routes), ("params",))
 
 
 def component_tensors(

@@ -347,14 +347,19 @@ def assert_layout_tensors(layouts, variables, tensors, prefix: str) -> None:
         {layout.name.removeprefix(prefix): layout.export(variables) for layout in layouts}, tensors)
 
 
-def source_transformer(source: Path, name: str, model_class, fields, path) -> tuple:
-    """A Diffusers case's transformer read from its source (`source`/`name`/transformer): the model
-    `fields(config)` builds, its parameters read through `path`, and their layouts."""
-    from dew.interop.diffusion import component_tensors, read_transformer
+def source_transformer(source: Path, name: str, family: str) -> tuple:
+    """A Diffusers case's transformer read from its source (`source`/`name`/transformer): the model its
+    config builds as `family` (`TRANSFORMERS`), which states each field as the source does when it is written
+    back, its parameters and their layouts."""
+    from dew.interop.diffusion import TRANSFORMERS, component_tensors, read_transformer
 
+    published = TRANSFORMERS[family]
     config = json.loads((source / name / "transformer" / "config.json").read_text())
-    model = model_class(**fields(config, dtype="float32"))
-    params, layouts = read_transformer(component_tensors(source / name, "transformer"), path)
+    params, layouts = read_transformer(component_tensors(source / name, "transformer"), published.routes)
+    model = published.fields(config).value
+    written = json.loads(json.dumps(published.config.write(model)))
+    assert written == {key: config[key] if config.get(key) is not None else value
+                       for key, value in written.items()}
     return model, params, layouts
 
 

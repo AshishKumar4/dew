@@ -4,6 +4,7 @@ onto the towers `dew.nn.text_encoders` computes, and `CLIPModel`, both CLIP towe
 metrics call them."""
 
 import functools
+import re
 from collections.abc import Callable, Mapping
 from typing import TypedDict
 
@@ -14,7 +15,21 @@ from flax.typing import Dtype
 
 from dew import _records
 from dew.interop.components import bind_component, component_source
-from dew.interop.config_records import NativeFields, native_fields
+from dew.interop.config_records import NativeFields
+from dew.interop.layouts import (
+    NORMS,
+    SCALE,
+    TABLE,
+    WEIGHT,
+    Route,
+    Table,
+    block_routes,
+    config_fields,
+    modules,
+    parameter_at,
+    same,
+    unplaced,
+)
 from dew.interop.unread import Stored
 from dew.interop.weights import equal
 from dew.nn.kernels.options import owned_program
@@ -41,47 +56,27 @@ def translate_config(hf_config: Mapping[str, object]) -> NativeFields[CLIPTextTr
     4.16 dump of it; the loaded tree is checked against the module afterwards,
     so a config that disagrees with its weights fails there.
     """
-    text = _records.record(hf_config.get("text_config", hf_config), "text_config")
-
-    activation = _records.text(text.get("hidden_act", "quick_gelu"), "hidden_act")
-    eos_token_id = text.get("eos_token_id", 49407)
-    if isinstance(eos_token_id, bool) or not isinstance(eos_token_id, int):
-        raise ValueError(
-            f"eos_token_id {eos_token_id!r} names no single token, so the "
-            "pooled row has no position")
-
-    return native_fields(CLIPTextTransformer)(
-        vocab_size=_records.integer(text["vocab_size"], "vocab_size"),
-        hidden_size=_records.integer(text["hidden_size"], "hidden_size"),
-        intermediate_size=_records.integer(text["intermediate_size"], "intermediate_size"),
-        num_layers=_records.integer(text["num_hidden_layers"], "num_hidden_layers"),
-        num_heads=_records.integer(text["num_attention_heads"], "num_attention_heads"),
-        max_position_embeddings=_records.integer(
-            text["max_position_embeddings"], "max_position_embeddings"
-        ),
-        layer_norm_eps=_records.number(text.get("layer_norm_eps", 1e-5), "layer_norm_eps"),
-        eos_token_id=eos_token_id,
-        activation=activation,
-    )
+    return _TEXT_CONFIG.fields(CLIPTextTransformer, _records.record(
+        hf_config.get("text_config", hf_config), "text_config"))
 
 
 def translate_vision_config(hf_config: Mapping[str, object]) -> NativeFields[CLIPVisionTransformer]:
     """A CLIP config into `CLIPVisionTransformer` fields, read the way
     `translate_config` reads the text ones: from `vision_config` of a full
     config or from a `CLIPVisionConfig` on its own."""
-    vision = _records.record(hf_config.get("vision_config", hf_config), "vision_config")
+    return _VISION_CONFIG.fields(CLIPVisionTransformer, _records.record(
+        hf_config.get("vision_config", hf_config), "vision_config"))
 
-    return native_fields(CLIPVisionTransformer)(
-        hidden_size=_records.integer(vision["hidden_size"], "hidden_size"),
-        intermediate_size=_records.integer(vision["intermediate_size"], "intermediate_size"),
-        num_layers=_records.integer(vision["num_hidden_layers"], "num_hidden_layers"),
-        num_heads=_records.integer(vision["num_attention_heads"], "num_attention_heads"),
-        image_size=_records.integer(vision["image_size"], "image_size"),
-        patch_size=_records.integer(vision["patch_size"], "patch_size"),
-        num_channels=_records.integer(vision.get("num_channels", 3), "num_channels"),
-        layer_norm_eps=_records.number(vision.get("layer_norm_eps", 1e-5), "layer_norm_eps"),
-        activation=_records.text(vision.get("hidden_act", "quick_gelu"), "hidden_act"),
-    )
+
+_CLIP_KEYS = {"num_layers": "num_hidden_layers", "num_heads": "num_attention_heads",
+              "activation": "hidden_act"}
+_TEXT_CONFIG = config_fields(
+    CLIPTextTransformer, "vocab_size", "hidden_size", "intermediate_size", "num_layers", "num_heads",
+    "max_position_embeddings", under=_CLIP_KEYS, layer_norm_eps=1e-5, eos_token_id=49407,
+    activation="quick_gelu")
+_VISION_CONFIG = config_fields(
+    CLIPVisionTransformer, "hidden_size", "intermediate_size", "num_layers", "num_heads", "image_size",
+    "patch_size", under=_CLIP_KEYS, num_channels=3, layer_norm_eps=1e-5, activation="quick_gelu")
 
 
 def translate_clip_config(hf_config: Mapping[str, object]) -> CLIPFields:
@@ -94,124 +89,51 @@ def translate_clip_config(hf_config: Mapping[str, object]) -> CLIPFields:
     }
 
 
-# CLIP's layer names, as `clip_layer`'s decoder block names them.
-_NORMS = {"layer_norm1": "input_layernorm", "layer_norm2": "post_attention_layernorm"}
+CLIP_LAYER_NORMS = {"layer_norm1": "input_layernorm", "layer_norm2": "post_attention_layernorm"}
+CLIP_LAYER_MAPS = {**same("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
+                   "self_attn.out_proj": "self_attn/o_proj", "mlp.fc1": "mlp/up_proj",
+                   "mlp.fc2": "mlp/down_proj"}
+"""A CLIP encoder layer's norms and maps, as `clip_layer`'s decoder block names them (`block_routes`)."""
 
 
-_PROJECTIONS = {"q_proj": "q_proj", "k_proj": "k_proj", "v_proj": "v_proj", "out_proj": "o_proj"}
+def _tower_routes(stored: str, leaf: str, block: str, tables: Mapping[str, str],
+                  norms: Mapping[str, str]) -> Table:
+    """A CLIP tower's names under `stored` and `leaf`: its embedding tables, its norms outside the layers and
+    its encoder's layers. position_ids is a buffer of `arange`, not a parameter."""
+    return Table(unplaced(re.escape(stored) + r"embeddings\.position_ids"),
+                 modules(tables, stored + "embeddings.", leaf, tensors=TABLE),
+                 modules(norms, stored, leaf, tensors=NORMS),
+                 block_routes(CLIP_LAYER_MAPS, CLIP_LAYER_NORMS, prefix=stored + "encoder.layers",
+                              block=leaf + block))
 
 
-_MLP = {"fc1": "up_proj", "fc2": "down_proj"}
+def _text_tower(stored: str, leaf: str = "") -> Table:
+    return _tower_routes(stored, leaf, "layers", same("token_embedding", "position_embedding"),
+                         same("final_layer_norm"))
 
 
-# A tower's tensors outside its encoder layers. The reference spells the
-# vision tower's first norm `pre_layrnorm`.
-_TEXT_TENSORS = {
-    "embeddings.token_embedding.weight": ("token_embedding", "embedding"),
-    "embeddings.position_embedding.weight": ("position_embedding", "embedding"),
-    "final_layer_norm.weight": ("final_layer_norm", "scale"),
-    "final_layer_norm.bias": ("final_layer_norm", "bias"),
-}
+_CLIP_ROUTES = Table(
+    _text_tower("text_model.", "text_model/"),
+    # The reference spells the vision tower's first norm `pre_layrnorm`.
+    _tower_routes("vision_model.", "vision_model/", "blocks", {"position_embedding": "position_table"},
+                  {"pre_layrnorm": "pre_norm", "post_layernorm": "post_norm"}),
+    Route("vision_model.embeddings.class_embedding", "params/vision_model/class_token"),
+    Route("vision_model.embeddings.patch_embedding.weight", "params/vision_model/patch_embed/kernel"),
+    modules(same("text_projection", "visual_projection"), tensors=WEIGHT),
+    # The contrastive temperature, which no forward pass here reads.
+    unplaced("logit_scale"))
+"""A full CLIP checkpoint's tensor names, as the `CLIP` tree holds them."""
 
+clip_path = functools.partial(parameter_at, _CLIP_ROUTES)
+"""One tensor of a full CLIP checkpoint, by its name, into its path in a `CLIP` tree."""
 
-_VISION_TENSORS = {
-    "embeddings.class_embedding": ("class_token",),
-    "embeddings.patch_embedding.weight": ("patch_embed", "kernel"),
-    "embeddings.position_embedding.weight": ("position_table", "embedding"),
-    "pre_layrnorm.weight": ("pre_norm", "scale"),
-    "pre_layrnorm.bias": ("pre_norm", "bias"),
-    "post_layernorm.weight": ("post_norm", "scale"),
-    "post_layernorm.bias": ("post_norm", "bias"),
-}
-
-
-_TOWERS = {"text_model": (_TEXT_TENSORS, "layers"), "vision_model": (_VISION_TENSORS, "blocks")}
-
-
-_HEADS = {
-    "text_projection.weight": ("text_projection", "kernel"),
-    "visual_projection.weight": ("visual_projection", "kernel"),
-}
-
-
-# The tensors of a full checkpoint that are not the text tower's.
-_BESIDE_THE_TEXT_TOWER = ("vision_model.", "visual_projection.", "text_projection.",
-                          "logit_scale")
-
-
-def _encoder_layer_path(parts, root: str, norms: Mapping[str, str] = _NORMS,
-                        projections: Mapping[str, str] = _PROJECTIONS, *,
-                        block: str = "layers") -> tuple[str, ...] | None:
-    """`<root>.layers.N...` into the path of a `clip_layer` (`encoder_layer_routes`), None for any other
-    name, which the family reads or refuses."""
-    found = encoder_layer_routes(root, norms, projections, block=block).read(".".join(parts), {})
-    return None if found is None or found.path is None else found.path[1:]
-
-
-def encoder_layer_routes(root: str, norms: Mapping[str, str] = _NORMS,
-                         projections: Mapping[str, str] = _PROJECTIONS, *, block: str = "layers"):
-    """A `clip_layer`'s names under `<root>.layers.N` both ways (`dew.interop.towers.common.block_routes`):
-    two layer norms, biased attention maps and a biased fc1/fc2 MLP, each source name mapped by `norms`
-    or `projections` (CLIP's by default) or onto the MLP's up and down maps."""
-    return _encoder_layer_routes(root, tuple(norms.items()), tuple(projections.items()), block)
-
-
-@functools.cache
-def _encoder_layer_routes(root: str, norms: tuple[tuple[str, str], ...],
-                          projections: tuple[tuple[str, str], ...], block: str):
-    from dew.interop.towers.common import block_routes
-
-    maps = {**{("self_attn", source): ("self_attn", name) for source, name in projections},
-            **{("mlp", source): ("mlp", name) for source, name in _MLP.items()}}
-    return block_routes(maps, prefix=f"{root}.layers", block=block, norms=dict(norms))
-
-
-def _tower_path(hf_name: str, prefix: str,
-                tensors: Mapping[str, tuple[str, ...]], block: str = "layers") -> tuple[str, ...] | None:
-    """`hf_name`, a tensor of the tower nested under `prefix`, into its path in
-    that tower's tree.
-
-    None means the tensor has no place in the tree: position_ids is a buffer
-    of `arange`, not a parameter. A name the map cannot explain raises
-    ValueError, so an unfamiliar checkpoint fails here with the tensor name.
-    """
-    name = hf_name.removeprefix(prefix)
-    if name == "embeddings.position_ids":
-        return None
-    path = tensors.get(name) or _encoder_layer_path(name.split("."), "encoder", block=block)
-    if path is None:
-        raise ValueError(f"unknown tensor name {hf_name!r}")
-    return path
-
-
-def _text_path(hf_name: str) -> tuple[str, ...] | None:
-    """One HF tensor name into its path in a `CLIPTextTransformer` tree.
-
-    A full CLIP checkpoint nests the tower under text_model and carries the
-    vision tower and the projection heads beside it, none of which is part of
-    what a diffusion model conditions on; a checkpoint of the tower alone has
-    neither the prefix nor the rest.
-    """
-    if hf_name.startswith(_BESIDE_THE_TEXT_TOWER):
-        return None
-    return _tower_path(hf_name, "text_model.", _TEXT_TENSORS)
-
-
-def _clip_path(hf_name: str) -> tuple[str, ...] | None:
-    """One HF tensor name of a full checkpoint into its path in a `CLIP` tree.
-
-    The logit scale is the contrastive temperature, which no forward pass here
-    reads.
-    """
-    for tower, (tensors, block) in _TOWERS.items():
-        if hf_name.startswith(tower + "."):
-            path = _tower_path(hf_name, tower + ".", tensors, block)
-            return None if path is None else (tower, *path)
-    if hf_name in _HEADS:
-        return _HEADS[hf_name]
-    if hf_name == "logit_scale":
-        return None
-    raise ValueError(f"unknown tensor name {hf_name!r}")
+text_path = functools.partial(parameter_at, Table(
+    unplaced(r"(?:vision_model|visual_projection|text_projection)\..+|logit_scale"),
+    _text_tower("text_model."), _text_tower("")))
+"""One tensor of a CLIP checkpoint, by its name, into its path in a `CLIPTextTransformer` tree. A full
+checkpoint nests the tower under text_model and carries the vision tower and the projection heads beside it,
+none of which is part of what a diffusion model conditions on; a checkpoint of the tower alone has neither
+the prefix nor the rest."""
 
 
 def bind_text_tower[Tower: nn.Module](
@@ -273,7 +195,7 @@ class CLIPModel:
             projection_dim=config["projection_dim"], dtype=dtype)
         vision = config["vision"].value
         bound, _, _, _ = bind_component(
-            directory, "clip", stored_config, module, lambda name, rank: _clip_path(name),
+            directory, "clip", stored_config, module, lambda name, rank: clip_path(name),
             lambda bound: cls(module, {"params": jax.tree.map(jnp.asarray, bound)}, config),
             prefix=(), param_dtype=param_dtype, inputs=(
                 jax.ShapeDtypeStruct(
@@ -293,70 +215,45 @@ class CLIPModel:
 def translate_t5_config(hf_config: Mapping[str, object]) -> NativeFields[T5EncoderTransformer]:
     """A T5 or UMT5 config into `T5EncoderTransformer` fields; a `umt5`
     model gives every layer its own relative bias."""
-    return native_fields(T5EncoderTransformer)(
-        vocab_size=_records.integer(hf_config["vocab_size"], "vocab_size"),
-        d_model=_records.integer(hf_config["d_model"], "d_model"),
-        d_ff=_records.integer(hf_config["d_ff"], "d_ff"),
-        num_layers=_records.integer(hf_config["num_layers"], "num_layers"),
-        num_heads=_records.integer(hf_config["num_heads"], "num_heads"),
-        head_dim=_records.integer(hf_config["d_kv"], "d_kv"),
-        num_buckets=_records.integer(hf_config.get("relative_attention_num_buckets", 32),
-                            "relative_attention_num_buckets"),
-        max_distance=_records.integer(hf_config.get("relative_attention_max_distance", 128),
-                             "relative_attention_max_distance"),
-        feed_forward_proj=_records.text(hf_config.get("feed_forward_proj", "relu"), "feed_forward_proj"),
-        dropout_rate=_records.number(hf_config.get("dropout_rate", 0.0), "dropout_rate"),
-        layer_norm_epsilon=_records.number(hf_config.get("layer_norm_epsilon", 1e-6), "layer_norm_epsilon"),
-        per_layer_bias=hf_config.get("model_type") == "umt5",
-    )
+    fields = _T5_CONFIG.fields(T5EncoderTransformer, hf_config)
+    fields["per_layer_bias"] = hf_config.get("model_type") == "umt5"
+    return fields
+
+
+_T5_CONFIG = config_fields(
+    T5EncoderTransformer, "vocab_size", "d_model", "d_ff", "num_layers", "num_heads", "head_dim",
+    under={"head_dim": "d_kv", "num_buckets": "relative_attention_num_buckets",
+           "max_distance": "relative_attention_max_distance"},
+    num_buckets=32, max_distance=128, feed_forward_proj="relu", dropout_rate=0.0, layer_norm_epsilon=1e-6)
 
 
 # The names a published T5 stores its one tied token embedding under.
 _T5_EMBEDDING = ("shared.weight", "encoder.embed_tokens.weight")
 
 
-_T5_PROJECTIONS = {"q": "q_proj", "k": "k_proj", "v": "v_proj", "o": "o_proj"}
+_T5_LAYER = "encoder.block.{index}.layer."
 
 
-# T5's feed-forward maps as the decoder block's `GatedMLP` names them.
-_T5_WIDTHS = {"wi": "up_proj", "wi_0": "gate_proj", "wi_1": "up_proj", "wo": "down_proj"}
-
-
-def _t5_path(hf_name: str) -> tuple[str, ...] | None:
-    """One HF T5 tensor name into its path in a `T5EncoderTransformer` tree.
-
-    The token embedding and the encoder blocks map. A published T5 ties its
-    embedding and stores it as `shared.weight`, as `encoder.embed_tokens.
-    weight`, or as both: all of them are the one native embedding, so both
-    names map to it and both are bound for export, and `t5_embedding` checks
-    that a file carrying two copies carries the same one. The decoder and the
-    lm_head are not this tower and come back as None; any other name raises
-    ValueError with the tensor name. A block's relative position table is the
-    stack's table of that index.
-    """
-    if hf_name in _T5_EMBEDDING:
-        return ("embed_tokens", "embedding")
-    if hf_name == "encoder.final_layer_norm.weight":
-        return ("final_layer_norm", "scale")
-    if hf_name.startswith(("decoder.", "lm_head.")):
-        return None
-    parts = hf_name.split(".")
-    if len(parts) >= 3 and parts[:2] == ["encoder", "block"] and parts[2].isdigit():
-        layer = ["layers_" + parts[2]]
-        rest = parts[3:]
-        if rest[:2] == ["layer", "0"] and rest[2] == "SelfAttention":
-            if len(rest) == 5 and rest[3] in _T5_PROJECTIONS:
-                return (*layer, "self_attn", _T5_PROJECTIONS[rest[3]], "kernel")
-            if rest[3:] == ["relative_attention_bias", "weight"]:
-                return (f"relative_attention_bias_{parts[2]}", "embedding")
-        elif rest[:2] == ["layer", "0"] and rest[2] == "layer_norm" and len(rest) == 4:
-            return (*layer, "input_layernorm", "scale")
-        elif rest[:2] == ["layer", "1"] and rest[2] in ("DenseReluDense", "DenseGatedGeluDense"):
-            if len(rest) == 5 and rest[3] in _T5_WIDTHS:
-                return (*layer, "mlp", _T5_WIDTHS[rest[3]], "kernel")
-        elif rest[:2] == ["layer", "1"] and rest[2] == "layer_norm" and len(rest) == 4:
-            return (*layer, "post_attention_layernorm", "scale")
-    raise ValueError(f"unknown tensor name {hf_name!r}")
+t5_path = functools.partial(parameter_at, Table(
+    # The decoder and the lm_head are not this tower.
+    unplaced(r"(?:decoder|lm_head)\..+"),
+    *(Route(name, "params/embed_tokens/embedding") for name in _T5_EMBEDDING),
+    modules({"encoder.final_layer_norm": "final_layer_norm"}, tensors=SCALE),
+    modules({f"0.SelfAttention.{name}": f"self_attn/{name}_proj" for name in "qkvo"}, _T5_LAYER,
+            "layers_{index}/", tensors=WEIGHT),
+    modules({"0.layer_norm": "input_layernorm", "1.layer_norm": "post_attention_layernorm"}, _T5_LAYER,
+            "layers_{index}/", tensors=SCALE),
+    # T5's feed-forward maps as the decoder block's `GatedMLP` names them, gated or not.
+    *(modules(maps, f"{_T5_LAYER}1.{dense}.", "layers_{index}/mlp/", tensors=WEIGHT)
+      for dense in ("DenseReluDense", "DenseGatedGeluDense")
+      for maps in ({"wi": "up_proj", "wo": "down_proj"}, {"wi_0": "gate_proj", "wi_1": "up_proj"})),
+    Route(_T5_LAYER + "0.SelfAttention.relative_attention_bias.weight",
+          "params/relative_attention_bias_{index}/embedding")))
+"""One tensor of a T5 checkpoint, by its name, into its path in a `T5EncoderTransformer` tree. A published T5
+ties its embedding and stores it as `shared.weight`, as `encoder.embed_tokens.weight`, or as both: all of
+them are the one native embedding, so both names map to it and both are bound for export, and `t5_embedding`
+checks that a file carrying two copies carries the same one. A block's relative position table is the
+stack's table of that index."""
 
 
 def t5_embedding(hf_tensors: Mapping[str, Stored]) -> None:
@@ -374,5 +271,3 @@ def t5_embedding(hf_tensors: Mapping[str, Stored]) -> None:
     if len(present) == 2 and not equal(hf_tensors[present[0]], hf_tensors[present[1]]):
         raise ValueError(f"{present[0]} and {present[1]} are one tied embedding, and this "
                          f"checkpoint's two copies differ")
-
-

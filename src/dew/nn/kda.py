@@ -234,7 +234,7 @@ class KimiDeltaAttention(nn.Module):
         # Not fusing, the decode step selects (and reports) its own route (`decode_delta_rule`).
         if steps_tokens and fusing and decode_kernel(
                 jax.ShapeDtypeStruct((B, self.num_heads, self.head_dim, self.head_dim), wide),
-                groups=self.num_heads, fuses=True, hooks=KEY_STEP) == 'fused':
+                groups=self.num_heads, fuses=True, tokens=S, hooks=KEY_STEP) == 'fused':
             token = self._fused_token(taps, projected.dtype)
 
         def split(part):

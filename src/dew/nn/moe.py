@@ -1317,9 +1317,10 @@ class ExpertLinear(nn.Module):
         """The bank (`kept_slices.StackedLeaf`)."""
         return self.kernel
 
-    def slice_axes(self) -> LogicalAxes | None:
-        """The axes of the experts an adapter trains whole (`kept_slices.StackedLeaf`): a batch of the bank's
-        matrices no mesh axis splits (`groups`), which its dispatch reads whole on every device."""
+    def slice_axes(self, count: int) -> LogicalAxes | None:
+        """The axes of the `count` experts an adapter trains whole (`kept_slices.StackedLeaf`): a batch of the
+        bank's matrices no mesh axis splits (`groups`), which its dispatch reads whole on every device."""
+        del count  # A batch of matrices whatever its count.
         return ('groups', *self.kernel_axes[1:]) if self.kernel_axes else None
 
     def kept(self) -> Kept | None:
@@ -1681,18 +1682,25 @@ def _dispatched[Parameters](
     whole = all(mesh.shape[axis] == 1 for entry in tokens[:-1] for axis in mesh_axes(entry))
     counted = sizes if not exchanging and whole else None
 
+    # The axes splitting the routed rows, a pipeline's stage none of them (its stages run other layers).
+    rows_axes = tuple(sorted(manual - {STAGE_AXIS}))
+
     def body(x, indices, parameters, input_weights, initial, sizes):
         specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
         leaves = jax.tree.leaves(parameters, is_leaf=_layered)
-        projected, observed = inner(
-            x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
-                                           [_read_parameter(*leaf) for leaf in
-                                            zip(leaves, specs, reads, owned, strict=True)]),
-            input_weights, **({} if sizes is None else {"sizes": sizes}),
-            **({} if initial is None else {"initial": initial}))
-        # The largest magnitudes over every device's rows, each stage's its own (a pipeline's stages run
-        # other layers).
-        return projected, jax.lax.pmax(observed, tuple(sorted(manual - {STAGE_AXIS})))
+        # A device sorting its own rows projects them once (`_sorted_locally`), so its products quantize under
+        # the whole layer's current scales, their peaks taken over the rows' axes inside each product
+        # (`projections.rows_split_over`); an exchange's rounds, as many as each group's routing takes, state
+        # none.
+        with projections.rows_split_over(() if exchanging else rows_axes):
+            projected, observed = inner(
+                x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
+                                               [_read_parameter(*leaf) for leaf in
+                                                zip(leaves, specs, reads, owned, strict=True)]),
+                input_weights, **({} if sizes is None else {"sizes": sizes}),
+                **({} if initial is None else {"initial": initial}))
+        # The largest magnitudes over every device's rows.
+        return projected, jax.lax.pmax(observed, rows_axes)
 
     weighted, counts = None if input_weights is None else routing, None if counted is None else P()
     # The initial term lies as the tokens do, each device's own rows' (`_sorted_locally`'s combine).

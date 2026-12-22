@@ -25,7 +25,7 @@ def mode_served_refusals(args) -> dict:
     from dew.communicators import CommunicatorRoom
     from dew.decision import Budget, ConfidenceExit
     from dew.decision.task import PassTokens
-    from dew.decision.walking import _Walk, admitted_passes
+    from dew.decision.walking import _Walk, admitted_shares
     from dew.distributed.placement import allocated_bytes
     from dew.inference import Engine
     from dew.inference.scoring import ScoringServer
@@ -96,9 +96,10 @@ def mode_served_refusals(args) -> dict:
             raise CommunicatorRoom("no capacity", {0: 1}, {0: 0})
         return (fixed,)
 
-    assert admitted_passes(mesh, [attempted]) == [False]
+    assert admitted_shares(mesh, [attempted]) == [None]
     assert not project.keeps()
-    assert admitted_passes(mesh, [lambda: (project(request),)]) == [True]
+    [share] = admitted_shares(mesh, [lambda: (project(request),)])
+    assert share is not None and share >= 1
     assert project.keeps()
     return {"scoring": scoring, "compiled": compiled.count}
 

@@ -407,6 +407,22 @@ class _Masking(NamedTuple):
     each query's own, the keys it reads alone in their slots' order (a QSA call's kept keys, `_gathered`),
     which its decode route reads as a cache's lengths, a query a row."""
 
+    def within(self, slots: int) -> _Masking:
+        """A cached call over its cache's first `slots` slots alone, where its rows' keys lie
+        (`kv_cache.reaching`), its keys, values and every operand of a slot's cut there: a selection written
+        out as a mask over those slots is of the keys beside it."""
+        if self.key.shape[-3] <= slots:
+            return self
+
+        def cut(x):
+            return None if x is None else x[..., :slots]
+
+        documents = (self.documents._replace(key=cut(self.documents.key))
+                     if isinstance(self.documents, CrossDocuments) else self.documents)
+        return self._replace(key=self.key[:, :slots], value=self.value[:, :slots], mask=cut(self.mask),
+                             cursor=cut(self.cursor), documents=documents, key_places=cut(self.key_places),
+                             valid=cut(self.valid), groups=_Groups(*map(cut, self.groups)))
+
 
 ATTENTION_AXES: dict[str, LogicalAxes] = {
     "q_proj": ("embed", "heads"),
@@ -823,9 +839,22 @@ class CausalSelfAttention(nn.Module):
         rows took a launch a norm beside it. Where a mesh axis splits the heads, each side's statistics are
         its own shards' heads': the partitioner replicates a concatenate's own dimension, which gathered
         every head of the token a layer."""
+        from dew.nn.kernels.norm_swiglu import rms_kernel
+
         q_weight, k_weight = (norm.weight(self.ctx.head_dim) for norm in (self.q_norm, self.k_norm))
         read, kept_rows = self.q_norm.rows(query.dtype, q_weight), self.k_norm.rows(key.dtype, k_weight)
-        if read is None or kept_rows is None or read.epsilon != kept_rows.epsilon:
+        # The joined reduction is a decoding token's norm route, but where a run or a norm names the norm's
+        # kernel (`dew.kernels.use(rms_norm=...)`, a norm's `implementation`) and it takes either side: each
+        # norm then runs its own call (row 19397: the named kernel was passed over).
+        def taken(rows, heads, weight, axes) -> bool:
+            return rms_kernel(rows.implementation, heads, weight, heads.dtype, fp32_statistics=True,
+                              axes=axes) != 'xla'
+
+        named = (generation.kernel_named(generation.Choice.RMS_NORM) not in (None, 'xla')
+                 or any(rows.implementation not in ('auto', 'xla') for rows in (read, kept_rows) if rows))
+        if (read is None or kept_rows is None or read.epsilon != kept_rows.epsilon
+                or (named and (taken(read, query, q_weight, HEADS)
+                               or taken(kept_rows, key, k_weight, KV_HEADS)))):
             return self.q_norm(query, axes=HEADS), self.k_norm(key, axes=KV_HEADS)
         if _splits_heads(query, HEADS) or _splits_heads(key, KV_HEADS):
             of_query, of_key = (rms_statistics(heads, read.epsilon)[1] for heads in (query, key))
@@ -1564,6 +1593,13 @@ class CausalSelfAttention(nn.Module):
                             kept=x.size * x.dtype.itemsize)
             return masking._replace(runs=bits)
 
+        # The call as it came where every window is visible: its decode route tells its mask by identity
+        # (`_attended`).
+        whole = masking
+        if store is not None:
+            # A selection written out as a mask (a layer some interceptor watches, an adapter's; one whose
+            # weights are observed or biased), as wide as the slots its keys are read at.
+            masking = masking.within(keys.shape[1])
         groups = masking.groups
         visible = dense_visibility(masking.mask, masking.documents, masking.causal, masking.window,
                                    masking.valid, masking.runs, places, masking.key_places, S, keys.shape[1],
@@ -1572,7 +1608,7 @@ class CausalSelfAttention(nn.Module):
         visible = jnp.broadcast_to(visible, (B, 1, S, keys.shape[1]))[:, 0]
         selected = qsa_selection(self.qsa, query, keys, visible, turn, self.indexer)
         if all_visible:
-            return masking
+            return whole
         kernel = self._mask_kernel(masking.query, masking.key, decode)
         return masking._replace(mask=selected[:, None], causal=False, window=None, documents=None,
                                 max_segments=None, valid=None, runs=None, groups=_Groups(), cursor=None,
@@ -1661,7 +1697,7 @@ class CausalSelfAttention(nn.Module):
         assert self.qsa is not None
         if queries == 1:
             return masking.mask is masking.cursor and masking.valid is None
-        return self._ordinary(masking) and queries * self._kept_keys <= self.ctx.max_seq_len
+        return self._ordinary(masking) and queries * self._kept_keys <= masking.key.shape[-3]
 
     @property
     def _kept_keys(self) -> int:
@@ -1713,7 +1749,8 @@ class CausalSelfAttention(nn.Module):
             seen = jnp.broadcast_to(masking.mask[..., :capacity], (B, 1, 1, capacity))[:, 0, 0]
         else:
             assert masking.valid is not None
-            seen = filled_slots(jnp.max(places, axis=1) + 1, capacity) & jnp.asarray(masking.valid, bool)
+            seen = (filled_slots(jnp.max(places, axis=1) + 1, capacity)
+                    & jnp.asarray(masking.valid, bool)[:, :capacity])
         # A document's id its first slot past zero, a key no query sees none's.
         key_docs = jnp.where(seen, firsts + 1, 0)
         query_docs = jnp.where(places >= 0, own + 1, 0)
@@ -1728,7 +1765,7 @@ class CausalSelfAttention(nn.Module):
             return masking._replace(key=key, value=value, causal=False, window=None, mask=None,
                                     documents=None, max_segments=None, cursor=None, starts=None,
                                     groups=_Groups(), valid=None, runs=None, query_places=None, reads=reads)
-        bits = seen_bits(windows, chosen, tail, places, key_docs, query_docs)
+        bits = seen_bits(windows, chosen, tail, places, key_docs, query_docs).over(masking.key.shape[-3])
         return masking._replace(runs=bits, causal=False, window=None, mask=None, documents=None,
                                 max_segments=None, valid=None, cursor=None, starts=None, groups=_Groups(),
                                 query_places=None)
@@ -1746,6 +1783,7 @@ class CausalSelfAttention(nn.Module):
         starts = store.entries(INDEX_STARTS)
         filled = filled_slots(jnp.max(append.positions, axis=1) + 1, starts.shape[1])
         bits = piece_bits(self.qsa, query, blocks, firsts, append.positions, starts, filled, self.indexer)
+        bits = bits.over(masking.key.shape[-3])
         return masking._replace(runs=bits, causal=False, window=None, mask=None, documents=None,
                                 max_segments=None, valid=None, cursor=None, starts=None, groups=_Groups(),
                                 query_places=None)

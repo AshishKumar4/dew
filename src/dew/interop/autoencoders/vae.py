@@ -8,11 +8,17 @@ import os
 from pathlib import Path
 
 import numpy as np
+from jax.typing import DTypeLike
 
+from dew.batch import Variables
 from dew.interop.layouts import Renames, renamed
 from dew.interop.weights import indexed_path, stored_shape
+from dew.nn.autoencoders.api import AutoEncoder
+from dew.nn.autoencoders.kl import AutoencoderKL
+from dew.nn.autoencoders.sd_vae import StableDiffusionVAE
 
-from .common import check_class
+from .common import PublishedAutoencoder, check_class
+from .kl import kl_fields, latent_scaling
 
 _log = logging.getLogger(__name__)
 
@@ -222,3 +228,25 @@ def _torch_name(path: tuple[str, ...]) -> str:
     module = renamed(".".join(tokens), _VAE_ATTENTION, export=True)
     return f"{module}.{'bias' if leaf == 'bias' else 'weight'}"
 
+
+def _wrapped(model: AutoencoderKL, params: Variables, config: dict) -> StableDiffusionVAE:
+    shift, scale = latent_scaling(config)
+    return StableDiffusionVAE(model, params, dtype=model.dtype, latent_shift=shift, latent_scale=scale)
+
+
+load_kl_vae = PublishedAutoencoder(PUBLISHED, kl_fields, _vae_path, _wrapped, StableDiffusionVAE,
+                                   nameless=True)
+"""Loads a pipeline's AutoencoderKL from its torch safetensors."""
+
+
+def standalone_kl(name_or_dir: str, compute: DTypeLike, *, revision: str = "bf16",
+                  params: Variables | None = None) -> AutoEncoder:
+    """A standalone AutoencoderKL, read where its repo or directory holds it, the SD1-era flax layouts on
+    their own revisions included (`located_vae`, `revision` as it reads it). Those flax params keep the dtype
+    their branch stores (bf16 on `bf16`), the tree this module's is, their layouts written back as the torch
+    names (`flax_vae`)."""
+    directory, config, weights = located_vae(name_or_dir, revision, params=params)
+    shapes = None
+    if weights == FLAX_WEIGHTS and params is None:
+        params, shapes = flax_vae(directory / FLAX_WEIGHTS)
+    return load_kl_vae.bound(directory, config, compute, params=params, shapes=shapes)[0]

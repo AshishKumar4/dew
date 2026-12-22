@@ -793,6 +793,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
         if supported:
             assert linear.decode_kernel(state64, groups=2, fuses=True) == "rime"
             assert linear.decode_kernel(state64, groups=2, fuses=False) == "rime"
+            assert linear.decode_kernel(state64, groups=2, fuses=True, tokens=4) != "rime"
         else:
             assert linear.decode_kernel(state64, groups=2, fuses=True) == "xla"
 
@@ -834,6 +835,20 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
             if active is not None:
                 np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
                 np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
+
+        state_only = recurrence.Step(
+            state, query=query[:, None], key=key_t[:, None], value=value[:, None],
+            log_decay=log_g[:, None], beta=beta[:, None])
+        lowered_fold = jax.jit(
+            lambda op: recurrence.steps(hooks, op, last=True, outputs=False)).lower(state_only)
+        assert "recurrence_step" not in {call.name for call in kernel_calls(lowered_fold)}
+        fold_out, _, fold_state = recurrence.steps(hooks, state_only, last=True, outputs=False)
+        assert fold_out is None
+        _, _, ref_fold = recurrence.step_reference(
+            hooks, recurrence.Step(state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta))
+        assert_rows_near(
+            np.asarray(fold_state, np.float32), np.asarray(ref_fold, np.float32),
+            "fold_state", scaled=2e-2)
 
     lanes = jax.random.normal(jax.random.fold_in(prng, 6), (4, 2, 8, 32), jnp.bfloat16)
     mixing = jax.nn.softmax(
