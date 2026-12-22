@@ -797,13 +797,13 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
 
     objective, layout, table = trained_engram_run()
     made = {"adamw": AdamW(weight_decay=0.1), "muon": Muon(weight_decay=0.1, adam_weight_decay=0.1)}[spec]
-    mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
+    mesh, optimizer = MeshSpec(fsdp=5).build(jax.devices()[:5]), OptimConfig(optimizer=made, lr=0.05, clip=0.5)
 
     @functools.cache
     def trainer(placed: str, wide: bool) -> Trainer:
         model = float64_twin(objective.model) if wide else objective.model
         return Trainer(LMObjective(model, 7, variables=objective.held_variables(), ema_decay=None),
-                       OptimConfig(optimizer=made, lr=0.05, clip=0.5), key=jax.random.key(3), mesh=mesh,
+                       optimizer.build(3), key=jax.random.key(3), mesh=mesh,
                        accumulation=accumulation, checkpoints=None, tracker=None,
                        advanced=TrainerAdvanced(layout={"host": layout, "device": DEVICE}[placed],
                                                 param_dtype="float64" if wide else None))
