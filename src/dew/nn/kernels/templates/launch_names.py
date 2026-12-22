@@ -336,11 +336,13 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
     if not carried:
         read_launch()
     traced = f"{identity if body is None else body}|{part!r}|{form!r}"
-    unstated = pending.context is None and pending.stated
-    own = _digest(f"{traced}|unstated" if unstated else traced)
+    context = pending.context
+    unstated = context is None and pending.stated
+    payload = None if context is None else f"{traced}|{context!r}"
+    own = _digest(f"{traced}|unstated" if unstated else traced if payload is None else payload)
     took = launch_name(kernel, own)
-    stated = None if pending.context is None or not pending.stated else (
-        hashlib.sha256(f"{traced}|{kernel}|{pending.context!r}".encode()).hexdigest(), provenance)
+    stated = None if payload is None or not pending.stated else (
+        hashlib.sha256(f"{kernel}|{payload}".encode()).hexdigest(), provenance)
     with _GUARD:
         launch = _LAUNCHES[digest]
         if model is not None:
@@ -348,7 +350,7 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
         if pending.hooked:
             pending.provisional.add(took)
         if not unstated:
-            kernel_names.state(took, stated, pending.context)
+            kernel_names.state(took, stated, context)
         # The kernel's identity names its launch too (`traced`), for a reader holding its name alone, in the
         # mode it traced in; a body's name its body (`held_body`), one identity whichever launch named it.
         _LAUNCHES.setdefault(own, dataclasses.replace(launch, reverse=pending.reverse,

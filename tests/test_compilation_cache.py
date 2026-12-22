@@ -140,8 +140,9 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     keeps each Pallas Mosaic GPU lowering beside its programs, as Dew's own directory does: a second program
     of the process and a second process read the kernel's lowering back rather than lowering it again,
     where it lowered every kernel again in every program and process. Kept by the kernel's whole identity
-    (`kept_lowerings.Keyed`): another matmul precision's kernels, named alike, read none, and a process
-    under both serves neither; a torn entry reads as none, replaced, never removed."""
+    (`kept_lowerings.Keyed`): another matmul precision's kernels take a distinct context-keyed name, so both
+    precisions keep lowering-cache reuse in the same process (19539); a torn entry reads as none, replaced,
+    never removed."""
     from process_support import fresh
 
     def lowered(precisions: str, cache: str = "theirs") -> list[dict]:
@@ -160,8 +161,13 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
         entry.write_bytes(b"torn")
     (torn,) = lowered("default")
     assert torn.get("miss") and not torn.get("hit") and all(entry.exists() for entry in entries)
-    both = lowered("default,highest,default", cache="both")
-    assert all(program.get("unkeyed") and not program.get("hit") for program in both[1:]), both
+    # Distinct portable contexts (e.g. default vs highest matmul precision) take distinct names keyed by
+    # their full portable context, preserving lowering-cache reuse for both in the same process (19539).
+    both = lowered("default,highest,default,highest", cache="both")
+    assert both[0].get("miss") and not both[0].get("hit"), both
+    assert both[1].get("miss") and not both[1].get("hit"), both
+    assert both[2].get("hit") and not both[2].get("miss"), both
+    assert both[3].get("hit") and not both[3].get("miss"), both
     # An unstated (opaque context) trace neither inherits an existing portable entry by name nor poisons the
     # portable name for later traces: each unstated lowering keys by its own portable body instead (19511).
     mixed = lowered("default,highest:opaque,default,highest:opaque", cache="unstated")
