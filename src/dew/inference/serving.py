@@ -2273,6 +2273,9 @@ def _served_layout(model: nn.Module, kv_cache: KVCache | None,
         if not isinstance(model, Layered):
             raise ValueError(f"{type(model).__name__} declares no kv_cache layout to replace")
         model = model.with_kv_cache(kv_cache)
+    if isinstance(model, Layered):
+        # A row holds one request's tokens, one document (`KVCache.documents`).
+        model = model.with_kv_cache(dataclasses.replace(model.kv_cache, documents=False))
     layout = model.kv_cache if isinstance(model, Layered) else KVCache()
     rounded = _rounded(capacity, ceiling, layout.page_size)
     if rounded < capacity:

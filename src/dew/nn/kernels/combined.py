@@ -71,15 +71,13 @@ def weighted(rows: jax.Array, table: jax.Array, weights: jax.Array, initial: jax
 
 def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | None = None) -> jax.Array:
     """Each token's slots `[..., top_k, width]` weighed by their `weights` `[..., top_k]` and summed over the
-    slots after its `initial` `[..., width]` where given (the sum's first term, as the routed sums' launch
-    starts from it), in at least fp32 (the weights' and the initial's dtype where wider), rounded once to the
-    slots' dtype: an expert dispatch's combine, a device's own slots' (`weighted`) and an exchange's landed
-    back (`moe._dispatched`)."""
+    slots, its `initial` `[..., width]` where given a term of the same sum, in at least fp32 (the weights' and
+    the initial's dtype where wider), rounded once to the slots' dtype: an expert dispatch's combine, a
+    device's own slots' (`weighted`) and an exchange's landed back (`moe._dispatched`). The initial joins the
+    reduction's output, where XLA forms it: joined to the terms before it, it had them all written out."""
     wide = at_least_fp32(slots.dtype, weights.dtype, *(() if initial is None else (initial.dtype,)))
-    terms = slots.astype(wide) * weights.astype(wide)[..., None]
-    if initial is not None:
-        terms = jnp.concatenate([initial.astype(wide)[..., None, :], terms], axis=-2)
-    return jnp.sum(terms, axis=-2).astype(slots.dtype)
+    summed = jnp.sum(slots.astype(wide) * weights.astype(wide)[..., None], axis=-2)
+    return (summed if initial is None else initial.astype(wide) + summed).astype(slots.dtype)
 
 
 def scaled(rows: jax.Array, scales: jax.Array, dtype=None) -> jax.Array:

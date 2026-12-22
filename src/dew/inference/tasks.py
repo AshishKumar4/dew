@@ -79,7 +79,7 @@ from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_to
 from dew.nn.kernels import generation
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
-from dew.nn.projections import packed_like, packed_owned, staged_owned, training_split
+from dew.nn.projections import packed_beside, packed_like, packed_owned, staged_owned, training_split
 from dew.nn.protocols import (
     Bounded,
     CacheCapacity,
@@ -1729,8 +1729,10 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     borrowed store already on the devices (a jitted init's) keeps every array its caller holds: its runs'
     banks are the returned store's own, beside the rows they stack, a copy that each scanned step otherwise
     made and dropped again (row 14305), no more memory than one such step held, now held as long as the
-    returned store (a task's `placed`); its other leaves are read where they lie. A server reloaded with a
-    caller's layers stacks banks of its own (`Server.reload`), beside a task's that a caller keeps. A store
+    returned store (a task's `placed`); the projections of its layers held apart pack so too
+    (`projections.packed_beside`), as each call packed them; its other leaves are read where they lie. A
+    server reloaded with a caller's layers stacks banks of its own (`Server.reload`), beside a task's that a
+    caller keeps. A store
     that holds its runs stacked already (a load's, `projections.staged_owned`; a trainer's), a tree split
     for training (`projections.training_split`) and a store any of whose leaves its layout keeps in host
     memory (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied, and
@@ -1745,7 +1747,9 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     if on_host(stored):
         return held(stored)
     scanned = scanned_store(model, stored)
-    return held(stored if scanned is stored else packed_owned(model, scanned, banks=True))
+    if scanned is not stored:
+        scanned = packed_owned(model, scanned, banks=True)
+    return held(packed_beside(model, scanned))
 
 
 def held(variables: Variables) -> Variables:
