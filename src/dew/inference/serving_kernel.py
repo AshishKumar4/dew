@@ -1275,10 +1275,9 @@ def _restored(resident: Slots, carried: Slots, states: Variables, slots: jax.Arr
     state = joined(resident, carried)
     rows = _rows_set(prefix_rows(state.decoder), slots, states, entries)
     # A leaf the store keeps none of stays the slots'.
-    cache = jax.tree.map(lambda leaf, row: leaf if row is None else row, state.decoder.cache,
-                         rows.pop("cache"))
+    cache = jax.tree.map(lambda leaf, row: leaf if row is None else row, state.decoder.cache, rows["cache"])
     return split_donated(dataclasses.replace(
-        state, decoder=dataclasses.replace(state.decoder, cache=cache, **rows)))
+        state, decoder=dataclasses.replace(state.decoder, **{**rows, "cache": cache})))
 
 
 def _captured(states: Variables, resident: Slots, carried: Slots, slots: jax.Array,
