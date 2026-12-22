@@ -40,8 +40,8 @@ SELECTING = {
     "qsa-watched": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 32,
                                       "indexer_compress_ratio": 2}, {}),
     "qsa-alibi": ("qsa_attention", {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 16,
-                                    "indexer_compress_ratio": 2},
-                  {"position_embedding": "alibi", "num_nextn_predict_layers": 0}),
+                                    "indexer_compress_ratio": 2, "alibi": True},
+                  {"num_nextn_predict_layers": 0}),
 }
 """Each mixer that selects among its cached keys by an indexer's own: its fields, and its decoder's. The
 k-pool keeps more pools than 32 slots hold, and six of QSA's queries more keys than a cache of 96; the
