@@ -57,6 +57,26 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   both, and the prompt's drafting state is seeded from that forward as its own prefill seeds it. The row
   draws its first block an iteration later. A model whose layers take no mixed step keeps the two forwards
   (`Server.mixed_refusal`).
+- A server over a mesh whose devices hold several groups of rows prefills its prompts in the forward its rows
+  decode in, as one group's server does, and so takes `chunk` over a dense cache there, which it refused.
+- An admitting step reads its rows' caches up to the slots they hold, as a decoding step does, where a prompt
+  in pieces copied its row's whole capacity of keys and values for each piece.
+- `Server.prepare` takes prompts as well as their lengths, compiles what a step admitting prompts of image
+  groups, of block groups or of both runs, and compiles a `prefill_mesh`'s prefills without running any. A pool
+  that grows behind the steps compiles the steps its waiting prompts need too.
+- `Server.from_task(prefill_mesh=...)` serves paged caches, reused prefixes and prompts in pieces, sampled or
+  speculative, where it took only whole prompts over a dense cache: a piece is lent what its row holds on the
+  decoding mesh and hands back the pages it wrote.
+- A server never launches an admission it knows its devices have no room for: it reads the room at each one,
+  cuts prompts down to a token, and fails a request whose piece fits nowhere with a `MemoryError`.
+- An admitting step of speculative rows feeds each row as few tokens as its deepest row drafts by, as the
+  steps between do, and pieces of a prompt run as short as `chunk` asks.
+- A speculative row that drafts less than the row beside it draws its next token by a chain that sees it still
+  drawing: a grammar, a penalty or a forced token was dropped there.
+- `Server.reload` places the new weights on every mesh before it serves any of them, so a reload that fails
+  leaves the server as it was; and `Server.prepare` waits for what compiles behind the steps before it compiles.
+- A loop whose passes read their residuals leaves a layer's lookup table in host memory, as other forwards do,
+  where each pass brought the table to the device whole.
 - `Layout.host_parameters` may name a lookup table inside a layer (an n-gram or per-layer embedding's) on its
   own: the table stays in host memory, the host gathers the rows a call names and those alone cross to the
   device, where the layer copied the whole table at every step and no other weight was packed or scanned. A
@@ -64,7 +84,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A served step that reads fewer slots than its cache holds runs with DeepSeek V3.2's sparse latent attention
   over pages and with a QSA model under an adapter over a dense cache, neither of which had a trace, and
   scores GLM-5.3-Flash's pools over those slots alone: a layer's selection is formed over the slots its keys
-  are read at.
+  are read at. Latent attention, DeepSeek V4's window and compressed entries and a block drafter's context
+  work over those slots alone in a dense cache too, where a step of short rows expanded and scored every slot
+  of it.
 - Kernels traced in a served step, a decision model's or a watched training step, or a wrapped Torch model keep
   the prices, verdicts and lowerings other processes stored, and go to lowering workers: a setting those steps
   make for their own layers left every kernel in them priced and lowered again in each process. A setting

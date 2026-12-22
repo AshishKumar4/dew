@@ -24,6 +24,7 @@ tools/benchmark_host_offload.py.
 
 import dataclasses
 import functools
+import operator
 from pathlib import Path
 
 import jax
@@ -421,10 +422,10 @@ TABLES = {"engram": {}, "per-layer embedding": {"ple_conv_kernel_size": 2, "tabl
 layers' of their own sizes, which no scanned run stacks."""
 
 
-def looked_up_model(kind: str, dtype="float32"):
-    """A decoder of three layers whose second looks n-grams up in a table of its own (and its third, where
-    `kind` names two), its weights, those with the tables alone in host memory, as `Layout.host_parameters`
-    names them, and the tables' paths."""
+def looked_up_model(kind: str, dtype="float32", **fields):
+    """A decoder of three layers, `fields` its others', whose second looks n-grams up in a table of its own
+    (and its third, where `kind` names two), its weights, those with the tables alone in host memory, as
+    `Layout.host_parameters` names them, and the tables' paths."""
     from flax.traverse_util import flatten_dict, path_aware_map
 
     from dew.nn.engram import Engram
@@ -434,7 +435,7 @@ def looked_up_model(kind: str, dtype="float32"):
                        "n_heads": 2, "head_dim": 4, "compressed_vocab_size": VOCAB, **TABLES[kind]})
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=3, num_heads=2,
                          mlp_features=32, max_seq_len=32, dtype=dtype, engram=lookup,
-                         hyper_connections=HyperConnections(hc_mult=2, head="weighted"))
+                         hyper_connections=HyperConnections(hc_mult=2, head="weighted"), **fields)
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
     tables = [path for path in flatten_dict(variables["params"])
               if "engram" in path and path[-1] == "embedding"]
@@ -445,6 +446,17 @@ def looked_up_model(kind: str, dtype="float32"):
             leaf, leaf.sharding.with_memory_kind("pinned_host"))
 
     return model, variables, {**variables, "params": path_aware_map(placed, variables["params"])}, tables
+
+
+def most_crossing(model, hosted, tokens) -> int:
+    """The entries of the largest array one forward of `tokens` brings to device memory."""
+    from dew.nn import programs
+
+    traced = jax.make_jaxpr(model.apply)(hosted, tokens)
+    moved = [eq.outvars[0].aval for eq in programs.equations(traced.jaxpr)
+             if eq.primitive.name == "device_put"]
+    return max(aval.size for aval in moved if isinstance(aval, ShapedArray)
+               and aval.memory_space is jax.memory.Space.Device)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -459,7 +471,6 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
 
     from dew.inference import TextGeneration
     from dew.inference.serving import Server
-    from dew.nn import programs
 
     model, variables, hosted, tables = looked_up_model(kind)
     weights = flatten_dict(variables["params"])
@@ -484,13 +495,7 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     on_host = [path for path, kept in kinds(served).items() if kept == "pinned_host"]
     assert kinds(served).keys() == kinds(resident).keys() and len(on_host) == len(tables), on_host
 
-    tokens = jnp.asarray(prompts[0])[None]
-    traced = jax.make_jaxpr(model.apply)(hosted, tokens)
-    moved = [eq.outvars[0].aval for eq in programs.equations(traced.jaxpr)
-             if eq.primitive.name == "device_put"]
-    crossed = [aval.size for aval in moved if isinstance(aval, ShapedArray)
-               and aval.memory_space is jax.memory.Space.Device]
-    assert crossed and max(crossed) < entries, crossed
+    assert most_crossing(model, hosted, jnp.asarray(prompts[0])[None]) < entries
 
     fresh = {**variables, "params": jax.tree.map(lambda leaf: jnp.roll(leaf, 1, axis=0), variables["params"])}
     for server in (resident, served):
@@ -500,6 +505,27 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
         np.testing.assert_array_equal(mine, theirs)
     assert [path for path, kept in kinds(served).items() if kept == "pinned_host"] == on_host
     assert any(not np.array_equal(new, old) for new, old in zip(after, before, strict=True))
+
+
+def test_a_residual_read_pass_leaves_a_layers_lookup_table_in_host_memory():
+    """A loop whose passes read their residuals, over layers in host memory one of which looks n-grams up in a
+    table (row 19419: every pass brought the table to the device whole with its layer): a forward gives what
+    it gives over weights on the device, and no array of the table's entries crosses."""
+    from flax.traverse_util import path_aware_map
+
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    loop = Loop(2, layers=(0, 3), step_norm=False, rule=ResidualReads(1, TimeReads(3)))
+    model, variables, _, (table,) = looked_up_model("engram", loop=loop)
+    hosted = {**variables, "params": path_aware_map(
+        lambda path, leaf: jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host"))
+        if str(path[0]).startswith("layers_") else leaf, variables["params"])}
+    tokens = jnp.arange(8, dtype=jnp.int32)[None] % VOCAB
+    assert most_crossing(model, hosted, tokens) < np.size(functools.reduce(
+        operator.getitem, table, variables["params"]))
+    mine, theirs = (np.asarray(model.apply(held, tokens)) for held in (hosted, variables))
+    np.testing.assert_array_equal(mine, theirs)
 
 
 @COMPILES_ON_CPU

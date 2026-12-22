@@ -19,7 +19,7 @@ from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU
 from process_support import fresh
 
 from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates import launch_names, lowering_workers
+from dew.nn.kernels.templates import kept_lowerings, launch_names, lowering_workers
 
 
 def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True,
@@ -107,16 +107,21 @@ def test_a_block_certifying_aside_ships_its_launches_in_a_run_after_one_that_kep
     assert first.get("workers/shipped", 0) >= 2 and second.get("workers/shipped", 0) >= 2, (first, second)
 
 
-def _told_by_fresh_workers(rows: int, **modes) -> collections.Counter:
-    """`_certified_aside`'s events in `modes`, with lowering workers started afresh for it and ended after
-    it."""
+def _assert_read_from_fresh_workers(rows: int, **modes) -> None:
+    """`_certified_aside` in `modes`, with lowering workers started afresh for it and ended after it: its
+    process reads each kernel they lowered under that kernel's own key (`kept_lowerings.watched`), and each
+    they read of its directory it read or kept there itself; and neither names a kernel without a key."""
     for pool in list(lowering_workers._POOL):
         pool.released()
     try:
-        return _certified_aside(rows, **modes)
+        with kept_lowerings.watched() as ledger:
+            told = _certified_aside(rows, **modes)
     finally:
         for pool in list(lowering_workers._POOL):
             pool.released()
+    assert ledger.made | ledger.taken, told
+    assert ledger.made <= ledger.read and ledger.taken <= ledger.read | ledger.kept, (told, ledger)
+    assert not (told["workers/unkeyed"] or told["lowerings/unkeyed"] or told["lowerings/unshared"]), told
 
 
 @contextlib.contextmanager
@@ -199,8 +204,7 @@ def test_a_portable_compile_aheads_lowering_workers_lower_its_kernels_under_its_
     shipped to lowering workers just started: each worker lowers them in its parent's modes, so the parent
     reads each kernel they lowered under its own key, none told unshared. A worker assuming the recipe's
     target afresh dropped the mode, which a kernel's identity reads, and its parent lowered them again."""
-    told = _told_by_fresh_workers(3072, portable=True)
-    assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
+    _assert_read_from_fresh_workers(3072, portable=True)
 
 
 @COMPILES_ON_CPU
@@ -211,8 +215,7 @@ def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu():
     parent does (`options._lowering_mode`), so the parent reads each under its own key, none told unshared.
     Its unassumed context stated no mode where the worker's assumption stated one, and every kernel it was
     sent was lowered again."""
-    told = _told_by_fresh_workers(1024, assumed=False)
-    assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
+    _assert_read_from_fresh_workers(1024, assumed=False)
 
 
 @contextlib.contextmanager
@@ -235,9 +238,7 @@ def test_a_served_steps_kernels_are_read_from_the_processes_that_lowered_them():
     just started: the parent reads each kernel they lowered, under one key in both processes, none told
     unshared. The settings a served step makes of its cache's reads and writes were registered as none a
     price leaves out, so no kernel traced in one had a key, and every process lowered each again."""
-    told = _told_by_fresh_workers(1536, within=_served_step)
-    assert told["workers/lowered"] + told["workers/read"], told
-    assert not (told["workers/unkeyed"] or told["lowerings/unshared"]), told
+    _assert_read_from_fresh_workers(1536, within=_served_step)
 
 
 SETTINGS = ("every slot read", "slots reached", "staged verify", "held rows", "fanned streams",

@@ -6,11 +6,13 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from model_support import TINY_DECODER, allocated_cache, attending, decode_steps
+from reference_error import assert_as_exact
 
 from dew.layout import coordinates
 from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.kv_cache import KVCache
 from dew.nn.pass_rules import ResidualReads, TimeReads
 
@@ -30,7 +32,14 @@ at, its loop's every pass first, a tuple a prompt's own."""
 
 LATENT = {"q_lora_rank": 8, "kv_lora_rank": 8, "qk_nope_head_dim": 8, "v_head_dim": 8, "index_n_heads": 2,
           "index_head_dim": 8}
+COMPRESSED = ("deepseek_v4", {"rope_head_dim": 4, "compress_rate": 4, "index_topk": 2, "index_n_heads": 2,
+                              "index_head_dim": 16},
+              {"kinds": {"full_attention": LayerKind(window=8)}, "num_nextn_predict_layers": 0})
 SELECTING = {
+    "latents": ("mla", {"q_lora_rank": 8, "kv_lora_rank": 8, "qk_nope_head_dim": 8, "qk_rope_head_dim": 4,
+                        "v_head_dim": 8}, {}),
+    "csa": (COMPRESSED[0], {**COMPRESSED[1], "compressor": "csa"}, COMPRESSED[2]),
+    "csa2": (COMPRESSED[0], {**COMPRESSED[1], "compressor": "csa2"}, COMPRESSED[2]),
     "latent": ("mla", {**LATENT, "qk_rope_head_dim": 4, "index_topk": 5}, {}),
     "k-pool": ("kpool_sparse_attention", {**LATENT, "index_topk": 56, "index_kpool": 4,
                                           "index_kpool_always_select_tail": True},
@@ -43,15 +52,17 @@ SELECTING = {
                                     "indexer_compress_ratio": 2, "alibi": True},
                   {"num_nextn_predict_layers": 0}),
 }
-"""Each mixer that selects among its cached keys by an indexer's own: its fields, and its decoder's. The
-k-pool keeps more pools than 32 slots hold, and six of QSA's queries more keys than a cache of 96; the
-watched one's budget holds every window of 32 slots, not of 96; a biased one writes its selection out."""
+"""Each mixer that selects among its cached keys by an indexer's own, or expands each latent it caches to its
+heads' keys (`latents`): its fields, and its decoder's. The k-pool keeps more pools than 32 slots hold, and
+six of QSA's queries more keys than a cache of 96; the watched one's budget holds every window of 32 slots,
+not of 96; a biased one writes its selection out."""
 
 
 @attending("reference")
 @pytest.mark.parametrize("kind, page_size, block", [
-    *((kind, page_size, block) for kind in SELECTING if kind != "qsa-alibi" for page_size in (None, 4)
-      for block in (None, 6)), ("qsa-alibi", None, None)])
+    *((kind, page_size, block) for kind in SELECTING if kind not in ("qsa-alibi", "csa", "csa2")
+      for page_size in (None, 4) for block in (None, 6)),
+    *((kind, None, None) for kind in ("qsa-alibi", "csa", "csa2"))])
 def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot(kind, page_size, block):
     """A decoder whose layers select among their cached keys by an indexer's, over a cache of 96 slots, its
     prefill, its steps and its blocks of six candidates reading its rows' first 32 (`kv_cache.reaching`, a
@@ -112,6 +123,103 @@ def test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_
         return np.asarray(tokens)
 
     np.testing.assert_array_equal(drawn_at(32), drawn_at(None))
+
+
+@attending("reference")
+@pytest.mark.parametrize("kind, per", [("latents", 1), ("latent", 1), ("k-pool", 4), ("csa", 4), ("csa2", 4)])
+def test_a_layer_that_works_over_each_cached_slot_works_over_its_rows_reach_alone(kind, per):
+    """A cached step of a layer whose work runs over every slot it is handed, over 104 slots a row whole: the
+    expansion of each cached latent to its heads' keys, an indexer's score of each key or pool of keys, each
+    window of a compressor's entries, and the attention masked over them. A step whose rows hold at most 40
+    slots (`kv_cache.reaching`, a server's step's) works over those alone: no product or ranking its outputs
+    read is as wide as the cache's slots, its runs of `per` slots, or the two joined (row 19466: a dense
+    cache's keys came back whole, so a step of a short row scored and expanded every slot)."""
+    from jax._src.interpreters import partial_eval
+    from jax.core import ShapedArray
+
+    from dew.nn.kv_cache import reaching
+    from dew.registry import mixers
+
+    capacity, (name, fields, overrides) = 104, SELECTING[kind]
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "max_seq_len": capacity},
+                              mixer=mixers.build(name, **fields),
+                              **{**overrides, "num_nextn_predict_layers": 0})
+    ids = jnp.zeros((2, 1), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids)
+    cache = jax.eval_shape(lambda params: allocated_cache(model, params, 2), params)
+
+    def widths(slots: int | None) -> set[int]:
+        def step(params, cache, ids):
+            with reaching(slots):
+                return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+        traced = jax.make_jaxpr(step)(params, cache, ids)
+        live, _ = partial_eval.dce_jaxpr(traced.jaxpr, used_outputs=True, instantiate=True)
+        read = [eq for eq in programs.equations(live)
+                if eq.primitive.name in ("dot_general", "top_k", "sort")]
+        return {width for eq in read for var in eq.invars if isinstance(var.aval, ShapedArray)
+                for width in var.aval.shape}
+
+    whole = {capacity, capacity // per, capacity + capacity // per}
+    assert widths(None) & whole
+    assert not widths(40) & whole
+
+
+@attending("reference")
+@pytest.mark.parametrize("queries", [1, 3])
+@pytest.mark.parametrize("kind, page_size, stated", [
+    ("qsa", None, "bias"), ("qsa", None, "a bias every key shares"), ("qsa", 4, "bias"),
+    ("qsa", 4, "valid"), ("attention", 4, "bias"), ("attention", 4, "valid"), ("attention", 4, "mask"),
+    ("mla", None, "mask"), ("mla", 4, "mask")])
+def test_a_call_to_its_rows_reach_reads_what_its_caller_states_of_the_slots_it_reads(kind, page_size, stated,
+                                                                                    queries):
+    """A cached layer's call reading its rows' first 32 slots of 96 (`kv_cache.reaching`), its caller's
+    operand stated over every slot of the cache (a bias of its logits, its keys' validity, its queries'
+    pairwise mask and its keys' places): on par with the same call reading every slot (check 1), the operand
+    read at the slots the keys are, or one entry for every key as it is. A dense cache's selection written out
+    as a mask over its reach, and a paged cache's every read, met the operand at the cache's whole width and
+    had no trace (row 19465)."""
+    from dew.nn.inputs import AttentionMetadata, MixerCall
+    from dew.nn.kv_cache import reaching
+    from dew.nn.mixer_base import MixerContext
+    from dew.registry import mixers
+
+    capacity, rows, prompt = 96, 2, 12
+    name, fields, _ = SELECTING["latents"] if kind == "mla" else SELECTING.get(kind, (kind, {}, {}))
+    fields = {**fields, "indexer_budget": 4} if kind == "qsa" else fields
+
+    def layer(dtype):
+        return mixers.build(name, **fields).build(MixerContext(
+            emb_features=32, num_heads=4, num_kv_heads=2, head_dim=8, max_seq_len=capacity, qk_norm=False,
+            dtype=dtype, kv_cache=KVCache(page_size=page_size)))(name="attn")
+
+    params = nn.unbox(layer(jnp.float32).init(jax.random.key(0), jnp.zeros((rows, prompt, 32)), MixerCall()))
+    slots, drawn = np.arange(capacity), np.random.default_rng(19465)
+    metadata = AttentionMetadata(**{
+        "bias": lambda: {"position_bias": drawn.standard_normal((rows, 4, queries, capacity), np.float32)},
+        "a bias every key shares": lambda: {"position_bias": np.ones((rows, 4, queries, 1), np.float32)},
+        "valid": lambda: {"key_valid": (slots % 5 != 2)[None].repeat(rows, 0)},
+        "mask": lambda: {"pairwise_mask": (drawn.random((rows, queries, capacity)) < 0.7) & (slots < prompt),
+                         "key_positions": slots[None].repeat(rows, 0).astype(np.int32)},
+    }[stated]())
+
+    def called(reach: int | None, dtype=jnp.float32):
+        module, decoding = layer(dtype), MixerCall(decode=True)
+
+        def run(x):
+            _, opened = module.apply(params, x[:, :1], decoding, mutable=["cache"])
+            _, wrote = module.apply({**params, **opened}, x[:, :prompt], decoding, mutable=["cache"])
+            with reaching(reach):
+                return module.apply({**params, **wrote}, x[:, prompt:],
+                                    MixerCall(decode=True, metadata=metadata), mutable=["cache"])[0]
+
+        return jax.jit(run)
+
+    def draw(seed: int):
+        return (jax.random.normal(jax.random.key(seed), (rows, prompt + queries, 32), jnp.float32),)
+
+    assert_as_exact(called(32), called(None), draw, f"bounded, {kind}, {page_size}, {stated}, {queries}",
+                    seeds=8, truth_fn=called(None, jnp.float64))
 
 
 def packed_decoder(kind: str) -> CausalTransformer:
@@ -668,7 +776,8 @@ def test_a_count_over_a_paged_qsa_pool_its_passes_share_generates_as_over_a_dens
     row's last pass's (row 17667: a retention after the passes restored the entries a slot closing a run
     from slot 0 names, none of this window's)."""
     from dew.nn.kernels import generation
-    from dew.nn.kv_cache import INDEX_WINDOWS, TABLE, KVCache, paged_places
+    from dew.nn.kv_cache import INDEX_WINDOWS, TABLE, KVCache
+    from dew.nn.paged_entries import paged_places
     from dew.sampling import Sampling, generate
 
     ratio = 4

@@ -1,22 +1,54 @@
 """A paged cache's pool read through its rows' page tables: the pool and its tables in their groups
-(`grouped`, `whole_pool_table`), its pages laid as rows (`gather_pages`), and a slot leaf's entries where they
-lie (`PagedEntries`), which a kernel reads without gathering them; and whether each device of a mesh reads its
-own group's part (`shards_are_groups`)."""
+(`grouped`, `whole_pool_table`), its pages laid as rows (`gather_pages`), a slot leaf's entries where they
+lie (`PagedEntries`), which a kernel reads without gathering them, whether each device of a mesh reads its own
+group's part (`shards_are_groups`), and some of a cache's rows, each within its group (`GroupedRows`)."""
 
 from __future__ import annotations
 
+import functools
 import math
+from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 from flax import struct
 
 from dew.mesh import mesh_axes
+from dew.nn.scatter import DROPPED
 
 
 def grouped(array: jax.Array, axis: int, groups: int) -> jax.Array:
     """`array` with `axis` split in two, `[groups, size // groups]`, the group outer."""
     return array.reshape(*array.shape[:axis], groups, array.shape[axis] // groups, *array.shape[axis + 1:])
+
+
+class GroupedRows(NamedTuple):
+    """Some of a cache's rows, in the order a call takes them (`KVStore`'s `rows`): `within` `[R]` each one's
+    row in its own group, a group's together, of the `groups` equal groups the cache's rows split into. Each
+    is read and written within its group's part, so the group is a batch dimension GSPMD splits wherever the
+    rows split; an index over every row gathers the cache onto each device."""
+
+    within: jax.Array
+    groups: int = 1
+
+    def apart(self, fn: Callable[..., jax.Array], held: jax.Array, *each: jax.Array, axis: int = 0
+              ) -> jax.Array:
+        """`fn(part, within, *each)` over each group's part of `held`, its rows on `axis`, and its share of
+        these rows and of `each` (their leading axis these rows'), the groups' results joined."""
+        if self.groups == 1:
+            return fn(held, self.within, *each)
+        out = jax.vmap(fn, in_axes=(axis, *(0,) * (1 + len(each))), out_axes=axis)(
+            grouped(held, axis, self.groups), *(grouped(x, 0, self.groups) for x in (self.within, *each)))
+        return out.reshape(*out.shape[:axis], -1, *out.shape[axis + 2:])
+
+    def of(self, held: jax.Array) -> jax.Array:
+        """`held` `[rows, ...]` at these rows, `[R, ...]`; one past its group's reads zeros."""
+        return self.apart(functools.partial(jnp.take, axis=0, mode="fill", fill_value=0), held)
+
+    def at(self, held: jax.Array, entries: jax.Array) -> jax.Array:
+        """`held` `[rows, entries, ...]` at these rows' `entries` `[R, K]` alone, `[R, K, ...]`."""
+        return self.apart(lambda part, within, entries: part[within[:, None], entries], held, entries)
 
 
 def shards_are_groups(groups: int, rows) -> bool:
@@ -25,6 +57,35 @@ def shards_are_groups(groups: int, rows) -> bool:
     shard takes the pool whole, the tables indexing all of it (`whole_pool_table`)."""
     mesh = jax.sharding.get_abstract_mesh()
     return 1 < groups == math.prod(mesh.shape[axis] for axis in mesh_axes(rows))
+
+
+def paged_places(table: jax.Array, rows: jax.Array | GroupedRows, positions: jax.Array, size: int, *,
+                 per: int = 1) -> tuple[jax.Array, jax.Array]:
+    """Each token's page and its offset in the page of a paged pool of pages `size` slots long, at its row
+    `rows` and slot `positions` (alike): the page its row's `table` names, `table[row, slot // size]`, in
+    its group's part (`in_groups`), `DROPPED` for a slot at -1, past the row's pages, or a row past the
+    table's (its group's), whose write drops; `slot % size`, or for an entry of a run of `per` slots, the
+    run's last slot its `positions`, `slot % size // per`. Where every write of a token to a pool goes
+    (`KVStore._paged`)."""
+    named = rows if isinstance(rows, GroupedRows) else GroupedRows(rows)
+    safe = jnp.maximum(positions, 0)
+    inside = ((positions >= 0) & (named.within < table.shape[0] // named.groups)
+              & (safe // size < table.shape[1]))
+    column = jnp.where(inside, safe // size, 0)
+    pages = named._replace(within=jnp.where(inside, named.within, 0)).apart(
+        lambda part, within, column: part[within, column], table, column)
+    return jnp.where(inside, pages, DROPPED), safe % size // per
+
+
+def in_groups(fn: Callable[..., jax.Array], pools: tuple[jax.Array, ...], tokens: tuple[jax.Array, ...],
+              groups: int, axis: int) -> jax.Array:
+    """`fn(*parts, *held)` over each of `groups` parts of `pools` (alike, their pages on `axis`), each with
+    the tokens its group holds (`tokens`, split evenly along their first axis, `grouped`), the first pool's
+    parts it writes joined: a grouped pool's tables index their group's part (`paged_places`), which a mesh
+    sharding the pages by row group holds where its rows are."""
+    return jax.vmap(fn, in_axes=(axis,) * len(pools) + (0,) * len(tokens), out_axes=axis)(
+        *(grouped(pool, axis, groups) for pool in pools),
+        *(grouped(held, 0, groups) for held in tokens)).reshape(pools[0].shape)
 
 
 def entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.Array]:

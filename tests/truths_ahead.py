@@ -516,13 +516,13 @@ def admitted_needs(arms: Sequence[dict[str, int | str]], truths: Sequence[dict[s
                    ) -> list[dict[str, int | str]]:
     """A run's programs as the allocator admits them (`dew.training.memory.admitted`), each its compile's
     memory (`compiled_memory`'s, `CompiledMemory`'s fields) in the admission's own terms
-    (`dew.training.memory.admission`): an arm's alone, a float64 truth's or terms program's with the arms'
+    (`dew.telemetry.room.admission`): an arm's alone, a float64 truth's or terms program's with the arms'
     state held beside it (the most any arm takes as arguments, which the run keeps while its truths compute;
     every program's outputs are fetched to the host, `CompiledTruths.called`). A part's worker fits a slot
     where every program of its units is admitted there (`tier_wire.unit_needs`). Each admission keeps its
     program's `label` where it has one (`compiled_memory`'s)."""
     from dew.telemetry.instrumentation import CompiledMemory
-    from dew.training.memory import admission
+    from dew.telemetry.room import admission
 
     def compiled(memory) -> CompiledMemory:
         return CompiledMemory(**{name: value for name, value in memory.items() if name != "label"})

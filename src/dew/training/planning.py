@@ -45,6 +45,7 @@ from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, WindowCount, apart
 from dew.telemetry.compiles import Costs, called_name, owning
 from dew.telemetry.instrumentation import compiled_memory, roofline, weight_gathers
+from dew.telemetry.room import placeable, placed_beside
 from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
 from dew.training.candidate import (
@@ -77,8 +78,6 @@ from dew.training.memory import (
     local_devices,
     offloads,
     pipelines,
-    placeable,
-    placed_beside,
     pool_record,
     recompute_more,
     recompute_record,
@@ -791,7 +790,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """The bytes a device holds of the state the search plans over that the devices hold none of yet, None
     where they hold it (`dew.training.compiler.StepCompiler.planned_unplaced`): each candidate is judged with
     them beside it, which its step's first call needs as it needs the copies and accumulators it builds, on
-    the devices' free bytes in all (`memory.available`), not on their allocators' largest block, which placing
+    the devices' free bytes in all (`room.available`), not on their allocators' largest block, which placing
     the state reshapes, so a state its pool's largest block cannot hold beside the step still fits. A
     candidate holds none of them (`Candidate.held`), so one cached for a placed state serves an unplaced
     one."""

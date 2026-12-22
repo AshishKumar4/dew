@@ -14,7 +14,12 @@ from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
 from model_support import allocated_cache, attending, initialized
 from reference_error import assert_as_exact
-from serving_support import Served, assert_served_as_exact, assert_served_through_its_cache_as_exact
+from serving_support import (
+    Served,
+    assert_same_draws,
+    assert_served_as_exact,
+    assert_served_through_its_cache_as_exact,
+)
 from test_causal_transformer import decoded_against_full, drawn, float64, tiny as decoder
 
 from dew.inference import TextGeneration
@@ -35,6 +40,7 @@ from dew.nn.qsa import (
 )
 from dew.nn.rope import LongRopeScaling
 from dew.registry import mixers
+from dew.sampling import Sampling
 
 QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4, "indexer_compress_ratio": 2}
 """A layer keeping two windows of two keys and its unfinished prefix: it discards a document's keys from six
@@ -370,6 +376,32 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
     task = TextGeneration(model, initialized(model))
     assert_served_as_exact(task, requests, label, serving=serving, seeds=(SEEDS[label],) * 2,
                            **{"budget": 8, **given})
+
+
+@pytest.mark.parametrize("options", [{}, {"cache": PagedKV(page_size=64, pages=16), "chunk": 5}],
+                         ids=["dense", "paged-in-pieces"])
+def test_a_qsa_servers_admitting_steps_read_their_rows_to_their_reach(options):
+    """A server of QSA rows of twice the least reach a step reads (`SHARED_PAGES_FROM`), prepared for its
+    prompts (`Server.prepare`), admits them in steps that read that many slots of each row (`Dense.reach`; row
+    19417: a prompt's every piece copied its row's whole capacity of keys), and each request draws what it
+    draws alone."""
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
+
+    capacity = 2 * SHARED_PAGES_FROM
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
+    lone = TextGeneration(model, initialized(model), sampling=Sampling(temperature=0.0))
+    requests = [(np.arange(length, dtype=np.int32) % 7 + 1, budget)
+                for length, budget in ((12, 20), (5, 9), (22, 30))]
+    server = Server.from_task(lone, slots=2, capacity=capacity, admission=1,
+                              **({"cache": DenseKV()} | options))
+    server.prepare([prompt for prompt, _ in requests])
+    tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+    server.run()
+    admitted = {call.placement.reach for call in server._calls.values() if call.admission is not None}
+    assert admitted == {SHARED_PAGES_FROM}, admitted
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt[None], budget, key=key))
 
 
 @attending("reference")

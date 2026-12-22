@@ -1,25 +1,46 @@
-"""The host side of a server's rows (`dew.inference.serving.Server`): each request's `Row`, its prompt,
-budget, key and draws, and the ledgers that seat rows in a cache's slots (`DenseRows`) or in a paged pool's
-parts (`PagedRows`), handing each its pages as its draws reach them."""
+"""The host side of a server's rows (`dew.inference.serving.Server`): each request's `Ticket`, what its
+caller holds of it, and its `Row`, its prompt, budget, key and draws, and the ledgers that seat rows in a
+cache's slots (`DenseRows`) or in a paged pool's parts (`PagedRows`), handing each its pages as its draws
+reach them."""
 
 from __future__ import annotations
 
+import logging
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import jax
 import numpy as np
 
+from dew.inference.engine import Timed
 from dew.inference.pages import Pages, States
 from dew.inference.serving_kernel import Dense, Paged, Placement, prefix_rows, row_state
 from dew.nn.kv_cache import POOLED, is_paged, leaf_name, row_axis
 from dew.sampling.strategies import written_slots
 
 if TYPE_CHECKING:
-    from dew.inference.serving import Ticket
     from dew.sampling.strategies import DecoderState, Speculative
+
+_log = logging.getLogger(__name__)
+
+
+def admission_share(waiting: int, share: int) -> int:
+    """The rows a group's share of an admitting step is padded to: the
+    smallest power of two that holds `waiting` pieces, at most `share`.
+
+    The admitting program prefills every row it is given, so padding one
+    arriving prompt to the whole admission prefilled eight. Each width is its
+    own compiled program, one per power of two. Serving Qwen3-0.6B on an RTX
+    4080 to requests arriving as a Poisson process, 32 slots at 32 a second
+    went from 3216 to 3832 tokens a second, TTFT p50 536 to 15.5 ms and the
+    p99 token gap 30.2 to 11.2 ms; 128 slots at 56 a second from 5320 to 7064,
+    2217 to 34.6 ms and 83.5 to 23.4 ms. A narrower prefill's GEMMs run at
+    other shapes, so its bits can differ from the padded one's, within
+    tests/reference_error.py's bound (docs/performance.md).
+    """
+    return min(share, 1 << max(waiting - 1, 0).bit_length())
 
 
 def call_writes(decode_steps: int, plan: Speculative | None, *, admitting: bool = False,
@@ -31,6 +52,44 @@ def call_writes(decode_steps: int, plan: Speculative | None, *, admitting: bool 
     draws its first block an iteration later."""
     iterations = decode_steps - (admitting and (plan is None or mixed))
     return iterations * (1 if plan is None else plan.block)
+
+
+class Ticket(Timed):
+    """A submitted request's future `Generation`, with when it was
+    submitted, admitted to a slot, when its first token reached the host
+    and when it finished, in `time.perf_counter` seconds; `admitted`,
+    `first` and `finished` are None until they happen. `first` less
+    `submitted` is the time to first token.
+
+    `tokens` are the ids the request has drawn so far, replaced whole each
+    time the server reads a step's draws back, so a caller streams the
+    request from them; the last value is the generation's own, and it is
+    set before the result.
+
+    A request is withdrawn by `Server.cancel`: one waiting in the queue
+    (cancelled, `cancel`) is dropped when the server would seat it, and one
+    seated is retired at the server's next step, its slots drawing nothing
+    more and its pages back, its ticket settled with `CancelledError`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first: float | None = None
+        self.tokens: tuple[int, ...] = ()
+        self._token_callbacks: list[Callable[[Ticket], None]] = []
+
+    def add_tokens_callback(self, callback: Callable[[Ticket], None]) -> None:
+        """Call `callback(ticket)` on the serving thread after each read that
+        adds to `tokens`. As with `add_done_callback`, an exception it raises
+        is logged and the server goes on."""
+        self._token_callbacks.append(callback)
+
+    def _drew(self, tokens: Sequence[int]) -> None:
+        self.tokens = tuple(tokens)
+        for callback in self._token_callbacks:
+            try:
+                callback(self)
+            except Exception as error:
+                _log.error("exception calling a tokens callback for %r", self, exc_info=error)
 
 
 @dataclass(eq=False)
@@ -46,7 +105,7 @@ class Row:
     ticket: Ticket
     continuation: int = 0
     """Which of its request's continuations the row draws (`TextGeneration.n`), its key folded by it past
-    the first (`_row_keys`)."""
+    the first (`row_keys`)."""
     tokens: list[int] = field(default_factory=list)
     behavior: list[float] = field(default_factory=list)
     raw: list[float] = field(default_factory=list)
@@ -232,6 +291,8 @@ class PagedRows:
                                           or any(part.prefix_cache for part in pages))
         self.short = 0
         """The pages the last seating lacked for a request a free slot waited for (`seat`)."""
+        self.apart = False
+        """Whether the rows prefill on a mesh of their own, each over its own pages there (`served_rows`)."""
 
     def check(self, decoder: DecoderState) -> None:
         """The pool holds paged attention's keys and values, and every other
@@ -290,7 +351,8 @@ class PagedRows:
         """Seat queued requests in order while some group's part of the pool covers the next one. A row
         prefilling the rest of its prompt in the step it is seated in, one of the first its group's `room`
         for this step's prompt pieces takes (`Server._seated`), writes its full prompt pages in it, which a
-        prompt seated after it in the step names at once (`Pages.reserve`'s `whole`); a row seated past that
+        prompt seated after it in the step names at once (`Pages.reserve`'s `whole`), unless they prefill
+        `apart`, where no row's forward reads another's pages; a row seated past that
         room writes them in a later step, which no prompt names before it publishes them; so a request
         whose ticket is no longer `claimed` (cancelled while it waited) gives its reservation back before
         any later prompt names its pages, and leaves the queue unseated. `short` is the pages a part lacked
@@ -312,7 +374,7 @@ class PagedRows:
             for group in open_groups:
                 part = self.pages[group]
                 held = len(part.shared(row.prompt, row.salt)) * part.size
-                whole = (taken[group] < room[group]
+                whole = (not self.apart and taken[group] < room[group]
                          and (self.chunk is None or len(row.prompt) - held <= self.chunk))
                 reserved = part.reserve(row.prompt, total, row.salt, whole=whole)
                 if reserved is not None:

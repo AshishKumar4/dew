@@ -219,7 +219,7 @@ class DecodeOps:
     ops compose the two (`regrouped_advance`).
     `commit(before, after, kept)` is the state a staging `verify` from `before` to `after` leaves where
     each row keeps its first `kept` `[rows]` tokens: its caches as they were after them, its coordinates
-    moved by them (`dew.nn.kv_cache.committed`); `logits`, `hidden` and the drafting states the
+    moved by them (`dew.nn.staged_steps.committed`); `logits`, `hidden` and the drafting states the
     caller's to set.
     `shallow(state, token, active, passes)` is `advance` through a looped model's first `passes` passes
     of its loop, then the layers after it, and its logits `[rows, V]`: a speculative draft of the loop's
@@ -1002,9 +1002,9 @@ class _Drafted(NamedTuple):
     """What one drafting pass leaves for the verification that follows it.
 
     `candidates` is the block's proposed tokens, `opening` the target's
-    distribution the first was drawn from, `logits` the draft's own for each
-    candidate after it, before the chain, `likelihoods` the log probability
-    the draft drew each with, and `steps` the `StepState` at each slot. `offered`
+    distribution the first was drawn from, `drafts` the scores after the chain
+    the draft drew each candidate after it from, `likelihoods` the log probability
+    it drew each with, and `steps` the `StepState` at each slot. `offered`
     marks the candidates the confidence criterion still let the draft make,
     and `ending` whether a stopping criterion fired on each of them. The
     drafter's own writes stay its pass's: the block verifies and reseeds from
@@ -1013,7 +1013,7 @@ class _Drafted(NamedTuple):
 
     candidates: list[jax.Array]
     opening: jax.Array
-    logits: list[jax.Array]
+    drafts: list[jax.Array]
     likelihoods: list[jax.Array]
     steps: list[StepState]
     offered: list[jax.Array]
@@ -1031,12 +1031,15 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
     held = pending >= 0
     origin = step.step - held.astype(jnp.int32)
 
-    def asked(at):
-        """Rows genuinely drawing at slot `at`, not walking past the budget or their own depth."""
-        drawing = active & (origin + at < budget)
-        return drawing if state.acceptance is None else drawing & (at < state.acceptance[:, 2])
+    def after(at: int, before: StepState) -> StepState:
+        """`before`, the state past `at` candidates, its `active` the rows whose request draws the token
+        there, by the budget and the criteria: what the chain reads of a row whoever proposes its token, the
+        target drawing where its draft stopped short among them (row 19431)."""
+        drawing = before.active & active & (origin + at < budget)
+        return dataclasses.replace(before, active=drawing & ~ending[at - 1] if at else drawing)
 
-    opening = dataclasses.replace(step, active=asked(0))
+    ending: list[jax.Array] = []
+    opening = after(0, dataclasses.replace(step, active=active))
     first = transform(opening, state.logits.astype(jnp.float32))
     # A row holding its pending token draws none at the opening: its logits are those before the token, which
     # its history already holds (row 17289's review); it drafts on from it.
@@ -1045,13 +1048,15 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
     offered = [jnp.ones(rows, bool)]
     # A pending token's history already holds it: the criteria that saw it last block see it again.
     states = [opening, opening.commit(candidates[0], active & ~held)]
-    live, sure, ending = [opening.active], [jnp.ones(rows, bool)], []
+    live, sure = [opening.active], [jnp.ones(rows, bool)]
 
     def reached(depth: int) -> jax.Array:
-        """The rows still drafting at `depth`, once the criteria saw the candidate before it."""
+        """The rows still drafting at `depth`, once the criteria saw the candidate before it: those drawing
+        there, no deeper than each one's own depth."""
         ending.append(stopping(states[depth], candidates[depth - 1]).done)
-        live.append(live[-1] & ~ending[depth - 1] & asked(depth))
-        states[depth] = dataclasses.replace(states[depth], active=live[-1])
+        states[depth] = after(depth, states[depth])
+        within = True if state.acceptance is None else depth < state.acceptance[:, 2]
+        live.append(live[-1] & states[depth].active & within)
         return live[-1]
 
     def drawn_at(depth: int, logits: jax.Array) -> jax.Array:
@@ -1060,7 +1065,7 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
         drawn = transform(states[depth], logits.astype(jnp.float32))
         drafting = live[-1] & wellformed(drawn)
         token = select(keys[:, depth], drawn, drafting)
-        drafts.append(logits)
+        drafts.append(drawn)
         likelihoods.append(categorical.token_log_probs(drawn, token))
         candidates.append(token)
         offered.append(sure[-1] & drafting)
@@ -1101,6 +1106,7 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
     # Every candidate gets the real criterion, the last one included: a
     # block accepted whole must not draw its bonus behind a stop.
     ending.append(stopping(states[block_size], candidates[block_size - 1]).done)
+    states[block_size] = after(block_size, states[block_size])
     return _Drafted(candidates, first, drafts, likelihoods, states, offered, ending)
 
 
@@ -1251,22 +1257,29 @@ def _matched(plan: Speculative, keys: jax.Array, scored: Sequence[_Scored], draf
     return matched, jnp.where(walking, 1, offered)
 
 
-def _ended(drafted: _Drafted, verified: jax.Array, matched: jax.Array, transform
+def _ended(drafted: _Drafted, verified: jax.Array, matched: jax.Array, rejected: jax.Array, transform
            ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The two distributions each row's block ends between, formed at its last slot alone: the target's after
-    its `matched` kept tokens, the model's own there, and the logarithm of the normalized positive part of the
-    target's less the draft's, which a rejection draws from."""
+    """The distributions of the token that ends each row's block, formed at its last slot alone: the target's
+    after its `matched` kept tokens, the model's own there, and the one the token is drawn from, the target's
+    or, in a row that `rejected` a candidate, the logarithm of the normalized positive part of the target's
+    less the draft's. That part lies on the target's support, every score tied at a top-k's cutoff in it, and
+    reads the draft's scores as it drew by them (`_Drafted.drafts`), no chain run over them again (row
+    19437); a block no row rejects in forms none."""
     names = ("tokens", "valid", "step", "active")
     held = dataclasses.replace(drafted.steps[0], **dict(zip(names, _slot_of(
         [tuple(getattr(each, name) for name in names) for each in drafted.steps], matched), strict=True)))
     raw = jnp.take_along_axis(verified, (matched - 1)[:, None, None], axis=1)[:, 0].astype(jnp.float32)
     target = transform(held, raw)
-    if not drafted.logits:
+    if not drafted.drafts:
         return target, raw, target
-    # A row that kept every candidate turned none down, and reads no draft here.
-    draft = transform(held, _slot_of(drafted.logits, matched - 1).astype(jnp.float32))
-    return target, raw, jnp.log(_positive_part(categorical.probabilities(target),
-                                               categorical.probabilities(draft)))
+
+    def residual(target: jax.Array) -> jax.Array:
+        # A row that kept every candidate turned none down, and reads no draft here.
+        part = _positive_part(categorical.probabilities(target),
+                              categorical.probabilities(_slot_of(drafted.drafts, matched - 1)))
+        return jnp.where(rejected[:, None], jnp.log(part), target)
+
+    return target, raw, lax.cond(jnp.any(rejected), residual, lambda target: target, target)
 
 
 def _emission(matched: jax.Array, replacement: jax.Array, proposed: jax.Array, scored: Sequence[_Scored],
@@ -1422,11 +1435,10 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
         if count_head:
             heads.append(Head.of(target, count_head))
     matched, offered = _matched(plan, keys, scored, drafted, walking)
-    target, raw, rest = _ended(drafted, verified, matched, transform)
+    target, raw, last = _ended(drafted, verified, matched, matched < offered, transform)
     done = jnp.any(jnp.stack(drafted.ending, axis=1)
                    & (jnp.arange(block_size)[None, :] < matched[:, None]), axis=1)
-    replacement = select(keys[:, 2 * plan.block], jnp.where((matched < offered)[:, None], rest, target),
-                         active & ~done & (origin + matched < budget))
+    replacement = select(keys[:, 2 * plan.block], last, active & ~done & (origin + matched < budget))
     emitted, recorded, head = _emission(
         matched, replacement, proposed, scored, _Scored.of(target, raw, replacement),
         [*heads, Head.of(target, count_head)] if count_head else [])

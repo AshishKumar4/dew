@@ -137,6 +137,70 @@ def test_a_prompt_continuing_a_row_its_draft_stopped_draws_as_one_no_state_was_k
     assert kept.prefix_hits >= sum(len(held) - 1 for held in ended)
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("options", [{}, {"cache": PAGES, "chunk": 5}], ids=["dense", "paged-in-pieces"])
+def test_speculative_rows_of_a_mesh_verify_beside_the_prompts_their_groups_admit(options):
+    """A server whose slots split over two devices, a group of rows each (row 19415): its rows' blocks are
+    verified and its prompts prefilled in one forward, the groups holding unlike rows and prompts at once,
+    whole or in pieces over their own parts of a pool; every request draws what the lone call draws."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.training import MeshSpec
+
+    lone = drafting("depths")
+    mesh = MeshSpec().build(jax.devices()[:2])
+    placed = lone.bind(jax.device_put(lone.variables, NamedSharding(mesh, PartitionSpec())))
+    requests = [([*SHARED, 4], 9), ([5, 6], 7), ([7, 8, 9, 1, 2], 11), ([*SHARED, 5, 6, 7], 6), ([3], 12)]
+    server = Server.from_task(placed, slots=4, capacity=64, admission=2, **options)
+    assert server.groups == 2 and server.mixed_refusal is None, server.mixed_refusal
+    for key, (ticket, (prompt, budget)) in enumerate(zip(served(server, requests), requests, strict=True)):
+        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+
+
+def test_speculative_rows_over_pages_prefill_in_pieces_of_a_token():
+    """Prompts of speculative rows over pages no prompt shares, prefilled a token a step as their server's
+    `chunk` asks (row 19438: every piece ran three, a token and those two prediction depths read past it),
+    draw what the lone call draws, each piece's drafter going on from the states the last one left."""
+    lone = drafting("depths")
+    server = Server.from_task(lone, slots=2, capacity=64, chunk=1,
+                              cache=PagedKV(page_size=4, pages=32, prefix_cache=False))
+    requests = [([*SHARED, 4], 9), ([5, 6], 7)]
+    tickets = served(server, requests)
+    assert {call.size.piece.width for call in server._calls.values() if call.size is not None} == {1}
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+
+
+@pytest.mark.mesh(devices=3)
+@pytest.mark.parametrize("kind, options", [
+    ("depths", {"chunk": 5}), ("depths", {"cache": PAGES}), ("depths", {"cache": PAGES, "chunk": 5}),
+    # A piece that begins with a page, whose drafter's depths write behind it, in the page before.
+    ("depths", {"cache": PAGES, "chunk": 4}), ("hybrid", {"cache": PAGES, "chunk": 5}),
+    ("loop", {"cache": PAGES, "chunk": 5}), ("drafter", {"cache": PAGES}),
+    ("sampled", {"chunk": 5}), ("sampled", {"cache": PAGES, "chunk": 3}),
+    ("sampled-hybrid", {"cache": PAGES, "chunk": 5}),
+], ids=lambda given: given if isinstance(given, str) else "-".join(
+    f"{name}{value if isinstance(value, int) else ''}" for name, value in sorted(given.items())))
+def test_rows_prefilled_on_a_mesh_of_their_own_go_on_from_their_pieces_and_prefixes(kind, options):
+    """Prompts prefilled on two devices of their own in pieces, after pages an earlier prompt left on the
+    decoding device, or both (row 19439: refused): each piece goes on from the keys, the recurrent states and
+    the drafter's states its row holds there and hands back its own, prompts seated together that share pages
+    among them, and every request draws what the lone call draws."""
+    from dew.training import MeshSpec
+
+    lone = drafting({"sampled": "depths", "sampled-hybrid": "hybrid"}.get(kind, kind))
+    if kind.startswith("sampled"):
+        lone = dataclasses.replace(lone, sampling=Sampling(temperature=1.0, pad_token_id=0))
+    server = Server.from_task(lone, slots=4, capacity=64, admission=2, **options,
+                              prefill_mesh=MeshSpec(fsdp=2).build(jax.devices()[1:3]))
+    first = [([*SHARED, 4, 5, 6], 9)]
+    after = [([*SHARED, 4, 5, 7, 8], 7), ([*SHARED, 9], 12), (SHARED, 5), ([*SHARED, 9], 6)]
+    tickets = served(server, first) + served(server, after, first=1)
+    assert bool(server.prefix_hits) == ("cache" in options)
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, first + after, strict=True)):
+        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+
+
 @pytest.mark.mesh(devices=3)
 def test_speculative_rows_prefilled_on_a_mesh_of_their_own_draft_as_a_lone_call():
     """Prompts prefilled on two devices of their own move to the decoding device with their drafter's caches
@@ -198,7 +262,10 @@ def test_a_priced_draft_deepens_as_it_pays_and_draws_the_same_at_any_width(decod
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
     if decode_steps == 1:
-        assert min(placement.width or 6 for placement, _ in server._calls.values()) < 6
+        # The steps that admit prompts beside the rows among them (row 19427).
+        admitting = [call.size is not None for call in server._calls.values()
+                     if (call.placement.width or 6) < 6]
+        assert True in admitting and False in admitting
 
 
 def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs():

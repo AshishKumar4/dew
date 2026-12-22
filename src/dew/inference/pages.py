@@ -153,10 +153,8 @@ class States:
         self.withdrawn: set[int] = set()
         """History entries a prompt's state took before their owed capture ran (`_vacated`): their capture
         is not made, the entry the prompt's now (`Server`'s finished captures)."""
-        self.spills: list[tuple[int, int]] = []
-        """The (entry, host slot) moves owed: an entry giving way, out to its slot."""
-        self.uploads: list[tuple[int, int]] = []
-        """The (host slot, entry) moves owed after the spills: a host state back into an entry."""
+        self.transfers = Transfers()
+        """The moves owed: an entry giving way, out to its host slot; then a host state back into an entry."""
 
     def __contains__(self, digest: bytes) -> bool:
         """Whether a state after `digest`'s page is held: in an entry, or in a host slot an entry can
@@ -171,7 +169,7 @@ class States:
 
     def entry(self, digest: bytes) -> int:
         """The entry holding the state after `digest`'s page, now the most recently used, kept until the
-        step's moves are made: a host state comes back into one (`uploads`)."""
+        step's moves are made: a host state comes back into one (`Transfers.uploads`)."""
         if digest in self._by_hash:
             self._by_hash.move_to_end(digest)
             entry = self._by_hash[digest]
@@ -179,7 +177,7 @@ class States:
         else:
             slot = self.host.read(digest)
             entry = self._vacated()
-            self.uploads.append((slot, entry))
+            self.transfers.uploads.append((slot, entry))
             self._by_hash[digest] = entry
         self._pinned.add(entry)
         return entry
@@ -221,7 +219,7 @@ class States:
             return entry
         slot = self.host.kept(digest)
         if slot is not None:
-            self.spills.append((entry, slot))
+            self.transfers.spills.append((entry, slot))
         return entry
 
     def drop(self, digest: bytes) -> None:
@@ -232,11 +230,10 @@ class States:
             self._free.append(entry)
         self.host.drop(digest)
 
-    def drained(self) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    def drained(self) -> Transfers:
         """The moves owed before the next step's restores, spills first; the kept entries and the host
         slots the uploads read are free again after them."""
-        owed = self.spills, self.uploads
-        self.spills, self.uploads = [], []
+        owed, self.transfers = self.transfers, Transfers()
         self.host.drained()
         self._pinned.clear()
         return owed
@@ -253,9 +250,10 @@ class States:
 
 @dataclass
 class Transfers:
-    """The page copies a step owes before its program runs: `spills`, (device page, host slot) pairs whose
-    device page is reclaimed and goes to the host first; then `uploads`, (host slot, device page) pairs a
-    seated prompt reads back from the host into a fresh device page."""
+    """The copies of a device store's places, a pool's pages or its row states' entries (`States`), a step
+    owes before its program runs: `spills`, (place, host slot) pairs whose place is reclaimed and goes to the
+    host first; then `uploads`, (host slot, place) pairs a seated prompt reads back from the host into a fresh
+    place."""
 
     spills: list[tuple[int, int]] = field(default_factory=list)
     uploads: list[tuple[int, int]] = field(default_factory=list)

@@ -57,7 +57,6 @@ from dew.nn.kernels.options import program
 from dew.nn.kv_cache import (
     STAGED,
     RegroupedCall,
-    committed,
     deferred_runs,
     gather_cache_rows,
     offloaded,
@@ -93,6 +92,7 @@ from dew.nn.protocols import (
     refuse_prefix,
 )
 from dew.nn.scatter import gather_positions
+from dew.nn.staged_steps import committed
 from dew.nn.visibility import with_served_blocks
 from dew.sampling import decoding, strategies
 from dew.sampling.decoding import (
@@ -894,8 +894,8 @@ def _shallow(run: Callable[..., tuple[DecoderState, jax.Array, jax.Array | None]
 
 def _commit(before: DecoderState, after: DecoderState, kept: jax.Array) -> DecoderState:
     """`DecodeOps.commit`: the staged call's cache where each row keeps its first `kept` tokens
-    (`kv_cache.committed`), a row that rebuilt its caches (one token, which it keeps) the rebuilt ones whole,
-    and its coordinates moved by the kept tokens."""
+    (`staged_steps.committed`), a row that rebuilt its caches (one token, which it keeps) the rebuilt ones
+    whole, and its coordinates moved by the kept tokens."""
     assert after.staged is not None, "a commit keeps a staged call's tokens (`verify(staging=True)`)"
     cache = committed(before.cache, after.cache, after.staged, kept, whole=after.rebuilt)
     moved = None if before.positions is None else before.positions + kept.astype(before.positions.dtype)

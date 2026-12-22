@@ -128,7 +128,7 @@ def test_a_fit_whose_state_fits_but_not_with_its_copies_trains_without_them(monk
 
     def built() -> tuple[Trainer, dict]:
         # Sixteen rows (two per device on 8-way data parallel) give the scanned step at remat="full" enough
-        # temporaries to leave room past twice the window's accumulator beside it (`memory.placeable_beside`).
+        # temporaries to leave room past twice the window's accumulator beside it (`room.placeable_beside`).
         objective, batch = _decoder(remat="full", rows=16)
         return Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
                        advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)), accumulation=2,
@@ -192,7 +192,7 @@ def test_a_fit_whose_state_fits_but_not_with_its_copies_trains_without_them(monk
     # which placing the state reshapes, and judged on the allocator once the state is on it: compiled once,
     # beside the start, not again once the state is placed. Its growth holds the step with its copies
     # twice: a BFC pool whose largest block cannot take twice the bytes placed beside the temporaries
-    # gives half its growth as one block (`memory.placeable_beside`), which a GPU's step, its temporaries
+    # gives half its growth as one block (`room.placeable_beside`), which a GPU's step, its temporaries
     # dwarfing its state, meets (row 5040: a GH200's step of 0.03 GiB of temporaries was refused on a
     # growth that held them once).
     grown = {"bytes_limit": state + 2 * with_copies + state // 2, "bytes_in_use": 0, "pool_bytes": state,
@@ -231,7 +231,7 @@ def test_a_fresh_fit_whose_placed_pool_holds_its_step_in_two_microbatches_splits
                         lambda device: {"bytes_limit": limit, "bytes_in_use": limit - free})
     # One device, whose batch of 16 rows splits in two, with enough activations at remat="full" for one
     # microbatch's temporaries to stand past twice two microbatches' window accumulator beside the step
-    # (`memory.placeable_beside`).
+    # (`room.placeable_beside`).
     rows = 16
     device = MeshSpec().build(jax.devices()[:1])
     stream = Loader(train=lambda partition: repeated_token_batch(64, rows, 9), val=None, records=None,

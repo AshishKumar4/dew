@@ -14,7 +14,6 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
-from jax.sharding import Mesh
 
 from dew.batch import Variables
 from dew.inference.pages import Pages
@@ -150,27 +149,26 @@ def served_layout(task: TextGeneration, capacity: int, cache: ServedCache | None
     what a caller serving the task only where its server shares prompts' pages reads, as an episode cohort
     does (`dew.objectives.rl.RolloutScheduler.episodes`)."""
     *_, strategy = task.controls().components()
-    layout = _laid(task, cache, capacity, strategy, None)
+    layout = _laid(task, cache, capacity, strategy)
     own = task.model.kv_cache if isinstance(task.model, Layered) else None
     base = cache.layout if isinstance(cache, PagedKV) and cache.layout is not None else own
-    shares = layout is not None and _pages_pay(task.model, layout, capacity, strategy, None,
+    shares = layout is not None and _pages_pay(task.model, layout, capacity, strategy,
                                                measured=_measured(cache, base))
     return None if isinstance(cache, PagedKV) and cache.shared and not shares else layout
 
 
-def _reuses_prefixes(model: nn.Module, kv_cache: KVCache | None, strategy: Strategy,
-                     prefill_mesh: Mesh | None) -> bool:
+def _reuses_prefixes(model: nn.Module, kv_cache: KVCache | None, strategy: Strategy) -> bool:
     """Whether a server keeps a prefix cache it was not told to keep or not (`from_task`'s `prefix_cache`):
     where its layout pages (the model's own, or `kv_cache`), its rows draw a token or a speculative block a
-    step on its own mesh, and serving it paged with a reused prefix computes what the model computes
+    step, and serving it paged with a reused prefix computes what the model computes
     (`unserved_modes`)."""
     layout = kv_cache if kv_cache is not None else model.kv_cache if isinstance(model, Layered) else None
     return (layout is not None and layout.page_size is not None and isinstance(strategy, Sample | Speculative)
-            and prefill_mesh is None and unserved_modes(model, paged=True, prefix=True) is None)
+            and unserved_modes(model, paged=True, prefix=True) is None)
 
 
 def _laid(task: TextGeneration, cache: ServedCache | None, capacity: int, strategy: Strategy,
-          prefill_mesh: Mesh | None, chunk: int | None = None) -> KVCache | None:
+          chunk: int | None = None) -> KVCache | None:
     """The layout a server lays its rows' cache in for `from_task`'s `cache`, None for a model of no
     layout, whose rows are whole: for None the model's own, its rows paged at `PAGE_SIZE` where it pages
     none and pages hold its rows (`_pages_itself`), each row taking its pages as it draws, so a short
@@ -188,7 +186,7 @@ def _laid(task: TextGeneration, cache: ServedCache | None, capacity: int, strate
         if own is None or own.page_size is not None:
             return own
         paged = dataclasses.replace(own, page_size=PAGE_SIZE, pages=None, groups=1)
-        return paged if _pages_itself(task, paged, capacity, strategy, prefill_mesh) else own
+        return paged if _pages_itself(task, paged, capacity, strategy) else own
     if isinstance(cache, DenseKV):
         laid = own if cache.layout is None else cache.layout
         return None if laid is None else unpaged(laid)
@@ -208,7 +206,7 @@ def _laid(task: TextGeneration, cache: ServedCache | None, capacity: int, strate
     if not cache.shared or base.page_size is not None:
         return paged
     measured = _measured(cache, base, chunk)
-    pays = _pages_pay(model, paged, capacity, strategy, prefill_mesh, measured=measured)
+    pays = _pages_pay(model, paged, capacity, strategy, measured=measured)
     return paged if pays else unpaged(base)
 
 
@@ -217,9 +215,8 @@ def _measured(cache: ServedCache | None, base: KVCache | None, chunk: int | None
     crossover (`SHARED_PAGES_FROM`): where pages are the server's own choice, not a layout's (`base`'s own
     pages, the model's or the cache's) nor a requirement the caller states, a prefix cache it names
     (`prefix_cache`), pages it offloads (`host_pages`) or a prompt prefilled in pieces (`chunk`), which
-    whole rows prefill only in a mixed admitting step a model or a mesh's row groups may refuse: each holds
-    at any capacity as before the crossover (rows 13278, 13539). One policy `_laid` and `served_layout`
-    read."""
+    whole rows prefill only in a mixed admitting step a model may refuse: each holds at any capacity as
+    before the crossover (rows 13278, 13539). One policy `_laid` and `served_layout` read."""
     stated = isinstance(cache, PagedKV) and (cache.prefix_cache is not None or cache.host_pages > 0)
     return not stated and chunk is None and (base is None or base.page_size is None)
 
@@ -233,15 +230,15 @@ output tokens a second at short prompts and, at this length, more or fewer by de
 of that workload: matched sweeps by device, concurrency, context and sharing would place it better."""
 
 
-def _pages_pay(model: nn.Module, paged: KVCache, capacity: int, strategy: Strategy,
-               prefill_mesh: Mesh | None, *, measured: bool = True) -> bool:
+def _pages_pay(model: nn.Module, paged: KVCache, capacity: int, strategy: Strategy, *,
+               measured: bool = True) -> bool:
     """Whether shared pages (`PagedKV.shared`) pay over whole rows of `capacity` slots: a server over
     `paged` keeps a prefix cache (`_reuses_prefixes`), the model's longest cache (`cache_ceiling`) holds a
     row in whole pages (`_holds`), and, where `measured` (pages chosen over whole rows, not a model's own),
     the row is at least the measured crossover's (`SHARED_PAGES_FROM`)."""
     return ((not measured or (type(capacity) is int and capacity >= SHARED_PAGES_FROM))
             and _holds(model, capacity, paged.page_size)
-            and _reuses_prefixes(model, paged, strategy, prefill_mesh))
+            and _reuses_prefixes(model, paged, strategy))
 
 
 def _holds(model: nn.Module, capacity: int, page_size: int | None) -> bool:
@@ -252,15 +249,14 @@ def _holds(model: nn.Module, capacity: int, page_size: int | None) -> bool:
             and _rounded(capacity, ceiling, page_size) >= capacity)
 
 
-def _pages_itself(task: TextGeneration, paged: KVCache, capacity: int, strategy: Strategy,
-                  prefill_mesh: Mesh | None) -> bool:
+def _pages_itself(task: TextGeneration, paged: KVCache, capacity: int, strategy: Strategy) -> bool:
     """Whether a server pages its rows itself over `paged`, its model's own layout in pages, where its caller
-    names no cache (`_laid`): its rows draw a token or a speculative block a step on its own mesh, a paged
+    names no cache (`_laid`): its rows draw a token or a speculative block a step, a paged
     cache computes what the model computes (`unserved_modes`), the model's longest cache holds a row in
     whole pages (`_holds`), the rows are at least the measured crossover's capacity (`SHARED_PAGES_FROM`,
     below which whole rows drew faster and held little), and the model keeps some leaf in pages
     (`_pages_some`)."""
-    return (isinstance(strategy, Sample | Speculative) and prefill_mesh is None and type(capacity) is int
+    return (isinstance(strategy, Sample | Speculative) and type(capacity) is int
             and capacity >= SHARED_PAGES_FROM and unserved_modes(task.model, paged=True) is None
             and _holds(task.model, capacity, paged.page_size) and _pages_some(task, paged, capacity))
 
@@ -330,17 +326,18 @@ def _rounded(capacity: int, ceiling: int, page_size: int | None) -> int:
     return min(-(-capacity // unit) * unit, ceiling // page * page)
 
 
-def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strategy,
-                prefill_mesh: Mesh | None, chunk: int | None, slots: int, capacity: int, groups: int,
-                decode_steps: int) -> tuple[nn.Module, Rows, int]:
+def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strategy, chunk: int | None,
+                slots: int, capacity: int, groups: int, decode_steps: int, *, apart: bool = False
+                ) -> tuple[nn.Module, Rows, int]:
     """The task's model sized to the cache `Server.from_task` serves it over (`_laid`), the host side of
     its rows (`_cache_rows`) and the capacity rounded to whole tiles and pages: a paged cache's prefix cache
     as it names it, none where the server pages its rows itself, for their memory alone, a caller naming one
-    where its requests share."""
-    layout = _laid(task, cache, capacity, strategy, prefill_mesh, chunk)
+    where its requests share. Rows that prefill `apart`, on a mesh of their own, name no page another writes
+    in the same step (`PagedRows.seat`)."""
+    layout = _laid(task, cache, capacity, strategy, chunk)
     own = task.model.kv_cache if isinstance(task.model, Layered) else None
     kept = cache if isinstance(cache, PagedKV) else PagedKV(prefix_cache=False if layout != own else None)
-    prefix_cache = (_reuses_prefixes(task.model, layout, strategy, prefill_mesh)
+    prefix_cache = (_reuses_prefixes(task.model, layout, strategy)
                     if kept.prefix_cache is None else kept.prefix_cache)
     plan = _served_plan(strategy)
     if chunk is not None and (type(chunk) is not int or chunk < 1):
@@ -350,9 +347,11 @@ def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strat
                               prefix_cache, kept.prefix_states, kept.prefix_state_every, kept.host_pages,
                               ahead=call_writes(decode_steps, plan, admitting=True),
                               lookahead=chained_depths(model, plan))
+    if isinstance(rows, PagedRows):
+        rows.apart = apart
     if plan is not None:
         # A block's rejected keys lie past its row's committed cursor, in its own pages as in its own row,
-        # which its next block writes again (`kv_cache.committed`).
+        # which its next block writes again (`staged_steps.committed`).
         rows.placement = dataclasses.replace(rows.placement, plan=plan)
     return model, rows, rounded
 

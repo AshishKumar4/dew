@@ -285,13 +285,14 @@ def test_a_grouped_pools_decode_on_a_mesh_hands_each_device_its_own_groups_pages
     rows, groups, capacity, page, kv_heads, width, kept = 4, 2, 96, 16, 2, 64, 37
     rng = np.random.default_rng(19335)
     each = rows // groups * capacity // page
-    table = np.concatenate([rng.permutation(each).reshape(rows // groups, -1) for _ in range(groups)])
+    table = np.concatenate([rng.permutation(each).reshape(rows // groups, -1) for _ in range(groups)]
+                           ).astype(np.int32)
     queries = 2 if own else 1
-    slots = np.tile(np.arange(capacity), (rows, queries, 1))
+    slots = np.tile(np.arange(capacity, dtype=np.int32), (rows, queries, 1))
     if own:
         slots = np.sort(rng.permuted(slots, axis=-1)[..., :kept], axis=-1)
     lengths = rng.integers(1, slots.shape[-1] + 1, rows * queries).astype(np.int32)
-    whole = table + (np.arange(rows) // (rows // groups) * each)[:, None]
+    whole = table + (np.arange(rows, dtype=np.int32) // (rows // groups) * each)[:, None]
     pages = whole[np.arange(rows)[:, None, None], slots // page].reshape(rows * queries, -1)
     places = (slots % page).reshape(rows * queries, -1)
     layout = KVCache(page_size=page, groups=groups, quantized=quantized)
@@ -317,8 +318,8 @@ def test_a_grouped_pools_decode_on_a_mesh_hands_each_device_its_own_groups_pages
         by_row, by_page = (NamedSharding(mesh, PartitionSpec(*spec)) for spec in (("data",), (None, "data")))
         cache = {name: jax.device_put(leaf, by_page) for name, leaf in zip(
             ("cached_key", "cached_value", "key_scale", "value_scale"), (key, value, *scales), strict=False)}
-        given = ({**cache, "page_table": jax.device_put(table.astype(np.int32), by_row)},
-                 *jax.device_put((query, slots.astype(np.int32) if own else None, lengths), by_row))
+        given = ({**cache, "page_table": jax.device_put(table, by_row)},
+                 *jax.device_put((query, slots if own else None, lengths), by_row))
         with nn.logical_axis_rules(DEFAULT_RULES), jax.set_mesh(mesh), generation.assumed("sm90"):
             if not texts:
                 texts.append(step.lower(*given).compile().as_text())

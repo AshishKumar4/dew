@@ -21,11 +21,12 @@ import pytest
 from block_support import VOCAB, block_causal, model, wrapped
 from model_support import TINY_DECODER, attending, model_draw
 from reference_error import as_given, assert_as_exact
-from serving_support import Served, assert_same_draws, assert_served_as_exact
+from serving_support import Served, admission_bytes, assert_same_draws, assert_served_as_exact
 
 from dew.batch import BLOCKS_FIELD, TEXT_KEY
 from dew.inference.serving import Server
 from dew.inference.serving_caches import PagedKV
+from dew.inference.serving_rows import PagedRows
 from dew.inference.tasks import TextGeneration
 from dew.layout import coordinates, prefix_blocks
 from dew.nn.inputs import ModelInputs
@@ -245,24 +246,77 @@ def test_a_served_prompt_carrying_its_groups_scores_what_it_scores_alone(request
                            seeds=(SEEDS[label],) * 2)
 
 
-def test_a_block_too_wide_for_its_devices_room_prefills_whole_and_no_step_waits_on_it():
-    """Prompts whose first 200 tokens are one block, on a device stating less memory than any admitting step
-    takes: the server cuts its prompts to its shortest pieces, runs the block, which no piece splits, in one
-    and leaves the allocator to judge it, and each request draws what it draws alone. A step that asked again
-    for shorter pieces than the block's would never end."""
+def test_a_request_whose_block_no_device_has_room_for_fails_and_no_other_waits_on_it():
+    """A prompt whose first 200 tokens are one block, which no piece splits, on a device with room for pieces
+    of 64 tokens and not for 200: the server fails that request, by the workspace it lacks, and launches no
+    step it knows to pass its room (row 19425), and a prompt with no block beside it draws what it draws
+    alone. A step that asked again for shorter pieces than the block's would never end."""
     from dew.training.ahead import stand_in_gpus
 
     decoder = blocky().clone(max_seq_len=512)
     lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
-                          sampling=Sampling(temperature=0, pad_token_id=0), prefix=200)
-    prompts = [[1 + (at * step) % (VOCAB - 1) for at in range(300)] for step in (3, 5)]
-    with stand_in_gpus(jax.devices()[:1], 1 << 10, share=1.0):
-        server = Server.from_task(lone, slots=2, capacity=512, cache=PagedKV(page_size=16, pages=64))
-        tickets = [server.submit(prompt, NEW, key=key) for key, prompt in enumerate(prompts)]
+                          sampling=Sampling(temperature=0, pad_token_id=0))
+    blocked, plain = ([1 + (at * step) % (VOCAB - 1) for at in range(300)] for step in (3, 5))
+    held = ModelInputs(np.asarray([blocked], np.int32),
+                       {BLOCKS_FIELD: np.where(np.arange(300) < 200, 0, -1)[None].astype(np.int32)})
+
+    def serving() -> Server:
+        return Server.from_task(lone, slots=2, capacity=512, cache=PagedKV(page_size=16, pages=64))
+
+    roomy = serving()
+    limit = sum(admission_bytes(roomy, 1, width, (BLOCKS_FIELD,)) for width in (64, 200)) // 2
+    with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+        server = serving()
+        tickets = [server.submit(prompt, NEW, key=key) for key, prompt in enumerate((held, plain))]
         server.run()
-    assert server.rows.chunk == 64
-    for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
-        assert_same_draws(ticket.result(), lone([prompt], NEW, key=key))
+    with pytest.raises(MemoryError):
+        tickets[0].result()
+    assert server.rows.chunk is not None and server.rows.chunk < 200
+    assert_same_draws(tickets[1].result(), lone([plain], NEW, key=1))
+
+
+def test_two_prompts_alike_but_in_what_their_groups_are_each_run_their_own_step():
+    """A prompt of image groups and one of block groups, alike in every shape, through one server (rows 19421,
+    19463): each kind is admitted by its own step's program, kept as its own, compiled for the larger pool the
+    rows grow to while they draw, and run again there by a second prompt of each with none compiled; and each
+    request draws what it draws alone. A server that kept its steps by their shapes held one of the two."""
+    from process_support import compiled_on_this_thread
+
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
+
+    capacity, length = 2 * SHARED_PAGES_FROM, SHARED_PAGES_FROM - 8
+    decoder = blocky(images=True).clone(max_seq_len=capacity)
+    lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
+                          sampling=Sampling(temperature=0, pad_token_id=0))
+    server = Server.from_task(lone, slots=2, capacity=capacity, decode_steps=4, admission=1)
+    assert isinstance(server.rows, PagedRows)
+    (pool,) = server.rows.pages
+    begun = pool.count
+
+    def grouped(field: str, seed: int) -> ModelInputs:
+        tokens = np.random.default_rng(seed).integers(1, VOCAB, (1, length)).astype(np.int32)
+        return ModelInputs(tokens, {field: np.where(np.arange(length) < 9, 0, -1)[None].astype(np.int32)})
+
+    def drawn(seed: int, *, growing: bool = False) -> None:
+        prompts = [grouped(field, seed + at) for at, field in enumerate(("image_groups", BLOCKS_FIELD))]
+        tickets = [server.submit(prompt, 24, key=key) for key, prompt in enumerate(prompts)]
+        if growing:
+            # Both seated, one a step, hold the pool whole: its next size, compiled behind them, is ready.
+            server.step()
+            server.step()
+            assert server._ahead is not None
+            server._ahead[2].result()
+        server.run()
+        for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
+            assert_same_draws(ticket.result(), lone(prompt, 24, key=key))
+
+    drawn(0, growing=True)
+    assert pool.count > begun and not server.preempted
+    kinds = [call.size.fields for call in server._calls.values() if call.size is not None]
+    assert set(kinds) == {("image_groups",), (BLOCKS_FIELD,)}
+    with compiled_on_this_thread() as compiled:
+        drawn(2)
+    assert not [name for name in compiled if "step" in name], compiled
 
 
 LONG_BLOCK, SHORT_BLOCK = (-1, 0, 0, 0, 0, 0, -1, -1), (-1, 0, 0, 0, -1, -1, -1, -1)

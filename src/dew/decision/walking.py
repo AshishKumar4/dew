@@ -168,7 +168,8 @@ def admitted_shares(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> li
     refused)."""
     from dew._coordination import agreed, agreed_values
     from dew.nn.kernels.options import compiled_passes
-    from dew.training.memory import step_fits_admitted, workspace_share
+    from dew.telemetry.room import workspace_share
+    from dew.training.memory import step_fits_admitted
 
     walks = [_Walk() for _ in attempts]
     pending = [functools.partial(walk.measure, call) for walk, call in zip(walks, attempts, strict=True)]

@@ -104,7 +104,9 @@ def open_latent_cache(module: nn.Module, store: KVSpec, index: Opened | None, ke
     cached_index = None if index is None else cache_variables(module, {INDEX_KEYS: index})[INDEX_KEYS]
 
     def append(new_key, new_value, new_index_keys):
-        full_key, full_value = written(new_key, new_value)
+        # Each to the slots the call reaches: the indexer scores every key it is handed, and its selection
+        # masks as many.
+        full_key, full_value = written(new_key, new_value, cut=True)
         if cached_index is not None:
             written_as(INDEX_KEYS, cached_index.value.dtype, new_index_keys.dtype)
             kept(cached_index, write_cache(cached_index.value, new_index_keys, written.positions), INDEX_KEYS,
@@ -1039,7 +1041,8 @@ class MultiHeadLatentAttention(LinearProducts):
             q_rot, rot, _, _ = self._rotated(
                 q_rot, rot,
                 positions if logical_positions is None else logical_positions)
-            latent, rot = append(latent[:, :, None], rot[:, :, None])
+            # The slots the call reaches alone: each latent read is expanded to its heads' keys and values.
+            latent, rot = append(latent[:, :, None], rot[:, :, None], cut=True)
             latent, rot = append.store.plain(latent)[:, :, 0], rot[:, :, 0]
             key, value = self._expand(latent, rot)
             own = self._cached_visibility(call.metadata, positions if logical_positions is None

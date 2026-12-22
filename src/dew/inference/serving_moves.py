@@ -1,8 +1,11 @@
-"""What a server's arrays do between its processes and meshes: whose groups a process seats and reads, a
-step's draws read back on the host, weights and rows moved onto another mesh, and the padded pairs its
-movers take (`dew.inference.serving.Server`)."""
+"""What a server's arrays do between its processes, its meshes and the host: whose groups a process seats and
+reads, a step's draws read back on the host, weights and rows moved onto another mesh, the padded pairs its
+movers take, and the copies its prefix cache's pages and row states make off the device and back (`Places`;
+`dew.inference.serving.Server`)."""
 
-from collections.abc import Callable, Sequence
+import math
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 import numpy as np
@@ -10,6 +13,8 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew.batch import Variables
 from dew.collective import collective_host
+from dew.inference.pages import Transfers
+from dew.mesh import batch_axes
 from dew.nn.scatter import DROPPED
 
 
@@ -40,6 +45,11 @@ def held_here(leaf: jax.Array) -> np.ndarray:
     for shard in leaf.addressable_shards:
         held[shard.index] = np.asarray(shard.data)
     return held
+
+
+def row_groups(mesh: Mesh | None) -> int:
+    """How many groups of rows a server over `mesh` keeps, one per share of the slots."""
+    return 1 if mesh is None else math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
 
 
 def on_mesh(variables: Variables, mesh: Mesh) -> Variables:
@@ -96,3 +106,69 @@ def padded(pairs: Sequence[tuple[int, int]], count: int, dropped: int) -> tuple[
     columns[dropped] = DROPPED
     columns[:, :len(pairs)] = np.asarray(pairs, np.int32).T
     return columns[0], columns[1]
+
+
+class Places:
+    """The host's side of the copies one device store of a server's makes, a paged pool's pages or its row
+    states' entries, as each step's seating owes them (`dew.inference.pages.Transfers`): the leaves each host
+    slot holds. A process keeps its own groups' alone, `local` of the server's `groups`; a call moves at most
+    `share` places a group, the pages one row's table names."""
+
+    def __init__(self, groups: int, local: Sequence[int], share: int) -> None:
+        self.groups = groups
+        self.local = local
+        self.share = share
+        self._slots: dict[tuple[int, int], list[np.ndarray]] = {}
+        """Each host slot's leaves, by its group and its index in the group's tier."""
+        self._owed: dict[int, Transfers] = {}
+        """This process's copies of the step being prepared, by group."""
+
+    def owed(self, transfers: Mapping[int, Transfers]) -> list[list[list[int]]]:
+        """Take each local group's `transfers`, and say them as every process's calls take them: the
+        `[group, place]` of each place copied out, then of each written back."""
+        self._owed = dict(transfers)
+        out = [[group, place] for group, moves in transfers.items()
+               for place in dict.fromkeys(place for place, _ in moves.spills)]
+        back = [[group, place] for group, moves in transfers.items()
+                for _, place in moves.uploads]
+        return [out, back]
+
+    def move(self, out: Sequence[tuple[int, int]], back: Sequence[tuple[int, int]], per: int, *,
+             read: Callable[[np.ndarray], Variables], home: Callable[[Variables], Sequence[np.ndarray]],
+             write: Callable[[np.ndarray, Variables], None], shapes: Variables,
+             placed: Callable[[list[np.ndarray]], list[jax.Array]]) -> None:
+        """Make the copies every process said (`owed`), of a store of `per` places a group: each place `out`
+        read off the device (`read`, brought `home`) into its host slots, then each one `back` written
+        (`write`) from its host slot, a fixed number a call, so one program of each serves every step.
+        `shapes` are a call's `share` places' as they are read, `placed` lays this process's rows of them over
+        the server's."""
+        slots: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for group, moves in self._owed.items():
+            for place, slot in moves.spills:
+                slots[group, place].append(slot)
+        width = self.groups * self.share
+        for start in range(0, len(out), width):
+            batch = out[start:start + width]
+            indices = np.zeros(width, np.int32)
+            indices[:len(batch)] = [group * per + place for group, place in batch]
+            leaves = home(read(indices))
+            for index, (group, place) in enumerate(batch):
+                if group in self.local:
+                    held = [np.asarray(leaf)[index].copy() for leaf in leaves]
+                    for slot in slots.get((group, place), ()):
+                        self._slots[group, slot] = held
+        # Read after every place is out: a slot a copy back reads is none a copy out takes (`HostTier.read`).
+        sources = {(group, place): self._slots[group, slot] for group, moves in self._owed.items()
+                   for slot, place in moves.uploads}
+        by_group = [[place for owner, place in back if owner == group] for group in range(self.groups)]
+        for start in range(0, max(map(len, by_group)), self.share):
+            indices = np.full((self.groups, self.share), DROPPED, np.int32)
+            rows = [np.zeros((len(self.local), *leaf.shape), leaf.dtype) for leaf in jax.tree.leaves(shapes)]
+            for group, places in enumerate(by_group):
+                for index, place in enumerate(places[start:start + self.share]):
+                    indices[group, index] = group * per + place
+                    if group in self.local:
+                        for row, leaf in zip(rows, sources[group, place], strict=True):
+                            row[self.local.index(group), index] = leaf
+            write(indices, jax.tree.unflatten(jax.tree.structure(shapes), placed(rows)))
+        self._owed = {}

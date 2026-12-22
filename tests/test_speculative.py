@@ -493,6 +493,89 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
 
 
+def one_block(model, params, prompts, plan, logits, *, depths=None, budget: int = 4):
+    """One speculative block of `prompts`' rows under the chain `logits`, each row drafting as deep as
+    `depths` says where given: its tokens `[rows, block + 1]` and which of them it emitted."""
+    from dew.nn.inputs import ModelInputs
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState
+    from dew.sampling.strategies import block_step, drafting_state
+    from dew.sampling.text import decode_ops, drafting_depths, prefill_state
+
+    transforms, finishing, _ = Sampling(logits=logits, strategy=plan).components()
+    ops = decode_ops(model, params, 0, drafting_depths(model, plan))
+    rows, width = prompts.shape
+
+    def drawn(prompts):
+        state, real = prefill_state(model, params, ModelInputs(prompts), ops)
+        state = drafting_state(state, plan)
+        if depths is not None:
+            state = dataclasses.replace(state, acceptance=jnp.asarray(
+                [[0, 0, depth] for depth in depths], jnp.float32))
+        row = StepState(tokens=jnp.pad(prompts, ((0, 0), (0, budget))),
+                        valid=jnp.pad(jnp.ones(prompts.shape, bool), ((0, 0), (0, budget))),
+                        step=jnp.zeros(rows, jnp.int32), active=real,
+                        keys=jax.random.split(jax.random.key(0), rows), prompt_width=width,
+                        budget=jnp.full(rows, budget, jnp.int32))
+        block = block_step(state, row, jnp.zeros(rows, bool), plan, ops, decoding.chain(transforms),
+                           decoding.finish(finishing), budget)
+        return block.tokens, block.kept
+
+    error, (tokens, kept) = jax.jit(checkify.checkify(drawn, errors=checkify.user_checks))(prompts)
+    error.throw()
+    return np.asarray(tokens), np.asarray(kept)
+
+
+def test_a_row_past_its_own_draft_draws_as_an_active_row_beside_one_that_drafts_deeper():
+    """A row that drafts one token, in a block as wide as the row beside it drafts: the token it draws after
+    its own is drawn by a chain that sees the row active, as the walk's is (row 19431: it saw the row idle
+    past its own draft, so a guided or penalized row drew there by a free row's scores)."""
+    from flax import struct
+
+    from dew.sampling.decoding import TopK
+
+    @struct.dataclass
+    class NextWhereDrawing:
+        """The scores of each token's successor in a row still drawing, its own in one that is not."""
+
+        def __call__(self, state, logits):
+            return jnp.where(state.active[:, None], jnp.roll(logits, 1, axis=-1), logits)
+
+    model = predictor()
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    logits = (NextWhereDrawing(), TopK(1))
+    walked = np.asarray(generate(model, params, prompts, 4, key=jax.random.key(1),
+                                 sampling=Sampling(logits=logits)).tokens)[:, 3:]
+    tokens, kept = one_block(model, params, prompts, Speculative(block=3, price=0.5), logits, depths=(1, 3))
+    assert kept[0].sum() == 2 and kept[1].sum() >= 2
+    for row in range(2):
+        emitted = tokens[row][kept[row]]
+        np.testing.assert_array_equal(emitted, walked[row, :len(emitted)])
+
+
+def test_a_block_runs_its_chain_once_a_distribution():
+    """A speculative block of four runs its chain over the four scores its candidates are judged by, the one
+    its last token is drawn from and the three it drafted by, no draft's again for the token a rejection
+    draws (row 19437: a filter over the vocabulary run twice)."""
+    from flax import struct
+
+    runs = []
+
+    @struct.dataclass
+    class Counted:
+        """Scores as they are, each run counted as it is traced."""
+
+        def __call__(self, state, logits):
+            runs.append(logits.shape)
+            return logits
+
+    model = predictor()
+    prompts = jnp.asarray([[1, 2, 3]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    one_block(model, params, prompts, Speculative(block=4), (Counted(),))
+    assert len(runs) == 8
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
@@ -516,14 +599,13 @@ _FOLDS: list = []
 
 
 def test_a_commit_folds_the_rows_that_keep_a_part_of_what_they_fed():
-    """A commit of a staged call's kept steps (`kv_cache.committed`, `staged_steps.folded_leaves`): a row
+    """A commit of a staged call's kept steps (`staged_steps.committed`, `folded_leaves`): a row
     keeping none of its tokens holds what it held, one keeping every token it fed (a budget-limited row's
     two of a three-wide block among them) or rebuilt (`whole`) what the call left, and the rest their fold,
     which runs over theirs alone (every other row's count none) and not at all where no row keeps a part
     (row 19341's review: a row's extent was read off the block's width, the fold handed every row's count
     and run for every block)."""
-    from dew.nn.kv_cache import STEPS, committed
-    from dew.nn.staged_steps import Folding
+    from dew.nn.staged_steps import STEPS, Folding, committed
 
     valid = jnp.asarray([[1, 1, 1], [1, 1, 0], [1, 1, 1], [1, 1, 1], [1, 1, 1]], bool)
     before, after = ({"layer": {"state": jnp.full((5, 2), value)}} for value in (0.0, 99.0))
@@ -542,6 +624,7 @@ def test_a_commit_folds_the_rows_that_keep_a_part_of_what_they_fed():
     state, folds = kept(0, 2, 3, 3, 1)
     np.testing.assert_array_equal(state, [0.0, 99.0, 99.0, 99.0, 99.0])
     assert folds == [], folds
+
 
 def test_a_staged_verify_takes_the_fused_token_where_a_lone_tokens_wave_would_not():
     """On a B300 (148 SMs), a gated delta net's state of 8 rows by 32 value heads 128 wide fills more than
