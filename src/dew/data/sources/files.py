@@ -1381,6 +1381,34 @@ def _group_rows(fragment: ds.FileFragment) -> np.ndarray:
     return np.asarray([footer.row_group(group).num_rows for group in range(footer.num_row_groups)], np.int64)
 
 
+class _TableRows:
+    """A table's rows as a read hands them on, one at a time: a column of lists of numbers that holds no null
+    (a document's token ids) gives each row its values as a NumPy array, copied off the table's buffer so no
+    row holds the table's memory, and every other column each row's value as Arrow spells it in Python. A
+    row's token ids are then one array, which a loading worker hands on as one buffer and a pack lays out
+    as it is, where a Python list of them crossed a number at a time and was converted back (row 16800)."""
+
+    def __init__(self, table: pa.Table):
+        self.rows = table.num_rows
+        self._columns = {name: _column_values(column.combine_chunks())
+                         for name, column in zip(table.column_names, table.columns, strict=True)}
+
+    def __getitem__(self, index: int) -> Batch:
+        return {name: value(index) for name, value in self._columns.items()}
+
+
+def _column_values(column: pa.Array) -> Callable[[int], object]:
+    """`column`'s value at a row: a list of numbers without nulls as a NumPy array (`_TableRows`), else
+    Arrow's Python value."""
+    kind = column.type
+    numbers = (pa.types.is_list(kind) or pa.types.is_large_list(kind)) and (
+        pa.types.is_integer(kind.value_type) or pa.types.is_floating(kind.value_type))
+    if numbers and column.null_count == 0 and column.values.null_count == 0:
+        values, offsets = column.values.to_numpy(), column.offsets.to_numpy()
+        return lambda index: values[offsets[index]:offsets[index + 1]].copy()
+    return lambda index: column[index].as_py()
+
+
 class _ParquetRows(grain.DatasetIterator):
     """A Parquet file's rows in order, one row group's table held at a time, its footer read as it opens
     (`_Footers`), each row group read as `where` filters it; its position the row group it reads and the
@@ -1396,10 +1424,10 @@ class _ParquetRows(grain.DatasetIterator):
     def __next__(self) -> Batch:
         while self.group < self.groups:
             if self.table is None:
-                self.table = self._read(self.group)
-            if self.row < self.table.num_rows:
+                self.table = _TableRows(self._read(self.group))
+            if self.row < self.table.rows:
                 self.row += 1
-                return self.table.slice(self.row - 1, 1).to_pylist()[0]
+                return self.table[self.row - 1]
             self.group, self.row, self.table = self.group + 1, 0, None
         raise StopIteration
 
@@ -1430,14 +1458,14 @@ class _ArrowFragment:
     index: int
 
     @locked_cached_property
-    def table(self) -> pa.Table:
-        return self.source._fragment_table(self.source._piece(self.index))
+    def table(self) -> _TableRows:
+        return _TableRows(self.source._fragment_table(self.source._piece(self.index)))
 
     def __len__(self) -> int:
-        return self.table.num_rows
+        return self.table.rows
 
     def __getitem__(self, index: int) -> Batch:
-        return self.table.slice(index, 1).to_pylist()[0]
+        return self.table[index]
 
     def __getstate__(self) -> Mapping[str, object]:
         return {"source": self.source, "index": self.index}
