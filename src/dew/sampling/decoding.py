@@ -557,6 +557,14 @@ def _kept_rows(values: jax.Array, k: int, excluded_mass, vocab, width: int) -> j
     return jnp.where(~kept | dropped | above, FILTER, wide)
 
 
+def _by_scores(transform: LogitsTransform) -> bool:
+    """Whether `transform` is a built-in that reads a row's scores alone (`BY_SCORES`), as it is or as
+    `as_pytree` binds it."""
+    if isinstance(transform, jax.tree_util.Partial):
+        return any(transform.func is each.apply for each in BY_SCORES)
+    return type(transform) in BY_SCORES
+
+
 def _nucleus(transform) -> float | jax.Array | None:
     """The mass the tail `transform` leaves out holds at most, where it is the built-in `TopP` (as `as_pytree`
     binds one, `TopP.numerical`, or as it is), else None: a subclass filters as its own call does."""
@@ -1276,6 +1284,19 @@ def components(values: LogitsTransform | Sequence[LogitsTransform]) -> tuple[Log
     return tuple(as_pytree(value) for value in values)
 
 
+class Kept(NamedTuple):
+    """A distribution over a few of the vocabulary's tokens, a row's at each (`LogitsChain.kept`)."""
+
+    ids: jax.Array
+    """The tokens `[rows, k]`, each once."""
+    scores: jax.Array
+    """Their unnormalized log probabilities `[rows, k]`, every other token's none."""
+
+
+BY_SCORES = (Temperature, TopP, MinP, Typical, EpsilonCutoff, EtaCutoff)
+"""The transforms that read a row's scores alone, whichever tokens they are of."""
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class LogitsChain:
     """The ordered transforms, keeping a terminal Greedy for the sampler.
@@ -1295,6 +1316,28 @@ class LogitsChain:
     @property
     def greedy(self) -> bool:
         return bool(self.transforms) and type(self.transforms[-1]) is Greedy
+
+    def kept(self, state: StepState, logits: jax.Array) -> Kept | None:
+        """The chain's distribution over `logits` `[rows, vocab]` held as its tokens alone, where the chain
+        keeps a few: at most `k` past a `TopK`, the one token a `Greedy` picks. None where it bounds none, or
+        where the vocabulary splits over a mesh's Explicit axes. A distribution for a draft to propose by,
+        which may be any (arXiv 2211.17192, algorithm 1): of scores tied at the cutoff, which the chain's own
+        call keeps every one of, the first places' alone are among the `k`. Past the `TopK` the transforms
+        that read scores alone run over those `k`."""
+        bounds = {at: 1 if type(each) is Greedy else each.k for at, each in enumerate(self.transforms)
+                  if type(each) in (TopK, Greedy)}
+        if not bounds or _vocabulary_axes(logits) is not None:
+            return None
+        few, cut = min(*bounds.values(), logits.shape[-1]), min(bounds)
+        after = self.transforms[cut + 1:]
+        if not all(_by_scores(each) for each in after):
+            # A transform past the cut reads which token a score is of: the whole chain's, its best alone.
+            cut, after = len(self.transforms), ()
+        before = dataclasses.replace(self, transforms=self.transforms[:cut])
+        scores, ids = lax.top_k(before(state, logits), few)
+        for transform in after:
+            scores = transform(state, scores).astype(jnp.float32)
+        return Kept(ids, scores)
 
     def __call__(self, state: StepState, logits: jax.Array) -> jax.Array:
         transforms, at = self.transforms, 0

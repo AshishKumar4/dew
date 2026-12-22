@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 from jax.experimental import checkify
 from model_support import attending, decoder
+from reference_error import assert_rows_near
 
 from dew.sampling import Sampling, Speculative, TreeShape, TreeSpeculative, generate
 
@@ -361,6 +362,55 @@ def test_a_blocks_first_two_tokens_are_drawn_as_the_target_draws_them(plan, top)
         return pairs[kept]
 
     assert_draws_as_declared(counts, chances[kept], "a speculative block's first two tokens", seeds=LAW_SEEDS)
+
+
+@pytest.mark.parametrize("top, p", [(3, None), (3, 0.7), (1, None), (13, None)])
+def test_a_draft_of_a_chains_few_tokens_and_what_a_rejection_draws_make_the_targets_law(top, p):
+    """A draft under a top-k proposes among exactly `k` tokens, the first places of scores tied at the cutoff,
+    where the target keeps every one tied: taken at the ratio of the two and replaced, where turned down, by
+    the target's less the draft's (`strategies.less`), each token comes at the target's own chance (arXiv
+    2211.17192, algorithm 1), over scores of a few values, most of them tied, and with a top-p after it. A
+    row that turned none down reads the target's own."""
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState, TopK, TopP
+    from dew.sampling.strategies import less
+
+    transforms = decoding.chain(decoding.components([TopK(top), *([] if p is None else [TopP(p)])]))
+    scores = np.random.default_rng(0).integers(0, 4, (2, 64, 13)).astype(np.float32) / 2
+    step = StepState(jnp.zeros((64, 1), jnp.int32), jnp.ones((64, 1), bool), jnp.zeros(64, jnp.int32),
+                     jnp.ones(64, bool), jax.random.split(jax.random.key(0), 64))
+    target, kept = transforms(step, jnp.asarray(scores[0])), transforms.kept(step, jnp.asarray(scores[1]))
+    assert kept.ids.shape == (64, top)
+    q = np.zeros((64, 13))
+    np.put_along_axis(q, np.asarray(kept.ids), np.asarray(jax.nn.softmax(kept.scores), np.float64), axis=1)
+    law = np.asarray(jax.nn.softmax(target), np.float64)
+    taken = np.minimum(q, law)
+    replaced = np.asarray(jax.nn.softmax(less(target, kept, jnp.ones(64, bool))), np.float64)
+    assert_rows_near(taken + (1 - taken.sum(axis=1, keepdims=True)) * replaced, law, "a block's law",
+                     scaled=1e-6)
+    np.testing.assert_array_equal(less(target, kept, jnp.zeros(64, bool)), target)
+
+
+def test_a_draft_under_a_top_k_draws_among_its_few_tokens():
+    """A block of four under a top-k draws noise for the vocabulary twice, the target's first token and the
+    one that ends the block, and for each candidate its draft proposes over the `k` alone; without a top-k,
+    for every one of them over the vocabulary."""
+    from dew.nn import programs
+
+    model = predictor()
+    prompt = jnp.asarray([[1, 2, 3]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompt)
+
+    def widths(top) -> list[int]:
+        sampling = Sampling(temperature=1.0, top_k=top, strategy=Speculative(block=4))
+        traced = jax.make_jaxpr(lambda params: generate(
+            model, params, prompt, 6, key=jax.random.key(0), sampling=sampling).tokens)(params)
+        return [equation.outvars[0].aval.shape[-1] for equation in programs.equations(traced.jaxpr)
+                if equation.primitive.name == "random_bits" and equation.outvars[0].aval.shape]
+
+    few, whole = widths(5), widths(None)
+    assert few.count(model.vocab_size) == 2 and few.count(5) == 3, few
+    assert whole.count(model.vocab_size) == 5, whole
 
 
 def pair_law(model, top: int | None = None):

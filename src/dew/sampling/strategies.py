@@ -36,7 +36,7 @@ from dew.nn.block_draft import CheckedPasses
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling import decoding
-from dew.sampling.decoding import Finish, StepState
+from dew.sampling.decoding import Finish, Kept, LogitsChain, StepState
 from dew.sampling.guided import Grammar
 from dew.sampling.trees import DraftTree, TreeBlock, TreeDraft, TreeShape
 
@@ -1003,7 +1003,8 @@ class _Drafted(NamedTuple):
 
     `candidates` is the block's proposed tokens, `opening` the target's
     distribution the first was drawn from, `drafts` the scores after the chain
-    the draft drew each candidate after it from, `likelihoods` the log probability
+    the draft drew each candidate after it from, over the vocabulary or the few tokens the chain keeps
+    (`decoding.Kept`), `likelihoods` the log probability
     it drew each with, and `steps` the `StepState` at each slot. `offered`
     marks the candidates the confidence criterion still let the draft make,
     and `ending` whether a stopping criterion fired on each of them. The
@@ -1013,7 +1014,7 @@ class _Drafted(NamedTuple):
 
     candidates: list[jax.Array]
     opening: jax.Array
-    drafts: list[jax.Array]
+    drafts: list[jax.Array | Kept]
     likelihoods: list[jax.Array]
     steps: list[StepState]
     offered: list[jax.Array]
@@ -1062,11 +1063,14 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
     def drawn_at(depth: int, logits: jax.Array) -> jax.Array:
         """Candidate `depth`, drawn from the draft's logits for it; a row the chain leaves no draft token to
         draw (a ban of every token the draft offers) offers none from here."""
-        drawn = transform(states[depth], logits.astype(jnp.float32))
-        drafting = live[-1] & wellformed(drawn)
-        token = select(keys[:, depth], drawn, drafting)
-        drafts.append(drawn)
-        likelihoods.append(categorical.token_log_probs(drawn, token))
+        wide = logits.astype(jnp.float32)
+        kept = transform.kept(states[depth], wide) if isinstance(transform, LogitsChain) else None
+        scores = transform(states[depth], wide) if kept is None else kept.scores
+        drafting = live[-1] & wellformed(scores)
+        place = select(keys[:, depth], scores, drafting)
+        token = place if kept is None else kept.ids[jnp.arange(rows), place].astype(place.dtype)
+        drafts.append(scores if kept is None else kept)
+        likelihoods.append(categorical.token_log_probs(scores, place))
         candidates.append(token)
         offered.append(sure[-1] & drafting)
         sure.append(sure[-1] & drafting & (jnp.exp(likelihoods[-1]) >= plan.confidence))
@@ -1208,6 +1212,20 @@ def _positive_part(p: jax.Array, q: jax.Array) -> jax.Array:
     return residual / jnp.where(weight > 0, weight, 1.0)
 
 
+def less(target: jax.Array, draft: Kept, rows: jax.Array) -> jax.Array:
+    """The scores of the positive part of `target`'s distribution `[rows, vocab]` less `draft`'s, which a
+    rejected candidate is replaced by (arXiv 2211.17192, algorithm 1), on the `rows` that rejected one, up to
+    a constant a row: `target`'s own at every token but the draft's few. A row that part leaves nothing of,
+    the two alike to a rounding, keeps the target's."""
+    peak, total, shifted = categorical.partition(target)
+    at = jnp.arange(target.shape[0])[:, None], draft.ids
+    held = shifted[at] / total[:, None]
+    left = jnp.maximum(held - categorical.probabilities(draft.scores), 0.0)
+    remains = jnp.sum(left, axis=-1) + jnp.maximum(1.0 - jnp.sum(held, axis=-1), 0.0) > 0
+    scale = (peak + jnp.log(total))[:, None]
+    return target.at[at].set(jnp.where((rows & remains)[:, None], jnp.log(left) + scale, target[at]))
+
+
 class _Scored(NamedTuple):
     """A token's likelihoods at one slot of a block: all the block keeps of the slot's two distributions but
     where a row ends (`_ended`), whatever support a chain leaves them (a top-k keeps every score tied at its
@@ -1261,10 +1279,10 @@ def _ended(drafted: _Drafted, verified: jax.Array, matched: jax.Array, rejected:
            ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The distributions of the token that ends each row's block, formed at its last slot alone: the target's
     after its `matched` kept tokens, the model's own there, and the one the token is drawn from, the target's
-    or, in a row that `rejected` a candidate, the logarithm of the normalized positive part of the target's
-    less the draft's. That part lies on the target's support, every score tied at a top-k's cutoff in it, and
-    reads the draft's scores as it drew by them (`_Drafted.drafts`), no chain run over them again (row
-    19437); a block no row rejects in forms none."""
+    or, in a row that `rejected` a candidate, the logarithm of the positive part of the target's less the
+    draft's, read of the draft's scores as it drew by them (`_Drafted.drafts`), no chain run over them again:
+    where the draft kept a few tokens, the target's own but at those (`less`; row 19437). A block no row
+    rejects in forms none."""
     names = ("tokens", "valid", "step", "active")
     held = dataclasses.replace(drafted.steps[0], **dict(zip(names, _slot_of(
         [tuple(getattr(each, name) for name in names) for each in drafted.steps], matched), strict=True)))
@@ -1275,8 +1293,10 @@ def _ended(drafted: _Drafted, verified: jax.Array, matched: jax.Array, rejected:
 
     def residual(target: jax.Array) -> jax.Array:
         # A row that kept every candidate turned none down, and reads no draft here.
-        part = _positive_part(categorical.probabilities(target),
-                              categorical.probabilities(_slot_of(drafted.drafts, matched - 1)))
+        draft = _slot_of(drafted.drafts, matched - 1)
+        if isinstance(draft, Kept):
+            return less(target, draft, rejected)
+        part = _positive_part(categorical.probabilities(target), categorical.probabilities(draft))
         return jnp.where(rejected[:, None], jnp.log(part), target)
 
     return target, raw, lax.cond(jnp.any(rejected), residual, lambda target: target, target)
