@@ -502,20 +502,13 @@ def _record_and_flush(
     common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
     reads: tuple[set[str] | None, set[str], list[set[str]] | None], publish_by: float | None,
     held_class: str | None, on_local_verdict: Callable[[], None] | None,
-    seal_progress: tuple[Path, int] | None = None,
 ) -> None:
-    """Seal recall progress, persist unit verdict, and notify the lane BEFORE `kept_records`, ensuring a
-    failure in any of them never skips later writes or mandatory red revocation. Under trainci's outbox
+    """Persist unit verdict and notify the lane BEFORE `kept_records`, ensuring a failure in either never
+    skips later writes or mandatory red revocation. Under trainci's outbox
     (`run_keys.outboxed`) a red's revocation is a request its verdict carries from its first write, which the
     controller answers wherever the task then ends. Nothing is read, hashed or sent before that write: a red
     lost would leave an earlier green standing, where one whose evidence is lost only revokes too much."""
-    failures: list[BaseException] = []
-    if seal_progress is not None:
-        pid_path, exit_code = seal_progress
-        try:
-            ci.progress.ended(ci.read_text(pid_path), exit_code)
-        except BaseException as error:
-            failures.append(error)
+    failure: BaseException | None = None
     reds = ci.run_keys.revocations(python, ran, ci.pinned_classes(), network, held_class) if recording else {}
     if ci.run_keys.outboxed():
         ci.run_keys.requested(python, ran, reds, common)
@@ -524,7 +517,7 @@ def _record_and_flush(
         if on_local_verdict is not None:
             on_local_verdict()
     except BaseException as error:
-        failures.append(error)
+        failure = error
         # No verdict carries its reds' requests: the task begins their epochs itself (`run_keys.revokers`).
         for found in ran:
             found.pop("pending_revocations", None)
@@ -532,8 +525,8 @@ def _record_and_flush(
         python, rows, ran, out, files, common, network, began_in, recording,
         reads, reds, publish_by, held_class=held_class,
     )
-    if failures:
-        raise failures[0]
+    if failure is not None:
+        raise failure
     if updated and on_local_verdict is not None:
         on_local_verdict()
 
@@ -585,11 +578,10 @@ is one process's, as before. Coverage's runs are one process each, its data file
 whose files' selections a recycle would read as their own."""
 
 
-def ran_in_processes(base: list[str], resumes: bool,
-                     environment_of: Callable[[Path | None], dict[str, str]], recycle_at: int | None,
-                     root: Path, ends: float, grace: float, files: tuple[Path, Path, Path],
-                     named: tuple[str, list[str], str], began: float, aside: Path,
-                     done_before: Mapping[str, float], out: Path) -> Processes | None:
+def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], dict[str, str]],
+                     recycle_at: int | None, root: Path, ends: float, grace: float,
+                     files: tuple[Path, Path, Path], named: tuple[str, list[str], str], began: float,
+                     aside: Path, out: Path) -> Processes | None:
     """A task's pytest command (`base`, its set-aside and recycling plugins added), run again in a fresh
     process after each that recycle.py ended past `recycle_at` resident (its files beside the task's
     temporary ones in `root`, never in its checkout, whose writes a row's record weighs), the tests each
@@ -600,14 +592,14 @@ def ran_in_processes(base: list[str], resumes: bool,
     its report, a kill) is the last."""
     report, pid, collection = files
     python, tests, group = named
-    # A resuming task's, or a dry prepare's, tests set aside as they pass; a dry prepare's run past a recycle.
-    sets_aside = resumes or recycle_at is not None
     elig_file = root / "eligibility.json"
-    command = [*base, "-p", "eligibility", *(["-p", "progress"] if sets_aside else []),
-               *(["-p", "recycle"] if recycle_at is not None else [])]
-    environment = {**environment_of(aside if sets_aside else None), "DEW_SKIP_ELIGIBILITY": str(elig_file)}
+    command = [*base, "-p", "eligibility",
+               *(["-p", "progress", "-p", "recycle"] if recycle_at is not None else [])]
+    environment = {**environment_of(aside if recycle_at is not None else None),
+                   "DEW_SKIP_ELIGIBILITY": str(elig_file)}
     recycled, selected = root / "recycled", root / "recycle-selected.json"
     if recycle_at is not None:
+        aside.write_text("[]")
         environment = {**environment, ci.recycle.RECYCLE_AT: str(recycle_at),
                        ci.recycle.RECYCLED: str(recycled), ci.recycle.SELECTED: str(selected)}
     earlier: list[ET.Element] = []
@@ -647,7 +639,7 @@ def ran_in_processes(base: list[str], resumes: bool,
         outputs.append(output)
         recycles += 1
         ci.restored(last[5], before, out)
-        aside.write_text(json.dumps(sorted({*done_before, *(ci.grading.node_of(case) for case in earlier)})))
+        aside.write_text(json.dumps(sorted({ci.grading.node_of(case) for case in earlier})))
     # Its last's result, its output every process's.
     returncode, output, expired, dump, opened, wrote, evidence = last
     last = (returncode, "\n".join([*outputs, output]), expired, dump, opened, wrote, evidence)
@@ -655,8 +647,7 @@ def ran_in_processes(base: list[str], resumes: bool,
 
 
 def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element],
-                  processes: Processes, done_before: Mapping[str, float] = MappingProxyType({})
-                  ) -> tuple[list[str], list, list[ET.Element]]:
+                  processes: Processes) -> tuple[list[str], list, list[ET.Element]]:
     """Row `name`'s grade (`red`, `failed`) by its last process's own cases (`own`), joined by its earlier
     processes' (`ran_in_processes`, run past a recycle): red unless every test its first process selected
     (recycle.py's `SELECTED`) was reported by one of them, whatever a later collection found (a test a later
@@ -665,8 +656,7 @@ def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element]
     file = ci.grading.owning(name)
     before = [case for case in processes.earlier if ci.grading.of(case, name)]
     chosen = {node for node in processes.first_selected if ci.grading.owning(node) == file}
-    # A test a recalled attempt passed, which this attempt set aside (`progress.resumed`), ran.
-    never_ran = sorted(chosen - {ci.grading.node_of(case) for case in [*before, *own]} - set(done_before))
+    never_ran = sorted(chosen - {ci.grading.node_of(case) for case in [*before, *own]})
     if not chosen or never_ran:
         red = [*red, "its processes, run past a recycle, reported not every test its first selected: "
                + (", ".join(never_ran[:6]) if chosen else "its first process's selection unread")]
@@ -676,24 +666,18 @@ def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element]
     return red_before + red, failed_before + failed, before + own
 
 
-def row_tests(name: str, own: list[ET.Element], done_before: Mapping[str, float],
+def row_tests(name: str, own: list[ET.Element],
               collection_info: Mapping[str, Any] = MappingProxyType({})) -> dict:
     """Row `name`'s tests, each by its node with its seconds (`tests`): its cases `own`, a run past a
-    recycle's earlier ones among them (`graded_across`), and the tests a recalled attempt passed, which it
-    set aside (`progress.resumed`); those of them pytest skipped (`skipped`); and the post-deselection
+    recycle's earlier ones among them (`graded_across`); those of them pytest skipped (`skipped`); that they
+    are the whole attempt's (`attempt_scope`), as trainci's timings read it; and the post-deselection
     `cpu_eligible`/`device_only` node IDs recorded during collection so fresh and cached rows alike carry
     skip eligibility without re-collecting (rows 14313, 18996)."""
-    recalled = {node: seconds for node, seconds in done_before.items() if ci.grading.holds(name, node)}
-    own_times = {ci.grading.node_of(case): float(case.get("time") or 0) for case in own}
     out: dict[str, Any] = {
-        "tests": {**recalled, **own_times},
+        "tests": {ci.grading.node_of(case): float(case.get("time") or 0) for case in own},
         "skipped": sorted({ci.grading.node_of(case) for case in own if case.find("skipped") is not None}),
-        "attempt_scope": "resumed" if recalled else "full",
+        "attempt_scope": "full",
     }
-    if recalled:
-        # Attempt-scoped test duration for setup inference after recall (row 19084): `row['seconds']`
-        # measures only the current attempt's wall time while `tests` merges recalled cases for grading.
-        out["attempt_test_seconds"] = round(sum(own_times.values()), 3)
     if "cpu_eligible" in collection_info or "device_only" in collection_info:
         out["cpu_eligible"] = sorted(
             node for node in collection_info.get("cpu_eligible", ()) if ci.grading.holds(name, node)
@@ -735,35 +719,26 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     environ = environ if coverage is None else {**environ, "COVERAGE_FILE": str(coverage / ".coverage")}
     run = ci.invocation.selected(ci.invocation.pytest_run(python, report, *measured), network,
                                  site is not None)
-    # A resuming task sets aside the tests its recalled attempt passed (`resumed`); a site's map task, a trace
-    # and a run that records none (a prepare's, whose tests still prepare into this store) resume none.
-    resumes = recorded and site is None and coverage is None and not variant.startswith(ci.prepares.PREPARE)
-    done_before, cold_before, peak_before = (
-        ci.progress.resumed(tests, ci.grading.owning, not group) if resumes else ({}, set(), None))
-    (aside := out.with_name(f"{out.name}.set-aside.json")).write_text(json.dumps(sorted(done_before)))
-    # A traced run's rows, timed under tracing, are no rows to reuse, nor the census's, nor a resumed one's,
-    # whose earlier attempt's opens no record holds; no other read their epochs (`epochs_first`).
+    # A traced run's rows, timed under tracing, are no rows to reuse, nor the census's; no other read their
+    # epochs (`epochs_first`).
     recording = (recorded and coverage is None and not (environ and ci.check1_wire().CENSUS in environ)
-                 and not done_before and os.environ.get(ci.RECORDS) != "off")
+                 and os.environ.get(ci.RECORDS) != "off")
     began_in = ci.epochs_first(python, tests, group, common, network, ends, recording, held_class=held_class)
     chosen, beside = cell_selected(tests, split, site)
     with ci.temp_roots.temp_root() as root:
         processes = ci.ran_in_processes(
-            [*ci.invocation.pytest_command(run, tests, chosen), *beside], resumes,
+            [*ci.invocation.pytest_command(run, tests, chosen), *beside],
             lambda aside_at: ci.task_environment(
                 environ, site, root, (log, collection, unrecorded, pid), aside_at, group, network, tests),
             recycle_at, Path(root), ends, grace, (report, pid, collection), (python, tests, group), began,
-            aside, done_before, out)
+            out.with_name(f"{out.name}.set-aside.json"), out)
     if processes is None:
         code = ci.unstarted(out, rows, python, tests, group)
         if on_local_verdict:
             on_local_verdict()
         return code
     returncode, output, expired, dump, opened, wrote, evidence = processes.last
-    # This attempt's isolated peak (progress.task_peak returns None on shared cgroups), plus any task-scoped
-    # peak carried from a recalled earlier attempt (`progress.resumed`).
-    peak = max((found for found in (ci.progress.task_peak(ci.host), peak_before) if found is not None),
-               default=None)
+    peak = ci.peaks.task_peak(ci.host)
     terminal, reported = ci.reported_cases(report)
     cases = processes.earlier + terminal
     # How collection found each file: a file with no row is green only where every test it holds was set aside
@@ -791,7 +766,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                                                reported, returncode, deadline if expired else None,
                                                running, pid.is_file(), running)
         if processes.segments > 1:
-            red, failed, own = ci.graded_across(name, red, failed, own, processes, done_before)
+            red, failed, own = ci.graded_across(name, red, failed, own, processes)
         unobserved, seconds = name not in shares, shares.get(name, 0.0)
         ran.append({"name": ci.row(python, name, group), "exitCode": 1 if red else 0, "seconds": seconds,
                     "output": "\n".join(red + ([dump[:12000]] if dump else [])
@@ -801,20 +776,18 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     **({"unobserved": True} if unobserved else {}),
                     **({"signal": -returncode} if red and not expired and returncode is not None
                        and returncode < 0 else {}),
-                    **ci.row_tests(name, own, done_before, elig_counts.get(owner, {})),
-                    **({"cold": cold} if (cold := sorted(set(ci.grading.compiled_cold(own)) | {
-                        node for node in cold_before if ci.grading.holds(name, node)})) else {}),
+                    **ci.row_tests(name, own, elig_counts.get(owner, {})),
+                    **({"cold": cold} if (cold := sorted(set(ci.grading.compiled_cold(own)))) else {}),
                     "ynn_switched": ci.grading.ynn_switched(own), "cells": ci.grading.flow_cells(own),
                     **({"peak": peak, "peak_scope": "task"} if peak is not None else {}),
                     **judging(python, name, site, ci.row(python, name, group if site or variant.startswith(
                         ci.prepares.PREPARE) else ""), seconds), **cause, **ci.asked(site),
                     **ci.stopped(site)})
     ran = judged(ran) if judged else ran
-    seal = (pid, int(any(found["exitCode"] for found in ran))) if resumes else None
     _record_and_flush(
         python, rows, ran, out, (log, unrecorded), common, network, began_in, recording,
         (opened if processes.segments == 1 else None, set(wrote), written), publish_by,
-        held_class, on_local_verdict, seal_progress=seal,
+        held_class, on_local_verdict,
     )
     return 0
 
@@ -867,7 +840,7 @@ def task_environment(environ: Mapping[str, str], site: re.Match[str] | None, roo
                      network: bool, tests: Sequence[str] = ()) -> dict[str, str]:
     """The environment of the pytest `tested` starts under `environ` over test files `tests`: its task's
     `files` (`task_files`: the recorder's log, collection's, the unrecorded files' and its process id), its
-    temporary root `root`, and `aside`, the tests a resumed attempt sets aside, where it resumes; with
+    temporary root `root`, and `aside`, the tests a run past a recycle sets aside, where it recycles; with
     `network`, the Hub open."""
     log, collection, unrecorded, pid = files
     environment = ci.site_child(ci.invocation.pytest_environment({

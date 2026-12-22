@@ -68,7 +68,7 @@ def pytest_collection_finish(session) -> None:
 
 def pytest_runtest_teardown(item, nextitem) -> None:
     """Whether the session ends after `item` for a test marked `FRESH`: it, or the test pytest runs next
-    (`nextitem`, as the tests it runs stand, a resumed attempt's set aside already)."""
+    (`nextitem`, as the tests it runs stand, those an earlier process reported set aside already)."""
     _session["fresh"] = any(each is not None and each.get_closest_marker(FRESH) is not None
                             for each in (item, nextitem))
 
