@@ -647,8 +647,10 @@ def test_a_server_of_a_runs_host_table_its_devices_do_not_divide_draws_and_reloa
     weights, as the other's placement holds them on other devices, and, after a release, which holds the
     weights' shapes alone, a reload of the table at its own rows from the host, keeping the table split in
     host memory, the requests after each drawing by the new weights; a reload whose rows past the table's
-    own hold values is refused."""
+    own hold values is refused. No read of a served table on the host keeps a copy of it beside it (JAX
+    keeps a read's host copy on the array it read, `ArrayImpl._npy_value`)."""
     from flax.traverse_util import flatten_dict, unflatten_dict
+    from jax._src.array import ArrayImpl
 
     from dew.inference.serving import Server
 
@@ -679,6 +681,9 @@ def test_a_server_of_a_runs_host_table_its_devices_do_not_divide_draws_and_reloa
             held = table_of(server.variables)
             assert held.shape[0] == rows and held.sharding.memory_kind == "pinned_host", held.sharding
         assert apart._apart is not None
+        served = table_of(apart.variables)
+        assert not [array for array in (served, *(shard.data for shard in served.addressable_shards))
+                    if isinstance(array, ArrayImpl) and array._npy_value is not None]
         copied = table_of(apart._apart.variables)
         assert copied.shape[0] == 168 and copied.sharding.memory_kind == "pinned_host", copied.sharding
         assert {shard.data.shape[0] for shard in copied.addressable_shards} == {56}

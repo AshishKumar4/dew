@@ -199,7 +199,7 @@ def held_past(leaf, own: tuple[int, ...]) -> bool:
                     if stop > size]
         if not reaching:
             continue
-        held = np.asarray(block)
+        held = _read(block) if isinstance(block, jax.Array) else np.asarray(block)
         for axis, first in reaching:
             if np.any(held[tuple(slice(max(0, first), None) if at == axis else slice(None)
                                  for at in range(len(own)))]):
@@ -210,11 +210,12 @@ def held_past(leaf, own: tuple[int, ...]) -> bool:
 def padded_leaf(leaf, shape: tuple[int, ...], sharding, dtype=None):
     """`leaf` padded with zeros at the end of each axis, or cut there (another placement's zero rows), to
     `shape`, in `dtype` (its own where None), placed by `sharding` where given: a traced array, or one in
-    device memory on `sharding`'s devices, in one program; any other a shard at a time from one read of it
-    on the host, each shard its own region of it, cast, and zeros past it (`jax.make_array_from_callback`):
-    a host array as it is, one in host memory (whose slice in a program a GPU computes in device memory)
-    or on other devices brought there first, as a server's move of its weights between meshes over several
-    processes gathers them."""
+    device memory on `sharding`'s devices, in one program; any other a shard at a time on the host, each
+    made of the parts of `leaf` it holds, cast, and zeros past them (`jax.make_array_from_callback`): a
+    host array's as it is, and an array's (one in host memory, whose slice in a program a GPU computes in
+    device memory, or on other devices) read off its own shards that reach it alone (`_read`), so no host
+    holds the table whole on the way; an array this process holds part of gathered first, as a server's
+    move of its weights between meshes over several processes gathers them."""
     dtype = np.dtype(leaf.dtype if dtype is None else dtype)
     if isinstance(leaf, Tracer):
         return _padded(leaf, shape, dtype)
@@ -223,8 +224,8 @@ def padded_leaf(leaf, shape: tuple[int, ...], sharding, dtype=None):
     if isinstance(leaf, jax.Array) and leaf.sharding.memory_kind in (None, "device") and not (
             leaf.committed and leaf.sharding.device_set != sharding.device_set):
         return program(_padded, static_argnums=(1, 2), out_shardings=sharding)(leaf, shape, dtype)
-    source = np.asarray(leaf)
-    return jax.make_array_from_callback(shape, sharding, lambda index: _region(source, index, shape, dtype))
+    sources = _sources(leaf)
+    return jax.make_array_from_callback(shape, sharding, lambda index: _region(sources, index, shape, dtype))
 
 
 def _padded(leaf: jax.Array, shape: tuple[int, ...], dtype: np.dtype) -> jax.Array:
@@ -235,14 +236,40 @@ def _padded(leaf: jax.Array, shape: tuple[int, ...], dtype: np.dtype) -> jax.Arr
     return jnp.pad(leaf[cut], widths).astype(dtype)
 
 
-def _region(source: np.ndarray, index: tuple[slice, ...] | None, shape: tuple[int, ...],
-            dtype: np.dtype) -> np.ndarray:
-    """The shard at `index` of `source` padded with zeros, or cut, to `shape` (`padded_leaf`'s, on the
-    host)."""
+def _sources(leaf) -> list[tuple[tuple[range, ...], jax.Array | np.ndarray]]:
+    """The parts `leaf` is read from, each its own region's bounds and its values: an array's distinct
+    shards this process holds, a host array whole."""
+    if not isinstance(leaf, jax.Array):
+        return [(tuple(range(size) for size in np.shape(leaf)), np.asarray(leaf))]
+    parts: dict[tuple[tuple[int, int], ...], tuple[tuple[range, ...], jax.Array]] = {}
+    for shard in leaf.addressable_shards:
+        bounds = tuple(range(*part.indices(size)) for part, size in zip(shard.index, leaf.shape, strict=True))
+        parts.setdefault(tuple((bound.start, bound.stop) for bound in bounds), (bounds, shard.data))
+    return list(parts.values())
+
+
+def _read(block: jax.Array) -> np.ndarray:
+    """`block`'s values on the host, read through an array of its own over its buffers, so the copy goes with
+    it: JAX keeps a read's host copy on the array it read (`ArrayImpl._npy_value`), beside a live table that
+    array would be."""
+    return np.asarray(jax.make_array_from_single_device_arrays(block.shape, block.sharding, [block]))
+
+
+def _region(sources: list[tuple[tuple[range, ...], jax.Array | np.ndarray]], index: tuple[slice, ...] | None,
+            shape: tuple[int, ...], dtype: np.dtype) -> np.ndarray:
+    """The shard at `index` of a leaf of `shape`, made of the parts of `sources` (`_sources`) it holds, cast
+    to `dtype`, zeros past them (`padded_leaf`'s, on the host)."""
     assert index is not None, "JAX hands each addressable shard its index"
     bounds = [range(*part.indices(size)) for part, size in zip(index, shape, strict=True)]
     region = np.zeros([len(bound) for bound in bounds], dtype)
-    read = tuple(slice(bound.start, min(bound.stop, own))
-                 for bound, own in zip(bounds, source.shape, strict=True))
-    region[tuple(slice(0, max(0, part.stop - part.start)) for part in read)] = source[read]
+    for held, values in sources:
+        overlap = [range(max(want.start, have.start), min(want.stop, have.stop))
+                   for want, have in zip(bounds, held, strict=True)]
+        if any(len(part) == 0 for part in overlap):
+            continue
+        read = _read(values) if isinstance(values, jax.Array) else values
+        region[tuple(slice(part.start - want.start, part.stop - want.start)
+                     for part, want in zip(overlap, bounds, strict=True))] = read[
+            tuple(slice(part.start - have.start, part.stop - have.start)
+                  for part, have in zip(overlap, held, strict=True))]
     return region

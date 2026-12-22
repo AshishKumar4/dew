@@ -101,12 +101,12 @@ def _held_on(tables: HeldRows, names: tuple[str, ...], shape: tuple[int, ...], t
     return tuple(held)
 
 
-def at_home(leaves: Sequence[jax.Array], phase: str) -> list[np.ndarray]:
-    """`leaves` on this process's host, each whole: read off its devices where this process holds it all,
-    else gathered to every process's host under the mesh it lies on (`collective_host`, every process
-    calling it)."""
+def at_home(leaves: Sequence[jax.Array], phase: str) -> Sequence[jax.Array | np.ndarray]:
+    """`leaves` as this process reads them whole: as they are where it holds them all, each shard read where
+    it is wanted (`padded_leaf`), else gathered to every process's host under the mesh they lie on
+    (`collective_host`, every process calling it)."""
     if all(leaf.is_fully_addressable for leaf in leaves):
-        return [np.asarray(leaf) for leaf in leaves]
+        return leaves
     source = next(leaf.sharding.mesh for leaf in leaves if isinstance(leaf.sharding, NamedSharding))
     assert isinstance(source, Mesh), "an array's placed sharding names a concrete mesh"
     with jax.set_mesh(source):
