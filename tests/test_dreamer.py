@@ -163,7 +163,8 @@ def test_dreamer_filled_and_split_step_updates_as_the_real_windows_whole(dynamic
         moved = steps.stepped(1, real_batch, variables=variables, ema=ema)
         return moved.variables["params"], moved.ema
 
-    assert_as_exact(split_arm, whole_arm, draw, f"DreamerV3 filled and split update ({dynamics_kind})",
+    assert_as_exact(split_arm, dew_path(whole_arm), draw,
+                    f"DreamerV3 filled and split update ({dynamics_kind})",
                     seeds=DREAMER_SPLIT_SEEDS, truth_fn=float64_replay(whole_update, compiled=True))
     # Its imagined returns span past unit scale: the whole step's return bounds moved from the seeded ones
     # toward their 5th and 95th percentiles at `return_rate`, so the percentiles' span is what the step

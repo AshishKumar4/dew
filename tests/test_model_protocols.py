@@ -94,6 +94,11 @@ def _cotangent(logits: jax.Array | jax.ShapeDtypeStruct) -> jax.Array:
     return jax.random.normal(jax.random.key(1), logits.shape, logits.dtype)
 
 
+def _over(call: Callable, tokens: jax.Array, variables) -> jax.Array:
+    """`call`, a model's read, of `variables` over `tokens`."""
+    return call(variables, tokens)
+
+
 def gradient(model, variables, tokens, cotangent, **apply) -> dict:
     """The gradient of `<model's output, cotangent>` in every floating parameter, by path
     (`floating_gradient`), compiled as one program: op by op its backward compiled 1,700 to 2,300 programs
@@ -108,35 +113,52 @@ dtypes = pytest.mark.parametrize("dtype", DTYPES)
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 @pytest.mark.parametrize("name", WITNESSED)
-def test_a_token_models_reads_cache_invariance_and_gradients_match_its_forward(name):
-    """A token model's `logits`, `logits_from_hidden` and `output_table` contraction agree bit for bit
-    with its forward (at both checkpoint dtypes for decoders), neither `logits` nor `hidden_states`
-    writes a `cache` or alters an allocated decode cache, and a decoder's gradients through `logits` are
-    its forward's, bit for bit, each one program (`gradient`)."""
-    source, read = loaded(name, "float32"), reads(name, "float32")
+def test_a_token_models_every_read_is_its_forward_and_writes_no_cache(name):
+    """A token model's `logits`, its `logits_from_hidden`, its `output_table` contraction and its logits at
+    another cache capacity agree bit for bit with its forward (its `logits` at both checkpoint dtypes for
+    decoders), neither `logits` nor `hidden_states` writes a `cache` or alters an allocated decode cache, and a
+    decoder's gradients through `logits` are its forward's, bit for bit. The reads a claim compares are one
+    program's, where the same computation is one: op by op they were most of the test."""
+    source, rows = loaded(name), tokens(name)
     model, variables = source.model, source.variables
-    if name in DECODERS:
-        same(read.logits, model.apply(variables, read.tokens))
-        bf16, bf16_read = loaded(name, "bfloat16"), reads(name, "bfloat16")
-        same(bf16_read.logits, bf16.model.apply(bf16.variables, bf16_read.tokens))
-    same(model.apply(variables, read.hidden, method="logits_from_hidden"), read.logits)
-    if read.table is not None:
-        same(contracted(read.hidden, read.table, variables), read.logits)
+    sized = model.with_cache_capacity(CAPACITY)
+    table = model.apply(variables, method="output_table")
+    # The matrix a loss contracts is one of the variables' own arrays, no copy of it.
+    assert table is None or any(table.matrix is leaf for leaf in jax.tree.leaves(variables))
+    cache = _programs(name, "model", tuple(_decoding(name).items())).allocated(variables) if model.causal else None
 
-    cache = (model.apply(variables, ROWS, method="init_cache", mutable=["cache"])[1]["cache"]
-             if model.causal else None)
-    for method in ("logits", "hidden_states"):
-        without, written = model.apply(variables, read.tokens, method=method, mutable=True)
-        assert "cache" not in written, method
-        if cache is not None:
-            beside, written_c = model.apply({**variables, "cache": cache}, read.tokens,
-                                            method=method, mutable=True)
-            same(written_c["cache"], cache)
-            same(beside, without)
+    @jax.jit
+    def read(variables, cache):
+        reads, left = {"logits": [], "hidden_states": []}, []
+        for held in ({}, {} if cache is None else {"cache": cache}):
+            for method, found in reads.items():
+                value, written = model.apply({**variables, **held}, rows, method=method, mutable=True)
+                assert ("cache" in written) == ("cache" in held), method
+                found.append(value)
+                left.append(written.get("cache"))
+        states, *_ = reads["hidden_states"]
+        reads["logits"] += [model.apply(variables, states, method="logits_from_hidden"),
+                            sized.apply(variables, rows, method="logits")]
+        if table is not None:
+            reads["logits"].append(model.apply(variables, method="output_table").logits(states))
+        if name in DECODERS:
+            reads["logits"].append(model.apply(variables, rows))
+        return reads, left
+
+    reads, (_, _, *left) = read(variables, cache)
+    for found in reads.values():
+        for each in found[1:]:
+            same(each, found[0])
+    for each in left:
+        same(each, cache)
     if name in DECODERS:
-        cotangent = _cotangent(read.logits)
-        same(gradient(model, variables, read.tokens, cotangent, method="logits"),
-             gradient(model, variables, read.tokens, cotangent))
+        narrow = loaded(name, "bfloat16")
+        same(*jax.jit(lambda variables: [narrow.model.apply(variables, rows, method="logits"),
+                                         narrow.model.apply(variables, rows)])(narrow.variables))
+        calls = [functools.partial(model.apply, method="logits"), model.apply]
+        same(*jax.jit(lambda variables, cotangent: [
+            floating_gradient(functools.partial(_over, call, rows), variables, cotangent) for call in calls])(
+                variables, _cotangent(reads["logits"][0])))
 
 
 # DiffusionGemma: the clean read is the causal encoder over the shared tree.
@@ -474,18 +496,6 @@ def _reference(name: str, call: tuple) -> tuple[Callable, Callable]:
                                quantized_arms.rounds)
 
 
-@attending("reference")
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", WITNESSED)
-def test_a_model_at_a_cache_capacity_computes_the_models_logits(name):
-    """The resized model reads the same variables to the model's logits, both in one program, bit for
-    bit."""
-    source, rows = loaded(name), tokens(name)
-    sized = source.model.with_cache_capacity(CAPACITY)
-    same(*jax.jit(lambda variables, rows: [network.apply(variables, rows, method="logits")
-                                           for network in (sized, source.model)])(source.variables, rows))
-
-
 def _decodes(name: str) -> bool:
     """Whether `name`'s model decodes causally through a cache: DiffusionGemma's clean encoder (`OWN`), and
     a decoder whose record is causal or whose family only its own translator reads (`code_path`'s
@@ -503,7 +513,8 @@ def test_a_model_at_a_cache_capacity_decodes_what_the_model_does_within_it(name)
     attention reduces over the shorter cache, so the cached logits are the model's bits or as exact as
     them (`as_exact`). Each call is compiled, where op by op the logits took a minute of the test, and the
     greedy decodes run as the check runs its arms (`summed_as_run`), whose programs they share (ledger
-    2957). Its logits at the capacity are the model's (the logits test beside it)."""
+    2957). Its logits at the capacity are the model's
+    (`test_a_token_models_every_read_is_its_forward_and_writes_no_cache`)."""
     source = loaded(name)
     model, variables = source.model, source.variables
     assert model.causal
@@ -570,48 +581,53 @@ def test_a_denoiser_reads_the_text_interval_and_time_it_declares(architecture, r
     most of the test (ledger 3908).
     """
     model, sample, time, rest, conditions = denoiser(architecture, rng)
+    spanned, duration = isinstance(model, IntervalModel), jnp.full_like(time, 0.25)
+
+    def drawn(model, *given, **named):
+        return model.init(rng, sample, time, *given, **named)
+
+    # The variables' shapes, which a call is refused over as it is traced.
+    shaped = jax.eval_shape(lambda: drawn(model, *rest, **conditions))
     if isinstance(model, RequiresText):
-        variables = model.init(rng, sample, time, *rest, **conditions)
-        with pytest.raises(TypeError):
-            model.apply(variables, sample, time)
         text = conditions.get(model.text_keyword, rest[0] if rest else None)
-        denoised = model.apply(variables, sample, time, **{model.text_keyword: text})
+        with pytest.raises(TypeError):
+            jax.eval_shape(lambda variables: model.apply(variables, sample, time), shaped)
+        denoised = jax.jit(lambda: model.apply(drawn(model, *rest, **conditions), sample, time,
+                                               **{model.text_keyword: text}))()
     else:
-        denoised = jax.jit(lambda sample, time: model.apply(model.init(rng, sample, time), sample, time))(
-            sample, time)
+        denoised = jax.jit(lambda: model.apply(drawn(model), sample, time))()
     assert denoised.shape == sample.shape and bool(jnp.all(jnp.isfinite(denoised)))
 
-    def built(model, scale=None):
-        """`model` (at `scale`), its variables drawn, and its call of them at a time and its keywords."""
-        model = model if scale is None else model.clone(time_scale=scale)
-        # Noise on every parameter, so a zero-initialized head hides nothing a change of input does.
-        initialized = jax.jit(lambda: model.init(rng, sample, time, *rest, **conditions))()
-        variables = {**initialized, "params": moved(initialized["params"], rng, 0.1)}
-        return variables, lambda variables, at, **duration: model.apply(variables, sample, at, *rest,
-                                                                         **duration, **conditions)
+    def called(model, variables, at, **duration):
+        return model.apply(variables, sample, at, *rest, **duration, **conditions)
 
-    duration = jnp.full_like(time, 0.25)
-    if isinstance(model, IntervalModel):
-        with pytest.raises(ValueError):
-            variables, call = built(model.clone(interval=False))
-            call(variables, time, duration=duration)
-        model = model.clone(interval=True)
-        variables, call = built(model)
-        missing, zero, spanning = jax.jit(lambda variables, time, duration: (
-            call(variables, time), call(variables, time, duration=jnp.zeros_like(time)),
-            call(variables, time, duration=duration)))(variables, time, duration)
+    if spanned:
+        shaped = jax.eval_shape(lambda: drawn(model.clone(interval=False), *rest, **conditions))
+    with pytest.raises(ValueError if spanned else TypeError):
+        jax.eval_shape(lambda variables: called(model.clone(interval=False) if spanned else model, variables,
+                                                time, duration=duration), shaped)
+    if not spanned and not isinstance(model, TimeScaled):
+        return
+    model = model.clone(interval=True) if spanned else model
+
+    @jax.jit
+    def reads(time, duration):
+        # Noise on every parameter, so a zero-initialized head hides nothing a change of input does.
+        held = drawn(model, *rest, **conditions)
+        variables = {**held, "params": moved(held["params"], rng, 0.1)}
+        spans = [called(model, variables, time, **given) for given in (
+            {}, {"duration": jnp.zeros_like(time)}, {"duration": duration})] if spanned else None
+        scales = [called(model.clone(time_scale=scale), variables, unit * time,
+                         **({"duration": unit * duration} if spanned else {}))
+                  for scale, unit in ((16.0, 1.0), (2.0, 8.0))] if isinstance(model, TimeScaled) else None
+        return spans, scales
+
+    spans, scales = reads(time, duration)
+    if spans is not None:
+        missing, zero, spanning = spans
         np.testing.assert_array_equal(missing, zero)
         assert not np.array_equal(missing, spanning)
-    else:
-        with pytest.raises(TypeError):
-            variables, call = built(model)
-            call(variables, time, duration=duration)
-    if isinstance(model, TimeScaled):
-        spanned = isinstance(model, IntervalModel)
-        pairs = [(*built(model, scale), unit) for scale, unit in ((16.0, 1.0), (2.0, 8.0))]
-        fast, slow = jax.jit(lambda held, time, duration: [
-            call(variables, unit * time, **({"duration": unit * duration} if spanned else {}))
-            for (_, call, unit), variables in zip(pairs, held, strict=True)])(
-                [variables for variables, _, _ in pairs], time, duration)
+    if scales is not None:
+        fast, slow = scales
         assert not np.array_equal(fast, jnp.zeros_like(fast))
         np.testing.assert_array_equal(fast, slow)

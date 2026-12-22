@@ -6,7 +6,7 @@ gives a count of its examples go by place too."""
 import jax
 import jax.numpy as jnp
 import numpy as np
-from reference_error import as_given, assert_as_exact
+from reference_error import as_given, assert_as_exact, dew_path
 
 from dew.diffusion import presets
 from dew.inputs import CharTable, Condition, Field, InputSpec
@@ -82,7 +82,7 @@ def test_a_meanflow_update_read_as_halves_is_on_par_with_its_whole_batch():
     # same draws' bits, each computed from them in float64, which a float64 twin would draw otherwise; its
     # replay compiled once, which eager took 106 of the test's 122 s over its seeds (row 11723).
     whole = summed(objective, slice(0, rows))
-    assert_as_exact(halves, whole, draw, "meanflow halves", seeds=HALVES_SEEDS,
+    assert_as_exact(halves, dew_path(whole), draw, "meanflow halves", seeds=HALVES_SEEDS,
                     truth_fn=float64_replay(whole, compiled=True))
 
 

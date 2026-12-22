@@ -26,7 +26,6 @@ from model_support import (
     attending,
     cached_round_trips,
     encoded_form,
-    flat_tree,
     predicted,
     prediction_logits,
     streamed_export,
@@ -149,7 +148,7 @@ def indexed(request, trips):
 
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
 def test_every_source_tensor_is_bound_or_retained_and_written_back(trip):
-    """Reload the actual trained leaves and logits after checking the source inventory.
+    """Reload the actual trained leaves after checking the source inventory.
     GPT-NeoX regenerates its table instead of binding the original names."""
     bound = [layout.name for layout in trip.source.weight_layouts]
     retained = set(trip.source.retained_tensors)
@@ -164,7 +163,7 @@ def test_every_source_tensor_is_bound_or_retained_and_written_back(trip):
         if name in retained or name.endswith('.tid2eid'):
             np.testing.assert_array_equal(trip.exported_tensors[name], tensor, err_msg=name)
             assert trip.exported_tensors[name].dtype == tensor.dtype, name
-    assert_restores(trip.source.model, trip.trained, trip.reloaded, trip.ids)
+    assert_restores(trip.source.model, trip.trained, trip.reloaded)
 
 
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
@@ -218,7 +217,7 @@ def test_a_bfloat16_source_exports_its_trained_float32_masters(tmp_path):
                     for name, tensor in load_shards(fixture).items()},
                    json.loads((fixture / "config.json").read_text()), directory)
     (directory / "input_ids.npy").write_bytes((fixture / "input_ids.npy").read_bytes())
-    source, ids, trained, reloaded = tool.trained_export(
+    source, _, trained, reloaded = tool.trained_export(
         directory, tmp_path / "export", functools.partial(tool.train, CASES["deepseek_v4"]))
 
     assert source.weight_layouts, "deepseek_v4 writes its export through the source layout"
@@ -226,7 +225,7 @@ def test_a_bfloat16_source_exports_its_trained_float32_masters(tmp_path):
     for name, tensor in load_shards(tmp_path / "export").items():
         assert tensor.dtype == (np.float32 if stored[name].dtype == ml_dtypes.bfloat16
                                 else stored[name].dtype), name
-    assert_restores(source.model, trained, reloaded, ids)
+    assert_restores(source.model, trained, reloaded)
 
 
 @attending("reference")
@@ -261,10 +260,12 @@ def test_a_rotated_expert_index_writes_a_model_that_disagrees(indexed, tmp_path)
 
     assert set(load_shards(export)) == set(trip.source_tensors), (
         "the rotation changed the tensor table, so the difference below is not numerical")
-    # The unrotated export's reload, read alike: an export that ignored the rotation would leave the two the
-    # same program over the same weights, bit for bit.
-    assert not np.array_equal(tool.logits(again, again.variables, trip.ids),
-                              tool.logits(trip.reloaded, trip.reloaded.variables, trip.ids)), (
+    # The unrotated export's reload through the same program: an export that ignored the rotation would leave
+    # the two the same weights, bit for bit.
+    assert again.model == trip.reloaded.model
+    forward = jax.jit(again.model.apply)
+    rotated_logits, unrotated = (forward(held.variables, trip.ids) for held in (again, trip.reloaded))
+    assert not np.array_equal(rotated_logits, unrotated), (
         f"rotating {len(bindings)} experts left the logits as they were")
 
 
@@ -668,18 +669,14 @@ def glm5_exports(workspace):
 @pytest.mark.shared_setup("glm5_standalone", by=r"[a-z_]+")
 @pytest.mark.parametrize("variant", ["released", "native_geometry", "dense"])
 def test_standalone_glm5_export_preserves_native_and_source_computation(variant, glm5_exports):
-    """A GLM-5 decoder written standalone reloads to its own logits and leaves, bit for bit (the same
-    program over the same weights), and transformers' read of the export is on par with its logits over
+    """A GLM-5 decoder written standalone reloads to itself, its model and every leaf
+    (`interop_support.assert_restores`), and transformers' read of the export is on par with its logits over
     drawn ids (check 1, transformers in float64 the truth); its prediction depths' logits and drafts are
     the next tests', apart so each fits its group (ledger 4287), the variant's export written once for the
     three (`glm5_exports`)."""
-    import jax.numpy as jnp
-
     model, variables, ids, restored, directory = glm5_exports(variant)
+    assert_restores(model, variables, restored)
     forward = jax.jit(model.apply)
-    expected = np.asarray(forward(variables, jnp.asarray(ids)))
-    actual = np.asarray(jax.jit(restored.model.apply)(restored.variables, jnp.asarray(ids)))
-    np.testing.assert_array_equal(actual, expected)
     label = f"GLM-5 {variant} export read by transformers"
     drawn = token_draw(0x615, int(ids.max()) + 1, ids.shape, low=int(ids.min()))
     # A routed variant's draws redrawn clear of its routing's ties; the dense one routes nothing to clear.
@@ -690,11 +687,6 @@ def test_standalone_glm5_export_preserves_native_and_source_computation(variant,
                     truth_fn=reference_read(CASES["glm5_next"], directory, wide=True))
     written = json.loads((directory / "config.json").read_text())
     assert written["index_share_for_mtp_iteration"] == model.index_share_for_mtp_iteration
-    for collection in ("params", "moe"):
-        if collection in variables:
-            actual_leaves = flat_tree(restored.variables[collection])
-            for name, value in flat_tree(variables[collection]).items():
-                np.testing.assert_array_equal(actual_leaves[name], value)
 
 
 @attending("reference")
@@ -727,21 +719,15 @@ variant's, sized by `seeds_for` (armada's CPU, 2026-12-04)."""
 @pytest.mark.shared_setup("glm5_standalone", by=r"[a-z_]+")
 @pytest.mark.parametrize("variant", ["released", "native_geometry"])
 def test_a_standalone_glm5_exports_prediction_depths_whose_logits_are_its_own(variant, glm5_exports):
-    """A GLM-5 decoder with prediction depths (the dense variant has none), written standalone: its reload is
-    the decoder bit for bit, depth logits and all (`interop_support.assert_restores`), and transformers'
-    depth logits over the export are on par with Dew's over drawn ids, check 1 from the depths' float64
-    logits; that the reload drafts as the original decodes is the test beside it (row 7452)."""
+    """A GLM-5 decoder with prediction depths (the dense variant has none), written standalone:
+    transformers' depth logits over the export are on par with Dew's over drawn ids, check 1 from the depths'
+    float64 logits; that the reload is the decoder and drafts as the original decodes are the tests above
+    (row 7452)."""
     import jax.numpy as jnp
 
-    model, variables, ids, restored, directory = glm5_exports(variant)
-    assert model.num_nextn_predict_layers and restored.model.num_nextn_predict_layers
-    assert_restores(model, variables, restored, ids)
-    # Each forward compiled once, as a user runs it, not op by op.
+    model, variables, ids, _, directory = glm5_exports(variant)
+    assert model.num_nextn_predict_layers
     depths = jax.jit(functools.partial(prediction_logits, model))
-    np.testing.assert_array_equal(
-        np.asarray(jax.jit(functools.partial(prediction_logits, restored.model))(restored.variables,
-                                                                                 jnp.asarray(ids))),
-        np.asarray(depths(variables, jnp.asarray(ids))))
     with jax.enable_x64(new_val=True):
         wide = ModelConfig.from_model(model).with_dtype("float64").build()
         wide_depths, wide_variables = jax.jit(functools.partial(prediction_logits, wide)), widened(variables)

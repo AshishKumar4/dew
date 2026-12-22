@@ -21,6 +21,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
+import rime as _rime
 import tokamax
 from jax._src import core as jax_core
 from jax.extend import core as jcore
@@ -450,8 +451,6 @@ def _sweep_group_id(ba: tokamax.BoundArguments) -> str:
     """Canonical persisted-launch group ID shared between `_stored_rows` and `_measured`, derived from
     the exact persisted launch identity (`_launch_json`: op identity including `pulled` mode, static
     options, traced hooks, and keyed arguments)."""
-    from dew import _rime
-
     payload = json.dumps(_launch_json(ba), sort_keys=True)
     return _rime.blake3_domain_bytes("dew.tuning.sweep_group.v1", payload.encode())
 

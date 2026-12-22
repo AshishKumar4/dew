@@ -467,7 +467,7 @@ def test_an_objective_over_a_quantized_packed_task_holds_the_canonical_tree():
         return (tokens.astype(np.int32),)
 
     assert_as_exact(lambda tokens: served.model.apply(held, tokens),
-                    lambda tokens: served.model.apply(served.variables, tokens), draw,
+                    dew_path(lambda tokens: served.model.apply(served.variables, tokens)), draw,
                     "split quantized tree", seeds=SPLIT_SEEDS,
                     truth_fn=lambda tokens: wide.apply(weights, tokens))
     packed_only = dew.pipeline(str(directory), dtype="float32").quantized(
