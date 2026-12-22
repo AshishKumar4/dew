@@ -21,11 +21,12 @@ every Dew checkpoint of the model carries.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -33,7 +34,10 @@ import numpy as np
 from jax.typing import DTypeLike
 
 from dew import _records
-from dew.nn.scan_orders import ScanOrder
+from dew.interop.config_records import NativeFields
+from dew.interop.layouts import ConfigLayout, config_fields
+from dew.nn.backbones.ssm_dit import HybridSSMAttentionDiT
+from dew.nn.backbones.uvit import SimpleUDiT
 
 if TYPE_CHECKING:
     from dew.diffusion.process import Process
@@ -66,9 +70,10 @@ _HYBRID_MOVED = {"time_embed": ("conditioning", "time_embed"),
                  "final_norm": ("output", "final_norm"),
                  "final_proj": ("output", "final_proj")}
 
-_READ = frozenset({"output_channels", "patch_size", "emb_features", "num_layers", "num_heads",
-                   "mlp_ratio", "norm_epsilon", "use_hilbert"})
-_HYBRID_READ = frozenset({"ssm_state_dim", "ssm_attention_ratio", "use_2d_fusion", "use_zigzag"})
+_SIZES = ("output_channels", "patch_size", "emb_features", "num_layers", "num_heads")
+_SIMPLE = config_fields(SimpleUDiT, *_SIZES, mlp_ratio=4, norm_epsilon=1e-5)
+_HYBRID = config_fields(HybridSSMAttentionDiT, *_SIZES, mlp_ratio=4, norm_epsilon=1e-5, ssm_state_dim=64,
+                        ssm_attention_ratio="3:1", use_2d_fusion=False)
 # Model config keys FlaxDiff 0.2's DiTs computed nothing with on a CPU
 # or GPU: its blocks take `dropout_rate` and never apply it, and it reads
 # none of the others.
@@ -76,29 +81,6 @@ _UNREAD = frozenset({"dropout_rate", "activation", "norm_groups", "use_flash_att
                      "dtype", "precision"})
 # FlaxDiff's learned-variance head doubles its output channels, which Dew's DiTs don't predict.
 _REFUSED = ("learn_sigma",)
-
-
-class SimpleUDiTFields(TypedDict):
-    """The `simple_udit` fields a FlaxDiff 0.2 run config sets."""
-
-    output_channels: int
-    patch_size: int
-    emb_features: int
-    num_layers: int
-    num_heads: int
-    mlp_ratio: int
-    norm_epsilon: float
-    adaln_silu: bool
-    text_pooling: Literal["real", "all"]
-    scan_order: ScanOrder
-
-
-class HybridDiTFields(SimpleUDiTFields):
-    """The `hybrid_dit` fields a FlaxDiff 0.2 run config sets."""
-
-    ssm_state_dim: int
-    ssm_attention_ratio: str
-    use_2d_fusion: bool
 
 
 def read_checkpoint(directory: str | os.PathLike, *, ema: bool = True, best: bool = False) -> dict:
@@ -153,25 +135,22 @@ def fourier_table(features: int, jax_version: str, scale: float = 16) -> np.ndar
     return np.asarray(draw * scale)
 
 
-def simple_udit_fields(model: Mapping[str, object]) -> SimpleUDiTFields:
-    """The `simple_udit` fields that compute what FlaxDiff 0.2's SimpleUDiT
-    did, from the `model` entry of its run config."""
-    unknown = set(model) - _READ - _UNREAD - set(_REFUSED)
+def _dit_fields[Model](owner: type[Model], layout: ConfigLayout[Model], scans: Mapping[str, str],
+                       model: Mapping[str, object]) -> NativeFields[Model]:
+    """`owner`'s fields that compute what FlaxDiff 0.2's DiT did, from the `model` entry of its run config.
+    Each of `scans` is a flag naming a scan order, of which FlaxDiff refuses to set two."""
+    unknown = set(model) - {*layout.names(), *scans} - _UNREAD - set(_REFUSED)
     if unknown:
-        raise ValueError(f"unknown FlaxDiff simple_udit config keys {sorted(unknown)}")
+        raise ValueError(f"unknown FlaxDiff config keys {sorted(unknown)}")
     for name in _REFUSED:
         if _records.boolean(model.get(name, False), name):
-            raise ValueError(f"a FlaxDiff simple_udit with {name} has no Dew counterpart")
-    hilbert = _records.boolean(model.get("use_hilbert", False), "use_hilbert")
-    return SimpleUDiTFields(
-        output_channels=_records.integer(model["output_channels"], "output_channels"),
-        patch_size=_records.integer(model["patch_size"], "patch_size"),
-        emb_features=_records.integer(model["emb_features"], "emb_features"),
-        num_layers=_records.integer(model["num_layers"], "num_layers"),
-        num_heads=_records.integer(model["num_heads"], "num_heads"),
-        mlp_ratio=_records.integer(model.get("mlp_ratio", 4), "mlp_ratio"),
-        norm_epsilon=_records.number(model.get("norm_epsilon", 1e-5), "norm_epsilon"),
-        adaln_silu=False, text_pooling="all", scan_order="hilbert" if hilbert else "raster")
+            raise ValueError(f"a FlaxDiff run with {name} has no Dew counterpart")
+    orders = [order for name, order in scans.items() if _records.boolean(model.get(name, False), name)]
+    if len(orders) > 1:
+        raise ValueError(f"a FlaxDiff DiT scans in one order, not {orders}")
+    fields = layout.fields(owner, model)
+    fields.update(adaln_silu=False, text_pooling="all", scan_order=orders[0] if orders else "raster")
+    return fields
 
 
 def simple_udit_variables(weights: Mapping, model: Mapping[str, object], *,
@@ -179,22 +158,6 @@ def simple_udit_variables(weights: Mapping, model: Mapping[str, object], *,
     """FlaxDiff 0.2 SimpleUDiT weights as the variables of Dew's model: the
     params under Dew's names and the Fourier table the run's jax drew."""
     return _variables(weights, model, _MOVED, jax_version)
-
-
-def hybrid_dit_fields(model: Mapping[str, object]) -> HybridDiTFields:
-    """The `hybrid_dit` fields that compute FlaxDiff 0.2's S5-attention DiT.
-    Its `use_hilbert` and `use_zigzag` flags name its scan order, which
-    FlaxDiff refuses to set both of."""
-    common = simple_udit_fields({name: value for name, value in model.items()
-                                 if name not in _HYBRID_READ})
-    zigzag = _records.boolean(model.get("use_zigzag", False), "use_zigzag")
-    if zigzag and common["scan_order"] == "hilbert":
-        raise ValueError("a FlaxDiff hybrid_dit scans in one order, and sets both use_hilbert and use_zigzag")
-    return HybridDiTFields(
-        **{**common, "scan_order": "zigzag" if zigzag else common["scan_order"]},
-        ssm_state_dim=_records.integer(model.get("ssm_state_dim", 64), "ssm_state_dim"),
-        ssm_attention_ratio=_records.text(model.get("ssm_attention_ratio", "3:1"), "ssm_attention_ratio"),
-        use_2d_fusion=_records.boolean(model.get("use_2d_fusion", False), "use_2d_fusion"))
 
 
 def hybrid_dit_variables(weights: Mapping, model: Mapping[str, object], *,
@@ -229,8 +192,12 @@ def _variables(weights: Mapping, model: Mapping[str, object],
             "constants": {"conditioning": {"time_embed": {"layers_0": {"frequencies": table}}}}}
 
 
-_ARCHITECTURES = {"simple_udit": (simple_udit_fields, simple_udit_variables),
-                  "hybrid_dit": (hybrid_dit_fields, hybrid_dit_variables)}
+_ARCHITECTURES = {
+    "simple_udit": (functools.partial(_dit_fields, SimpleUDiT, _SIMPLE, {"use_hilbert": "hilbert"}),
+                    simple_udit_variables),
+    "hybrid_dit": (functools.partial(_dit_fields, HybridSSMAttentionDiT, _HYBRID,
+                                     {"use_hilbert": "hilbert", "use_zigzag": "zigzag"}),
+                   hybrid_dit_variables)}
 
 
 def _condition(input_config: Mapping[str, object]) -> tuple[str, str, str]:

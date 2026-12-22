@@ -1,53 +1,29 @@
 """A published autoencoder, built as its own config names it: the loader of each class a release's config
-names (`LOADERS`), and the run configuration's `PretrainedAutoencoder`."""
+names (`REGISTRATIONS`), and the run configuration's `PretrainedAutoencoder`."""
 from __future__ import annotations
 
 import dataclasses
 import json
 import logging
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import DTypeLike
 
 from dew.batch import Variables
-from dew.interop.components import bind_component
-from dew.interop.unread import Stored
 from dew.nn.autoencoders.api import AutoEncoder, LatentNormalization
-from dew.nn.autoencoders.dc_ae import DCAutoencoder
-from dew.nn.autoencoders.flux2 import Flux2Autoencoder
-from dew.nn.autoencoders.qwen_image import QwenImageAutoencoder
-from dew.nn.autoencoders.rae import RAEAutoencoder
-from dew.nn.autoencoders.sd_vae import StableDiffusionVAE
-from dew.nn.autoencoders.wan import WanAutoencoder
 from dew.registry import DtypeName
 
-from . import dc_ae, flux2, qwen_image, rae, wan
-from .common import published_source
+from .common import PublishedAutoencoder
 from .dc_ae import load_dc_ae
 from .flux2 import load_flux2_vae
-from .kl import published_kl
 from .qwen_image import load_qwen_image_vae
 from .rae import load_rae
-from .vae import (
-    FLAX_REVISIONS,
-    FLAX_WEIGHTS,
-    PUBLISHED as KL_PUBLISHED,
-    TORCH_WEIGHTS,
-    _vae_path,
-    flax_vae,
-    located_vae,
-)
+from .vae import FLAX_REVISIONS, load_kl_vae, standalone_kl
 from .wan import load_wan_vae
-
-if TYPE_CHECKING:
-    from dew.interop.streaming import WeightLayout
 
 _log = logging.getLogger(__name__)
 
@@ -56,99 +32,22 @@ _PLACES = (None, "vae")
 under `vae/` (a pipeline's, such as Wan's)."""
 
 
-class Loader(Protocol):
-    """Builds a published autoencoder, its parameters, their source layouts
-    and its config from `subfolder` of a directory or Hub repo. Supplied
-    `params` are bound without a weight read, their layouts from the stored
-    tensors' `shapes` where given, and `lazy` leaves read ones `SourceLeaf`s
-    for a placement to read (`dew.interop.weights.record_layouts`). The
-    config a caller `read` at `revision` already is not read again
-    (`common.published_source`)."""
-
-    def __call__(self, name_or_dir: str | Path, compute=..., *, revision: str | None = None,
-                 subfolder: str = ..., param_dtype: str = "float32", params: Variables | None = None,
-                 lazy: bool = False, shapes: Mapping[str, tuple[int, ...]] | None = None,
-                 tensors: Mapping[str, Stored] | None = None, read: Mapping[str, object] | None = None
-                 ) -> tuple[AutoEncoder, Variables, tuple[WeightLayout, ...], dict]: ...
-
-
-def load_kl_vae(name_or_dir: str | Path, compute=jnp.float32, *, revision: str | None = None,
-                subfolder: str | None = "vae", param_dtype: str = "float32", params: Variables | None = None,
-                lazy: bool = False, shapes: Mapping[str, tuple[int, ...]] | None = None,
-                tensors: Mapping[str, Stored] | None = None, read: Mapping[str, object] | None = None
-                ) -> tuple[StableDiffusionVAE, Variables, tuple[WeightLayout, ...], dict]:
-    """Build an AutoencoderKL, its parameters and their source layouts, as `Loader` does: a pipeline's
-    from the torch safetensors in `subfolder`, a standalone one's (`subfolder` None) where its repo or
-    directory holds it, the SD1-era flax layouts on their own revisions included (`vae.located_vae`,
-    `revision` as it reads it, `bf16` by default). Those flax params keep the dtype their branch stores
-    (bf16 on `bf16`), the tree this module's is, their layouts written back as the torch names
-    (`vae.flax_vae`)."""
-    if subfolder is None:
-        directory, config, weights = located_vae(str(name_or_dir), revision or "bf16", params=params)
-    else:
-        directory, config = published_source(name_or_dir, revision, subfolder, KL_PUBLISHED,
-                                             weights=params is None and tensors is None, nameless=True,
-                                             read=read)
-        weights = TORCH_WEIGHTS
-    if weights == FLAX_WEIGHTS and params is None and tensors is None:
-        params, shapes = flax_vae(directory / FLAX_WEIGHTS)
-    model, shift, scale = published_kl(config, compute)
-    image = jax.ShapeDtypeStruct((1, model.downscale_factor, model.downscale_factor, model.image_channels),
-                                 jnp.float32)
-    return bind_component(
-        directory, "vae", config, model, _vae_path,
-        lambda bound: StableDiffusionVAE(model, bound, dtype=compute, latent_shift=shift, latent_scale=scale),
-        prefix=("autoencoder",), params=params, param_dtype=param_dtype, lazy=lazy, inputs=(image,),
-        shapes=shapes, tensors=tensors)
-
-
-@dataclasses.dataclass(frozen=True)
-class Registration:
-    """One built-in autoencoder a source loads: its wrapper, the `_class_name`s a published config states
-    (an AutoencoderKL's, where it states none: `nameless`), and the loader that builds it from a pipeline's
-    directory or a repo, which a standalone load reads from its config's subfolder, or, where the
-    autoencoder `finds` its own (an AutoencoderKL's, whose SD1-era flax layouts live on their own
-    revisions: `load_kl_vae` with no subfolder), where it lives. `metadata_tensors` are the small stored
-    tensors a load reads as metadata even without the weights (FLUX.2's latent statistics), which
-    `stored_metadata` gives back from the built autoencoder, by name, for an export to write as stored
-    (`written_metadata`)."""
-    wrapper: Callable[..., AutoEncoder]
-    published: tuple[str, ...]
-    load: Loader
-    nameless: bool = False
-    finds: bool = False
-    metadata_tensors: tuple[str, ...] = ()
-    stored_metadata: Callable[[AutoEncoder], Mapping[str, np.ndarray]] | None = None
-
-
-REGISTRATIONS: tuple[Registration, ...] = (
-    Registration(StableDiffusionVAE, KL_PUBLISHED, load_kl_vae, nameless=True, finds=True),
-    Registration(DCAutoencoder, dc_ae.PUBLISHED, load_dc_ae),
-    Registration(WanAutoencoder, wan.PUBLISHED, load_wan_vae),
-    Registration(RAEAutoencoder, rae.PUBLISHED, load_rae),
-    Registration(Flux2Autoencoder, flux2.PUBLISHED, load_flux2_vae, metadata_tensors=flux2.LATENT_STATISTICS,
-                 stored_metadata=flux2.latent_statistics),
-    Registration(QwenImageAutoencoder, qwen_image.PUBLISHED, load_qwen_image_vae),
-)
-"""Every built-in autoencoder a source loads: one registration each."""
-
-LOADERS: Mapping[str, Loader] = MappingProxyType({
-    name: entry.load for entry in REGISTRATIONS for name in entry.published})
-"""Every published autoencoder's loader, by each `_class_name` its config may state: what a pipeline's load
-(`dew.interop.pipeline_assembly`) builds from, a config naming none taken as an AutoencoderKL's."""
+REGISTRATIONS: tuple[PublishedAutoencoder, ...] = (
+    load_kl_vae, load_dc_ae, load_wan_vae, load_rae, load_flux2_vae, load_qwen_image_vae)
+"""Every built-in autoencoder a source loads."""
 
 
 def written_metadata(autoencoder: AutoEncoder) -> dict[str, np.ndarray]:
-    """The metadata tensors `autoencoder`'s registration reads at its load (`Registration.metadata_tensors`),
-    as its source stores them (`Registration.stored_metadata`): what an export writes back beside its
-    weights; none for an autoencoder no registration reads metadata of."""
+    """The metadata tensors `autoencoder`'s load reads (`PublishedAutoencoder.metadata_tensors`), as its
+    source stores them (`stored_metadata`): what an export writes back beside its weights; none for an
+    autoencoder whose load reads none."""
     entry = next((entry for entry in REGISTRATIONS if entry.wrapper is type(autoencoder)), None)
     return {} if entry is None or entry.stored_metadata is None else dict(entry.stored_metadata(autoencoder))
 
 
-def registration(class_name: str | None) -> Registration | None:
-    """The registration of a published `_class_name` (None, an AutoencoderKL's: `Registration.nameless`),
-    None for one no built-in registers."""
+def registration(class_name: str | None) -> PublishedAutoencoder | None:
+    """The built-in that loads a published `_class_name` (None, an AutoencoderKL's: `nameless`), None where
+    none does."""
     return next((entry for entry in REGISTRATIONS
                  if class_name in entry.published or (class_name is None and entry.nameless)), None)
 
@@ -186,11 +85,11 @@ def load_autoencoder(modelname: str, *, revision: str = "bf16", dtype: DTypeLike
                      latent_shift: float | None = None, latent_scale: float | None = None,
                      params: Variables | None = None) -> AutoEncoder:
     """The autoencoder `modelname` publishes: the one its config's class registers (`registration`), by
-    its registration's loader (where it lives, for one that finds it: an AutoencoderKL's, read where the
-    config names no class), and refused by name where it names one no built-in registers.
+    its registration (an AutoencoderKL's, read where the config names no class, wherever it lives:
+    `vae.standalone_kl`), and refused by name where it names one no built-in registers.
 
     `modelname` is a local directory or a Hub repo; `revision` is as
-    `vae.located_vae` reads it, so a class of `LOADERS` takes `main` or a
+    `vae.located_vae` reads it, so any other class takes `main` or a
     commit. Supplied `params` are bound unchanged and only metadata is read,
     but for FLUX.2's latent statistics, its batch norm's running statistics
     in the weights (`load_flux2_vae`). `latent_shift` and `latent_scale`
@@ -203,15 +102,14 @@ def load_autoencoder(modelname: str, *, revision: str = "bf16", dtype: DTypeLike
     entry = registration(class_name)
     if entry is None:
         raise ValueError(f"{modelname} holds a {class_name}, which no built-in autoencoder registers")
-    if entry.finds:
-        # A local pipeline's autoencoder is read from its `vae/` folder; a Hub repo's, where its loader
-        # finds it.
+    if entry is load_kl_vae:
+        # A local pipeline's autoencoder is read from its `vae/` folder; a Hub repo's, where it is found.
         source = str(Path(modelname) / subfolder) if subfolder and os.path.isdir(modelname) else modelname
-        autoencoder, *_ = load_kl_vae(source, dtype, revision=revision, subfolder=None, params=params)
+        autoencoder = standalone_kl(source, dtype, revision=revision, params=params)
     else:
-        # Its loader builds from the config read here, its weights fetched at the commit it was read at.
-        autoencoder, *_ = entry.load(modelname, dtype, revision=read_at, subfolder=subfolder or "",
-                                     params=params, read=config)
+        # It builds from the config read here, its weights fetched at the commit it was read at.
+        autoencoder, *_ = entry(modelname, dtype, revision=read_at, subfolder=subfolder or "",
+                                params=params, read=config)
     given = {name for name, value in (("latent_shift", latent_shift), ("latent_scale", latent_scale))
              if value is not None}
     if given - autoencoder.record_arguments().keys():
@@ -230,8 +128,7 @@ def load_autoencoder(modelname: str, *, revision: str = "bf16", dtype: DTypeLike
 class PretrainedAutoencoder:
     """A published autoencoder for latent diffusion.
 
-    It is the class the checkpoint's config names, one of
-    `LOADERS`, or a Stable Diffusion
+    It is the class the checkpoint's config names, one of `REGISTRATIONS`, or a Stable Diffusion
     AutoencoderKL (`load_autoencoder`).
     """
 

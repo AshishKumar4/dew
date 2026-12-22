@@ -17,21 +17,25 @@ from __future__ import annotations
 
 import functools
 import re
-from collections.abc import Callable, Iterator, Mapping
+import types
+import typing
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path as FilePath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
+from dew import _records
 from dew.interop.config_records import NativeFields
-from dew.registry import Configured, configured
+from dew.registry import Annotation, Configured, configured, declared_type, resolve_alias
 
 if TYPE_CHECKING:
     import numpy as np
     from flax import linen as nn
 
     from dew.interop.decoder_parts import DecoderFamily, SourceCode
+    from dew.interop.streaming import WeightLayout
     from dew.nn.backbones.causal_transformer import CausalTransformer
 
 type Config = Mapping[str, object]
@@ -309,6 +313,105 @@ class Table:
     def copies(self, config: Config) -> Iterator[tuple[str, Path]]:
         for entry in self.entries:
             yield from entry.copies(config)
+
+
+WEIGHTS = mapped({'weight': 'kernel', 'bias': 'bias'})
+"""The tensors of a linear map or a convolution, as its module holds them (`modules`)."""
+
+WEIGHT = mapped({'weight': 'kernel'})
+"""The one tensor of a map without a bias."""
+
+NORMS = mapped({'weight': 'scale', 'bias': 'bias'})
+"""The tensors of a norm."""
+
+SCALE = mapped({'weight': 'scale'})
+"""The one tensor of a norm without a bias."""
+
+TABLE = mapped({'weight': 'embedding'})
+"""The one tensor of an embedding table."""
+
+
+def same(*names: str) -> dict[str, str]:
+    """Modules a release names as Dew does, dotted, each onto its own path (`modules`)."""
+    return {name: name.replace('.', '/') for name in names}
+
+
+def modules(names: Mapping[str, str], stored: str = '', leaf: str = '', *, tensors: Slot = WEIGHTS,
+            **slots: Slot) -> Route:
+    """The tensors of a set of modules, both ways: each of `names`, a module's dotted name in the release
+    and its path in Dew, under `stored` and `leaf` (whose slots are numbers, or as `slots` declares them),
+    holding `tensors`."""
+    return Route(f'{stored}{{module}}.{{tensor}}', f'params/{leaf}{{module}}/{{tensor}}',
+                 MappingProxyType({**slots, 'module': mapped(names), 'tensor': tensors}))
+
+
+def tensor_routes(tensors: Mapping[str, Path]) -> tuple[Route, ...]:
+    """Each of `tensors`, a name and its leaf's path, as a route onto that leaf under `params`."""
+    return tuple(Route(name, '/'.join(('params', *path))) for name, path in tensors.items())
+
+
+def block_routes(maps: Mapping[str, str], norms: Mapping[str, str], *, prefix: str = 'blocks',
+                 block: str = 'blocks', norm: Slot = NORMS) -> Table:
+    """An indexed block's tensors, both ways: under `{prefix}.N` in the release and `{block}_N` in Dew, its
+    linear maps (`maps`) and its norms (`norms`, holding the tensors `norm`), each as `modules` reads them."""
+    stored, leaf = f'{prefix}.{{index}}.', f'{block}_{{index}}/'
+    return Table(modules(norms, stored, leaf, tensors=norm), modules(maps, stored, leaf))
+
+
+def unplaced(pattern: str) -> Route:
+    """The names `pattern` (a regular expression) matches, which the component does not compute with: no
+    leaf (a buffer, a head no reader runs, a merger its projector reads)."""
+    return Route('{name}', None, MappingProxyType({'name': Slot(pattern)}))
+
+
+def placed_at(routes: Routes, name: str) -> Path | None:
+    """The leaf of tensor `name`, its collection first; None for one that fills none (`unplaced`), a name
+    `routes` do not know refused."""
+    found = routes.read(name, {})
+    if found is None:
+        raise ValueError(f'unknown tensor name {name!r}')
+    return found.path
+
+
+def parameter_at(routes: Routes, name: str) -> Path | None:
+    """`placed_at` below `params`, for a component whose leaves are all parameters."""
+    path = placed_at(routes, name)
+    return None if path is None else path[1:]
+
+
+def written(routes: Routes, variables: Mapping[str, Mapping[str, object]], kept: Collection[str] = (),
+            shapes: Mapping[str, tuple[int, ...]] | None = None) -> tuple[WeightLayout, ...]:
+    """The layouts that write a component's leaves (`variables`, its collections; abstract ones will do)
+    under the names `routes` give them, oriented as a reader of those names orients them (a kernel's
+    `[out, in, ...]` as `[..., in, out]`, `stored_shape`), but a `kept` name as its leaf is, and a name
+    `shapes` folds stored in its shape; refused (`ExportRefused`) where a leaf has no name, which a model
+    of that layout cannot write."""
+    import jax
+    import numpy as np
+    from flax.traverse_util import flatten_dict
+
+    from dew.interop.decoder_parts import refuse_export
+    from dew.interop.streaming import WeightLayout
+    from dew.interop.weights import orders, stored_shape
+
+    layouts, missing = [], []
+    for collection, tree in variables.items():
+        for path, leaf in flatten_dict(dict(tree)).items():
+            rooted = (collection, *path)
+            name = routes.write(rooted, {})
+            if name is None:
+                missing.append("/".join(rooted))
+                continue
+            if not isinstance(leaf, jax.Array | jax.ShapeDtypeStruct | np.ndarray):
+                raise TypeError(f"{'/'.join(rooted)} is a {type(leaf).__name__}, not a leaf")
+            rank = len(leaf.shape)
+            order = None if name in kept else orders(rooted, rank)[1]
+            shape = (shapes or {}).get(name) or (tuple(leaf.shape) if name in kept
+                                                 else stored_shape(path, tuple(leaf.shape)))
+            layouts.append(WeightLayout(name, (rooted,), tuple(shape), order))
+    if missing:
+        refuse_export(", ".join(missing), "no tensor of the release's layout holds it")
+    return tuple(layouts)
 
 
 def _first[Found](found: Iterator[Found | None]) -> Found | None:
@@ -681,6 +784,63 @@ class ConfigLayout[Model]:
             written.update(part.write(model))
         return written
 
+    def fields(self, owner: type[Model], config: Mapping[str, object]) -> NativeFields[Model]:
+        """`owner`'s fields as `config` states them (`read`), its other keys left unasked."""
+        return self.read(config, set(), NativeFields(owner, {}))
+
+
+def config_fields[Model](owner: type[Model], *required: str,
+                         under: Mapping[str, str | tuple[str, ...]] = MappingProxyType({}),
+                         **defaults: Configured) -> ConfigLayout[Model]:
+    """Config keys that state `owner`'s fields, both ways, each read as the type `owner` declares
+    (`_reader`): the `required` ones, and those a config may omit, at its config class's own default. A
+    field's key is its name, or the one `under` gives it, with any other spelling it is read by after."""
+    def entry(name: str, default: Configured | Required) -> ConfigField[Model]:
+        keys = under.get(name, name)
+        key, *aliases = (keys,) if isinstance(keys, str) else keys
+        return ConfigField(key, name, default, parse=_reader(declared_type(owner, name)),
+                           aliases=tuple(aliases))
+    return ConfigLayout(*(entry(name, REQUIRED) for name in required),
+                        *(entry(name, default) for name, default in defaults.items()))
+
+
+def checked[Model](check: Callable[[Mapping[str, object], NativeFields[Model]], None]) -> ConfigPart[Model]:
+    """A refusal of what the model does not compute: `check` raises it, given the source config and the
+    record its earlier parts filled."""
+    def read(hf_config: Mapping[str, object], used: set[str],
+             record: NativeFields[Model]) -> NativeFields[Model]:
+        check(hf_config, record)
+        return record
+    return ConfigPart(read, lambda model: {})
+
+
+_SCALARS: Mapping[Annotation, Callable[[Configured, str], Configured]] = MappingProxyType({
+    bool: _records.boolean, int: _records.integer, float: _records.number, str: _records.text})
+"""The reader of each scalar type a native field declares (`_reader`)."""
+
+
+def _reader(declared: Annotation) -> Callable[[Configured, str], Configured]:
+    """The reader of a config value for a field of the `declared` type: a scalar, one of a `Literal`'s, a
+    list of either, or any of them or null."""
+    declared = resolve_alias(declared)
+    members = typing.get_args(declared)
+    if types.NoneType in members:
+        [stated] = (member for member in members if member is not types.NoneType)
+        read = _reader(stated)
+        return lambda value, key: None if value is None else read(value, key)
+    if typing.get_origin(declared) is typing.Literal:
+        return functools.partial(_one_among, members)
+    if members:
+        entry = _reader(members[0])
+        return lambda value, key: _records.listed(value, key, read=entry, what="a list")
+    return _SCALARS[declared]
+
+
+def _one_among(choices: Collection[Configured], value: Configured, key: str) -> Configured:
+    if value not in choices:
+        raise ValueError(f"{key}={value!r}: this field is one of {', '.join(map(repr, choices))}")
+    return value
+
 
 @dataclass(frozen=True)
 class Unwritable:
@@ -819,15 +979,13 @@ def rebased_config(config: Mapping[str, object], before: nn.Module, after: nn.Mo
     return merged
 
 
-def source_layout(model: nn.Module, *,
-                  config: Mapping[str, object] | None = None) -> SourceLayout | Unwritable:
+def source_layout(model: nn.Module) -> SourceLayout | Unwritable:
     """The layout `model` is written in as its family's release, or what it cannot write (`Unwritable`):
     the one answer every writer asks (a run's export, a bundle's save, a decision's release). A decoder's
     family is the one its fields match (`hf_decoders.export_config`; a differential extension's or a low-rank
     adapter's, the decoder's they extend, folded or merged as it is written), its config the one it writes
     there, read back as the same model (`refuse_lossy_export`), and every parameter and router state a
-    route of the family's writes (`decoder_parts.unrouted`). `config` is a loaded source's own config.json,
-    which a save writes as published, its representability still the model's."""
+    route of the family's writes (`decoder_parts.unrouted`)."""
     from dew.interop import hf_decoders
     from dew.lora import unadapted
     from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -840,11 +998,11 @@ def source_layout(model: nn.Module, *,
 
         reason = unwritten_extension(model)
         return Unwritable(reason) if reason is not None else wrapper_layout(
-            from_record(MultimodalTransformer, model), config=config)
+            from_record(MultimodalTransformer, model))
     try:
         decoder = from_record(CausalTransformer, unadapted(model))
     except ValueError as error:
-        return _wrapper_layout(model, config, error)
+        return _wrapper_layout(model, error)
     if (reason := unwritten_extension(decoder)) is not None:
         return Unwritable(reason)
     # A differential extension is folded into each layer's output projection and an adapter's factors
@@ -862,11 +1020,10 @@ def source_layout(model: nn.Module, *,
 
         return PretrainedDecoder.from_model(decoder, variables).bound(model, variables).export()
 
-    return SourceLayout(held if config is None else config, {}, tensors, hf_decoders.release_code(base))
+    return SourceLayout(held, {}, tensors, hf_decoders.release_code(base))
 
 
-def _wrapper_layout(model: nn.Module, config: Mapping[str, object] | None,
-                    error: ValueError) -> SourceLayout | Unwritable:
+def _wrapper_layout(model: nn.Module, error: ValueError) -> SourceLayout | Unwritable:
     """The layout of a model no plain decoder's record reads (`source_layout`, `error` saying why): a block
     decoder's (`DiffusionGemma`), its published family's (`diffusion_gemma.release_layout`); none
     otherwise."""
@@ -879,7 +1036,7 @@ def _wrapper_layout(model: nn.Module, config: Mapping[str, object] | None,
         block = from_record(DiffusionGemma, unadapted(model))
     except ValueError:
         return Unwritable(f"no family writes a {type(model).__name__}: {error}")
-    return release_layout(block, model, config)
+    return release_layout(block, model)
 
 
 def _decoder_layout(decoder: CausalTransformer) -> Mapping[str, object] | Unwritable:
@@ -950,7 +1107,12 @@ def _traced(decoder: CausalTransformer) -> Mapping[str, object]:
 __all__ = [
     "CROSSING_UNWRITTEN",
     "INDEX",
+    "NORMS",
     "REQUIRED",
+    "SCALE",
+    "TABLE",
+    "WEIGHT",
+    "WEIGHTS",
     "Choice",
     "Condition",
     "Config",
@@ -979,11 +1141,21 @@ __all__ = [
     "Unwritten",
     "When",
     "after",
+    "block_routes",
+    "checked",
+    "config_fields",
     "constant",
     "mapped",
+    "modules",
     "nested",
     "one_of",
+    "parameter_at",
+    "placed_at",
     "renamed",
+    "same",
     "source_layout",
+    "tensor_routes",
+    "unplaced",
     "unread",
+    "written",
 ]

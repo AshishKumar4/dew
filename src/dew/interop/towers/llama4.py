@@ -4,30 +4,19 @@ config's fields, both ways (`dew.interop.towers.common`), for the models `dew.nn
 from collections.abc import Mapping
 
 from dew import _records
-from dew.interop.config_records import NativeFields
-from dew.interop.layouts import ConfigField, ConfigLayout, Table
-from dew.interop.text_encoders import encoder_layer_routes
+from dew.interop.layouts import ConfigLayout, Table, block_routes, config_fields, same, tensor_routes
 from dew.nn.vision.llama4 import Llama4Projector, Llama4Vision
 from dew.registry import Record
 
 from .common import (
-    TRUNK_FIELDS,
+    HF_DEPTHS,
     ProjectorLayout,
     TowerLayout,
     _vision_section,
-    integer_field,
-    number_field,
+    attention_maps,
     rope_part,
     side_field,
-    tensor_routes,
 )
-
-# Llama 4 names its layers' norms and maps as the decoder block does.
-_LAYER_NORMS = {name: name for name in ("input_layernorm", "post_attention_layernorm")}
-
-
-_LAYER_PROJECTIONS = {name: name for name in ("q_proj", "k_proj", "v_proj", "o_proj")}
-
 
 _LLAMA4_VISION_TENSORS = {
     "patch_embedding.linear.weight": ("patch_embed", "kernel"),
@@ -43,7 +32,10 @@ _LLAMA4_VISION_TENSORS = {
 
 
 _LLAMA4_ROUTES = Table(*tensor_routes(_LLAMA4_VISION_TENSORS),
-                       encoder_layer_routes("model", _LAYER_NORMS, _LAYER_PROJECTIONS, block="blocks"))
+                       block_routes({**attention_maps(output="o_proj"), "mlp.fc1": "mlp/up_proj",
+                                     "mlp.fc2": "mlp/down_proj"},
+                                    same("input_layernorm", "post_attention_layernorm"),
+                                    prefix="model.layers"))
 """A Llama 4 trunk's tensor names, both ways."""
 
 
@@ -74,19 +66,18 @@ def translate_llama4_vision_config(hf_config: Mapping[str, object]) -> Record:
         raise ValueError(
             f"vision_output_dim ({output_dim}) disagrees with projector_output_dim "
             f"({vision.get('projector_output_dim')}), the adapter's width")
-    return {"class": "llama4", "fields": _LLAMA4_CONFIG.read(vision, set(), NativeFields(Llama4Vision, {}))}
+    return {"class": "llama4", "fields": _LLAMA4_CONFIG.fields(Llama4Vision, vision)}
 
 
 _LLAMA4_CONFIG = ConfigLayout(
-    *TRUNK_FIELDS, side_field("image_size", 336), integer_field("patch_size", default=14),
-    integer_field("num_channels", default=3),
-    ConfigField("norm_eps", "layer_norm_eps", 1e-5, parse=_records.number, aliases=("layer_norm_eps",)),
-    rope_part(10000.0), number_field("pixel_shuffle_ratio", default=0.5),
-    integer_field("projector_input_dim", required=True),
+    config_fields(Llama4Vision, "hidden_size", "intermediate_size", "num_layers", "num_heads",
+                  "projector_input_dim", "projector_output_dim",
+                  under={**HF_DEPTHS, "layer_norm_eps": ("norm_eps", "layer_norm_eps")},
+                  patch_size=14, num_channels=3, layer_norm_eps=1e-5, pixel_shuffle_ratio=0.5),
+    side_field("image_size", 336), rope_part(10000.0),
     # The adapter's width, which the vision output's width states again.
-    ConfigField("projector_output_dim", "projector_output_dim", parse=_records.integer),
-    ConfigField("vision_output_dim", "projector_output_dim", parse=_records.integer,
-                aliases=("projector_output_dim",)))
+    config_fields(Llama4Vision, "projector_output_dim",
+                  under={"projector_output_dim": ("vision_output_dim", "projector_output_dim")}))
 """A Llama4VisionConfig's fields, both ways."""
 
 

@@ -34,7 +34,7 @@ from dew.diffusion import presets
 from dew.eval.lpips import variables_from_torch
 from dew.inference import TextToImage
 from dew.inputs import Condition, Field, InputSpec, unit_range
-from dew.interop.autoencoders.pretrained import load_kl_vae
+from dew.interop.autoencoders.vae import standalone_kl
 from dew.nn.autoencoders.kl import AutoencoderKL
 from dew.nn.autoencoders.sd_vae import StableDiffusionVAE
 from dew.nn.backbones import SimpleDiT
@@ -299,7 +299,7 @@ def _repae_task(tmp_path: Path, dtype) -> SimpleNamespace:
     inputs = InputSpec(Field("image", (SIDE, SIDE, 3)), {"textcontext": Condition(table)})
     task = DiffusionObjective(
         StandIn(), presets.Flow(density="uniform")(), inputs, guidance=None, solver=Euler(), steps=2,
-        autoencoder=load_kl_vae(str(tmp_path / "sd" / "vae"), dtype, revision="bf16", subfolder=None)[0],
+        autoencoder=standalone_kl(str(tmp_path / "sd" / "vae"), dtype),
         alignment=alignment, end_to_end=EndToEnd(discriminator_width=DISCRIMINATOR_WIDTH), ema_decay=None,
         unconditional_prob=DROPOUT, variables={REPRESENTATION: representation})
     assert task.autoencoder is not None

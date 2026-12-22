@@ -258,13 +258,13 @@ class WeightLayout:
                 f"fill the source's {self.shape}")
         return value.reshape(self.shape)
 
-    def source_array(self, variables: Mapping[str, object], scalar_mode: str | None = None) -> jax.Array:
+    def source_array(self, variables: Mapping[str, object]) -> jax.Array:
         """The source-shaped JAX array, preserving compute precision and differentiation.
 
         Checkpoint storage casts and the host transfer belong to `export`, so a gradient in float64
         keeps its precision even where its parameter's checkpoint uses a narrower dtype.
         """
-        return jnp.asarray(self._source(self._leaves(variables, scalar_mode), on_host=False))
+        return jnp.asarray(self._source(self._leaves(variables, None), on_host=False))
 
     def export(self, variables: Mapping[str, object], scalar_mode: str | None = None) -> np.ndarray:
         """The source tensor, built from its leaves and brought to contiguous host storage."""

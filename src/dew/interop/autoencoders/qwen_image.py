@@ -5,28 +5,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from pathlib import Path
-from typing import TYPE_CHECKING
 
-import jax
-import jax.numpy as jnp
-
-from dew import _records
-from dew.batch import Variables
-from dew.interop.components import bind_component
-from dew.interop.config_records import NativeFields, native_fields
-from dew.interop.unread import Stored
+from dew.interop.config_records import NativeFields
+from dew.interop.layouts import config_fields
 from dew.interop.weights import indexed_path
 from dew.nn.autoencoders.qwen_image import QwenImageAutoencoder, QwenImageVAE
 
-from .common import published_source
-
-if TYPE_CHECKING:
-    from dew.interop.streaming import WeightLayout
-
-PUBLISHED = ("AutoencoderKLQwenImage21",)
-"""The `_class_name` a published AutoencoderKLQwenImage21's config states."""
-
+from .common import PublishedAutoencoder
 
 def qwen_image_vae_fields(config: Mapping[str, object]) -> NativeFields[QwenImageVAE]:
     """Read an `AutoencoderKLQwenImage21` config into `QwenImageVAE` fields.
@@ -44,21 +29,17 @@ def qwen_image_vae_fields(config: Mapping[str, object]) -> NativeFields[QwenImag
     if config.get("patch_size") is not None:
         raise ValueError(f"The Qwen-Image VAE's patchified layout is not implemented, got "
                          f"patch_size {config.get('patch_size')!r}")
-    base_dim = _records.integer(config.get("base_dim"), "base_dim")
-    decoder_base_dim = (base_dim if config.get("decoder_base_dim") is None
-                        else _records.integer(config["decoder_base_dim"], "decoder_base_dim"))
-    dim_mult = _records.integers(config.get("dim_mult"), "dim_mult")
-    halving = config.get("temperal_downsample")
-    if not isinstance(halving, (list, tuple)):
-        raise ValueError(f"temperal_downsample={halving!r}: this field is a list of flags")
-    temporal = tuple(_records.boolean(halves_time, "temperal_downsample") for halves_time in halving)
+    fields = _CONFIG.fields(QwenImageVAE, config if config.get("decoder_base_dim") is not None
+                            else {**config, "decoder_base_dim": config.get("base_dim")})
+    model = fields.value
+    base_dim, decoder_base_dim = model.base_dim, model.decoder_base_dim
+    dim_mult, temporal = model.dim_mult, model.temporal_downsample
     if not dim_mult or len(temporal) != len(dim_mult) - 1:
         raise ValueError(f"temperal_downsample needs one flag per downsampling level of dim_mult {dim_mult}, "
                          f"got {temporal}")
-    image_channels = _records.integer(config.get("in_channels"), "in_channels")
-    if _records.integer(config.get("out_channels"), "out_channels") != image_channels:
+    if config.get("out_channels") != model.image_channels:
         raise ValueError("The Qwen-Image VAE must reconstruct its input channels: in_channels "
-                         f"{image_channels} against out_channels {config.get('out_channels')}")
+                         f"{model.image_channels} against out_channels {config.get('out_channels')}")
     spatial = config.get("scale_factor_spatial")
     if spatial is not None and spatial != 2 ** (len(dim_mult) - 1):
         raise ValueError(f"scale_factor_spatial {spatial} is not the {2 ** (len(dim_mult) - 1)} "
@@ -75,15 +56,14 @@ def qwen_image_vae_fields(config: Mapping[str, object]) -> NativeFields[QwenImag
         if decoder[index + 1] * (2 if doubles_time else 1) * 4 % decoder[index]:
             raise ValueError(f"Decoder level {index} cannot duplicate {decoder[index]} channels into "
                              f"{decoder[index + 1]}")
-    return native_fields(QwenImageVAE)(
-        base_dim=base_dim,
-        decoder_base_dim=decoder_base_dim,
-        latent_channels=_records.integer(config.get("z_dim"), "z_dim"),
-        dim_mult=dim_mult,
-        num_res_blocks=_records.integer(config.get("num_res_blocks"), "num_res_blocks"),
-        temporal_downsample=temporal,
-        image_channels=image_channels,
-    )
+    return fields
+
+
+_CONFIG = config_fields(
+    QwenImageVAE, "base_dim", "decoder_base_dim", "latent_channels", "dim_mult", "num_res_blocks",
+    "temporal_downsample", "image_channels",
+    under={"latent_channels": "z_dim", "temporal_downsample": "temperal_downsample",
+           "image_channels": "in_channels"})
 
 
 _PARAMETER = r"\.(?:weight|bias)"
@@ -128,26 +108,9 @@ def qwen_image_vae_path(name: str, ndim: int) -> tuple[str, ...]:
     return (*indexed_path(parts, indexed=_INDEXED), "kernel" if leaf == "weight" else leaf)
 
 
-def load_qwen_image_vae(name_or_dir: str | Path, compute=jnp.float32, *, revision: str | None = None,
-                        subfolder: str = "vae", param_dtype: str = "float32", params: Variables | None = None,
-                        lazy: bool = False, shapes: Mapping[str, tuple[int, ...]] | None = None,
-                        tensors: Mapping[str, Stored] | None = None,
-                        read: Mapping[str, object] | None = None
-                        ) -> tuple[QwenImageAutoencoder, Variables, tuple[WeightLayout, ...], dict]:
-    """Build a published Qwen-Image 2.1 VAE, its parameters and their source
-    layouts from `subfolder` of a pipeline directory or Hub repo; only that
-    component downloads. Every tensor the module declares must be published,
-    in the shape it declares. Supplied `params` are bound without a weight read;
-    `lazy` leaves read ones `SourceLeaf`s for a placement to read
-    (`dew.interop.weights.record_layouts`)."""
-    directory, config = published_source(name_or_dir, revision, subfolder, PUBLISHED,
-                                         weights=params is None and tensors is None, read=read)
-    model = qwen_image_vae_fields(config).value.clone(dtype=compute)
-    frame = jax.ShapeDtypeStruct((1, model.downscale_factor, model.downscale_factor, model.image_channels),
-                                 jnp.float32)
-    return bind_component(
-        directory, "vae", config, model, qwen_image_vae_path,
-        lambda bound: QwenImageAutoencoder(model=model, params=bound, latents_mean=config["latents_mean"],
-                                           latents_std=config["latents_std"]),
-        prefix=("autoencoder",), params=params, param_dtype=param_dtype, lazy=lazy, inputs=(frame,),
-        shapes=shapes, tensors=tensors)
+load_qwen_image_vae = PublishedAutoencoder(
+    ("AutoencoderKLQwenImage21",), qwen_image_vae_fields, qwen_image_vae_path,
+    lambda model, params, config: QwenImageAutoencoder(
+        model=model, params=params, latents_mean=config["latents_mean"], latents_std=config["latents_std"]),
+    QwenImageAutoencoder)
+"""Loads a published Qwen-Image 2.1 VAE."""
