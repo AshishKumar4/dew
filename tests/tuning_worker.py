@@ -11,11 +11,12 @@ def program(rows: int):
 
 
 def picked_alone(rows: int) -> None:
-    """Keep in this process alone a pick for each launch of the step at `rows` tokens: another config than the
-    one the launch takes with none."""
+    """Keep in this process alone a pick for each launch of the step at `rows` tokens, another config than the
+    one the launch takes with none, its count of tunes moved as a settlement moves it."""
     import tokamax
     from kernel_compile import lowered_for
 
+    from dew import _cache
     from dew.nn.kernels import tuning, tuning_run
 
     with tuning.reading(), tuning.seen() as found:
@@ -30,6 +31,7 @@ def picked_alone(rows: int) -> None:
                 identity, key = tuning_run._launch_key(observed.keyed)
                 kind = tuning_run._mesh_kind(observed.placed)
                 tuning._TIMINGS.setdefault((identity, kind), tuning._Picks())[key] = pick
+    _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
 
 
 def moved(args) -> list:
