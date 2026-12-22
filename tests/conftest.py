@@ -10,7 +10,6 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from datetime import timedelta
 from pathlib import Path
 
 import lane_environment
@@ -20,22 +19,19 @@ import tier_wire
 
 # The lane's environment, before JAX reads it.
 os.environ.update(lane_environment.configured(os.environ))
-import hypothesis
+
+STARTED_COLLECTING = gc.get_threshold()
+"""The collector's thresholds as the interpreter starts it (`interpreters_collector`)."""
+# Its youngest generation collected once 100,000 allocations, not the interpreter's 700: imports and traces
+# allocate millions of short-lived objects, and the full collections they led to walked every module's
+# long-lived ones again each time. What the run imports is frozen past them once collected
+# (`pytest_runtestloop`).
+gc.set_threshold(100_000, 20, 100)
 import jax
 import pytest
 from tool_support import load
 
 from dew._cache import default_compilation_cache_dir, enable_compilation_cache
-
-# The suite's Hypothesis profile (docs/design/testing.md): the same examples on every run, so a red
-# reproduces anywhere; no example database; 50 generated examples, each under a soft 2 s deadline. A test
-# whose examples compile sizes its own deadline and count from its measured runtime, within a test's 120 s
-# with room for generation and shrinking. What Hypothesis stores besides (its constants and character
-# caches) goes under the system temp directory, not the checkout.
-os.environ.setdefault("HYPOTHESIS_STORAGE_DIRECTORY", os.path.join(tempfile.gettempdir(), "hypothesis"))
-hypothesis.settings.register_profile("dew", derandomize=True, database=None, deadline=timedelta(seconds=2),
-                                     max_examples=50, print_blob=True)
-hypothesis.settings.load_profile("dew")
 
 # Ordinary suites share JAX's per-key cache. A cold yardstick starts each interpreter with a fresh
 # directory but can hit what the same process just compiled. Do not export its private directory.
@@ -94,9 +90,12 @@ def pytest_runtestloop(session):
     `without_deterministic_ops` or the apply_xla_flags tests, would otherwise hand its flags to the whole
     run whenever it happens to run first: the cuda lane then loses --xla_gpu_deterministic_ops and its
     bitwise checks see two compilations of one forward disagree. Here, not at import, so a process that only
-    collects (CI's planner, a job's prepare) opens no backend and starts none of its threads."""
+    collects (CI's planner, a job's prepare) opens no backend and starts none of its threads. What the
+    collection imported is then frozen: it lives as long as the run, so no collection of a test's walks it."""
     if not session.config.option.collectonly:
         jax.jit(lambda x: x + 1)(0).block_until_ready()
+        gc.collect()
+        gc.freeze()
 
 
 def pytest_runtest_logreport(report):
@@ -481,6 +480,18 @@ def release() -> None:
         contracts.released()
     jax.clear_caches()
     gc.collect()
+
+
+@pytest.fixture
+def interpreters_collector():
+    """The collector as the interpreter starts it, nothing frozen, for a test of when a run's collections
+    fall, which under the suite's own (`STARTED_COLLECTING`) would fall in none of its steps whatever Dew
+    does."""
+    suites = gc.get_threshold()
+    gc.unfreeze()
+    gc.set_threshold(*STARTED_COLLECTING)
+    yield
+    gc.set_threshold(*suites)
 
 
 @pytest.fixture(autouse=True, scope="module")
