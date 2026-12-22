@@ -155,12 +155,12 @@ def test_a_port_call_reads_its_decay_prefix_in_the_templates_words_and_form(per_
     walked = list(equations(traced.jaxpr))
     sums = [launch for launch in walked if launch.primitive in programs.NATIVE_KERNELS
             and "cumulated" in str(launch.params.get("name_and_src_info", launch.params.get("name")))]
-    # Each value's kind as its abstract value prints it, `f64[64]`'s `f64`.
+    # Each value's kind as its abstract value prints it, `float64[64]`'s `float64`.
     widths = {str(var.aval).split("[")[0] for launch in sums for each in equations(launch.params["jaxpr"])
               for var in each.outvars}
     assert widths, sorted({str(each.params.get("name_and_src_info", each.primitive.name)) for each in walked
                            if each.primitive in programs.NATIVE_KERNELS})
-    assert ("f64" in widths) == (form != "fp32"), widths
+    assert ("float64" in widths) == (form != "fp32"), widths
     lows = [launch.arguments.arguments["g_lo"] for launch in launches if "g_lo" in launch.arguments.arguments]
     assert lows and all((low is not None) == (form != "fp32") for low in lows), [each.op for each in launches]
 
