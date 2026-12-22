@@ -329,14 +329,10 @@ def test_a_commits_table_is_kept_with_what_its_task_digested_before_it_read_one(
     assert kept == {"units": {"3" * 64: None}, "codes": {text.hex(): ci.digests.CODES[text].hex()}}
 
 
-def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_keys(
+def test_peak_policy_cutover_preserves_existing_cache_keys(
         ci, tmp_path, monkeypatch, cache_worker):
-    """Moving `MIRRORED` out of `invocation.py`, splitting `peaks.py` out of `progress.py`, and running
-    automatic teardown telemetry under `SHARED` keep `ci.shared` unchanged and reuse pre-cutover green
-    rows in the planner; editing `peaks.py` reuses ordinary tests while re-keying explicit callers
-    (rows 19082, 19085)."""
-    from types import SimpleNamespace
-
+    """Moving `MIRRORED` out of `invocation.py` and splitting `peaks.py` out of `progress.py` keep `ci.shared`
+    unchanged and reuse pre-cutover green rows in the planner (row 19082)."""
     harness = tmp_path / "tools/armada"
     harness.mkdir(parents=True)
     (tmp_path / "tests").mkdir(exist_ok=True)
@@ -401,34 +397,3 @@ def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_key
     )
     git(tmp_path, "commit", "-qam", "exec-change")
     assert ci.policy(base) == "cold" and ci.shared("3.12") != common_before
-
-    # Per-test telemetry ownership (row 19085): automatic teardown peak logging runs under `SHARED` so
-    # `MIRRORED` excludes `peaks.py` from ordinary tests while preserving explicit test-body calls.
-    log_path = tmp_path / "exec.log"
-    events: list[tuple[str, str]] = []
-    owners = [""]
-    fake_lifetime = SimpleNamespace(
-        SHARED="", log=object(),
-        push=lambda name: owners.append(name),
-        pop=lambda: owners.pop(),
-    )
-    monkeypatch.setitem(ci.progress.sys.modules, "lifetime", fake_lifetime)
-    monkeypatch.setitem(ci.progress._session, "artifacts", str(tmp_path / "art"))
-    monkeypatch.setattr(ci.progress, "task_peak", lambda _host: (
-        events.append((owners[-1], "tools/armada/peaks.py::task_peak")), None,
-    )[1])
-    monkeypatch.syspath_prepend(str(ci.HERE))
-    for test_file, explicit in (("tests/test_plain.py", False), ("tests/test_peak_caller.py", True)):
-        owners[:] = [test_file]
-        events.append((test_file, ci.followed.VISIT))
-        if explicit:
-            ci.progress.task_peak(ci.host)
-        for when in ("setup", "call", "teardown"):
-            ci.progress.pytest_runtest_logreport(SimpleNamespace(
-                when=when, passed=True, nodeid=f"{test_file}::test_a", duration=0.1, user_properties=[],
-            ))
-    events.append(("", ci.followed.CLOSED))
-    log_path.write_text("".join(f"{who}\t{what}\n" for who, what in events))
-    rec = ci.followed.recorded(log_path, {}, ci.run_keys.MIRRORED)
-    assert "tools/armada/peaks.py::task_peak" not in rec["tests/test_plain.py"]["depends"]
-    assert "tools/armada/peaks.py::task_peak" in rec["tests/test_peak_caller.py"]["depends"]

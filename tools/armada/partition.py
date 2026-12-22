@@ -1,10 +1,8 @@
 """Whether a whole run ran each test its files collect once (`ci.py partition`): a file's collected tests,
 as pytest lists them under CI's selection, against the tests its rows of one Python ran, a split file's
-groups, its sites' judges and a resumed task's recalled tests among them. A task of a split file refuses a
-cut that does not hold each collected test once (split.py), every task cutting alike; this reads the same of
-a run from outside its tasks, on a whole verdict (a train's: after a
-landing run's tails, read without their resumed attempts, seemed to leave a test unrun). The standard
-library alone."""
+groups and its sites' judges among them. A task of a split file refuses a cut that does not hold each
+collected test once (split.py), every task cutting alike; this reads the same of a run from outside its
+tasks, on a whole verdict (a train's). The standard library alone."""
 
 import collections
 from collections.abc import Container, Iterable, Mapping

@@ -918,10 +918,6 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
 
 MIRRORED = (
     "tools/armada/prepares.py",
-    "tools/armada/peaks.py",
-    "tools/armada/progress.py::_peaks",
-    "tools/armada/progress.py::task_scoped",
-    "tools/armada/progress.py::task_peak",
     "tools/armada/eligibility.py::pytest_collection_finish",
     "tools/armada/eligibility.py::pytest_sessionfinish",
     "tools/armada/eligibility.py::_write",
@@ -932,7 +928,7 @@ MIRRORED = (
         "moved_peak", "heavy_files", "sized",
     )),
 )
-"""Planner-only and peak-provenance helpers whose decisions do not change pass/fail test execution; kept
+"""Planner-only helpers whose decisions do not change pass/fail test execution; kept
 outside `invocation.WHOLE_HARNESS` so updating them never forces a shared result-cache rebuild."""
 
 

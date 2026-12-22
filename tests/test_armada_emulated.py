@@ -306,8 +306,8 @@ def _assert_emulated_device_class_and_deferred_publish(
         seen_epoch_classes.append(held)
         return {}
 
-    def fake_ran_in_processes(_base, _resumes, _env_of, _recycle, _root, _ends, _grace, files,
-                              named, _began, _aside, _done, _out):
+    def fake_ran_in_processes(_base, _env_of, _recycle, _root, _ends, _grace, files, named, _began,
+                              _aside, _out):
         _py, _tests, group = named
         events.append(f"run:{group}")
         if group:
@@ -404,7 +404,7 @@ def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str)
         mp.delenv(ci.RECORDS, raising=False)
         mp.setattr(
             ci, "ran_in_processes",
-            lambda _b, _r, _e, _rc, _rt, _en, _g, files, _n, _bg, _a, _d, _o: (
+            lambda _b, _e, _rc, _rt, _en, _g, files, _n, _bg, _a, _o: (
                 files[0].write_text(
                     f'<testsuite><testcase classname="{emu_f[:-3].replace("/", ".")}" '
                     f'name="test_e" time="1.0"><failure message="boom"/></testcase></testsuite>'
@@ -430,16 +430,6 @@ def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str)
                 "3.12", [emu_f], "", tmp_path / "red-unit.json", 60.0, "off", 5.0, "common", {},
                 held_class="emulated-h100", on_local_verdict=fail_flush,
             )
-        # Failing recall-progress seal must still write the unit verdict AND revoke the red epoch (row 19253).
-        progress_out = tmp_path / "red-unit-progress.json"
-        mp.setattr(ci.progress, "ended", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ENOSPC")))
-        with pytest.raises(OSError):
-            ci.tested(
-                "3.12", [emu_f], "", progress_out, 60.0, "off", 5.0, "common", {},
-                held_class="emulated-h100",
-            )
-        assert json.loads(progress_out.read_text())["rows"][0]["exitCode"] == 1
-        mp.setattr(ci.progress, "ended", lambda *_a, **_kw: None)
         # Failing unit verdict write itself must also never prevent mandatory red revocation (row 19243).
         mp.setattr(ci.running, "write_verdict", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ENOSPC")))
         with pytest.raises(OSError):
@@ -455,7 +445,7 @@ def _assert_red_revocation_on_flush_error(ci, tmp_path, monkeypatch, emu_f: str)
                 "3.12", [emu_f], "", tmp_path / "red-unit3.json", 60.0, "off", 5.0, "common", {},
                 held_class="emulated-h100",
             )
-    assert revoked_red == [f"3.12:{emu_f}"] * 4
+    assert revoked_red == [f"3.12:{emu_f}"] * 3
 
 
 def _assert_emulated_preflight_expiry(
