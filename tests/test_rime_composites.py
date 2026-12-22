@@ -607,14 +607,16 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
             assert isinstance(logits, jax.Array)
             return jnp.mean(logits.astype(jnp.float32) ** 2)
 
-        with jax.set_mesh(cpu_mesh), generation.assumed("sm103"), generation.chosen(layer_scan="scanned"):
+        with jax.set_mesh(cpu_mesh), generation.assumed("sm103", interpreted=True), generation.chosen(
+            layer_scan="scanned",
+        ):
             params = model.init(jax.random.key(0), tokens, train=False)
             vg = jax.jit(jax.value_and_grad(step_loss))
             rime_swiglu = [call for call in kernel_calls(vg.lower(params))
                            if call.kind == "rime" and call.name == "swiglu"]
             assert len(rime_swiglu) >= 2, rime_swiglu
             rime_loss, rime_grads = vg(params)
-        with jax.set_mesh(cpu_mesh), generation.assumed("sm103"), generation.chosen(
+        with jax.set_mesh(cpu_mesh), generation.assumed("sm103", interpreted=True), generation.chosen(
             layer_scan="scanned", rms_norm="xla", swiglu="xla",
         ):
             ref_loss, ref_grads = jax.jit(jax.value_and_grad(step_loss))(params)
