@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_arithmetic import ahead_on_the_host
+from arm_store import ShapedAlike
 from attention_oracle import traced_attention_terms
 from decision_support import decision_rows, decision_windows
 from float64_terms import float64_terms
@@ -557,7 +558,7 @@ def assert_rows_decided_alone(objective, wide_modules, seeds: int, arm: str, cou
     initialized = jax.jit(lambda key: nn.unbox(objective.init(key)))
     # A leaf whose float64 truth cancels, an algebraic zero's, is sized by the terms its sums add
     # (`terms`), so each arm's rounding of them is on par, on every backend.
-    assert_as_exact(packed, alone, lambda seed: (initialized(jax.random.key(seed)),),
+    assert_as_exact(packed, alone, ShapedAlike(lambda seed: (initialized(jax.random.key(seed)),)),
                     f"packed window: {arm}", seeds=seeds, truth_fn=truth, terms=terms)
 
 

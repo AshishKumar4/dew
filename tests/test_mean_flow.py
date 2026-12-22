@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from arm_arithmetic import ahead_on_the_host
+from arm_store import ShapedAlike
 from float64_replay import float64_replay
 from model_support import attending, under_kernels
 from reference_error import assert_as_exact
@@ -70,6 +71,7 @@ def meanflow_case(kernel: str):
 
     tokens = objective().inputs.tokenize(["a", "b", "c", "d"] * 4)
 
+    @ShapedAlike
     @attending("xla")
     @jax.jit
     def draw(seed):
