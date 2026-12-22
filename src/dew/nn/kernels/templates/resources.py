@@ -475,7 +475,7 @@ def raised_registers(consumers: int, programs: int = 1, producer: int | None = N
     lowers to `producer` a thread (`producer_floor`, a model's own where it states another,
     `RegisterModel.cap`) and the `joined` roles: `role_registers` of the consumers' equal weights beside
     theirs (one consumer's 248 at one program and 232 at two; two consumers' 240 at one)."""
-    return _rime.schedule_raised_registers(generation.gpu_target(), consumers, programs, producer, joined)
+    return role_registers(_raised_weights(consumers, joined), programs, floor=producer)[0]
 
 
 def _raised_weights(consumers: int, joined: JoinedShares) -> tuple[float, ...]:
@@ -506,13 +506,26 @@ def role_registers(weights: tuple[float, ...], programs: int = 1,
     to one at or above it, .dec to one below, PTX ISA 9.7.21.5), a lowered warpgroup's `floor` too, above the
     entry share where its warps hold more. ValueError where no split holds: a share off setmaxnreg's steps or
     outside its range, or the budgets past the pool."""
-    return tuple(_rime.schedule_role_registers(generation.gpu_target(), weights, programs, floor))
+    if (split := _role_split(generation.gpu_target(), weights, programs, floor)) is None:
+        raise ValueError(f"warpgroups of weights {weights} at floor {floor} split past setmaxnreg's range or "
+                         f"the {entry_registers(len(weights), programs)} registers a thread launches with")
+    return split
 
 
 def role_split_holds(weights: tuple[float, ...], programs: int = 1, floor: int | None = None) -> bool:
     """Whether a program's warpgroups of `weights` split its registers at `programs` a multiprocessor
     (`role_registers`, which refuses a split that does not)."""
-    return _rime.schedule_role_split_holds(generation.gpu_target(), weights, programs, floor)
+    return _role_split(generation.gpu_target(), weights, programs, floor) is not None
+
+
+@functools.lru_cache(maxsize=1024)
+def _role_split(target: "GpuTarget", weights: tuple[float, ...], programs: int,
+                floor: int | None) -> tuple[int, ...] | None:
+    """`role_registers`' split on `target`, None where none holds: what admits a residency
+    (`register_programs`) and what its roles then run at."""
+    if not _rime.schedule_role_split_holds(target, weights, programs, floor):
+        return None
+    return tuple(_rime.schedule_role_registers(target, weights, programs, floor))
 
 
 @dataclasses.dataclass(frozen=True)
