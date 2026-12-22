@@ -784,8 +784,14 @@ def _check_recurrence_step_and_blend(supported: bool) -> None:
                 np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
                 np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
 
+        f_shape = (batch_size, 1, heads, 128)
+        fold_q = jax.random.normal(jax.random.fold_in(prng, 11), f_shape, jnp.bfloat16) * 0.2
+        fold_k = jax.random.normal(jax.random.fold_in(prng, 12), f_shape, jnp.bfloat16) * 0.2
+        fold_v = jax.random.normal(jax.random.fold_in(prng, 13), f_shape, jnp.bfloat16) * 0.2
+        fold_h = jax.random.normal(
+            jax.random.fold_in(prng, 14), (batch_size, heads, 128, 128), jnp.float32) * 0.1
         state_only = recurrence.Step(
-            state, query=query[:, None], key=key_t[:, None], value=value[:, None],
+            fold_h, query=fold_q, key=fold_k, value=fold_v,
             log_decay=log_g[:, None], beta=beta[:, None])
         lowered_fold = jax.jit(
             lambda op: recurrence.steps(hooks, op, last=True, outputs=False)).lower(state_only)
@@ -793,9 +799,12 @@ def _check_recurrence_step_and_blend(supported: bool) -> None:
         fold_out, _, fold_state = recurrence.steps(hooks, state_only, last=True, outputs=False)
         assert fold_out is None
         _, _, ref_fold = recurrence.step_reference(
-            hooks, recurrence.Step(state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta))
+            hooks, recurrence.Step(
+                fold_h, query=fold_q[:, 0], key=fold_k[:, 0], value=fold_v[:, 0],
+                log_decay=log_g, beta=beta))
         assert_rows_near(
-            np.asarray(fold_state, np.float32), np.asarray(ref_fold, np.float32),
+            np.asarray(fold_state, np.float32).reshape(-1, 128),
+            np.asarray(ref_fold, np.float32).reshape(-1, 128),
             "fold_state", scaled=2e-2)
 
     lanes = jax.random.normal(jax.random.fold_in(prng, 6), (4, 2, 8, 32), jnp.bfloat16)
