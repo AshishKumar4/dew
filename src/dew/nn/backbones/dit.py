@@ -13,7 +13,7 @@ from dew.mesh import LayoutRefused
 from ..attention_residuals import AttentionResiduals, ResidualSite
 from ..dit import ROPE_THETA, ModulatedBlock, _DiTStackOptions, remat_block, rope_for_scan
 from ..flops import MissingFlopsCount, counted_flops, patch_lengths
-from ..pass_rules import read_modules
+from ..pass_rules import ResidualReads, read_modules
 from ..precision import at_least_fp32
 from ..rope import rotary_freqs
 from ..scatter import gather_positions
@@ -128,20 +128,21 @@ class SimpleDiT(_DiTStackOptions):
             self.output_res = self._output_read()
         self.output = self._output(self.patch_size, self.output_channels)
         if self.loop is not None:
-            self._refuse_loop()
-            read_modules(self, self.num_layers, self.emb_features, self.norm_epsilon,
+            read_modules(self, self._refuse_loop(), self.num_layers, self.emb_features, self.norm_epsilon,
                          jnp.dtype(self.dtype or jnp.float32))
 
     @nn.nowrap
-    def _refuse_loop(self) -> None:
+    def _refuse_loop(self) -> ResidualReads:
         """Refuse a loop the DiT does not run (`loop`): one moving its later passes otherwise than by residual
         reads, exiting before its last pass or gathered, or one beside TREAD's routes, a depth state or a
-        pipeline's stages, each of which takes the blocks' tokens or state some other way."""
+        pipeline's stages, each of which takes the blocks' tokens or state some other way. Its residual reads
+        otherwise, as `refuse_unexiting_reads` classified them."""
         assert self.loop is not None
-        refuse_unexiting_reads(self.loop, "a DiT")
+        reads = refuse_unexiting_reads(self.loop, "a DiT")
         if self.routes or self.attention_residuals is not None:
             raise ValueError("a DiT's loop reads its blocks' writes of one stream: TREAD's routes and a "
                              "depth state (attention_residuals) carry the tokens otherwise")
+        return reads
 
     @property
     def provides(self) -> bool:

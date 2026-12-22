@@ -219,10 +219,11 @@ class _LoopedLayers(nn.Module):
 
     def setup(self):
         assert self.loop is not None
-        refuse_unexiting_reads(self.loop, "a spatial attention block")
+        reads = refuse_unexiting_reads(self.loop, "a spatial attention block")
         self.layers = [_transformer(self.stage, self.dtype, self.precision, self.approximate_gelu, index)
                        for index in range(self.stage.depth)]
-        read_modules(self, self.stage.depth, self.stage.features, 1e-5, jnp.dtype(self.dtype or jnp.float32))
+        read_modules(self, reads, self.stage.depth, self.stage.features, 1e-5,
+                     jnp.dtype(self.dtype or jnp.float32))
 
     def stack(self, x, *, span: tuple[int, int] | None = None, train: bool = False, decode: bool = False,
               kv_store=None, context=None):

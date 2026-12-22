@@ -460,12 +460,12 @@ def holds_legacy(tree) -> bool:
     anywhere but among its constants (`pass_rules.legacy_collections`): the one cheap check before a reader
     derives its migration."""
     from dew.nn.cross_pass import holds_every_knot
-    from dew.nn.pass_rules import BRIDGE_CALIBRATION, legacy_named
+    from dew.nn.pass_rules import BRIDGE, BRIDGE_CALIBRATION, legacy_named
 
     held = _leaves(tree)
     if any(legacy_named(name) for names in held.values() for name in names):
         return True
-    if any(path[-1:] == ("loop_bridge",) and "constants" not in path and BRIDGE_CALIBRATION & set(names)
+    if any(path[-1:] == (BRIDGE,) and "constants" not in path and BRIDGE_CALIBRATION & set(names)
            for path, names in held.items()):
         return True
     return any(holds_every_knot(_unbanked(path, names)[1]) for path, names in held.items())

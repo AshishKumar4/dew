@@ -43,8 +43,6 @@ from typing import TYPE_CHECKING, Literal, Protocol, get_args, runtime_checkable
 
 import jax
 import jax.numpy as jnp
-import numpy as np
-import scipy.linalg
 from flax import linen as nn, struct
 from jax.sharding import PartitionSpec as P
 from typing_extensions import TypeIs
@@ -55,12 +53,12 @@ from dew.layout import Forks, prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
-from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.host_memory import fetched, fetched_at, on_host, placed_like, stored_at
 from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
 from dew.nn.kernels.selection import Kernel, Op, Requirement, decided
 from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kv_formats import KVDtype, ScalePair, dequantize, format_of, hadamard, quantize, rotated
 from dew.nn.paged_entries import (
     GroupedRows,
     PagedEntries,
@@ -70,7 +68,7 @@ from dew.nn.paged_entries import (
     shards_are_groups,
     whole_pool_table,
 )
-from dew.nn.precision import correctly_rounded_divide, declares_fp32_products, exact_float32, float32_einsum
+from dew.nn.precision import declares_fp32_products
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import manual_map, sequence_shards
@@ -80,8 +78,6 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-KVDtype = Literal["int8", "float8_e4m3fn"]
-"""The storage formats a quantized cache takes."""
 PagedKernel = Literal["template", "triton", "tpu"]
 """The paged decode kernels `KVStore.paged_kernel` returns and `KVStore.decode` runs."""
 _PAGED_KERNELS: frozenset[str] = frozenset(get_args(PagedKernel))
@@ -128,9 +124,6 @@ ROUNDING_KEYS = "rounding_keys"
 decoding layer that rounds stochastically (a quantized memory's moving weights) folds with each token's
 place and head, so a row's draws are its request's key's and its places' alone; a serving driver writes
 it from the request's key (`with_rounding_keys`), zeros where none does."""
-
-_LIMITS = {"int8": 127.0, "float8_e4m3fn": E4M3_MAX}
-
 
 def _typed(leaf) -> None:
     """A frozen leaf spec's `shape` as a tuple of ints and its `dtype` a NumPy dtype (`Opened`,
@@ -544,8 +537,8 @@ class KVCache:
     documents: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
 
     def __post_init__(self) -> None:
-        if self.quantized is not None and self.quantized not in _LIMITS:
-            raise ValueError(f"quantized is one of {sorted(_LIMITS)} or None, got {self.quantized!r}")
+        if self.quantized is not None:
+            format_of(self.quantized)
         if self.page_size is not None and (type(self.page_size) is not int or self.page_size < 1):
             raise ValueError(f"page_size must be a positive integer, got {self.page_size!r}")
         if self.pages is not None:
@@ -562,70 +555,23 @@ class KVCache:
 
     def storage(self, dtype: jnp.dtype) -> jnp.dtype:
         """Return the dtype that the cache stores values of `dtype` in."""
-        return jnp.dtype(dtype) if self.quantized is None else jnp.dtype(self.quantized)
+        return jnp.dtype(dtype) if self.quantized is None else format_of(self.quantized).code_dtype
+
+    @property
+    def rotates_keys(self) -> bool:
+        """Whether this layout stores Hadamard-rotated keys (static check, zero allocation)."""
+        return self.quantized is not None and format_of(self.quantized).rotated
 
     def key_rotation(self, head_dim: int) -> jax.Array | None:
         """Return the rotation that stored keys are in and a query must take, or None for unrotated keys."""
-        return hadamard(head_dim) if self.quantized == "int8" else None
-
-
-def quantize(values: jax.Array, dtype: KVDtype) -> tuple[jax.Array, jax.Array]:
-    """`values` `[..., head_dim]` in `dtype`, and the float32 scale per vector.
-
-    The scale maps the vector's absmax to the format's largest value. A vector
-    whose scale would not be a normal float32 (all zeros, or an absmax below
-    the format's largest times float32's least normal, 448 * 2**-126 for
-    float8) keeps scale one, so its codes are the format's rounding of the
-    values themselves, zeros, and it dequantizes to them: a subnormal scale
-    divides to codes no dequantize recovers, or flushes to zero where the
-    device flushes subnormals.
-
-    The format's scale is a float32, the absmax over the format's largest value as IEEE division rounds it
-    (`correctly_rounded_divide`): XLA takes a division by that constant as a product by its rounded
-    reciprocal, a scale an ulp off the format's on a CPU and an H100 alike (row 6296). Each code is the
-    format's rounding of the value times the scale's reciprocal, itself IEEE division's: one rounded
-    product a value, the division one per vector. Each is computed at the values' width (float32 for
-    16-bit ones, a float64 model's in float64) and rounded to float32, a float32 run's own bit for bit.
-    """
-    wide = values.astype(jnp.promote_types(values.dtype, jnp.float32))
-    amax = jnp.max(jnp.abs(wide), axis=-1)
-    scaled_amax = correctly_rounded_divide(amax, jnp.asarray(_LIMITS[dtype], amax.dtype)).astype(jnp.float32)
-    scale = jnp.where(scaled_amax >= jnp.finfo(jnp.float32).tiny, scaled_amax, 1.0)
-    inverse = correctly_rounded_divide(jnp.ones((), wide.dtype), scale.astype(wide.dtype))
-    scaled = (wide * inverse[..., None]).astype(jnp.float32)
-    if dtype == "int8":
-        return jnp.clip(jnp.rint(scaled), -127, 127).astype(jnp.int8), scale
-    return scaled.astype(jnp.dtype(dtype)), scale
-
-
-def dequantize(stored: jax.Array, scale: jax.Array, dtype: jnp.dtype) -> jax.Array:
-    """`stored` codes times their `scale`, in `dtype`: their product in float32, a float64 reader's in
-    float64, where a code times its scale is exact."""
-    wide = jnp.promote_types(dtype, jnp.float32)
-    return (stored.astype(wide) * scale[..., None].astype(wide)).astype(dtype)
-
-
-def hadamard(size: int) -> jax.Array:
-    """Sylvester's Hadamard matrix of order `size`, scaled to be orthonormal and symmetric: a float32
-    constant formed on the host, each entry ±1 over float32's sqrt(size), as XLA's float32 quotient is."""
-    if size < 1 or size & (size - 1):
-        raise ValueError(f"an int8 KV cache rotates keys by a Hadamard matrix, which needs a "
-                         f"power-of-two head_dim; got {size}. quantized='float8_e4m3fn' takes any width")
-    return jnp.asarray(scipy.linalg.hadamard(size).astype(np.float32) / np.float32(math.sqrt(size)))
-
-
-def rotated(values: jax.Array, rotation: jax.Array) -> jax.Array:
-    """`values` `[..., head_dim]` times the rotation, computed in float32 (a float64 value's in float64), in
-    `values`' dtype."""
-    product = float32_einsum("...d,de->...e", values.astype(jnp.promote_types(values.dtype, jnp.float32)),
-                             rotation, precision=exact_float32(None))
-    return product.astype(values.dtype)
+        return hadamard(head_dim) if self.rotates_keys else None
 
 
 def scale_shape(shape: tuple[int, ...], layout: KVCache) -> tuple[int, ...]:
-    """A quantized pool's scales' shape for codes of `shape` (`KVStore.open`): a scale a token and head, each
-    head's tokens contiguous, `[heads, pages, page_size]` for a paged pool's `[heads, pages, page_size, D]`,
-    `[rows, heads, capacity]` for a dense cache's `[rows, capacity, heads, D]`."""
+    """A quantized pool's scales' shape for codes of `shape` (`KVStore.open`), delegated to `KVFormat`:
+    scalar `[heads, pages, page_size]` / `[rows, heads, capacity]` or block-32 E8M0 trailing `dim // 32`."""
+    if layout.quantized is not None:
+        return format_of(layout.quantized).scale_shape(shape, paged=layout.page_size is not None)
     if layout.page_size is not None:
         return shape[:-1]
     rows, capacity, heads, _ = shape
@@ -992,7 +938,7 @@ class KVSpec:
     @property
     def once(self) -> bool:
         """Whether the values are the keys, kept once (`keys_as_values` with keys stored as given)."""
-        return self.keys_as_values and self.layout.key_rotation(self.head_dim) is None
+        return self.keys_as_values and not self.layout.rotates_keys
 
     def leaves(self) -> dict[str, Opened]:
         """The storage's leaves (`Opened`). A paged layout raises `ValueError` when `capacity` is not a
@@ -1001,7 +947,6 @@ class KVSpec:
         layout = self.layout
         if self.capacity is None:
             raise ValueError("decoding needs max_seq_len for its fixed-capacity cache")
-        layout.key_rotation(self.head_dim)
         storage = layout.storage(self.dtype)
         leaves = {}
         if layout.page_size is None:
@@ -1025,7 +970,9 @@ class KVSpec:
         for (name, scale), stored in zip(payloads, (shape, values), strict=False):
             leaves[name] = Opened(stored, storage)
             if layout.quantized is not None:
-                leaves[scale] = Opened(scale_shape(shape, layout), jnp.float32, 1.0)
+                fmt = format_of(layout.quantized)
+                fmt.validate_width(stored[-1], key=(name == "cached_key"))
+                leaves[scale] = Opened(scale_shape(stored, layout), fmt.scale_dtype, 1.0)
         # A scale's storage with one head: every key head of a token sits at its place and in its group.
         held = (*shape[:2], 1) if layout.page_size is None else (1, *shape[1:3])
         if self.places:
@@ -1178,7 +1125,8 @@ class KVStore:
         slots = jnp.where(positions >= 0, positions, DROPPED)
 
         def put(held):
-            return jax.vmap(lambda row, incoming, at: row.at[:, at].set(incoming.T, mode="drop"))(
+            return jax.vmap(
+                lambda row, incoming, at: row.at[:, at].set(jnp.swapaxes(incoming, 0, 1), mode="drop"))(
                 held, values.astype(held.dtype), slots)
 
         return put(buffer) if layer is None else buffer.at[layer].set(put(buffer[layer]))
@@ -1416,7 +1364,7 @@ class KVStore:
             # unless its reader asks it `cut`. Its scales are head-major (`scale_shape`).
             if cut or rows is not None:
                 stored = stored[:, :self.reached]
-                scale = None if scale is None else scale[..., :self.reached]
+                scale = None if scale is None else scale[:, :, :self.reached]
             stored = stored if rows is None else rows.of(stored)
             scale = None if scale is None else jnp.swapaxes(scale if rows is None else rows.of(scale), 1, 2)
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
@@ -1490,7 +1438,7 @@ class KVStore:
         reading `kept` slots of its own (`decode`'s `at`) reads the pool in pages of one."""
         return PagedCase(heads=query.shape[-2], kv_heads=self.kv_heads, head_dim=self.head_dim,
                          value_dim=self._value_width(), dtype=jnp.dtype(query.dtype),
-                         pool=jnp.dtype(self.dtype),
+                         pool=self.layout.storage(self.dtype),
                          page_size=self.layout.page_size if kept is None else 1,
                          quantized=self.layout.quantized,
                          groups=self.layout.groups, head_shards=_head_shards(query), softcap=softcap,
@@ -1576,7 +1524,8 @@ class KVStore:
             if kernel == 'template':
                 return template_paged(softcap)(query, key, value, table, lengths, starts, sinks)
             if kernel == 'triton':
-                return gpu_paged(softcap)(query, key, value, table, lengths, starts, sinks)
+                pair = ScalePair(*extras[-2:]) if dequantizes else None
+                return gpu_paged(softcap)(query, key, value, table, lengths, starts, sinks, pair)
             from jax.experimental.pallas.ops.tpu.paged_attention import paged_attention
 
             scaled = query * jnp.asarray(1.0 / math.sqrt(self.head_dim), query.dtype)
@@ -1590,8 +1539,11 @@ class KVStore:
         given = () if starts is None else (starts,)
         sunk = () if sinks is None else (sinks,)
         pools = [self._get(name) for name, _ in self.payloads]
-        # A quantized pool's codes and their scales (`scale_shape`), which the template reads as they are.
-        dequantizes = kernel == 'template' and self.layout.quantized is not None
+        # A quantized pool's codes and their scales (`scale_shape`), read in place by template (scalar) or
+        # triton (block-32 E8M0 MXFP8).
+        dequantizes = self.layout.quantized is not None and (
+            kernel == 'template'
+            or (kernel == 'triton' and format_of(self.layout.quantized).block_size is not None))
         scales = (tuple(self._get(scale) for _, scale in self.payloads) * 2)[:2] if dequantizes else ()
         size = self.layout.page_size
         # A spec ends at its last placed dimension: with no mesh, or none splitting the rows, before them.
@@ -1693,23 +1645,35 @@ _OWNED: Requirement[PagedCase] = Requirement('owned', lambda case: not case.owne
 
 
 def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
-    """What either device's paged kernel needs of the pool and the step: pages of bf16, unquantized and
-    ungrouped, keys and values of one width, a mesh's query-head split within the pool's key heads,
-    and arithmetic other than the reference path's."""
+    """What either device's paged kernel needs of the pool and the step: pages of bf16 (or block-scaled E8M0
+    MXFP8 on GPU Triton), ungrouped, keys and values of one width, a mesh's query-head split within the
+    pool's key heads, and arithmetic other than the reference path's."""
+    mxfp8_gpu = device == 'GPU'
+    mx_fmt = format_of('mxfp8')
+    assert mx_fmt.block_size is not None
+    mx_depth = mx_fmt.block_size
     return (
         decode_attention.FAST_FORM,
         _OWNED,
         Requirement('pages', lambda case: case.page_size is not None, "the cache keeps no pages",
                     row=INHERENT),
-        Requirement('quantized', lambda case: not case.quantized,
-                    f"the {device} kernel reads bf16 pages; a quantized pool is read through the gather, "
-                    "which dequantizes it", row='roadmap: paged decode over quantized pools'),
-        Requirement('groups', lambda case: case.groups == 1,
-                    "a grouped pool keeps each group's pages where they are, which the gather reads",
-                    row='roadmap: paged decode over grouped pools'),
-        Requirement('dtype', lambda case: case.pool == jnp.bfloat16 and case.dtype == case.pool,
-                    lambda case: f"the {device} kernel reads a bf16 query over bf16 pages, not "
-                                 f"{case.dtype} over {case.pool}", row=INHERENT),
+        Requirement('quantized',
+                    lambda case: (not case.quantized
+                                  or (mxfp8_gpu and case.quantized == 'mxfp8'
+                                      and case.head_dim % mx_depth == 0)),
+                    f"the {device} kernel reads bf16 pages"
+                    + (f" or block-{mx_depth} mxfp8 pages" if mxfp8_gpu else "")
+                    + "; other quantized pools read through the template or gather",
+                    row='roadmap: paged decode over quantized pools'),
+        Requirement('dtype',
+                    lambda case: (
+                        (case.pool == jnp.bfloat16 and case.dtype == case.pool)
+                        or (mxfp8_gpu and case.quantized == 'mxfp8'
+                            and case.pool == mx_fmt.code_dtype
+                            and case.dtype in (jnp.bfloat16, jnp.float16))),
+                    lambda case: f"the {device} kernel reads a bf16 query over bf16 pages"
+                                 + (" (or 16-bit query over mxfp8 pages)" if mxfp8_gpu else "")
+                                 + f", not {case.dtype} over {case.pool}", row=INHERENT),
         Requirement('widths', lambda case: case.value_dim == case.head_dim,
                     "the paged kernels read keys and values of one width; narrower values take the "
                     "gathered rows, which the attention core widens", row=INHERENT),
@@ -1741,7 +1705,7 @@ def _template_tiles(case: PagedCase) -> bool:
 
     rows, keys, page = case.rows, case.keys, case.page_size
     query = jax.ShapeDtypeStruct((rows, case.queries, case.heads, case.head_dim), case.dtype)
-    stored = case.dtype if case.quantized is None else jnp.dtype(case.quantized)
+    stored = case.dtype if case.quantized is None else format_of(case.quantized).code_dtype
     if page is None:
         pools = [jax.ShapeDtypeStruct((rows, keys, case.kv_heads, width), stored)
                  for width in (case.head_dim, case.value_dim)]
@@ -1769,14 +1733,17 @@ def _template_tiles(case: PagedCase) -> bool:
 
 
 def _template_reads(query, pool, quantized: KVDtype | None) -> bool:
-    """Whether the template reads a `query` over a `pool` of keys: a 16-bit query over pages of its own dtype,
-    or of codes `quantized` the current GPU's template converts in its walk (`mosaic.converts`: int8 on any,
-    an FP8 on sm_89 on; ledger 3624)."""
+    """Whether the template reads a `query` over a `pool` of keys: a 16-bit query over pages of its dtype, or
+    per-head scalar codes `quantized` the current GPU's template converts (`mosaic.converts`: int8 on any,
+    per-head FP8 on sm_89 on; block-32 MXFP8 runs on `triton` `attend_paged`)."""
     from dew.nn.kernels.templates import mosaic
 
     if jnp.dtype(query) not in (jnp.bfloat16, jnp.float16):
         return False
-    return jnp.dtype(pool) == jnp.dtype(query) if quantized is None else mosaic.converts(jnp.dtype(quantized))
+    if quantized is None:
+        return jnp.dtype(pool) == jnp.dtype(query)
+    fmt = format_of(quantized)
+    return fmt.block_size is None and mosaic.converts(fmt.code_dtype)
 
 
 TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
@@ -1871,14 +1838,19 @@ def _head_shards(query: jax.Array) -> int:
     return math.prod(mesh.shape[axis] for axis in mesh_axes(heads))
 
 
-def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=None, *, softcap=None):
+def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=None,
+                        scales: ScalePair | None = None, *, softcap=None):
     """The paged kernel's arithmetic over the gathered rows, through the attention dispatch: one query a
     row over the first `lengths` keys of its pages, from its `starts` where a window gives them, its
     scaled logits bounded by `softcap` where given, with the layer's `sinks` `[heads]` where it has them.
-    An inactive row reads one slot. Its backward is the paged kernel's (`_paged_backward`)."""
+    Dequantizes block-scaled pools when `scales` is supplied. An inactive row reads one slot. Its backward
+    is the paged kernel's (`_paged_backward`)."""
     from dew.nn.attention import scaled_dot_product_attention
 
     keys, values = gather_pages(key, table, 1), gather_pages(value, table, 1)
+    if scales is not None:
+        keys = dequantize(keys, gather_pages(scales.keys, table, 1), query.dtype)
+        values = dequantize(values, gather_pages(scales.values, table, 1), query.dtype)
     return scaled_dot_product_attention(query[:, None], keys, values, softcap=softcap, sinks=sinks,
                                         key_value_seq_lengths=jnp.maximum(lengths, 1),
                                         key_value_seq_starts=starts)[:, 0]
@@ -1894,11 +1866,13 @@ def _gathered_tangent(*operands, softcap=None):
         return _gathered_attention(*operands, softcap=softcap)
 
 
-def _paged_forward(query, key, value, table, lengths, starts=None, sinks=None, *, softcap=None):
-    # Interpreted off a GPU, as splash's kernels are off a TPU (`tpu_attention`): the backend the dispatch
-    # routes by (`backend`, its `assumed` included), not the host's.
-    return decode_attention.attend_paged(query, key, value, table, jnp.maximum(lengths, 1), starts,
-                                         softcap=softcap, sinks=sinks, interpret=backend() != "gpu"), ()
+def _paged_forward(query, key, value, table, lengths, starts=None, sinks=None,
+                   scales: ScalePair | None = None, *, softcap=None):
+    # Interpreted where the arrays lie off a GPU (Triton compiles on one alone), whatever GPU the step is
+    # chosen for (`generation.assumed`), matching `_template_forward`.
+    return decode_attention.attend_paged(
+        query, key, value, table, jnp.maximum(lengths, 1), starts, softcap=softcap, sinks=sinks,
+        scales=scales, interpret=generation.placed_platform() != "gpu"), ()
 
 
 def _paged_backward(saved, operands, cotangent, live, *, softcap=None):

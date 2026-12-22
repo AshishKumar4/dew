@@ -57,7 +57,16 @@ from dew.nn.kernels.chunked_launch import (
     triton_call,
     write_rows,
 )
-from dew.nn.kernels.fla_gdn import _dot, _weighted_values
+from dew.nn.kernels.fla_gdn import (
+    _between,
+    _dot,
+    _low_at,
+    _low_row,
+    _lows,
+    _raised,
+    _weighted_values,
+    _with_low,
+)
 
 SUB = algebra.SUB
 """fla's BC: the sub-chunk the intra-chunk kernels build their 16 x 16 blocks over, the algebra's own."""
@@ -87,11 +96,11 @@ def _intra_rows_kernel(chunk_ref, q_ref, k_ref, g_ref, beta_ref, lo_ref, aqk_ref
         query = q_ref[token].astype(jnp.float32)
         weighted = k_ref[token].astype(jnp.float32) * beta_ref[token].astype(jnp.float32)[:, None]
         gate = _row(g_ref, token)
-        low = _row(lo_ref, token)
+        low = _low_row(lo_ref, token)
 
         def column(j, sums):
             earlier = start + j
-            decay = algebra.between((gate, low), (_row(g_ref, earlier), _row(lo_ref, earlier)))
+            decay = _between((gate, low), (_row(g_ref, earlier), _low_row(lo_ref, earlier)))
             gated = k_ref[earlier].astype(jnp.float32) * decay
             here = (index == j)[None, :]
             return (jnp.where(here, (jnp.sum(query * gated, axis=1) * scale)[:, None], sums[0]),
@@ -118,7 +127,7 @@ class IntraRows(_Launch):
         bh = math.gcd(tiles.bh, value_heads) if value_heads == key_heads else 1
         return dataclasses.replace(tiles, bh=bh)
 
-    def _fwd(self, q: jax.Array, k: jax.Array, g: jax.Array, g_lo: jax.Array, beta: jax.Array,
+    def _fwd(self, q: jax.Array, k: jax.Array, g: jax.Array, g_lo: jax.Array | None, beta: jax.Array,
              chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int, scale: float, interpret: bool,
              config: Tiles, return_residuals: bool = False):
         spans, batch, length, _, width, value_heads, _, group, tokens, aligned = laid(
@@ -126,26 +135,26 @@ class IntraRows(_Launch):
         bh = config.bh
         keys = pl.BlockSpec((tokens, bh, width), lambda p, b: (0, b // group, 0))
         out = pl.BlockSpec((tokens, bh, chunk), lambda p, b: (0, b, 0))
+        gates = pl.BlockSpec((tokens, bh, width), lambda p, b: (0, b, 0))
         found = triton_call(
             config, interpret,
-            functools.partial(_intra_rows_kernel, chunk=chunk, aligned=aligned, scale=scale),
+            _low_at(functools.partial(_intra_rows_kernel, chunk=chunk, aligned=aligned, scale=scale), 5,
+                    g_lo),
             grid=(spans.chunks.shape[0] * chunk, value_heads // bh),
-            in_specs=[pl.BlockSpec((None, 4), lambda p, b: (p // chunk, 0)), keys, keys,
-                      pl.BlockSpec((tokens, bh, width), lambda p, b: (0, b, 0)),
-                      pl.BlockSpec((tokens, bh), lambda p, b: (0, b)),
-                      pl.BlockSpec((tokens, bh, width), lambda p, b: (0, b, 0))],
+            in_specs=[pl.BlockSpec((None, 4), lambda p, b: (p // chunk, 0)), keys, keys, gates,
+                      pl.BlockSpec((tokens, bh), lambda p, b: (0, b)), *[gates] * (g_lo is not None)],
             out_specs=[out, out],
             out_shape=[jax.ShapeDtypeStruct((tokens, value_heads, chunk), k.dtype),
                        jax.ShapeDtypeStruct((tokens, value_heads, chunk), jnp.float32)],
             name="fla_kda_intra_rows",
-        )(spans.chunks, *_flat(q, k, g, beta, g_lo))
+        )(spans.chunks, *_flat(q, k, g, beta), *_with_low(g_lo))
         return tuple(x.reshape(batch, length, value_heads, chunk) for x in found), None
 
 
 _INTRA_ROWS = IntraRows()
 
 
-def intra_rows(q, k, g, beta, *, scale: float, g_lo, chunk: int = 64, spans: Sequences | None = None,
+def intra_rows(q, k, g, beta, *, scale: float, g_lo=None, chunk: int = 64, spans: Sequences | None = None,
                interpret: bool = False):
     """`(Aqk, Akk)` `[B, T, HV, BT]`, each token's row of its chunk, `Aqk` in `k`'s dtype and `Akk` fp32,
     every pair's decay its own (`_intra_rows_kernel`): a program per place of each chunk (`spans`, the
@@ -219,14 +228,14 @@ class IntraSolve(_Launch):
 _INTRA_SOLVE = IntraSolve()
 
 
-def intra_solve(q, k, g, beta, *, scale: float, g_lo, chunk: int = 64,
+def intra_solve(q, k, g, beta, *, scale: float, g_lo=None, chunk: int = 64,
                 spans: Sequences | None = None, interpret: bool = False):
     """`(Aqk, Akk)` `[B, T, HV, BT]` in `k`'s dtype: each chunk's `scale (q exp2(g)) (k exp2(-g))^T`,
     causal, and the inverse `(I + tril(beta (k exp2(g)) (k exp2(-g))^T, -1))^-1`: fla's
     `chunk_kda_fwd_intra` before its `recompute_w_u_fwd` (chunk_intra.py:794-894), each pair's decay
     its own (`intra_rows`), then the solve chunk by chunk (`spans`, the rows' own where None). `q`, `k`
     `[B, T, H, K]`, `g` and `g_lo` the base-2 cumulated decay's whole part and fraction
-    (`recurrence.cumulated`, `algebra.separated`) `[B, T, HV, K]` fp32, `beta` `[B, T, HV]`."""
+    (`recurrence.cumulated`, `fla_gdn._between`: None, one word) `[B, T, HV, K]` fp32, `beta` `[B, T, HV]`."""
     spans = sequences(*k.shape[:2], chunk=chunk) if spans is None else spans
     aqk, akk = intra_rows(q, k, g, beta, scale=scale, g_lo=g_lo, chunk=chunk, spans=spans,
                           interpret=interpret)
@@ -262,8 +271,7 @@ def _w_u_kernel(chunk_ref, k_ref, v_ref, beta_ref, a_ref, g_ref, lo_ref, *refs, 
             columns = pl.ds(block * bk, bk)
             key = read(k_ref, columns)
             gate = _gates(g_ref, start, taken, chunk, 0, columns)
-            low = _gates(lo_ref, start, taken, chunk, 0, columns)
-            raised = algebra.raised(gate, low)
+            raised = _raised(gate, _lows(lo_ref, start, taken, chunk, 0, columns))
             scaled = (key * beta[:, None]) * raised
             if q_ref is not None and qg_ref is not None:
                 write(qg_ref, columns, read(q_ref, columns) * raised)
@@ -273,10 +281,11 @@ def _w_u_kernel(chunk_ref, k_ref, v_ref, beta_ref, a_ref, g_ref, lo_ref, *refs, 
 
 def _range(g_ref, lo_ref, start, taken, chunk: int, columns, gate):
     """Each of a chunk's rows' decay to its last real row, `exp2(g_last - g)` `[chunk, columns]` (`gate` the
-    rows' prefix, read), of the separated prefix (`algebra.between`)."""
+    rows' prefix, read), of the prefix (`fla_gdn._between`)."""
     final = (start + taken - 1, columns)
-    last = _row(g_ref, final)[None, :], _row(lo_ref, final)[None, :]
-    return algebra.between(last, (gate, _gates(lo_ref, start, taken, chunk, 0, columns)))
+    low = _low_row(lo_ref, final)
+    last = _row(g_ref, final)[None, :], None if low is None else low[None, :]
+    return _between(last, (gate, _lows(lo_ref, start, taken, chunk, 0, columns)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -288,7 +297,7 @@ class RecomputeWU(_Launch):
     PICKS = _picks(Tiles(64, 64, 4, 2))
 
     def _fwd(self, k: jax.Array, v: jax.Array, beta: jax.Array, a: jax.Array, g: jax.Array,
-             g_lo: jax.Array, q: jax.Array | None, chunk_spans: jax.Array, sequence_spans: jax.Array,
+             g_lo: jax.Array | None, q: jax.Array | None, chunk_spans: jax.Array, sequence_spans: jax.Array,
              *, chunk: int, interpret: bool, config: Tiles, return_residuals: bool = False):
         geometry = laid(k, v, chunk_spans, sequence_spans, chunk)
         spans, batch, length, _, width, value_heads, columns, _, tokens, aligned = geometry
@@ -297,17 +306,17 @@ class RecomputeWU(_Launch):
         queries = q is not None
         found = triton_call(
             config, interpret,
-            functools.partial(_w_u_kernel, chunk=chunk, aligned=aligned,
-                              bk=min(config.bk, width), bv=min(config.bv, columns), queries=queries,
-                              exact=interpret),
+            _low_at(functools.partial(_w_u_kernel, chunk=chunk, aligned=aligned,
+                                      bk=min(config.bk, width), bv=min(config.bv, columns), queries=queries,
+                                      exact=interpret), 6, g_lo),
             grid=(spans.chunks.shape[0], value_heads),
             in_specs=[_CHUNK, keys, headed(columns), geometry.gates(), headed(chunk), headed(width),
-                      headed(width), *([keys] if queries else [])],
+                      *[headed(width)] * (g_lo is not None), *([keys] if queries else [])],
             out_specs=[headed(width), headed(columns), headed(width), *([headed(width)] if queries else [])],
             out_shape=[keyed, jax.ShapeDtypeStruct((tokens, value_heads, columns), v.dtype), keyed,
                        *([keyed] if queries else [])],
             name="fla_kda_recompute_w_u",
-        )(spans.chunks, *_flat(k, v, beta, a, g, g_lo, *([q] if queries else [])))
+        )(spans.chunks, *_flat(k, v, beta, a, g), *_with_low(g_lo), *_flat(*([q] if queries else [])))
         w, u, kg, *qg = found
         shaped = (w.reshape(batch, length, value_heads, width), u.reshape(v.shape),
                   kg.reshape(batch, length, value_heads, width))
@@ -317,13 +326,13 @@ class RecomputeWU(_Launch):
 _RECOMPUTE_W_U = RecomputeWU()
 
 
-def recompute_w_u(k, v, beta, a, g, q=None, *, g_lo, chunk: int = 64, spans: Sequences | None = None,
+def recompute_w_u(k, v, beta, a, g, q=None, *, g_lo=None, chunk: int = 64, spans: Sequences | None = None,
                   interpret: bool = False):
     """`(w, u, kg, qg)`: fla's `recompute_w_u_fwd` for KDA (wy_fast.py:264-311). `w`, `kg` and `qg`
     `[B, T, HV, K]` in `k`'s dtype, `u` in `v`'s; `qg` only for given queries `q` `[B, T, H, K]`, else
     None. `k` `[B, T, H, K]`, `v` `[B, T, HV, V]`, `beta` `[B, T, HV]`, `a` the inverse per chunk `[B,
     T, HV, BT]`, `g` and `g_lo` the base-2 cumulated decay's whole part and fraction `[B, T, HV, K]` fp32
-    (`algebra.separated`)."""
+    (`fla_gdn._between`: None, one word)."""
     return spanned(_RECOMPUTE_W_U, k, v, beta, a, g, g_lo, q, chunk=chunk, spans=spans, interpret=interpret)
 
 
@@ -333,7 +342,7 @@ def _o_kernel(chunk_ref, q_ref, v_ref, g_ref, h_ref, a_ref, lo_ref, o_ref, *, ch
     value columns: `scale (q exp2(g))_narrow h + tril(Aqk) v`, the gated queries rounded to their
     dtype and `Aqk` to the values', fp32 products IEEE as the gated delta rule's output kernel takes
     them (`fla_gdn._o_kernel`), the memory the chunk enters read at its slot (`Sequences`); the queries'
-    decay of the separated prefix (`algebra.raised`)."""
+    decay of the prefix (`fla_gdn._raised`)."""
     start, taken = _chunk_of(chunk_ref, chunk, aligned)
     entered = chunk_ref[tables.column(ChunkSpan, "entered")]
 
@@ -346,8 +355,7 @@ def _o_kernel(chunk_ref, q_ref, v_ref, g_ref, h_ref, a_ref, lo_ref, o_ref, *, ch
         for block in range(q_ref.shape[-1] // bk):
             columns = pl.ds(block * bk, bk)
             query, gate = read(q_ref, columns), _gates(g_ref, start, taken, chunk, 0, columns)
-            low = _gates(lo_ref, start, taken, chunk, 0, columns)
-            raised = algebra.raised(gate, low)
+            raised = _raised(gate, _lows(lo_ref, start, taken, chunk, 0, columns))
             gated = (query * raised).astype(query.dtype)
             out = out + _dot(gated, h_ref[entered, columns, :].astype(gated.dtype), exact=exact, ieee=True)
         out = out * scale
@@ -365,7 +373,7 @@ class ChunkFwdO(_Launch):
     KEYS, VALUES = "q", "v"
     PICKS = _picks(Tiles(64, 128, 4, 2), small=Tiles(64, 64, 4, 2))
 
-    def _fwd(self, q: jax.Array, v: jax.Array, g: jax.Array, g_lo: jax.Array, a: jax.Array,
+    def _fwd(self, q: jax.Array, v: jax.Array, g: jax.Array, g_lo: jax.Array | None, a: jax.Array,
              h: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int, scale: float,
              interpret: bool,
              config: Tiles, wide: bool = False, return_residuals: bool = False):
@@ -377,27 +385,29 @@ class ChunkFwdO(_Launch):
         headed = functools.partial(geometry.headed, blocked=True)
         out = triton_call(
             config, interpret,
-            functools.partial(_o_kernel, chunk=chunk, aligned=aligned, scale=scale, bk=min(config.bk, width),
-                              exact=interpret),
+            _low_at(functools.partial(_o_kernel, chunk=chunk, aligned=aligned, scale=scale,
+                                      bk=min(config.bk, width), exact=interpret), 6, g_lo),
             grid=(columns // bv, spans.chunks.shape[0], value_heads),
             in_specs=[BLOCKED_CHUNK, geometry.keys(blocked=True), values, headed(width),
-                      geometry.memories(h.shape[0], bv), headed(chunk), headed(width)],
+                      geometry.memories(h.shape[0], bv), headed(chunk),
+                      *[headed(width)] * (g_lo is not None)],
             out_specs=values, out_shape=jax.ShapeDtypeStruct((tokens, value_heads, columns), dtype),
             name="fla_kda_chunk_fwd_o",
-        )(spans.chunks, *_flat(q, v, g), h, *_flat(a, g_lo))
+        )(spans.chunks, *_flat(q, v, g), h, *_flat(a), *_with_low(g_lo))
         return out.reshape(v.shape), None
 
 
 _CHUNK_FWD_O = ChunkFwdO()
 
 
-def chunk_fwd_o(q, v, g, a, h, *, scale: float, g_lo, chunk: int = 64, spans: Sequences | None = None,
+def chunk_fwd_o(q, v, g, a, h, *, scale: float, g_lo=None, chunk: int = 64, spans: Sequences | None = None,
                 interpret: bool = False, wide: bool = False):
     """The output `[B, T, HV, V]` in `v`'s dtype, fp32 where `wide` (`fla_gdn.chunk_fwd_o`'s): fla's
     `chunk_gla_fwd_o_gk` (gla/chunk.py:962-997). `q`
     `[B, T, H, K]`, `v` the corrected values `[B, T, HV, V]`, `g` the base-2 cumulated decay `[B, T, HV,
     K]`, `a` `Aqk` `[B, T, HV, BT]`, `h` the memories the chunks enter at their slots
-    (`fla_gdn.chunk_fwd_h`'s), `g_lo` the decay's fraction beside `g`'s whole part (`algebra.separated`)."""
+    (`fla_gdn.chunk_fwd_h`'s), `g_lo` the decay's fraction beside `g`'s whole part (`fla_gdn._between`:
+    None, one word)."""
     spans = sequences(*q.shape[:2], chunk=chunk) if spans is None else spans
     return _CHUNK_FWD_O(q, v, g, g_lo, a, h, *spans, chunk=chunk, scale=scale, interpret=interpret, wide=wide)
 
@@ -533,10 +543,8 @@ def _wy_dqkg_kernel(chunk_ref, q_ref, k_ref, v_ref, vn_ref, g_ref, beta_ref, a_r
             key = read(k_ref, keys)
             gate = _gates(g_ref, start, taken, chunk, 0, keys)
             final = _row(g_ref, (start + taken - 1, keys))
-            gate_lo = _gates(lo_ref, start, taken, chunk, 0, keys)
-            final_lo = _row(lo_ref, (start + taken - 1, keys))
-            gate_exp = algebra.raised(gate, gate_lo)
-            final_exp = algebra.raised(final, final_lo)
+            gate_exp = _raised(gate, _lows(lo_ref, start, taken, chunk, 0, keys))
+            final_exp = _raised(final, _low_row(lo_ref, (start + taken - 1, keys)))
             decay_grad = decay_grad * final_exp
             dq = dq * gate_exp * scale
             dk = dk * _range(g_ref, lo_ref, start, taken, chunk, keys, gate)
@@ -572,7 +580,7 @@ class BwdWyDqkg(_Launch):
     PICKS = _picks(Tiles(32, 64, 4, 1), small=Tiles(32, 32, 4, 1))
 
     def _fwd(self, q: jax.Array, k: jax.Array, v: jax.Array, corrected: jax.Array, g: jax.Array,
-             g_lo: jax.Array, beta: jax.Array, a: jax.Array, h: jax.Array, do: jax.Array,
+             g_lo: jax.Array | None, beta: jax.Array, a: jax.Array, h: jax.Array, do: jax.Array,
              dh: jax.Array, dv: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
              scale: float, interpret: bool, config: Tiles, return_residuals: bool = False):
         geometry = laid(k, v, chunk_spans, sequence_spans, chunk)
@@ -582,19 +590,21 @@ class BwdWyDqkg(_Launch):
         wide = jax.ShapeDtypeStruct((tokens, value_heads, width), jnp.float32)
         dq, dk, dv2, dg, last, db, da = triton_call(
             config, interpret,
-            functools.partial(_wy_dqkg_kernel, chunk=chunk, aligned=aligned,
-                              scale=scale, bk=min(config.bk, width), bv=min(config.bv, columns),
-                              exact=interpret),
+            _low_at(functools.partial(_wy_dqkg_kernel, chunk=chunk, aligned=aligned,
+                                      scale=scale, bk=min(config.bk, width), bv=min(config.bv, columns),
+                                      exact=interpret), 12, g_lo),
             grid=(spans.chunks.shape[0], value_heads),
             in_specs=[_CHUNK, keys, keys, headed(columns), headed(columns), headed(width), gate,
-                      headed(chunk), states, headed(columns), states, headed(columns), headed(width)],
+                      headed(chunk), states, headed(columns), states, headed(columns),
+                      *[headed(width)] * (g_lo is not None)],
             out_specs=[headed(width), headed(width), headed(columns), headed(width), headed(width), gate,
                        headed(chunk)],
             out_shape=[wide, wide, jax.ShapeDtypeStruct((tokens, value_heads, columns), v.dtype), wide, wide,
                        jax.ShapeDtypeStruct((tokens, value_heads), jnp.float32),
                        jax.ShapeDtypeStruct((tokens, value_heads, chunk), jnp.float32)],
             name="fla_kda_bwd_wy_dqkg",
-        )(spans.chunks, *_flat(q, k, v, corrected, g, beta, a), h, *_flat(do), dh, *_flat(dv, g_lo))
+        )(spans.chunks, *_flat(q, k, v, corrected, g, beta, a), h, *_flat(do), dh, *_flat(dv),
+          *_with_low(g_lo))
         keyed = (batch, length, value_heads, width)
         return (dq.reshape(keyed), dk.reshape(keyed), dv2.reshape(v.shape), db.reshape(beta.shape),
                 dg.reshape(keyed), last.reshape(keyed), da.reshape(batch, length, value_heads, chunk)), None
@@ -603,15 +613,15 @@ class BwdWyDqkg(_Launch):
 _BWD_WY_DQKG = BwdWyDqkg()
 
 
-def bwd_wy_dqkg(q, k, v, corrected, g, beta, a, h, do, dh, dv, *, scale: float, g_lo, chunk: int = 64,
+def bwd_wy_dqkg(q, k, v, corrected, g, beta, a, h, do, dh, dv, *, scale: float, g_lo=None, chunk: int = 64,
                 spans: Sequences | None = None, interpret: bool = False):
     """`(dq, dk, dv, db, dg, last, dAkk)`: fla's `chunk_kda_bwd_wy_dqkg_fused` (chunk_bwd.py:367-431),
     `dq`, `dk`, the decay's gradient's two parts `dg` and `last` (`_wy_dqkg_kernel`) `[B, T, HV, K]`, `db`
     `[B, T, HV]` and `dAkk` `[B, T, HV, BT]` fp32, `dv` in `v`'s dtype.
     `h` and `dh` the memories the chunks enter and their gradients at their slots
     (`fla_gdn.chunk_fwd_h`'s and `chunk_bwd_dhu`'s), `dv` the corrected values' full gradient, `a`
-    `Akk`'s inverse; `g_lo` the decay's fraction beside `g`'s whole part (`algebra.separated`), which the
-    keys' gradient's range takes as the gated keys' does."""
+    `Akk`'s inverse; `g_lo` the decay's fraction beside `g`'s whole part (`fla_gdn._between`: None, one
+    word), which the keys' gradient's range takes as the gated keys' does."""
     return spanned(_BWD_WY_DQKG, q, k, v, corrected, g, g_lo, beta, a, h, do, dh, dv, chunk=chunk,
                    spans=spans, scale=scale, interpret=interpret)
 
@@ -650,17 +660,19 @@ class _SubChunk:
         return self.refs[name][self.start + at].astype(jnp.float32)
 
     def gates(self, at):
-        """The cumulated decay of the sub-chunk's rows from `at`, its whole part and fraction."""
+        """The cumulated decay of the sub-chunk's rows from `at`, its whole part and fraction (None where
+        the call carries none)."""
         return (_gates(self.refs["g"], self.start + at, self.left(at), SUB),
-                _gates(self.refs["lo"], self.start + at, self.left(at), SUB))
+                _lows(self.refs["lo"], self.start + at, self.left(at), SUB))
 
     def decayed(self, at):
         """The cumulated decay at the chunk's row `at`, `[1, K]`, its whole part and fraction."""
-        return _row(self.refs["g"], self.start + at)[None, :], _row(self.refs["lo"], self.start + at)[None, :]
+        low = _low_row(self.refs["lo"], self.start + at)
+        return _row(self.refs["g"], self.start + at)[None, :], None if low is None else low[None, :]
 
     def decay(self, later, earlier):
-        """`exp2(g_later - g_earlier)` of two `(whole, fraction)` reads (`algebra.between`)."""
-        return algebra.between(later, earlier)
+        """`exp2(g_later - g_earlier)` of two `(whole, fraction)` reads (`fla_gdn._between`)."""
+        return _between(later, earlier)
 
     def solved(self, left_operand, right_operand):
         return _dot(left_operand, right_operand, exact=self.exact)
@@ -827,7 +839,7 @@ class BwdIntra(_Launch):
     KEYS, VALUES = "k", None
     PICKS = _picks(Tiles(64, 0, 4, 1), small=Tiles(32, 0, 4, 1))
 
-    def _fwd(self, q: jax.Array, k: jax.Array, g: jax.Array, g_lo: jax.Array, beta: jax.Array,
+    def _fwd(self, q: jax.Array, k: jax.Array, g: jax.Array, g_lo: jax.Array | None, beta: jax.Array,
              daqk: jax.Array, dakk: jax.Array, dq: jax.Array, dk: jax.Array, db: jax.Array, last: jax.Array,
              chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int, interpret: bool,
              config: Tiles, return_residuals: bool = False):
@@ -843,15 +855,16 @@ class BwdIntra(_Launch):
         wide = jax.ShapeDtypeStruct((tokens, value_heads, width), jnp.float32)
         dq, dk, partial, ranged = triton_call(
             config, interpret,
-            functools.partial(_bwd_intra_kernel, chunk=chunk, aligned=aligned, exact=interpret),
+            _low_at(functools.partial(_bwd_intra_kernel, chunk=chunk, aligned=aligned, exact=interpret), 10,
+                    g_lo),
             grid=(blocks, spans.chunks.shape[0] * count, value_heads),
             in_specs=[pl.BlockSpec((None, 4), lambda i_k, i_s, h: (i_s // count, 0)), keys, keys, headed,
-                      gate, scores, scores, headed, headed, headed, headed],
+                      gate, scores, scores, headed, headed, headed, *[headed] * (g_lo is not None)],
             out_specs=[headed, headed, pl.BlockSpec((None, tokens, None), lambda i_k, i_s, h: (i_k, 0, h)),
                        headed],
             out_shape=[wide, wide, jax.ShapeDtypeStruct((blocks, tokens, value_heads), jnp.float32), wide],
             name="fla_kda_bwd_intra",
-        )(spans.chunks, *_flat(q, k, g, beta, daqk, dakk, dq, dk, last, g_lo))
+        )(spans.chunks, *_flat(q, k, g, beta, daqk, dakk, dq, dk, last), *_with_low(g_lo))
         keyed = (batch, length, value_heads, width)
         return (dq.reshape(keyed), dk.reshape(keyed), db + jnp.sum(partial, axis=0).reshape(beta.shape),
                 ranged.reshape(keyed)), None
@@ -860,14 +873,14 @@ class BwdIntra(_Launch):
 _BWD_INTRA = BwdIntra()
 
 
-def bwd_intra(q, k, g, beta, daqk, dakk, dq, dk, db, last, *, g_lo, chunk: int = 64,
+def bwd_intra(q, k, g, beta, daqk, dakk, dq, dk, db, last, *, g_lo=None, chunk: int = 64,
               spans: Sequences | None = None, interpret: bool = False):
     """`(dq, dk, db, ranged)` fp32: `bwd_wy_dqkg`'s `dq`, `dk` and `db` plus the intra-chunk terms of
     `dAqk` and `dAkk` (fla's `chunk_kda_bwd_intra`, chunk_intra.py:897-960, over key blocks, sub-chunks
     and heads, beta's gradient summed over the key blocks after), and the decay's gradient through every
     pair of tokens, each token's summed over the pairs whose range holds it: the chunk's own and the
     write's to its last token, `last` (`bwd_wy_dqkg`'s). `dq`, `dk`, `last` `[B, T, HV, K]`, `db` `[B, T,
-    HV]`, `g_lo` the decay's fraction beside `g`'s whole part (`algebra.separated`)."""
+    HV]`, `g_lo` the decay's fraction beside `g`'s whole part (`fla_gdn._between`: None, one word)."""
     return spanned(_BWD_INTRA, q, k, g, g_lo, beta, daqk, dakk, dq, dk, db, last, chunk=chunk, spans=spans,
                    interpret=interpret)
 
