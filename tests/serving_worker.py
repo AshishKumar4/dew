@@ -146,14 +146,17 @@ def mode_moved(args) -> dict:
     """Arrays over one half of each process's devices moved onto a mesh of the other half
     (`serving_moves.moved`): by the first process alone those of which each process holds what the move
     places on it, the last taking no part; then, by both, one it does not hold and one laid with its last two
-    axes exchanged. Records of each whether its shards here lie as asked, in the default layout, and hold
-    their parts."""
+    axes exchanged. The first process alone lands a host array over the pool too, as a reload and a task's
+    weights do. Records of each whether its shards here lie as asked, in the default layout, and hold their
+    parts."""
     import jax
     import numpy as np
     from jax.experimental.layout import Format, Layout
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
+    from dew.inference.engine import reloaded
     from dew.inference.serving_moves import moved
+    from dew.inference.tasks import held
 
     source, target = (Mesh(np.asarray(devices).reshape(jax.process_count(), -1), ("process", "device"))
                       for devices in halves())
@@ -184,6 +187,13 @@ def mode_moved(args) -> dict:
         found[name] = arrived.sharding == placement and all(
             axes(shard.data) == (0, 1) and np.array_equal(shard.data, values[shard.index])
             for shard in arrived.addressable_shards)
+    if not jax.process_index():
+        split = jax.make_array_from_callback(values.shape, NamedSharding(source, rows), lambda part: values[part])
+        landed = {"reloaded from the host": reloaded({"table": values * 2}, {"table": split})["table"],
+                  "held beside a mesh's": held({"split": split, "host": values * 2})["host"]}
+        for name, leaf in landed.items():
+            found[name] = leaf.sharding.device_set == split.sharding.device_set and all(
+                np.array_equal(shard.data, 2 * values[shard.index]) for shard in leaf.addressable_shards)
     return found
 
 

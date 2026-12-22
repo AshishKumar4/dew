@@ -112,8 +112,9 @@ def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_
     (`serving_moves.moved`, a server's weights and rows to its prefill mesh and back): where each process
     holds what the move places on it, the parts the same, joined or cut, on the devices or in host memory,
     one process makes the move while the other takes no part (each such array was sent to every device and
-    every host whole); an array whose parts lie with the other process, and one its server laid out for its
-    own steps, arrive with both moving them."""
+    every host whole), and lands a host array over the pool (put there by JAX, each process's copy went to
+    every device to check that they agree); an array whose parts lie with the other process, and one its
+    server laid out for its own steps, arrive with both moving them."""
     from pathlib import Path
 
     from process_support import run_pool
@@ -122,7 +123,8 @@ def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_
                            script=Path(__file__).with_name("serving_worker.py"), devices=4)
     both = dict.fromkeys(("across processes", "laid by columns"), True)
     assert first == dict.fromkeys(("the same parts", "whole", "parts joined", "parts cut and joined",
-                                   "in host memory"), True) | both
+                                   "in host memory", "reloaded from the host", "held beside a mesh's"),
+                                  True) | both
     assert last == both
 
 
