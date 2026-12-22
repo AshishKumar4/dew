@@ -24,6 +24,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from flax import linen as nn
 from process_support import serve_mode, worker_parser
 
@@ -246,9 +247,13 @@ def exported(args) -> dict:
     run = SimpleNamespace(objective=SimpleNamespace(saved_task=None, settings=None),
                           record={"model": to_record(ModelConfig.from_model(model), ModelConfig)})
 
+    standing = {}
+    pytest.MonkeyPatch().setattr(Pretrained, "from_built",
+                                 classmethod(lambda cls, built, **options: standing["in"]))
+
     def restoring(exported) -> None:
         """`export_run`'s model from here on: `exported`, which the run's restore stands in for."""
-        Pretrained.from_built = classmethod(lambda cls, built, **options: exported)
+        standing["in"] = exported
 
     def export(name: str) -> None:
         export_run(run, root / name, publishes=rank == 0)
