@@ -23,6 +23,7 @@ from .selection import Kernel, Refusal, Requirement
 if TYPE_CHECKING:
     from dew.nn.attention_kernels import AttentionCase
     from dew.nn.kv_cache import PagedCase
+    from dew.nn.kv_formats import ScalePair
 
 BLOCK = 32
 KEY_STEP_BYTES = 8192
@@ -145,8 +146,11 @@ PAGED_GEOMETRY: Requirement["PagedCase"] = Requirement["PagedCase"](
 
 def attend_paged(query: jax.Array, key_pages: jax.Array, value_pages: jax.Array, table: jax.Array,
                  lengths: jax.Array, starts=None, *, softcap: float | None = None,
-                 sinks: jax.Array | None = None, interpret: bool = False) -> jax.Array:
-    """Single-query paged decode attention `[rows, heads, D]` over `[kv_heads, pages, page_size, D]` pools."""
+                 sinks: jax.Array | None = None, scales: "ScalePair | None" = None,
+                 interpret: bool = False) -> jax.Array:
+    """Single-query paged decode attention `[rows, heads, D]` over `[kv_heads, pages, page_size, D]` pools
+    (plain 16-bit/fp32 pools, or OCP block-32 E8M0 MXFP8 code pools with paired `scales: ScalePair` of
+    `[kv_heads, pages, page_size, D/32]` scales decoded per tile inside the paged walk, row 19379)."""
     if table.shape[1] == 0:
         return jnp.zeros((*query.shape[:-1], value_pages.shape[-1]), query.dtype)
     rows, heads, width = query.shape
@@ -159,7 +163,11 @@ def attend_paged(query: jax.Array, key_pages: jax.Array, value_pages: jax.Array,
     table = jnp.pad(table, ((0, 0), (0, -table.shape[1] % pages)))
     sunk = None if sinks is None else _row_sinks(sinks, kv_heads, held)
     from dew.nn.kernels import decode_launch
+    from dew.nn.kv_formats import ScalePair
 
+    raw_scales = None if scales is None else ScalePair(
+        jax.lax.bitcast_convert_type(scales.keys, jnp.uint8),
+        jax.lax.bitcast_convert_type(scales.values, jnp.uint8))
     out = decode_launch.PAGED_DECODE(grouped, key_pages, value_pages, table, _spans(lengths, starts), sunk,
-                                     interpret=interpret, softcap=softcap)
+                                     scales=raw_scales, interpret=interpret, softcap=softcap)
     return out[:, :, :group].reshape(rows, heads, width)
