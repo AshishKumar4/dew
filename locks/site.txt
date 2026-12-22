@@ -1330,8 +1330,8 @@ jax==0.12.2.post31 ; platform_machine != 'x86_64' or sys_platform != 'linux' \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jax==0.12.2.post33 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:90f6e7c239c1513b4ffe6241f4167c2743ab1a8c2b3fb2535127bd0e66c4a3a7
+jax==0.12.2.post34 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:fd487b97e319823a5d717458839612afc687733cd9944d39454a615a80dbc1dd
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt
@@ -1361,10 +1361,10 @@ jaxlib==0.12.2.post31 ; platform_machine != 'x86_64' or sys_platform != 'linux' 
     #   optax
     #   qwix
     #   tokamax
-jaxlib==0.12.2.post33 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:51c4b1190fb72c674101029c3008b0ded9186dfa897d39339403facf751ff2f6 \
-    --hash=sha256:6cb14dbac3775e3a13d79cdbda284e580c5c8c5e7d3e6d31af41dd7734cf06f7 \
-    --hash=sha256:bfef3cd80256f6a37c655a7c2bb9123865b8d65287d1f2e77888234319589208
+jaxlib==0.12.2.post34 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:6b2835263c51a8168b1664e8ef0df1eeb84fa7bd6bb01f340813e7b0f282d954 \
+    --hash=sha256:7ffc6457a0182c45f778e758b80ec047ed53c441ce8ba4280b40ed404f5006b3 \
+    --hash=sha256:91b1fa403280741ce0ae5f6520615d5beb51dd34327966aa31d8eacb4089bd7d
     # via
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)
