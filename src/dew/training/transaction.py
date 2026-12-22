@@ -519,10 +519,14 @@ def _parameters_apart(update: Callable[..., tuple], gradient, state, params, ext
     trees = (gradient, params, state)
     places = [place for tree in trees for place in host_tables.positions(tree, params)]
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(jnp.shape(leaf), jnp.result_type(leaf)), trees)
-    with held(jnp.ones((), jnp.float32)):
-        program = jax.make_jaxpr(lambda gradient, params, state: update(gradient, state, params, extras))(
-            *shapes).jaxpr
-    read = [frozenset() if place is None else frozenset([place]) for place in places]
+
+    def updated(gradient, params, state, norm: jax.Array) -> tuple:
+        with held(norm):
+            return update(gradient, state, params, extras)
+
+    program = jax.make_jaxpr(updated)(*shapes, jax.ShapeDtypeStruct((), jnp.float32)).jaxpr
+    # The norm, the program's last operand, reads no parameter.
+    read = [*(frozenset() if place is None else frozenset([place]) for place in places), frozenset()]
     names = ["/".join(map(str, parameter_path(path)))
              for path, _ in jax.tree_util.tree_leaves_with_path(params)]
     hosted = host_tables.hosted(params)
