@@ -14,7 +14,7 @@ import pytest
 from fla_gdn_support import KernelCase
 from generation_support import COMPILES_ON_CPU, lowers
 
-from dew.nn.kernels.templates import assembled, kernel_names, launch_names, refusals, report, sass
+from dew.nn.kernels.templates import assembled, compiling, kernel_names, launch_names, refusals, report, sass
 
 
 def _exchange_thunks(directory):
@@ -166,13 +166,40 @@ def _shared_refusal() -> jax.errors.JaxRuntimeError:
 @COMPILES_ON_CPU
 def test_a_triton_kernels_shared_memory_past_a_block_is_read_from_xlas_refusal_payload():
     """XLA's refusal of a Triton kernel asking more shared memory than an H100's block holds
-    (`_shared_refusal`): the bytes it asked are read from the refusal's payload (`report.shared_asked`,
-    `compiling.resource_asked`), never its message's text; payloads stating none are no such refusal."""
+    (`_shared_refusal`): the bytes it asked are read from the refusal's payload (`compiling.resources_asked`,
+    the compile-only harness's `kc.asked_past_a_block` alike), never its message's text; payloads stating
+    none are no such refusal."""
     from dew.nn.kernels import generation, targets
 
-    asked = report.shared_asked(_shared_refusal().payloads)
-    assert asked is not None and asked > targets.shared_budget(generation.gpu_target("sm90")), asked
-    assert report.shared_asked({}) is None
+    refusal = _shared_refusal()
+    asked = compiling.resources_asked(refusal.payloads)
+    assert set(asked) == {"SHARED_MEMORY_BYTES"}, asked
+    assert asked["SHARED_MEMORY_BYTES"] > targets.shared_budget(generation.gpu_target("sm90")), asked
+    assert kc.asked_past_a_block(refusal) == asked
+    assert compiling.resources_asked({}) == {}
+
+
+@COMPILES_ON_CPU
+def test_a_blackwell_kernels_tensor_memory_past_a_block_is_recorded_as_its_typed_need():
+    """The compile-only harness's record of a program XLA refuses for a kernel asking more tensor memory
+    columns than a B300's block holds (Qwen3.5-27B's gated delta rule gradient, `fla_gdn.ChunkBwdDqkwg`,
+    pinned to 16-wide value blocks of its 128-wide keys): the columns it asked, typed by their resource
+    (`asked`, `kc.asked_past_a_block`, the payload certification and tuning read), its record refused and
+    no error's text (row 19606: the harness read shared bytes alone and kept the refusal's message)."""
+    import fla_gdn_support
+
+    from dew.nn.kernels import chunked_launch, fla_gdn, targets
+
+    shape = {"batch": 1, "length": 4096, "key_heads": 16, "value_heads": 48, "width": 128, "columns": 128,
+             "chunk": 64}
+    case = fla_gdn_support.KernelCase("qwen3.5-27b dqkwg", functools.partial(
+        fla_gdn_support._case_call, fla_gdn._CHUNK_BWD_DQKWG, chunked_launch.Tiles(128, 16, 8, 1), shape,
+        "bfloat16"))
+    (record,) = kc.compile_kernels([case], "sm103")
+    columns = targets.TARGETS["sm103"].tmem_columns
+    assert set(record.get("asked", ())) == {"TENSOR_MEMORY_COLUMNS"}, record
+    assert record["asked"]["TENSOR_MEMORY_COLUMNS"] > columns and "error" not in record, record
+    assert kc.refused(record)
 
 
 def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
@@ -383,10 +410,10 @@ def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
         refused, _, _ = report._assembled_launch(lowered, device)
     other = kc._Rebuilt("cuda13", "sm90")
     judged = [entry for _, entry in other(refused).values()]
-    asked = report.shared_asked(refusal.payloads)
+    asked = compiling.resources_asked(refusal.payloads)["SHARED_MEMORY_BYTES"]
     assert {entry.kind for entry in judged} == {"mosaic_gpu", "triton"}
     need = assembled.BlockNeed("SHARED_MEMORY_BYTES", asked)
-    assert asked is not None and all(entry.refused and entry.blocked == need for entry in judged), asked
+    assert all(entry.refused and entry.blocked == need for entry in judged), asked
     assert not (other.unjudged or other.rejected or other.unqualified)
 
 

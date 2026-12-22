@@ -77,16 +77,20 @@ def ptxas_read(evidence: compile_evidence.Evidence) -> Assembled:
                            if code in LOSSES))
 
 
-def shared_exceeded(error: BaseException) -> int | None:
-    """The shared memory bytes a kernel asked for where `error` is, or was raised from, Mosaic GPU's refusal
-    as it lowers of a kernel whose shared memory a block of the GPU does not hold (`SharedMemoryExceeded`);
-    None where it is no such refusal."""
+def asked_past_a_block(error: BaseException) -> dict[str, int]:
+    """What a kernel asked of each resource past a block of its GPU where `error` refused it, as XLA names
+    them (`assembled.BlockNeed`'s resources): XLA's refusal of a compiled program, read from its payload
+    (`compiling.resources_asked`, a Blackwell kernel's tensor memory columns among them), or Mosaic GPU's
+    refusal as it lowers, `error` or one it was raised from (`SharedMemoryExceeded`), its shared bytes;
+    empty where it is no such refusal."""
+    if isinstance(error, jax.errors.JaxRuntimeError):
+        return compiling.resources_asked(error.payloads)
     seen: BaseException | None = error
     while seen is not None:
         if isinstance(seen, SharedMemoryExceeded):
-            return seen.requested
+            return {"SHARED_MEMORY_BYTES": seen.requested}
         seen = seen.__cause__ or seen.__context__
-    return None
+    return {}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -327,16 +331,23 @@ def certifying_aside_afresh(device) -> Iterator[Counter]:
 
 
 def refused(record: dict) -> bool:
-    """Whether a compiled record failed as a program: its error, or shared bytes past its block's limit
-    (a Triton kernel's, or XLA's refusal of a block, which a Mosaic GPU program states only then)."""
-    return "error" in record or ("shared" in record and record["shared"] > record["limit"])
+    """Whether a compiled record failed as a program: its error, a block's resources its refusal asked past
+    its GPU's (`asked`, `asked_past_a_block`), or its Triton kernels' shared bytes past its block's limit."""
+    return "error" in record or "asked" in record or record.get("shared", 0) > record["limit"]
 
 
 def failures(found: list[dict]) -> list[str]:
-    """Each compiled record's failure, if any: its error, or its shared bytes past its block's limit."""
-    return [f"{record['name']}: {record['error']}" if "error" in record else
-            f"{record['name']}: {record['shared']} shared bytes, limit {record['limit']}"
-            for record in found if refused(record)]
+    """Each compiled record's failure, if any: its error, what its refusal asked of a block, or its shared
+    bytes past its block's limit."""
+    def why(record: dict) -> str:
+        if "error" in record:
+            return record["error"]
+        if "asked" in record:
+            return "asks " + ", ".join(str(assembled.BlockNeed(resource, figure))
+                                       for resource, figure in sorted(record["asked"].items()))
+        return f"{record['shared']} shared bytes, limit {record['limit']}"
+
+    return [f"{record['name']}: {why(record)}" for record in found if refused(record)]
 
 
 def compile_kernels(cases, generation: str) -> list[dict]:
@@ -420,12 +431,11 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
             kept = [] if evidence is not None else None
             lowered = lowered_for(fn, args, generation, expected, kept=kept)
     except Exception as error:  # A case that does not lower is its own failure.
-        # One a block's shared memory does not hold asks its bytes, as XLA's refusal of a Triton kernel does.
-        refused = shared_exceeded(error)
-        if refused is None:
-            record["error"] = f"it does not lower: {str(error)[-800:]}"
+        # One a block's shared memory does not hold asks its bytes, as XLA's refusal of a compiled one does.
+        if asked := asked_past_a_block(error):
+            record["asked"] = asked
         else:
-            record["shared"] = refused
+            record["error"] = f"it does not lower: {str(error)[-800:]}"
         # A derivation the assembler exhausted refuses at trace: preserve typed exhaustion, uncertified
         # failures and certifications so unrelated lowering failures cannot masquerade as exhaustion (6730).
         record["exhausted"] = isinstance(error, refusals.Exhausted)
@@ -476,11 +486,10 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
                 return None
             made = compile_records.kept(key, compiled, program=True, routed=mesh is not None)
     except jax.errors.JaxRuntimeError as error:
-        asked = report.shared_asked(error.payloads)
-        if asked is None:
-            record["error"] = f"XLA does not compile it: {str(error)[-800:]}"
+        if asked := asked_past_a_block(error):
+            record["asked"] = asked
         else:
-            record["shared"] = asked
+            record["error"] = f"XLA does not compile it: {str(error)[-800:]}"
         return None
     finally:
         if compiling is not None:
@@ -1016,7 +1025,8 @@ def _paired(test: str | None, generation: str, judged: tuple[str, ...], names: l
 
 def _stepped_by(run: dict) -> tuple:
     """Every input a gate uses to step past a build's refusal."""
-    return refused(run), run.get("error"), run.get("shared"), spill_roles([run]), bool(_run_failures(run))
+    return (refused(run), run.get("error"), run.get("shared"), tuple(sorted(run.get("asked", {}).items())),
+            spill_roles([run]), bool(_run_failures(run)))
 
 
 def _refusals(certification: report.Certification) -> dict:
