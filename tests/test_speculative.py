@@ -152,7 +152,7 @@ def controlled_depths(ops, walk: jax.Array, prompt: int, wrong: jax.Array):
 
 
 @attending("reference")
-@pytest.mark.parametrize("kind", ["attention", "recurrent", "parallel", "fused"])
+@pytest.mark.parametrize("kind", ["attention", "recurrent", "parallel", "fused", "fused one-tap"])
 def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kind, request):
     """A block feeds each row's pending token and its candidates to the target once (`block_step`) and
     keeps the states after the tokens it accepts (`DecodeOps.commit`): at zero temperature, its prediction
@@ -172,13 +172,15 @@ def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kin
     from dew.sampling.strategies import block_step
     from dew.sampling.text import decode_ops, prefill_state
 
-    if kind == "fused":
-        # A gated delta net at a head's widths its fused decode kernel takes, interpreted off a GPU.
+    if kind.startswith("fused"):
+        # A gated delta net at a head's widths its fused decode kernel takes, interpreted off a GPU; one of a
+        # one-tap conv, whose fold steps a token at a time, its history none (`recurrence._one_tap`).
         stack = contextlib.ExitStack()
         request.addfinalizer(stack.close)
         stack.enter_context(generation.chosen(delta_decode="fused"))
-        model = predictor(mixer=GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4,
-                                                   linear_key_head_dim=128, linear_value_head_dim=128))
+        model = predictor(mixer=GatedDeltaNetMixer(
+            linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
+            linear_value_head_dim=128, **({"linear_conv_kernel_dim": 1} if kind == "fused one-tap" else {})))
     else:
         model = predictor(kind)
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)

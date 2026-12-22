@@ -810,11 +810,11 @@ def _values_erased(hooks: Hooks, given: dict, state, query, key, value, work):
     return jnp.sum(transposed * query[..., None, :], axis=-1), jnp.swapaxes(transposed, -1, -2)
 
 
-def _one_tap(hooks: Hooks, conv: Conv, operands: Step, given: dict, dtype):
+def _one_tap(hooks: Hooks, conv: Conv, operands: Step, given: dict, dtype, *, outputs: bool = True):
     """`step` of a one-tap `conv`: its token scaled by the taps and activated in at least fp32, as the
     launch's prologue sums one term, kept in that precision as the prologue keeps it, then the launch
     without a conv, the output in the token's dtype unless `dtype` names another, the empty history
-    returned as it came."""
+    returned as it came; without `outputs` (a fold's), the state-only launch and no output."""
     token = given['token']
     value_heads, key_width, value_width = given['state'].shape[1:]
     key_heads = _pieces(value_heads, key_width, value_width, token.shape[-1])
@@ -825,8 +825,9 @@ def _one_tap(hooks: Hooks, conv: Conv, operands: Step, given: dict, dtype):
     query, key, value = _split(_activated(pre, conv), conv, key_heads, value_heads, key_width, value_width)
     unconvolved = dataclasses.replace(operands, token=None, held=None, taps=None, conv_bias=None,
                                       query=query, key=key, value=value)
-    out, _, state = step(dataclasses.replace(hooks, conv=None), unconvolved,
-                         dtype=token.dtype if dtype is None else dtype)
+    stepped = step if outputs else functools.partial(_launched, outputs=False)
+    out, _, state = stepped(dataclasses.replace(hooks, conv=None), unconvolved,
+                            dtype=token.dtype if dtype is None else dtype)
     return out, given['held'], state
 
 
@@ -956,7 +957,7 @@ def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last
 
     given = read(hooks, operands)
     if hooks.conv is not None and given['held'].shape[1] == 0:
-        return _one_tap(hooks, hooks.conv, operands, given, dtype)
+        return _one_tap(hooks, hooks.conv, operands, given, dtype, outputs=outputs)
     family, interpret = mainloop.issued(jnp.float32)
     launch = functools.partial(functools.partial(template.steps, last=last) if tokens else template.step,
                                hooks, dtype=dtype, family=family, interpret=interpret, outputs=outputs)
