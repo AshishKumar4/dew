@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
@@ -1062,12 +1063,13 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         ),
     ]
     for idx, (payload, stderr_msg) in enumerate(bad_payloads):
-        def fake_run(cmd, _payload=payload, _stderr=stderr_msg, **_kwargs):
+        def crashed(cmd, *, stderr, _payload=payload, _said=stderr_msg, **_kwargs):
             sel = next(arg.partition("=")[2] for arg in cmd if arg.startswith("--selection-out="))
             Path(sel).write_bytes(_payload)
-            return subprocess.CompletedProcess(cmd, 1, "", _stderr)
+            stderr.write(_said)
+            return types.SimpleNamespace(wait=lambda _within: 1)
 
-        monkeypatch.setattr(ci.collection.subprocess, "run", fake_run)
+        monkeypatch.setattr(ci.collection.subprocess, "Popen", crashed)
         bad_out = tmp_path / f"bad_verdict_{idx}.json"
         assert ci.collect("3.14", ["tests/test_fine.py"], bad_out, 120.0) == 0
         bad_row, = json.loads(bad_out.read_text())["rows"]

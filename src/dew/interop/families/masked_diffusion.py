@@ -176,6 +176,21 @@ mask_token_id. The checkpoint names its tensors OLMo-style, which its routes ren
 layout the shared map reads (`_LLADA_ROUTES`)."""
 
 
+_LLADA_FLAGS: tuple[tuple[str, bool | str, str], ...] = (
+    ('attention_layer_norm', False, 'the dense checkpoint norms no queries or keys'),
+    ('bias_for_layer_norm', False, 'the RMS norms carry no bias'),
+    ('layer_norm_type', 'rms', 'the norms are RMS'),
+    ('layer_norm_with_affine', True, 'the released norms scale'),
+    ('input_emb_norm', False, 'the embeddings enter the first block unnormed'),
+    ('block_type', 'llama', 'this entry is the llama block'),
+    ('alibi', False, 'the attention carries no alibi slopes'),
+    ('scale_logits', False, 'the head writes raw logits'),
+    ('rope_full_precision', True, 'the parity fixture runs the rope in fp32'),
+    ('multi_query_attention', False, 'the head counts come from n_heads/n_kv_heads'))
+"""Dense LLaDA's flags that change what it computes, each at the value its release computes, with why any
+other is refused (`_llada_refusals`); a config that leaves one out means it."""
+
+
 def _llada_refusals(hf_config: Mapping[str, object], used: set[str],
                     std: Mapping[str, object]) -> None:
     """Check the release's own config flags against the computation this entry builds.
@@ -208,39 +223,15 @@ def _llada_refusals(hf_config: Mapping[str, object], used: set[str],
     if hf_config.get('sliding_window') is not None:
         refuse('sliding_window', 'LLaDA-8B windows no layer')
     used.add('sliding_window')
-    if hf_config.get('attention_layer_norm'):
-        refuse('attention_layer_norm', 'the dense checkpoint norms no queries or keys')
-    used.update(('attention_layer_norm', 'attention_layer_norm_with_affine'))
-    if hf_config.get('bias_for_layer_norm'):
-        refuse('bias_for_layer_norm', 'the RMS norms carry no bias')
-    used.add('bias_for_layer_norm')
-    if hf_config.get('layer_norm_type', 'rms') != 'rms':
-        refuse(f"layer_norm_type {hf_config.get('layer_norm_type')!r}", 'the norms are RMS')
-    used.add('layer_norm_type')
-    if not hf_config.get('layer_norm_with_affine', True):
-        refuse('layer_norm_with_affine=False', 'the released norms scale')
-    used.add('layer_norm_with_affine')
-    if hf_config.get('input_emb_norm'):
-        refuse('input_emb_norm', 'the embeddings enter the first block unnormed')
-    used.add('input_emb_norm')
-    if hf_config.get('block_type', 'llama') != 'llama':
-        refuse(f"block_type {hf_config.get('block_type')!r}", 'this entry is the llama block')
-    used.add('block_type')
+    for key, computed, why in _LLADA_FLAGS:
+        used.add(key)
+        stated = hf_config.get(key, computed)
+        if (bool(stated) if isinstance(computed, bool) else stated) != computed:
+            refuse(f"{key} {stated!r}", why)
+    used.update(('attention_layer_norm_with_affine', 'alibi_bias_max'))
     if _records.integer(hf_config.get('block_group_size', 1), 'block_group_size') != 1:
         refuse('block_group_size', 'the released stack groups no blocks')
     used.add('block_group_size')
-    if hf_config.get('alibi'):
-        refuse('alibi', 'the attention carries no alibi slopes')
-    used.update(('alibi', 'alibi_bias_max'))
-    if hf_config.get('scale_logits'):
-        refuse('scale_logits', 'the head writes raw logits')
-    used.add('scale_logits')
-    if not hf_config.get('rope_full_precision', True):
-        refuse('rope_full_precision=False', 'the parity fixture runs the rope in fp32')
-    used.add('rope_full_precision')
-    if hf_config.get('multi_query_attention') not in (None, False):
-        refuse('multi_query_attention', 'the head counts come from n_heads/n_kv_heads')
-    used.add('multi_query_attention')
     used.update(('embedding_dropout', 'residual_dropout', 'flash_attention', 'precision',
                  'init_device', 'init_fn', 'init_std', 'init_cutoff_factor', 'mlp_ratio',
                  'eos_token_id', 'pad_token_id'))
