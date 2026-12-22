@@ -1569,6 +1569,31 @@ def test_an_adapted_loops_reads_shift_on_a_tpus_launch_where_its_template_is_nam
     _assert_shifts_launch(launched, tokens.size, 3 * 128, looped.emb_features, looped.dtype)
 
 
+def test_a_decode_steps_adapted_read_launches_no_tile_its_token_does_not_fill():
+    """An adapted read of one token on an H100, a decode step's, launches no template product: its departure
+    is XLA's, formed in its adapters' reduction (`attention_residuals._under_a_tile`: the shift's launch
+    padded every source and side to its tile's rows, three launches a read of a looped decode's step). A
+    read of a tile's tokens keeps the launch, as does one token's where the grouped launches are named."""
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+
+    width, knots, rank = 128, 2, 8
+    tables = ReadTables(jax.ShapeDtypeStruct((knots, width), jnp.float32),
+                        jax.ShapeDtypeStruct((knots, 3, width), jnp.float32),
+                        jax.ShapeDtypeStruct((knots, width, rank), jnp.float32),
+                        jax.ShapeDtypeStruct((knots, rank, width), jnp.float32))
+
+    def launches(tokens, **named):
+        values = tuple(jax.ShapeDtypeStruct((1, tokens, width), jnp.bfloat16) for _ in range(3))
+        with generation.assumed("sm90"), generation.chosen(**named), tuning.seen() as launched:
+            jax.eval_shape(lambda values, at, tables: anchored_departure(
+                values, (1.0, 0.5, 0.5), at, tables, norm_eps=1e-6, state=values[0]),
+                values, jax.ShapeDtypeStruct((knots,), jnp.float32), tables)
+        return [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+
+    assert not launches(1)
+    assert launches(16) and launches(1, grouped_matmul="mosaic")
+
+
 def test_an_adapted_mixtures_read_by_each_tokens_time_shifts_on_a_tpus_launch_as_one_group():
     """An adapted mixture read (no bias: `ResidualReads.anchored` False) whose time rows weigh each token its
     own (a packed refinement's `[B, S, knots]`), its stream handed in, on a v5e with the grouped launches
@@ -1796,14 +1821,21 @@ def test_a_residual_read_loops_cached_decode_is_its_prefills(reads):
     """A residual-read loop's cached decode, a token at a time after its prompt's prefill, scores each place
     as the prefill of its prefix does (check 1): anchored reads, and LoopRes's (`ResidualReads.loop_res`: its
     layers' and feed-forwards' mixtures of their sources by their keys, and each pass's core read) beside a
-    differential attention (`differential_attention`), its reference's queries reading the one cache."""
+    differential attention (`differential_attention`), its reference's queries reading the one cache, each
+    head normed once by its drawn scale (a decoding token's reference queries were normed twice, which
+    norms of unit scale hid)."""
     looped = decoder(Loop(3, step_norm=False, rule=reads))
     drawn = model_draw(looped, (2, 12), VOCAB)
     prompt = 8
 
     def draw(seed):
         variables, tokens = drawn(seed)
-        return moved_reads(variables, seed), tokens
+        rng = np.random.default_rng(seed)
+        scaled = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: (leaf + rng.normal(0.0, 0.3, leaf.shape).astype(leaf.dtype)
+                                if any(getattr(key, "key", None) in ("q_norm", "k_norm") for key in path)
+                                else leaf), variables)
+        return moved_reads(scaled, seed), tokens
 
     def decoded(variables, tokens):
         made, step = decode_steps(looped)
@@ -2231,17 +2263,20 @@ def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
     np.testing.assert_array_equal(np.asarray(ran), np.full(3, 2.0))
 
 
-def test_a_bf16_loops_tied_head_takes_its_products_operands_as_its_output_table_does():
-    """A bf16 decoder over a residual-read loop, its head tied to its embeddings, given final states in
-    float32 no bf16 holds (as a looped decode step hands its head wide states): its logits
-    (`logits_from_hidden`) multiply the states by the table in the model's compute dtype, bf16 operands, as
-    its output table (`OutputTable.logits`, the chunked loss's head) and an untied head do, bit for bit (row:
-    the tied head took the states' float32, a float32 product of the whole vocabulary beside its loss's
-    bf16 one)."""
+
+@pytest.mark.parametrize("head", [{"loop": Loop(2, layers=(0, 4), step_norm=False,
+                                               rule=ResidualReads(2, TimeReads(2)))},
+                                  {"loop": None, "logits_scaling": 4.0}], ids=["a loop's", "a scaled head's"])
+def test_a_bf16_tied_heads_logits_are_its_output_tables(head):
+    """A bf16 decoder whose head is tied to its embeddings, handed float32 final states (a looped stack
+    leaves them wide; a head scaling its states, `logits_scaling`, divides them in float32): its logits
+    (`logits_from_hidden`) are its output table's (`OutputTable.logits`, the chunked loss's head) bit for
+    bit at the default precision, each a product of the model's compute dtype's operands, as an untied
+    head's and the reference's bf16 head are (a tied head that followed its states and a table that took
+    the model's dtype trained other logits than a draw sampled)."""
     from test_loop import tiny
 
-    model = tiny(num_layers=4, dtype="bfloat16", tie_embeddings=True,
-                 loop=Loop(2, layers=(0, 4), step_norm=False, rule=ResidualReads(2, TimeReads(2))))
+    model = tiny(num_layers=4, dtype="bfloat16", tie_embeddings=True, **head)
     tokens = ids(length=8, seed=1)
     variables = jax.jit(model.init)(jax.random.key(0), tokens)
     states = jax.eval_shape(functools.partial(model.apply, method="hidden_states"), variables, tokens)
@@ -2253,7 +2288,6 @@ def test_a_bf16_loops_tied_head_takes_its_products_operands_as_its_output_table_
         assert table is not None
         tabled = jax.jit(table.logits)(hidden)
     np.testing.assert_array_equal(logits, tabled.astype(logits.dtype))
-
 
 def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptors():
     """`RematPolicy.spanned_chunk` splits a periodic `spanned_local` sub-block into physical replay chunks
@@ -2400,6 +2434,35 @@ def test_a_spanned_local_rung_offloading_a_residual_replays_its_layers_outside_t
     apart = checkpoints(dataclasses.replace(local, spanned_local=False, spanned_chunk=None))
     assert checkpoints(dataclasses.replace(local, offload=(Residual.Q_PROJ,))) == checkpoints(local) < apart
 
+
+
+@pytest.mark.parametrize("remat", [True, False], ids=["recomputed", "kept"])
+def test_a_spans_reverse_writes_its_finished_offsets_a_slot_a_step(remat):
+    """A later pass's span reverse (`spanned._pulled`), its sub-blocks replayed or their pullbacks kept, gives
+    each finished slot back its initial offset as it reaches the sub-block that wrote it and gathers the
+    slots' cotangents in one buffer, each a slot a step: no select over the pass's whole bank of offsets
+    (row 18900: each step selected the pass's final offsets against its initial ones, and split the read's
+    cotangents between two banks, a bank-wide select apiece)."""
+    from dew.nn.programs import equations
+
+    rows, length, width, layers = 3, 16, 64, 12
+    rule = ResidualReads(block_size=4, read_at=TimeReads(knots=2))
+    model = CausalTransformer(vocab_size=VOCAB, num_layers=layers, emb_features=width, num_heads=4,
+                              num_kv_heads=2, head_dim=16, mlp_features=128, dtype=jnp.bfloat16,
+                              loop=Loop(steps=3, step_norm=False, remat=remat, rule=rule))
+    tok = ids(rows=rows, length=length, seed=7)
+    variables = model.init(jax.random.key(7), tok, train=True)
+
+    def loss(params):
+        logits = model.apply({**variables, "params": params}, tok, train=True)
+        return jnp.sum(jnp.asarray(logits, jnp.float32))
+
+    traced = jax.make_jaxpr(jax.grad(loss))(variables["params"])
+    bank = (layers // rule.block_size, rows, length, width)
+    shapes = [tuple(getattr(var.aval, "shape", ())) for eqn in equations(traced.jaxpr) for var in eqn.outvars]
+    assert bank in shapes
+    assert not [eqn for eqn in equations(traced.jaxpr) if eqn.primitive.name == "select_n"
+                and any(tuple(getattr(var.aval, "shape", ())) == bank for var in eqn.outvars)]
 
 def test_span_offsets_shared_slots_cancelling_cotangents():
     """Sharing one wide FP32 `SpanOffsets.slots()` tuple across `sum_slots` and BF16 consumers preserves

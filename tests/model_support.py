@@ -592,7 +592,7 @@ def kept_by_slot(cache) -> dict[tuple[str, ...], np.ndarray]:
     (`kv_cache.TABLE`), a compact cache's scales and bounds (head-major, `kv_cache.scale_shape`) by slot
     first, and every other leaf as it is (the cursor, the indexer's keys, which a paged cache keeps
     compact too)."""
-    from dew.nn.kv_cache import BOUND, POOLED, SCALES, TABLE
+    from dew.nn.kv_cache import POOLED, SCALES, TABLE
 
     flat = {path: np.asarray(leaf) for path, leaf in flatten_dict(nn.unbox(cache)).items()}
     tables = {path[:-1]: leaf for path, leaf in flat.items() if path[-1] == TABLE}
@@ -605,7 +605,7 @@ def kept_by_slot(cache) -> dict[tuple[str, ...], np.ndarray]:
             rows, pages = table.shape
             leaf = np.moveaxis(leaf[:, table].reshape(leaf.shape[0], rows, pages * leaf.shape[2],
                                                       *leaf.shape[3:]), 0, 2)
-        elif table is None and path[-1] in {*SCALES, BOUND}:
+        elif table is None and path[-1] in SCALES:
             leaf = np.swapaxes(leaf, 1, 2)
         kept[path] = leaf
     return kept

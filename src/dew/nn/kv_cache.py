@@ -50,6 +50,7 @@ from jax.sharding import PartitionSpec as P
 from typing_extensions import TypeIs
 
 from dew import _cache
+from dew._records import ADDED
 from dew.layout import prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
@@ -60,13 +61,7 @@ from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
 from dew.nn.kernels.selection import Kernel, Op, Requirement, decided
 from dew.nn.kernels.templates.hooks import Hook
-from dew.nn.precision import (
-    at_least_fp32,
-    correctly_rounded_divide,
-    declares_fp32_products,
-    exact_float32,
-    float32_einsum,
-)
+from dew.nn.precision import correctly_rounded_divide, declares_fp32_products, exact_float32, float32_einsum
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import manual_map, sequence_shards
@@ -103,23 +98,11 @@ GROUPS = {"image_groups": "cached_image_groups", "block_groups": "cached_block_g
 """Each cached key's image or block group (`dew.nn.inputs.AttentionMetadata`), kept beside the key where a
 layer reads it (`Append.groups`), by the field's name."""
 DOCUMENTS = "cached_documents"
-"""Each cached key's document, numbered from 1 along its row (`Append.documents`), which every cache keeps:
-a cached call's tokens read their own document's keys alone, however many a row holds."""
+"""Each cached key's document, numbered from 1 along its row (`Append.documents`), which every cache keeps
+but one of a document a row (`KVCache.documents`): a cached call's tokens read their own document's keys
+alone, however many a row holds."""
 SCALES = frozenset({"key_scale", "value_scale"})
 """A quantized pool's scale leaves (`scale_shape`)."""
-BOUND = "value_bound"
-"""Each written token's and key head's largest value magnitude, float32, laid out as a scale is
-(`scale_shape`): the bound a decode reads on its values' magnitudes, which chooses the attention template's
-common kernel or its scaled one with no pass over the cache (`attention_decode.attend`'s `bounds`). The
-values as the decode reads them, the payload that serves as them (`payloads`): a quantized cache's largest
-code times its scale, in float32, before the dequantized values' cast, which a 16-bit read can exceed by
-half its ulp (a factor of 1 + 2^-8 at most). The decode's rule keeps a binade for that rounding: it skips
-the scaled walk only where a row's summed bound is below 2^126, and a value 1 + 2^-8 past its bound
-still sums far below the 2^127 a row's sums must stay under (`attention_decode.attend`). 0 where nothing
-is written."""
-PER_TOKEN_HEAD = frozenset({*SCALES, BOUND})
-"""The leaves holding one float32 a token and key head (`scale_shape`): a quantized pool's scales and every
-cache's value bound."""
 INDEX_KEYS, INDEX_PLACES, INDEX_STARTS = "qsa_index_keys", "qsa_index_places", "qsa_index_starts"
 INDEX_WINDOWS, INDEX_FIRSTS = "qsa_windows", "qsa_window_firsts"
 """A QSA layer's slot leaves (`SlotLeaf`): its indexer's raw keys and their rotary places and each slot's
@@ -129,8 +112,7 @@ SLOT_LEAVES = frozenset({INDEX_KEYS, INDEX_PLACES, INDEX_STARTS, INDEX_WINDOWS, 
 """The leaves a module may keep beside its store's keys (`KVSpec.slot_leaves`), each pooled as the keys are
 (`POOLED`): a slot leaf of another name is refused (`KVSpec.leaves`), so a paged pool's every leaf moves with
 its pages through admission, a prefix's pages, regrouping, a bank and a host tier."""
-POOLED = frozenset({"cached_key", "cached_value", *SCALES, BOUND, PLACES, DOCUMENTS, *GROUPS.values(),
-                    *SLOT_LEAVES})
+POOLED = frozenset({"cached_key", "cached_value", *SCALES, PLACES, DOCUMENTS, *GROUPS.values(), *SLOT_LEAVES})
 """The leaves a paged cache keeps in its shared pool rather than per row."""
 ROUNDING_KEYS = "rounding_keys"
 """A per-row cache leaf, each row's key data of its stochastic-rounding stream `[rows, words]`, which a
@@ -534,7 +516,9 @@ class KVCache:
     row's) in host memory, as Hugging Face's offloaded cache keeps them: each
     layer's is brought to the device for its step and written back after it
     (`dew.nn.host_memory`), so a server's cache is bounded by the
-    host's memory rather than the device's.
+    host's memory rather than the device's. `documents` keeps each slot's
+    document, so a cached call may pack several a row; without it a row is one
+    document (a server's request), which no layer's step writes or searches for.
     """
 
     quantized: KVDtype | None = None
@@ -542,6 +526,7 @@ class KVCache:
     pages: int | None = None
     groups: int = 1
     offloaded: bool = False
+    documents: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
 
     def __post_init__(self) -> None:
         if self.quantized is not None and self.quantized not in _LIMITS:
@@ -603,22 +588,6 @@ def dequantize(stored: jax.Array, scale: jax.Array, dtype: jnp.dtype) -> jax.Arr
     float64, where a code times its scale is exact."""
     wide = jnp.promote_types(dtype, jnp.float32)
     return (stored.astype(wide) * scale[..., None].astype(wide)).astype(dtype)
-
-
-def bound_dtype(storage: jax.typing.DTypeLike) -> jnp.dtype:
-    """The dtype a cache of `storage` keeps its values' bound in (`BOUND`): float32 for every narrower
-    storage, a quantized cache's codes included, and a float64 cache's own (a float64 truth's,
-    `at_least_fp32`)."""
-    return at_least_fp32(storage)
-
-
-def value_bound(stored: jax.Array, scale: jax.Array | None) -> jax.Array:
-    """The largest magnitude of each vector of `stored` `[..., D]` as a cache reads it back, in its bound's
-    dtype `[...]` (`BOUND`, `bound_dtype`): a quantized cache's largest code times its `scale`
-    (`dequantize`'s product before its cast, `scale` positive), a full-precision cache's stored values'
-    own."""
-    largest = jnp.max(jnp.abs(stored.astype(bound_dtype(stored.dtype))), axis=-1)
-    return largest if scale is None else largest * scale
 
 
 def hadamard(size: int) -> jax.Array:
@@ -1081,12 +1050,12 @@ class KVSpec:
             leaves[name] = Opened(stored, storage)
             if layout.quantized is not None:
                 leaves[scale] = Opened(scale_shape(shape, layout), jnp.float32, 1.0)
-        leaves[BOUND] = Opened(scale_shape(shape, layout), bound_dtype(storage))
         # A scale's storage with one head: every key head of a token sits at its place and in its group.
         held = (*shape[:2], 1) if layout.page_size is None else (1, *shape[1:3])
         if self.places:
             leaves[PLACES] = Opened(held, jnp.int32)
-        leaves[DOCUMENTS] = Opened(held, jnp.int32)
+        if layout.documents:
+            leaves[DOCUMENTS] = Opened(held, jnp.int32)
         for name in self.groups:
             leaves[GROUPS[name]] = Opened(held, jnp.int32, -1)
         for name, leaf in self.slot_leaves:
@@ -1204,9 +1173,6 @@ class KVStore:
             if scale is not None:
                 self._write(scale_name, functools.partial(self._scales_written, values=scale,
                                                           positions=positions))
-        # The last payload serves as the values (`payloads`): its bound beside it.
-        self._write(BOUND, functools.partial(self._scales_written, values=value_bound(*encoded[-1][1:]),
-                                             positions=positions))
 
     def _encoded(self, key: jax.Array, value: jax.Array
                  ) -> list[tuple[tuple[str, str], jax.Array, jax.Array | None]]:
@@ -1415,18 +1381,17 @@ class KVStore:
         encoded = self._encoded(key, value)
         leaves = [(name, stored) for (name, _), stored, _ in encoded]
         scales = [(scale_name, scale) for (_, scale_name), _, scale in encoded if scale is not None]
-        # The last payload serves as the values (`payloads`): its bound laid out as a scale is.
-        scales.append((BOUND, value_bound(*encoded[-1][1:])))
         leaves += [(GROUPS[field], held[:, None].astype(jnp.int32)) for field, held in (groups or {}).items()]
-        # Each token continues its row's last document (`Append.documents`; a serving row holds one): the
-        # document of the slot before its row's first in the call, a row's documents ascending over the slots
-        # it fills in order, the row's first 1 (none before slot 0): one read a token, no pass over a row.
-        owner, none = jnp.clip(rows, 0, self.rows - 1), jnp.iinfo(jnp.int32).max
-        first = jax.ops.segment_min(jnp.where(positions >= 0, positions, none), owner,
-                                    num_segments=self.rows)[owner]
-        first = jnp.where(first == none, 0, first)
-        before = self.read_slots_at(DOCUMENTS, jnp.maximum(first - 1, 0)[:, None], owner)[:, 0]
-        leaves.append((DOCUMENTS, jnp.maximum(jnp.where(first > 0, before, 0), 1)[:, None]))
+        if self.layout.documents:
+            # Each token continues its row's last document (`Append.documents`): the document of the slot
+            # before its row's first in the call, a row's documents ascending over the slots it fills in
+            # order, the row's first 1 (none before slot 0): one read a token, no pass over a row.
+            owner, none = jnp.clip(rows, 0, self.rows - 1), jnp.iinfo(jnp.int32).max
+            first = jax.ops.segment_min(jnp.where(positions >= 0, positions, none), owner,
+                                        num_segments=self.rows)[owner]
+            first = jnp.where(first == none, 0, first)
+            before = self.read_slots_at(DOCUMENTS, jnp.maximum(first - 1, 0)[:, None], owner)[:, 0]
+            leaves.append((DOCUMENTS, jnp.maximum(jnp.where(first > 0, before, 0), 1)[:, None]))
         size = self.layout.page_size
         # A paged pool's scales `[heads, pages, page]` written as its groups are, a dense cache's head-major
         # `[rows, heads, capacity]` at each token's row and slot (`scale_shape`).
@@ -1465,19 +1430,14 @@ class KVStore:
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
     def attends_rows(self, query: jax.Array, softcap: float | None) -> bool:
-        """Whether the fast mixed work list reads this cache for `query`: its rows' keys of the query's dtype,
-        or codes the template converts in its walk (`_converts`, ledger 3624), a paged pool's pages each
-        whole tiles or tiles of whole pages (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is
-        qualified on."""
+        """Whether the fast mixed work list reads this cache for `query`: its rows' keys as the template reads
+        them (`_template_reads`), a paged pool's pages each whole tiles or tiles of whole pages
+        (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is qualified on."""
         from dew.nn.kernels.templates import attention as template, attention_mosaic_program
 
-        if not template.on_gpu() or query.dtype not in (jnp.bfloat16, jnp.float16):
-            return False
-        if not decode_attention.fast_form():
-            return False
         pool = self._get(self.payloads[0][0])
-        if (pool.dtype != query.dtype if self.layout.quantized is None
-                else not _converts(self.layout.quantized)):
+        if not (template.on_gpu() and decode_attention.fast_form()
+                and _template_reads(query.dtype, pool.dtype, self.layout.quantized)):
             return False
         if self.layout.page_size is None:
             family = attention_mosaic_program.bundle(generation.gpu_target().generation, query.dtype)
@@ -1510,17 +1470,15 @@ class KVStore:
         held = None
         if self.layout.quantized is not None:
             held = (self._get(self.payloads[0][1]), self._get(self.payloads[-1][1]))
-        # The values' bound as it lies (`BOUND`), which the decode gathers as it reads the values.
-        bounds = self._get(BOUND)
         if self.layout.page_size is None:
             keys, values = (pools[0], pools[-1]) if held is not None else self.read()
             return attention_decode.attend(query, keys, values, spans, hooks, interpret=interpret,
-                                           sources=sources, scales=held, bounds=bounds)
+                                           sources=sources, scales=held)
         table = self._absolute(self._table())[sources]
         # `[KV, P, page]` at each call row's pages: `[B, KV, keys]` (`template_quantized`'s).
         scales = None if held is None else (_rows_ordered(held[0], table), _rows_ordered(held[1], table))
         return attention_decode.attend(query, pools[0], pools[-1], spans, hooks, interpret=interpret,
-                                       table=table, scales=scales, bounds=bounds)
+                                       table=table, scales=scales)
 
     def _absolute(self, table: jax.Array) -> jax.Array:
         """A grouped pool's table `[rows, pages a row]` indexing the whole pool: each group's rows' pages
@@ -1602,17 +1560,16 @@ class KVStore:
         query heads read, with every page, as the tables index the whole pool.
         """
         def local(query, key, value, lengths, table, *extras):
-            # The optional operands as `decode` gave them: the window's starts, the sinks, then the
-            # template's values' bound (`BOUND`) and a quantized pool's scales.
+            # The optional operands as `decode` gave them: the window's starts, the sinks, then a quantized
+            # pool's scales.
             starts = extras[0] if given else None
             sinks = extras[len(given)] if sunk else None
-            bounds = extras[len(given) + len(sunk)] if kernel == 'template' else None
             if kernel == 'template' and dequantizes:
                 key_scale, value_scale = extras[-2:]
                 return template_quantized(query, key, value, table if paged else None, lengths, key_scale,
-                                          value_scale, starts, sinks, bounds, softcap=softcap)
+                                          value_scale, starts, sinks, softcap=softcap)
             if kernel == 'template':
-                return template_paged(softcap)(query, key, value, table, lengths, starts, sinks, bounds)
+                return template_paged(softcap)(query, key, value, table, lengths, starts, sinks)
             if kernel == 'triton':
                 return gpu_paged(softcap)(query, key, value, table, lengths, starts, sinks)
             from jax.experimental.pallas.ops.tpu.paged_attention import paged_attention
@@ -1631,14 +1588,12 @@ class KVStore:
         # A quantized pool's codes and their scales (`scale_shape`), which the template reads as they are.
         dequantizes = kernel == 'template' and self.layout.quantized is not None
         scales = (tuple(self._get(scale) for _, scale in self.payloads) * 2)[:2] if dequantizes else ()
-        # The template's values' bound as it lies (`BOUND`), which its decode gathers as it reads the values.
-        bounded = (self._get(BOUND),) if kernel == 'template' else ()
         paged = self.layout.page_size is not None
         # A dense cache's rows its own, no table: its row indices stand in for one (unread).
         table = self._absolute(self._table()) if paged else jnp.zeros((query.shape[0], 0), jnp.int32)
-        arrays = (query, pools[0], pools[-1], lengths, table, *given, *sunk, *bounded, *scales)
+        arrays = (query, pools[0], pools[-1], lengths, table, *given, *sunk, *scales)
         specs, queries = decode_specs(query.shape, paged=paged, starts=bool(given), sinks=bool(sunk),
-                                      held=len(bounded) + len(scales))
+                                      held=len(scales))
         return manual_map(local, specs, queries)(*arrays)
 
 
@@ -1793,12 +1748,15 @@ def _template_tiles(case: PagedCase) -> bool:
     return derived[0] is not None
 
 
-def _converts(stored: KVDtype) -> bool:
-    """Whether the current GPU's template converts a pool's codes `stored` in its walk (`mosaic.converts`:
-    int8 on any, an FP8 on sm_89 on)."""
+def _template_reads(query, pool, quantized: KVDtype | None) -> bool:
+    """Whether the template reads a `query` over a `pool` of keys: a 16-bit query over pages of its own dtype,
+    or of codes `quantized` the current GPU's template converts in its walk (`mosaic.converts`: int8 on any,
+    an FP8 on sm_89 on; ledger 3624)."""
     from dew.nn.kernels.templates import mosaic
 
-    return mosaic.converts(jnp.dtype(stored))
+    if jnp.dtype(query) not in (jnp.bfloat16, jnp.float16):
+        return False
+    return jnp.dtype(pool) == jnp.dtype(query) if quantized is None else mosaic.converts(jnp.dtype(quantized))
 
 
 TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
@@ -1807,9 +1765,7 @@ TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
     Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
                 "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
     decode_attention.CUDA,
-    Requirement('dtype', lambda case: case.dtype in (jnp.bfloat16, jnp.float16)
-                and (case.pool == case.dtype if case.quantized is None
-                     else _converts(case.quantized)),
+    Requirement('dtype', lambda case: _template_reads(case.dtype, case.pool, case.quantized),
                 lambda case: f"the template's decode reads a 16-bit query over pages of its dtype or of "
                              f"codes it dequantizes, not {case.dtype} over {case.pool}", row='ledger 3624'),
     Requirement('head_shards', lambda case: case.kv_heads % case.head_shards == 0,
@@ -1899,13 +1855,11 @@ def _gather_pages(pool: jax.Array, table: jax.Array, groups: int) -> jax.Array:
                                      table.shape[1] * pool.shape[2], *pool.shape[3:]), 0, 2)
 
 
-def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=None, bounds=None, *,
-                        softcap=None):
+def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=None, *, softcap=None):
     """The paged kernel's arithmetic over the gathered rows, through the attention dispatch: one query a
     row over the first `lengths` keys of its pages, from its `starts` where a window gives them, its
     scaled logits bounded by `softcap` where given, with the layer's `sinks` `[heads]` where it has them.
-    An inactive row reads one slot. Its backward is the paged kernel's (`_paged_backward`). The template's
-    `bounds` (`BOUND`) choose its kernel, not what it computes, so this arithmetic reads none."""
+    An inactive row reads one slot. Its backward is the paged kernel's (`_paged_backward`)."""
     from dew.nn.attention import scaled_dot_product_attention
 
     keys, values = _gather_pages(key, table, 1), _gather_pages(value, table, 1)
@@ -1965,12 +1919,11 @@ def _paged(forward: Callable, softcap: float | None) -> Callable:
                             pulled=functools.partial(_paged_backward, softcap=softcap), forward=stepped))
 
 
-def _template_forward(query, key, value, table, lengths, starts=None, sinks=None, bounds=None, *,
-                      softcap=None, scales=None):
+def _template_forward(query, key, value, table, lengths, starts=None, sinks=None, *, softcap=None,
+                      scales=None):
     """The attention template's decode over the pages (`attention_decode.attend`): one query a row over its
     keys from `starts` (a window's first, where given) to `lengths`, under the `softcap` and the `sinks`
-    `[heads]` the layer has, its values' `bounds` as they lie (`BOUND`) choosing its kernel. An inactive
-    row reads one slot."""
+    `[heads]` the layer has. An inactive row reads one slot."""
     from dew.nn.kernels.templates import attention as template, attention_decode
 
     rows = query.shape[0]
@@ -1981,22 +1934,21 @@ def _template_forward(query, key, value, table, lengths, starts=None, sinks=None
     # Interpreted where the arrays lie off a GPU (Mosaic GPU compiles on one alone), whatever GPU the step
     # is chosen for (`generation.assumed`).
     out = attention_decode.attend(query[:, None], key, value, spans, hooks, table=table,
-                                  interpret=generation.placed_platform() != "gpu", scales=scales,
-                                  bounds=bounds)
+                                  interpret=generation.placed_platform() != "gpu", scales=scales)
     return out[:, 0], ()
 
 
-def template_quantized(query, key, value, table, lengths, key_scale, value_scale, starts=None, sinks=None,
-                       bounds=None, *, softcap=None):
+def template_quantized(query, key, value, table, lengths, key_scale, value_scale, starts=None, sinks=None, *,
+                       softcap=None):
     """The attention template's decode over a quantized pool (`_template_forward`'s): its codes `key` and
     `value` read as they are and dequantized in the walk by their scales (`attention_decode.attend`'s
     `scales`, ledger 3624): a paged pool's `[KV, P, page, D]` and `[KV, P, page]`, its scales put in each
     row's key order by its `table`; a dense cache's `[rows, capacity, KV, D]` and head-major `[rows, KV,
     capacity]`, as they lie (`table` None)."""
     if table is None:
-        return _template_forward(query, key, value, None, lengths, starts, sinks, bounds, softcap=softcap,
+        return _template_forward(query, key, value, None, lengths, starts, sinks, softcap=softcap,
                                  scales=(key_scale, value_scale))[0]
-    return _template_forward(query, key, value, table, lengths, starts, sinks, bounds, softcap=softcap,
+    return _template_forward(query, key, value, table, lengths, starts, sinks, softcap=softcap,
                              scales=(_rows_ordered(key_scale, table), _rows_ordered(value_scale, table)))[0]
 
 
@@ -2053,7 +2005,13 @@ class Append:
         one document a row) numbered on from the row's, its first document continuing the row's last as
         its first token continues the row's state (`Coordinates.starts`), the row's first document 1. So a
         later call reads its own document's keys alone (`dew.nn.mixers.attention`), and a call never names
-        a document before the row's last: one whose state a recurrent layer no longer holds."""
+        a document before the row's last: one whose state a recurrent layer no longer holds. A cache of a
+        document a row (`KVCache.documents`) keeps none, its every held slot's 1, and takes no packed call."""
+        if not self.store.layout.documents:
+            if segments is not None:
+                raise ValueError("a cache of one document a row (KVCache(documents=False)) takes no packed "
+                                 "call: open one that keeps its documents (documents=True)")
+            return cached_validity(self.store.module, self.store._slots()).astype(jnp.int32)
         held = self.store.read_slots(DOCUMENTS)
         first = jnp.min(jnp.where(self.positions >= 0, self.positions, held.shape[-1]), axis=-1,
                         keepdims=True)

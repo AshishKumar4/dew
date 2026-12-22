@@ -327,8 +327,8 @@ class KimiDeltaAttention(nn.Module):
             return fused_token(hooks, taps,
                                heads=(self.num_heads, self.num_heads, self.num_heads),
                                widths=(self.head_dim, self.head_dim, self.head_dim),
-                               per_row={'log_decay': sides['g'][:, 0], 'beta': sides['beta'][:, 0],
-                                        'z': sides['z'][:, 0]}, per_head={},
+                               per_row={'log_decay': sides['g'], 'beta': sides['beta'], 'z': sides['z']},
+                               per_head={},
                                weight=lambda: self.o_norm.variables['params']['weight'], valid=valid,
                                dtype=self.o_norm.dtype, starts=starts)
         return built

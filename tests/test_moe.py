@@ -333,6 +333,7 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.kernels.templates import assembled
+    from dew.telemetry import hlo
 
     shape, bf = jax.ShapeDtypeStruct, jnp.bfloat16
     layer = moe.ExpertMLP(256, 512, 2048, dtype=bf)
@@ -371,6 +372,20 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     assert any(c.name == 'dew_tgmm' for c, _ in kernel_launches(grad))
     binaries = assembled.binaries(compiled, named=names, spills=True)
     assert {b.kernel for b in binaries} == set(names) and not any(b.spills or b.frame for b in binaries)
+
+    # A token's sum's first term (a mixture's shared experts' output) joins the reduction that sums its
+    # routes: no launch of its own, nor the terms written out beside it.
+    def started(p, x, w, ids, initial):
+        with moe.inference_exchanges():
+            return layer.apply({'params': p}, x, w, ids, initial=initial)
+
+    def launched(compiled):
+        return sum(each.entry and each.opcode in ("fusion", "custom-call")
+                   for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module))
+
+    with compiling_for('sm103', mesh):
+        joined = dew.jit(started).trace(p, x, w, ids, x).lower().compile()
+    assert launched(joined) == launched(compiled)
 
     # Serving retains the run's mesh but executes the whole stack.
     stages = jax.sharding.Mesh(generation.compile_only_gpus('sm103', 2), (STAGE_AXIS,))

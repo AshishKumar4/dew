@@ -424,6 +424,15 @@ def packed_owned(model: nn.Module, variables: Variables, *, banks: bool = False)
     return _held_apart(_joined(whole, groups, _handed_over), frozen, {**_flags(variables), **flags})
 
 
+def packed_beside(model: nn.Module, variables: Variables) -> Variables:
+    """`variables`, a tree whose arrays another keeps, with each group it holds unpacked packed into arrays of
+    this tree's own (`pending`, `_concatenated`), no member freed or moved: a decode's resident store of
+    weights it borrows (`dew.inference.tasks.resident`), which every step reads packed where a generation
+    packed them again each call and a server's step never did. The rest is read where it lies, as is a store
+    a call cuts onto its layers first (`_cut`), which that call packs."""
+    return variables if _cut(variables) else _joined(variables, pending(model, variables))
+
+
 def packed_like(model: nn.Module, variables: Variables, like: Variables) -> Variables:
     """`variables`, host arrays held a layer at a time, each group unpacked, with the groups `like` holds
     packed (a store held so, `layer_names.stored_layers`) packed alike on the host (`_concatenated`), the

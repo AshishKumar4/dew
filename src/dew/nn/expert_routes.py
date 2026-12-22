@@ -2,8 +2,11 @@
 experts' order (`expert_order`) and back (`_permute`, `_inverted`), each slot's token row read in that
 order (`_routes`), each token's routed rows weighed and summed back into it (`_combined_routes`), and each
 row's slots so (`_slot_sums`, a combined exchange's pairs'), no scatter of rows either way (`dew.nn.moe`'s
-dispatch reads them); and the rows a dispatch hands its projections, read where they lie (`Gathered`)."""
+dispatch reads them); the rows a dispatch hands its projections, read where they lie (`Gathered`); and the
+rows of some of its groups apart from the others' (`Groups`), a group an expert or, over an adapter set, an
+expert and an adapter (`Variants`)."""
 
+import dataclasses
 import functools
 import math
 from typing import NamedTuple
@@ -13,7 +16,7 @@ import jax.numpy as jnp
 from flax.typing import Dtype
 from jax.custom_derivatives import zero_from_primal
 
-from dew.mesh import mesh_axes, spec_axes
+from dew.mesh import EXPERT_AXIS, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
@@ -324,12 +327,95 @@ def _whole_rows(x: jax.Array | Gathered | formats.MxFp8, compute: Dtype) -> jax.
     return x.decoded(compute) if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
 
 
-def _rows_at(x: jax.Array | Gathered | formats.MxFp8, index: jax.Array
-             ) -> jax.Array | Gathered | formats.MxFp8:
-    """`x`'s rows `index`, read where `x`'s lie (`Gathered`'s tokens, each row's scale beside it)."""
-    if isinstance(x, Gathered):
-        return Gathered(x.tokens, x.rows[index], None, None if x.scales is None else x.scales[index])
-    return formats.MxFp8(x.codes[index], x.scales[index]) if isinstance(x, formats.MxFp8) else x[index]
+def _rows_at(x: jax.Array | Gathered | formats.MxFp8, order: jax.Array, slots: jax.Array | None = None
+             ) -> Gathered | formats.MxFp8:
+    """`x`'s rows in `order` (a permutation of them), read where `x`'s lie, each landing at its entry of
+    `slots` where given (`Gathered`); a quantized exchange's as their codes and scales."""
+    if isinstance(x, formats.MxFp8):
+        return formats.MxFp8(x.codes[order], x.scales[order])
+    placed = _inverted(order)
+    if not isinstance(x, Gathered):
+        return Gathered(x, order, slots, by_token=placed[:, None])
+    return Gathered(x.tokens, x.rows[order], slots, None if x.scales is None else x.scales[order],
+                    None if x.by_token is None else placed[x.by_token])
+
+
+class RowRun(NamedTuple):
+    """Some groups' rows of a dispatch's, first and contiguous in `order` (a permutation of every row, so a
+    product lands each at its place by it), `sizes` each group's count of them."""
+
+    order: jax.Array
+    sizes: jax.Array
+
+
+@dataclasses.dataclass(frozen=True)
+class Groups:
+    """Some of a dispatch's `count` groups, by their `ids` in order."""
+
+    ids: tuple[int, ...]
+    count: int
+
+    def first(self, own: int) -> jax.Array | int:
+        """The first group of a caller holding `own` of them: an exchange's device its own experts'."""
+        return 0 if own == self.count else jax.lax.axis_index(EXPERT_AXIS) * own
+
+    def local(self, own: int) -> tuple[jax.Array, jax.Array]:
+        """Each of `ids` among a caller's `own` groups, clipped into them, and whether it holds it."""
+        ids = jnp.asarray(self.ids, jnp.int32) - self.first(own)
+        held = jnp.clip(ids, 0, own - 1)
+        return held, ids == held
+
+    def parted(self, sizes: jax.Array, rows: int) -> tuple[RowRun, RowRun]:
+        """A dispatch's `rows`, sorted by group as `sizes` counts them, in two runs: the other groups',
+        counted as the dispatch counts its groups with these empty, and these groups' (those of an
+        exchange's device's own), counted one of `ids` each. Each row is of one of the two, or past every
+        group of both."""
+        held, here = self.local(sizes.shape[0])
+        counts = jnp.where(here, sizes[held], 0).astype(jnp.int32)
+        ends = jnp.cumsum(sizes).astype(jnp.int32)
+        total = ends[-1]
+        # A group another device owns counts no row, and starts where this one's rows do or end.
+        below = jnp.asarray(self.ids, jnp.int32) < self.first(sizes.shape[0])
+        starts = jnp.where(here, ends[held] - counts, jnp.where(below, 0, total))
+        done = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(counts).astype(jnp.int32)])
+        place = jnp.arange(rows, dtype=jnp.int32)
+        find = functools.partial(jnp.searchsorted, side='right', method='scan_unrolled')
+        # The others' rows close over these groups' before them; these groups' follow, then every row of none.
+        others = place + done[find(starts - done[:-1], place)]
+        apart = total - done[-1]
+        at = place - apart
+        group = jnp.minimum(find(done[1:], at), len(self.ids) - 1)
+        order = jnp.where(place < apart, others,
+                          jnp.where(place < total, at - done[group] + starts[group], place))
+        rest = sizes.at[jnp.where(here, held, sizes.shape[0])].set(0, mode='drop')
+        return RowRun(order, rest), RowRun(jnp.roll(order, -apart), counts)
+
+
+@dataclasses.dataclass(frozen=True)
+class Variants:
+    """An adapter set's rows over an expert layer: `count` variants of each expert, its adapters in turn and
+    then the base alone, and the variant of each row of the call (`rows`, `[batch]`, -1 the base's)."""
+
+    count: int
+    rows: jax.Array
+
+    def groups(self, indices: jax.Array, experts: int) -> jax.Array:
+        """The group of each slot of `indices` (`[batch, ..., top_k]`, `experts` a dropped one's): its
+        expert's variant its row names, an expert's variants contiguous, so a device holding some experts
+        holds their every variant."""
+        if indices.shape[0] != self.rows.shape[0]:
+            raise ValueError(f"an expert layer routes {indices.shape[0]} rows, not the {self.rows.shape[0]} "
+                             "the call's adapters name, so its rows' adapters are unknown")
+        named = jnp.where(self.rows < 0, self.count - 1, self.rows).astype(jnp.int32)
+        slots = indices.astype(jnp.int32)
+        return jnp.where(slots < experts,
+                         slots * self.count + named.reshape(-1, *(1,) * (indices.ndim - 1)),
+                         experts * self.count)
+
+
+def expert_sizes(sizes: jax.Array, variants: int) -> jax.Array:
+    """Each expert's rows, of groups' `sizes` counting its `variants` apart (`Variants.groups`)."""
+    return sizes if variants == 1 else sizes.reshape(-1, variants).sum(-1)
 
 
 def _scattered(rows: jax.Array, scatter: jax.Array | Combined | None) -> jax.Array:
