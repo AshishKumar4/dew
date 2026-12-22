@@ -594,8 +594,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
         assert ahead.starts, scan_mode
         selected = {(route.choice, route.kernel) for route in routes}
         if supported:
-            assert ("rms_norm", "rime") in selected and ("swiglu", "rime") in selected, (
-                scan_mode, selected)
+            assert ("swiglu", "rime") in selected, (scan_mode, selected)
         else:
             assert not any(kernel == "rime" for _, kernel in selected), (scan_mode, selected)
 
@@ -608,7 +607,10 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
 
         with jax.set_mesh(cpu_mesh), generation.assumed("sm103"), generation.chosen(layer_scan="scanned"):
             params = model.init(jax.random.key(0), batch["input_ids"], train=False)
-            rime_loss, rime_grads = jax.jit(jax.value_and_grad(step_loss))(params)
+            vg = jax.jit(jax.value_and_grad(step_loss))
+            emitted = {call.name for call in kernel_calls(vg.lower(params))}
+            assert {"swiglu_fwd", "swiglu_bwd"} <= emitted, emitted
+            rime_loss, rime_grads = vg(params)
         with jax.set_mesh(cpu_mesh), generation.assumed("sm103"), generation.chosen(
             layer_scan="scanned", rms_norm="xla", swiglu="xla",
         ):
@@ -618,10 +620,14 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
             np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=3e-2, atol=3e-2)
 
     # Without Rime XLA lowering, selectors keep Pallas without emitting Rime composites.
+    x_spec = jax.ShapeDtypeStruct((4, 64), jnp.bfloat16)
+    w_spec = jax.ShapeDtypeStruct((64,), jnp.bfloat16)
+    with generation.assumed("sm103"):
+        expected = "rime" if supported else "pallas"
+        assert norm_swiglu.rms_kernel("auto", x_spec, w_spec, jnp.bfloat16, True) == expected
+        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec, jnp.bfloat16) == expected
     monkeypatch.setattr(composites, "rime_composites_supported", lambda: False)
     with generation.assumed("sm103"):
-        x_spec = jax.ShapeDtypeStruct((4, 64), jnp.bfloat16)
-        w_spec = jax.ShapeDtypeStruct((64,), jnp.bfloat16)
         assert norm_swiglu.rms_kernel("auto", x_spec, w_spec, jnp.bfloat16, True) == "pallas"
         assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec, jnp.bfloat16) == "pallas"
 
