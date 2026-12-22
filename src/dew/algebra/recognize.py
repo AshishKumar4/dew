@@ -763,7 +763,7 @@ def _norms(index: fusion.Index, place: int) -> Iterator[Candidate]:
             if found is None:
                 continue
             width = aval(row).shape[-1]
-            for extras in itertools.product(*(_sources(index, var, 3)[::-1] for var in found)):
+            for extras in itertools.product(*(_sources(index, var, 3) for var in found)):
                 weights = [var for var in extras if aval(var).shape == (width,)]
                 gates = [var for var in extras if aval(var).shape == aval(row).shape]
                 if len(weights) > 1 or len(gates) > 1 or len(weights) + len(gates) != len(extras):
@@ -791,7 +791,7 @@ def _norm_candidates(index: fusion.Index, row: jcore.Var, output: jcore.Var, wei
                             functools.partial(gated, implementation='xla'),
                             lambda activation=activation: norm_swiglu.gated_rms_kernel(
                                 "auto", typed(row), typed(gate), None if weight is None else typed(weight),
-                                dtype, activation) == "pallas")
+                                dtype, activation) in ("rime", "pallas"))
         return
     added = index.producer.get(row)
     streams: list[tuple[jcore.Var, ...] | None] = [None]
@@ -817,9 +817,10 @@ def _norm_candidates(index: fusion.Index, row: jcore.Var, output: jcore.Var, wei
         outputs = (row, output) if stream is not None else (output,)
 
         def taken(stream=stream) -> bool:
-            return norm_swiglu.rms_kernel("auto", typed(row), None if weight is None else typed(weight),
-                                          dtype, fp32_statistics=True,
-                                          branch=None if stream is None else typed(stream[1])) == "pallas"
+            return norm_swiglu.rms_kernel(
+                "auto", typed(row), None if weight is None else typed(weight), dtype,
+                fp32_statistics=True,
+                branch=None if stream is None else typed(stream[1])) in ("rime", "pallas")
 
         yield Candidate(operands, outputs, normed, functools.partial(normed, implementation='xla'), taken)
 
@@ -877,14 +878,14 @@ def _swiglus(index: fusion.Index, place: int) -> Iterator[Candidate]:
 
                 yield Candidate((packed,), (output,), halves, functools.partial(cast_packed, dtype=dtype),
                                 lambda packed=packed: norm_swiglu.packed_swiglu_kernel(
-                                    "auto", typed(packed)) == "pallas")
+                                    "auto", typed(packed)) in ("rime", "pallas"))
 
             def product(g, u, implementation='auto', dtype=dtype):
                 return gated_product("swiglu", implementation=implementation)(g, u).astype(dtype)
 
             yield Candidate((gate, up), (output,), product, functools.partial(cast_pair, dtype=dtype),
                             lambda gate=gate, up=up: norm_swiglu.swiglu_kernel(
-                                "auto", typed(gate), typed(up)) == "pallas")
+                                "auto", typed(gate), typed(up)) in ("rime", "pallas"))
 
 
 def _packed(index: fusion.Index, gate: jcore.Var, up: jcore.Var) -> jcore.Var | None:

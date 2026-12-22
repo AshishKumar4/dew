@@ -1582,7 +1582,7 @@ def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(
 
             with generation.assumed("sm90"):
                 jax.eval_shape(selecting, *placed)
-            assert chosen == ["pallas"], (case, chosen)
+            assert chosen[0] in ("rime", "pallas"), (case, chosen)
         together = jax.jit(step)(*placed)
     (value, gradients), (value_alone, gradients_alone) = together, alone
     for got, want in zip(jax.tree.leaves(value), jax.tree.leaves(value_alone), strict=True):
@@ -2050,12 +2050,15 @@ def test_a_sinkhorn_normalized_softmax_and_its_gradient_hold_the_float64_gate(si
 
 @pytest.mark.parametrize(("iters", "kernel"), [(1, "pallas"), (2, "xla")])
 def test_a_six_by_six_sinkhorn_takes_its_launch_where_its_reverse_replays_no_round(iters, kernel):
-    """`sinkhorn_checkpoints`: a reverse of one normalization replays no round, so its working matrices alone
-    hold a thread's registers (a compile-only H100's [6, 6] held 158); past one, a kept state beside them
-    fits no thread, and XLA's loop takes the call."""
+    """`sinkhorn_checkpoints`: Pallas's register-only reverse holds `[6, 6]` at `iters=1` alone while Rime's
+    SMEM-checkpointed kernel takes both `iters=1` and `iters=2` when supported."""
+    from dew._rime import composites
+
     logits = jax.ShapeDtypeStruct((4096, 6, 6), jnp.float32)
     with generation.assumed("sm90"):
-        assert norm_swiglu.sinkhorn_kernel("auto", logits, iters) == kernel
+        assert norm_swiglu.sinkhorn_kernel("pallas", logits, iters) == kernel
+        auto = norm_swiglu.sinkhorn_kernel("auto", logits, iters)
+    assert auto == ("rime" if composites.rime_composites_supported() else kernel)
 
 
 def fused_blend(*, axes=None):
