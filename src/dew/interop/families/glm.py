@@ -34,6 +34,7 @@ from dew.interop.decoder_parts import (
     DecoderFamily,
     DecoderFields,
     fixed_fields,
+    kind_a_layer,
     kind_mixers,
     layer_depth,
     layer_depth_routes,
@@ -271,19 +272,13 @@ def _glm_indexer_types(hf_config: Mapping[str, object], layers: int, used: set[s
             offset = _records.integer(hf_config.get('index_skip_topk_offset', 2), 'index_skip_topk_offset')
             types = ['full' if max(index - offset + 1, 0) % freq == 0 else 'shared'
                      for index in range(layers)]
-    if len(types) != layers:
-        refuse(f"indexer_types of {len(types)} entries",
-                f"the model has {layers} layers, one indexer mode each")
-    unknown = sorted(set(types) - {'full', 'shared'})
-    if unknown:
-        refuse(f"indexer_types entries {unknown}",
-                "a GLM layer runs its indexer ('full') or reuses the previous "
-                "full layer's top-k ('shared')")
-    if types and types[0] == 'shared':
+    modes = kind_a_layer(types, 'indexer_types', layers, ('full', 'shared'), "a GLM layer runs its indexer "
+                         "('full') or reuses the previous full layer's top-k ('shared')")
+    if modes and modes[0] == 'shared':
         refuse("indexer_types starting with 'shared'",
                 "the first layer has no earlier indexer to share "
                 "(modeling_glm_moe_dsa.py:444-445)")
-    return tuple(types)
+    return modes
 
 
 def _glm_moe_dsa_config(hf_config: Mapping[str, object], used: set[str],
