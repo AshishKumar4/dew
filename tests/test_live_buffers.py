@@ -470,7 +470,7 @@ def test_a_steps_fit_places_each_of_its_outputs_in_a_granule_of_its_own():
     (`CompiledMemory.placed`, read off its buffer assignment): a step of many scalar outputs holds a granule a
     scalar beside its temporaries, where XLA's output bytes count each scalar's four (row 8792)."""
     from dew.telemetry.instrumentation import compiled_memory
-    from dew.training.memory import placed_beside
+    from dew.telemetry.room import placed_beside
 
     count = 64
     with uncached():

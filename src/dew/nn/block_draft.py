@@ -225,7 +225,8 @@ class ContextStore(nn.Module):
                 store.write(keys, values, jnp.where(kept_here, places % size, -1))
         else:
             cache_variables(self, cursor(rows))
-        keys, values = store.read()
+        # A row's context to the slots its call reaches; a ring's places lie anywhere in it.
+        keys, values = store.read(cut=self.window is None)
         count = self.get_variable('cache', CURSOR)
         if self.window is None:
             places = jnp.broadcast_to(jnp.arange(keys.shape[1])[None], (rows, keys.shape[1]))

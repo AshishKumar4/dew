@@ -12,7 +12,6 @@ read, and `sparse_latent_attention` attends it without that mask.
 
 import dataclasses
 import functools
-import math
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -20,7 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import logical_spec, mesh_axes
+from dew.mesh import logical_spec
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -28,7 +27,7 @@ from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import decode_attention, generation, router
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.paged_entries import PagedEntries
+from dew.nn.paged_entries import PagedEntries, shards_are_groups
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
@@ -124,8 +123,7 @@ def _pool_on_shards(keys: PagedEntries, batch) -> tuple[PagedEntries, PagedEntri
     """A paged cache's `keys` as each shard of the rows a mesh lays on `batch` reads them, and their specs:
     where the shards are the pool's groups, each its own part of the pool, which its rows' tables name pages
     of; else the pool whole on each, the tables naming its pages."""
-    mesh = jax.sharding.get_abstract_mesh()
-    split = 1 < keys.groups == math.prod(mesh.shape[axis] for axis in mesh_axes(batch))
+    split = shards_are_groups(keys.groups, batch)
     held = keys.replace(groups=1) if split else keys.ungrouped()
     return held, held.replace(pool=P(batch if split else None, None, None), table=P(batch, None))
 

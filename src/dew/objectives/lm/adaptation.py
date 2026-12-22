@@ -59,7 +59,15 @@ from dew.nn.continuum import HeadTerms, LevelTerms, level_names
 from dew.nn.inputs import sequence_blocks
 from dew.nn.precision import at_least_fp32
 from dew.nn.projections import projection_groups
-from dew.nn.protocols import Bounded, CacheCapacity, Layered, ProjectionGroup, Serving, SteppedInContext
+from dew.nn.protocols import (
+    Bounded,
+    CacheCapacity,
+    Layered,
+    ProjectionGroup,
+    Serving,
+    SteppedInContext,
+    WorksBySlot,
+)
 from dew.nn.wrapping import DecoderHooks
 from dew.objectives.lm.chunked import ProbabilityWeights
 
@@ -839,6 +847,11 @@ class InContextDecoder(DecoderHooks):
     def split_prefill_refusal(self) -> str | None:
         """A prefix another request cached (`dew.nn.protocols.Serving`)."""
         return "a row's level steps with each token it reads, which a prefix another request cached does not"
+
+    @nn.nowrap
+    def works_by_slot(self, *, drafting: bool) -> bool:
+        """Whether `model`'s layers do (`dew.nn.protocols.WorksBySlot`)."""
+        return isinstance(self.model, WorksBySlot) and self.model.works_by_slot(drafting=drafting)
 
     def init_cache(self, batch_size: int, **fields):
         """Open `model`'s decode cache for `batch_size` rows as `model` opens it (`fields` its own: an

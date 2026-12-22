@@ -227,8 +227,9 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     from dew.nn.kernels.options import keeping, release
     from dew.telemetry.compiles import Compiles
     from dew.telemetry.instrumentation import compiled_memory
+    from dew.telemetry.room import admission
     from dew.training.ahead import stand_in_gpus
-    from dew.training.memory import admission, least_limit
+    from dew.training.memory import least_limit
 
     task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1, 16), rows=16))
     _, bodies, _ = full_window_requests(task, [f"Ticket {i}: is the site down?" for i in range(16)])
