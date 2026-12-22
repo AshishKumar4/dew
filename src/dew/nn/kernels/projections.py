@@ -1868,7 +1868,8 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         source = inputs.update(shape=(inputs.shape[0], weight.shape[-1]))
         with generation.probing():
             kernel = norm_swiglu.rms_kernel(norm.norm.implementation, source, norm.scale,
-                                             norm.norm.dtype or dtype, fp32_statistics=True)
+                                             norm.norm.dtype or dtype, fp32_statistics=True,
+                                             rime_allowed=False)
         if kernel != norm_swiglu.FUSED_NORM.name:
             # Only the row launch consumes a supplied total. The portable
             # norm forms its own reduction from the rounded projection.

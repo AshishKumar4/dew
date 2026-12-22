@@ -35,8 +35,9 @@ KERNELS = {ROUTER.choice: frozenset(kernel.name for kernel in ROUTER.kernels if 
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
 one each is held to: the fused router."""
 
-(KERNEL,) = KERNELS[ROUTER.choice]
-"""The router's kernel each cell holds to XLA's (`kernels.router.routed`)."""
+KERNEL = "fused"
+assert KERNEL in KERNELS[ROUTER.choice]
+"""The router's template kernel each cell holds to XLA's (`kernels.router.routed`)."""
 
 FEATURES = 64
 """The width of the tokens a cell routes."""

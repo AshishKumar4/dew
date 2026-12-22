@@ -29,8 +29,9 @@ KERNELS = {short_conv.CONV.choice: frozenset(kernel.name for kernel in short_con
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
 one each is held to: the recurrence template's conv."""
 
-(KERNEL,) = KERNELS[short_conv.CONV.choice]
-"""The conv's kernel each cell holds to XLA's: the recurrence template's (`short_conv.conv`)."""
+KERNEL = "pallas"
+assert KERNEL in KERNELS[short_conv.CONV.choice]
+"""The conv's template kernel each cell holds to XLA's (`short_conv.conv`)."""
 
 TRAINING_SEEDS = {(model, dtype, packed): 8 for model in CONV_SHAPES for dtype in ("bfloat16", "float32")
                   for packed in (False, True)}

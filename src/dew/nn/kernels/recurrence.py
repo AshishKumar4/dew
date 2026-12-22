@@ -881,7 +881,7 @@ def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
     from dew._rime import composites
 
     return (composites.rime_composites_supported()
-            and hooks.conv is None and hooks.output is None and operands.active is None
+            and hooks.conv is None and hooks.output is None
             and hooks.reads == 'after' and not hooks.own_weight and hooks.erase == 'tied'
             and not hooks.value_decay and hooks.ranks == 1 and hooks.turns == 0
             and hooks.substeps == 1 and hooks.coupled is None
@@ -902,7 +902,7 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     io_dtype = val_leaf.dtype
     work = jnp.float32
     query, key, value, _ = _prologue(hooks, given, work)
-    log_g, beta = log_gates(hooks, given, work)
+    log_g, beta = log_gates(hooks, given, work, local_operands.active)
     step_dtype = work if (hooks.l2norm or hooks.scale is not None) else io_dtype
     decay_tag = ("none" if hooks.decay == "none"
                  else "per_head" if hooks.decay == "scalar" else "per_key_dim")
@@ -919,6 +919,11 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
         query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
         local_operands.state, *extra, decay=decay_tag, delta_rule=hooks.delta,
         has_skip=hooks.skip, has_state_in=True, has_state_out=True, accurate=accurate)
+    if local_operands.active is not None:
+        active = jnp.asarray(local_operands.active, bool)
+        state_out = jnp.where(active.reshape(-1, *([1] * (state_out.ndim - 1))), state_out,
+                              local_operands.state)
+        out = jnp.where(active[:, None, None], out, jnp.zeros((), out.dtype))
     return out.astype(io_dtype if dtype is None else dtype), None, state_out
 
 

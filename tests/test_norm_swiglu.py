@@ -1054,7 +1054,8 @@ def test_a_packed_swiglu_splits_the_rows_left_after_an_explicit_split():
 
     mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 2, 2), ("data", "fsdp", "tensor"),
                 axis_types=(AxisType.Auto, AxisType.Auto, AxisType.Explicit))
-    with jax.set_mesh(mesh), generation.assumed("sm90"), tuning.seen() as seen:
+    with (jax.set_mesh(mesh), generation.assumed("sm90"),
+          generation.chosen(swiglu="pallas"), tuning.seen() as seen):
         placement = NamedSharding(mesh, PartitionSpec("tensor", None, None))
         pair = jax.ShapeDtypeStruct((4, 2, 256), jnp.bfloat16, sharding=placement)
         product = packed_gated_product("swiglu", axes=("activation_batch", "activation_mlp"))

@@ -31,8 +31,9 @@ KERNELS = {routed.ROUTED.choice: frozenset(kernel.name for kernel in routed.ROUT
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
 one each is held to: the rows' launches."""
 
-(KERNEL,) = KERNELS[routed.ROUTED.choice]
-"""The routed sums' kernel each cell holds to XLA's (`rows.gather_sum`, `rows.gather_dot`)."""
+KERNEL = "pallas"
+assert KERNEL in KERNELS[routed.ROUTED.choice]
+"""The routed sums' template kernel each cell holds to XLA's (`rows.gather_sum`, `rows.gather_dot`)."""
 
 TOKENS = 96
 """The tokens a cell routes."""

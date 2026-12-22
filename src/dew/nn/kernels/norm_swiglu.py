@@ -2441,12 +2441,14 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None, kernel: str
         lanes, mixing, rate, total = operands
         if (cotangent := _cotangent(cotangent)) is None:
             return tuple(jnp.zeros_like(each) for each in operands)
-        if kernel == 'rime':
-            return _rime_rows.rime_memory_blend_bwd(lanes, mixing, rate, total, cotangent)
         flat_lanes, flat_mixing, flat_rate, flat_total = laid(lanes, mixing, rate, total)
         flat = cotangent.reshape(flat_lanes.shape)
-        dlanes, dtotal = _BLEND_BACKWARD(flat_mixing, flat_rate, flat, size=size,
-                                         dtype=jnp.dtype(total.dtype).name, interpret=interpret)
+        if kernel == 'rime':
+            dlanes, dtotal = _rime_rows.rime_memory_blend_bwd(
+                flat_mixing, flat_rate, flat, size, lanes.dtype)
+        else:
+            dlanes, dtotal = _BLEND_BACKWARD(flat_mixing, flat_rate, flat, size=size,
+                                             dtype=jnp.dtype(total.dtype).name, interpret=interpret)
         # The matrix's and the rates' cotangents, sums over the features in fp32: each lane's cotangent
         # against every lane, and against the total less its mixed lanes, subtracted before the sum (a
         # difference of the two sums cancels).

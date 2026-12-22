@@ -26,7 +26,7 @@ ITERS, EPS = 10, 1e-6
 CHOICES = frozenset({"sinkhorn"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run
 `sinkhorn` `pallas` and every choice outside `CHOICES` at XLA."""
-KERNELS = {"sinkhorn": frozenset({"pallas"})}
+KERNELS = {"sinkhorn": frozenset({"pallas", "rime"})}
 """The kernels under test of each choice the cells run: the Sinkhorn kernel."""
 
 

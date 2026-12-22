@@ -22,7 +22,7 @@ LANES, ROWS = 4, (2, 37)
 CHOICES = frozenset({"memory_blend"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run
 `memory_blend` `pallas` and every choice outside `CHOICES` at XLA."""
-KERNELS = {"memory_blend": frozenset({"pallas"})}
+KERNELS = {"memory_blend": frozenset({"pallas", "rime"})}
 """The kernels under test of each choice the cells run: the memory blend's kernel."""
 
 

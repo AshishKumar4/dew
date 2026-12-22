@@ -564,13 +564,15 @@ def test_rime_composites_survive_checkify_and_round_pre_act():
 
 
 @COMPILES_ON_CPU
-def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
-    """Pipelined 4-layer bf16 `compile_ahead` on `MeshSpec(stage=2)` compiles plain & scanned."""
+@pytest.mark.mesh(devices=2)
+def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatch):
+    """Pipelined 4-layer bf16 `compile_ahead` on `MeshSpec(stage=2)` compiles plain & scanned,
+    emits Rime composites with backward parity when supported, and falls back cleanly otherwise."""
     import optax
     from model_support import TINY_DECODER
     from token_support import token_rows
 
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, norm_swiglu
     from dew.objectives.lm import LMObjective
     from dew.registry import models
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
@@ -581,10 +583,104 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
         "causal_transformer", vocab_size=96, **{**TINY_DECODER, "num_layers": 4, "dtype": "bfloat16"},
         num_kv_heads=2)
     batch = token_rows(96, 8, 17)
+    supported = composites.rime_composites_supported()
     for scan_mode in ("plain", "scanned"):
         trainer = Trainer(
             LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
             advanced=TrainerAdvanced(layout=Layout(min_shard=256)), microbatches=2)
-        with generation.chosen(layer_scan=scan_mode):
+        with generation.routes() as routes, generation.chosen(layer_scan=scan_mode):
             ahead = compile_ahead(trainer, batch)
         assert ahead.starts, scan_mode
+        selected = {(route.choice, route.kernel) for route in routes}
+        if supported:
+            assert ("rms_norm", "rime") in selected and ("swiglu", "rime") in selected, (
+                scan_mode, selected)
+        else:
+            assert not any(kernel == "rime" for _, kernel in selected), (scan_mode, selected)
+
+    if supported:
+        cpu_mesh = MeshSpec(stage=2).build(jax.devices("cpu")[:2])
+
+        def step_loss(variables):
+            logits = model.apply(variables, batch["input_ids"], train=False)
+            return jnp.mean(logits.astype(jnp.float32) ** 2)
+
+        with jax.set_mesh(cpu_mesh), generation.assumed("sm103"), generation.chosen(layer_scan="scanned"):
+            params = model.init(jax.random.key(0), batch["input_ids"], train=False)
+            rime_loss, rime_grads = jax.jit(jax.value_and_grad(step_loss))(params)
+        with jax.set_mesh(cpu_mesh), generation.assumed("sm103"), generation.chosen(
+            layer_scan="scanned", rms_norm="xla", swiglu="xla",
+        ):
+            ref_loss, ref_grads = jax.jit(jax.value_and_grad(step_loss))(params)
+        np.testing.assert_allclose(np.asarray(rime_loss), np.asarray(ref_loss), rtol=2e-2, atol=2e-2)
+        for got, want in zip(jax.tree.leaves(rime_grads), jax.tree.leaves(ref_grads), strict=True):
+            np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=3e-2, atol=3e-2)
+
+    # Without Rime XLA lowering, selectors keep Pallas without emitting Rime composites.
+    monkeypatch.setattr(composites, "rime_composites_supported", lambda: False)
+    with generation.assumed("sm103"):
+        x_spec = jax.ShapeDtypeStruct((4, 64), jnp.bfloat16)
+        w_spec = jax.ShapeDtypeStruct((64,), jnp.bfloat16)
+        assert norm_swiglu.rms_kernel("auto", x_spec, w_spec, jnp.bfloat16, True) == "pallas"
+        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec, jnp.bfloat16) == "pallas"
+
+
+def test_rime_supplied_total_fusion_decode_and_blend_contracts():
+    """Verify supplied-total norm fusion, unmasked and masked stepped decode reachability, and
+    shared memory-blend backward parity."""
+    from dew.nn import linear, pass_rules
+    from dew.nn.kernels import generation, norm_swiglu, recurrence
+
+    with generation.assumed("sm103"):
+        x_spec = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
+        w_spec = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
+        assert norm_swiglu.rms_kernel(
+            "auto", x_spec, w_spec, jnp.bfloat16, True, rime_allowed=False) == "pallas"
+
+    hooks = linear.STEP
+    batch_size, heads, key_dim, val_dim = 2, 2, 16, 16
+    prng = jax.random.key(42)
+    query = jax.random.normal(prng, (batch_size, heads, key_dim), jnp.bfloat16) * 0.2
+    key_t = jax.random.normal(jax.random.fold_in(prng, 1), (batch_size, heads, key_dim), jnp.bfloat16) * 0.2
+    value = jax.random.normal(jax.random.fold_in(prng, 2), (batch_size, heads, val_dim), jnp.bfloat16) * 0.2
+    state = jax.random.normal(
+        jax.random.fold_in(prng, 3), (batch_size, heads, key_dim, val_dim), jnp.float32) * 0.1
+    log_g = -jnp.abs(jax.random.normal(jax.random.fold_in(prng, 4), (batch_size, heads), jnp.float32)) * 0.2
+    beta = jax.nn.sigmoid(jax.random.normal(jax.random.fold_in(prng, 5), (batch_size, heads), jnp.float32))
+    mask = jnp.asarray([True, False], dtype=jnp.bool_)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
+    with jax.set_mesh(mesh), generation.assumed("sm103"):
+        for active in (None, mask):
+            lowered = jax.jit(
+                lambda state_in, query_in, key_in, val_in, decay_in, write_in, act=active: (
+                    linear.stepped_per_shard(
+                        hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
+            ).lower(state, query, key_t, value, log_g, beta)
+            if composites.rime_composites_supported():
+                assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
+            got_out, got_state = linear.stepped_per_shard(
+                hooks, state, query, key_t, value, log_g, beta, active)
+            ref_out, _, ref_state = recurrence.step_reference(
+                hooks,
+                recurrence.Step(
+                    state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta, active=active))
+            np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=2e-2, atol=2e-2)
+            np.testing.assert_allclose(np.asarray(got_state), np.asarray(ref_state), rtol=2e-2, atol=2e-2)
+            if active is not None:
+                np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
+                np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
+
+    lanes = jax.random.normal(jax.random.fold_in(prng, 6), (4, 2, 8, 32), jnp.bfloat16)
+    mixing = jax.nn.softmax(
+        jax.random.normal(jax.random.fold_in(prng, 7), (2, 8, 4, 4), jnp.float32), axis=-1)
+    rate = jax.nn.sigmoid(jax.random.normal(jax.random.fold_in(prng, 8), (2, 8, 4), jnp.float32))
+    total = jax.random.normal(jax.random.fold_in(prng, 9), (2, 8, 32), jnp.bfloat16)
+    cotangent = jax.random.normal(jax.random.fold_in(prng, 10), lanes.shape, jnp.bfloat16)
+    out_r, pull_r = jax.vjp(
+        lambda lanes_in, mix_in, rate_in, total_in: norm_swiglu.memory_blend(
+            lanes_in, mix_in, rate_in, total_in, pass_rules.mixed_lanes, kernel="rime"),
+        lanes, mixing, rate, total)
+    out_x, pull_x = jax.vjp(pass_rules.mixed_lanes, lanes, mixing, rate, total)
+    np.testing.assert_allclose(np.asarray(out_r), np.asarray(out_x), rtol=2e-2, atol=2e-2)
+    for got, want in zip(pull_r(cotangent), pull_x(cotangent), strict=True):
+        np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=3e-2, atol=3e-2)

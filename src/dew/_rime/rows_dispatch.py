@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import math
 from collections.abc import Callable
 from typing import Protocol
@@ -14,7 +13,6 @@ from dew._rime import composites
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT
 from dew.nn.kernels.selection import Kernel, Requirement
-from dew.nn.precision import EXACT_FLOAT32
 
 
 class _NormSpec(Protocol):
@@ -226,24 +224,13 @@ def rime_memory_blend_fwd(lanes: jax.Array, mixing: jax.Array, rate: jax.Array,
     return out.reshape(rows_n, size, width).transpose(1, 0, 2).reshape(lanes.shape)
 
 
-def rime_memory_blend_bwd(lanes: jax.Array, mixing: jax.Array, rate: jax.Array,
-                          total: jax.Array, cotangent: jax.Array) -> tuple[jax.Array, ...]:
-    """Run same-dtype cross-pass memory blend backward via `rime.mhc_stream_mix`."""
-    size, width = lanes.shape[0], total.shape[-1]
-    rows_n = math.prod(total.shape[:-1])
-    flat_lanes = lanes.reshape(size, rows_n, width)
-    flat_mixing = mixing.reshape(rows_n, size * size).astype(jnp.float32)
-    flat_rate = rate.reshape(rows_n, size).astype(jnp.float32)
-    flat_total = total.reshape(rows_n, width)
-    flat = cotangent.reshape(size, rows_n, width)
-    row_cot = flat.transpose(1, 0, 2).reshape(rows_n, size * width).astype(lanes.dtype)
+def rime_memory_blend_bwd(flat_mixing: jax.Array, flat_rate: jax.Array, flat_cot: jax.Array,
+                          size: int, dtype) -> tuple[jax.Array, jax.Array]:
+    """Run same-dtype cross-pass memory blend backward `(dlanes, dtotal)` via `rime.mhc_stream_mix`."""
+    rows_n, width = flat_cot.shape[1], flat_cot.shape[2]
+    row_cot = flat_cot.transpose(1, 0, 2).reshape(rows_n, size * width).astype(dtype)
     dlanes_row, dtotal_row = composites.mhc_stream_mix(
-        row_cot, flat_mixing, flat_rate, kind="memory_blend", streams=size, backward=True)
+        row_cot, flat_mixing.astype(jnp.float32), flat_rate.astype(jnp.float32),
+        kind="memory_blend", streams=size, backward=True)
     dlanes = dlanes_row.reshape(rows_n, size, width).transpose(1, 0, 2)
-    wide = functools.partial(jnp.einsum, precision=EXACT_FLOAT32, preferred_element_type=jnp.float32)
-    matrices = flat_mixing.reshape(rows_n, size, size)
-    dmixing = (1 - flat_rate)[..., None] * wide("itd,jtd->tij", flat, flat_lanes)
-    mixed = wide("tij,jtd->itd", matrices, flat_lanes)
-    drate = wide("itd,itd->ti", flat, flat_total.astype(jnp.float32)[None] - mixed)
-    return (dlanes.reshape(lanes.shape), dmixing.reshape(mixing.shape), drate.reshape(rate.shape),
-            dtotal_row.reshape(total.shape))
+    return dlanes, dtotal_row.reshape(rows_n, width)
