@@ -66,6 +66,14 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     kept = ci.reusable("3.12", both, common, {}, impact=impact)
     assert list(kept) == [(mem_file, "")]
     assert impact["placement_deferred"] == [f"3.12:{cpu_file}"]
+    # Rows enough for several processes, each forked with this one's names as they stand, say the same.
+    said: list = []
+    for each_at_once in (ci.planning.EACH_AT_ONCE, 1):
+        monkeypatch.setattr(ci.planning, "EACH_AT_ONCE", each_at_once)
+        missed, changed, impact = {}, {}, {}
+        found = ci.reusable("3.12", both, common, missed, changed, impact=impact)
+        said.append((found, missed, changed, impact))
+    assert said[0] == said[1] and said[1][0] == kept and said[1][1]
     held_cls, held_key = kept[(mem_file, "")].split(":", 1)
     assert ci.reused("3.12", mem_file, "", common, kept=(held_cls, held_key)) is not None
     # A genuine memory limit change must still miss both planner reuse and kept-token validation.
