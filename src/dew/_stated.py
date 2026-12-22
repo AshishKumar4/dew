@@ -1277,12 +1277,6 @@ def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed
     return digest
 
 
-def met_again(value, walking: tuple[int, ...]) -> JSON:
-    """A container met again on `walking` (retained for `dew.data.plan` until its walker migrates)."""
-    return ["again", f"{type(value).__module__}.{type(value).__qualname__}",
-            len(walking) - walking.index(id(value))]
-
-
 def tree_shape(tree, at: str, again: Callable[..., JSON]) -> JSON:
     """A tree's structure node by node (retained for `dew.objectives.drawn.held_signature`)."""
     node = tree.node_data()

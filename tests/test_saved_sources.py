@@ -528,18 +528,32 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     assert task.weights.step == 2 and task.processor is not None
 
 
+@pytest.fixture(scope="module")
+@attending("xla")
+def saved_chat_run(tmp_path_factory):
+    """A chat-format decision run (`joint_flags`), trained and saved: its root, its config, its directory
+    and its state, trained once a process: its export and the run continuing it share a group, and the run
+    drawing a new head takes its own (row 17104: one test doing all of it took 509 s cold, past its group's
+    480 s)."""
+    root = tmp_path_factory.mktemp("saved-chat")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+        first = DecisionRunConfig.cli(joint_flags(), default=decision(root, drawn=False))
+        state, _ = trained(first, root, "first", trainer={"checkpoint_final": True})
+    return root, first, root / "runs" / "first", state
+
+
 @attending("xla")
 @pytest.mark.mesh(devices=8)
-def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(tmp_path, monkeypatch):
+@pytest.mark.shared_setup("saved_chat_run")
+def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(saved_chat_run, tmp_path, monkeypatch):
     """Both exports serve the original probabilities."""
     from dew._cli.main import main
     from dew.decision import Choice, Decide
     from dew.decision.sources import PretrainedDecision
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    first = DecisionRunConfig.cli(joint_flags(), default=decision(tmp_path, drawn=False))
-    trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
-    source = tmp_path / "runs" / "first"
+    source = saved_chat_run[2]
     team = {"team": Choice("Which team?", TEAM)}
     task = Decide.from_run(str(source))
     assert main(["export", str(source), str(tmp_path / "exported")]) == 0
@@ -554,29 +568,25 @@ def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(tmp_path, 
             np.testing.assert_array_equal(reloaded(text, team)["team"].probabilities, probabilities)
 
 
-@pytest.fixture(scope="module")
 @attending("xla")
-def saved_chat_run(tmp_path_factory):
-    """A chat-format decision run (`joint_flags`), trained and saved: its root, its config, its directory
-    and its state, trained once a process for the runs its cells start from it, which no mark keeps in one
-    group, so each fits its own (row 17104: one test training it, exporting it and starting both runs from
-    it took 509 s cold, past its group's 480 s)."""
-    root = tmp_path_factory.mktemp("saved-chat")
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("XDG_CACHE_HOME", str(root / "cache"))
-        first = DecisionRunConfig.cli(joint_flags(), default=decision(root, drawn=False))
-        state, _ = trained(first, root, "first", trainer={"checkpoint_final": True})
-    return root, first, root / "runs" / "first", state
+@pytest.mark.mesh(devices=8)
+@pytest.mark.shared_setup("saved_chat_run")
+def test_a_run_from_a_saved_chat_format_decision_run_loads_its_head(saved_chat_run, monkeypatch):
+    """A continuation of a saved chat-format decision run loads its head and its backbone."""
+    started_from_a_chat_run(saved_chat_run, monkeypatch, "inherited")
 
 
 @attending("xla")
 @pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize("name", ["inherited", "fresh"])
-def test_a_run_from_a_saved_chat_format_decision_run_loads_its_head_or_draws_a_new_one(saved_chat_run,
-                                                                                      monkeypatch, name):
-    """From a saved chat-format decision run a continuation loads its head; a run requesting a new head
-    instead loads its backbone and draws that head just as over the base. Each trains a step, records the
-    run it started from, and answers."""
+def test_a_run_from_a_saved_chat_format_decision_run_draws_a_new_head(saved_chat_run, monkeypatch):
+    """A run from a saved chat-format decision run requesting a new head loads its backbone and draws that
+    head just as over the base."""
+    started_from_a_chat_run(saved_chat_run, monkeypatch, "fresh")
+
+
+def started_from_a_chat_run(saved_chat_run, monkeypatch, name: str) -> None:
+    """A run `name` started from the saved chat run, its head the saved one's where "inherited": it trains a
+    step, records the run it started from, and answers."""
     from dew.decision import Choice, Decide
 
     root, first, source, state = saved_chat_run
@@ -1093,7 +1103,9 @@ def test_a_source_takes_a_model_holding_a_field_no_record_writes_in_its_place():
     assert taken.model is replaced and taken.adapter is None
 
 
-def test_a_source_held_packed_takes_a_looped_model_in_its_place(tmp_path, monkeypatch):
+@pytest.mark.mesh(devices=8)
+@pytest.mark.shared_setup("saved_decision_run")
+def test_a_source_held_packed_takes_a_looped_model_in_its_place(tmp_path, monkeypatch, saved_decision_run):
     """A saved decision run's backbone held as it serves (`Pretrained.packed`: its projections packed,
     `qkv_proj`, `gate_up_proj`) takes a model looping its layers in its place (`with_model`, as a run that
     states a loop on a saved run starts): the source is read as training reads it, the model's own tree
@@ -1106,9 +1118,8 @@ def test_a_source_held_packed_takes_a_looped_model_in_its_place(tmp_path, monkey
     from dew.nn.backbones.decoder_stack import Loop
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    first = dataclasses.replace(decision(tmp_path, drawn=False), calibrate=False)
-    trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
-    loaded = Pretrained.load(str(tmp_path / "runs" / "first"))
+    _, source = saved_decision_run
+    loaded = Pretrained.load(str(source))
     served = loaded.packed()
     held = {"/".join(path) for path in flatten_dict(dict(served.variables["params"]))}
     assert any("qkv_proj" in name or "gate_up_proj" in name for name in held), sorted(held)[:8]
