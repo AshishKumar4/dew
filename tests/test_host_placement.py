@@ -34,6 +34,7 @@ import pytest
 from affine_run import BATCH, Counting, Features, Spread, val_batches
 from flax import linen as nn
 from generation_support import COMPILES_ON_CPU
+from jax.core import ShapedArray
 from model_support import attending, float64_twin
 from placement_parity import layouts_agree, x64
 from process_support import run_pool
@@ -461,7 +462,8 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     from flax.traverse_util import flatten_dict
 
     model, variables, hosted, tables = looked_up_model(kind)
-    entries = min(flatten_dict(variables["params"])[table].size for table in tables)
+    weights = flatten_dict(variables["params"])
+    entries = min(np.size(weights[table]) for table in tables)
     greedy = Sampling(temperature=0.0)
     resident, served = (Server.from_task(TextGeneration(model, held, sampling=greedy), slots=2, capacity=32)
                         for held in (variables, hosted))
@@ -486,7 +488,7 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     traced = jax.make_jaxpr(model.apply)(hosted, tokens)
     moved = [eq.outvars[0].aval for eq in programs.equations(traced.jaxpr)
              if eq.primitive.name == "device_put"]
-    crossed = [aval.size for aval in moved if isinstance(aval, jax.core.ShapedArray)
+    crossed = [aval.size for aval in moved if isinstance(aval, ShapedArray)
                and aval.memory_space is jax.memory.Space.Device]
     assert crossed and max(crossed) < entries, crossed
 

@@ -67,7 +67,7 @@ def streams(args) -> dict:
     """What each of two threads of a rank hears in `--steps` agreements, the main thread's and one agreeing
     apart (`agreeing_apart`) beside it, the threads meeting their rounds in the other order on each rank:
     rank 0's main thread waits until the other waits at a round, and rank 1's other until the main one
-    does."""
+    does or, where its peer was there first and its wait too short to see, has met it."""
     import threading
     import time
     from concurrent.futures import ThreadPoolExecutor
@@ -82,13 +82,14 @@ def streams(args) -> dict:
         while thread not in _coordination._waiting and not done():
             time.sleep(0.001)
 
+    heard: dict[str, list] = {"main": [], "beside": []}
+
     def apart(step: int) -> list:
         if rank == 1:
-            met(main)
+            met(main, lambda: len(heard["main"]) > step)
         with _coordination.agreeing_apart("beside"):
             return _coordination.from_every_process(["beside", rank, step])
 
-    heard: dict[str, list] = {"main": [], "beside": []}
     with ThreadPoolExecutor(1) as pool:
         other = pool.submit(threading.get_ident).result()
         for step in range(args.steps):

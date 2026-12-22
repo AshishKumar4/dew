@@ -305,6 +305,8 @@ def agreement_patience(seconds: float) -> None:
 
 _agreements: collections.defaultdict[str | None, Iterator[int]] = collections.defaultdict(itertools.count)
 """The rounds each stream of agreements has met at (`_round`), the pool's own (None) and each named one."""
+
+
 class _Stream(threading.local):
     """The stream a thread agrees in (`agreeing_apart`), None the pool's own."""
 
