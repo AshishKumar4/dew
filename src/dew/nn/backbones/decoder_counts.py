@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ..attention_residuals import DepthAttention
-from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from ..expert_parameters import expert_kernel
+from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from ..gemma3n import AltUpLayer
 from ..hyper_connections import stream_head
 from ..norms import NormSite

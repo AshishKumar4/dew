@@ -972,7 +972,7 @@ class _Bound:
             bank, experts = _node(variables, path), self.slices.get(path)
             stored, row = ((bank, layout.expert_index) if experts is None else
                            (_node(variables, (*path[:-1], KEPT_EXPERTS)), experts.index(layout.expert_index)))
-            _insert(held, path, _expert_matrix(stored, row, bank.dtype))
+            _insert(held, path, _expert_matrix(stored, row, bank))
         return dataclasses.replace(layout, expert_index=None).export(held)
 
     def composed(self, variables: Variables) -> Variables:
@@ -1207,19 +1207,23 @@ def _kept_slices(module: nn.Module, stacked, slices: tuple[int, ...], axes: Logi
     table's `[parts, rows, features]`) that train whole beside it (`KEPT_EXPERTS`), over `axes`: a leaf of
     their own, drawn as the leaf's own rows, which the module's call reads in their place."""
     def drawn(_key, *_):
-        whole = stacked.stack[stacked.layer] if isinstance(stacked, Layered) else stacked
+        whole = stacked
+        if isinstance(stacked, Layered):
+            assert isinstance(stacked.stack, jax.Array), "an adapter keeps no expert of a packed bank"
+            whole = stacked.stack[stacked.layer]
         return whole[jnp.asarray(slices)]
 
     module.param(KEPT_EXPERTS, declared(drawn, axes))
 
 
-def _expert_matrix(bank, expert: int, dtype) -> Deferred:
-    """A bank's `expert`, its matrix alone in `dtype`, read home only as an export writes it."""
+def _expert_matrix(stored, row: int, bank) -> Deferred:
+    """The matrix `stored` (a `bank` itself, or its trained experts) holds at `row`, alone and in the bank's
+    dtype, read home only as an export writes it."""
     def built() -> np.ndarray:
-        held = bank if isinstance(bank, np.ndarray | jax.Array | StoredRow) else np.asarray(bank)
-        return read_home(held[expert])
+        held = stored if isinstance(stored, np.ndarray | jax.Array | StoredRow) else np.asarray(stored)
+        return read_home(held[row])
 
-    return Deferred(tuple(bank.shape[1:]), dtype, built)
+    return Deferred(tuple(stored.shape[1:]), bank.dtype, built)
 
 
 def _with_experts(kernel, kept, experts: tuple[int, ...]) -> jax.Array | Deferred:
