@@ -371,12 +371,15 @@ def test_a_grouped_call_of_a_bank_neither_a_matrix_a_group_nor_shared_is_refused
         assert not found, (bank, found)
 
 
-def test_a_shared_matrixs_kernel_gradient_keeps_a_prologue_of_rows_on_its_launch():
+@pytest.mark.parametrize("stored", ["n-major", "k-major"])
+def test_a_shared_matrixs_kernel_gradient_keeps_a_prologue_of_rows_on_its_launch(stored):
     """A grouped call of three groups sharing one matrix (`shares_matrix`) whose rows a prologue forms from
     sides of rows and depths alone (a SwiGLU of the gate's and up's products, a gated MLP's down projection),
     its gradient one column tile on an H100 (`_prologue_keeps_launch`'s fused geometry): the kernel gradient
-    one launch over the routed group taking the prologue, the rows formed in it rather than in XLA first; a
+    one launch over the routed group taking the prologue, the rows formed in it rather than in XLA first,
+    the matrix stored either way (row 19471's review: stored transposed, its rows were formed first); a
     group's side (none here) alone would ask them formed (row 17847)."""
+    transposed = stored == "k-major"
     rows, depth, width = 1024, 512, 64
     sizes = np.asarray([256, 256, 512], np.int32)
 
@@ -387,14 +390,14 @@ def test_a_shared_matrixs_kernel_gradient_keeps_a_prologue_of_rows_on_its_launch
         def call(gate, up, matrix):
             with generation.chosen(grouped_matmul="mosaic"):
                 return gemm.gemm(gate, matrix, sizes, prologue=Hook(gated, (Side(up, ("rows", "depth")),)),
-                                 out_dtype=jnp.bfloat16)
+                                 out_dtype=jnp.bfloat16, transpose_rhs=transposed)
         out, pull = jax.vjp(call, gate, up, matrix)
         return out, *pull(cotangent)
 
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     with generation.assumed("sm90"), tuning.seen() as launched:
-        jax.eval_shape(stepped, bf16((rows, depth)), bf16((rows, depth)), bf16((1, depth, width)),
-                       bf16((rows, width)))
+        jax.eval_shape(stepped, bf16((rows, depth)), bf16((rows, depth)),
+                       bf16((1, width, depth) if transposed else (1, depth, width)), bf16((rows, width)))
     gradients = [each.arguments.arguments for each in launched
                  if isinstance(each.op, grouped_matmul.MosaicTgmm)]
     assert gradients and all(call["sizes"].shape == (1,) for call in gradients), launched
