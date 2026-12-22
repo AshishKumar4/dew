@@ -1636,8 +1636,8 @@ def decode_specs(shape: tuple[int, ...], *, paged: bool, split: bool = False, st
     `(query, key, value, lengths, table, starts?, sinks?, *held)`, and its output's: the query `[rows,
     heads, D]` by its logical axes (`DECODE_QUERY`), a pool its key heads, and where it is `split` with the
     rows (`shards_are_groups`) its pages (a dense cache `[rows, capacity, heads, D]` its rows and heads),
-    lengths, table and starts their rows, the sinks their heads, and the `held` arrays laid as a pool's scales (`[KV, P, page]`, a dense cache's `[rows, heads, capacity]`); the
-    query's `shape`."""
+    lengths, table and starts their rows, the sinks their heads, and the `held` arrays laid as a pool's
+    scales (`[KV, P, page]`, a dense cache's `[rows, heads, capacity]`); the query's `shape`."""
     queries = logical_spec(DECODE_QUERY, shape)
     # A spec leaves off trailing whole dimensions.
     rows, heads = (*queries, None, None)[:2]
