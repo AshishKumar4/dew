@@ -754,6 +754,16 @@ def _entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.A
     return owning // size, (owning % size) // per
 
 
+def whole_pool_table(table: jax.Array, pages: int, groups: int) -> jax.Array:
+    """A grouped pool's `table` `[rows, pages a row]` indexing its `pages` whole: each group's rows' pages
+    past the start of the group's part (`grouped`); an ungrouped pool's as it is."""
+    if groups == 1:
+        return table
+    rows = table.shape[0]
+    starts = jnp.arange(rows, dtype=table.dtype) // (rows // groups) * (pages // groups)
+    return table + starts[:, None]
+
+
 class PagedEntries(struct.PyTreeNode):
     """A paged slot leaf's entries where they lie (`KVStore.paged_entries`): its pool `[pages, entries a page,
     *shape]` and each row's `table` `[rows, pages a row]`, which names its pages within its group's part of
@@ -776,11 +786,7 @@ class PagedEntries(struct.PyTreeNode):
 
     def ungrouped(self) -> PagedEntries:
         """The same entries, each row's table naming its pages in the whole pool."""
-        if self.groups == 1:
-            return self
-        rows, part = self.table.shape[0], self.pool.shape[0] // self.groups
-        starts = jnp.arange(rows, dtype=self.table.dtype) // (rows // self.groups) * part
-        return self.replace(table=self.table + starts[:, None], groups=1)
+        return self.replace(table=whole_pool_table(self.table, self.pool.shape[0], self.groups), groups=1)
 
     def at(self, entries: jax.Array) -> jax.Array:
         """Each row's `entries` `[rows, K]` alone, `[rows, K, *shape]`."""
@@ -1591,15 +1597,9 @@ class KVStore:
                                        table=table, scales=scales)
 
     def _absolute(self, table: jax.Array) -> jax.Array:
-        """A grouped pool's table `[rows, pages a row]` indexing the whole pool: each group's rows' pages
-        past the start of the group's part (`grouped`), as a kernel over one pool reads them; an ungrouped
-        pool's as it is."""
-        groups = self.layout.groups
-        if groups == 1:
-            return table
-        part = self._get(self.payloads[0][0]).shape[1] // groups
-        starts = jnp.arange(table.shape[0], dtype=table.dtype) // (table.shape[0] // groups) * part
-        return table + starts[:, None]
+        """The store's `table` indexing its whole pool, as a kernel over one pool reads it
+        (`whole_pool_table`)."""
+        return whole_pool_table(table, self._get(self.payloads[0][0]).shape[1], self.layout.groups)
 
     def _gathered(self, pool: jax.Array) -> jax.Array:
         """Every row's slots of `pool` `[heads, pages, page_size, ...]`, as `[rows, capacity, heads, ...]`."""

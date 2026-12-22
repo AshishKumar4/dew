@@ -125,7 +125,7 @@ def _pool_on_shards(keys: PagedEntries, batch) -> tuple[PagedEntries, PagedEntri
     where the shards are the pool's groups, each its own part of the pool, which its rows' tables name pages
     of; else the pool whole on each, the tables naming its pages."""
     mesh = jax.sharding.get_abstract_mesh()
-    split = math.prod(mesh.shape[axis] for axis in mesh_axes(batch)) == keys.groups
+    split = 1 < keys.groups == math.prod(mesh.shape[axis] for axis in mesh_axes(batch))
     held = keys.replace(groups=1) if split else keys.ungrouped()
     return held, held.replace(pool=P(batch if split else None, None, None), table=P(batch, None))
 
