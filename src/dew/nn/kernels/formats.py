@@ -1174,7 +1174,7 @@ class CodedRows:
 
     def decoded(self) -> jax.Array:
         """The table in float32: each code times its row's scale."""
-        return self.codes.astype(jnp.float32) * self.scales.astype(jnp.float32)
+        return jnp.asarray(self.codes, jnp.float32) * jnp.asarray(self.scales, jnp.float32)
 
 
 @jax.tree_util.register_dataclass
