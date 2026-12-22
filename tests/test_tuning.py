@@ -2147,7 +2147,7 @@ def test_a_thread_reads_the_picks_its_own_stream_settled():
     from dew._coordination import agreeing_apart
 
     with generation.assumed("sm80"), tuning.reading(), tuning.seen() as found:
-        step().lower(*_shapes(15))
+        jax.make_jaxpr(step())(*_shapes(15))
         observed, pick = next((observed, held) for observed in found
                               for config in observed.keyed.autotuning_configs
                               if (held := tuning_run._usable(tuning.Timings({config: tokamax.BenchmarkData(
