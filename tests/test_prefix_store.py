@@ -331,8 +331,8 @@ def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
 
 
 def test_a_store_of_one_entry_holds_the_last_one_written(tmp_path):
-    """A store with room for one entry and a little more: each entry written takes the place of the one before,
-    and is not itself what gives way."""
+    """A store with room for one entry and a little more: each entry written takes the place of the one
+    before, and is not itself what gives way."""
     shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
     store = PrefixStore(tmp_path, 4 * 4 + 4 + 1, room=8)
     store.use(store.opening("0" * 32, shapes))
