@@ -1254,6 +1254,10 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     streaming = not periodic and any('streaming' in run.variables for run in runs)
     if streaming and train:
         raise ValueError("disk streaming is inference-only")
+    if streaming and prior_bank is not None:
+        raise LayoutRefused("a looped pass reads the bank its pass before left in every layer, which a stack "
+                            "streamed from disk reads none of: run the loop's layers resident or from host "
+                            "banks")
     fetching = not periodic and (streaming or banked or any(weights_on_host(run.variables) for run in runs))
     if not fetching or train or prior_bank is not None:
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
