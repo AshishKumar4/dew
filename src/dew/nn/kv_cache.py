@@ -1276,8 +1276,7 @@ class KVStore:
         held = self._get(name)
         if self.layout.page_size is None:
             return _at_rows(held, at, rows)[..., 0]
-        size = self.layout.page_size
-        return held[0, jnp.take_along_axis(self._tables(rows), at // size, axis=1), at % size]
+        return held[0, *self._paged_at(at, rows)]
 
     def put_entries(self, name: str, values: jax.Array, entries: jax.Array, rows: jax.Array | None = None
                     ) -> None:
@@ -1350,6 +1349,13 @@ class KVStore:
         table = self._absolute(self._table())
         return table if rows is None else table[rows]
 
+    def _paged_at(self, slots: jax.Array, rows: jax.Array | None) -> tuple[jax.Array, jax.Array]:
+        """The pool's pages holding each row's `slots` `[rows, K]`, through its table (`_tables`), and the
+        slots' places in them."""
+        size = self.layout.page_size
+        assert size is not None, "only a paged store keeps a table"
+        return jnp.take_along_axis(self._tables(rows), slots // size, axis=1), slots % size
+
     def _gathered_slots(self, name: str, scale_name: str, slots: jax.Array, rows: jax.Array | None
                         ) -> jax.Array:
         """Payload `name` at each row's `slots`, `[rows, K, heads, dim]` in the cache's dtype (`gather`)."""
@@ -1361,11 +1367,10 @@ class KVStore:
             # indexed axes leading (`[rows, K, heads]`).
             scale = None if scale is None else scale[_row_index(slots, rows), :, slots]
         else:
-            size = self.layout.page_size
-            page = jnp.take_along_axis(self._tables(rows), slots // size, axis=1)
+            page, within = self._paged_at(slots, rows)
             # The pool's heads lead (`[heads, pages, page_size, dim]`): each row's slots' heads.
-            stored = jnp.moveaxis(stored[:, page, slots % size], 0, 2)
-            scale = None if scale is None else jnp.moveaxis(scale[:, page, slots % size], 0, 2)
+            stored = jnp.moveaxis(stored[:, page, within], 0, 2)
+            scale = None if scale is None else jnp.moveaxis(scale[:, page, within], 0, 2)
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
     def write_tokens(self, key: jax.Array, value: jax.Array, rows: jax.Array, positions: jax.Array,
@@ -1492,18 +1497,20 @@ class KVStore:
         return gather_pages(pool, self._table(), self.layout.groups)
 
     def case(self, query: jax.Array, *, softcap: float | None, arithmetic: bool, named: str,
-             windowed: bool = False, sinks: bool = False) -> PagedCase:
+             windowed: bool = False, sinks: bool = False, kept: int | None = None) -> PagedCase:
         """The `PagedCase` of a decode step's query `[rows, heads, head_dim]` over this pool, its values as
         wide as the pool stores them (`_value_width`), under the layer's `softcap`, its reference-only
         `arithmetic` (`dew.nn.attention.reference_only`) and its `AttentionImpl`, `named`; a `windowed`
-        step reads each row from its window's first key; a layer with `sinks` has attention sinks."""
+        step reads each row from its window's first key; a layer with `sinks` has attention sinks. A query
+        reading `kept` slots of its own (`decode`'s `at`) reads the pool in pages of one."""
         return PagedCase(heads=query.shape[-2], kv_heads=self.kv_heads, head_dim=self.head_dim,
                          value_dim=self._value_width(), dtype=jnp.dtype(query.dtype),
                          pool=jnp.dtype(self.dtype),
-                         page_size=self.layout.page_size, quantized=self.layout.quantized,
+                         page_size=self.layout.page_size if kept is None else 1,
+                         quantized=self.layout.quantized,
                          groups=self.layout.groups, head_shards=_head_shards(query), softcap=softcap,
                          arithmetic=arithmetic, named=named, rows=query.shape[0], queries=1,
-                         keys=self._slots(), windowed=windowed, sinks=sinks)
+                         keys=self._slots() if kept is None else kept, windowed=windowed, sinks=sinks)
 
     def paged_kernel(
         self, query: jax.Array, *, softcap: float | None, arithmetic: bool, named: str,
@@ -1517,12 +1524,12 @@ class KVStore:
 
     def paged_route(
         self, query: jax.Array, *, softcap: float | None, arithmetic: bool, named: str,
-        windowed: bool = False, sinks: bool = False,
+        windowed: bool = False, sinks: bool = False, kept: int | None = None,
     ) -> Route:
         """`paged_kernel`'s route, reported nowhere (`selection.decided`): a step's decision read ahead of
         it, which the step then runs and reports (`generation.published`)."""
         return decided(PAGED, self.case(query, softcap=softcap, arithmetic=arithmetic, named=named,
-                                        windowed=windowed, sinks=sinks))
+                                        windowed=windowed, sinks=sinks, kept=kept))
 
     @staticmethod
     def paged_of(route: Route) -> PagedKernel | None:
@@ -1541,10 +1548,15 @@ class KVStore:
 
     def decode(self, query: jax.Array, lengths: jax.Array, kernel: PagedKernel,
                softcap: float | None, starts: jax.Array | None = None,
-               sinks: jax.Array | None = None) -> jax.Array:
+               sinks: jax.Array | None = None, at: jax.Array | None = None) -> jax.Array:
         """Attend one query per row `[rows, heads, head_dim]` to the first `lengths` slots of that row,
         from `starts` `[rows]` where given (a window's first slot, which the GPU's kernel reads), with
         `sinks` `[heads]` where the layer has them (the GPU's kernel applies them).
+
+        Given `at` `[rows, S, K]`, each row has S queries (`query` and `lengths` `[rows * S, ...]`), each of
+        its own keys: the first `lengths` of its slots `at`, in their order (a sparse layer's kept keys,
+        `dew.nn.qsa.decode_slots`). The kernel reads a paged pool as pages of one slot then, the slots'
+        own places its table, so no kept key is copied out and a query of few reads few.
 
         Decode runs the paged `kernel` the step's selection gave it (`paged_kernel`: the device's, or the
         attention template's decode where the GPU's refuses the pool). The TPU kernel does not scale
@@ -1586,7 +1598,16 @@ class KVStore:
         scales = (tuple(self._get(scale) for _, scale in self.payloads) * 2)[:2] if dequantizes else ()
         paged = self.layout.page_size is not None
         # A dense cache's rows its own, no table: its row indices stand in for one (unread).
-        table = self._absolute(self._table()) if paged else jnp.zeros((query.shape[0], 0), jnp.int32)
+        if at is None:
+            table = self._absolute(self._table()) if paged else jnp.zeros((query.shape[0], 0), jnp.int32)
+        else:
+            size = self.layout.page_size
+            assert size is not None, "a compact cache's own slots are read by their gathered copy"
+            page, within = self._paged_at(at.reshape(at.shape[0], -1), None)
+            table = (page * size + within).reshape(query.shape[0], at.shape[-1])
+            # `[heads, pages, page_size, ...]` as `[heads, slots, 1, ...]`, the scales alike.
+            pools, scales = ([leaf.reshape(leaf.shape[0], -1, 1, *leaf.shape[3:]) for leaf in leaves]
+                             for leaves in (pools, scales))
         arrays = (query, pools[0], pools[-1], lengths, table, *given, *sunk, *scales)
         specs, queries = decode_specs(query.shape, paged=paged, starts=bool(given), sinks=bool(sunk),
                                       held=len(scales))
@@ -1628,7 +1649,8 @@ def _rule_owned() -> bool:
 class PagedCase:
     """A decode step over a paged pool as the paged selector reads it (`PAGED`, `KVStore.case`): the
     query's `heads` over the pool's `kv_heads`, `head_dim` wide with values `value_dim` wide; the
-    query's `dtype` and the `pool`'s; its `page_size` (None for a compact cache), the format it is
+    query's `dtype` and the `pool`'s; its `page_size` (None for a compact cache, 1 where each query reads
+    slots of its own, `KVStore.decode`'s `at`), the format it is
     `quantized` in (None for none), its `groups`; how many ways a mesh splits the query heads
     (`head_shards`); the layer's `softcap`; whether its arithmetic is the reference path's alone
     (`arithmetic`); the `AttentionImpl` it `named`; its `rows`, each one's `queries` and the `keys` each
@@ -1781,6 +1803,9 @@ TPU_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
     Requirement('capability', lambda case: generation.backend() == 'tpu',
                 "the paged attention kernel runs on a TPU", row=INHERENT),
     *_paged_layout('TPU'),
+    Requirement('slots', lambda case: case.page_size != 1,
+                "a query's own slots are pages of one key, of which jax's kernel multiplies at most eight at "
+                "once; their gathered copy takes whole tiles", row=INHERENT),
     Requirement('windowed', lambda case: not case.windowed,
                 "the TPU paged kernel reads every slot to a row's length, not a window's span",
                 row='roadmap: TPU paged decode over windows'),

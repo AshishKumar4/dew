@@ -209,7 +209,7 @@ def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps
                                    "qsa cached decode, 33 slots in pages of 3"])
 def test_a_qsa_decoder_decodes_on_par_with_its_full_passes(label):
     """A decoder of QSA layers over a cache of 32 slots, prefilled with three tokens and stepped through
-    thirteen more, its steps reading only the keys they keep (`_gathered`), with sinks its queries project
+    thirteen more, its steps reading only the keys they keep (`_kept_read`), with sinks its queries project
     or none, its cache dense or in pages of 8 (its keys, values, indexer keys and windows each in its row's
     pages, read through their tables), or under LongRoPE switching its factors at 16 tokens, prefilled with
     17 (each window its prompt closes turned at the factors its prompt's keys take, the long ones, as a full
@@ -251,7 +251,7 @@ def test_a_qsa_pass_past_its_longrope_switch_turns_its_windows_at_its_rows_reach
                                    "qsa blocked decode of eight, packed"])
 def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_passes(label):
     """A decoder of QSA layers over 32 slots, prefilled with three tokens and continued by cached calls of
-    four (a speculative block's verify, row 17377), each query reading the keys it keeps alone (`_gathered`:
+    four (a speculative block's verify, row 17377), each query reading the keys it keeps alone (`_kept_read`:
     `[B, 4, K]` gathered, where the call masked `[B, 4, 32]` and scored every slot), its output gated or not,
     its cache dense or in pages of 8, or by calls of eight, whose kept keys outnumber a row's slots, each
     query's selection packed as bits over the row's keys (`_bits_kept`): on par with its full passes (check
@@ -282,7 +282,7 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
 @pytest.mark.parametrize("named", ["reference", None])
 def test_a_qsa_decode_step_takes_the_attention_its_caller_names(named, budget):
     """A bf16 QSA decoder over 32 slots, windows of two, past its budget of four (its decode step reading its
-    kept keys alone, `_gathered`) or within a budget of 64 (its ordinary cached step, its route planned ahead
+    kept keys alone, `_kept_read`) or within a budget of 64 (its ordinary cached step, its route planned ahead
     of its launch, `step_route`), the step carrying its row's coordinates as a generation's step does,
     traced for an H100: under `dew.kernels.use(attention="reference")` the step's attention the named
     reference; unnamed, the decode route's template, where the kept keys' call took the decode route whatever
@@ -879,7 +879,8 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
     (`attention_forward_split`, then its merge) over the keys it gathered, so no launch reads the cache's
     4096 slots (row 17287: its selection scored every slot and its attention read them all). Its indexer
     reads the windows where the cache keeps them: a dense cache's rows of them, or a paged one's pool through
-    its rows' tables, none gathered (row 19335)."""
+    its rows' tables, none gathered (row 19335). Over pages its attention reads its kept keys from the pool
+    too, its 128 pages of 64 slots as 8192 of one through its own slots' table, and copies none out."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
@@ -901,9 +902,16 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
         names = [call.name for call in calls]
         split = [call.signature[0][1][0] for call in calls if call.name == "attention_forward_split"]
         read = [shape for call in calls for shape, _ in call.signature[0] if capacity in shape]
-        assert "top_k_mask" in names and split and all(259 <= keys[1] < capacity for keys in split), (names,
-                                                                                                      split)
-        assert not read, read
+        assert "top_k_mask" in names and not read, (names, read)
+        if layout.page_size is None:
+            assert split and all(259 <= keys[1] < capacity for keys in split), (names, split)
+        else:
+            operands = [[shape for shape, _ in call.signature[0]] for call in calls
+                        if call.name.startswith("attention_forward")]
+            pooled = [shapes for shapes in operands if shapes.count((4, 8192, 1, 128)) == 2]
+            assert pooled and len(pooled) == len(operands), (names, operands)
+            assert all(any(len(shape) == 2 and shape[0] == 2 and 259 <= shape[1] < capacity
+                           for shape in shapes) for shapes in pooled), pooled
         (scored,) = [[shape for shape, _ in call.signature[0]] for call in calls
                      if call.name == "indexer_scores"]
         assert scored == [(2, 1, 4, 128), *kept, (2,)], scored

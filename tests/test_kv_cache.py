@@ -7,6 +7,8 @@ rows.
 """
 
 
+import contextlib
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -197,6 +199,71 @@ def test_a_grouped_pools_decode_reads_each_group_s_pages_through_the_template_in
     assert_as_exact(jax.jit(ours), jax.jit(reference), _decode_drawn(rows, capacity, kv_heads, width),
                     "grouped pool's template decode", seeds=8)
 
+
+
+class Keeper(nn.Module):
+    """One attention module's paged store of 96 slots a row, two queries a row each decoded over slots of its
+    own (`KVStore.decode`'s `at`) through the paged `kernel`."""
+
+    layout: KVCache
+    kernel: str
+
+    @nn.compact
+    def __call__(self, query, at, lengths):
+        rows, width = at.shape[0], query.shape[-1]
+        store = KVStore.open(self, KVSpec(self.layout, rows, 96, 2, width, query.dtype))
+        return store.decode(query, lengths, self.kernel, None, at=at)
+
+
+@INTERPRETS
+@pytest.mark.parametrize("kernel, quantized", [("template", None), ("template", "float8_e4m3fn"),
+                                               ("triton", None)])
+def test_a_query_of_its_own_slots_reads_them_where_the_pool_keeps_them(kernel, quantized):
+    """Two queries a row, each over slots of its own (a sparse layer's kept keys): scattered over its row's
+    pages, whose places in the pool are drawn, as many as each keeps (one a lone slot's), the rest of its
+    slots 0's. The attention template's decode and Dew's Pallas kernel, interpreted, read them from the pool
+    of 16-slot pages itself, a float8 one's codes too: on par with the reference over the slots read out one
+    by one (check 1)."""
+    from dew.nn.kernels.templates import attention as template
+
+    rows, queries, capacity, page, kv_heads, width, kept = 3, 2, 96, 16, 2, 64, 37
+    rng = np.random.default_rng(19335)
+    table = rng.permutation(rows * capacity // page).reshape(rows, -1).astype(np.int32)
+    counts = np.array([[37, 1], [12, 30], [36, 5]], np.int32)
+    at = np.zeros((rows, queries, kept), np.int32)
+    for row, query in np.ndindex(rows, queries):
+        at[row, query, :counts[row, query]] = np.sort(rng.permutation(capacity)[:counts[row, query]])
+    pages = table[np.arange(rows)[:, None, None], at // page].reshape(rows * queries, kept)
+    places, lengths = (at % page).reshape(rows * queries, kept), jnp.asarray(counts.reshape(-1))
+    layout = KVCache(page_size=page, quantized=quantized)
+    keeper = Keeper(layout, kernel)
+
+    def drawn(seed: int):
+        streams = jax.random.split(jax.random.key(seed), 5)
+        pool = (kv_heads, table.size, page)
+        query = jax.random.normal(streams[0], (rows * queries, 2 * kv_heads, width), jnp.bfloat16)
+        key, value = (jax.random.normal(stream, (*pool, width), jnp.bfloat16).astype(
+            layout.storage(jnp.bfloat16)) for stream in streams[1:3])
+        scales = () if quantized is None else tuple(
+            jax.random.uniform(stream, pool, jnp.float32, 0.5, 2.0) for stream in streams[3:])
+        return query, key, value, *scales
+
+    def ours(query, key, value, *scales):
+        cache = {"cached_key": key, "cached_value": value, "page_table": jnp.asarray(table),
+                 **dict(zip(("key_scale", "value_scale"), scales, strict=False))}
+        with generation.assumed("sm90") if kernel == "template" else contextlib.nullcontext():
+            return keeper.apply({"cache": cache}, query, jnp.asarray(at), lengths, mutable=["cache"])[0]
+
+    def reference(query, key, value, *scales):
+        if scales:
+            key, value = (codes.astype(scale.dtype) * scale[..., None]
+                          for codes, scale in zip((key, value), scales, strict=True))
+        key, value = (jnp.moveaxis(held[:, pages, places], 0, 2).astype(query.dtype) for held in (key, value))
+        spans = template.spans(1, kept, rows * queries, lengths=lengths)
+        return template.reference(query[:, None], key, value, spans)[:, 0]
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), drawn, f"kept slots over pages, {kernel}, {quantized}",
+                    seeds=8)
 
 
 def _paged_decoder() -> CausalTransformer:
