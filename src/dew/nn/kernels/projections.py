@@ -46,7 +46,7 @@ from dew.nn.kernels.templates.gemm import as_given, as_groups, launched_whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_BLOCKS, SCALE_DEPTH, declared
 from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand
-from dew.nn.residuals import GATHERED_WEIGHTS, Residual, keeps_gathered, retains
+from dew.nn.residuals import GATHERED_WEIGHTS, RETAINED, Residual, keeps_gathered, offer, offering
 from dew.nn.sharding import (
     auto_part,
     automatic_axes,
@@ -813,8 +813,14 @@ def _hidden_named(names) -> bool:
 def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
                    live, names, rounded, grouped):
     del live
-    # Its reverse reads its first matrices joined where its first projections run as one product.
-    held = ("joined" if grouped else "apart") if recipe == "mxfp8" and _codes_held(x) else None
+    # Its reverse reads its first matrices joined where its first projections run as one product, its rows'
+    # codes held where its chain value's gradient reads them on the template (`_held_rows`).
+    def tiled() -> bool:
+        matrices = tuple(map(as_groups, w_ins))
+        return _transposed_rows_tiled(x, matrices if grouped else matrices[-1:], group_blocks, out_dtype,
+                                      interpret)
+
+    held = ("joined" if grouped else "apart") if recipe == "mxfp8" and _codes_held(x, tiled) else None
     out, products, hidden, codes = _CHAINS[recipe].value(
         x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
         **_chain_options(rounded, grouped, names, held=held))
@@ -1092,7 +1098,8 @@ def _held_codes(x, w, group_blocks, out_dtype, interpret, rounded):
     None where no rung keeps them, the rows come coded, or the kernel gradient decodes its operands off the
     template (`_transposed_rows_tiled`)."""
     bank = as_groups(w)
-    if not _codes_held(x) or not _transposed_rows_tiled(x, (bank,), group_blocks, out_dtype, interpret):
+    tiled = functools.partial(_transposed_rows_tiled, x, (bank,), group_blocks, out_dtype, interpret)
+    if not _codes_held(x, tiled) or not tiled():
         return None
     forward = _mx_planned(x, (bank,), group_blocks, transpose=True, out_dtype=out_dtype, interpret=interpret,
                           decoded=_mx_decoded(x.dtype, w.dtype))
@@ -1102,12 +1109,28 @@ def _held_codes(x, w, group_blocks, out_dtype, interpret, rounded):
     return forward, rows, depth_blocked, (columns, width_blocked)
 
 
-def _codes_held(x) -> bool:
-    """Whether an MX product of rows `x` holds the codes its backward reads: the rows come plain and the rung
-    traced keeps them (`Residual.MX_CODES` retained, as a memory plan with the room for them asks), asked
-    first, of shapes and the rung alone, before any check of the product's own: a rung keeping none is
-    offered them (`retains`, row 19329)."""
-    return not isinstance(x, MxFp8) and retains(Residual.MX_CODES)
+def _codes_held(x, tiled: Callable[[], bool]) -> bool:
+    """Whether an MX product of rows `x` may hold the codes its backward reads, asked of shapes and the rung
+    alone before the product's own check (`tiled`, its kernel gradient reading them on the template): the
+    rows come plain and the rung traced keeps them (`Residual.MX_CODES` retained, as a memory plan with the
+    room for them asks). A rung keeping none is offered them (`residuals.offer`) where a planner watches
+    (`residuals.offering`) and the product would hold them, its route read off shapes alone
+    (`_abstractly`, no operation of the step traced; row 19329)."""
+    if isinstance(x, MxFp8):
+        return False
+    if Residual.MX_CODES in RETAINED.value:
+        return True
+    if offering() and _abstractly(tiled):
+        offer(Residual.MX_CODES)
+    return False
+
+
+def _abstractly(query: Callable[[], bool]) -> bool:
+    """`query()`, a route's choice read off its operands' shapes, asked in a trace of its own
+    (`jax.eval_shape`), so no operation it traces of them joins the step traced around it."""
+    answer: list[bool] = []
+    jax.eval_shape(lambda: answer.append(query()))
+    return answer[0]
 
 
 def _held_rows(x, matrices: tuple, group_blocks, out_dtype, interpret, held: "_Holds") -> jax.Array | None:

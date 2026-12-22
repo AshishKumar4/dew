@@ -152,14 +152,26 @@ _OFFERED: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar("dew_
 
 def retains(name: str) -> bool:
     """Whether the rung traced here keeps `name` (`RETAINED`), asked by a producer that makes the value it
-    names only where kept (an MX projection's codes, a gated feed-forward's product), of the rung alone and
-    of nothing it traces: one it does not keep is offered to the trace `offered` watches, what a planner
-    prices keeping (`dew.training.keeping.unmade`, row 19329)."""
+    names wherever its rung keeps it (a gated feed-forward's product), of the rung alone and of nothing it
+    traces: one it does not keep is offered (`offer`), what a planner prices keeping
+    (`dew.training.keeping.unmade`, row 19329)."""
     if name in RETAINED.value:
         return True
+    offer(name)
+    return False
+
+
+def offering() -> bool:
+    """Whether a trace's producers' offers are watched (`offered`): where a producer that keeps its value
+    only past a check of its own (an MX product's codes, on the template alone) asks that check to offer it."""
+    return _OFFERED.get() is not None
+
+
+def offer(name: str) -> None:
+    """Offer `name` to the trace `offered` watches, as a producer that would make it where its rung kept
+    it, keeping it nowhere here (`retains`); nothing where none watches."""
     if (watched := _OFFERED.get()) is not None:
         watched.add(name)
-    return False
 
 
 def offered[T](trace: Callable[[], T]) -> tuple[T, frozenset[str]]:

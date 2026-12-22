@@ -417,6 +417,7 @@ def _check_mixed_cadence_unranked_and_timed_drift(tmp_path) -> None:
 
     from dew.checkpoints import Keep, Ranking
     from dew.training import Observe
+    from dew.training.budget import Plateau
     from dew.training.cadence import AtSteps
     from dew.training.evaluation import EvalSuite
 
@@ -464,6 +465,24 @@ def _check_mixed_cadence_unranked_and_timed_drift(tmp_path) -> None:
         dataset(train=Training), steps=5, checkpoint_every=None, eval_every=None, log_every=1,
         validation=cadenced, best=Best(near, mode="min"))
     assert sum(map(np.isfinite, near_reads)) >= 3, near_reads
+    # A run validating nothing: a ranking in code reads its training reports alone, which each save's
+    # evaluation carries, so it ranks every save as the training loss's ranking does.
+    reported = str(tmp_path / "reported")
+    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+            checkpoints=Checkpoints(reported, keep=Keep(latest=5))).fit(
+        dataset(train=Training), steps=5, checkpoint_every=2, eval_every=None, log_every=1,
+        best=(Best("train/loss"), Best(lambda scores: scores["train/loss"], mode="min")))
+    coded_ranks = {kept.step for kept in Checkpoints(reported).kept() if "aggregate:1" in kept.rankings}
+    assert {2, 4} <= coded_ranks, coded_ranks
+    # A stop reading a cadenced suite counts the evaluations its cadence and the end make, none a save scored
+    # for another policy asks: a flat loss stops nothing before the end.
+    stopped = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+                      checkpoints=Checkpoints(str(tmp_path / "stopped"), keep=Keep(latest=1))).fit(
+        dataset(train=Training), steps=5, checkpoint_every=1, eval_every=None, log_every=1,
+        validation={"near": EvalSuite(base["near"], every=3), "far": EvalSuite(base["far"], every=None)},
+        best=Best(lambda scores: scores["near/loss"] + scores["far/loss"], mode="min"),
+        stop=Plateau("loss", evals=1, min_delta=100.0, split="near"))
+    assert int(stopped.step) == 5, int(stopped.step)
 
     # Row 19146: `Keep(ranked=False)` filters implicit and legacy untagged ranks consistently across
     # retention, `_candidates`, and `best`.

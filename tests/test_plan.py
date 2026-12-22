@@ -593,10 +593,10 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
     assert named_saves(state, 0.5) == {}
 
 
-def _mx_projection_step(retained: tuple[str, ...]):
-    """An MX projection's step (its product and both gradients) over a B200's shapes, traced with `retained`
-    the names its rung keeps (`recomputing`)."""
-    from dew.nn.kernels import generation, projections
+def _mx_projection_step(retained: tuple[str, ...], generation: str = "sm100"):
+    """An MX projection's step (its product and both gradients) over a B200's shapes, traced for a GPU of
+    `generation` with `retained` the names its rung keeps (`recomputing`)."""
+    from dew.nn.kernels import generation as gpus, projections
     from dew.nn.residuals import recomputing
 
     shapes = ((384, 256), (1, 256, 128), (384, 128))
@@ -607,8 +607,8 @@ def _mx_projection_step(retained: tuple[str, ...]):
         out, pull = jax.vjp(project, rows_of(x), w)
         return out, pull(cotangent)
 
-    with (recomputing((), retained=retained), generation.assumed("sm100"),
-          jax.default_device(generation.compile_only_gpus("sm100")[0])):
+    with (recomputing((), retained=retained), gpus.assumed(generation),
+          jax.default_device(gpus.compile_only_gpus(generation)[0])):
         return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
 
 
@@ -655,6 +655,9 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
                                                      for names in ((), (Residual.MX_CODES,)))
     assert Residual.MX_CODES not in named_saves(plain, 1.0)
     assert offers == {Residual.MX_CODES} and kept_offers == frozenset(), (offers, kept_offers)
+    # An H100's MX product decodes its gradient's operands off the template, holding no codes at any rung,
+    # so it offers none, its route asked of shapes alone (row 19329).
+    assert offered(lambda: _mx_projection_step((), "sm90"))[1] == frozenset()
     held, _ = named_saves(keeping_codes, 1.0)[Residual.MX_CODES]
     assert held > 0
 

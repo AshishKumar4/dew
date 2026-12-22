@@ -19,7 +19,7 @@ import time
 import types
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from itertools import accumulate, pairwise
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 import grain.python as pygrain
 import jax
@@ -157,6 +157,18 @@ def declarations(suites: Mapping[str, EvalSuite], metrics: Sequence[Metric],
 
 EVAL_AT_CHECKPOINT = "checkpoint"
 """Sentinel `eval_every='checkpoint'` coupling evaluation directly to `run.checkpoint_due` (row 18907)."""
+
+
+class Scoring(NamedTuple):
+    """What one step's evaluation scores and for whom (`FitPlan.scoring`), decided once at the step's
+    boundary and read unchanged by its evaluation (`suites`) and its save (`policies`)."""
+
+    suites: tuple[str, ...] | None
+    """The suites the step's save asks its evaluation for beside those its cadences make due
+    (`FitPlan.saved_suites`): none where it is scored for no policy, every suite where None."""
+    policies: tuple[bool, ...]
+    """Whether each of the run's policies (its `best`, then its `stop`) ranks or counts the step's
+    evaluation."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -411,7 +423,8 @@ class FitPlan:
         """The suites a checkpoint written between evaluations scores where it is scored (`scores_at_save`):
         what the policies scoring it read (`_scorers`, `_read`), never every suite where they name some; with
         no `best`, in a run that restores its best or at a pause, its first suite, whose loss ranks the run's
-        steps (`rankings`). Every suite (None) where a policy scoring it ranks in code (`Best.score`)."""
+        steps (`rankings`). Every suite (None) where a policy scoring it ranks in code over its suites
+        (`Best.score`)."""
         scorers = self._scorers(paused=paused)
         reads = [self._read(selection) for selection, scores in zip(self._policies, scorers, strict=True)
                  if scores]
@@ -422,13 +435,17 @@ class FitPlan:
         named.update((next(iter(self.suites)),) if first else ())
         return tuple(name for name in self.suites if name in named)
 
-    def ranks(self, *, saved: bool, paused: bool) -> tuple[bool, ...]:
-        """Whether each `best` policy ranks a step's evaluation: every one at an evaluation a cadence or the
-        end makes, a score it reads and that evaluation lacks read as missing (`MetricScores`), its tracker
-        leaving the step unranked; at one a save alone asked for (`saved`, `scores_at_save`), the policies
-        that save is scored for (`_scorers`), no other ranking it by scores it never asked of it (row
-        19330)."""
-        return self._scorers(paused=paused)[:len(self.best)] if saved else (True,) * len(self.best)
+    def scoring(self, *, due: bool, scored: bool, paused: bool) -> Scoring:
+        """What a step's evaluation scores and for whom (`Scoring`), decided at its boundary: the suites its
+        save asks of it where the save is `scored` (`saved_suites`), and the policies that rank or count it,
+        every one where an evaluation is `due` by a cadence (or the end, `Trainer._saves`'s own), whose
+        scores a policy reads, a missing one read as missing (`MetricScores`), else those the save is scored
+        for (`_scorers`), a `paused` one's every policy: none ranks or stops on scores it never asked of a
+        save (row 19330)."""
+        every = (True,) * len(self._policies)
+        if not scored:
+            return Scoring((), every)
+        return Scoring(self.saved_suites(paused=paused), every if due else self._scorers(paused=paused))
 
     @property
     def _policies(self) -> tuple[Best | Plateau, ...]:
@@ -453,10 +470,11 @@ class FitPlan:
 
     def _read(self, selection: Best | Plateau) -> tuple[str, ...] | None:
         """The suites a policy reads: every suite (None) for a score in code (`Best.score`), which names
-        none; a summary's, the suites among the splits it weighs (`Summary.weights`); its split where that
-        is a suite; none for a training scalar."""
+        none, a run of no suite's reading its training reports alone (none); a summary's, the suites among
+        the splits it weighs (`Summary.weights`); its split where that is a suite; none for a training
+        scalar."""
         if isinstance(selection, Best) and selection.score is not None:
-            return None
+            return None if self.suites else ()
         if selection.split == Summary.SPLIT:
             summary = next(each for each in self.summaries if each.name == str(selection.metric))
             return tuple(dict.fromkeys(name for score in summary.weights

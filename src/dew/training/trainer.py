@@ -121,6 +121,7 @@ from dew.training._fit import (
     FitRun,
     HandedSplits,
     Resumed,
+    Scoring,
     Start,
     _rollout_admitted,
     _rollout_resumed,
@@ -2082,6 +2083,8 @@ class Trainer(Generic[Loss, Effects]):
         paused = not ending and pausing
         saving = not ending and (paused or run.checkpoint_due)
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
+        # What the step's evaluation scores and for whom, read unchanged by its evaluation and its save.
+        scoring = plan.scoring(due=evaluation_due, scored=scored, paused=paused)
         # A preemption or evaluation failure before the branch completes resumes this step to run it first
         # (`Checkpoints.cooling`); at the run's last step, after its final save (`_wind_down`). Points due
         # together are one branch.
@@ -2102,7 +2105,7 @@ class Trainer(Generic[Loss, Effects]):
             self._landed_first(plan, run, interval, state, position, due=saving, full=paused)
         if not ending and (evaluation_due or scored):
             evaluation_due, state = self._midway(plan, run, interval, state, shardings, position, due,
-                                                 evaluation_due=evaluation_due, scored=scored, paused=paused)
+                                                 evaluation_due=evaluation_due, scoring=scoring)
         evaluated = run.evaluation
         scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
         if ending:
@@ -2119,7 +2122,7 @@ class Trainer(Generic[Loss, Effects]):
         stopping = paused or cut or (not ending and run.notice.reached() and not occupied(state.window))
         if not ending:
             self._saves(plan, run, interval, state, position, scores, evaluation_due=evaluation_due,
-                        full=stopping, paused=paused)
+                        full=stopping, scoring=scoring)
         if plan.observe:
             with run.held():
                 plan.observe.at(current, state)
@@ -2169,8 +2172,8 @@ class Trainer(Generic[Loss, Effects]):
 
     def _midway(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                 shardings: Placement[TrainState], position, due: Sequence[str], *, evaluation_due: bool,
-                scored: bool, paused: bool) -> tuple[bool, TrainState]:
-        """The step's midway evaluation, of the suites `due` and those its save's scores read (`scored`),
+                scoring: Scoring) -> tuple[bool, TrainState]:
+        """The step's midway evaluation, of the suites `due` and those its save asks of it (`scoring`),
         after any due saves have landed at the shared step boundary (`_landed_first`): whether it scored a
         due evaluation (`evaluation_due`), and the state back. An evaluation of suites whose programs no warm
         or earlier evaluation compiled at this rung compiles them on the live path, beside the step's buffers
@@ -2178,7 +2181,7 @@ class Trainer(Generic[Loss, Effects]):
         an 8 x B300 run's first one ran out of memory with no checkpoint behind it): the step saved whole and
         landed first, else not run."""
         checkpoints, current = self.checkpoints, run.current
-        ranked = plan.saved_suites(paused=paused) if scored else ()
+        ranked = scoring.suites
         names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
         rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
         run.wait_for_evaluation(interval)
@@ -2214,21 +2217,24 @@ class Trainer(Generic[Loss, Effects]):
 
     def _saves(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position,
                scores: Mapping[str, float], *, evaluation_due: bool, final: bool = False,
-               full: bool = False, paused: bool = False) -> None:
+               full: bool = False, scoring: Scoring | None = None) -> None:
         """Resolve cadence, ranking, stopping and unconditional final saves in one place; with `full`,
-        the step's save holds the whole state and the data position, as a pause's must. `scores` an
-        evaluation the step's save alone asked for (not `evaluation_due`) ranks it for the policies that save
-        is scored for (`FitPlan.ranks`), a `paused` one's every policy."""
+        the step's save holds the whole state and the data position, as a pause's must. `scores` rank and
+        count for the policies the step's `scoring` names (`FitPlan.scoring`), every one where none is given
+        (the end's evaluation)."""
         checkpoints, current = self.checkpoints, run.current
         ranked = checkpoints is None or checkpoints.keep.ranked
-        ranking = rankings(plan.best, scores, plan.ranks(saved=not evaluation_due, paused=paused),
+        if scoring is None:
+            scoring = plan.scoring(due=True, scored=False, paused=False)
+        ranks, stops = scoring.policies[:len(plan.best)], scoring.policies[len(plan.best):]
+        ranking = rankings(plan.best, scores, ranks,
                            validation=next(iter(plan.suites)) if plan.validation else None,
                            declared=plan.declared, objective=self.objective, implicit=ranked)
         if plan.held_best and evaluation_due:
             run.best.offer(ranking, dataclasses.replace(state, compute=None))
         winners = checkpoints._candidates(ranking) if (
             evaluation_due and checkpoints is not None and (plan.checkpoint_every or plan.best)) else ()
-        if not run.stopped and scores and plan.plateaued(run, scores):
+        if not run.stopped and scores and all(stops) and plan.plateaued(run, scores):
             self._take(plan, run, interval, state, unlogged=True)
             run.stopped = True
             run.stop_control['stop_reason'] = 'validation plateau'
