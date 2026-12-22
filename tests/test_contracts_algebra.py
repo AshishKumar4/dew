@@ -419,7 +419,7 @@ def test_a_rewritten_product_region_keeps_its_settled_weights():
     def projected(x, w, residual, *, is_settled: bool):
         with bodies.settled(*((w,) if is_settled else ())):
             y = gemm.gemm(x.reshape(-1, x.shape[-1]), w, None, out_dtype=jnp.bfloat16)
-            return y.reshape(x.shape) + residual
+            return y.reshape(residual.shape) + residual
 
     program = options.program(projected, static_argnames=("is_settled",))
     x = jax.ShapeDtypeStruct((1, 64, 2048), jnp.bfloat16, sharding=on_gpu)
