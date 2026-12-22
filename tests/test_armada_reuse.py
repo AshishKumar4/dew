@@ -388,7 +388,8 @@ def flaky_red(ci, monkeypatch, stored: dict[str, bytes], verdict: Path, writer: 
             rows = armada_task(ci, monkeypatch, verdict, policy="off")
             assert [row["exitCode"] for row in rows] == [1, 0, 0]
             sent = evidence_in(stored)
-            assert agent_publishes(stored, artifacts) == (writer == "controller") and evidence_in(stored) == sent
+            assert agent_publishes(stored, artifacts) == (writer == "controller")
+            assert evidence_in(stored) == sent
     assert rows[0]["exitCode"] == 1 and len(evidence_in(stored)) == len(kept) + 1
     if writer != "task":
         assert {key: body for key, body in stored.items() if "-epochs/" in key} == epochs

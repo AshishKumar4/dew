@@ -1109,8 +1109,8 @@ def sealed(python: str, run: Run, names: Mapping[str, str]) -> None:
 
 
 def kept_evidence(python: str, run: Run, began: Mapping[str, str], token: str, until: float | None) -> None:
-    """Keep red run `run`'s evidence by each epoch it begins (`began`, by class, `revokers`). Its parts are its
-    `place`'s, whose lookups weigh them: by a map task's own split, every judge would read as run on other
+    """Keep red run `run`'s evidence by each epoch it begins (`began`, by class, `revokers`). Its parts are
+    its `place`'s, whose lookups weigh them: by a map task's own split, every judge would read as run on other
     inputs than it."""
     for each, name in began.items():
         if name != UNREAD and run.evidence is not None:
