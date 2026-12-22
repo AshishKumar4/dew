@@ -4,6 +4,7 @@ prefill mesh, weights reloaded under rows that run, and blocks as deep as each r
 import dataclasses
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import decoder, initialized
@@ -21,6 +22,11 @@ SHARED = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3]
 """Three pages of prompt the requests begin with."""
 
 
+def drawn_weights(model, key: int = 0):
+    """`model`'s drawn weights, over more tokens than it has prediction depths."""
+    return initialized(model, jnp.ones((1, 4), jnp.int32), key=key)
+
+
 def drafting(kind: str, temperature: float = 1.0, **plan) -> TextGeneration:
     """A task drawing speculative blocks over drawn weights: a decoder with two prediction depths (`depths`),
     a stack of recurrent and attention layers with one (`hybrid`), or a loop drafting with its first passes
@@ -35,7 +41,7 @@ def drafting(kind: str, temperature: float = 1.0, **plan) -> TextGeneration:
         model = hybrid_model().clone(num_nextn_predict_layers=1)
     else:
         model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=2)
-    return TextGeneration(model, initialized(model), sampling=Sampling(
+    return TextGeneration(model, drawn_weights(model), sampling=Sampling(
         temperature=temperature, strategy=Speculative(**{"block": 3, **plan})))
 
 
@@ -55,8 +61,8 @@ def served(server: Server, requests: list[tuple[list[int], int]], first: int = 0
     ("loop", {"cache": PAGES, "chunk": 5}, 32),
 ], ids=["pieces", "prefix", "prefix-in-pieces", "recurrent-prefix", "loop-prefix"])
 def test_speculative_rows_prefill_in_pieces_and_after_prefixes_as_a_lone_call(kind, options, hits):
-    """A prompt prefilled a few tokens a step, after pages an earlier prompt left, or both, draws what the lone
-    call draws, its drafter reading every token's keys and states as a whole prefill leaves them. A depth
+    """A prompt prefilled a few tokens a step, after pages an earlier prompt left, or both, draws what the
+    lone call draws, its drafter reading every token's keys and states as a whole prefill leaves them. A depth
     holds token `t` past `t - 1`'s place, so a page's last keys at each depth are the tokens after it: two
     prompts that part right after a page share up to the page before, where a sampled row, or a loop's
     drafts, shares it; and a stack that keeps a recurrent state reads a prefix as deep as one was kept,
@@ -95,7 +101,7 @@ def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before
     old = drafting("depths", temperature=0.0)
     if kind == "sampled":
         old = dataclasses.replace(old, sampling=Sampling(temperature=0.0))
-    new = old.bind(initialized(old.model, key=1))
+    new = old.bind(drawn_weights(old.model, key=1))
     requests = [([*SHARED, 4, 5, 6], 20), ([*SHARED, 9], 24), ([5, 6], 16)]
     server = Server.from_task(old, slots=2, capacity=64, admission=2, **options)
     tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
