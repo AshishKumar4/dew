@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from flax import linen as nn
 from model_support import (
     TINY_DECODER,
@@ -361,6 +362,7 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
     looped = _streamed_memory_loop()
     init = jax.jit(looped.init)
 
+    @ShapedAlike
     def draw(seed):
         tokens = ids(length=6, seed=seed)
         cotangent = jax.random.normal(jax.random.key(seed + 1), (*tokens.shape, VOCAB))
