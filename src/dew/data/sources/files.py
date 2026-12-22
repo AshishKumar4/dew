@@ -1398,7 +1398,11 @@ class _TableRows:
         return {name: value(index) for name, value in self._columns.items()}
 
 
-def _column_values(column: pa.Array) -> Callable[[int], object]:
+type _Value = np.ndarray | Batch | list | str | bytes | int | float | bool | None
+"""A row's value as `_TableRows` hands it on: a list of numbers' array, else Arrow's Python value of it."""
+
+
+def _column_values(column: pa.Array) -> Callable[[int], _Value]:
     """`column`'s value at a row (`_TableRows`): a list of numbers that holds no null as a NumPy array, any
     other value as Arrow spells it in Python."""
     kind = column.type
@@ -1410,7 +1414,7 @@ def _column_values(column: pa.Array) -> Callable[[int], object]:
     nulls = values.is_null().to_numpy(zero_copy_only=False)
     absent = column.is_null().to_numpy(zero_copy_only=False)
 
-    def value(index: int) -> object:
+    def value(index: int) -> _Value:
         start, stop = offsets[index], offsets[index + 1]
         if absent[index] or nulls[start:stop].any():
             return column[index].as_py()
