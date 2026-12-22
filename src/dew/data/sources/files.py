@@ -1382,11 +1382,12 @@ def _group_rows(fragment: ds.FileFragment) -> np.ndarray:
 
 
 class _TableRows:
-    """A table's rows as a read hands them on, one at a time: a column of lists of numbers that holds no null
-    (a document's token ids) gives each row its values as a NumPy array, copied off the table's buffer so no
-    row holds the table's memory, and every other column each row's value as Arrow spells it in Python. A
-    row's token ids are then one array, which a loading worker hands on as one buffer and a pack lays out
-    as it is, where a Python list of them crossed a number at a time and was converted back (row 16800)."""
+    """A table's rows as a read hands them on, one at a time: a row's list of numbers (a document's token
+    ids) as a NumPy array of them in its column's dtype, copied off the table's buffer so no row holds the
+    table's memory, and every other value as Arrow spells it in Python (a list that holds a null among
+    them, an absent list None). A row's token ids are then one array, which a loading worker hands on as
+    one buffer and a pack lays out as it is, where a Python list of them crossed a number at a time and was
+    turned back into an array (row 16800)."""
 
     def __init__(self, table: pa.Table):
         self.rows = table.num_rows
@@ -1398,15 +1399,24 @@ class _TableRows:
 
 
 def _column_values(column: pa.Array) -> Callable[[int], object]:
-    """`column`'s value at a row: a list of numbers without nulls as a NumPy array (`_TableRows`), else
-    Arrow's Python value."""
+    """`column`'s value at a row (`_TableRows`): a list of numbers that holds no null as a NumPy array, any
+    other value as Arrow spells it in Python."""
     kind = column.type
-    numbers = (pa.types.is_list(kind) or pa.types.is_large_list(kind)) and (
-        pa.types.is_integer(kind.value_type) or pa.types.is_floating(kind.value_type))
-    if numbers and column.null_count == 0 and column.values.null_count == 0:
-        values, offsets = column.values.to_numpy(), column.offsets.to_numpy()
-        return lambda index: values[offsets[index]:offsets[index + 1]].copy()
-    return lambda index: column[index].as_py()
+    if not ((pa.types.is_list(kind) or pa.types.is_large_list(kind)) and (
+            pa.types.is_integer(kind.value_type) or pa.types.is_floating(kind.value_type))):
+        return lambda index: column[index].as_py()
+    values, offsets = column.values, column.offsets.to_numpy()
+    numbers = values.fill_null(0).to_numpy()
+    nulls = values.is_null().to_numpy(zero_copy_only=False)
+    absent = column.is_null().to_numpy(zero_copy_only=False)
+
+    def value(index: int) -> object:
+        start, stop = offsets[index], offsets[index + 1]
+        if absent[index] or nulls[start:stop].any():
+            return column[index].as_py()
+        return numbers[start:stop].copy()
+
+    return value
 
 
 class _ParquetRows(grain.DatasetIterator):
