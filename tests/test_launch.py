@@ -149,27 +149,34 @@ def test_a_line_holding_a_readers_pid_and_xlas_stuck_warning_asks_every_rank():
 
     warning = ("W1203 rendezvous.cc:439] This thread has been waiting for `first call to collective "
                "operation` for 20 seconds and may be stuck.")
-    def asks(joined: str) -> list[tuple[int, int]]:
-        # Each rank's reader the watch asks, by rank, once rank 0's reader said its pid and rank 1 said
-        # `joined`: waited on until both are asked, or 30 s.
+    def asks(*lines: tuple[int, str], expected: int = 2) -> list[tuple[int, int]]:
+        # Each rank's reader the watch asks, by rank, once rank 0's reader said its pid and each rank said
+        # its `lines`: waited on until the `expected` asks are made, or 30 s (1 s where none is).
         asked: list[tuple[int, int]] = []
-        both = threading.Event()
+        made = threading.Event()
 
         class Asked(StackWatch):
             def ask(self, process: Process, reader: int) -> None:
                 asked.append((process.rank, reader))
-                if len(asked) == 2:
-                    both.set()
+                if len(asked) == expected:
+                    made.set()
 
         watch = Asked([Process(rank, "localhost", (), {}, reach=lambda script, options: ())
                        for rank in (0, 1)])
         watch.line(0, f"{ANSWERS} 388 reader 390")
-        watch.line(1, joined)
-        both.wait(timeout=30)
+        for rank, text in lines:
+            watch.line(rank, text)
+        made.wait(timeout=30 if expected else 1)
         return sorted(asked)
 
     for joined in (f"{ANSWERS} 392 reader 394{warning}", f"{warning}{ANSWERS} 392 reader 394"):
-        assert asks(joined) == [(0, 390), (1, 394)], joined
+        assert asks((1, joined)) == [(0, 390), (1, 394)], joined
+    # An application's line saying the words is no stall of XLA's rendezvous, and asks no rank; each
+    # rendezvous the pool stalls at asks every rank once, a later one again (row 19440).
+    assert asks((1, "loader shard 3 is slow and may be stuck"), expected=0) == []
+    later = warning.replace("first call to collective operation", "all-reduce.3")
+    stalls = asks((1, f"{ANSWERS} 392 reader 394"), (1, warning), (0, warning), (0, later), expected=4)
+    assert stalls == [(0, 390), (0, 390), (1, 394), (1, 394)], stalls
 
 
 # ssh -tt as the launcher runs it, to a host that is this machine: the remote command runs under a

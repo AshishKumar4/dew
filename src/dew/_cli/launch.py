@@ -578,9 +578,12 @@ def free_port(host: str) -> int:
     return int(found.stdout)
 
 
-STUCK = "and may be stuck"
+STUCK = re.compile(r"rendezvous\.cc:\d+\] This thread has been waiting for `([^`]*)` for \d+ seconds "
+                   r"and may be stuck")
 """What XLA's rendezvous logs of a device thread it has waited for past its warning (20 s by default, before
-it aborts the process at its termination timeout, 40 s): `StackWatch` asks every rank for its stacks on it."""
+it aborts the process at its termination timeout, 40 s), the rendezvous it waits at named: `StackWatch` asks
+every rank for its stacks on it, once a rendezvous; an application's line saying the words is not it
+(row 19440)."""
 
 ANSWERED = re.compile(re.escape(ANSWERS) + r" \d+ reader (\d+)")
 """A rank's reader of its stacks saying its pid (`dew._faults.answers_stacks`), wherever it lands in a line
@@ -604,9 +607,10 @@ class StackWatch:
     def __init__(self, processes: Sequence[Process]):
         self.processes = processes
         self.readers: dict[int, int] = {}
-        self.stuck = False
-        """Whether a rank's line said the pool may be stuck, its readers asked: under `lock` with `readers`,
-        so each reader is asked once, by the stuck line where it was ready before it, else as it says so."""
+        self.stuck: set[str] = set()
+        """The rendezvous a rank's line said the pool may be stuck at, its readers asked: under `lock` with
+        `readers`, so each reader is asked once a rendezvous, by its stuck line where it was ready before it,
+        else as it says so."""
         self.lock = threading.Lock()
 
     def line(self, rank: int, text: str) -> None:
@@ -616,16 +620,17 @@ class StackWatch:
             reader = int(said.group(1))
             with self.lock:
                 self.readers[rank] = reader
-                late = self.stuck
+                late = bool(self.stuck)
             # A reader ready only after the pool's stuck line (a rank's own, its reader still starting) is
             # asked as it says so.
             if late:
                 threading.Thread(target=self.ask, args=(self.processes[rank], reader), daemon=True).start()
-        if STUCK in text:
+        if (stall := STUCK.search(text)) is not None:
             with self.lock:
-                if self.stuck:
+                if stall.group(1) in self.stuck:
                     return
-                self.stuck, readers = True, dict(self.readers)
+                self.stuck.add(stall.group(1))
+                readers = dict(self.readers)
             emit(f"rank {rank}'s XLA waits on a device thread and may be stuck: asking every rank for its "
                  "stacks")
             silent = [process.rank for process in self.processes if process.rank not in readers]
