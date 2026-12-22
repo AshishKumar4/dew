@@ -2141,6 +2141,21 @@ def test_a_pool_lowers_again_by_what_it_settled_whatever_another_thread_does_to_
     assert len(lowered) == 2 and lowered[0] != lowered[1], lowered
 
 
+@pytest.mark.distributed
+def test_a_pools_program_lowered_again_past_a_refused_config_launches_alike_on_every_rank(tmp_path):
+    """Two processes lower a tuned program again past a refused config, a pick for its launches held by
+    process 0 alone. Compiled over the pool, both launch the config they would with no pick, none settled;
+    compiled by each for itself, process 0 takes its own."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    (pooled, own), (peer_pooled, peer_own) = run_pool("relowered", tmp_path / "pool", 2, timeout=300, rows=13,
+                                                      script=Path(__file__).with_name("tuning_worker.py"))
+    assert pooled == peer_pooled == peer_own
+    assert own != pooled
+
+
 def test_a_thread_reads_the_picks_its_own_stream_settled():
     """A launch lowered over a pool takes the pick its thread's stream of agreements settled (`settled_only`)
     and none another stream did, which its peers may not have reached."""
