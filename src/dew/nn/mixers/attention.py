@@ -1732,9 +1732,8 @@ class CausalSelfAttention(nn.Module):
         firsts = store.entries(INDEX_STARTS)
         own = jnp.take_along_axis(firsts, jnp.maximum(places, 0), axis=1)
         if masking.mask is not None:
-            # A decode step's one query: the keys its mask shows it (`_hides_keys`), within the slots its call
-            # reaches (`kv_cache.reaching`), where its raw keys lie.
-            seen = jnp.broadcast_to(masking.mask[..., :capacity], (B, 1, 1, capacity))[:, 0, 0]
+            # A decode step's one query: the keys its mask shows it (`_hides_keys`).
+            seen = jnp.broadcast_to(masking.mask, (B, 1, 1, capacity))[:, 0, 0]
         else:
             assert masking.valid is not None
             seen = filled_slots(jnp.max(places, axis=1) + 1, capacity) & jnp.asarray(masking.valid, bool)
