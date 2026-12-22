@@ -76,8 +76,10 @@ def parse_step_list(value: str) -> AtSteps | None:
     """Parse `'updates:a,b,...'` into `AtSteps` of committed updates, and `'steps:a,b,...'`, as a Dew before
     row 19388 recorded it, into one of the run's steps (row 19461); returns None when `value` is neither."""
     clocks: tuple[StepClock, ...] = ("updates", "steps")
-    clock = next((each for each in clocks if value.startswith(f"{each}:")), None)
-    if clock is None:
+    for clock in clocks:
+        if value.startswith(f"{clock}:"):
+            break
+    else:
         return None
     parts = [part.strip() for part in value[len(clock) + 1:].split(",") if part.strip()]
     if not parts or any(not part.isdecimal() or int(part) < 1 for part in parts):
