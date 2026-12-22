@@ -89,7 +89,7 @@ def _normalize_attr(value: AttrInput) -> bool | int | float | str | tuple[int, .
     raise TypeError(f"Unsupported Rime composite attribute type: {type(value).__name__}")
 
 
-_FALLBACK_TRACERS: frozenset[str] = frozenset({"BatchTracer", "JVPTracer", "LinearizeTracer"})
+_FALLBACK_TRACERS: frozenset[str] = frozenset({"JVPTracer", "LinearizeTracer"})
 
 
 def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **attrs: AttrInput) -> T:
@@ -190,14 +190,20 @@ def _apply_gemm_epilogue_f32(acc: jax.Array, epilogue: str, bias: jax.Array | No
         if round_pre_act:
             gate = gate.astype(out_dtype).astype(jnp.float32)
             up = up.astype(out_dtype).astype(jnp.float32)
-        y = _silu_f32(gate) * up
+            act = _silu_f32(gate).astype(out_dtype).astype(jnp.float32)
+            y = act * up
+        else:
+            y = _silu_f32(gate) * up
     elif _is_geglu_epilogue(epilogue):
         half = y.shape[-1] // 2
         gate, up = y[..., :half], y[..., half:]
         if round_pre_act:
             gate = gate.astype(out_dtype).astype(jnp.float32)
             up = up.astype(out_dtype).astype(jnp.float32)
-        y = _gelu_tanh_f32(gate) * up
+            act = _gelu_tanh_f32(gate).astype(out_dtype).astype(jnp.float32)
+            y = act * up
+        else:
+            y = _gelu_tanh_f32(gate) * up
     else:
         if bias is not None:
             y = y + bias.astype(jnp.float32)
@@ -1360,16 +1366,18 @@ def _prepare_gemm_inputs(
 
 def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
                  accumulate: bool, tiled_scales: bool, persistent: bool, uses_clc: bool,
-                 uses_pdl: bool, accurate: bool, output_dtype: str | None = None,
+                 uses_pdl: bool, accurate: bool, round_pre_act: bool = False,
+                 b_layout: str = "nk", output_dtype: str | None = None,
                  out_tensor_scale: float | None = None) -> CompositeOut:
     del persistent, uses_clc, uses_pdl, accurate
     a_eff, b, bias, residual, accum, out_dt = _prepare_gemm_inputs(
         operands[0], operands[1], operands, 2, epilogue=epilogue, scale_mode=scale_mode,
         gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype)
-    acc = lax.dot_general(a_eff, b, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+    b_dim = 0 if b_layout == "kn" else 1
+    acc = lax.dot_general(a_eff, b, (((1,), (b_dim,)), ((), ())), preferred_element_type=jnp.float32)
     if accum is not None:
         acc = acc + accum.astype(jnp.float32)
-    y_f32 = _apply_gemm_epilogue_f32(acc, epilogue, bias, residual, out_dt)
+    y_f32 = _apply_gemm_epilogue_f32(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
     if output_dtype in ("mxfp8", "nvfp4"):
         return _quantize_blocks_f32(
             y_f32, format=output_dtype, tensor_scale=out_tensor_scale, tiled_scales=tiled_scales,
@@ -1399,10 +1407,12 @@ def _normalize_gemm_scale_operands(
 def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
          scale_mode: str = "none", gather_mode: str = "none", accumulate: bool = False,
          tiled_scales: bool = False, persistent: bool = True, uses_clc: bool = False,
-         uses_pdl: bool = False, accurate: bool = False,
-         output_dtype: jnp.dtype | str | None = None,
+         uses_pdl: bool = False, accurate: bool = False, round_pre_act: bool = False,
+         b_layout: str = "nk", output_dtype: jnp.dtype | str | None = None,
          out_tensor_scale: float | None = None) -> CompositeOut:
-    """Emit `rime.gemm` for K-minor `A[M, K] @ B[N, K]^T`."""
+    """Emit `rime.gemm` for `A[M, K] @ B[N, K]^T` (`b_layout='nk'`) or `A[M, K] @ B[K, N]` (`'kn'`)."""
+    if b_layout not in ("nk", "kn"):
+        raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
     out_tag = (output_dtype if isinstance(output_dtype, str)
                else (_dtype_tag(output_dtype) if output_dtype is not None else None))
@@ -1410,14 +1420,15 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
         "rime.gemm", _gemm_decomp, a, b, *extra,
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
-        accurate=accurate, output_dtype=out_tag,
+        accurate=accurate, round_pre_act=(True if round_pre_act else None),
+        b_layout=("kn" if b_layout == "kn" else None), output_dtype=out_tag,
         out_tensor_scale=(float(out_tensor_scale)
                           if (out_tag == "nvfp4" and out_tensor_scale is not None) else None),
     )
 
 
 def _ragged_out_sharding(
-    a: jax.Array, w: jax.Array, sizes: jax.Array,
+    a: jax.Array, w: jax.Array, sizes: jax.Array, *, w_col_axis: int = 1,
 ) -> jax.sharding.NamedSharding | None:
     """Derive `lax.ragged_dot` `out_sharding` on an Explicit mesh (JAX does not infer it)."""
     shardings = [jax.typeof(arr).sharding for arr in (a, w, sizes)]
@@ -1431,7 +1442,8 @@ def _ragged_out_sharding(
     a_sh, w_sh = shardings[0], shardings[1]
     row_ax = (a_sh.spec[0] if isinstance(a_sh, jax.sharding.NamedSharding) and len(a_sh.spec) > 0
               else None)
-    col_ax = (w_sh.spec[1] if isinstance(w_sh, jax.sharding.NamedSharding) and len(w_sh.spec) > 1
+    col_ax = (w_sh.spec[w_col_axis]
+              if isinstance(w_sh, jax.sharding.NamedSharding) and len(w_sh.spec) > w_col_axis
               else None)
     if col_ax is not None and row_ax is not None:
         used = {row_ax} if isinstance(row_ax, str) else set(row_ax)
@@ -1455,7 +1467,8 @@ def _row_groups(offsets: jax.Array, rows: int) -> tuple[jax.Array, jax.Array]:
 
 def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
                         accumulate: bool, tiled_scales: bool, persistent: bool, uses_clc: bool,
-                        uses_pdl: bool, accurate: bool, output_dtype: str | None = None) -> jax.Array:
+                        uses_pdl: bool, accurate: bool, round_pre_act: bool = False,
+                        b_layout: str = "nk", output_dtype: str | None = None) -> jax.Array:
     del tiled_scales, persistent, uses_clc, uses_pdl, accurate
     offsets = operands[2]
     a_eff, w, bias, residual, accum, out_dt = _prepare_gemm_inputs(
@@ -1463,31 +1476,39 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
         gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype)
 
     sizes = jnp.diff(offsets).astype(jnp.int32)
+    rhs = w if b_layout == "kn" else jnp.swapaxes(w, 1, 2)
     acc = lax.ragged_dot(
-        a_eff, jnp.swapaxes(w, 1, 2), sizes,
+        a_eff, rhs, sizes,
         preferred_element_type=jnp.float32,
-        out_sharding=_ragged_out_sharding(a_eff, w, sizes),
+        out_sharding=_ragged_out_sharding(
+            a_eff, w, sizes, w_col_axis=(2 if b_layout == "kn" else 1),
+        ),
     )
     if bias is not None:
         group_ids, routed = _row_groups(offsets, a_eff.shape[0])
         bias = jnp.where(routed[:, None], bias[group_ids], jnp.zeros((), bias.dtype))
     if accum is not None:
         acc = acc + accum.astype(jnp.float32)
-    return _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt)
+    return _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
 
 
 def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
                 epilogue: str = "plain", scale_mode: str = "none", gather_mode: str = "none",
                 accumulate: bool = False, tiled_scales: bool = False, persistent: bool = True,
                 uses_clc: bool = False, uses_pdl: bool = False, accurate: bool = False,
+                round_pre_act: bool = False, b_layout: str = "nk",
                 output_dtype: jnp.dtype | None = None) -> jax.Array:
-    """Emit `rime.grouped_gmm` over K-minor expert weights `W[G, N, K]`."""
+    """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`) or `W[G, K, N]` (`'kn'`)."""
+    if b_layout not in ("nk", "kn"):
+        raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     a, w, extra = _normalize_gemm_scale_operands(a, w, extra, scale_mode)
     return _emit(
         "rime.grouped_gmm", _grouped_gmm_decomp, a, w, group_offsets, *extra,
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
-        accurate=accurate, output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
+        accurate=accurate, round_pre_act=(True if round_pre_act else None),
+        b_layout=("kn" if b_layout == "kn" else None),
+        output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 
 def _grouped_tgmm_decomp(*operands: jax.Array, gather_mode: str, accumulate: bool,

@@ -427,3 +427,78 @@ def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
     compiled = lowered_for(dense_mx, specs, "sm100").compile()
     binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "gemm" in b.kernel]
     assert binaries and all(b.spills == 0 for b in binaries), assembled.binaries(compiled)
+
+
+def test_rime_composites_survive_checkify_and_round_pre_act():
+    """`checkify.user_checks` preserves `rime.*` composites, and `round_pre_act` rounds gate/up."""
+    from jax.experimental import checkify
+
+    rng = np.random.default_rng(19303)
+    x = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(0.5, 1.5, (64,)), jnp.bfloat16)
+    logits = jnp.asarray(rng.standard_normal((4, 16)), jnp.float32)
+
+    def checked_step(xi, wi, lgi):
+        y_n, _ = composites.row_norm_fwd(xi, wi, kind="rmsnorm", eps=1e-6)
+        rw, ri, rs = composites.router(lgi, top_k=4, renormalize=True, emit_counts=False)
+        return y_n, rw, ri, rs
+
+    checked_fn = checkify.checkify(checked_step, errors=checkify.user_checks)
+    lowered_text = jax.jit(checked_fn).lower(x, w, logits).as_text("stablehlo")
+    assert '"rime.row_norm_fwd"' in lowered_text and '"rime.router"' in lowered_text
+    err, c_outs = jax.jit(checked_fn)(x, w, logits)
+    err.throw()
+    ref_outs = jax.jit(checked_step)(x, w, logits)
+    for got, ref in zip(c_outs, ref_outs, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+    # `round_pre_act=True` rounds `(gate, up)` AND `act(gate)` to `output_dtype` before `* up`
+    # (matching `activations.gated_product`: BF16 `gate=0.5, up=1.5 -> 0.46484375`, not `0.466796875`).
+    a_r = jnp.zeros((16, 32), jnp.bfloat16).at[:, 0].set(1.0)
+    b_r = jnp.zeros((16, 32), jnp.bfloat16).at[:8, 0].set(0.5).at[8:, 0].set(1.5)
+    y_raw = composites.gemm(a_r, b_r, epilogue="swiglu_packed", output_dtype=jnp.bfloat16)
+    y_rpa = composites.gemm(a_r, b_r, epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True)
+    y_gmm = composites.grouped_gmm(
+        a_r, b_r[None, :, :], jnp.asarray([0, 16], jnp.int32),
+        epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True)
+    y_gemv = composites.splitk_gemv(
+        a_r[:1], b_r, epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True)
+    assert float(y_rpa[0, 0]) == 0.46484375
+    assert float(y_gmm[0, 0]) == 0.46484375
+    assert float(y_gemv[0, 0]) == 0.46484375
+    assert float(y_raw[0, 0]) == 0.466796875
+    # `b_layout="kn"` reads `[K, N]` / `[G, K, N]` identically to transposed K-minor `"nk"`.
+    y_kn = composites.gemm(
+        a_r, b_r.T, epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True, b_layout="kn")
+    y_gkn = composites.grouped_gmm(
+        a_r, b_r.T[None, :, :], jnp.asarray([0, 16], jnp.int32),
+        epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True, b_layout="kn")
+    np.testing.assert_array_equal(np.asarray(y_kn), np.asarray(y_rpa))
+    np.testing.assert_array_equal(np.asarray(y_gkn), np.asarray(y_gmm))
+
+
+@COMPILES_ON_CPU
+def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
+    """Pipelined 4-layer bf16 `compile_ahead` on `MeshSpec(stage=2)` compiles plain & scanned."""
+    import optax
+    from model_support import TINY_DECODER
+    from token_support import token_rows
+
+    from dew.nn.kernels import generation
+    from dew.objectives.lm import LMObjective
+    from dew.registry import models
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training.ahead import compile_ahead
+
+    mesh = MeshSpec(stage=2).build(generation.compile_only_gpus("sm103", 2, 2**36))
+    model = models.build(
+        "causal_transformer", vocab_size=96, **{**TINY_DECODER, "num_layers": 4, "dtype": "bfloat16"},
+        num_kv_heads=2)
+    batch = token_rows(96, 8, 17)
+    for scan_mode in ("plain", "scanned"):
+        trainer = Trainer(
+            LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
+            advanced=TrainerAdvanced(layout=Layout(min_shard=256)), microbatches=2)
+        with generation.chosen(layer_scan=scan_mode):
+            ahead = compile_ahead(trainer, batch)
+        assert ahead.starts, scan_mode
