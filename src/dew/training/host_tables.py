@@ -61,12 +61,17 @@ def split(update: Update, gradient, state, params, extras: tuple, *, widening: b
     apart = tuple(not keep for keep in kept)
     norm = global_norm(jax.tree.map(lying(_widened), gradient, params)) if widening else None
 
-    def called(gradient, state, params, extras, norm) -> tuple:
+    def called(trees: tuple, extras: tuple, norm: jax.Array | None) -> tuple:
+        # `update` of the leaves `trees` (gradient, state, parameters) view, clipped by `norm` where held.
+        gradient, state, params = trees
         with contextlib.nullcontext() if norm is None else held(norm):
             return update(gradient, state, params, extras)
 
-    device = called(*(_viewed(tree, params, apart) for tree in (gradient, state, params)), extras, norm)
-    host = lying(called)(*(_viewed(tree, params, kept) for tree in (gradient, state, params)), extras, norm)
+    def views(at: Sequence[bool]) -> tuple:
+        return tuple(_viewed(tree, params, at) for tree in (gradient, state, params))
+
+    device = called(views(apart), extras, norm)
+    host = lying(called)(views(kept), extras, norm)
     return tuple(_merged(on_device, on_host_, params, kept)
                  for on_device, on_host_ in zip(device, host, strict=True))
 

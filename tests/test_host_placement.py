@@ -797,7 +797,8 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
 
     objective, layout, table = trained_engram_run()
     made = {"adamw": AdamW(weight_decay=0.1), "muon": Muon(weight_decay=0.1, adam_weight_decay=0.1)}[spec]
-    mesh, optimizer = MeshSpec(fsdp=5).build(jax.devices()[:5]), OptimConfig(optimizer=made, lr=0.05, clip=0.5)
+    mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
+    optimizer = OptimConfig(optimizer=made, lr=0.05, clip=0.5)
 
     @functools.cache
     def trainer(placed: str, wide: bool) -> Trainer:
@@ -820,10 +821,10 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
                 steps[placed, wide] = stepping.compile(state, batch)
             state, *_ = steps[placed, wide](state, batch)
         last[placed] = state
-        # The table and its moments at its own rows, as the device run holds them.
+        # The table and its moments at its own rows, as the device run holds them, read off the host.
         held = flatten_dict(state.variables["params"])
-        copies = [copy[:168] for copy in table_copies(state.opt_state, table)]
-        return unflatten_dict({**held, table[1:]: held[table[1:]][:168]}), copies
+        copies = [np.asarray(copy)[:168] for copy in table_copies(state.opt_state, table)]
+        return unflatten_dict({**held, table[1:]: np.asarray(held[table[1:]])[:168]}), copies
 
     layouts_agree(run, lambda seed: (np.int32(seed),), f"three {spec} updates of a host table, a window of "
                   f"{accumulation}", "host", "device")
