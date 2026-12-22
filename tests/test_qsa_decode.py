@@ -908,10 +908,10 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
         else:
             operands = [[shape for shape, _ in call.signature[0]] for call in calls
                         if call.name.startswith("attention_forward")]
-            pooled = [shapes for shapes in operands if shapes.count((4, 8192, 1, 128)) == 2]
-            assert pooled and len(pooled) == len(operands), (names, operands)
-            assert all(any(len(shape) == 2 and shape[0] == 2 and 259 <= shape[1] < capacity
-                           for shape in shapes) for shapes in pooled), pooled
+            assert operands and all(shapes.count((4, 8192, 128)) == 2 for shapes in operands), operands
+            tables = [[shape for shape in shapes if len(shape) == 2] for shapes in operands]
+            assert all(any(rows == 2 and 259 <= keys < capacity for rows, keys in held)
+                       for held in tables), tables
         (scored,) = [[shape for shape, _ in call.signature[0]] for call in calls
                      if call.name == "indexer_scores"]
         assert scored == [(2, 1, 4, 128), *kept, (2,)], scored
