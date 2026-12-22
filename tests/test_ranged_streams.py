@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
+from interop_support import assert_restores
 from model_support import attending
 from reference_error import assert_as_exact, dew_path
 
@@ -32,8 +33,8 @@ SPANNING = ("deepseek-v4-tiny", "deepseek-v4-dspark-tiny", "deepseek-v41-tiny", 
 DSpark, V4.1's Single-Pass schedule, carried head, engram layers and DSpark, Qwen4-Exp's gated residual
 and engram layers, and GLM-5.3-Flash's mean."""
 
-SEEDS = {**dict.fromkeys(SPANNING, 8), **{f"{name} left by its last layer": 8 for name in SPANNING}}
-"""Check 1's declared seeds for each site of the file, sized by `seeds_for` on armada."""
+SPANNING_SEEDS = 8
+"""Check 1's declared seeds for each spanning range, sized by `seeds_for` on armada."""
 
 
 def _loaded(name: str) -> Pretrained:
@@ -86,38 +87,33 @@ def test_streams_over_a_range_spanning_the_stack_compute_the_whole_stacks(name):
     layer and left by the stack's own collapse, are on par with its streams over the whole stack (check
     1, against them in float64): its logits, its engram layers', learned head's and Single-Pass
     schedule's included, V4's prediction depths reading the streams the trunk ends with, and DSpark's
-    context, its targets' streams."""
+    context, its targets' streams. So are its logits under a loop of one pass, which computes the stack once:
+    a loop runs the range again, so the range's last layer leaves the streams itself, by the head the stack's
+    end would collapse them by, which it holds (`hc_head`): V4's learned head, Qwen4-Exp's gated read,
+    V4.1's carried pre or the mean. The loop drafts by no DSpark, which reads beside a loop's residual, and
+    V4's depths, which read the streams the trunk ends with, are refused under one."""
     loaded = _loaded(name)
     whole = loaded.model
-    assert_as_exact(_read(_spanning(whole)), dew_path(_read(whole)), _drawn(loaded),
-                    f"{name} over a spanning range",
-                    seeds=SEEDS[name], truth_fn=_read(whole.clone(dtype=jnp.float64)))
+    ranged = _spanning(whole)
+    looped = (None if whole.mtp_hyper_connections is not None
+              else ranged.clone(dspark=None, loop=Loop(1, step_norm=False)))
 
+    def left(logits) -> dict:
+        return {} if looped is None else {"left by its last layer": logits()}
 
-@attending("reference")
-@pytest.mark.parametrize("name", [name for name in SPANNING if name != "deepseek-v4-tiny"])
-def test_a_range_its_last_layer_leaves_collapses_as_the_stacks_head_does(name):
-    """Under a loop, which runs the range again, the range's last layer leaves the streams itself, by the
-    head the stack's end would collapse them by, which it holds (`hc_head`): V4's learned head,
-    Qwen4-Exp's gated read, V4.1's carried pre or the mean. A loop of one pass computes the stack
-    once, so the decoder is on par with its streams over the whole stack, the stack's head's weights
-    moved to its last layer (check 1, against the whole stack in float64). DSpark, which reads beside
-    a loop's residual, is left out of both, and V4's depths, which read the streams the trunk ends with,
-    are refused under a loop."""
-    loaded = _loaded(name)
-    whole = loaded.model.clone(dspark=None)
-    looped = _spanning(whole).clone(loop=Loop(1, step_norm=False))
-    moved = functools.partial(_head_moved, whole)
+    def over_the_range(variables, ids):
+        return {"read": _read(ranged)(variables, ids),
+                **left(lambda: looped.apply(_head_moved(whole, variables), ids))}
 
-    def logits(model, held=lambda variables: variables):
-        return jax.jit(lambda variables, ids: model.apply(held(variables), ids))
+    def over_the_stack(model):
+        def run(variables, ids):
+            read = _read(model)(variables, ids)
+            return {"read": read, **left(lambda: read["logits"])}
+        return jax.jit(run)
 
-    assert_as_exact(logits(looped, moved), dew_path(logits(whole)), _drawn(loaded),
-                    f"{name} left by its last layer",
-                    seeds=SEEDS[f"{name} left by its last layer"],
-                    truth_fn=logits(whole.clone(dtype=jnp.float64)))
-
-
+    assert_as_exact(jax.jit(over_the_range), dew_path(over_the_stack(whole)), _drawn(loaded),
+                    f"{name} over a spanning range", seeds=SPANNING_SEEDS,
+                    truth_fn=over_the_stack(whole.clone(dtype=jnp.float64)))
 
 
 @pytest.mark.parametrize("one_stream", [False, True], ids=["fixture", "one stream"])
@@ -694,12 +690,12 @@ def test_a_qwen4_exp_prediction_layer_saves_as_the_release_holds_it_and_reads_ba
     """Qwen4-Exp's prediction layer, drawn beside the fixture's trunk (one depth over its streams, its gated
     head and grouped hidden norm, no final norm: `MTPBlock`), saved in the family's layout holds the
     release's prediction tensors (`RELEASED_MTP`) and nothing else below `mtp.`, and read back is the same
-    decoder, its trunk's and its depth's logits its own exactly, its depth drafting a speculative decode that
-    emits the greedy walk (row 17290: the release's prediction layer was left unread); a depth of the delta
-    net's kind (`mtp_layer_type`) reads back as its own (its review: the depth's `layer_types` were left
-    unwritten), a full attention depth over a trunk of delta nets alone reads back as its own (its next
-    review: it was left unstated, which over delta nets alone builds their kind), and a load keeping no depth
-    reads the release as the trunk alone (`prediction_depths=0`: the nested count was left at one)."""
+    decoder, every weight its own exactly, its depth drafting a speculative decode that emits the greedy walk
+    (row 17290: the release's prediction layer was left unread); a depth of the delta net's kind
+    (`mtp_layer_type`) reads back as its own (its review: the depth's `layer_types` were left unwritten), a
+    full attention depth over a trunk of delta nets alone reads back as its own (its next review: it was left
+    unstated, which over delta nets alone builds their kind), and a load keeping no depth reads the release
+    as the trunk alone (`prediction_depths=0`: the nested count was left at one)."""
     from safetensors import safe_open
 
     from dew.sampling import Sample, Sampling, Speculative, generate
@@ -721,20 +717,12 @@ def test_a_qwen4_exp_prediction_layer_saves_as_the_release_holds_it_and_reads_ba
             names = list(tensors.keys())
             held.update(name.removeprefix("mtp.") for name in names if name.startswith("mtp."))
     back = Pretrained.load(tmp_path / "saved", dtype="float32")
-    assert back.model == model
+    assert_restores(model, variables, back)
     if (trunk, kind) == (None, "full_attention"):
         assert sorted(held) == sorted(RELEASED_MTP)
         alone = Pretrained.load(tmp_path / "saved", dtype="float32", prediction_depths=0).model
         assert alone == model.clone(num_nextn_predict_layers=0, mtp_hyper_connections=None)
 
-    def logits(model, variables):
-        # The trunk's logits, and its depth's from the streams it reads (`hidden_and_mtp_inputs`).
-        _, streams = model.apply(variables, ids, method="hidden_and_mtp_inputs")
-        return model.apply(variables, ids), model.apply(variables, streams, ids, method="mtp_logits")[0]
-
-    for ours, theirs in zip(jax.tree.leaves(logits(back.model, back.variables)),
-                            jax.tree.leaves(logits(model, variables)), strict=True):
-        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
     # Its depth drafts a speculative decode, which at zero temperature emits the greedy walk.
     walked, speculated = (generate(back.model, back.variables, ids, 6, key=jax.random.key(0),
                                    sampling=Sampling(temperature=0, strategy=strategy))
