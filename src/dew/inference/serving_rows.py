@@ -95,6 +95,9 @@ class Row:
     """A speculative row's last draw, which its next block feeds first (`DecoderState.pending`), -1 where
     none waits: a preempted row's is folded into no prompt, and its seat holds it waiting again
     (`Admission.pending`)."""
+    acceptance: np.ndarray | None = None
+    """What a speculative row's next block drafts by (`DecoderState.acceptance`), as its last read block left
+    it; None before one, or where the server's plan prices no draft."""
     held: int = 0
     """The slots the row's cache holds once every call dispatched so far has run, at most: its prompt's
     pieces, and once it draws, its prompt and every draw read beside what the calls not yet read write

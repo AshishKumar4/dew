@@ -362,10 +362,11 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
                 host: int = 0, *, ahead: int = 0, lookahead: int = 0) -> tuple[nn.Module, Rows]:
     """The model over its cache's layout, its pages pooled for `slots` rows of `capacity` slots in `groups`
     where it pages, and the rows' host side (`Server.from_task`'s arguments, `ahead` the slots past its
-    prompt the call seating a row writes, `call_writes`, `lookahead` the tokens past a page its keys depend on,
-    `Pages.lookahead`). A pool its layout names no pages of starts at every row's `SHARED_PAGES_FROM` slots,
-    what whole rows short of the crossover hold, and grows with the pages its rows take (`Server._grow_pool`) to every row's whole
-    capacity, which it never needs past; a pool of named pages holds those."""
+    prompt the call seating a row writes, `call_writes`, `lookahead` the tokens past a page its keys depend
+    on, `Pages.lookahead`). A pool its layout names no pages of starts at every row's `SHARED_PAGES_FROM`
+    slots, what whole rows short of the crossover hold, and grows with the pages its rows take
+    (`Server._grow_pool`) to every row's whole capacity, which it never needs past; a pool of named pages
+    holds those."""
     if host and not prefix_cache:
         raise ValueError("a host tier keeps a prefix cache's pages; serve with "
                          "cache=PagedKV(prefix_cache=True)")

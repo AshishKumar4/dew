@@ -32,6 +32,14 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `Server.reload` takes effect for the rows running, speculative ones among them: each prefills its prompt and
   its draws again under the new weights and draws on, where a sampled row drew on over the old weights' cache
   and a speculative server refused. A reload costs one prefill a running row.
+- `Speculative(price=...)` lets each row draft as deep as its own blocks have paid for, `price` being what one
+  more token of a block costs as a share of a block of one (`Server.draft_price()` reads it off a server's
+  steps); a server then steps blocks as wide as its deepest row. A row's depth hangs on its own history alone,
+  so a request draws the same tokens whatever it is served beside. 0, the default, drafts every block whole.
+- A speculative block forms the target's and the draft's distributions again only at the slot a row's block
+  ends on, where it held both over the whole vocabulary at every slot; its draws and likelihoods are the same.
+- A served row that reaches further than any before it, or drafts deeper, waits on no compile: the decoding step
+  for it compiles on a background thread while a step already compiled, which reads and feeds more, serves it.
 - `Server.from_task`'s `admission` caps the prompts a step prefills and defaults to every slot: a step takes as
   many as its devices have room for its compiled workspace, and a prompt too long for that alone goes in
   pieces, where up to eight prompts of any length went together and could run out of memory.

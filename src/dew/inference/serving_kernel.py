@@ -188,6 +188,9 @@ class Admission:
     """Each row's last draw its next speculative block feeds first (`DecoderState.pending`), -1 for none: a
     preempted row's, whose prefill holds every draw before it, the draw itself the last of `steps`."""
     prefilled: tuple[DecoderState, jax.Array] | None = None
+    acceptance: jax.Array | None = None
+    """Each row's `DecoderState.acceptance` as it is seated: a fresh row's (`opening_acceptance`), or what a
+    preempted one's blocks left; None where the server's plan prices no draft."""
 
 
 @struct.dataclass
@@ -210,6 +213,9 @@ class Draws:
     pending: jax.Array | None = None
     """Whether each row's last draw waits for its next speculative block to feed it first
     (`DecoderState.pending`), `[slots]`; None where rows sample a token a step."""
+    acceptance: jax.Array | None = None
+    """What each row's next block drafts by, `[slots, 3]` (`DecoderState.acceptance`); None where a plan
+    prices no draft."""
 
 
 def _base_rows(model: nn.Module, rows: int) -> jax.Array | None:
@@ -379,6 +385,9 @@ def _seated(state: Slots, decoder: DecoderState, real: jax.Array, admission: Adm
     if decoder.pending is not None:
         # A preempted speculative row's last draw waits unfed again, as its next block feeds it first.
         decoder = dataclasses.replace(decoder, pending=place(decoder.pending, admission.pending))
+    if decoder.acceptance is not None:
+        assert admission.acceptance is not None, "a priced plan's rows are seated with what they draft by"
+        decoder = dataclasses.replace(decoder, acceptance=place(decoder.acceptance, admission.acceptance))
     return (Slots(decoder,
                   place(state.tokens, history(admission.history)),
                   place(state.valid, history(admission.history_valid)),
@@ -407,6 +416,8 @@ class Dense:
     forward switching each later pass on the rows' counts: the program a
     server steps while a request of its rows gives one (`Server.submit`'s
     `loop_passes`), every pass run in one program without a switch else.
+    `width` is the tokens a speculative step feeds a row (`block_step`),
+    as few as its deepest row drafts by; None, the plan's block.
     `reach` is the slots of each row a decoding step reads at most, its rows
     holding no more after it (`dew.nn.kv_cache.reaching`): the server's
     pure decode steps run at the bucket its rows' extents reach, so a short
@@ -419,6 +430,7 @@ class Dense:
     plan: Speculative | None = None
     prng: str = dataclasses.field(default_factory=lambda: str(jax.config.jax_default_prng_impl))
     counted: bool = False
+    width: int | None = None
     reach: int | None = None
 
     def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
@@ -511,7 +523,7 @@ class Paged:
 
     `mixed` runs the admitting step as one forward, as `Dense.mixed` does;
     `continuing` pieces (chunks, or a shared prefix's pages) read their
-    row's earlier keys; `plan`, `prng`, `counted` and `reach` are `Dense`'s,
+    row's earlier keys; `plan`, `prng`, `counted`, `width` and `reach` are `Dense`'s,
     a reach reading each row's first pages of its table alone.
     """
 
@@ -521,6 +533,7 @@ class Paged:
     plan: Speculative | None = None
     prng: str = dataclasses.field(default_factory=lambda: str(jax.config.jax_default_prng_impl))
     counted: bool = False
+    width: int | None = None
     reach: int | None = None
 
     def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
@@ -678,13 +691,15 @@ def _speculated(model: nn.Module, params: Variables, pad_id: int, placement: Pla
                      jax.random.wrap_key_data(state.keys, impl=placement.prng), prompt_width=capacity,
                      budget=state.budget)
     block = block_step(state.decoder, view, jnp.zeros_like(view.active), plan, ops,
-                       decoding.chain(transforms, head), decoding.finish(stopping), state.budget)
+                       decoding.chain(transforms, head), decoding.finish(stopping), state.budget,
+                       width=placement.width)
     kept, committed = block.kept, block.step
     draws = Draws(block.tokens, kept & drawn[:, None], drawn & block.stopped, drawn & block.terminated,
                   jnp.where(kept, block.behavior, 0.0), jnp.where(kept, block.raw, 0.0),
                   *((None, None) if block.head is None
                     else block.head.kept(kept & drawn[:, None])),
-                  pending=None if block.state.pending is None else drawn & (block.state.pending >= 0))
+                  pending=None if block.state.pending is None else drawn & (block.state.pending >= 0),
+                  acceptance=block.state.acceptance)
     following = Slots(block.state, committed.tokens, committed.valid, committed.step, state.budget,
                       committed.active, state.keys, state.automaton, state.passes)
     if mixed is not None:
