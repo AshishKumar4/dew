@@ -812,6 +812,7 @@ def packed_rows(sessions: Sequence[Session], width: int, *, truncation: str, sha
 def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
          estimator: str = "group", truncation: str = "mask", credit: str = "session",
          support_capacity: int | None = None, overlong: tuple[int, int] | None = None,
+         shaping: Mapping[int, Sequence[float]] | None = None,
          whitening: tuple[float, float] | None = None, share: bool = False,
          centered: bool = False, estimate: bool = True) -> dict[str, np.ndarray]:
     """Strictly merge each trained session's calls, then pack the chains into `[rows, width]`.
@@ -828,7 +829,7 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
     ids alone, and `behavior_log_probs`, `versions` and `call_index` are set
     on those ids. `advantages` holds, on each sampled id, its call's
     advantage, which `estimator` computes within its `(task, group)` over
-    `credit` (`advantages`, which reads `overlong` and
+    `credit` (`advantages`, which reads `overlong`, `shaping` and
     `whitening`), and `token_rewards` the rewards that land on
     each sampled id (`TOKEN_REWARDS_KEY`).
     `session_weights` is one over the session's number of sampled ids on
@@ -861,7 +862,7 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
     if rows is not None and (type(rows) is not int or rows < 1):
         raise ValueError("rows is a positive integer, or None for as many as the chains need")
     values = (advantages(sessions, estimator, truncation=truncation, credit=credit, overlong=overlong,
-                         whitening=whitening) if estimate else None)
+                         shaping=shaping, whitening=whitening) if estimate else None)
     built = _built(sessions, width, truncation)
     trainable = np.zeros(len(sessions), np.int64)
     for chain in built:

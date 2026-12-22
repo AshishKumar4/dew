@@ -799,7 +799,10 @@ def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung(
     warpgroup to 120, which spilled 40 bytes on a B200), its derivation offers the same walk at its next
     reader rung (`MosaicBackward.rungs`), as its certification climbed to it, again and again past each
     refused rung. Re-derived past the refusal alone, the step took the pair's walk and then two launches,
-    1.488 ms against the 1.152 its one-CTA walk ran with no reader."""
+    1.488 ms against the 1.152 its one-CTA walk ran with no reader. A walk of one compute warpgroup beside a
+    small reader raises it to the most a thread takes, and each rung past it states the registers its launch
+    moves its roles to (`resources.role_registers`)."""
+    from dew.nn.kernels.templates import attention_mosaic_dkv, resources
 
     spans = template.spans(4096, 4096, 1, causal=True)
     query, key = _sd(1, 4096, 32, 128), _sd(1, 4096, 8, 128)
@@ -813,7 +816,16 @@ def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung(
         for refused in (derived, *rungs[:-1]):
             refusals.refuse_launch(op, ba, refused, {"attention_dkv_fused"})
             offered.append(op.derived(ba, target))
+        alone = dataclasses.replace(derived, dkv=dataclasses.replace(derived.dkv, consumers=1), reader=80,
+                                    lowered=None)
+        stated, moved = [], []
+        for rung in attention_mosaic_dkv.dq_reader_rungs(alone, query, target):
+            if rung.reader:
+                ((reader, _),), floor = attention_mosaic_dkv.dq_reader_planned(rung, query, target)
+                stated.append((resources.raise_ceiling(), rung.reader, rung.lowered))
+                moved.append(resources.role_registers((1, reader.weight, 0), floor=floor))
     assert offered == rungs, (offered, rungs)
+    assert stated and moved == stated, (moved, stated)
 
 
 @COMPILES_ON_CPU
