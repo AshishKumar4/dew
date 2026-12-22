@@ -169,7 +169,8 @@ def asks_records(template) -> bool:
     return any(legacy_collections(path, names) for path, names in _leaves(template).items())
 
 
-def stored_records(directory: str, frozen: Mapping[str, Mapping[str, str]]) -> dict[str, dict[str, object]]:
+def stored_records(directory: str, frozen: Mapping[str, Mapping[str, str]]
+                   ) -> Mapping[str, Mapping[str, object]]:
     """Orbax's metadata of each collection a step records in its store (`frozen`, by tree and collection, each
     its record's digest) under `directory`; a record gone from the store is the store's read's to refuse
     (`Checkpoints._frozen_values`)."""
@@ -191,11 +192,11 @@ def beside_records(stored, records: Mapping[str, Mapping[str, object]]):
     `a/b`, and collection, its record's metadata) at its place in its tree: what a migration reads of the
     step's leaves (`migration`)."""
     held = {name: dict(tree) if isinstance(tree, Mapping) else tree for name, tree in dict(stored).items()}
-    for tree, collections in records.items():
+    for tree, recorded in records.items():
         node = held
         for key in tree.split("/"):
             node = node.setdefault(key, {})
-        node.update(collections)
+        node.update(recorded)
     return held
 
 
