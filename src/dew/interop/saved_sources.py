@@ -527,7 +527,7 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
                                       building: Mapping[str, object]) -> Loaded:
     """The native release in `source` as the `kind` of source a run starts from: its run's step
     (`dew.inference.models.ReleasedRun`) as its task's bundle where its task declares one
-    (`ReleasedTask.source_of`, a decision task's), else as its model's (`Pretrained.from_saved`: any
+    (`ReleasedTask.source_kind`, a decision task's), else as its model's (`Pretrained.from_saved`: any
     token task's run, its model in its native layout where no family's writes it; row 4785), placed on
     `mesh` under `layout`, or on the host (`on_host`), every tree of it, computing in `dtype` and stored in
     `param_dtype` ("auto": as the release stores it), its weights read where `weights` asks, else their
@@ -560,7 +560,7 @@ def native_source[Loaded: Pretrained](kind: type[Loaded], source: str | Path, *,
     if task is not None and issubclass(task, ReleasedTask):
         if not issubclass(found := task.source_kind(run), kind):
             raise another_kind(found, kind, source, "load")
-        bundle = task.source_of(run, **placed)
+        bundle = found.from_saved(run, **placed)
     elif "model" in run.record:
         bundle = Pretrained.from_saved(run, **placed)
     else:

@@ -685,7 +685,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   quantizes its inputs, or a source of another kind than the class it is called on, a decision run's native
   release among them. `max_seq_len` on a pipeline and `text_only` with the transformers fallback were ignored
   and are refused. A `CompositeSource` names its bundle's class (`kind`), which a source kind registered
-  outside Dew must state, as a `ReleasedTask` names its own (`source_kind`).
+  outside Dew must state, and a `ReleasedTask` names its bundle's class (`source_kind`) in place of building
+  it (`source_of`).
 - `Decide.compile_scoring` is gone: compile the passes a workload runs with `Decide.compile_passes`, or a
   server's queue with `ScoringServer.compile_waiting`.
 - Dew requires its JAX build 0.12.0.1.post97 and its CUDA and PJRT plugins 0.12.0.1.post96 (post81's until now). A

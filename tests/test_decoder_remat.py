@@ -476,6 +476,7 @@ def test_ungated_template_attention_coalesces_context_and_attention_kept():
     """Ungated template attention under `minimal_with_context` saves its output once (`ATTENTION_KEPT`)
     while preserving exact nonzero outputs and gradients; gated attention preserves its distinct post-gate
     `CONTEXT` save."""
+    from jax.extend.core import jaxpr_as_fun
     from model_support import attending
 
     from dew.nn.programs import equations
@@ -489,21 +490,22 @@ def test_ungated_template_attention_coalesces_context_and_attention_kept():
     @attending("template")
     def run(remat, *, output_gate: bool):
         model = model_for("dense", remat=remat, dropout_rate=0.0, output_gate=output_gate)
-        variables = nn.unbox(model.init(jax.random.key(0), ids))
+        variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
         loss = functools.partial(_mean_sq, model, variables, ids)
-        traced = jax.make_jaxpr(jax.value_and_grad(loss, has_aux=True))(variables["params"])
+        traced, made = jax.make_jaxpr(jax.grad(loss, has_aux=True), return_shape=True)(variables["params"])
         ctx_count = sum(
             eqn.primitive.name == "name" and eqn.params.get("name") == Residual.CONTEXT
             for eqn in equations(traced.jaxpr)
         )
-        (val, out), grads = jax.value_and_grad(loss, has_aux=True)(variables["params"])
-        return ctx_count, val, out, grads
+        grads, _ = jax.tree.unflatten(jax.tree.structure(made), jax.jit(jaxpr_as_fun(traced))(
+            *jax.tree.leaves(variables["params"])))
+        return ctx_count, grads
 
     from dew.nn.backbones.decoder_block import RematPolicy
 
-    ctx_ungated, _, _, g_remat = run("minimal_with_context", output_gate=False)
-    ctx_gated, _, _, _ = run("minimal_with_context", output_gate=True)
-    ctx_mismatched, _, _, _ = run(
+    ctx_ungated, g_remat = run("minimal_with_context", output_gate=False)
+    ctx_gated, _ = run("minimal_with_context", output_gate=True)
+    ctx_mismatched, _ = run(
         RematPolicy(save=(Residual.ATTENTION_KEPT,), offload=(Residual.CONTEXT,)), output_gate=False)
     assert ctx_ungated == 0 and ctx_gated > 0 and ctx_mismatched > 0
     _check_grouped_query_context_tag()
@@ -519,10 +521,9 @@ def test_ungated_template_attention_coalesces_context_and_attention_kept():
                           output_gate=output_gate).clone(**wide_kw)
         m_f64 = m_ref.clone(dtype=jnp.float64)
 
-        def _draw(seed, _m=m_remat):
+        def _draw(seed, _initialized=jax.jit(m_remat.init)):
             x = jnp.asarray(np.random.default_rng(seed + 100).integers(1, 32, (8, 16)), jnp.int32)
-            v = nn.unbox(_m.init(jax.random.key(seed + 100), x))
-            return v, x
+            return nn.unbox(_initialized(jax.random.key(seed + 100), x)), x
 
         def _eval(model, route_name: str, wide: bool = False):
             @attending(route_name)
