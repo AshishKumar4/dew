@@ -428,7 +428,9 @@ def test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplace
     """A green that read no limit, then a red on the same checkout whose failing path read the memory limit:
     unplaced (the planner, a kept task), the limit read is no destination's, so the red differing from here
     only there ran on these inputs as far as is known and revokes the green; the task, placed, reads its own
-    limit, and there the red, under another, ran on other inputs."""
+    limit, and there the red, under another, ran on other inputs. A check-1 site's red draw ran on a host no
+    lookup of its judge's is on, so its limit tells nothing, placed or declared uniform, where a source changed
+    since does."""
     # The planner reads no destination's limit (none declared uniform, as a fleet task's environment may).
     monkeypatch.delenv("DEW_UNIFORM_LIMITS", raising=False)
     file = "tests/test_mem_flaky.py"
@@ -453,6 +455,24 @@ def test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplace
     (cgroup / "memory.max").write_text("4294967296\n")
     assert not ci.reusable("3.12", [(file, "")], common, {})
     assert ci.reused("3.12", file, "", common) is not None
+
+    keys, records = ci.run_keys, ci.run_keys.records
+    judge, held = ci.row("3.12", file, "test_flaky"), "GenuineIntel-6-143"
+    green = records.begun("3.12", judge, held, common, "token", fresh_only=True)
+    red = records.revoked("3.12", judge, held, common, "token")
+    drew = ["limit:cpu", "limit:memory"]
+    keys.kept_evidence("3.12", judge, {held: red}, drew,
+                       keys.part_digests(keys.key_parts(file, "test_flaky", drew)), "token", None)
+    (cgroup / "memory.max").write_text("max\n")
+    monkeypatch.setenv("DEW_UNIFORM_LIMITS", "limit:memory")
+    current, _ = records.epoch("3.12", judge, held, common, "token")
+
+    def stands(placed: bool) -> bool:
+        return ci.planning.outlasts({"epoch": green}, current, judge, held, "token", None, placed=placed)
+
+    assert not stands(placed=True) and not stands(placed=False)
+    Path(file).write_text(Path(file).read_text() + "    assert True\n")
+    assert stands(placed=True) and stands(placed=False)
 
 
 def test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse(
