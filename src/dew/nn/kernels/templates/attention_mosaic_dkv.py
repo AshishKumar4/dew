@@ -501,11 +501,13 @@ def dq_reader_rungs(config: BackwardTiles, query, target: targets.GpuTarget) -> 
     step, consumers = resources.facts().raises().step, tiles.consumers
     width = _width(query.shape[-1], family, query.dtype)
     start = dq_reader_registers(family, tiles.block_q, width)
-    reader = config.reader or start
-    lowered = dq_reader_budget(family, consumers, tiles.block_q, width, config.reader, config.lowered).floor
+    budget = dq_reader_budget(family, consumers, tiles.block_q, width, config.reader, config.lowered)
+    # What the refused launch's roles were moved to: at the most a thread takes, its compute warpgroups held
+    # less than its reader left them, and its reader more than it asked.
+    held, *_, reader, lowered = resources.role_registers((*(1,) * consumers, budget.weight, 0),
+                                                         floor=budget.floor)
     warpgroups = family.warpgroups(consumers, joined=joined)
     pool = resources.entry_registers(warpgroups) * warpgroups
-    held = (pool - reader - lowered) // consumers // step * step
     least = (start - step) // 2 + step
     max_raised = min(resources.raise_ceiling(), pool - consumers * held - least)
     for raised in range(lowered + step, max_raised + 1, step):

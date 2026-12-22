@@ -10,7 +10,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import rime as _rime
 from generation_support import INTERPRETS
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
@@ -124,8 +123,9 @@ def _fragment_store_passes(row_floats: int, columns: int) -> int:
     takes into a plain block whose rows are `row_floats` long: an 8-row slab by 8 columns at a time, lane `l`
     two adjacent floats of row `l // 4` at column `2 (l % 4)`, 64 bits a lane, over a 32-row tile of
     `columns`."""
-    return sum(_rime.schedule_wavefronts(
-        [(slab + lane // 4) * row_floats * 4 + (block + 2 * (lane % 4)) * 4 for lane in range(32)], 8)
+    return sum(swizzling.wavefronts(
+        [swizzling.staged_address(slab + lane // 4, (block + 2 * (lane % 4)) * 4, row_floats * 4,
+                                  swizzling.UNSWIZZLED) for lane in range(32)], 8)
         for slab in range(0, 32, 8) for block in range(0, columns, 8))
 
 

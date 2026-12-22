@@ -10,7 +10,7 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 import jax
 import rime as _rime
@@ -74,15 +74,31 @@ def swizzle_transforms(dtype, swizzle: int) -> tuple:
     return (tiling,) if swizzle < NARROWEST_SWIZZLE_BYTES else (tiling, SWIZZLE(swizzle))
 
 
+BANKS = 32
+"""Shared memory's banks, each 4 bytes wide: a warp's access takes one pass through them a phase of its lanes
+(`wavefronts`)."""
+
+
+def staged_address(row: int, column_bytes: int, row_bytes: int, swizzle: int) -> int:
+    """The byte offset of a block's `row` at `column_bytes` into it, its rows `row_bytes` long, staged at
+    `swizzle` bytes (`swizzle_transforms`: `TILE_ROWS`-row tiles a swizzle's row wide, laid row-major, each
+    16-byte chunk of a tile's row XORed by the row's place in the swizzle's span, TMA's and Mosaic GPU's
+    swizzle: address bits 4 up XORed by bits 7 up, as many as a swizzle's row holds chunks); plain where
+    `UNSWIZZLED`."""
+    if swizzle == UNSWIZZLED:
+        return row * row_bytes + column_bytes
+    tile = ((row // TILE_ROWS) * (row_bytes // swizzle) + column_bytes // swizzle) * TILE_ROWS * swizzle
+    offset = tile + (row % TILE_ROWS) * swizzle + column_bytes % swizzle
+    return offset ^ (((offset >> 7) & (swizzle // 16 - 1)) << 4)
+
+
 @dataclasses.dataclass(frozen=True)
 class TracedStaging:
-    """The byte offset of a row and column of a block staged at `swizzle` bytes (`swizzle_transforms`:
-    `TILE_ROWS`-row tiles a swizzle's row wide, laid row-major, each 16-byte chunk of a tile's row XORed by
-    the row's place in the swizzle's span, TMA's and Mosaic GPU's swizzle: address bits 4 up XORed by bits 7
-    up, as many as a swizzle's row holds chunks), its rows `row_bytes` long, plain where `UNSWIZZLED`, traced
-    in a kernel's Mosaic GPU MLIR: its row's part apart (`anchor`, loop-invariant where a loop walks the rows
-    below one) from a row's place below it (`address`), as a drain reads a staged tile row by row
-    (`gathered.row_pieces`, the GEMM's transposed drain)."""
+    """`staged_address` traced in a kernel's Mosaic GPU MLIR, of a block whose rows are `row_bytes` long
+    staged at `swizzle` bytes: the one traced form of the rule, its row's part apart (`anchor`, loop-invariant
+    where a loop walks the rows below one) from a row's place below it (`address`), as a drain reads a staged
+    tile row by row (`gathered.row_pieces`, the GEMM's transposed drain; three copies of the rule agreed only
+    because each kept within one tile)."""
 
     row_bytes: int
     swizzle: int
@@ -108,7 +124,7 @@ class TracedStaging:
     def address(self, anchor: tuple, below=None):
         """The byte offset of the row `below` (an i32; none, the anchor's own) the anchor's row at its
         column (`anchor`), within the anchor's `TILE_ROWS`-row tile: each 16-byte chunk XORed by the row's
-        place in the swizzle's span."""
+        place in the swizzle's span, as `staged_address` states it."""
         from jax.experimental.mosaic.gpu import utils as mgpu_utils
         from jax.extend.mlir import ir
         from jax.extend.mlir.dialects import arith
@@ -128,18 +144,45 @@ class TracedStaging:
                           arith.xori(within, chunk))
 
 
+def wavefronts(addresses: Sequence[int], width: int) -> int:
+    """The passes through shared memory's banks a warp's access of `width` bytes a lane at `addresses` (one a
+    lane, in lane order) takes: its lanes in phases of a bank row's bytes (`BANKS` words) each, and a phase as
+    many passes as the most distinct words any one bank holds among its lanes' (a word two lanes share is
+    one, a broadcast). Its lanes' count of phases where no two words of a phase share a bank."""
+    phase = BANKS * 4 // width
+    passes = 0
+    for start in range(0, len(addresses), phase):
+        held: dict[int, set[int]] = {}
+        for address in addresses[start:start + phase]:
+            for word in range(address // 4, (address + width) // 4):
+                held.setdefault(word % BANKS, set()).add(word)
+        passes += max(len(words) for words in held.values())
+    return passes
+
+
 @functools.cache
 def fragment_swizzle(rows: int, columns: int, itemsize: int) -> int:
     """The swizzle a `rows` x `columns` tile of `itemsize`-byte elements stages at where a warp writes and
     reads it a GPU accumulator's fragment at a time (an 8-row slab by 8 columns, lane `l` two adjacent
     elements of row `l // 4` at column `2 (l % 4)`: mma.sync's, wgmma's and tcgen05's read-out layouts
     alike): of the swizzles its rows fill whole (`SWIZZLE_BYTES` down to the narrowest) and plain, the one
-    those accesses pass shared memory's 32 banks fewest times at, the widest on a tie.
+    those accesses pass the banks fewest times at (`wavefronts`, by `staged_address`), the widest on a tie.
     Plain, a slab's 8 rows of 64 16-bit or fp32 columns share their banks: 8 passes a 16-bit store (row
     5271), 4 an fp32 sum's read or write, which 32-byte tiles take in one (B200 recurrence_keys_back: 30% of
     its shared wavefronts). Once a tile's shape: a derivation asks it of the same few tiles at every
-    candidate."""
-    return _rime.schedule_fragment_swizzle(rows, columns, itemsize)
+    candidate (an sm80 GEMM's derivation spent most of its time here)."""
+    stagings = [swizzle for swizzle in (SWIZZLE_BYTES, SWIZZLE_BYTES // 2, NARROWEST_SWIZZLE_BYTES)
+                if (columns * itemsize) % swizzle == 0 and rows % TILE_ROWS == 0]
+    stagings.append(UNSWIZZLED)
+
+    def passes(swizzle: int) -> int:
+        row_bytes = columns * itemsize
+        return sum(wavefronts(
+            [staged_address(slab + lane // 4, (block + 2 * (lane % 4)) * itemsize, row_bytes, swizzle)
+             for lane in range(32)], 2 * itemsize)
+            for slab in range(0, rows, TILE_ROWS) for block in range(0, columns, 8))
+
+    return min(stagings, key=lambda swizzle: (passes(swizzle), -swizzle))
 
 
 def plain(shape: tuple, dtype):
