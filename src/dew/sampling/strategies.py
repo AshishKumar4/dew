@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
+from types import ModuleType
 from typing import NamedTuple, Protocol
 
 import jax
@@ -947,16 +948,16 @@ RECALLED = 0.9
 last ten blocks or so decide its depth, and a row that stopped drafting forgets why and tries again."""
 
 
-def draft_depth(kept: ArrayLike, tested: ArrayLike, plan: Speculative) -> jax.Array:
+def draft_depth(kept: ArrayLike, tested: ArrayLike, plan: Speculative, xp: ModuleType = jnp):
     """The tokens a row's block feeds, from 1 to `plan.block`, whose blocks kept `kept` of the `tested`
     candidates (`[rows]`): its first token, and each candidate after it while that pays. A candidate is kept
     with probability `(kept + 1) / (tested + 2)` where every one before it is (the mean of a uniform prior
     after those trials), so a block of `n` tokens is expected to emit `1 + c + ... + c ** (n - 1)`, at a cost
     of `1 + (n - 1) * price` of a one-token block's: one more token is worth drafting while it emits more for
-    its own price than the block does for its."""
-    chance = (jnp.asarray(kept, jnp.float32) + 1) / (jnp.asarray(tested, jnp.float32) + 2)
-    depth = jnp.ones(chance.shape, jnp.float32)
-    deeper, reached, emitted = jnp.ones(chance.shape, bool), chance, jnp.ones(chance.shape, jnp.float32)
+    its own price than the block does for its. Computed in `xp`, NumPy where a host asks."""
+    chance = (xp.asarray(kept, xp.float32) + 1) / (xp.asarray(tested, xp.float32) + 2)
+    depth = xp.ones(chance.shape, xp.float32)
+    deeper, reached, emitted = xp.ones(chance.shape, bool), chance, xp.ones(chance.shape, xp.float32)
     for tokens in range(1, plan.block):
         deeper = deeper & (reached * (1 + (tokens - 1) * plan.price) >= plan.price * emitted)
         depth, emitted, reached = depth + deeper, emitted + reached, reached * chance
@@ -968,8 +969,7 @@ def opening_acceptance(strategy: Strategy | None) -> np.ndarray | None:
     prices no draft."""
     if not isinstance(strategy, Speculative) or not strategy.price:
         return None
-    with jax.ensure_compile_time_eval():
-        return np.array([0, 0, float(draft_depth(0.0, 0.0, strategy))], np.float32)
+    return np.array([0, 0, draft_depth(0.0, 0.0, strategy, np)], np.float32)
 
 
 def _learned(acceptance: jax.Array, plan: Speculative, matched: jax.Array, offered: jax.Array,
@@ -1436,8 +1436,10 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     keep = (slots >= first) & (slots < first + count[:, None])
     checkify.check(jnp.all(recorded.sound | ~keep),
                    "the model produced an emitted position without a distribution to score")
-    # The fed tokens each row keeps: its first and the candidates accepted after it, as many as it fed.
-    kept = jnp.where(active, jnp.minimum(matched, jnp.sum(fed, axis=1, dtype=jnp.int32)), 0)
+    # The fed tokens each row keeps: every one it emitted but the last, a pending token among them. The last
+    # is the next block's to feed, or a finished row's, whose cache holds its history without it as a sampled
+    # row's does, whether the block drew it after its candidates or a stop accepted it among them.
+    kept = jnp.where(active, count + first[:, 0] - 1, 0)
     following = _drafting_after(ops, state, _committed_state(ops, state, after, kept), proposed, verified,
                                 seen, kept, base[:, :block_size], prior=step.total() - first[:, 0])
     # The block's last emitted token, the replacement or bonus after the kept ones, is the next block's first.

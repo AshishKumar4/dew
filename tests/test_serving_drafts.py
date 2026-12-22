@@ -10,6 +10,7 @@ import pytest
 from model_support import decoder, initialized
 from serving_support import assert_same_draws
 from test_serving import hybrid_model
+from test_speculative import longrope_drafter
 
 from dew.inference import TextGeneration
 from dew.inference.serving import Server
@@ -27,22 +28,27 @@ def drawn_weights(model, key: int = 0):
     return initialized(model, jnp.ones((1, 4), jnp.int32), key=key)
 
 
-def drafting(kind: str, temperature: float = 1.0, **plan) -> TextGeneration:
+def drafting(kind: str, temperature: float = 1.0, stop: int | None = None, **plan) -> TextGeneration:
     """A task drawing speculative blocks over drawn weights: a decoder with two prediction depths (`depths`),
-    a stack of recurrent and attention layers with one (`hybrid`), or a loop drafting with its first passes
-    (`loop`). Sampled, its draws hang on what the drafter proposes: a drafter reading one wrong key draws
-    other tokens."""
+    a stack of recurrent and attention layers with one (`hybrid`), a block drafter's (`drafter`), or a loop
+    drafting with its first passes (`loop`), of recurrent and attention layers too (`looped-hybrid`).
+    Sampled, its draws hang on what the drafter proposes: a drafter reading one wrong key draws other
+    tokens. `stop` ends a row."""
     from dew.nn.backbones.decoder_stack import Loop
 
-    if kind == "loop":
-        model = decoder().clone(max_seq_len=128, loop=Loop(3, step_norm=False))
+    if kind in ("loop", "looped-hybrid"):
+        held = decoder().clone(max_seq_len=128) if kind == "loop" else hybrid_model()
+        model = held.clone(loop=Loop(3, step_norm=False))
         plan = {"draft_passes": 2, **plan}
+    elif kind == "drafter":
+        model = longrope_drafter().clone(rope_scaling=None)
     elif kind == "hybrid":
         model = hybrid_model().clone(num_nextn_predict_layers=1)
     else:
         model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=2)
     return TextGeneration(model, drawn_weights(model), sampling=Sampling(
-        temperature=temperature, strategy=Speculative(**{"block": 3, **plan})))
+        temperature=temperature, eos_token_ids=stop, pad_token_id=0,
+        strategy=Speculative(**{"block": 3, **plan})))
 
 
 def served(server: Server, requests: list[tuple[list[int], int]], first: int = 0) -> list:
@@ -59,14 +65,15 @@ def served(server: Server, requests: list[tuple[list[int], int]], first: int = 0
     ("depths", {"cache": PAGES, "chunk": 5, "decode_steps": 2}, 28),
     ("hybrid", {"cache": PAGES, "chunk": 5}, 12),
     ("loop", {"cache": PAGES, "chunk": 5}, 32),
-], ids=["pieces", "prefix", "prefix-in-pieces", "recurrent-prefix", "loop-prefix"])
+    ("drafter", {"cache": PAGES, "chunk": 5}, 32),
+], ids=["pieces", "prefix", "prefix-in-pieces", "recurrent-prefix", "loop-prefix", "drafter-prefix"])
 def test_speculative_rows_prefill_in_pieces_and_after_prefixes_as_a_lone_call(kind, options, hits):
     """A prompt prefilled a few tokens a step, after pages an earlier prompt left, or both, draws what the
     lone call draws, its drafter reading every token's keys and states as a whole prefill leaves them. A depth
     holds token `t` past `t - 1`'s place, so a page's last keys at each depth are the tokens after it: two
-    prompts that part right after a page share up to the page before, where a sampled row, or a loop's
-    drafts, shares it; and a stack that keeps a recurrent state reads a prefix as deep as one was kept,
-    its drafter's last states among it."""
+    prompts that part right after a page share up to the page before, where a sampled row, a loop's drafts or
+    a block drafter's windows, which hold each token at its own place, share it; and a stack that keeps a
+    recurrent state reads a prefix as deep as one was kept, its drafter's last states among it."""
     lone = drafting(kind)
     server = Server.from_task(lone, slots=4, capacity=64, admission=2, **options)
     first = [([*SHARED, 4, 5, 6], 9)]
@@ -75,6 +82,29 @@ def test_speculative_rows_prefill_in_pieces_and_after_prefixes_as_a_lone_call(ki
     assert server.prefix_hits == hits
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, first + after, strict=True)):
         assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+
+
+def test_a_prompt_continuing_a_row_its_draft_stopped_draws_as_one_no_state_was_kept_for():
+    """Rows of a looped stack of recurrent and attention layers, some ended by a stop their verify accepted
+    among a block's candidates, others by one drawn after them: a finished row's state is kept as its history
+    without its last token leaves it, as a sampled row's is, so a prompt that goes on from the row reads that
+    state and then the stop, and draws what a server keeping nothing draws. A state that had read the stop
+    would read it twice."""
+    talk = drafting("looped-hybrid", stop=5)
+
+    def serving(**kept) -> Server:
+        # Pages of one token, so every history ends at a page's end, where a state is kept.
+        return Server.from_task(talk, slots=4, capacity=64, cache=PagedKV(page_size=1, pages=256, **kept))
+
+    kept, plain = serving(prefix_cache=True, prefix_states=64), serving(prefix_cache=False)
+    prompts = [([1 + index % 9, 2 + index // 9, 3, 4], 24) for index in range(12)]
+    histories = [np.asarray(ticket.result().tokens)[0].tolist() for ticket in served(kept, prompts)]
+    ended = [held[:held.index(5, 4) + 1] for held in histories if 5 in held[4:]]
+    assert len(ended) > 4 and not kept.prefix_hits
+    again = [([*held, 6, 7], 8) for held in ended]
+    for ours, theirs in zip(served(kept, again, first=50), served(plain, again, first=50), strict=True):
+        assert_same_draws(ours.result(), theirs.result())
+    assert kept.prefix_hits >= sum(len(held) - 1 for held in ended)
 
 
 @pytest.mark.mesh(devices=3)

@@ -185,6 +185,11 @@ class DenseRows:
     def release(self, row: Row) -> None:
         """A dense row's slot is its storage; freeing the slot frees it."""
 
+    def unwritten(self, row: Row) -> set[tuple[int, int]]:
+        """No other row reads a dense row's slots."""
+        del row
+        return set()
+
     def reloaded(self) -> None:
         """A dense cache shares nothing across rows to invalidate."""
 
@@ -359,6 +364,11 @@ class PagedRows:
             return None
         entry = part.states.take(part.names(history, pages, row.salt)[-1], transient=True)
         return None if entry is None else row.group * self.states + entry
+
+    def unwritten(self, row: Row) -> set[tuple[int, int]]:
+        """The pages, `(group, page)`, that `row` has not filled: a prompt seated with it may name one it was
+        to write in the step that seated both (`Pages.reserve`'s `whole`)."""
+        return {(row.group, page) for page in row.pages[row.prefilled // self.pages[row.group].size:]}
 
     def release(self, row: Row) -> None:
         part = self.pages[row.group]

@@ -21,7 +21,7 @@ import pytest
 from block_support import VOCAB, block_causal, model, wrapped
 from model_support import TINY_DECODER, attending, model_draw
 from reference_error import as_given, assert_as_exact
-from serving_support import Served, assert_served_as_exact
+from serving_support import Served, assert_same_draws, assert_served_as_exact
 
 from dew.batch import BLOCKS_FIELD, TEXT_KEY
 from dew.inference.serving import Server
@@ -243,6 +243,26 @@ def test_a_served_prompt_carrying_its_groups_scores_what_it_scores_alone(request
     label = f"served {request.node.callspec.id}"
     assert_served_as_exact(served_blocky(prefix, images), requests, label, serving=serving,
                            seeds=(SEEDS[label],) * 2)
+
+
+def test_a_block_too_wide_for_its_devices_room_prefills_whole_and_no_step_waits_on_it():
+    """Prompts whose first 200 tokens are one block, on a device stating less memory than any admitting step
+    takes: the server cuts its prompts to its shortest pieces, runs the block, which no piece splits, in one
+    and leaves the allocator to judge it, and each request draws what it draws alone. A step that asked again
+    for shorter pieces than the block's would never end."""
+    from dew.training.ahead import stand_in_gpus
+
+    decoder = blocky().clone(max_seq_len=512)
+    lone = TextGeneration(decoder, decoder.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
+                          sampling=Sampling(temperature=0, pad_token_id=0), prefix=200)
+    prompts = [[1 + (at * step) % (VOCAB - 1) for at in range(300)] for step in (3, 5)]
+    with stand_in_gpus(jax.devices()[:1], 1 << 10, share=1.0):
+        server = Server.from_task(lone, slots=2, capacity=512, cache=PagedKV(page_size=16, pages=64))
+        tickets = [server.submit(prompt, NEW, key=key) for key, prompt in enumerate(prompts)]
+        server.run()
+    assert server.rows.chunk == 64
+    for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
+        assert_same_draws(ticket.result(), lone([prompt], NEW, key=key))
 
 
 LONG_BLOCK, SHORT_BLOCK = (-1, 0, 0, 0, 0, 0, -1, -1), (-1, 0, 0, 0, -1, -1, -1, -1)
