@@ -39,13 +39,12 @@ def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool, 
     selector takes it, as `formats.NvFp4Block.packed` reads them (its `live`, the bound past which `x`'s
     rows read as zeros; its `tiled`, the scales in their block-scale tiles). Only the returned tensor
     scale carries a derivative. The launch takes the rounded operands as constants."""
-    from dew.nn.fake_quant import largest_peak
     from dew.nn.kernels.formats import live_rows
 
     if not launched(QUANTIZE, x, transpose=transpose):
         return None
-    tensor = (bits.nvfp4_tensor_scale(largest_peak(None, live_rows(x, live).astype(jnp.float32)))
-              if tensor_scale is None else bits.nvfp4_given_scale(tensor_scale))
+    tensor = (bits.nvfp4_own_scale(live_rows(x, live).astype(jnp.float32)) if tensor_scale is None
+              else bits.nvfp4_given_scale(tensor_scale))
     codes, scales = launch(jax.lax.stop_gradient(x), jax.lax.stop_gradient(tensor), transpose=transpose,
                            interpret=interpreted(), live=live, tiled=tiled, slices=slices)
     return codes, scales, tensor
