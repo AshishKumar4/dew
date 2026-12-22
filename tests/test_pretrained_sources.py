@@ -182,14 +182,18 @@ def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weig
     pipeline = tmp_path / "pipeline"
     pipeline.mkdir()
     (pipeline / "model_index.json").write_text(json.dumps({"_class_name": "FluxPipeline"}))
-    decoder, denoiser = tmp_path / "decoder", tmp_path / "denoiser"
-    for directory, fixture in ((decoder, "gpt2-tiny"), (denoiser, "diffusion-gemma-workflow")):
+    decoder, wrapper, denoiser = (tmp_path / name for name in ("decoder", "wrapper", "denoiser"))
+    for directory, fixture in ((decoder, "gpt2-tiny"), (wrapper, "gemma3-tiny-mm"),
+                               (denoiser, "diffusion-gemma-workflow")):
         directory.mkdir()
         shutil.copy(Path(__file__).resolve().parent / "fixtures/hf" / fixture / "config.json", directory)
-    for source in (pipeline, decoder, denoiser):
+    for source in (pipeline, decoder, wrapper, denoiser):
         with pytest.raises(FileNotFoundError):
             Pretrained.load(source)
-    dex = DifferentialExtension(((0, (0,)),))
+    dex, past = (DifferentialExtension(((layer, (0,)),)) for layer in (0, 2))
+    for source in (decoder, wrapper):
+        with pytest.raises(FileNotFoundError):
+            Pretrained.load(source, dex=dex)
     for kind, source, options, refusal in (
             (Pretrained, pipeline, {"packed_weights": True}, ValueError),
             (Pretrained, pipeline, {"modeling_overrides": {"attention": {"full_attention": "causal"}}},
@@ -198,6 +202,8 @@ def test_a_load_refuses_an_option_its_source_cannot_serve_before_it_reads_a_weig
             (Pretrained, pipeline, {"max_seq_len": 32}, ValueError),
             (PretrainedDecoder, pipeline, {}, TypeError),
             (Pretrained, decoder, {"packed_weights": True}, ValueError),
+            (Pretrained, decoder, {"dex": past}, ValueError),
+            (Pretrained, wrapper, {"dex": past}, ValueError),
             (Pretrained, decoder, {"text_only": True, "fallback": "torchax"}, ValueError),
             (pretrained.PretrainedPipeline, decoder, {}, TypeError),
             (pretrained.PretrainedMaskedDecoder, decoder, {}, TypeError),
