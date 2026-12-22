@@ -773,8 +773,9 @@ def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a
         chain = [link, chain]
     assert written(chain) != written([0, chain])
     assert written({"a": 1, "b": 2}) != written({"b": 2, "a": 1})
-    one, alike = 1, 1 + sys.hash_info.modulus  # of one hash, so a set keeps the order they came in
-    assert {one, alike} == {alike, one} and written({one, alike}) != written({alike, one})
+    alike = 1 + sys.hash_info.modulus  # of 1's hash, so a set keeps the order the two came in
+    ones, others = (1, alike), (alike, 1)
+    assert set(ones) == set(others) and written(set(ones)) != written(set(others))
 
     from dew.data.plan import by_content, structured
 
