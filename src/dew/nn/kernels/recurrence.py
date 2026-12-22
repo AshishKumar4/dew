@@ -895,8 +895,9 @@ def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outpu
             # A one-tap conv's every token scaled first (`_untapped`), no history between them: the call's
             # tokens stepped as one call without a conv, in one launch where it holds (row 19462: each token
             # a launch of its own, its state read and written a token).
-            bare, unconvolved = _untapped(hooks, hooks.conv, given, read(hooks, given))
-            out, _, state = _stepped_tokens(bare, unconvolved, dtype=given.token.dtype if dtype is None
+            taken = read(hooks, given)
+            bare, unconvolved = _untapped(hooks, hooks.conv, given, taken)
+            out, _, state = _stepped_tokens(bare, unconvolved, dtype=taken['token'].dtype if dtype is None
                                             else dtype, last=last, outputs=outputs)
             histories = held if last else jnp.broadcast_to(held, (state.shape[0], *held.shape))
             return out, histories, state

@@ -496,8 +496,9 @@ def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
     rows, matrices = (jnp.asarray(rng.normal(size=shape), jnp.float32) for shape in ((12, 8), (3, 6, 8)))
     sizes = jnp.asarray([5, 0, 7], jnp.int32)
 
-    def product(matrix, transposed: bool):
+    def product(matrix, *, transposed: bool):
         with generation.chosen(grouped_matmul="xla"):
             return gemm.gemm(rows, matrix, sizes, transpose_rhs=transposed, out_dtype=jnp.float32)
 
-    np.testing.assert_array_equal(product(matrices, True), product(jnp.swapaxes(matrices, 1, 2), False))
+    np.testing.assert_array_equal(product(matrices, transposed=True),
+                                  product(jnp.swapaxes(matrices, 1, 2), transposed=False))

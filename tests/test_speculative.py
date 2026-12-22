@@ -522,6 +522,18 @@ def test_a_staged_verify_takes_the_fused_token_where_a_lone_tokens_wave_would_no
         assert decode_kernel(state, groups=16, fuses=True, tokens=4) == "fused"
 
 
+def _committing(model):
+    """A staged verify of each row's tokens (`DecodeOps.verify`) and the commit keeping the first `kept` of
+    them (`DecodeOps.commit`), its cache, as one program of `(params, state, tokens, kept)`."""
+    from dew.sampling.text import decode_ops
+
+    def committing(params, state, tokens, kept):
+        ops = decode_ops(model, params, 0, None)
+        after = ops.verify(state, tokens, jnp.ones(tokens.shape, bool), rebuilds=False, staging=True)[0]
+        return ops.commit(state, after, kept).cache
+
+    return committing
+
 def test_a_one_tap_staged_verify_and_its_commit_step_their_tokens_in_one_launch():
     """A gated delta net of a one-tap conv (`linear_conv_kernel_dim=1`, no history between its tokens), its
     fused token named, lowered for an sm103: a staged verify of three tokens and a commit folding a part of
@@ -543,10 +555,7 @@ def test_a_one_tap_staged_verify_and_its_commit_step_their_tokens_in_one_launch(
     state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(ids),
                                                         decode_ops(model, params, 0, None))[0], params)
 
-    def committing(params, state, tokens, kept):
-        ops = decode_ops(model, params, 0, None)
-        after = ops.verify(state, tokens, jnp.ones(tokens.shape, bool), rebuilds=False, staging=True)[0]
-        return ops.commit(state, after, kept).cache
+    committing = _committing(model)
 
     with generation.assumed("sm103"), generation.chosen(delta_decode="fused"):
         lowered = jax.jit(committing).trace(params, state, jnp.zeros((rows, block), jnp.int32),
@@ -593,10 +602,7 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
         return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
                                                          rebuilds=False, staging=True)[1]
 
-    def committing(params, state, tokens, kept):
-        ops = decode_ops(model, params, 0, None)
-        after = ops.verify(state, tokens, jnp.ones(tokens.shape, bool), rebuilds=False, staging=True)[0]
-        return ops.commit(state, after, kept).cache
+    committing = _committing(model)
 
     calls = []
     with generation.assumed("sm103"), generation.chosen(delta_decode="fused"):
