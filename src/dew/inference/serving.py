@@ -103,6 +103,7 @@ from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
+from dew.distributed.placement import placed_bytes
 from dew.inference.engine import (
     Waiting,
     checked,
@@ -199,7 +200,7 @@ from dew.sampling.guided import Grammar
 from dew.sampling.strategies import Sample, opening_acceptance
 from dew.sampling.text import Generation, Sampling, check_inputs, decoded_rows, refuse_closed_holes
 from dew.telemetry.instrumentation import compiled_memory
-from dew.telemetry.room import admission as placed_bytes, stated
+from dew.telemetry.room import admission as program_terms, stated
 
 Prompt = str | Sequence[int] | ArrayLike | ModelInputs
 """One request: text for the processor, one row of token ids, or one prepared row."""
@@ -1860,18 +1861,17 @@ class Server:
         step runs, compiled where it is not yet: read once a size of the pool."""
         over = self._over
         if size not in over.placed:
-            sent = 0
             with self._context():
                 admission = self._blank(size.rows, size.piece.width, size.fields)
                 if self._apart is None:
                     executable = self._compiled(over, Call(self._admitting(size), admission, size))
+                    sent = placed_bytes(admission, jax.tree.map(lambda _: self._landing, admission))
                 else:
                     _, executable, sent = self._shaped_apart(admission, size)
             terms = None
             if executable is not None and (stats := compiled_memory(executable)) is not None:
-                # What a prefill mesh is sent, the admission and the rows it is lent, is placed there after
-                # the room is read.
-                resident, beside, temporaries = placed_bytes(stats)
+                # The admission, and the rows a prefill mesh is lent, are placed after the room is read.
+                resident, beside, temporaries = program_terms(stats)
                 terms = max(0, resident - sent), beside + sent, temporaries
             over.placed[size] = terms
         return over.placed[size]

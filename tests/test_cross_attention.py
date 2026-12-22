@@ -409,6 +409,23 @@ def test_served_requests_score_their_draws_from_their_own_contexts(options, requ
                            rounds=(len(requests), 1, 1), seeds=(marked_seeds(request),) * 2)
 
 
+def test_a_servers_room_counts_the_contexts_an_admission_brings():
+    """An admission's contexts reach the device after its room is read, so each row's counts with what the
+    step places and not with what the device holds already, whatever its request carries."""
+    from dew.inference.serving import Server
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+
+    cross = CrossAttention(layer_ids=(0,), context_length=512, context_features=64)
+    model = decoder().clone(max_seq_len=128, cross_attention=cross)
+    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)), slots=2,
+                              capacity=128)
+    assert server.cross is not None
+    _, features, dtype = server.cross
+    one, two = (server._terms(AdmittedSize(rows, Piece(64))) for rows in (1, 2))
+    assert two[1] - one[1] >= cross.context_length * features * np.dtype(dtype).itemsize
+
+
 @pytest.mark.parametrize("cross", [CROSS, SharedCrossAttention(layer_ids=(0, 2), context_length=6)],
                          ids=["own attention", "the layer's attention"])
 def test_a_cached_document_reads_its_own_context_without_it(cross):
