@@ -230,14 +230,20 @@ def _relocated(tree, moves: Mapping[Path, Path]):
     names (`Migration.moved`, a cross-collection move), each mapping the move leaves empty left out."""
     from dew.checkpoints._state_trees import _at, _with
 
+    def without(tree, path: Path, name: str) -> dict:
+        # The mapping at `path` without its `name`: a move's source lies below mappings in the step's tree.
+        parent = _at(tree, path)
+        assert isinstance(parent, Mapping), path
+        return {key: value for key, value in parent.items() if key != name}
+
     moved = tree
     for source, target in moves.items():
         leaf = _at(moved, source)
         *parents, name = source
-        node = {key: value for key, value in _at(moved, tuple(parents)).items() if key != name}
+        node = without(moved, tuple(parents), name)
         while not node and parents and isinstance(_at(moved, tuple(parents[:-1])), Mapping):
             *parents, name = parents
-            node = {key: value for key, value in _at(moved, tuple(parents)).items() if key != name}
+            node = without(moved, tuple(parents), name)
         moved = _with(_with(moved, tuple(parents), node), target, leaf)
     return FrozenDict(moved) if moves and isinstance(tree, FrozenDict) else moved
 

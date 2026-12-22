@@ -3,6 +3,8 @@ optimizer, or in a frozen split (a LoRA run's base, recorded apart in the store)
 among its constants (`dew.nn.pass_rules`'s `legacy_collections`, `dew.checkpoints._legacy.Migration.moved`,
 row 19376)."""
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -37,7 +39,7 @@ def stepped(variables: dict, params: dict, groups: int | None = None) -> TrainSt
         return state
     inner = Replicas(**{name: jax.tree.map(lambda leaf: jnp.stack([leaf] * groups), getattr(state, name))
                         for name in REPLICA_FIELDS})
-    return state.replace(inner=inner)
+    return dataclasses.replace(state, inner=inner)
 
 
 @pytest.mark.parametrize("held", ["params", FROZEN, "inner"])
@@ -68,7 +70,7 @@ def test_a_bridges_calibration_an_earlier_dew_held_apart_resumes_among_its_const
     state = stepped(own, params, groups)
     template = jax.tree.map(
         lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), state)
-    saved = (stepped(own, params).replace(inner=stepped(earlier, earlier_params, groups).inner)
+    saved = (dataclasses.replace(stepped(own, params), inner=stepped(earlier, earlier_params, groups).inner)
              if groups else stepped(earlier, earlier_params))
     with Checkpoints(str(tmp_path / "run")) as checkpoints:
         checkpoints.save(1, saved)
