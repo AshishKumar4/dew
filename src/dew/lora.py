@@ -176,12 +176,12 @@ def stored_factor(name: str) -> tuple[str, str] | None:
 
 @dataclass(frozen=True)
 class Target:
-    """One adapted kernel's rank and alpha, and of an expert bank the `experts` it adapts, in order, where
-    they are some alone (None every one): its factors hold those experts', so no other's train."""
+    """One adapted kernel's rank and alpha, and of an expert bank the `experts` it adapts, of the bank's,
+    where they are some alone (None every one): its factors hold those experts', so no other's train."""
 
     rank: int
     alpha: float
-    experts: tuple[int, ...] | None = dataclasses.field(default=None, metadata={ADDED: True})
+    experts: Groups | None = dataclasses.field(default=None, metadata={ADDED: True})
 
 
 def _rank(owner: str, rank: object) -> int:
@@ -778,14 +778,15 @@ class AdapterSet:
                                  for name in names)
             if len(shape) == 3 and expert_kernel((*path, "kernel")):
                 # A bank's, over the experts any adapter adapts, each expert's adapters together.
-                named = [target.experts for target in held.values() if target.experts is not None]
-                if len(named) == len(held):
-                    union = tuple(sorted({expert for each in named for expert in each}))
-                    experts = None if len(union) == shape[0] else union
+                every = tuple(range(shape[0]))
+                own = {name: every if target.experts is None else target.experts.ids
+                       for name, target in held.items()}
+                union = tuple(sorted({expert for each in own.values() for expert in each}))
+                experts = None if union == every else Groups(union, len(every))
                 for factor in FACTORS:
                     stacked[(*path[1:], factor)] = variant_factors(
-                        factor, [(factors[name][(*path[1:], factor)], held[name].experts) if name in held
-                                 else None for name in names], experts, shape[0], rank)
+                        factor, [(factors[name][(*path[1:], factor)], own[name]) if name in held
+                                 else None for name in names], union, rank)
             else:
                 some = factors[next(iter(held))]
                 a, b = some[(*path[1:], "lora_A")], some[(*path[1:], "lora_B")]
@@ -865,14 +866,14 @@ def _scale(target: Target, rslora: bool) -> float:
     return target.alpha / (math.sqrt(target.rank) if rslora else target.rank)
 
 
-def _merged(kernel, a, b, scale: float, experts: tuple[int, ...] | None = None) -> jax.Array | Deferred:
+def _merged(kernel, a, b, scale: float, experts: Groups | None = None) -> jax.Array | Deferred:
     """`_updated`, of a bank's `experts` alone where its factors are theirs (`Target.experts`), or over
     leaves an export reads as it writes them (a bank's rows, `stored_layers`) the merge it builds as it
     writes it (`Deferred`)."""
     def updated(kernel, a, b) -> jax.Array:
         if experts is None:
             return _updated(kernel, a, b, scale)
-        rows = np.asarray(experts)
+        rows = np.asarray(experts.ids)
         return with_slices(jnp.asarray(kernel), rows, _updated(kernel[rows], a, b, scale))
 
     if not any(deferred(leaf) for leaf in (kernel, a, b)):
@@ -1098,7 +1099,7 @@ class _Branch:
             next_fun(*args, **kwargs)
             if isinstance(leaf, ExpertBank) and (
                     target := _stored_target(self.targets, root, module.path)) is not None:
-                held = leaf.num_experts if target.experts is None else len(target.experts)
+                held = leaf.num_experts if target.experts is None else len(target.experts.ids)
                 declared_factors(module, leaf.kernel_axes or (),
                                  factor_shapes((held, leaf.in_features, leaf.features), 1, target.rank,
                                                batch=1),
@@ -1112,7 +1113,7 @@ class _Branch:
             target = _stored_target(self.targets, root, module.path)
             if target is None:
                 return next_fun(*args, **kwargs)
-            return self._expert_update(module, context.module.num_experts, target)
+            return self._expert_update(module, target)
         if context.method_name == "variants" and self.bound.names and isinstance(context.module, ExpertBank):
             # The adapters a set's rows run under over an expert bank any of them adapts
             # (`ExpertBank.variants`), which its layer's dispatch routes apart.
@@ -1223,10 +1224,10 @@ class _Branch:
         # The bias added as the layer adds it (`dense._biased`).
         return out if bias is None else biased(out, bias)
 
-    def _expert_update(self, module: nn.Module, experts: int, target: Target) -> LowRank:
-        """The low-rank update of an expert bank (`ExpertBank.low_rank`) of `experts` at `module`: its factors
-        at the target's scale (a set's at each adapter's own where those holding any differ), of the experts
-        it adapts, and where its branch drops its input, the dropout's key for the call."""
+    def _expert_update(self, module: nn.Module, target: Target) -> LowRank:
+        """The low-rank update of the expert bank at `module` (`ExpertBank.low_rank`): its factors at the
+        target's scale (a set's at each adapter's own where those holding any differ), of the experts it
+        adapts, and where its branch drops its input, the dropout's key for the call."""
         variants = self._variants
         a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
         scale: float | tuple[float, ...] = _scale(target, self.rslora)
@@ -1235,8 +1236,8 @@ class _Branch:
             held = {each for each in scales if each}
             scale = held.pop() if len(held) == 1 else (*scales, 0.0)
         groups = (None if target.experts is None else
-                  Groups(tuple(expert * variants + place for expert in target.experts
-                               for place in range(variants)), experts * variants))
+                  Groups(tuple(expert * variants + place for expert in target.experts.ids
+                               for place in range(variants)), target.experts.count * variants))
         rate = self.dropout if self.dropout and module.has_rng("dropout") else 0.0
         return LowRank(LowRankSite(scale, rate, groups), a, b, module.make_rng("dropout") if rate else None)
 
@@ -1386,7 +1387,9 @@ def _counted_adapter(model: nn.Module, branch: _Branch) -> type[nn.Module]:
                 out, inner = layout.shape[-2:]
                 positions = (original.matrix_usage(path, lengths, logits=logits) if usage is None
                              else usage(path, lengths))
-                total += projection_flops(positions, out + inner, target.rank)
+                # A bank's tokens reach the experts adapted alone as often as any others, an even routing's.
+                reached = 1.0 if target.experts is None else len(target.experts.ids) / target.experts.count
+                total += reached * projection_flops(positions, out + inner, target.rank)
             return total
 
         @nn.nowrap
@@ -1680,7 +1683,9 @@ class AdapterRecord:
 
         record = record_fields(self, type(self))
         record["targets"] = {module: {"rank": target.rank, "alpha": target.alpha,
-                                      **({} if target.experts is None else {"experts": list(target.experts)})}
+                                      **({} if target.experts is None else
+                                         {"experts": {"ids": list(target.experts.ids),
+                                                      "count": target.experts.count}})}
                              for module, target in self.targets.items()}
         record["layouts"] = {module: _binding_record(binding) for module, binding in self.layouts.items()}
         return {name: value for name, value in record.items()
@@ -1852,19 +1857,20 @@ def _insert_factors(leaves: dict, module: Path, a, b) -> None:
 
 
 def _bound_experts(layouts: Mapping[str, WeightLayout], variables: Variables
-                   ) -> dict[Path, tuple[int, ...] | None]:
+                   ) -> dict[Path, Groups | None]:
     """The experts of each bank `layouts` bind an expert apart (`WeightLayout.expert_index`), by its module's
     path: those they name, in order, None where they name its every one (`Target.experts`)."""
     named: dict[Path, set[int]] = {}
     for layout in layouts.values():
         if layout.expert_index is not None:
             named.setdefault(layout.paths[0][:-1], set()).add(layout.expert_index)
-    return {module: None if len(held) == _kernel_shape(variables, module)[0] else tuple(sorted(held))
+    banks = {module: _kernel_shape(variables, module)[0] for module in named}
+    return {module: None if len(held) == banks[module] else Groups(tuple(sorted(held)), banks[module])
             for module, held in named.items()}
 
 
 def _factors(name: str, layout: WeightLayout, variables: Variables, rank: int,
-             held: tuple[int, ...] | None = None) -> _Factors:
+             held: Groups | None = None) -> _Factors:
     """Return the factor layouts of the kernel `layout` binds in `variables`: a matrix's, or an expert bank's
     (`expert_kernel`), written whole with its experts leading or an expert's matrix apart, whose factors are
     those of the experts `held` where they are some alone (`Target.experts`)."""
@@ -1911,8 +1917,8 @@ def _factors(name: str, layout: WeightLayout, variables: Variables, rank: int,
     lead = (0,) * whole
     row = layout.expert_index
     if held is not None:
-        kernel_shape = (len(held), *kernel_shape[1:])
-        row = None if row is None else held.index(row)
+        kernel_shape = (len(held.ids), *kernel_shape[1:])
+        row = None if row is None else held.ids.index(row)
     order_a = (contracted, *transpose[split:])
     order_b = (*(1 + axis - contracted for axis in transpose[:split]), 0)
     return _Factors(

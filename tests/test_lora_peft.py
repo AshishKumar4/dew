@@ -972,7 +972,7 @@ def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_expe
     the head it trains whole (`modules_to_save`); merged, each expert's matrix is its own plus its own update
     (`W_e + s A_e B_e`, within two float32 reductions of its float64 sum); loaded, it computes what it
     computed; and a file that adapts some of a bank's experts loads as an adapter of those, which saves the
-    file's tensors again."""
+    file's tensors again, and whose factors count the work of those experts' tokens alone."""
     decoder = Pretrained.load(MIXTRAL, dtype="float32")
     tokens = np.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
     spec = LoRA(rank=2, modules=("w1", "w2", "w3"), alpha=4.0, trained=("lm_head",))
@@ -1031,3 +1031,9 @@ def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_expe
     assert again.keys() == {key for key in written if ".experts.3.w1." not in key}
     for key, tensor in again.items():
         np.testing.assert_array_equal(tensor, written[key], key)
+    # One of the bank's four experts, which an even routing's tokens reach a fourth as often as any.
+    base, every, one = (adapted.model_flops(np.asarray([8, 8])) for adapted in (
+        decoder.model, *(LoRA(rank=2, modules=(module,)).apply(
+            decoder.model, decoder.variables, key=0, layouts=decoder.layouts).model
+            for module in ("w2", "experts.3.w2"))))
+    assert 0 < every - base == 4 * (one - base)

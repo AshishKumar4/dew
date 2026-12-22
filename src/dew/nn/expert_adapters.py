@@ -106,23 +106,22 @@ def rank_padded(leaf: jax.Array | None, axis: int, shape: tuple[int, ...], rank:
     return jnp.pad(leaf, widths)
 
 
-def variant_factors(factor: str, held: Sequence[tuple[jax.Array, tuple[int, ...] | None] | None],
-                    experts: tuple[int, ...] | None, count: int, rank: int) -> jax.Array:
-    """A set's `factor` of a bank of `count` experts, `[..., experts, variants, in, r]` or `[..., experts,
-    variants, r, out]` past the axes before the experts' own (a run's layers): each adapter's (`held`, its
-    leaf and the experts it holds, None its every one; None where it leaves the bank be) over the set's
-    `experts`, its rank zero-padded to the set's, then the base's zeros."""
+def variant_factors(factor: str, held: Sequence[tuple[jax.Array, tuple[int, ...]] | None],
+                    experts: tuple[int, ...], rank: int) -> jax.Array:
+    """A set's `factor` of a bank, `[..., experts, variants, in, r]` or `[..., experts, variants, r, out]`
+    past the axes before the experts' own (a run's layers): each adapter's (`held`, its leaf and the experts
+    it holds; None where it leaves the bank be) over the set's `experts`, its rank zero-padded to the set's,
+    then the base's zeros."""
     like = next(each[0] for each in held if each is not None)
     lead, axis = like.ndim - 3, like.ndim - (1 if factor == LOW_RANK_FACTORS[0] else 2)
-    places = range(count) if experts is None else experts
-    shape = (*like.shape[:lead], len(places), *like.shape[lead + 1:])
+    shape = (*like.shape[:lead], len(experts), *like.shape[lead + 1:])
 
-    def laid(each: tuple[jax.Array, tuple[int, ...] | None] | None) -> jax.Array:
+    def laid(each: tuple[jax.Array, tuple[int, ...]] | None) -> jax.Array:
         whole = rank_padded(None, axis, shape, rank)
         if each is None:
             return whole
         leaf, own = each
-        rows = np.asarray([places.index(expert) for expert in (range(count) if own is None else own)])
+        rows = np.asarray([experts.index(expert) for expert in own])
         return whole.at[(slice(None),) * lead + (rows,)].set(rank_padded(leaf, axis, leaf.shape, rank))
 
     return jnp.stack([laid(each) for each in (*held, None)], axis=lead + 1)
