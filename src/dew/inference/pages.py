@@ -425,6 +425,16 @@ class Pages:
                 depth, last = len(pages), digest
         return pages[:depth], last, depth * self.size
 
+    def promised(self, prompt: np.ndarray, salt: bytes = b"") -> int:
+        """The full pages `prompt` shares under `salt` once each row still writing some of them has (`waits`):
+        those it shares now where it is read with a row state, which no row has promised yet."""
+        shared = self._matched(prompt, salt)[2] // self.size
+        if not self.prefix_cache or self.states is not None:
+            return shared
+        names = self.names(prompt, self.whole(len(prompt) - 1), salt)
+        return next((depth for depth, digest in enumerate(names)
+                     if self._located(digest) is None and digest not in self._writing), len(names))
+
     def waits(self, prompt: np.ndarray, salt: bytes = b"") -> bool:
         """Whether `prompt`, under `salt`, shares its next full page past those it can name with a row that
         is writing it in a later step, so it reads that page once the row publishes it (`publish`) instead

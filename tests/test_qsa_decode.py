@@ -398,7 +398,7 @@ def test_a_qsa_servers_admitting_steps_read_their_rows_to_their_reach(options):
     server.prepare([prompt for prompt, _ in requests])
     tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
     server.run()
-    admitted = {call.placement.reach for call in server._calls.values() if call.admission is not None}
+    admitted = {call.placement.reach for call in server.programs.calls.values() if call.admission is not None}
     assert admitted == {SHARED_PAGES_FROM}, admitted
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone(prompt[None], budget, key=key))

@@ -23,7 +23,7 @@ from dew.nn.scatter import DROPPED
 
 
 def keyed_on(admitted: NamedSharding | None) -> Sharding:
-    """The device of this process's a server makes its admissions' keys on (`Server._row_keys`), its state
+    """The device of this process's a server makes its admissions' keys on (`Programs.row_keys`), its state
     lying there too (`dew.inference.serving_kernel.state_shardings`): the first of the mesh's its rows are
     `admitted` over, or the default one off a mesh."""
     lies = default_placement() if admitted is None else admitted
