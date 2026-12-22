@@ -120,7 +120,7 @@ def in_recomputed_pass() -> bool:
 def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | None, rows, *,
                 attention_metadata, first: int, period: int,
                 kept: tuple[str, ...] | None = None,
-                chunk: int | None = None) -> SpanCarry | jax.Array:
+                chunk: int | None = None, store=None) -> SpanCarry | jax.Array:
     """`carry`'s stream through `run`'s repeats of its `period` of layers from `first`, each a sub-block,
     as the run's scan steps them (`decoder_stack._scanned_runs`), bound with the write-once reverse (the
     module's docstring): a later residual-read pass's sub-blocks each reading `bank`'s reads over the pass's
@@ -157,8 +157,20 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     reading = None if initial is None else bank
     fixed, read_weights = ((), None) if reading is None else (reading.fixed, reading.weights)
     rows = None if reading is None else rows
-    arrays, metadata_of = holes(attention_metadata, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
-    # The metadata a sub-block reads that a derivative moves (a cross-attention's context).
+    # The call's metadata and the publications the layers before the run left (`store`, which its layers
+    # only read, `decoder_stack._run_store`: a provider's keys and values), operands of the span's rule.
+    arrays, given_of = holes((attention_metadata, store),
+                             lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
+
+    def metadata_of(given):
+        return given_of(given)[0]
+
+    def store_of(given):
+        held = given_of(given)[1]
+        return None if held is None else dict(held)
+
+    # What a sub-block reads that a derivative moves (a cross-attention's context, a provider's keys and
+    # values).
     moving = tuple(place for place, leaf in enumerate(arrays) if differentiable(leaf))
     # Outside a recomputed pass, each sub-block saves its own pullback (`saveable_args=False` suppresses
     # verbatim primal arguments such as `fixed` and the pre-split `finished` slots, which `_pulled` restores
@@ -191,8 +203,8 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         # as `decoder_stack._updated_in_backward` applies a run's layer.
         with scanned_remat(), scanned_run(path, first, period), _cache.ambient_as(held):
             return apply({"params": weights_i, **others_i}, rng_i, opened, train=True, decode=False,
-                         kv_store=None, per_layer_input=None, attention_metadata=metadata_of(given),
-                         prior_bank=reads)
+                         kv_store=store_of(given), per_layer_input=None,
+                         attention_metadata=metadata_of(given), prior_bank=reads)
 
     def spanning(apply, rngs):
         row = functools.partial(sub_block, apply)
@@ -218,7 +230,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         else:
             run_block = None
             call_operands, hoisted, step_fwd, replayed = _chunked_step(
-                apply, slices, path, first, period, reading, moving, arrays, metadata_of, operands)
+                apply, slices, path, first, period, reading, moving, arrays, given_of, operands)
 
         capture_bundle = bool(not pulled and reading is not None and reading.capture_bundle)
         replay_record = reading.replay_record if (not pulled and reading is not None) else None
@@ -534,8 +546,9 @@ def _merge_sown(parts: tuple[dict, ...]) -> dict:
 
 def _chunked_step(apply, slices: tuple[tuple[int, int], ...], path: tuple[str, ...], first: int,
                   period: int, reading: SpanReads | None, moving: tuple[int, ...], arrays: list,
-                  metadata_of, operands: tuple) -> tuple[tuple, list, Callable, Callable]:
-    """Chunked sub-block forward and serialized pullback helpers for the shared `spanned_run` scan/reverse."""
+                  given_of, operands: tuple) -> tuple[tuple, list, Callable, Callable]:
+    """Chunked sub-block forward and serialized pullback helpers for the shared `spanned_run` scan/reverse:
+    `given_of` rebuilds the call's metadata and the publications its layers read (`spanned_run`'s)."""
     weights, others, rngs, rows, stream, initial, fixed, weighing = operands
     chunk_keys = tuple(tuple(f"layers_{index}" for index in range(start, stop)) for start, stop in slices)
     w_chunks = tuple(_slice_vars(weights, keys) for keys in chunk_keys)
@@ -553,10 +566,11 @@ def _chunked_step(apply, slices: tuple[tuple[int, int], ...], path: tuple[str, .
             given = list(metadata)
             for place, leaf in zip(moving, read, strict=True):
                 given[place] = leaf
+            metadata_c, store = given_of(given)
             with scanned_remat(), scanned_run(path, first, period), _cache.ambient_as(held):
                 return apply({"params": weights_c, **others_c}, rng_i, x_in, train=True, decode=False,
-                             kv_store=None, per_layer_input=None, attention_metadata=metadata_of(given),
-                             prior_bank=reads, layer_slice=(start, stop))
+                             kv_store=None if store is None else dict(store), per_layer_input=None,
+                             attention_metadata=metadata_c, prior_bank=reads, layer_slice=(start, stop))
 
         return _in_forward(chunk_fn)
 

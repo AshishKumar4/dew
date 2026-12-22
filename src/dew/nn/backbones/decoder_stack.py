@@ -1011,7 +1011,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             return spanned_run(run, x if prior_bank is None else SpanCarry(x, prior_bank.state), prior_bank,
                                read_rows, attention_metadata=attention_metadata, first=first,
                                period=len(run.specs) if periodic else 1, kept=kept,
-                               chunk=remat.spanned_chunk if isinstance(remat, RematPolicy) else None)
+                               chunk=remat.spanned_chunk if isinstance(remat, RematPolicy) else None,
+                               store=store)
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
@@ -1168,15 +1169,16 @@ def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead
     none), or one reading no bank in a pass the loop recomputes (`spanned.in_recomputed_pass`), a layer or a
     period a sub-block, whose checkpoint then keeps its endpoints, not its layers' scan replayed whole; a
     training forward over a stream `x` that is one array (no single-pass hyper-connected carry), its
-    layers' parameters stacked as its scan reads them (made: no initialization's),
-    reading no store, per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under
+    layers' parameters stacked as its scan reads them (made: no initialization's), reading the publications
+    the layers before it left as operands of its own (`store`, `_run_store`: its layers only read them),
+    reading no per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under
     no capture of its modules' outputs (an `intermediates` collection open: a caller's `capture_layers`),
     whose scope a layer applied on its own would leave. An interceptor's or a quantizer's run spans too: its
     sub-blocks' program is staged where the forward runs them, under its hooks (`spanned._staged`), drawing
     each stream they draw a row each (`scoped.fanned_streams`, row 17115's review)."""
     return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
             and isinstance(x, jax.Array) and train and not decode and not run.is_initializing()
-            and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
+            and not fetching and inputs is None and LAYER_ROWS not in run.variables
             and not run.is_mutable_collection('intermediates'))
 
 
@@ -1272,10 +1274,6 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     streaming = not periodic and any('streaming' in run.variables for run in runs)
     if streaming and train:
         raise ValueError("disk streaming is inference-only")
-    if streaming and prior_bank is not None:
-        raise LayoutRefused("a looped pass reads the bank its pass before left in every layer, which a stack "
-                            "streamed from disk reads none of: run the loop's layers resident or from host "
-                            "banks")
     fetching = not periodic and (streaming or banked or any(weights_on_host(run.variables) for run in runs))
     if not fetching or train or isinstance(prior_bank, ReadBank | PeriodReads | SpanReads):
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
@@ -1311,52 +1309,51 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
         run, reading, in_place, state, cached = stored[index]
         inputs = None if per_layer_input is None else per_layer_input.span(first, count)
         store = _run_store(kv_store, (specs[first],), count, publishes=publishes)
-        first_slice = None if inputs is None else inputs.layer(0)
-        opened = _opened(run, specs[first], probed, _with(staged, in_place, 0),
-                         state if count == 1 else _layer_slice(state, 0),
-                         cached if count == 1 or cached is None else _layer_slice(cached, 0), x,
-                         first_slice, store=store, train=train, decode=decode,
-                         attention_metadata=attention_metadata, prior_bank=prior_bank)
 
-        layer = functools.partial(_applied, run, store, opened=opened, train=train, decode=decode,
-                                  attention_metadata=attention_metadata, prior_bank=prior_bank)
+        def through(apply, *, index=index, first=first, count=count, run=run, reading=reading,
+                    in_place=in_place, state=state, cached=cached, inputs=inputs, store=store, staged=staged,
+                    x=x):
+            # Every layer call of the run, its probe's among them, at the run's own scope
+            # (`applied_in_scope`), where each interceptor and stored path meets its layers as the run's.
+            call = functools.partial(_applied, apply, train=train, decode=decode,
+                                     attention_metadata=attention_metadata, prior_bank=prior_bank)
+            first_slice = None if inputs is None else inputs.layer(0)
+            layer = functools.partial(call, store, opened=_opened(
+                run, call, specs[first], probed, _with(staged, in_place, 0),
+                state if count == 1 else _layer_slice(state, 0),
+                cached if count == 1 or cached is None else _layer_slice(cached, 0), x, first_slice,
+                store=store))
+            if count == 1:
+                following = first_of(index + 1, x)
+                return (*layer(staged, state, cached, x, first_slice), following)
+            return _prefetched_run(reading, staged, state, cached, x, inputs, layer, count,
+                                   following=functools.partial(first_of, index + 1), in_place=in_place,
+                                   parents=None if cached is None else regrouped_rows(run.path))
 
-        if count == 1:
-            following = first_of(index + 1, x)
-            x, changed = layer(staged, state, cached, x, first_slice)
-        else:
-            x, changed, following = _prefetched_run(
-                reading, staged, state, cached, x, inputs, layer, count,
-                following=functools.partial(first_of, index + 1), in_place=in_place,
-                parents=None if cached is None else regrouped_rows(run.path))
-        staged = following
+        x, changed, staged = applied_in_scope(run, through)
         for collection, tree in changed.items():
             for name, value in tree.items():
                 run.put_variable(collection, name, value)
     return x
 
 
-def _applied[Hidden: (jax.Array, Carried)](run: nn.Module, store, read, state, cache, hidden: Hidden,
+def _applied[Hidden: (jax.Array, Carried)](apply: Callable, store, read, state, cache, hidden: Hidden,
                      per_layer_slice, *, opened: bool | list[str], train: bool, decode: bool,
                      attention_metadata, prior_bank=None) -> tuple[Hidden, dict]:
-    """One layer of `run` applied in a scope of its own: `read` its read-only variables, `state`
-    the caller's held collections and `cache` its cache slice, writing the `opened` collections
-    (`run_stack`), reading a looped pass's `prior_bank` where it is handed one, as `_scanned_runs`'s
-    layers do. Binding instead of nesting `apply` leaves Linen's enclosing
-    capture policy active, including a filter over individual sublayers.
-    The hidden state comes out as it went in, a residual stream or `Carried` streams."""
+    """One layer of a run applied at the run's own scope by `apply` (`scoped.applied_in_scope`'s): `read`
+    its read-only variables, `state` the caller's held collections and `cache` its cache slice, returning
+    the `opened` collections it wrote (`run_stack`), reading a looped pass's `prior_bank` where it is handed
+    one, as `_scanned_runs`'s layers do. The hidden state comes out as it went in, a residual stream or
+    `Carried` streams."""
     variables = {**read, **state} if cache is None else {**read, **state, 'cache': cache}
-    bound = run.bind(variables, mutable=opened)
-    hidden = bound(hidden, train=train, decode=decode, kv_store=store,
-                   per_layer_input=per_layer_slice, attention_metadata=attention_metadata,
-                   **({} if prior_bank is None else {'prior_bank': prior_bank}))
-    return hidden, {name: tree for name, tree in bound.variables.items()
-                    if bound.is_mutable_collection(name)}
+    hidden, written = apply(variables, {}, hidden, train=train, decode=decode, kv_store=store,
+                            per_layer_input=per_layer_slice, attention_metadata=attention_metadata,
+                            **({} if prior_bank is None else {'prior_bank': prior_bank}))
+    return hidden, {name: tree for name, tree in written.items() if opened is True or name in opened}
 
 
-def _opened(run: nn.Module, spec: LayerSpec, probed: list[tuple[LayerSpec, list[str]]], read, state,
-            cache, hidden, per_layer_slice, *, store, train: bool, decode: bool,
-            attention_metadata, prior_bank=None) -> list[str]:
+def _opened(run: nn.Module, call: Callable, spec: LayerSpec, probed: list[tuple[LayerSpec, list[str]]], read,
+            state, cache, hidden, per_layer_slice, *, store) -> list[str]:
     """The collections a run applied in a scope of its own opens: those its caller
     opened that a layer of it writes into, DSpark's `prediction_inputs` among them,
     which a layer reads to choose what it records, and the ones the caller holds
@@ -1372,10 +1369,9 @@ def _opened(run: nn.Module, spec: LayerSpec, probed: list[tuple[LayerSpec, list[
         # A provider writes its keys and values into the store it is given: the
         # abstract run writes into a copy, so nothing it traces leaves it.
         with generation.probing():
-            _, changed = jax.eval_shape(lambda variables: _applied(
-                run, None if store is None else dict(store), variables, {}, None, hidden,
-                per_layer_slice, opened=True, train=train, decode=decode,
-                attention_metadata=attention_metadata, prior_bank=prior_bank), variables)
+            _, changed = jax.eval_shape(lambda variables: call(
+                None if store is None else dict(store), variables, {}, None, hidden, per_layer_slice,
+                opened=True), variables)
         written = list(changed)
         probed.append((spec, written))
     # Capture filters may select one module name but not another with the same layer spec. Keep

@@ -1642,16 +1642,16 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
                     truth_fn=_logits_and_gradients(model(2, jnp.float64)))
 
 
-@pytest.mark.parametrize("rung", ["full", "saving", "offloading"])
-def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once(rung):
+@pytest.mark.parametrize("rung, shared", [("full", False), ("saving", False), ("offloading", False),
+                                          ("full", True)], ids=["full", "saving", "offloading", "shared"])
+def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once(rung, shared):
     """A training step of a loop whose later passes read their residuals a sub-block at a time, each pass's
-    sub-blocks one scan of their period (`spanned.spanned_run`), under a rung that recomputes (MaxText's
-    full, `RematPolicy()`) or one keeping a named residual on device or offloaded: the scans' forwards keep,
-    a sub-block, what does not grow with the pass's sub-blocks (each one's endpoint), at four sub-blocks a
-    pass as at six; JAX's reverse of the scan carrying the finished offsets kept every source at every
-    sub-block, n times n of them, and copied the carried offsets at each write (row 16804), and so would a
-    sub-block's pullback kept under a rung, whose layers' checkpoints hold every offset they read (row
-    17070)."""
+    sub-blocks one scan of their period (`spanned.spanned_run`), its attention reading its own keys or its
+    prelude's (`kv_shared_layers`, operands of the span's rule: row 19370), under a rung that recomputes
+    (`RematPolicy()`) or one keeping a named residual on device or offloaded: the scans' forwards keep, a
+    sub-block, what does not grow with the pass's sub-blocks (each one's endpoint), at four sub-blocks a pass
+    as at six; JAX's reverse of the scan carrying the finished offsets kept every source at every sub-block,
+    n times n of them (row 16804), as would a sub-block's pullback kept under a rung (row 17070)."""
     import math
 
     from jax.core import ShapedArray
@@ -1669,6 +1669,7 @@ def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once(rung):
         layers = 4 * (blocks + 1)
         model = tiny(num_layers=layers, dtype="float32", kinds=DELTA_NETS, remat=remat[rung],
                      layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (blocks + 1),
+                     kv_shared_layers=tuple(range(7, layers, 4)) if shared else None,
                      loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
         ids = jnp.zeros((2, 8), jnp.int32)
         tree = jax.eval_shape(model.init, jax.random.key(0), ids)

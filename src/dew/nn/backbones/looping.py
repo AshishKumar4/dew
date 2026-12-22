@@ -1752,11 +1752,9 @@ class _Passes:
         # Any other step whose block draws from a stream of the call's (`draws`, its first pass's: a memory
         # mixer's network's dropout, row 15800) keeps the scan too: one program's call draws from no stream
         # (`once`), which stacks no pass's residuals (the module's account), the block traced once for them.
-        # A decoder whose layers publish (`provides`) too: each pass publishes anew into the store the parts
-        # after its block read (`_passed`), which a scan of the passes would hold none of.
         if (self.train and not dropped and not self.draws
                 and (residual_reads(loop) is None or not isinstance(model, BankedStacks)
-                     or not _scan_reads(model) or model.provides)):
+                     or not _scan_reads(model))):
             return "once"
         return "scanned"
 
