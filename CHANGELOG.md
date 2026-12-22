@@ -98,7 +98,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   request reads it back before it is seated, on this server or the next over the same model and weights.
   Files are named by what computed them, so other weights, settings or code read none of them; a missing or
   damaged one is computed again. Servers that share a directory hold it to the smallest `store_bytes` any of
-  them names while they run, and one that waits for a read holds up no other server of its `Engine`.
+  them names while they run, and one that waits for a read holds up no other server of its `Engine`. A kind
+  of your own that an `Engine` serves states `Kind.awaiting`, False where it never waits.
 - A served step that reads fewer slots than its cache holds runs with DeepSeek V3.2's sparse latent attention
   over pages and with a QSA model under an adapter over a dense cache, neither of which had a trace, and
   scores GLM-5.3-Flash's pools over those slots alone: a layer's selection is formed over the slots its keys

@@ -402,7 +402,7 @@ class Server:
         if opening is not None:
             opening.store.use(opening)
             # Weakly, so a read under way keeps no server that is dropped.
-            opening.store.arrived = functools.partial(_read_ended, weakref.ref(self))
+            opening.store.read_ended = functools.partial(_read_ended, weakref.ref(self))
             for row in list(self._waiting.queue):
                 row.fetch = None
             self._stir()
@@ -800,7 +800,11 @@ class Server:
         drawing nothing more from that step and its pages back before any request seated after reads them
         (`_retired`), its ticket settled with `CancelledError` (row 17628: a rollout its scheduler cancelled
         kept its slot and its pages to its budget's end). A finished request is left as it is."""
-        if ticket.done() or ticket.cancel():
+        if ticket.done():
+            return
+        if ticket.cancel():
+            # A step drops it from the queue, its prefix read or not.
+            self._stir()
             return
         with self._withdrawal:
             self._withdrawing.setdefault(ticket, CancelledError("the request was withdrawn while it ran"))

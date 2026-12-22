@@ -2,12 +2,15 @@
 from the same weights and nothing computed from others, each request drawing what it draws over the pages the
 server itself holds."""
 
+import contextlib
 import dataclasses
 import functools
 import gc
 import os
 import shutil
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
@@ -436,6 +439,24 @@ def test_a_store_of_one_entry_holds_the_last_one_written(tmp_path):
         assert [path.name for path in (tmp_path / ("0" * 32)).iterdir()] == [f"page-{entry:02x}"]
 
 
+@contextlib.contextmanager
+def unread(path: Path) -> Iterator[None]:
+    """Each page stored under `path` a pipe nobody writes while the block runs, so a read of it waits; then
+    gone, a miss to its readers, whether they have opened it or are still to."""
+    files = list(path.glob("*/page-*"))
+    assert files
+    for file in files:
+        file.unlink()
+        os.mkfifo(file)
+    try:
+        yield
+    finally:
+        ends = [os.open(file, os.O_RDWR | os.O_NONBLOCK) for file in files]
+        for file, end in zip(files, ends, strict=True):
+            file.unlink()
+            os.close(end)
+
+
 @pytest.mark.parametrize("larger", [None, 40], ids=["one names none", "one names more"])
 def test_a_store_holds_at_most_what_every_server_that_shares_it_allows(larger, tmp_path):
     """Two stores over one directory, one bounded at five entries' bytes and the other at more or at nothing
@@ -485,26 +506,41 @@ def test_a_server_that_waits_for_its_store_holds_up_no_other_on_its_engine(tmp_p
     written(earlier)
     waiting = opened(task, tmp_path)
     other = Server.from_task(task, slots=1, capacity=64)
-    files = list(tmp_path.glob("*/page-*"))
-    for file in files:
-        file.unlink()
-        os.mkfifo(file)
     engine = Engine(waiting, other)
     engine.start()
     try:
-        held = waiting.submit(SECOND, BUDGET, key=0)
-        for key in range(3):
-            other.submit([3, 1, 4], BUDGET, key=key).result(timeout=120)
-        waiting.submit([2, 7], BUDGET, key=0).result(timeout=120)
-        assert not held.done()
+        with unread(tmp_path):
+            held = waiting.submit(SECOND, BUDGET, key=0)
+            for key in range(3):
+                other.submit([3, 1, 4], BUDGET, key=key).result(timeout=120)
+            waiting.submit([2, 7], BUDGET, key=0).result(timeout=120)
+            assert not held.done()
     finally:
-        # Each reader, one that has opened its pipe or is still to, finds it ended or gone.
-        ends = [os.open(file, os.O_RDWR | os.O_NONBLOCK) for file in files]
-        for file, end in zip(files, ends, strict=True):
-            file.unlink()
-            os.close(end)
         engine.close()
     assert_same_draws(held.result(), expected)
+
+
+def test_a_request_withdrawn_while_its_prefix_is_read_ends_its_servers_run(tmp_path):
+    """A server run for one request, whose prefix its store reads from a pipe nobody writes: the request
+    cancelled, the run ends with the read still held."""
+    task = served("attention")
+    earlier = opened(task, tmp_path)
+    drawn(earlier, FIRST)
+    drawn(earlier, SECOND)
+    written(earlier)
+    server = opened(task, tmp_path)
+    with unread(tmp_path):
+        ticket = server.submit(SECOND, BUDGET, key=0)
+        running = threading.Thread(target=server.run, daemon=True)
+        running.start()
+        until = time.monotonic() + 120
+        while not server.awaiting and time.monotonic() < until:
+            time.sleep(0.01)
+        assert server.awaiting
+        server.cancel(ticket)
+        running.join(timeout=60)
+        assert not running.is_alive() and not server.busy
+    assert ticket.cancelled()
 
 
 def test_servers_that_share_a_store_hold_it_to_its_bytes_and_leave_other_files_alone(tmp_path):

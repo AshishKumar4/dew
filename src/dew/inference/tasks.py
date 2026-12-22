@@ -1759,11 +1759,11 @@ def held(variables: Variables) -> Variables:
     leaf replicated on the mesh the tree's arrays sit on, or committed to this process's default
     device, one leaf at a time (`placed_leaves`), into a tree of its own; a jax.Array stays where it
     is."""
-    from dew.distributed.host import place_leaf, placed_leaves
+    from dew.distributed.host import placed_leaves, put
 
     mesh = mesh_of(variables)
     target = default_placement() if mesh is None else NamedSharding(mesh, P())
-    return placed_leaves(variables, lambda _, leaf: place_leaf(leaf, target)
+    return placed_leaves(variables, lambda _, leaf: put(leaf, target)
                          if isinstance(leaf, (np.ndarray, np.generic)) else leaf, in_place=False)
 
 

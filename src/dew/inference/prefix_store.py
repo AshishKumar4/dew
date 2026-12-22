@@ -127,7 +127,7 @@ class PrefixStore:
         self._writing: set[str] = set()
         """The files waiting to be written, and the one being written."""
         self._entries: WeakValueDictionary[str, Entry] = WeakValueDictionary()
-        self.arrived: Callable[[], None] = _nothing
+        self.read_ended: Callable[[], None] = _nothing
         """Called, on a reader's thread, as each read ends."""
         self._names_most = False
         """Whether the servers that share the store read this one's `most` (`_named`)."""
@@ -211,7 +211,7 @@ class PrefixStore:
         entry = self._entries.get(name)
         if entry is None:
             entry = self._entries[name] = Entry(self._readers.submit(self._read, name, self._leaves[kind]))
-            entry.reading.add_done_callback(lambda _: self.arrived())
+            entry.reading.add_done_callback(lambda _: self.read_ended())
         return entry
 
     def arrived(self, kind: Kind, digest: bytes) -> Entry | None:

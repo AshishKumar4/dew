@@ -132,11 +132,9 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
         host = np.array(new, dtype=old.dtype, copy=None if borrowed else True)
         if target is None or target.is_fully_addressable:
             return jax.device_put(host, placement)
-        # Every process holds the leaf, and cuts its own shards of it: put onto the pool's mesh by JAX, each
-        # process's copy goes to every device, whole, to check that they are the same.
-        from dew.distributed.host import place_leaf
+        from dew.distributed.host import put
 
-        landed = place_leaf(host, target)
+        landed = put(host, target)
         return landed if placement is target else jax.device_put(landed, placement)
     if _apart(new, target):
         # Across device sets, or orders of one: the transfer moves the leaf in the served dtype, cast where it
