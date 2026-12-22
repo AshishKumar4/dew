@@ -1818,11 +1818,13 @@ def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
     assert {shorter(whole, 1, held) for held in known} == {1 << power for power in range(12)}
     assert {shorter(whole, 300, held) for held in known} == {300, 512, 1024, 2048}
     assert shorter(one(300), 300, {one(300): [Fit(0.5, 300)]}) is None
-    # A mesh of its own with room to spare; the server's places 800 bytes whatever the piece, and 50 a 1024.
-    for room, cut in ((850, 1024), (820, 256), (799, 1)):
-        halves = {one(width): [Fit(9.0, width), Fit(room / placed, placed)]
-                  for width, placed in ((4096, 1000), (2048, 900))}
-        assert shorter(one(2048), 1, halves) == cut, room
+    # A mesh of its own with room to spare; the server's places 800 bytes whatever the piece, and 50 a 1024. A
+    # piece that starts there runs over as many slots as it is wide.
+    for starting in (one, lambda width: AdmittedSize(1, Piece(width, width))):
+        for room, cut in ((850, 1024), (820, 256), (799, 1)):
+            halves = {starting(width): [Fit(9.0, width), Fit(room / placed, placed)]
+                      for width, placed in ((4096, 1000), (2048, 900))}
+            assert shorter(starting(2048), 1, halves) == cut, (starting(2048), room)
     # A row's last piece, lent the slots of all before it, says nothing of a prompt that starts, nor does a
     # starting piece that fits of one its own width that goes on and does not.
     starts, tail = AdmittedSize(1, Piece(4096, 4096)), AdmittedSize(1, Piece(64, 32768, continues=True))

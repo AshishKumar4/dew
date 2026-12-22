@@ -164,7 +164,8 @@ def shorter(size: AdmittedSize, least: int, known: Mapping[AdmittedSize, Sequenc
         return None
     smaller = smaller_sizes(size, known)
     alike = [held for held in known if held.rows == 1 and held[2:] == size[2:]
-             and held.piece.continues == size.piece.continues and held.piece.slots <= size.piece.slots]
+             and held.piece.continues == size.piece.continues
+             and (not size.piece.continues or held.piece.slots <= size.piece.slots)]
     lone = sorted(alike or smaller, key=lambda held: (held != size, abs(held.piece.width - width), held))
     first, second = lone[0], next((held for held in lone if held.piece.width != lone[0].piece.width), None)
 
