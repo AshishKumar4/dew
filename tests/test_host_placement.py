@@ -508,8 +508,8 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
 
 
 def test_a_residual_read_pass_leaves_a_layers_lookup_table_in_host_memory():
-    """A loop whose passes read their residuals, over layers in host memory one of which looks n-grams up in a
-    table (row 19419: every pass brought the table to the device whole with its layer): a forward gives what
+    """A loop whose passes read their residuals, a sub-block of three layers in host memory at a time, a later
+    one of which, reading the sub-block's bank (`ReadBank`), looks n-grams up in a table (row 19419: every pass brought the table to the device whole with its layer): a forward gives what
     it gives over weights on the device, its layers' other weights crossing and no array of the table's
     entries among them."""
     from flax.traverse_util import path_aware_map
@@ -517,7 +517,7 @@ def test_a_residual_read_pass_leaves_a_layers_lookup_table_in_host_memory():
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.pass_rules import ResidualReads, TimeReads
 
-    loop = Loop(2, layers=(0, 3), step_norm=False, rule=ResidualReads(1, TimeReads(3)))
+    loop = Loop(2, layers=(0, 3), step_norm=False, rule=ResidualReads(3, TimeReads(3)))
     model, variables, _, (table,) = looked_up_model("engram", loop=loop)
     hosted = {**variables, "params": path_aware_map(
         lambda path, leaf: jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host"))
