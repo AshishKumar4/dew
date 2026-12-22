@@ -582,6 +582,12 @@ STUCK = "and may be stuck"
 """What XLA's rendezvous logs of a device thread it has waited for past its warning (20 s by default, before
 it aborts the process at its termination timeout, 40 s): `StackWatch` asks every rank for its stacks on it."""
 
+ANSWERED = re.compile(re.escape(ANSWERS) + r" \d+ reader (\d+)")
+"""A rank's reader of its stacks saying its pid (`dew._faults.answers_stacks`), wherever it lands in a line
+of the rank's output: the rank's own writes share the stream, and a print of the rank's split around the
+reader's line (an unbuffered print writes its text and its newline apart) joins them in one (row 19359:
+XLA's stuck warning printed as the reader started, the line holding both read as neither)."""
+
 ASK_SECONDS = 30.0
 """How long the watch's ask of a rank's reader may take, over ssh where that is another host
 (`StackWatch`)."""
@@ -604,19 +610,17 @@ class StackWatch:
         self.lock = threading.Lock()
 
     def line(self, rank: int, text: str) -> None:
-        """Note what `rank`'s line `text` says of its stacks' reader or of the pool's being stuck."""
-        if text.startswith(ANSWERS):
-            _, _, reader = text.removeprefix(ANSWERS).strip().partition(" reader ")
-            if reader.isdigit():
-                with self.lock:
-                    self.readers[rank] = int(reader)
-                    late = self.stuck
-                # A reader ready only after the pool's stuck line (a rank's own, its reader still starting)
-                # is asked as it says so.
-                if late:
-                    threading.Thread(target=self.ask, args=(self.processes[rank], int(reader)),
-                                     daemon=True).start()
-            return
+        """Note what `rank`'s line `text` says of its stacks' reader (`ANSWERED`) and of the pool's being
+        stuck, each wherever the line says it, a line holding both read as both, its reader first."""
+        if (said := ANSWERED.search(text)) is not None:
+            reader = int(said.group(1))
+            with self.lock:
+                self.readers[rank] = reader
+                late = self.stuck
+            # A reader ready only after the pool's stuck line (a rank's own, its reader still starting) is
+            # asked as it says so.
+            if late:
+                threading.Thread(target=self.ask, args=(self.processes[rank], reader), daemon=True).start()
         if STUCK in text:
             with self.lock:
                 if self.stuck:

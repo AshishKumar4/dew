@@ -58,8 +58,12 @@ READER = """
 import os, signal, subprocess, sys
 rank, folder, readers, answers = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[5]
 python = int(sys.argv[4])
+
+def say(text):
+    os.write(1, (text + "\\n").encode(errors="replace"))
+
 signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
-print(f"{answers} {rank} reader {os.getpid()}", flush=True)
+say(f"{answers} {rank} reader {os.getpid()}")
 while os.getppid() == rank:
     if signal.sigtimedwait([signal.SIGUSR1], 1.0) is None:
         continue
@@ -70,15 +74,17 @@ while os.getppid() == rank:
         lines = (done.stdout + done.stderr).splitlines()
     except (OSError, subprocess.TimeoutExpired) as error:
         lines = [f"not read: {error}"]
-    print(f"native stacks of pid {rank}, {len(lines)} lines:", flush=True)
+    say(f"native stacks of pid {rank}, {len(lines)} lines:")
     for line in lines:
-        print(f"| {line}", flush=True)
+        say(f"| {line}")
 """
 """A rank's reader of its stacks (`answers_stacks`), its child and the one process it lets trace it: on
 SIGUSR1 (its launcher's ask, `dew._cli.launch.StackWatch`) it signals the rank for its Python stacks
 (`STACKS_SIGNAL`) and reads its native ones (`READERS`), written to the rank's standard error, which it
 shares; it ends with the rank. It says its rank's pid and its own (`ANSWERS`) once its ask is blocked for it
-to wait on, as an ask before then would end it (SIGUSR1's default)."""
+to wait on, as an ask before then would end it (SIGUSR1's default). Each line it says is one write, its
+newline with it, so no write of the rank's lands inside it on the pipe they share (an unbuffered print
+writes its text and its newline apart: row 19359)."""
 
 _READER: list[subprocess.Popen] = []
 
