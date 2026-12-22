@@ -318,12 +318,14 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     assert settled_count(unstated) == 0
 
 
-@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
-def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_launch(dtype):
+@pytest.mark.parametrize("dtype, cache", [("bfloat16", DenseKV()), ("float32", DenseKV()),
+                                          ("float32", PagedKV(page_size=16, pages=4))],
+                         ids=["bf16", "fp32", "fp32, paged"])
+def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_launch(dtype, cache):
     """A one-row server's decode step compiled for a B300: its next token's logits read every leaf the
     server's cache holds, so no step writes one for nothing (a bf16 step wrote its values' bound, a reduction
-    and a write a layer, which only fp32's walk chooses by), and normed query and key heads cost it no more
-    than one launch a layer over a decoder without them."""
+    and a write a layer, which a paged fp32 cache's decode alone chooses its walk by), and normed query and
+    key heads cost it no more than one launch a layer over a decoder without them."""
     from jax.sharding import Mesh
     from kernel_compile import compiling_for
 
@@ -338,7 +340,8 @@ def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_l
         model = CausalTransformer(vocab_size=128, emb_features=256, num_layers=layers, num_heads=4,
                                   head_dim=64, mlp_features=512, max_seq_len=64, dtype=dtype, qk_norm=qk_norm)
         params = jax.tree.map(lambda leaf: leaf.astype(dtype), initialized(model))
-        served = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=1, capacity=64).model
+        served = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=1, capacity=64,
+                                  cache=cache).model
 
         def logits(params, cache, ids):
             return served.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])[0]
@@ -353,16 +356,14 @@ def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_l
     held, arguments, step = compiled(qk_norm=True)
     names = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(arguments)]
     read = {operand for each in step for operand in each.operands}
-    entry = next(each.computation for each in step if each.opcode == "parameter"
-                 and len(names) - 1 == each.proto.parameter_number)
     unread = [names[each.proto.parameter_number] for each in step
-              if each.opcode == "parameter" and each.computation == entry and each.name not in read]
+              if each.opcode == "parameter" and each.entry and each.name not in read]
     assert not unread, unread
     assert any(BOUND in jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(held)
-               ) == (dtype == "float32")
+               ) == isinstance(cache, PagedKV)
 
     def launched(step):
-        return sum(each.opcode in ("fusion", "custom-call") for each in step)
+        return sum(each.entry and each.opcode in ("fusion", "custom-call") for each in step)
 
     assert launched(step) - launched(compiled(qk_norm=False)[2]) <= layers
 
@@ -384,10 +385,10 @@ def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed(b
     server = Server.from_task(bound, slots=2, capacity=64)
     for _ in range(2):
         assert not pending(bound.model, server.variables)
-        tickets = [server.submit(prompt, 6) for prompt in ([5, 6, 7], [9, 8])]
+        tickets = [server.submit(prompt, 6, key=0) for prompt in ([5, 6, 7], [9, 8])]
         server.run()
         for ticket, prompt in zip(tickets, ([5, 6, 7], [9, 8]), strict=True):
-            np.testing.assert_array_equal(ticket.result().tokens, bound([prompt], 6).host().tokens[0])
+            assert_same_generation(ticket.result(), bound([prompt], 6, key=0))
         server.reload(bound.variables)
     assert not any(leaf.is_deleted() for leaf in kept)
 

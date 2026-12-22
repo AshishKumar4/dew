@@ -1056,11 +1056,13 @@ class KVSpec:
 
     @property
     def bounded(self) -> bool:
-        """Whether a decode of the storage chooses its walk by its values' bound (`BOUND`): where the template
-        has a scaled walk to choose (`attention_decode.launched`), the accurate forms' and fp32's. A fast
-        16-bit step walks once whatever its values are, so its layers reduce and write none."""
+        """Whether a decode of the storage chooses its walk by its values' bound (`BOUND`): a paged or quantized
+        cache's (`KVStore.decode`), where the template has a scaled walk to choose, the accurate forms' and
+        fp32's (`attention_decode.launched`). Any other step reads none, so its layers write none."""
         from dew.nn.kernels.templates import attention_decode
 
+        if self.layout.page_size is None and self.layout.quantized is None:
+            return False
         dtype, coded = jnp.dtype(self.dtype), self.layout.quantized is not None
         value = dtype if coded else jnp.dtype(self.layout.storage(dtype))
         return attention_decode.launched(dtype, value, coded=coded) != ("plain",)
@@ -1533,17 +1535,15 @@ class KVStore:
         held = None
         if self.layout.quantized is not None:
             held = (self._get(self.payloads[0][1]), self._get(self.payloads[-1][1]))
-        # The values' bound as it lies (`BOUND`), which the decode gathers as it reads the values.
-        bounds = self._get(BOUND) if self.bounded else None
         if self.layout.page_size is None:
             keys, values = (pools[0], pools[-1]) if held is not None else self.read()
             return attention_decode.attend(query, keys, values, spans, hooks, interpret=interpret,
-                                           sources=sources, scales=held, bounds=bounds)
+                                           sources=sources, scales=held)
         table = self._absolute(self._table())[sources]
         # `[KV, P, page]` at each call row's pages: `[B, KV, keys]` (`template_quantized`'s).
         scales = None if held is None else (_rows_ordered(held[0], table), _rows_ordered(held[1], table))
         return attention_decode.attend(query, pools[0], pools[-1], spans, hooks, interpret=interpret,
-                                       table=table, scales=scales, bounds=bounds)
+                                       table=table, scales=scales)
 
     def _absolute(self, table: jax.Array) -> jax.Array:
         """A grouped pool's table `[rows, pages a row]` indexing the whole pool: each group's rows' pages

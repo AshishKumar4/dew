@@ -380,8 +380,8 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
             return layer.apply({'params': p}, x, w, ids, initial=initial)
 
     def launched(compiled):
-        return sum(each.opcode in ("fusion", "custom-call") for module in hlo.compiled_modules(compiled)
-                   for each in hlo.instructions(module))
+        return sum(each.entry and each.opcode in ("fusion", "custom-call")
+                   for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module))
 
     with compiling_for('sm103', mesh):
         joined = dew.jit(started).trace(p, x, w, ids, x).lower().compile()
