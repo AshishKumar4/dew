@@ -836,9 +836,10 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
     log and its unrecorded files' list; `reads`: what it opened, what it wrote, and each earlier process's
     checkout writes, `written`, which it adds its own to whether it records or not), `out` written again where
     a green row's baseline was not taken (`unbaselined`). A row run in more than one process (what it opened
-    None, as a blind watch's) keeps no key, what each read being no one record's; its red still begins its next epoch and its green still writes its baseline. Its records'
-    reads and writes within `until` where one is given. Not recording, it writes only the baselines the land
-    queue's stale-row pass asks of this commit (`run_keys.BASELINES`). Returns whether `out` changed."""
+    None, as a blind watch's) keeps no key, what each read being no one record's; its red still begins its
+    next epoch and its green still writes its baseline. Its records' reads and writes within `until` where one
+    is given. Not recording, it writes only the baselines the land queue's stale-row pass asks of this commit
+    (`run_keys.BASELINES`). Returns whether `out` changed."""
     opened, wrote, written = reads
     carried = wrote.union(*(written or []))
     if written is not None:
