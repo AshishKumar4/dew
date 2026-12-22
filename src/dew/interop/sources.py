@@ -13,6 +13,7 @@ naming what it ships instead (`missing_weights`).
 from __future__ import annotations
 
 import functools
+import io
 import json
 import logging
 import os
@@ -155,11 +156,13 @@ class SourceReference:
 
     @contextmanager
     def streamed(self, root: Path, filename: str) -> Iterator[IO[bytes]]:
-        """A Hub file at the snapshot's commit as a seekable stream, its bytes fetched by ranges as read."""
+        """A Hub file at the snapshot's commit as a seekable stream, its bytes fetched by ranges as they are
+        read, a MiB or more at a time: a GGUF header's strings, hundreds of thousands, are read one by one."""
         from huggingface_hub import HfFileSystem
 
         selected = (Path(self.subfolder or "") / filename).as_posix()
-        with HfFileSystem().open(f"{self.name}@{root.name}/{selected}", "rb", block_size=1 << 20) as stream:
+        with (HfFileSystem().open(f"{self.name}@{root.name}/{selected}", "rb", cache_type="none") as file,
+              io.BufferedReader(file, 1 << 20) as stream):
             yield stream
 
     def optional_file(self, root: Path, filename: str) -> Path | None:

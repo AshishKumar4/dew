@@ -18,6 +18,7 @@ a private method there.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import tempfile
 from collections.abc import Callable, Mapping
@@ -267,19 +268,19 @@ def _values(tensor: ReaderTensor) -> np.ndarray:
     return dequantize(tensor.data, tensor.tensor_type).reshape(shape)
 
 
-def _reader(path: str | os.PathLike[str]) -> GGUFReader:
-    try:
-        from gguf import GGUFReader
-    except ImportError as missing:
-        raise ImportError("reading a GGUF file needs the gguf extra: "
-                          "pip install 'dewml[gguf]'") from missing
-    return GGUFReader(path)
+def _refuse_uninstalled() -> None:
+    """Refuse a GGUF file where gguf-py, which every read here goes through, is not installed."""
+    if importlib.util.find_spec("gguf") is None:
+        raise ImportError("reading a GGUF file needs the gguf extra: pip install 'dewml[gguf]'")
 
 
 def read(path: str | os.PathLike[str]) -> tuple[Mapping[str, object], Callable[[], dict[str, np.ndarray]]]:
     """One GGUF file's HF config, and its tensors under HF names read where they are asked for (`_tensors`):
     a load its config refuses dequantizes none."""
-    reader = _reader(path)
+    _refuse_uninstalled()
+    from gguf import GGUFReader
+
+    reader = GGUFReader(path)
     architecture, config = _config(reader)
     return config, lambda: _tensors(reader, architecture, config)
 
@@ -287,13 +288,16 @@ def read(path: str | os.PathLike[str]) -> tuple[Mapping[str, object], Callable[[
 def described(stream: IO[bytes]) -> Mapping[str, object]:
     """The HF config of the GGUF file a seekable `stream` holds, as `read` reads it, no byte of a tensor's
     values fetched: gguf-py maps a file, so its header (`_header`) is laid in a sparse one of its size."""
+    _refuse_uninstalled()
+    from gguf import GGUFReader
+
     header, size = _header(stream), stream.seek(0, os.SEEK_END)
     with tempfile.TemporaryDirectory(prefix="dew-gguf-") as folder:
         path = os.path.join(folder, "header.gguf")
         with open(path, "wb") as file:
             file.write(header)
             file.truncate(size)
-        return _config(_reader(path))[1]
+        return _config(GGUFReader(path))[1]
 
 
 def _header(stream: IO[bytes]) -> bytes:

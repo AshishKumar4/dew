@@ -410,7 +410,7 @@ class Pretrained(decoders.ReleaseRecord):
                                     param_dtype=param_dtype, on_host=on_host)
         model_config = saved_model(run.record, dtype)
         model = model_config.build()
-        kind, laid = recorded_bundle(run, model)
+        laid = recorded_bundle(run, model)
         # Restored where `mesh` and `layout` place them, sharded as a run's own load is, or into host arrays.
         variables = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype, on_host=on_host)
         # The run's task as its loader reads it (`saved_settings`): its policy, budget, pad and
@@ -425,7 +425,7 @@ class Pretrained(decoders.ReleaseRecord):
         tokenizer = read.name if isinstance(read, ByteTokenizer) else read
         # A run over a source's own processor records its source, and the bundle writes its files.
         processor = None if task is None or task.processor is None else load_processor(task.processor, model)
-        if not isinstance(laid, DiffusionGemma):
+        if laid.decoder is not None:
             # A wrapper's bundle is its family's release layout, a decoder's its family's. A run's
             # cross-attention is its source's extension, which no family writes: the bundle is its
             # source's, carrying the run's model, as `with_cross_attention` attaches it, and `save`
@@ -437,33 +437,36 @@ class Pretrained(decoders.ReleaseRecord):
                           else None)
             from dew.interop.layouts import source_layout
 
-            crossing = laid.cross_attention is not None
-            stated = source_layout(laid.with_cross_attention(None) if crossing else laid)
+            decoder = laid.decoder
+            crossing = decoder.cross_attention is not None
+            stated = source_layout(decoder.with_cross_attention(None) if crossing else decoder)
             if isinstance(stated, Unwritable):
                 # No family's layout writes it (a wrapper's or a decoder's alike): the run's own model,
                 # in Dew's layout, which a run starts from and whose export states the layout's reason.
-                bundle = PretrainedDecoder.native(laid, variables, stated, model_config=model_config.fields,
-                                                  tokenizer=tokenizer, generation_config=generation)
+                bundle = PretrainedDecoder.native(decoder, variables, stated, tokenizer=tokenizer,
+                                                  model_config=model_config.fields,
+                                                  generation_config=generation)
             else:
                 # Resolved once: the bundle is written in the layout just found.
-                bundle = PretrainedDecoder.carrying(laid, variables, tokenizer=tokenizer,
+                bundle = PretrainedDecoder.carrying(decoder, variables, tokenizer=tokenizer,
                                                     generation_config=generation, layout=stated)
             bundle = replace(bundle, processor=processor)
-            if kind is PretrainedMaskedDecoder:
+            if laid.kind is PretrainedMaskedDecoder:
                 bundle = PretrainedMaskedDecoder(
-                    laid, bundle.variables, bundle.processor,
+                    from_record(CausalTransformer, model), bundle.variables, bundle.processor,
                     bundle.config, bundle.source,
                     bundle.model_config, bundle.generation_config,
                     export_adapter=bundle.export_adapter, tokenizer=bundle.tokenizer)
         else:
             from dew.interop import diffusion_gemma
 
-            assert isinstance(held, BlockSettings), "a block run states its process (`recorded_bundle`)"
+            block = laid.block
+            assert block is not None and isinstance(held, BlockSettings), "a block run's (`recorded_bundle`)"
             generation = diffusion_gemma.generation_config_of(held.process, max_new_tokens=budget,
                                                               pad_token_id=held.pad_token_id,
                                                               eos_token_ids=held.eos_token_ids)
             try:
-                published, written = diffusion_gemma.published_config(laid), diffusion_gemma.export_weights
+                published, written = diffusion_gemma.published_config(block), diffusion_gemma.export_weights
             except ValueError as error:
                 # No published config holds it (a subclass of DiffusionGemma, a text stack its fields do
                 # not spell): the run's own model, in Dew's layout, its export refused stating why, as a
@@ -471,7 +474,7 @@ class Pretrained(decoders.ReleaseRecord):
                 published, written = {}, _unwritten(Unwritable(
                     f"transformers' DiffusionGemmaForBlockDiffusion does not hold this model: {error}"))
             bundle = PretrainedBlockDecoder(
-                laid, variables, processor, published, None, model_config.fields, generation,
+                block, variables, processor, published, None, model_config.fields, generation,
                 export_adapter=written, tokenizer=tokenizer)
         # The run's own declaration and numerics, which its tasks build under as the run's loader builds
         # them, beside the generation config its export writes (ledger 3007).
@@ -1312,13 +1315,19 @@ class _Options:
                 quantized_loads.refuse_rounded_inputs(held, codec, self.dtype)
 
 
-def recorded_bundle(run: SavedRun, model: nn.Module) -> tuple[
-        type[PretrainedDecoder | PretrainedMaskedDecoder | PretrainedBlockDecoder],
-        CausalTransformer | MultimodalTransformer | DiffusionGemma]:
-    """The bundle a saved `run` of `model` loads as, and `model` as that bundle holds it, both off the run's
-    record alone: a wrapper or a decoder as its record builds it (`from_record`, which witnesses the class; a
-    subclass of either, an adapter's or a quantization's class over one, is one too), a masked run's, always a
-    decoder, its own; or a block decoder, a subclass of DiffusionGemma among them. Any other is refused."""
+class RecordedBundle(NamedTuple):
+    """The bundle a saved run's model loads as (`recorded_bundle`), and the model as that bundle holds it."""
+
+    kind: type[PretrainedDecoder | PretrainedMaskedDecoder | PretrainedBlockDecoder]
+    decoder: CausalTransformer | MultimodalTransformer | None
+    block: DiffusionGemma | None
+
+
+def recorded_bundle(run: SavedRun, model: nn.Module) -> RecordedBundle:
+    """The bundle a saved `run` of `model` loads as, off the run's record alone: a wrapper or a decoder as its
+    record builds it (`from_record`, which witnesses the class; a subclass of either, an adapter's or a
+    quantization's class over one, is one too), a masked run's its own; or a block decoder, a subclass of
+    DiffusionGemma among them. Any other model is refused."""
     from dew.inference.tasks import BlockSettings, MaskedSettings
 
     declared = run.objective.settings
@@ -1335,10 +1344,9 @@ def recorded_bundle(run: SavedRun, model: nn.Module) -> tuple[
         if declared is None or not issubclass(declared, BlockSettings):
             raise TypeError(f"a {type(model).__name__} run of {run.objective.__name__} records no block "
                             "process to export") from unlaid
-        return PretrainedBlockDecoder, block
-    if declared is not None and issubclass(declared, MaskedSettings):
-        return PretrainedMaskedDecoder, from_record(CausalTransformer, model)
-    return PretrainedDecoder, laid
+        return RecordedBundle(PretrainedBlockDecoder, None, block)
+    masked = declared is not None and issubclass(declared, MaskedSettings)
+    return RecordedBundle(PretrainedMaskedDecoder if masked else PretrainedDecoder, laid, None)
 
 
 def _text_generation(loaded: Pretrained, sampling: Sampling | None) -> TextGeneration:
@@ -2425,10 +2433,10 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
 
     if family == "diffusion_gemma":
         return bundle(PretrainedBlockDecoder), False
-    return bundle(_decoder_kind(record)), language is not None
+    return bundle(decoder_kind(record)), language is not None
 
 
-def _decoder_kind(record: Mapping[str, object]) -> type[PretrainedMaskedDecoder] | type[PretrainedDecoder]:
+def decoder_kind(record: Mapping[str, object]) -> type[PretrainedMaskedDecoder] | type[PretrainedDecoder]:
     """The kind a translated decoder's `record` loads as. The masked-diffusion families' attend both ways and
     reserve a mask id to denoise; a wrapper's nests its decoder's."""
     masked = record.get("causal") is False and record.get("mask_token_id") is not None
@@ -2444,7 +2452,7 @@ def _routed_kinds(route: SourceRoute) -> tuple[type[Pretrained], ...]:
         case DiffusionGemmaRoute():
             return (PretrainedBlockDecoder,)
         case DecoderRoute(record=record):
-            return (_decoder_kind(record),)
+            return (decoder_kind(record),)
         case WrapperRoute():
             return (PretrainedDecoder,)
         case VerifiedRoute():

@@ -103,7 +103,7 @@ class SavedModel(SavedRunTask):
         from dew.interop.pretrained import recorded_bundle
 
         try:
-            return recorded_bundle(run, saved_model(run.record, None).build())[0]
+            return recorded_bundle(run, saved_model(run.record, None).build()).kind
         except TypeError as unheld:
             raise ValueError(f"a {run.objective.__name__} run's release is its model, which dew.pipeline "
                              "loads; a run starts from no such release") from unheld
