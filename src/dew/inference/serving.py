@@ -374,7 +374,6 @@ class Server:
             self._tuned_picks = generation.triton_runs() or tuning_run._on_its_tpu()
             self._over = self._programs(model, shapes, self.variables)
             self._open()
-            self._use_store(self._store_opening(self.variables, progress))
             # Each run by its executable, as the steps are.
             self._movers: dict[str, Callable] = {
                 name: Fetched(program) for name, program in self._mover_programs(self._over.formats).items()}
@@ -482,14 +481,16 @@ class Server:
         self._layered_shapes = jax.eval_shape(functools.partial(stored_layers, model), source_shapes) if (
             staged) else source_shapes
 
-    def _open(self) -> None:
-        """Open the cache in the formats the step reads it in (`opened_in`), every slot free, and the store of
-        row states beside it (`_keep_states`)."""
+    def _open(self, opening: Opening | None = None) -> None:
+        """Open the cache in the formats the step reads it in (`opened_in`), every slot free, the store of row
+        states beside it (`_keep_states`), and the prefix store under the weights served now, at `opening`
+        where a reload found it before it took them."""
         self._resident, self._carried = split_donated(opened_in(self._over.formats)(
             self.model, self.variables, self.pad_id, self.slots, self.capacity, self.rows.placement.plan,
             self.prng, self._types))
         self._keep_states()
         self._released = False
+        self._use_store(self._store_opening(self.variables, self.progress) if opening is None else opening)
 
     def _store_opening(self, variables: Variables, progress: Progress) -> Opening | None:
         """The prefix store's directory under `variables` at `progress`, which every process finds together
@@ -1162,10 +1163,11 @@ class Server:
         if progress is not None:
             self.progress = progress
         self.rows.reloaded()
-        self._use_store(opening)
         if self.released:
             with self._context():
-                self._open()
+                self._open(opening)
+        else:
+            self._use_store(opening)
 
     def _seated_again(self) -> None:
         """Return every running row to the queue's head, in its seating order, to prefill its prompt and its
