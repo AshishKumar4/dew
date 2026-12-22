@@ -1567,12 +1567,21 @@ class Tuned(NamedTuple):
 def tuned_compiled(program, *args, measure: bool = False, collective: bool = True, **kwargs
                    ) -> jax.stages.Compiled:
     """Compile `program` after settling its tuned lowering through `tune`, compiling the settled lowering
-    directly without discarding it or pulling `tuning_run` into `options.py`'s store digest (row 18968)."""
+    directly without discarding it or pulling `tuning_run` into `options.py`'s store digest (row 18968). A
+    program lowered again past a refused config reads the picks its first lowering did (`_picks_read`)."""
     return program.compiled_with(
         args, kwargs,
         lower_with=functools.partial(tune, measure=measure, collective=collective),
-        relower_context=reading,
+        relower_context=_picks_read(collective=collective),
     )
+
+
+def _picks_read(*, collective: bool) -> Callable[[], contextlib.AbstractContextManager[None]]:
+    """What a tuning run's lowerings read their picks under: over several processes settling together, those
+    their stream has settled alone (`settled_only`), which are every rank's; else this process's own."""
+    from dew.nn.kernels.tuning import settled_only
+
+    return settled_only if collective and _coordination.pool_size() > 1 else reading
 
 
 def oracle_enabled(target: targets.GpuTarget | None = None, *, collective: bool = True) -> bool:
@@ -1627,15 +1636,15 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
         if measurer is not None
         else (generation.gpu_target() if oracle_active and local_rank else None)
     )
-    use_settled = collective and _coordination.pool_size() > 1
+    picks_read = _picks_read(collective=collective)
     with reading(), tuning_evidence.measuring(evidence_target):
         while True:
-            with (settled_only() if use_settled else contextlib.nullcontext()), seen() as found:
+            with picks_read(), seen() as found:
                 lowered = lower()
             reached = reach(found, lowered)
             # Every process the same reach before any returns or raises: one settles only beside its peers.
             settlement = _settle(reached, measurer=measurer, collective=collective,
-                                 record_settled=use_settled)
+                                 record_settled=picks_read is settled_only)
             if measure and not reached.observed and reached.foreign:
                 raise Untunable(reached.foreign)
             # What this settlement changed on any rank, as each heard it: the count of tunes is the process's,
