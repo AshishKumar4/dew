@@ -90,7 +90,7 @@ class PublishedAutoencoder[Model: nn.Module]:
     stored_metadata: Callable[[AutoEncoder], Mapping[str, np.ndarray]] | None = None
     """`metadata_tensors` given back from the built autoencoder, by name, for an export to write as stored."""
 
-    def __call__(self, name_or_dir: str | Path, compute: DTypeLike = jnp.float32, *,
+    def __call__(self, name_or_dir: str | Path, compute: DTypeLike | None = jnp.float32, *,
                  revision: str | None = None, subfolder: str | None = None, param_dtype: str = "float32",
                  params: Variables | None = None, lazy: bool = False,
                  shapes: Mapping[str, tuple[int, ...]] | None = None,
@@ -109,7 +109,7 @@ class PublishedAutoencoder[Model: nn.Module]:
         return self.bound(directory, config, compute, param_dtype=param_dtype, params=params, lazy=lazy,
                           shapes=shapes, tensors=tensors)
 
-    def bound(self, directory: Path, config: dict, compute: DTypeLike, *, param_dtype: str = "float32",
+    def bound(self, directory: Path, config: dict, compute: DTypeLike | None, *, param_dtype: str = "float32",
               params: Variables | None = None, lazy: bool = False,
               shapes: Mapping[str, tuple[int, ...]] | None = None,
               tensors: Mapping[str, Stored] | None = None
