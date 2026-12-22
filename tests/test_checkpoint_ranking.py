@@ -642,6 +642,9 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     assert parse_step_list(AtSteps((2, 3)).literal) == AtSteps((2, 3))
     _, stepped = run("legacy", listed=legacy)
     assert stepped == [2, 3, 8], stepped
+    # One an earlier Dew saved without its clock trains on neither until it is stated (row 19531).
+    with pytest.raises(ValueError):
+        run("unstated", listed=AtSteps((2, 3), None))
     # Its record names its clock (row 19485).
     assert (started["first"], started["legacy"]) == ({"updates": [1]}, {"steps": [2, 3]}), started
     # A run on the examples clock (over a chain it bounds) whose last update its batches end inside commits
