@@ -808,3 +808,38 @@ def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first
 
     first, second = _lowered_twice(recorded(), rewritten_choosing_another())
     assert "miss" in first and second and set(second) == {"hit"}, (first, second)
+
+
+def test_a_spill_in_a_listing_is_read_to_the_role_whose_code_it_stands_in():
+    """A kernel's SASS whose spills follow a producer's drop and its consumers' raise names both roles, by the
+    moves' kinds or by the counts its schedule states; a move to a count it states none of names none."""
+    spilled = ("/*0000*/ USETMAXREG.DEALLOC 0x28 ;\n/*0010*/ STL [R2], R4 ;\n"
+               "/*0020*/ USETMAXREG.TRY_ALLOC 0xe8 ;\n/*0030*/ LDL R6, [R2] ;")
+    assert sass.spilled_roles(spilled) == (sass.CONSUMERS, sass.PRODUCER)
+    assert sass.reconfigured(spilled) == (40, 232)
+    # A schedule moving its lowered warpgroup up past the entry share (an issuer's 152) and a raised role
+    # below it (a dQ reader's 72): each move named by its count's role, whichever way it goes, one moving to
+    # a count its schedule states none of unread.
+    moves = {0x98: frozenset({sass.PRODUCER}), 0x48: frozenset({sass.CONSUMERS}),
+             0x80: frozenset({sass.CONSUMERS})}
+    issuer = ("/*0000*/ USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x98 ;\n/*0010*/ STL [R2], R4 ;\n"
+              "/*0020*/ USETMAXREG.DEALLOC 0x48 ;\n/*0030*/ FFMA R0, R1, R2, R3 ;\n"
+              "/*0040*/ USETMAXREG.TRY_ALLOC 0x80 ;\n")
+    assert sass.spilled_roles(issuer, moves) == (sass.PRODUCER,)
+    assert sass.reconfigured(issuer, moves) == (152, 128)
+    assert sass.spilled_roles(issuer.replace("0x98", "0x90"), moves) is None
+
+
+def test_a_listings_faults_are_each_found_and_a_sound_loop_has_none():
+    """A listing holding an elect waterfall over an R2UR, a product written to no register, and a loop writing
+    a pending product's operand states the three; one whose loop waits its product states none, and a tensor
+    memory load is read as one."""
+    assert sass.uses_tmem("/*0000*/ LDTM.16dp256bit.x4 R4, [UR4] ;")
+    assert not sass.uses_tmem("/*0000*/ FFMA R0, R1, R2, R3 ;")
+    faulty = (".L_loop:\n/*0000*/ R2UR UR4, R2 ;\n/*0010*/ BRA.U.ANY `(.L_loop)` ;\n.L_mma:\n"
+              "/*0020*/ HGMMA.64x64x16.F32.BF16 RZ, R4, desc[UR4] gsb0 ;\n/*0030*/ MOV R5, R0 ;\n"
+              "/*0040*/ BRA `(.L_mma)` ;")
+    assert len(sass.sass_findings_of(faulty)) == 3
+    retired = (".L_mma:\n/*0000*/ HGMMA.64x64x16.F32.BF16 R8, R4, desc[UR4] gsb0 ;\n"
+               "/*0010*/ WARPGROUP.DEPBAR.LE SB0, 0x0 ;\n/*0020*/ BRA `(.L_mma)` ;")
+    assert sass.sass_findings_of(retired) == ()
