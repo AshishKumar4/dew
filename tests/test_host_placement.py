@@ -448,15 +448,15 @@ def looked_up_model(kind: str, dtype="float32", **fields):
     return model, variables, {**variables, "params": path_aware_map(placed, variables["params"])}, tables
 
 
-def most_crossing(model, hosted, tokens) -> int:
-    """The entries of the largest array one forward of `tokens` brings to device memory."""
+def crossing(model, hosted, tokens) -> set[int]:
+    """The entries of each array one forward of `tokens` brings to device memory."""
     from dew.nn import programs
 
     traced = jax.make_jaxpr(model.apply)(hosted, tokens)
     moved = [eq.outvars[0].aval for eq in programs.equations(traced.jaxpr)
              if eq.primitive.name == "device_put"]
-    return max(aval.size for aval in moved if isinstance(aval, ShapedArray)
-               and aval.memory_space is jax.memory.Space.Device)
+    return {aval.size for aval in moved if isinstance(aval, ShapedArray)
+            and aval.memory_space is jax.memory.Space.Device}
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -495,7 +495,7 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     on_host = [path for path, kept in kinds(served).items() if kept == "pinned_host"]
     assert kinds(served).keys() == kinds(resident).keys() and len(on_host) == len(tables), on_host
 
-    assert most_crossing(model, hosted, jnp.asarray(prompts[0])[None]) < entries
+    assert max(crossing(model, hosted, jnp.asarray(prompts[0])[None])) < entries
 
     fresh = {**variables, "params": jax.tree.map(lambda leaf: jnp.roll(leaf, 1, axis=0), variables["params"])}
     for server in (resident, served):
@@ -510,7 +510,8 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
 def test_a_residual_read_pass_leaves_a_layers_lookup_table_in_host_memory():
     """A loop whose passes read their residuals, over layers in host memory one of which looks n-grams up in a
     table (row 19419: every pass brought the table to the device whole with its layer): a forward gives what
-    it gives over weights on the device, and no array of the table's entries crosses."""
+    it gives over weights on the device, its layers' other weights crossing and no array of the table's
+    entries among them."""
     from flax.traverse_util import path_aware_map
 
     from dew.nn.backbones.decoder_stack import Loop
@@ -522,8 +523,8 @@ def test_a_residual_read_pass_leaves_a_layers_lookup_table_in_host_memory():
         lambda path, leaf: jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host"))
         if str(path[0]).startswith("layers_") else leaf, variables["params"])}
     tokens = jnp.arange(8, dtype=jnp.int32)[None] % VOCAB
-    assert most_crossing(model, hosted, tokens) < np.size(functools.reduce(
-        operator.getitem, table, variables["params"]))
+    crossed = crossing(model, hosted, tokens)
+    assert crossed and np.size(functools.reduce(operator.getitem, table, variables["params"])) not in crossed
     mine, theirs = (np.asarray(model.apply(held, tokens)) for held in (hosted, variables))
     np.testing.assert_array_equal(mine, theirs)
 

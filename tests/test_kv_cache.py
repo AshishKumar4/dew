@@ -334,7 +334,8 @@ def test_a_grouped_pools_decode_on_a_mesh_hands_each_device_its_own_groups_pages
         return template.reference(query[:, None], key, value, spans)[:, 0]
 
     assert_as_exact(ours, jax.jit(reference), drawn, f"a grouped pool on a mesh, {quantized}, {own}", seeds=8)
-    assert "all-gather" not in texts[0], texts[0]
+    gathers = [line for line in texts[0].splitlines() if "all-gather" in line]
+    assert not gathers, gathers
 
 
 def _paged_decoder() -> CausalTransformer:
