@@ -306,8 +306,7 @@ def test_every_projection_a_served_step_traces_is_priced_in_a_portable_context(b
     from model_support import decoder, initialized
     from serving_support import projections_priced
 
-    from dew.inference import TextGeneration
-    from dew.inference.serving import PagedKV, Server
+    from dew.inference import PagedKV, Server, TextGeneration
     from dew.sampling import Sampling, Speculative
 
     model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=2)
